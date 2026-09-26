@@ -605,47 +605,100 @@ impl ShardedGrid {
     }
 }
 
+/// Merge one winner grid into another. Order-independent: the surviving
+/// position is the one [`challenger_takes_cell`] picks, which is symmetric
+/// (it asks the same total order both ways round), so merging `a` into `b`
+/// and `b` into `a` leave the same winner in the cell.
+fn merge_grids(
+    into: &mut HashMap<CellKey, usize>,
+    from: HashMap<CellKey, usize>,
+    features: &[AssignFeature],
+    dir: SortDirection,
+) {
+    for (key, pos) in from {
+        contest_cell(into, key, pos, features, dir);
+    }
+}
+
+/// A level whose grid holds at most this many cells is built with per-chunk
+/// PRIVATE maps rather than one shard-locked grid (#534).
+///
+/// The two parallel builds fail in opposite regimes, and a level's estimated
+/// cell count says which one applies. Private maps pay a merge proportional
+/// to `chunks × cells` — negligible here (12 × 64k ≈ 0.8M probes against the
+/// tens of millions of placements the pass does) but ruinous on a fine
+/// level, where cells approach the feature count and the merge becomes a
+/// second serial pass. A shard-locked grid pays no merge at all, but on a
+/// COARSE level the whole dataset funnels into a few hundred cells, so every
+/// thread queues on the handful of shards holding them and the pass
+/// serializes on the locks. Small grid ⇒ private maps, large grid ⇒ shards.
+const PRIVATE_MAP_MAX_CELLS: u64 = 1 << 16;
+
+/// How one level's winner grid is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinnerBuild {
+    /// One plain map, one thread, no locks and no merge.
+    Serial,
+    /// Per-chunk private maps of `chunk_len` features, merged afterwards.
+    PrivateMaps(usize),
+    /// One shard-locked grid, filled by chunks of `chunk_len` features.
+    Sharded(usize),
+}
+
 /// Build one overview level's cell-winner grid and return the winning feature
 /// positions (one per occupied cell).
 ///
-/// The feature range is split across rayon threads and every thread contests
-/// into one shared, shard-locked grid (#534). This is the parallelism that
-/// survives the #306 memory bound: when the wave planner has to serialize the
-/// levels (13 coarse levels in 8 waves at Brazil scale), cross-level
-/// parallelism is nearly gone and this pass is what keeps the cores busy.
+/// The feature range is split across rayon threads (#534) — this is the
+/// parallelism that survives the #306 memory bound: when the wave planner has
+/// to serialize the levels (13 coarse levels in 8 waves at Brazil scale),
+/// cross-level parallelism is nearly gone and this pass is what keeps the
+/// cores busy. `est_cells` is the wave planner's own estimate of this level's
+/// occupied cells, which picks the build (see [`PRIVATE_MAP_MAX_CELLS`]); it
+/// steers scheduling only, never output.
 fn level_winner_positions(
     features: &[AssignFeature],
     config: &AssignConfig,
     gsd_units: f64,
     repr: Representation,
+    est_cells: u64,
 ) -> Vec<usize> {
     let threads = rayon::current_num_threads().max(1);
-    let chunk_len = if threads == 1 {
-        features.len().max(1)
+    let build = if threads == 1 || features.len() <= MIN_WINNER_CHUNK {
+        WinnerBuild::Serial
+    } else if est_cells <= PRIVATE_MAP_MAX_CELLS {
+        // One chunk per thread: the private maps are live simultaneously, so
+        // the transient cost is `threads × cells` entries (at the threshold,
+        // ~75 MiB on a 12-core box) — bounded, and freed with the wave.
+        WinnerBuild::PrivateMaps(features.len().div_ceil(threads).max(MIN_WINNER_CHUNK))
     } else {
-        features
-            .len()
-            .div_ceil(threads * WINNER_CHUNKS_PER_THREAD)
-            .max(MIN_WINNER_CHUNK)
+        WinnerBuild::Sharded(
+            features
+                .len()
+                .div_ceil(threads * WINNER_CHUNKS_PER_THREAD)
+                .max(MIN_WINNER_CHUNK),
+        )
     };
-    level_winner_positions_in(features, config, gsd_units, repr, chunk_len)
+    level_winner_positions_in(features, config, gsd_units, repr, build)
 }
 
-/// [`level_winner_positions`] with the chunking fixed by the caller. A
-/// `chunk_len` at or above the feature count is the serial single-map build
-/// (no locks); anything smaller runs the sharded parallel build. Tests pin
-/// the chunking to prove the two agree.
+/// [`level_winner_positions`] with the build fixed by the caller, so tests can
+/// pin every mode and chunking and prove they all agree.
 fn level_winner_positions_in(
     features: &[AssignFeature],
     config: &AssignConfig,
     gsd_units: f64,
     repr: Representation,
-    chunk_len: usize,
+    build: WinnerBuild,
 ) -> Vec<usize> {
     let dir = config.sort_direction;
     // Features that bypass the grid entirely because their kind's thinning is
     // disabled (factor 0) — every one of them wins.
     let mut winners: Vec<usize>;
+
+    let chunk_len = match build {
+        WinnerBuild::Serial => features.len().max(1),
+        WinnerBuild::PrivateMaps(c) | WinnerBuild::Sharded(c) => c.max(1),
+    };
 
     if chunk_len >= features.len() || features.is_empty() {
         // Serial: one plain map, no lock traffic. (#306: the grid is the
@@ -666,15 +719,45 @@ fn level_winner_positions_in(
             }
         }
         winners.extend(grid.into_values());
+    } else if matches!(build, WinnerBuild::PrivateMaps(_)) {
+        // Small grid: every chunk fills a private map, and the maps are
+        // merged afterwards. No locks, and the merge is `chunks × cells`.
+        let per_chunk: Vec<(HashMap<CellKey, usize>, Vec<usize>)> = features
+            .par_chunks(chunk_len)
+            .enumerate()
+            .map(|(ci, chunk)| {
+                let base = ci * chunk_len;
+                let mut grid: HashMap<CellKey, usize> = HashMap::new();
+                let mut local = Vec::new();
+                for (off, feat) in chunk.iter().enumerate() {
+                    match place_feature(feat, config, gsd_units, repr) {
+                        Placement::Skip => {}
+                        Placement::Wins => local.push(base + off),
+                        Placement::Cell(key) => {
+                            contest_cell(&mut grid, key, base + off, features, dir);
+                        }
+                    }
+                }
+                (grid, local)
+            })
+            .collect();
+        let mut merged: HashMap<CellKey, usize> = HashMap::new();
+        winners = Vec::new();
+        for (grid, local) in per_chunk {
+            merge_grids(&mut merged, grid, features, dir);
+            winners.extend(local);
+        }
+        winners.extend(merged.into_values());
     } else {
+        // Large grid: one shard-locked grid, no merge. Each chunk's
+        // unconditional winners are collected per chunk and concatenated,
+        // never merged through a lock: they are a plain list, and the final
+        // sort makes their order irrelevant anyway.
         let grid = ShardedGrid::new(
             rayon::current_num_threads()
                 .max(1)
                 .saturating_mul(WINNER_SHARDS_PER_THREAD),
         );
-        // Each chunk's unconditional winners are collected per chunk and
-        // concatenated, never merged through a lock: they are a plain list,
-        // and the final sort makes their order irrelevant anyway.
         let per_chunk: Vec<Vec<usize>> = features
             .par_chunks(chunk_len)
             .enumerate()
@@ -980,7 +1063,11 @@ pub fn assign_levels_bounded(
             .into_par_iter()
             .map(|level_idx| {
                 let repr = level_reprs.get(level_idx).copied().unwrap_or_default();
-                level_winner_positions(features, config, gsd_units[level_idx], repr)
+                // The wave planner's own footprint estimate, back in cells:
+                // it already knows how big this level's grid will be, and
+                // that is exactly what picks the intra-level build (#534).
+                let est_cells = estimates[level_idx] / GRID_ENTRY_EST_BYTES;
+                level_winner_positions(features, config, gsd_units[level_idx], repr, est_cells)
             })
             .collect();
 
@@ -1810,33 +1897,44 @@ mod tests {
         feats
     }
 
-    /// #534: the per-level cell-winner pass is a sharded parallel build. The
-    /// winner of a cell is the maximum under a strict total order, so it may
-    /// not depend on how the feature range was chunked across threads —
-    /// forcing every chunk count from "all one chunk" (the serial build) to
-    /// "one feature per chunk" must yield the identical winner set.
+    /// #534: the per-level cell-winner pass has three builds — serial, private
+    /// maps merged afterwards, and one shard-locked grid — and which one runs
+    /// is a scheduling decision taken from a memory estimate. The winner of a
+    /// cell is the maximum under a strict total order, so it may depend on
+    /// neither the build nor how the feature range was chunked across threads:
+    /// every chunk count from "all one chunk" to "one feature per chunk", in
+    /// both parallel builds, must yield the serial winner set exactly.
     #[test]
     fn parallel_winner_chunking_matches_the_serial_grid() {
         let feats = contended_fixture(4_000);
         let cfg = AssignConfig::default();
-        let gsd_units = gsd_to_coord_units(gsd(6), Crs::Epsg3857);
 
-        for repr in [
-            Representation::Geometry,
-            Representation::Point,
-            Representation::Square,
-        ] {
-            let serial =
-                level_winner_positions_in(&feats, &cfg, gsd_units, repr, feats.len().max(1));
-            assert!(!serial.is_empty(), "fixture must produce winners");
-            for chunks in [2usize, 3, 7, 16, 64, 512, 4_000] {
-                let chunk_len = feats.len().div_ceil(chunks);
-                let got = level_winner_positions_in(&feats, &cfg, gsd_units, repr, chunk_len);
-                assert_eq!(
-                    got, serial,
-                    "{repr:?}: winner set differs at {chunks} chunk(s) — the sharded \
-                     parallel grid must reduce to the serial result"
-                );
+        // A coarse level (few cells, heavy contention) and a fine one (many
+        // cells) — the two regimes the build choice switches between.
+        for z in [4u32, 6, 14] {
+            let gsd_units = gsd_to_coord_units(gsd(z), Crs::Epsg3857);
+            for repr in [
+                Representation::Geometry,
+                Representation::Point,
+                Representation::Square,
+            ] {
+                let serial =
+                    level_winner_positions_in(&feats, &cfg, gsd_units, repr, WinnerBuild::Serial);
+                assert!(!serial.is_empty(), "fixture must produce winners");
+                for chunks in [2usize, 3, 7, 16, 64, 512, 4_000] {
+                    let chunk_len = feats.len().div_ceil(chunks);
+                    for build in [
+                        WinnerBuild::PrivateMaps(chunk_len),
+                        WinnerBuild::Sharded(chunk_len),
+                    ] {
+                        let got = level_winner_positions_in(&feats, &cfg, gsd_units, repr, build);
+                        assert_eq!(
+                            got, serial,
+                            "z{z} {repr:?} {build:?}: winner set differs at {chunks} chunk(s) \
+                             — every build must reduce to the serial result"
+                        );
+                    }
+                }
             }
         }
     }
