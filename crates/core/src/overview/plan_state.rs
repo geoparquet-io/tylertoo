@@ -722,12 +722,9 @@ pub(super) fn rebase_plan_for_shard(
     // A key outside the shard's runs belongs to a row the shard does not
     // read and is dropped.
     for level in &mut plan.carriers {
-        let mut out: Vec<usize> = level
-            .iter()
-            .filter_map(|&row| shard_row(&runs, row))
-            .collect();
+        let mut out: Vec<usize> = level.iter().filter_map(|r| shard_row(&runs, r)).collect();
         out.sort_unstable();
-        *level = out;
+        *level = out.into();
     }
     for table in plan.cluster_tables.iter_mut().flatten() {
         rekey(table, &runs);
@@ -1175,7 +1172,7 @@ pub(super) struct ConvertPlan {
     /// Per-row geometry kinds for coalescing and exact shard totals.
     pub kinds: Option<Vec<FeatureKind>>,
     /// Per planned level, the tiny-polygon accumulator's carrier rows (#384).
-    pub carriers: Vec<Vec<usize>>,
+    pub carriers: Vec<super::accumulate::CarrierRows>,
     /// Cluster tables (Q4), or `None` when clustering is off.
     pub cluster_tables: Option<ClusterTables>,
     /// `--cluster-categories` slot labels, indexed by category slot (#827).
@@ -1440,8 +1437,8 @@ impl ConvertPlan {
             list_col!(UInt64Builder::new(), true, |b: &mut LargeListBuilder<
                 UInt64Builder,
             >| {
-                for row in self.carriers.iter().flatten() {
-                    b.values().append_value(*row as u64);
+                for row in self.carriers.iter().flat_map(|level| level.iter()) {
+                    b.values().append_value(row as u64);
                 }
             }),
             list_col!(
@@ -1736,7 +1733,7 @@ impl ConvertPlan {
         // The other sections were audited for the same hole and are already
         // closed: `carriers` is bounded by `meta.num_levels` in
         // `rebuild_carriers` and its row values are only ever `binary_search`ed
-        // (`is_carrier`); the coalesce sections are length-matched against each
+        // (`CarrierRows::contains`); the coalesce sections are length-matched against each
         // other in `rebuild_coalesce` and their row values key a `HashMap`; the
         // cluster sections are length-matched in `rebuild_cluster_tables` and
         // are likewise `HashMap`-keyed by row. Polygon `areas` never reach the
@@ -1998,7 +1995,7 @@ fn rebuild_carriers(
     rows: &[u64],
     num_levels: usize,
     path: &Path,
-) -> Result<Vec<Vec<usize>>, ConvertError> {
+) -> Result<Vec<super::accumulate::CarrierRows>, ConvertError> {
     let want = num_levels
         .checked_add(1)
         .ok_or_else(|| plan_err(path, "declares an impossible level count"))?;
@@ -2017,7 +2014,9 @@ fn rebuild_carriers(
         if a > b || b > rows.len() {
             return Err(plan_err(path, "carrier offsets are out of range"));
         }
-        out.push(rows[a..b].iter().map(|&r| r as usize).collect());
+        let level: Option<Vec<usize>> = rows[a..b].iter().map(|&r| r.try_into().ok()).collect();
+        let level = level.ok_or_else(|| plan_err(path, "a carrier row exceeds this platform"))?;
+        out.push(level.into());
     }
     Ok(out)
 }
@@ -2461,7 +2460,7 @@ mod tests {
                 FeatureKind::Polygon,
                 FeatureKind::Line,
             ]),
-            carriers: vec![vec![3, 7], vec![], vec![1]],
+            carriers: vec![vec![3, 7].into(), vec![].into(), vec![1].into()],
             cluster_tables: Some(vec![
                 HashMap::from([
                     (
@@ -2591,7 +2590,7 @@ mod tests {
             cluster_tables: None,
             cluster_categories: None,
             chains: None,
-            carriers: vec![vec![], vec![], vec![]],
+            carriers: vec![Default::default(); 3],
             ladder: None,
             ..tiny_plan()
         };

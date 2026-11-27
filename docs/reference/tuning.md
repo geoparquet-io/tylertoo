@@ -181,6 +181,15 @@ If line chaining is the problem, lower [`--coalesce-max-level-rows`](cli.md#opti
 [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines). To size a run, use `true_peak_mib` from the
 `TYLERTOO_PROFILE_JSON` record rather than the process high-water RSS.
 
+Many polygon and line inputs need much less memory, because the first scan
+assigns their levels without a feature table. This applies when the file
+metadata declares only polygons or lines, and the build uses no clustering,
+line chaining, shared-border handling, entry-zoom ladder, polygon thinning,
+`point` representation band for polygons, line ranking, or density budget that covers polygons or lines.
+Builds that draw tiny polygons as squares also need fewer than about 4 billion rows. Lines also need spatially sorted row groups with bounds. The log names
+the path each run takes, and the output is identical on both. If the log recommends adding a
+`bbox` column, rewrite the input with the `gpio` command it prints.
+
 If a single tile exceeds memory, changing [`--partition-wave`](cli.md#option-partition-wave) cannot split it.
 Rebuild with fewer features at that zoom. With [`--verbatim`](cli.md#option-verbatim), turn thinning
 back on for the dense geometry type, or drop verbatim mode. You can also raise

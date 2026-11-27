@@ -2445,14 +2445,18 @@ pub enum ConvertError {
         /// The safety ceiling checked against.
         ceiling: usize,
     },
-    /// The first-pass feature table exceeds a hard cgroup limit.
-    #[error("{}", pass1_memory_floor_message(*rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
+    /// The level assignment's row state exceeds a hard cgroup limit.
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
     Pass1MemoryExceeded {
         /// Exact footer row count.
         rows: u64,
-        /// Feature-table estimate from the memory budget.
+        /// `rows × bytes_per_row`.
         estimated_bytes: u64,
+        /// The per-row price of the level assignment path that would run.
+        bytes_per_row: u64,
+        /// Whether that path is the streamed one, not the feature table.
+        streamed: bool,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
         /// This run's line-coalescing ceiling, when enabled.
@@ -5541,6 +5545,68 @@ pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 /// warns needs a fresh billion-row run, not arithmetic.)
 const PASS1_RECOMMENDED_FACTOR: f64 = 3.3;
 
+/// What the #543 preflight prices an input row at: the per-row floor the
+/// level assignment path keeps resident, the whole-job multiple over it, and
+/// what the floor holds (for the messages).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Pass1Price {
+    pub(super) bytes_per_row: u64,
+    /// The part of `bytes_per_row` the path cannot run without. Only this
+    /// refuses a run; the rest is an estimate, which only warns.
+    pub(super) required_per_row: u64,
+    pub(super) factor: f64,
+    pub(super) holds: &'static str,
+}
+
+impl Pass1Price {
+    /// The table path: the pass-1 feature table, × [`PASS1_RECOMMENDED_FACTOR`].
+    pub(super) const TABLE: Self = Self {
+        bytes_per_row: PASS1_BYTES_PER_ROW,
+        required_per_row: PASS1_BYTES_PER_ROW,
+        factor: PASS1_RECOMMENDED_FACTOR,
+        holds: "the first-pass feature table",
+    };
+
+    /// The streamed path (#928) at its per-row floor
+    /// (`assign_stream::streamed_bytes_per_row`). The table path's multiple
+    /// covers the winner grids and the per-row scan vectors on top of the
+    /// table; the streamed path keeps neither, and pass 2's buffers are
+    /// bounded by the memory budget rather than by the row count. Its
+    /// multiple is headroom only: no billion-row run has calibrated it.
+    /// `required_per_row` is its row tables alone.
+    pub(super) fn streamed(bytes_per_row: u64, required_per_row: u64) -> Self {
+        Self {
+            bytes_per_row,
+            required_per_row,
+            factor: 1.5,
+            holds: "the streamed level assignment's row tables and working maps",
+        }
+    }
+
+    /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
+    fn of(streamed: bool, bytes_per_row: u64) -> Self {
+        if streamed {
+            Self::streamed(bytes_per_row, bytes_per_row)
+        } else {
+            Self::TABLE
+        }
+    }
+
+    fn floor(self, rows: u64) -> u64 {
+        rows.saturating_mul(self.bytes_per_row)
+    }
+
+    /// The whole job's modelled bytes per row: the floor × the multiple.
+    pub(super) fn whole_job_per_row(self) -> f64 {
+        self.bytes_per_row as f64 * self.factor
+    }
+
+    /// The realistic whole-job need: the floor × the multiple.
+    fn recommended_total_bytes(self, estimated_bytes: u64) -> u64 {
+        (estimated_bytes as f64 * self.factor) as u64
+    }
+}
+
 /// Escape hatch (#543): downgrades the pass-1 memory-floor hard error to a
 /// warning, for setups where the estimate or the probe is known to be wrong
 /// for this box. On for `1`, `true`, `yes` or `on` (trimmed,
@@ -5596,17 +5662,15 @@ pub(super) struct Pass1MemoryReport {
     pub(super) outcome: Pass1MemoryOutcome,
     /// Footer-counted input rows the verdict was formed from.
     pub(super) rows: u64,
-    /// `rows ×` [`PASS1_BYTES_PER_ROW`].
+    /// `rows × bytes_per_row`.
     pub(super) estimated_bytes: u64,
+    /// The per-row price of the level assignment path that runs (#928):
+    /// [`PASS1_BYTES_PER_ROW`] on the table path.
+    pub(super) bytes_per_row: u64,
     /// The probed figure and which term supplied it; `None` when nothing
     /// could be probed.
     pub(super) limit_bytes: Option<u64>,
     pub(super) limit_source: Option<&'static str>,
-}
-
-/// The realistic whole-job need: the floor × [`PASS1_RECOMMENDED_FACTOR`].
-fn recommended_total_bytes(estimated_bytes: u64) -> u64 {
-    (estimated_bytes as f64 * PASS1_RECOMMENDED_FACTOR) as u64
 }
 
 /// #543 decision (pure). `limit = None` (nothing could be probed, e.g.
@@ -5632,6 +5696,7 @@ enum Pass1MemoryVerdict {
 }
 
 fn pass1_memory_verdict(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     per_feature_filter_active: bool,
@@ -5639,17 +5704,14 @@ fn pass1_memory_verdict(
     let Some(limit) = limit else {
         return Pass1MemoryVerdict::Fits;
     };
-    let estimated_bytes = super::memory::MemoryBudget::with_available(None).estimate(
-        super::memory::MemoryPhase::Scan,
-        rows,
-        None,
-    );
-    if estimated_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
+    let estimated_bytes = price.floor(rows);
+    let required_bytes = rows.saturating_mul(price.required_per_row);
+    if required_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
         Pass1MemoryVerdict::Exceeds {
             estimated_bytes,
             limit_bytes: limit.bytes,
         }
-    } else if recommended_total_bytes(estimated_bytes) > limit.bytes {
+    } else if price.recommended_total_bytes(estimated_bytes) > limit.bytes {
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
@@ -5661,6 +5723,7 @@ fn pass1_memory_verdict(
 
 /// The #543 warning body (pure, so its wording is unit-testable).
 fn pass1_memory_warn_message(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit: MemoryLimit,
@@ -5668,9 +5731,9 @@ fn pass1_memory_warn_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     let floor_over = if estimated_bytes > limit.bytes {
-        " The feature table alone is over it."
+        format!(" Memory for {} alone is over it.", price.holds)
     } else {
-        ""
+        String::new()
     };
     let upper_bound = if per_feature_filter_active {
         " The row count is an upper bound: --bbox or --filter can drop rows during the scan."
@@ -5680,13 +5743,14 @@ fn pass1_memory_warn_message(
     format!(
         "[convert] Memory warning. The recommended total exceeds the limit. \
          The run will continue but may run out of memory.{floor_over}{upper_bound} {}",
-        pass1_memory_calculation(rows, estimated_bytes, limit, coalesce_max_level_rows),
+        pass1_memory_calculation(price, rows, estimated_bytes, limit, coalesce_max_level_rows),
     )
 }
 
 /// Shared arithmetic and remedies for both preflight outcomes. Keep the
 /// values unrounded so even a small input's estimate can be checked.
 fn pass1_memory_calculation(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit: MemoryLimit,
@@ -5703,15 +5767,17 @@ fn pass1_memory_calculation(
         )
     });
     format!(
-        "{rows} rows × {PASS1_BYTES_PER_ROW} bytes/row = {} for the first-pass feature \
-         table; × {PASS1_RECOMMENDED_FACTOR} = {} recommended for the whole job. \
+        "{rows} rows × {} bytes/row = {} for {}; × {} = {} recommended for the whole job. \
          Limit: {} ({}). Use a bigger machine, or replay with --plan to skip the first \
          pass. Create the plan on a machine with enough memory: a sharded build does not \
          help, because its coarse job runs the same first pass. If the detected limit is \
          wrong, set --memory-limit. Set {SKIP_MEMORY_PREFLIGHT_ENV}=true to downgrade a \
          preflight failure to a warning.{coalescing} See {MEMORY_SIZING_DOC}.",
+        price.bytes_per_row,
         human_bytes(estimated_bytes),
-        human_bytes(recommended_total_bytes(estimated_bytes)),
+        price.holds,
+        price.factor,
+        human_bytes(price.recommended_total_bytes(estimated_bytes)),
         human_bytes(limit.bytes),
         limit.source.describe(),
     )
@@ -5729,15 +5795,18 @@ fn skip_preflight_hint(phase: &str) -> String {
 
 /// The message body of [`ConvertError::Pass1MemoryExceeded`].
 fn pass1_memory_floor_message(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit_bytes: u64,
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     format!(
-        "Memory preflight failed. The row count is exact. The feature table alone \
+        "Memory preflight failed. The row count is exact. Memory for {} alone \
          exceeds the hard cgroup limit, so this run cannot fit. {}",
+        price.holds,
         pass1_memory_calculation(
+            price,
             rows,
             estimated_bytes,
             MemoryLimit {
@@ -5764,6 +5833,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
     };
     [
         pass1_memory_warn_message(
+            Pass1Price::TABLE,
             rows,
             estimated_bytes,
             limit,
@@ -5771,6 +5841,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
             Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
         ),
         pass1_memory_floor_message(
+            Pass1Price::TABLE,
             rows,
             estimated_bytes,
             limit.bytes,
@@ -5790,6 +5861,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
 /// that was warned about and then OOM-killed anyway leaves the warning in the
 /// machine-readable record and not only in a log nobody kept.
 pub(super) fn preflight_pass1_memory(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     skip_on_exceed: bool,
@@ -5801,23 +5873,18 @@ pub(super) fn preflight_pass1_memory(
         outcome,
         rows,
         estimated_bytes,
+        bytes_per_row: price.bytes_per_row,
         limit_bytes: limit.map(|l| l.bytes),
         limit_source: limit.map(|l| l.source.describe()),
     };
-    match pass1_memory_verdict(rows, limit, per_feature_filter_active) {
-        Pass1MemoryVerdict::Fits => Ok(report(
-            Pass1MemoryOutcome::Fits,
-            super::memory::MemoryBudget::with_available(None).estimate(
-                super::memory::MemoryPhase::Scan,
-                rows,
-                None,
-            ),
-        )),
+    match pass1_memory_verdict(price, rows, limit, per_feature_filter_active) {
+        Pass1MemoryVerdict::Fits => Ok(report(Pass1MemoryOutcome::Fits, price.floor(rows))),
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
         } => {
             diagnostics.warn(pass1_memory_warn_message(
+                price,
                 rows,
                 estimated_bytes,
                 limit,
@@ -5835,6 +5902,7 @@ pub(super) fn preflight_pass1_memory(
                     "[convert] {SKIP_MEMORY_PREFLIGHT_ENV} set: downgrading the memory \
                      preflight failure to a warning. {}",
                     pass1_memory_floor_message(
+                        price,
                         rows,
                         estimated_bytes,
                         limit_bytes,
@@ -5849,6 +5917,8 @@ pub(super) fn preflight_pass1_memory(
                 Err(ConvertError::Pass1MemoryExceeded {
                     rows,
                     estimated_bytes,
+                    bytes_per_row: price.bytes_per_row,
+                    streamed: price != Pass1Price::TABLE,
                     limit_bytes,
                     coalesce_max_level_rows,
                 })
@@ -8765,49 +8835,62 @@ mod tests {
 
     #[test]
     fn pass1_memory_messages_calculation_matches_verdict() {
-        for (rows, source, filtered, coalesce_ceiling) in [
-            (10, MemoryLimitSource::CgroupMax, false, Some(7)),
+        for (price, rows, source, filtered, coalesce_ceiling) in [
             (
+                Pass1Price::TABLE,
+                10,
+                MemoryLimitSource::CgroupMax,
+                false,
+                Some(7),
+            ),
+            (
+                Pass1Price::streamed(7, 7),
+                1_000,
+                MemoryLimitSource::CgroupMax,
+                false,
+                None,
+            ),
+            (
+                Pass1Price::TABLE,
                 1_580_000_000,
                 MemoryLimitSource::MemAvailable,
                 true,
                 Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
             ),
             (
+                Pass1Price::TABLE,
                 u64::MAX / PASS1_BYTES_PER_ROW,
                 MemoryLimitSource::Override,
                 false,
                 None,
             ),
             (
+                Pass1Price::TABLE,
                 1_580_000_000,
                 MemoryLimitSource::CgroupHigh,
                 false,
                 Some(123_456),
             ),
         ] {
-            let estimate = super::super::memory::MemoryBudget::with_available(None).estimate(
-                super::super::memory::MemoryPhase::Scan,
-                rows,
-                None,
-            );
+            let estimate = price.floor(rows);
             let limit = MemoryLimit {
                 bytes: estimate / 2,
                 source,
             };
-            let verdict = pass1_memory_verdict(rows, Some(limit), filtered);
+            let verdict = pass1_memory_verdict(price, rows, Some(limit), filtered);
             assert!(
                 matches!(verdict, Pass1MemoryVerdict::Warn { estimated_bytes, .. }
                 | Pass1MemoryVerdict::Exceeds { estimated_bytes, .. } if estimated_bytes == estimate)
             );
             let warning =
-                pass1_memory_warn_message(rows, estimate, limit, filtered, coalesce_ceiling);
-            let error = pass1_memory_floor_message(rows, estimate, limit.bytes, coalesce_ceiling);
+                pass1_memory_warn_message(price, rows, estimate, limit, filtered, coalesce_ceiling);
+            let error =
+                pass1_memory_floor_message(price, rows, estimate, limit.bytes, coalesce_ceiling);
             let sized = |bytes: u64| message_numbers(&human_bytes(bytes));
-            let mut expected = vec![rows as f64, PASS1_BYTES_PER_ROW as f64];
+            let mut expected = vec![rows as f64, price.bytes_per_row as f64];
             expected.extend(sized(estimate));
-            expected.push(PASS1_RECOMMENDED_FACTOR);
-            expected.extend(sized((estimate as f64 * PASS1_RECOMMENDED_FACTOR) as u64));
+            expected.push(price.factor);
+            expected.extend(sized(price.recommended_total_bytes(estimate)));
             expected.extend(sized(limit.bytes));
             if let Some(ceiling) = coalesce_ceiling {
                 expected.extend([ceiling as f64, COALESCE_NOMINAL_BYTES_PER_LINE as f64]);
@@ -8850,22 +8933,67 @@ mod tests {
         use crate::error::Classify;
         let rows = 1_000;
         let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
-        let error = preflight_pass1_memory(
-            rows,
-            limit,
-            false,
-            false,
-            None,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::error::ErrorKind::Resource);
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("{rows} rows × {PASS1_BYTES_PER_ROW} bytes/row =")),
-            "{error}"
-        );
+        // #928: the refusal names the price of the path that would have run.
+        for price in [Pass1Price::TABLE, Pass1Price::streamed(7, 1)] {
+            let error = preflight_pass1_memory(
+                price,
+                rows,
+                limit,
+                false,
+                false,
+                None,
+                &crate::diagnostics::Diagnostics::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::error::ErrorKind::Resource);
+            let message = error.to_string();
+            for want in [
+                format!("{rows} rows × {} bytes/row =", price.bytes_per_row),
+                format!("for {}; × {} =", price.holds, price.factor),
+            ] {
+                assert!(message.contains(&want), "missing {want:?}: {message}");
+            }
+        }
+    }
+
+    /// #928: a planet buildings plan (2.54B polygon rows, bounded row groups,
+    /// `--save-plan`, the accumulator on) on the streamed path fits a 32 GiB
+    /// host; the table path's 42 B/row floor does not.
+    #[test]
+    fn streamed_planet_buildings_pass_the_preflight_at_32_gib() {
+        use super::super::assign_stream::streamed_bytes_per_row;
+        let rows = 2_540_000_000u64;
+        // `min_levels` 1 + kinds 1 + carriers 4, no line cells, evicted patches.
+        let streamed = Pass1Price::streamed(streamed_bytes_per_row(6, 0, true, true), 2);
+        for source in [
+            MemoryLimitSource::CgroupMax,
+            MemoryLimitSource::MemAvailable,
+        ] {
+            let limit = mem_limit(32 << 30, source);
+            assert_eq!(
+                pass1_memory_verdict(streamed, rows, limit, false),
+                Pass1MemoryVerdict::Fits
+            );
+        }
+        // The table path warns on an advisory figure and refuses a hard one.
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::MemAvailable),
+                false
+            ),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
     }
 
     /// #543: the verdict's boundaries — the realistic need
@@ -8880,11 +9008,11 @@ mod tests {
         let floor = 10 * PASS1_BYTES_PER_ROW;
         let need = (floor as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         assert_eq!(
-            pass1_memory_verdict(10, hard(need), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need), false),
             Pass1MemoryVerdict::Fits
         );
         assert_eq!(
-            pass1_memory_verdict(10, hard(need - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need - 1), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
                 limit: hard(need - 1).unwrap(),
@@ -8892,7 +9020,7 @@ mod tests {
         );
         // Floor exactly at the hard limit: still only warns.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
                 limit: hard(floor).unwrap(),
@@ -8900,14 +9028,14 @@ mod tests {
         );
         // Strictly over the hard limit: errors.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor - 1), false),
             Pass1MemoryVerdict::Exceeds {
                 estimated_bytes: floor,
                 limit_bytes: floor - 1,
             }
         );
         assert_eq!(
-            pass1_memory_verdict(u64::MAX, None, false),
+            pass1_memory_verdict(Pass1Price::TABLE, u64::MAX, None, false),
             Pass1MemoryVerdict::Fits
         );
     }
@@ -8923,7 +9051,7 @@ mod tests {
             MemoryLimitSource::CgroupHigh,
         ] {
             assert_eq!(
-                pass1_memory_verdict(1_000, mem_limit(1, source), false),
+                pass1_memory_verdict(Pass1Price::TABLE, 1_000, mem_limit(1, source), false),
                 Pass1MemoryVerdict::Warn {
                     estimated_bytes: 1_000 * PASS1_BYTES_PER_ROW,
                     limit: mem_limit(1, source).unwrap(),
@@ -8932,7 +9060,28 @@ mod tests {
             );
         }
         assert!(matches!(
-            pass1_memory_verdict(1_000, mem_limit(1, MemoryLimitSource::CgroupMax), false),
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                1_000,
+                mem_limit(1, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
+    }
+
+    /// #928 review: the streamed price includes maps and carriers the footers
+    /// only estimate, so it warns over a hard limit the row tables fit.
+    #[test]
+    fn pass1_memory_verdict_refuses_streamed_runs_on_row_tables_alone() {
+        let price = Pass1Price::streamed(8, 2);
+        let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(2_000), false),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(1_999), false),
             Pass1MemoryVerdict::Exceeds { .. }
         ));
     }
@@ -8943,10 +9092,11 @@ mod tests {
     fn pass1_memory_verdict_never_hard_errors_under_a_per_feature_filter() {
         let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
         assert!(matches!(
-            pass1_memory_verdict(1_000, limit, true),
+            pass1_memory_verdict(Pass1Price::TABLE, 1_000, limit, true),
             Pass1MemoryVerdict::Warn { .. }
         ));
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             limit,
             false,
@@ -8971,13 +9121,14 @@ mod tests {
         let rows = 1_580_000_000u64;
         let limit = mem_limit(192 << 30, MemoryLimitSource::CgroupMax);
         assert_eq!(
-            pass1_memory_verdict(rows, limit, false),
+            pass1_memory_verdict(Pass1Price::TABLE, rows, limit, false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: rows * PASS1_BYTES_PER_ROW,
                 limit: limit.unwrap(),
             }
         );
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             rows,
             limit,
             false,
@@ -8988,6 +9139,7 @@ mod tests {
         .is_ok());
         assert_eq!(
             pass1_memory_verdict(
+                Pass1Price::TABLE,
                 rows,
                 mem_limit(360 << 30, MemoryLimitSource::CgroupMax),
                 false
@@ -9004,7 +9156,14 @@ mod tests {
             bytes: 192 << 30,
             source: MemoryLimitSource::MemAvailable,
         };
-        let msg = pass1_memory_warn_message(rows, rows * PASS1_BYTES_PER_ROW, limit, false, None);
+        let msg = pass1_memory_warn_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            limit,
+            false,
+            None,
+        );
         for want in [
             "available memory (MemAvailable)",
             "run will continue",
@@ -9020,6 +9179,7 @@ mod tests {
         assert!(!msg.contains("alone is over it"), "{msg}");
 
         let filtered = pass1_memory_warn_message(
+            Pass1Price::TABLE,
             rows,
             rows * PASS1_BYTES_PER_ROW,
             MemoryLimit {
@@ -9042,7 +9202,13 @@ mod tests {
     #[test]
     fn pass1_memory_floor_message_names_numbers_doc_and_escape_hatch() {
         let rows = 1_580_000_000u64;
-        let msg = pass1_memory_floor_message(rows, rows * PASS1_BYTES_PER_ROW, 64 << 30, None);
+        let msg = pass1_memory_floor_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            64 << 30,
+            None,
+        );
         for want in [
             "cgroup hard memory limit (memory.max)",
             "row count is exact",
@@ -9075,6 +9241,7 @@ mod tests {
     fn preflight_pass1_memory_fits_and_fails() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
@@ -9084,6 +9251,7 @@ mod tests {
         )
         .is_ok());
         let err = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             false,
@@ -9109,6 +9277,7 @@ mod tests {
     fn preflight_pass1_memory_skip_hatch_downgrades_error_to_ok() {
         let hard = mem_limit(1_000, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             false,
@@ -9118,6 +9287,7 @@ mod tests {
         )
         .is_err());
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             true,
@@ -9136,6 +9306,7 @@ mod tests {
     fn preflight_pass1_memory_reports_its_verdict() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         let fits = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
@@ -9157,6 +9328,7 @@ mod tests {
         // not failed.
         let need = (10.0 * PASS1_BYTES_PER_ROW as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         let warned = preflight_pass1_memory(
+            Pass1Price::TABLE,
             10,
             hard(need - 1),
             false,
@@ -9169,6 +9341,7 @@ mod tests {
 
         // Over a hard limit, but the hatch is set.
         let forced = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             true,
@@ -9182,6 +9355,7 @@ mod tests {
 
         // Nothing probed: the preflight never invents a limit.
         let unknown = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             None,
             false,
