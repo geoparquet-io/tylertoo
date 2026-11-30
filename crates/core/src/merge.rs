@@ -21,12 +21,14 @@
 //! **Disjointness is validated, not assumed — exactly, per tile id.** The
 //! k-way heap merge (`archive_index::MergedTiles`, which the pyramid merge
 //! shares) emits ids in ascending order, so two inputs claiming one tile show
-//! up as two consecutive emissions of the same id. That is refused, naming
+//! up as two consecutive emissions of the same id (or, since inputs are
+//! merged as runs, a run starting at or before the previous run's last id).
+//! That is refused, naming
 //! both archives. A mis-specified shard set — the same shard listed twice, a
 //! shard from an earlier run, overlapping bounds in the pass-1 split — would
 //! otherwise produce an archive whose tiles silently shadow each other, and
 //! the failure would surface much later as missing geometry on a map. The
-//! check costs one `u64` comparison per tile and, unlike a range check, also
+//! check costs one `u64` comparison per run and, unlike a range check, also
 //! catches a duplicate id *within* one archive (a spec-illegal double
 //! directory entry, which a per-archive range says nothing about) and
 //! applies to a single-input merge.
@@ -36,11 +38,12 @@
 //! The inputs are indexed, not read: [`ArchiveIndex`] holds each one's
 //! header, directories and metadata, and tile bodies are read by offset as
 //! they are copied. The real ceiling is the **writer's**, not the readers':
-//! `StreamingPmtilesWriter` accumulates one `DirEntry` (24 bytes) per written
-//! tile id, plus one `HashMap<u64, (u64, u32)>` dedup-cache entry (20 bytes
+//! `StreamingPmtilesWriter` accumulates one entry (24 bytes) per written
+//! run of identical consecutive tiles (an input's run-length-encoded ocean
+//! fill stays one entry; it is never expanded per tile), plus one `HashMap<u64, (u64, u32)>` dedup-cache entry (20 bytes
 //! of payload, ~32 with hashbrown's overhead) per distinct tile body — all
-//! resident until `finalize`. A 100M-tile merge is therefore several
-//! gigabytes of writer bookkeeping however small the inputs' indexes are. The
+//! resident until `finalize`. A merge of 100M distinct tiles is therefore
+//! several gigabytes of writer bookkeeping however small the inputs' indexes are. The
 //! tile data itself never accumulates: it streams to the spool file in
 //! [`MergeOptions::work_dir`].
 //!
@@ -302,20 +305,29 @@ pub fn merge_shards(
     // what makes the output clustered, and inputs whose id ranges interleave
     // (#498's pivot-subtree shards) are handled without special cases. It is
     // also where disjointness is checked — see `last_written`.
-    let merged = MergedTiles::new(indexes.iter().map(ArchiveIndex::tiles).collect());
+    //
+    // Merged as runs, not tiles: an input's run-length-encoded fill (a land
+    // shard's ocean at z13-z14 is hundreds of millions of tiles) is copied as
+    // one body read and one writer entry per directory entry, so the merge
+    // is O(directory entries) in time and memory. Expanding it per tile is
+    // what tripped `ArchiveIndex::tiles`' 2^26-tile expansion cap on valid
+    // planet shards.
+    let merged = MergedTiles::new(indexes.iter().map(ArchiveIndex::runs).collect());
 
-    // The last id written and which input wrote it. Ids arrive ascending, so
-    // a repeat is adjacent: this is the whole disjointness check.
+    // The last id written and which input wrote it. Runs arrive in ascending
+    // first-id order, so an overlap is adjacent: a run starting at or before
+    // the previous run's last id shares that start id with it. This is the
+    // whole disjointness check.
     let mut last_written: Option<(u64, usize)> = None;
 
-    for (i, tile) in merged {
-        let t = tile.map_err(|e| at(&indexes[i], e))?;
-        if let Some((prev_id, prev_src)) = last_written {
-            if t.id <= prev_id {
+    for (i, run) in merged {
+        let t = run.map_err(|e| at(&indexes[i], e))?;
+        if let Some((prev_last, prev_src)) = last_written {
+            if t.id <= prev_last {
                 return Err(duplicate_tile_id(&indexes[prev_src], &indexes[i], t.id));
             }
         }
-        last_written = Some((t.id, i));
+        last_written = Some((t.id + u64::from(t.len) - 1, i));
         let data = indexes[i].read_range(t.range.clone())?;
         // Hash the COMPRESSED bytes, matching the pyramid merge: nothing is
         // decompressed here, so the uncompressed hash the writer's own path
@@ -328,20 +340,21 @@ pub fn merge_shards(
         // this tile to a stored body (#531).
         let hash = TileHasher::hash(&data);
         writer
-            .add_tile_precompressed(
+            .add_run_precompressed(
                 crate::tile::TileCoord {
                     z: t.z,
                     x: t.x,
                     y: t.y,
                 },
+                t.len,
                 hash,
                 &data,
                 data.len(),
                 0,
             )
             .map_err(|e| WriteError::io("add tile", e))?;
-        *per_zoom_tile_counts.entry(t.z).or_insert(0) += 1;
-        tiles_total += 1;
+        *per_zoom_tile_counts.entry(t.z).or_insert(0) += u64::from(t.len);
+        tiles_total += u64::from(t.len);
     }
 
     let stats = writer.finalize(output).map_err(|e| Error::at(output, e))?;
@@ -1514,5 +1527,148 @@ mod tests {
         out.extend_from_slice(&raw[out.len()..]);
         out.extend_from_slice(&gz);
         out
+    }
+
+    /// The directory entries of the archive at `path`, runs intact.
+    fn entries_of(path: &Path) -> Vec<(u64, u32)> {
+        let bytes = std::fs::read(path).unwrap();
+        let header = Header::from_bytes(&bytes).unwrap();
+        crate::pmtiles_writer::read_all_entries(&bytes, &header)
+            .unwrap()
+            .iter()
+            .map(|e| (e.tile_id, e.run_length))
+            .collect()
+    }
+
+    fn coord(id: u64) -> crate::tile::TileCoord {
+        let (z, x, y) = crate::pmtiles_writer::tile_id_to_zxy(id).unwrap();
+        crate::tile::TileCoord { z, x, y }
+    }
+
+    /// A planet land shard carries ocean (or continental land) at z13-z14 as
+    /// run-length-encoded fill: one directory entry, hundreds of millions of
+    /// tile ids. Such an archive, written by tylertoo itself, failed `merge`
+    /// with "past this archive's run-length expansion limit of 67108864
+    /// tiles", because merge expanded every run per tile and spent the
+    /// per-tile expansion cap. Merging runs as runs copies it whole, as one
+    /// entry, without walking its tiles.
+    #[test]
+    fn merge_copies_runs_past_the_per_tile_expansion_cap() {
+        use crate::pmtiles_writer::{tile_id, MAX_EXPANDED_TILE_ENTRIES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pmtiles");
+        let b = dir.path().join("b.pmtiles");
+        let z14 = tile_id(14, 0, 0);
+        let run = u32::try_from(2 * MAX_EXPANDED_TILE_ENTRIES + 5).unwrap();
+
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("land");
+        w.set_bounds(&TileBounds::new(-180.0, -85.0, 180.0, 85.0));
+        w.add_tile(0, 0, 0, &[0x1a, 0x02, 0x08, 0x09]).unwrap();
+        let ocean = [0x1a, 0x02, 0x08, 0x01];
+        w.add_run_precompressed(coord(z14), run, 7, &ocean, ocean.len(), 0)
+            .unwrap();
+        w.finalize(&a).unwrap();
+        let after = z14 + u64::from(run) + 10;
+        write_shard(
+            &b,
+            "land",
+            &[crate::pmtiles_writer::tile_id_to_zxy(after).unwrap()],
+            TileBounds::new(0.0, 0.0, 1.0, 1.0),
+            &[],
+        );
+
+        // The input really is past the per-tile cap.
+        let err = ArchiveIndex::open(&a)
+            .unwrap()
+            .tiles()
+            .find_map(std::result::Result::err)
+            .expect("a per-tile walk must refuse the run")
+            .to_string();
+        assert!(err.contains("run-length expansion"), "{err}");
+
+        let out = dir.path().join("merged.pmtiles");
+        let report = merge_shards(&[a.clone(), b.clone()], &out, &MergeOptions::default())
+            .expect("a valid archive tylertoo wrote must merge");
+
+        assert_eq!(report.tiles_total, 1 + u64::from(run) + 1);
+        assert_eq!(report.per_zoom_tile_counts.get(&0), Some(&1));
+        assert_eq!(
+            report.per_zoom_tile_counts.get(&14),
+            Some(&(u64::from(run) + 1))
+        );
+        assert_eq!(entries_of(&out), vec![(0, 1), (z14, run), (after, 1)]);
+        let h = header_of(&out);
+        assert_eq!(h.addressed_tiles_count, report.tiles_total);
+        assert_eq!(h.tile_contents_count, 3);
+        assert!(verify_clustered(&out).unwrap());
+        let idx = ArchiveIndex::open(&out).unwrap();
+        let (z, x, y) = crate::pmtiles_writer::tile_id_to_zxy(z14 + u64::from(run) - 1).unwrap();
+        let range = idx.find(z, x, y).unwrap().expect("the run's last tile");
+        assert_eq!(idx.read_range(range).unwrap(), ocean);
+    }
+
+    /// A writer run collapses identical consecutive tiles across a zoom
+    /// boundary into one directory entry. Merging cuts it per zoom (so the
+    /// report's per-zoom counts are right) and the writer joins it back: the
+    /// output directory is the input's.
+    #[test]
+    fn merge_keeps_a_run_that_crosses_a_zoom_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pmtiles");
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("l");
+        w.set_bounds(&TileBounds::new(-1.0, -1.0, 1.0, 1.0));
+        w.add_tile(0, 0, 0, &[0x1a, 0x02, 0x08, 0x00]).unwrap();
+        // Ids 1..=20: every z1 and z2 tile, one body.
+        for id in 1..=20 {
+            let c = coord(id);
+            w.add_tile(c.z, c.x, c.y, &[0x1a, 0x02, 0x08, 0x01])
+                .unwrap();
+        }
+        w.finalize(&a).unwrap();
+        assert_eq!(entries_of(&a), vec![(0, 1), (1, 20)]);
+
+        let out = dir.path().join("merged.pmtiles");
+        let report = merge_shards(&[a.clone()], &out, &MergeOptions::default()).unwrap();
+        assert_eq!(
+            report.per_zoom_tile_counts,
+            BTreeMap::from([(0, 1), (1, 4), (2, 16)])
+        );
+        assert_eq!(entries_of(&out), entries_of(&a));
+        assert_eq!(tiles_of(&out), tiles_of(&a));
+    }
+
+    /// Two inputs overlapping inside a run are refused at the first shared
+    /// id, as they were tile by tile.
+    #[test]
+    fn merge_refuses_a_tile_inside_another_inputs_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pmtiles");
+        let b = dir.path().join("b.pmtiles");
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("l");
+        let body = [0x1a, 0x02, 0x08, 0x01];
+        w.add_run_precompressed(coord(5), 16, 1, &body, body.len(), 0)
+            .unwrap();
+        w.finalize(&a).unwrap();
+        write_shard(
+            &b,
+            "l",
+            &[(2, 3, 3)],
+            TileBounds::new(0.0, 0.0, 1.0, 1.0),
+            &[],
+        );
+        let id = crate::pmtiles_writer::tile_id(2, 3, 3);
+
+        let err = merge_shards(
+            &[a, b],
+            &dir.path().join("merged.pmtiles"),
+            &MergeOptions::default(),
+        )
+        .expect_err("overlapping inputs must be refused")
+        .to_string();
+        assert!(err.contains(&id.to_string()), "{err}");
     }
 }

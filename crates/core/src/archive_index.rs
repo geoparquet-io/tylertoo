@@ -31,8 +31,8 @@ use std::sync::atomic::{self, Ordering};
 
 use crate::compression::{self, MAX_INTERNAL_BYTES};
 use crate::pmtiles_writer::{
-    max_expanded_entries, read_all_entries_from, tile_id_to_zxy, ArchiveBytes, DirEntry, Header,
-    HEADER_BYTES,
+    max_addressable_tiles, max_expanded_entries, read_all_entries_from, tile_address_space,
+    tile_id_to_zxy, ArchiveBytes, DirEntry, Header, HEADER_BYTES,
 };
 use crate::tile::TileBounds;
 use crate::{Error, Result};
@@ -292,6 +292,37 @@ pub struct TileRef {
     pub x: u32,
     pub y: u32,
     pub range: Range<usize>,
+}
+
+/// A run of consecutive tile ids sharing one body, as
+/// [`ArchiveIndex::runs`] yields it: a directory entry's run, cut at zoom
+/// boundaries so every tile in it shares `z`. `(z, x, y)` is the first tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileRun {
+    pub id: u64,
+    /// Number of tiles in the run, at least 1.
+    pub len: u32,
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+    pub range: Range<usize>,
+}
+
+/// What [`MergedTiles`] orders its sources' items by.
+pub(crate) trait FirstTileId {
+    fn first_tile_id(&self) -> u64;
+}
+
+impl FirstTileId for TileRef {
+    fn first_tile_id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl FirstTileId for TileRun {
+    fn first_tile_id(&self) -> u64 {
+        self.id
+    }
 }
 
 /// A PMTiles v3 archive opened for reading: header, directories and metadata
@@ -565,6 +596,33 @@ impl ArchiveIndex {
         }
     }
 
+    /// Every addressed tile as runs of one shared body, in ascending tile-id
+    /// order, run lengths kept rather than expanded: O(directory entries),
+    /// not O(tiles). A directory entry's run is split only where it crosses
+    /// a zoom boundary.
+    ///
+    /// Spends [`max_addressable_tiles`], not [`Self::tiles`]'
+    /// [`max_expanded_entries`]: nothing here is materialized per tile, so
+    /// the only thing to refuse is a run total no directory over this zoom
+    /// range could hold. A planet land/ocean shard at z14 legitimately
+    /// addresses more tiles than the per-tile cap.
+    ///
+    /// Yields `Err` and then stops on the first corrupt entry, before any of
+    /// its run is emitted.
+    pub fn runs(&self) -> RunIter<'_> {
+        let limit = max_addressable_tiles(&self.header);
+        RunIter {
+            archive: self,
+            entry: 0,
+            next_id: 0,
+            remaining: 0,
+            range: 0..0,
+            limit,
+            budget: limit,
+            done: false,
+        }
+    }
+
     /// The archive's expanded tile-id range, `None` when it holds no tiles.
     ///
     /// Derived from the directory alone — no tile body is read — which is
@@ -580,8 +638,11 @@ impl ArchiveIndex {
         // the same reason and with the same wording (#417/#510): without it,
         // one hostile `run_length` came back as a plausible multi-billion-id
         // range, and the merge reported that as an *overlap* — blaming an
-        // innocent archive for a corrupt one's directory.
-        let limit = max_expanded_entries(&self.header);
+        // innocent archive for a corrupt one's directory. Nothing is
+        // expanded here, so the budget is the archive's address space, not
+        // the per-tile expansion cap: a valid planet z14 shard with ocean
+        // fill addresses more than 2^26 tiles.
+        let limit = max_addressable_tiles(&self.header);
         let mut budget = limit;
         let mut range: Option<(u64, u64)> = None;
         for e in &self.entries {
@@ -737,6 +798,94 @@ impl Iterator for TileIter<'_> {
     }
 }
 
+/// [`ArchiveIndex::runs`]' iterator: directory entries as [`TileRun`]s,
+/// split at zoom boundaries, with the address-space budget enforced per
+/// entry.
+pub struct RunIter<'a> {
+    archive: &'a ArchiveIndex,
+    /// Index of the next directory entry to start.
+    entry: usize,
+    /// First id of the current entry's unemitted remainder.
+    next_id: u64,
+    /// Tiles of the current entry not yet emitted.
+    remaining: u64,
+    range: Range<usize>,
+    limit: u64,
+    budget: u64,
+    done: bool,
+}
+
+impl Iterator for RunIter<'_> {
+    type Item = Result<TileRun>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let r = self.step();
+        if !matches!(r, Some(Ok(_))) {
+            self.done = true;
+        }
+        r
+    }
+}
+
+impl RunIter<'_> {
+    fn step(&mut self) -> Option<Result<TileRun>> {
+        if self.remaining == 0 {
+            let e = self.archive.entries.get(self.entry)?;
+            self.entry += 1;
+            match self.archive.entry_range(e) {
+                Ok(r) => self.range = r,
+                Err(err) => return Some(Err(err)),
+            }
+            let run = u64::from(e.run_length.max(1));
+            let limit = self.limit;
+            match self.budget.checked_sub(run) {
+                Some(b) => self.budget = b,
+                None => {
+                    return Some(Err(ArchiveError::RunTooLong {
+                        tile_id: e.tile_id,
+                        run,
+                        limit,
+                    }
+                    .into()))
+                }
+            }
+            // A valid last id vouches for every id in between.
+            let Some(last) = e.tile_id.checked_add(run - 1) else {
+                return Some(Err(ArchiveError::TileIdOverflow.into()));
+            };
+            if let Err(err) = tile_id_to_zxy(last) {
+                return Some(Err(err));
+            }
+            self.next_id = e.tile_id;
+            self.remaining = run;
+        }
+        let id = self.next_id;
+        let (z, x, y) = match tile_id_to_zxy(id) {
+            Ok(zxy) => zxy,
+            Err(err) => return Some(Err(err)),
+        };
+        // `tile_address_space(z)` is the first id of z + 1; the run is cut
+        // there so every tile in a `TileRun` shares its zoom.
+        let len = self
+            .remaining
+            .min(tile_address_space(z) - id)
+            .min(u64::from(u32::MAX));
+        self.next_id += len;
+        self.remaining -= len;
+        Some(Ok(TileRun {
+            id,
+            len: u32::try_from(len).expect("clamped to u32::MAX above"),
+            z,
+            x,
+            y,
+            range: self.range.clone(),
+        }))
+    }
+}
+
 /// A k-way merge of several ascending tile streams — typically one
 /// [`ArchiveIndex::tiles`] per input archive.
 ///
@@ -753,9 +902,9 @@ impl Iterator for TileIter<'_> {
 ///
 /// An `Err` from a source is handed out with that source's index, after every
 /// tile already popped, and ends the merge.
-pub(crate) struct MergedTiles<I> {
+pub(crate) struct MergedTiles<I, T = TileRef> {
     iters: Vec<I>,
-    heads: Vec<Option<TileRef>>,
+    heads: Vec<Option<T>>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     /// An error a source returned while being advanced, handed out on the
     /// call after the tile popped alongside it.
@@ -764,7 +913,7 @@ pub(crate) struct MergedTiles<I> {
     done: bool,
 }
 
-impl<I: Iterator<Item = Result<TileRef>>> MergedTiles<I> {
+impl<T: FirstTileId, I: Iterator<Item = Result<T>>> MergedTiles<I, T> {
     pub(crate) fn new(iters: Vec<I>) -> Self {
         let n = iters.len();
         MergedTiles {
@@ -782,7 +931,7 @@ impl<I: Iterator<Item = Result<TileRef>>> MergedTiles<I> {
     fn advance(&mut self, i: usize) -> std::result::Result<(), Error> {
         match self.iters[i].next() {
             Some(Ok(t)) => {
-                self.heap.push(Reverse((t.id, i)));
+                self.heap.push(Reverse((t.first_tile_id(), i)));
                 self.heads[i] = Some(t);
                 Ok(())
             }
@@ -792,8 +941,8 @@ impl<I: Iterator<Item = Result<TileRef>>> MergedTiles<I> {
     }
 }
 
-impl<I: Iterator<Item = Result<TileRef>>> Iterator for MergedTiles<I> {
-    type Item = (usize, Result<TileRef>);
+impl<T: FirstTileId, I: Iterator<Item = Result<T>>> Iterator for MergedTiles<I, T> {
+    type Item = (usize, Result<T>);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
