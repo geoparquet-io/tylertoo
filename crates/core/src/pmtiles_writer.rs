@@ -563,9 +563,9 @@ pub const MAX_EXPANDED_TILE_ENTRIES: u64 = 1 << 26;
 pub const MAX_LEAF_DIRECTORIES: usize = 16384;
 
 /// Number of tile ids addressable at or above `max_zoom`'s pyramid: the sum
-/// of `4^z` for `z` in `0..=max_zoom`, saturating at
-/// [`MAX_EXPANDED_TILE_ENTRIES`].
-fn tile_address_space(max_zoom: u8) -> u64 {
+/// of `4^z` for `z` in `0..=max_zoom` (saturating at `u64::MAX`), which is
+/// also the first tile id of zoom `max_zoom + 1`.
+pub(crate) fn tile_address_space(max_zoom: u8) -> u64 {
     (0..=max_zoom.min(MAX_TILE_ID_ZOOM))
         .try_fold(0u64, |acc, z| acc.checked_add(1u64 << (2 * u32::from(z))))
         .unwrap_or(u64::MAX)
@@ -585,6 +585,24 @@ fn tile_address_space(max_zoom: u8) -> u64 {
 /// `max_zoom` says.
 pub fn max_expanded_entries(header: &Header) -> u64 {
     tile_address_space(header.max_zoom).min(MAX_EXPANDED_TILE_ENTRIES)
+}
+
+/// How many tiles `header`'s archive can address at all: its zoom range's
+/// whole address space, with no [`MAX_EXPANDED_TILE_ENTRIES`] cap.
+///
+/// The budget for a walk that keeps runs as runs (one directory entry costs
+/// O(1) however many tiles it covers), such as [`ArchiveIndex::tile_id_range`]
+/// and [`ArchiveIndex::runs`]. Disjoint runs inside the archive's zoom range
+/// cannot sum past it, so a run total beyond it is a corrupt or hostile
+/// directory. A walk that expands runs per tile spends
+/// [`max_expanded_entries`] instead: a legitimate land/ocean archive at z14
+/// addresses hundreds of millions of tiles, past that cap but well inside
+/// this one.
+///
+/// [`ArchiveIndex::tile_id_range`]: crate::archive_index::ArchiveIndex::tile_id_range
+/// [`ArchiveIndex::runs`]: crate::archive_index::ArchiveIndex::runs
+pub fn max_addressable_tiles(header: &Header) -> u64 {
+    tile_address_space(header.max_zoom)
 }
 
 /// Convert a PMTiles `TileID` back to tile coordinates (z, x, y).
@@ -1496,6 +1514,11 @@ struct StreamingDirEntry {
     tile_id: u64,
     offset: u64,
     length: u32,
+    /// Consecutive tile ids from `tile_id` sharing this body. Adds that
+    /// continue the previous entry's run with the same body extend it rather
+    /// than push, so a long run of identical (ocean) tiles costs one entry
+    /// here, not one per tile. Never 0.
+    run_length: u32,
 }
 
 /// Statistics about streaming write operations.
@@ -2109,7 +2132,11 @@ impl StreamingPmtilesWriter {
     /// O(unique-offsets) clustered predicate entirely.
     #[inline]
     fn note_add(&mut self, id: u64) {
-        let Some(last_id) = self.entries.last().map(|e| e.tile_id) else {
+        let Some(last_id) = self
+            .entries
+            .last()
+            .map(|e| e.tile_id + u64::from(e.run_length) - 1)
+        else {
             return;
         };
         if id > last_id {
@@ -2422,16 +2449,53 @@ impl StreamingPmtilesWriter {
         raw_len: usize,
         feature_count: usize,
     ) -> std::io::Result<()> {
+        self.add_run_precompressed(tile, 1, hash, compressed, raw_len, feature_count)
+    }
+
+    /// [`Self::add_tile_precompressed`] for `run` consecutive tile ids
+    /// starting at `tile`, all carrying the same body: the result is
+    /// identical, byte for byte, to `run` single adds, but costs one body
+    /// lookup and one directory entry instead of `run` of each. This is how
+    /// `merge` copies an input's run-length-encoded ocean fill without
+    /// expanding it per tile.
+    ///
+    /// `raw_len` and `feature_count` are per tile, as for a single add.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_tile_precompressed`], and an `InvalidInput` error if
+    /// `run` is 0 or the run would leave `tile`'s zoom level.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the spool file is used only after the finalized check
+    /// has confirmed it is present.
+    pub fn add_run_precompressed(
+        &mut self,
+        tile: crate::tile::TileCoord,
+        run: u32,
+        hash: u64,
+        compressed: &[u8],
+        raw_len: usize,
+        feature_count: usize,
+    ) -> std::io::Result<()> {
         let crate::tile::TileCoord { z, x, y } = tile;
         let id = checked_tile_id(z, x, y)?;
+        if run == 0 || id + u64::from(run) > tile_address_space(z) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a run of {run} tiles from z{z} tile id {id} must be non-empty and stay within z{z}"),
+            ));
+        }
         self.note_add(id);
 
         if self.temp_file.is_none() {
             return Err(std::io::Error::other("Writer already finalized"));
         }
 
-        self.stats.total_tiles += 1;
-        self.total_features += feature_count as u64;
+        let n = u64::from(run);
+        self.stats.total_tiles += n;
+        self.total_features += feature_count as u64 * n;
 
         // Track zoom range
         self.min_zoom = self.min_zoom.min(z);
@@ -2441,12 +2505,8 @@ impl StreamingPmtilesWriter {
         // hit writes nothing, so it leaves any checkpointed archive intact;
         // only an append can clobber the tail, and only that path invalidates.
         if let Some((offset, length)) = self.find_stored(hash, compressed)? {
-            self.entries.push(StreamingDirEntry {
-                tile_id: id,
-                offset,
-                length,
-            });
-            self.stats.bytes_saved_dedup += raw_len as u64;
+            self.push_entry(id, offset, length, run);
+            self.stats.bytes_saved_dedup += raw_len as u64 * n;
             return Ok(());
         }
 
@@ -2470,18 +2530,41 @@ impl StreamingPmtilesWriter {
                 }
             }
         }
-        self.entries.push(StreamingDirEntry {
-            tile_id: id,
-            offset,
-            length: compressed_len,
-        });
+        self.push_entry(id, offset, compressed_len, run);
 
         self.current_offset += compressed_len as u64;
         self.stats.unique_tiles += 1;
         self.stats.bytes_written += compressed_len as u64;
+        // The rest of the run is what single adds would have deduplicated.
+        self.stats.bytes_saved_dedup += raw_len as u64 * (n - 1);
         self.request_writeback();
 
         Ok(())
+    }
+
+    /// Record `run` tiles from `tile_id` at `(offset, length)`, extending the
+    /// last entry when this continues its run with the same body. Extending
+    /// here and re-coalescing in [`Self::build_directory_entries`] produce
+    /// the same directory as one entry per tile: tile ids are unique, so the
+    /// sorted per-tile list is exactly the sorted runs expanded.
+    fn push_entry(&mut self, tile_id: u64, offset: u64, length: u32, run: u32) {
+        if let Some(last) = self.entries.last_mut() {
+            if last.offset == offset
+                && last.length == length
+                && last.tile_id + u64::from(last.run_length) == tile_id
+            {
+                if let Some(extended) = last.run_length.checked_add(run) {
+                    last.run_length = extended;
+                    return;
+                }
+            }
+        }
+        self.entries.push(StreamingDirEntry {
+            tile_id,
+            offset,
+            length,
+            run_length: run,
+        });
     }
 
     /// The stored body under `hash` whose bytes equal `compressed`, if any.
@@ -3059,8 +3142,10 @@ impl StreamingPmtilesWriter {
                 if last_entry.offset == entry.offset
                     && entry.tile_id == last_entry.tile_id + last_entry.run_length as u64
                 {
-                    last_entry.run_length += 1;
-                    continue;
+                    if let Some(extended) = last_entry.run_length.checked_add(entry.run_length) {
+                        last_entry.run_length = extended;
+                        continue;
+                    }
                 }
             }
 
@@ -3068,7 +3153,7 @@ impl StreamingPmtilesWriter {
                 tile_id: entry.tile_id,
                 offset: entry.offset,
                 length: entry.length,
-                run_length: 1,
+                run_length: entry.run_length,
             });
         }
 
@@ -5941,6 +6026,64 @@ mod tests {
             "a dedup back-reference into already-written bytes is legal in a clustered archive"
         );
         assert_eq!(header.clustered, verify_clustered(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn add_run_precompressed_matches_single_adds_byte_for_byte() {
+        use crate::tile::TileCoord;
+        let write = |path: &Path, runs: bool| {
+            let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+            w.set_layer_name("t");
+            // (first z3 x, y, run, body): a fresh body, a run of it, a run
+            // that dedups against an earlier body, and a lone tile between.
+            let plan: [(u32, u32, u32, &[u8]); 4] = [
+                (0, 0, 1, b"aa"),
+                (1, 0, 6, b"bb"),
+                (3, 1, 3, b"aa"),
+                (3, 2, 4, b"cc"),
+            ];
+            for (x, y, run, body) in plan {
+                let first = tile_id(3, x, y);
+                let hash = crate::dedup::TileHasher::hash(body);
+                if runs {
+                    let (z, x, y) = tile_id_to_zxy(first).unwrap();
+                    w.add_run_precompressed(TileCoord { z, x, y }, run, hash, body, 10, 2)
+                        .unwrap();
+                } else {
+                    for id in first..first + u64::from(run) {
+                        let (z, x, y) = tile_id_to_zxy(id).unwrap();
+                        w.add_tile_precompressed(TileCoord { z, x, y }, hash, body, 10, 2)
+                            .unwrap();
+                    }
+                }
+            }
+            let stats = w.finalize(path).unwrap();
+            (
+                stats.total_tiles,
+                stats.unique_tiles,
+                stats.bytes_saved_dedup,
+                stats.bytes_written,
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (one, many) = (
+            dir.path().join("one.pmtiles"),
+            dir.path().join("many.pmtiles"),
+        );
+        assert_eq!(write(&one, true), write(&many, false));
+        assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&many).unwrap());
+    }
+
+    #[test]
+    fn add_run_precompressed_refuses_a_run_leaving_its_zoom() {
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        let tile = crate::tile::TileCoord { z: 1, x: 1, y: 0 };
+        assert!(w.add_run_precompressed(tile, 0, 0, b"x", 1, 0).is_err());
+        // z1 holds ids 1..=4; tile id 4 is its last, so a run of 2 leaves it.
+        let (z, x, y) = tile_id_to_zxy(4).unwrap();
+        let last = crate::tile::TileCoord { z, x, y };
+        assert!(w.add_run_precompressed(last, 2, 0, b"x", 1, 0).is_err());
+        assert!(w.add_run_precompressed(last, 1, 0, b"x", 1, 0).is_ok());
     }
 
     /// #516: go-pmtiles' `verify` accepts a back-reference only to an
