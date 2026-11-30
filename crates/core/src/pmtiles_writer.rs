@@ -544,6 +544,11 @@ fn hilbert_d2xy(z: u8, d: u64) -> (u32, u32) {
 /// whichever is smaller.
 pub const MAX_EXPANDED_TILE_ENTRIES: u64 = 1 << 26;
 
+/// Bytes [`StreamingPmtilesWriter`]'s final packed assembly copies per step
+/// when it consumes the spool back to front: the most the spool and the
+/// output hold twice at any moment.
+const SPOOL_COPY_CHUNK: u64 = 64 << 20;
+
 /// Hard ceiling on how many leaf directories one walk may visit (#417).
 ///
 /// [`MAX_EXPANDED_TILE_ENTRIES`] bounds the entries a walk accumulates, but
@@ -1674,6 +1679,14 @@ pub struct StreamingPmtilesWriter {
     /// produce such a root in practice, and the fallback must still be
     /// covered.
     force_tail_root_overflow: bool,
+    /// Set by [`Self::finalize`] for its one assembly: the packed layout may
+    /// then consume the spool as it copies (see
+    /// [`Self::copy_spool_consuming`]), since nothing reads it afterwards.
+    /// A checkpoint leaves it `false`, because adds continue after one.
+    consume_spool: bool,
+    /// [`SPOOL_COPY_CHUNK`], smaller in tests so a small archive crosses
+    /// several chunks.
+    spool_copy_chunk: u64,
     /// The tail layout's background writeback ([`Writeback`]); `None` for
     /// the spooled layout and while stopped.
     writeback: Option<Writeback>,
@@ -1993,6 +2006,8 @@ impl StreamingPmtilesWriter {
             tail_fell_back: false,
             tail_dirty: true,
             force_tail_root_overflow: false,
+            consume_spool: false,
+            spool_copy_chunk: SPOOL_COPY_CHUNK,
             writeback: None,
             writeback_failed: None,
             writeback_unavailable: false,
@@ -2586,7 +2601,9 @@ impl StreamingPmtilesWriter {
     pub fn finalize(mut self, output_path: &Path) -> Result<StreamingWriteStats> {
         // Assemble the complete archive (byte-identical to the last checkpoint,
         // if any). This flushes the temp buffer in place but leaves the handle
-        // open so we can close it deterministically below.
+        // open so we can close it deterministically below. Nothing is added
+        // after this assembly, so a packed assembly may consume the spool.
+        self.consume_spool = true;
         let mode = self.write_archive(output_path)?;
 
         // Close the spool handles before touching the file by path.
@@ -2991,9 +3008,17 @@ impl StreamingPmtilesWriter {
 
         // Copy tile data from the spool. Under the tail layout the tile bytes
         // start after the reserved prefix rather than at byte 0.
+        let data_start = self.spool_data_start();
+        if self.consume_spool {
+            let output_file = writer
+                .into_inner()
+                .map_err(|e| WriteError::io("flush output", e.into_error()))?;
+            self.copy_spool_consuming(&output_file, data_start, tile_data_offset)?;
+            drop(output_file);
+            return self.publish_packed(&partial_path, output_path, tile_data_offset);
+        }
         let mut temp_reader =
             File::open(&self.temp_path).map_err(|e| WriteError::io("reopen temp file", e))?;
-        let data_start = self.spool_data_start();
         if data_start > 0 {
             temp_reader
                 .seek(SeekFrom::Start(data_start))
@@ -3007,11 +3032,20 @@ impl StreamingPmtilesWriter {
             .map_err(|e| WriteError::io("flush output", e))?;
         // Close the output handle before renaming so the bytes are fully on disk.
         drop(writer);
+        self.publish_packed(&partial_path, output_path, tile_data_offset)
+    }
 
+    /// Atomically rename an assembled packed archive over `output_path`.
+    fn publish_packed(
+        &mut self,
+        partial_path: &Path,
+        output_path: &Path,
+        tile_data_offset: u64,
+    ) -> Result<()> {
         // Atomically publish the assembled archive.
         #[cfg(test)]
         crate::atomic_output::observe_rename_target(output_path);
-        std::fs::rename(&partial_path, output_path).map_err(|e| {
+        std::fs::rename(partial_path, output_path).map_err(|e| {
             WriteError::io(
                 format!(
                     "publish archive {} over {}",
@@ -3024,6 +3058,55 @@ impl StreamingPmtilesWriter {
 
         self.stats.checkpoint_bytes_written += tile_data_offset + self.current_offset;
 
+        Ok(())
+    }
+
+    /// Copy the spool's tile data into `output` at `tile_data_offset`,
+    /// last chunk first, truncating the spool behind each chunk.
+    ///
+    /// A front-to-back copy holds the spool and the finished output on disk
+    /// at once, so a packed assembly (merge, the pyramid build) peaked at
+    /// inputs + spool + output, three times the archive. Copied back to
+    /// front, the output is written sparsely from its end (unwritten bytes
+    /// are holes on APFS, ext4, XFS and NTFS) and the spool shrinks as the
+    /// output grows, so the two together never hold more than the tile data
+    /// plus one [`SPOOL_COPY_CHUNK`]. The bytes written are the same, at the
+    /// same offsets, as the forward copy's. On a filesystem without sparse
+    /// files the result is still correct; only the saving is lost.
+    ///
+    /// Destroys the spool, so only [`Self::finalize`]'s assembly uses it: an
+    /// error here leaves no archive to salvage, as a failed forward copy
+    /// left none either.
+    fn copy_spool_consuming(
+        &mut self,
+        output: &File,
+        data_start: u64,
+        tile_data_offset: u64,
+    ) -> Result<()> {
+        let mut spool = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.temp_path)
+            .map_err(|e| WriteError::io("reopen temp file", e))?;
+        let mut out = output;
+        let chunk_len = self.spool_copy_chunk.min(self.current_offset).max(1);
+        let mut buf = vec![0u8; usize::try_from(chunk_len).unwrap_or(usize::MAX)];
+        let mut end = self.current_offset;
+        while end > 0 {
+            let start = end.saturating_sub(chunk_len);
+            let piece = &mut buf[..usize::try_from(end - start).expect("at most one chunk")];
+            spool
+                .seek(SeekFrom::Start(data_start + start))
+                .and_then(|_| spool.read_exact(piece))
+                .map_err(|e| WriteError::io("read temp file", e))?;
+            out.seek(SeekFrom::Start(tile_data_offset + start))
+                .and_then(|_| out.write_all(piece))
+                .map_err(|e| WriteError::io("copy tile data", e))?;
+            spool
+                .set_len(data_start + start)
+                .map_err(|e| WriteError::io("truncate temp file", e))?;
+            end = start;
+        }
         Ok(())
     }
 
@@ -5766,6 +5849,40 @@ mod tests {
 
         let _ = fs::remove_file(&ckpt_path);
         let _ = fs::remove_file(&final_path);
+    }
+
+    /// `finalize`'s packed assembly consumes the spool back to front, in
+    /// chunks, writing the output sparsely from its end. The archive must be
+    /// byte-identical to the forward copy a checkpoint makes of the same
+    /// state, and the spool must be empty afterwards. A 7-byte chunk makes
+    /// a small archive cross many chunk boundaries, including a partial
+    /// first chunk.
+    #[test]
+    fn finalize_consuming_the_spool_matches_the_forward_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("test");
+        w.set_bounds(&TileBounds::new(-180.0, -85.0, 180.0, 85.0));
+        w.spool_copy_chunk = 7;
+        for (i, x) in (0..16u32).enumerate() {
+            let body: Vec<u8> = (0..(5 + i % 4) as u8).map(|b| b ^ i as u8).collect();
+            w.add_tile(4, x, 3, &body).unwrap();
+        }
+        // A dedup hit, so the directory carries a back-reference too.
+        w.add_tile(4, 0, 4, &[0, 1, 2, 3, 4]).unwrap();
+        assert!(w.current_offset > 3 * 7 && w.current_offset % 7 != 0);
+
+        let forward = dir.path().join("forward.pmtiles");
+        w.checkpoint(&forward).unwrap();
+        let spool = w.temp_path.clone();
+        let consumed = dir.path().join("consumed.pmtiles");
+        w.finalize(&consumed).unwrap();
+
+        assert_eq!(fs::read(&forward).unwrap(), fs::read(&consumed).unwrap());
+        assert!(
+            fs::metadata(&spool).map_or(true, |m| m.len() == 0),
+            "the spool is consumed (or removed) by finalize"
+        );
     }
 
     #[test]
