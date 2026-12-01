@@ -255,6 +255,11 @@ Keep columns required by filtering, ranking, ordering, or identifiers.
 At conversion time, excluded properties can avoid decoding work; at export
 time, the overview still contains them.
 
+[`--string-property`](cli.md#option-string-property) writes a property as text in every tile. Use it for
+integer ids past 2^53, such as quadbin or S2 cells: JavaScript clients read
+tile numbers as doubles and round them. The overview keeps the number, so
+sorting, filtering and clustering still read it.
+
 ## Output layout
 
 For reusable overviews, [`--row-group-size`](cli.md#option-row-group-size) sets the row-group cap.

@@ -727,6 +727,19 @@ pub struct ExportOptions {
     #[cfg_attr(feature = "cli", arg(long, value_name = "COLUMN"))]
     #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id", long_help = None))]
     pub feature_id: Option<String>,
+    /// Properties written as text in every tile (tippecanoe's
+    /// `-T NAME:string`). For 64-bit ids such as quadbin or S2 cells:
+    /// JavaScript clients read MVT numbers as doubles, which round integers
+    /// past 2^53. Decided per column, so the type is the same in every
+    /// tile, level and input partition; the overview keeps the number for
+    /// sorting, filtering and clustering.
+    #[serde(
+        serialize_with = "super::properties::serialize_names",
+        deserialize_with = "super::properties::deserialize_names"
+    )]
+    #[cfg_attr(feature = "cli", arg(long = "string-property", action = clap::ArgAction::Append, value_name = "NAME"))]
+    #[cfg_attr(feature = "cli", arg(help = "Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53", long_help = None))]
+    pub string_properties: Vec<String>,
     /// Directory for the export's member spill file (#427) -- the on-disk
     /// backing the partitioning single-read pass 2 (#235) falls back to when
     /// the buffered members would not fit the memory budget. Same name and
@@ -831,6 +844,7 @@ with_setters!(ExportOptions {
     with_tile_range => tile_range: Option<crate::shard::TileRange>,
     with_zoom_ceiling => zoom_ceiling: Option<u8>,
     with_feature_id => feature_id: Option<String>,
+    with_string_properties => string_properties: Vec<String>,
     with_spill_dir => spill_dir: Option<PathBuf>,
     with_profile => profile: MemoryProfile,
     with_workers => workers: Option<usize>,
@@ -864,6 +878,7 @@ impl Default for ExportOptions {
             tile_range: None,
             zoom_ceiling: None,
             feature_id: None,
+            string_properties: Vec::new(),
             spill_dir: None,
             profile: MemoryProfile::Auto,
             workers: None,
@@ -1441,6 +1456,14 @@ pub enum ExportError {
     #[non_exhaustive]
     UnknownProperty { name: String, available: String },
 
+    /// `--string-property` names no property the export publishes (#942).
+    #[error(
+        "--string-property {name:?} is not a property this export writes \
+         (exported: {available})"
+    )]
+    #[non_exhaustive]
+    UnknownStringProperty { name: String, available: String },
+
     /// `--include-property` names a column the file has but the export
     /// cannot encode (#434): a binary column, or another Arrow type with
     /// neither an MVT scalar nor a JSON rendering. Distinguished from
@@ -1594,6 +1617,7 @@ impl crate::error::Classify for ExportError {
                 ErrorKind::Usage
             }
             ExportError::UnknownProperty { .. }
+            | ExportError::UnknownStringProperty { .. }
             | ExportError::UnsupportedProperty { .. }
             | ExportError::CoveringProperty { .. }
             | ExportError::PropertyRequiredByKnob { .. }

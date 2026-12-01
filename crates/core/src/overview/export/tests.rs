@@ -11844,3 +11844,81 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
 fn stage_logs_keep_the_export_target() {
     assert_eq!(LOG_TARGET, "tylertoo_core::overview::export");
 }
+
+/// #942: `--string-property` writes a 64-bit id as its exact decimal text,
+/// in every row, and advertises the field as `String`. JS clients read MVT
+/// integers as doubles, so an id above 2^53 would otherwise round.
+#[test]
+fn string_property_writes_wide_integers_as_exact_text() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("cell", DataType::UInt64, true),
+        Field::new("rank", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let big = 5_256_304_690_232_033_279_i64;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(big), None])) as ArrayRef,
+            Arc::new(arrow_array::UInt64Array::from(vec![
+                Some(u64::MAX),
+                Some(7),
+            ])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(&schema, 3, &["geoid".to_string(), "cell".to_string()])
+        .unwrap();
+    let mut attrs = AttrColumns::new(&schema, 3, &published, None)
+        .extract(&batch)
+        .unwrap();
+    let pairs = |p: &SharedProps| -> Vec<(String, PropertyValue)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        pairs(&attrs.props(0)),
+        vec![
+            ("geoid".to_string(), PropertyValue::String(big.to_string())),
+            (
+                "cell".to_string(),
+                PropertyValue::String(u64::MAX.to_string())
+            ),
+            ("rank".to_string(), PropertyValue::Int(1)),
+        ]
+    );
+    // A null stays absent, as for any other column.
+    assert_eq!(
+        pairs(&attrs.props(1)),
+        vec![
+            ("cell".to_string(), PropertyValue::String("7".into())),
+            ("rank".to_string(), PropertyValue::Int(2)),
+        ]
+    );
+    let fields = field_metadata(&schema, Some(3), &published);
+    assert_eq!(fields.get("geoid").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("cell").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("rank").map(String::as_str), Some("Number"));
+}
+
+/// #942: `--string-property` names published properties; a name the export
+/// does not publish is a typo and fails before any tile is written.
+#[test]
+fn string_property_rejects_unknown_column() {
+    let schema = Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]);
+    let err = PublishedNames::identity()
+        .with_string_properties(&schema, 1, &["goeid".to_string()])
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExportError::UnknownStringProperty { name, .. } if name == "goeid"),
+        "{err:?}"
+    );
+}

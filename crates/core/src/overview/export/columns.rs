@@ -277,6 +277,13 @@ pub(super) struct PublishedNames {
     /// §13.2). Decided from the footer alone, so every build (sharded or
     /// not, at any thread count) withholds it from the same tiles.
     pub(super) canonical: Option<(usize, Box<PublishedNames>)>,
+    /// Schema field names written as text (`--string-property`, #942).
+    /// Decided once per export from the schema, so a column has the same
+    /// type in every tile, level, input partition and shard.
+    pub(super) stringified: HashSet<String>,
+    /// Columns already warned about for holding integers past 2^53, shared
+    /// by every view and batch of one export so each warns once.
+    pub(super) wide_warned: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl PublishedNames {
@@ -310,6 +317,8 @@ impl PublishedNames {
             geometry: None,
             properties: None,
             canonical: None,
+            stringified: HashSet::new(),
+            wide_warned: Arc::default(),
         }
     }
 
@@ -360,6 +369,8 @@ impl PublishedNames {
             geometry: descriptor.geometry_name().map(str::to_owned),
             properties: Some(descriptor.properties().iter().copied().collect()),
             canonical: None,
+            stringified: HashSet::new(),
+            wide_warned: Arc::default(),
         };
         names
     }
@@ -553,6 +564,42 @@ impl PublishedNames {
         Ok(self)
     }
 
+    /// Write the properties `names` (published names, as `--include-property`
+    /// takes them) as text (#942). Every name must be a property this
+    /// export publishes; a column that already reaches the tile as text
+    /// (strings, temporals, JSON-encoded nested values) is accepted and
+    /// unchanged.
+    pub(super) fn with_string_properties(
+        mut self,
+        schema: &Schema,
+        geom_idx: usize,
+        names: &[String],
+    ) -> Result<Self, ExportError> {
+        if names.is_empty() {
+            return Ok(self);
+        }
+        let exported = property_columns(schema, geom_idx, &self);
+        for name in names {
+            let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) else {
+                return Err(ExportError::UnknownStringProperty {
+                    name: name.clone(),
+                    available: exported
+                        .iter()
+                        .map(|(_, n)| format!("{n:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            };
+            self.stringified.insert(schema.field(*idx).name().clone());
+        }
+        Ok(self)
+    }
+
+    /// Whether a schema column is written as text (#942).
+    pub(super) fn is_stringified(&self, schema_name: &str) -> bool {
+        self.stringified.contains(schema_name)
+    }
+
     /// Whether a schema column is withheld from the tiles entirely.
     pub(super) fn is_suppressed(&self, schema_name: &str) -> bool {
         self.suppressed.contains(schema_name)
@@ -658,7 +705,25 @@ pub(super) struct AttrColumns<'a> {
     /// The overview's `input_row` column (#768), absent from overviews
     /// written before it.
     pub(super) input_row: Option<usize>,
+    /// Per entry of `props`: how the column is written (#942).
+    text: Vec<TextMode>,
+    wide_warned: Arc<std::sync::Mutex<HashSet<String>>>,
 }
+
+/// How [`AttrColumns`] hands a property column to the row writer (#942).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMode {
+    /// As read.
+    AsIs,
+    /// Cast to text (`--string-property` on a numeric or boolean column).
+    Cast,
+    /// As read, but a 64-bit integer column, checked for values a
+    /// JavaScript client cannot hold exactly.
+    WatchWide,
+}
+
+/// Largest integer magnitude a JavaScript number (an IEEE double) holds exactly.
+const MAX_SAFE_JS_INTEGER: u64 = 1 << 53;
 
 impl<'a> AttrColumns<'a> {
     pub(super) fn new(
@@ -671,6 +736,25 @@ impl<'a> AttrColumns<'a> {
             .into_iter()
             .map(|(idx, name)| (idx, Arc::<str>::from(name)))
             .collect();
+        let text = props
+            .iter()
+            .map(|(idx, _)| {
+                let field = schema.field(*idx);
+                let dt = match field.data_type() {
+                    DataType::Dictionary(_, value) => value.as_ref(),
+                    dt => dt,
+                };
+                let already_text =
+                    is_string_type(dt) || is_temporal_scalar(dt) || is_json_encoded(dt);
+                if published.is_stringified(field.name()) && !already_text {
+                    TextMode::Cast
+                } else if matches!(dt, DataType::Int64 | DataType::UInt64) {
+                    TextMode::WatchWide
+                } else {
+                    TextMode::AsIs
+                }
+            })
+            .collect();
         let names: PropertyNames = props
             .iter()
             .map(|(_, n)| n.clone())
@@ -681,6 +765,38 @@ impl<'a> AttrColumns<'a> {
             names,
             feature_id,
             input_row: input_row_column(schema),
+            text,
+            wide_warned: published.wide_warned.clone(),
+        }
+    }
+
+    /// Column `idx` as the row writer should see it: cast to text when it
+    /// is a `--string-property` (#942). A 64-bit integer column left as a
+    /// number is checked once per batch, and the first one holding a value
+    /// past 2^53 is reported (once per column per export).
+    fn column(&self, batch: &RecordBatch, k: usize) -> Result<arrow_array::ArrayRef, ExportError> {
+        let (idx, name) = &self.props[k];
+        let col = batch.column(*idx);
+        match self.text[k] {
+            TextMode::AsIs => Ok(col.clone()),
+            TextMode::Cast => Ok(arrow_cast::cast(col.as_ref(), &DataType::Utf8)?),
+            TextMode::WatchWide => {
+                if exceeds_js_safe_integer(col.as_ref())
+                    && self
+                        .wide_warned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(name.to_string())
+                {
+                    log::warn!(target: LOG_TARGET,
+                        "[export] property {name:?} holds integers above 2^53; JavaScript \
+                         clients such as MapLibre GL JS read MVT numbers as doubles and \
+                         round them, so an id becomes a different id. Pass \
+                         --string-property {name} to write it as exact text"
+                    );
+                }
+                Ok(col.clone())
+            }
         }
     }
 
@@ -694,12 +810,12 @@ impl<'a> AttrColumns<'a> {
     pub(super) fn extract(&self, batch: &RecordBatch) -> Result<BatchAttributes<'a>, ExportError> {
         Ok(BatchAttributes {
             names: self.names.iter().cloned().collect::<Vec<_>>().into(),
-            rows: packed_props::arrow::extract(
-                self.props
-                    .iter()
-                    .map(|(idx, _)| batch.column(*idx).as_ref()),
-                batch.num_rows(),
-            )?,
+            rows: {
+                let cols = (0..self.props.len())
+                    .map(|k| self.column(batch, k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                packed_props::arrow::extract(cols.iter().map(AsRef::as_ref), batch.num_rows())?
+            },
             ids: self.feature_id.map(|fid| {
                 let ids = feature_id_values(batch.column(fid.idx))
                     .map(|v| v.into_iter().map(Result::ok).collect())
@@ -713,6 +829,21 @@ impl<'a> AttrColumns<'a> {
             read: vec![false; batch.num_rows()],
         })
     }
+}
+
+/// Whether a 64-bit integer column holds a value whose magnitude is past
+/// 2^53, which a JavaScript number cannot represent exactly.
+fn exceeds_js_safe_integer(col: &dyn arrow_array::Array) -> bool {
+    use arrow_array::types::{Int64Type, UInt64Type};
+    if let Some(a) = col.as_primitive_opt::<Int64Type>() {
+        let lo = arrow_arith::aggregate::min(a).unwrap_or(0);
+        let hi = arrow_arith::aggregate::max(a).unwrap_or(0);
+        return lo.unsigned_abs() > MAX_SAFE_JS_INTEGER || hi.unsigned_abs() > MAX_SAFE_JS_INTEGER;
+    }
+    if let Some(a) = col.as_primitive_opt::<UInt64Type>() {
+        return arrow_arith::aggregate::max(a).unwrap_or(0) > MAX_SAFE_JS_INTEGER;
+    }
+    false
 }
 
 /// One batch's extracted [`AttrColumns`].
@@ -924,8 +1055,15 @@ pub(super) fn field_metadata(
     let geom_idx = geom_idx.unwrap_or(usize::MAX);
     candidate_columns(schema, geom_idx, published)
         .filter_map(|(_, f)| {
-            field_type_name(f.data_type())
-                .map(|ty| (published.publish(f.name()).to_string(), ty.to_string()))
+            field_type_name(f.data_type()).map(|ty| {
+                // #942: a `--string-property` reaches every tile as text.
+                let ty = if published.is_stringified(f.name()) {
+                    "String"
+                } else {
+                    ty
+                };
+                (published.publish(f.name()).to_string(), ty.to_string())
+            })
         })
         .collect()
 }

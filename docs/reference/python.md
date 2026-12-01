@@ -231,6 +231,7 @@ export_pmtiles(
     zoom_ceiling: int | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
+    string_properties: Sequence[str] | None = None,
 ) -> ExportReport
 ```
 
@@ -334,6 +335,7 @@ pyramid(
     memory_limit: int | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
+    string_properties: Sequence[str] | None = None,
 ) -> PyramidReport
 ```
 
@@ -651,6 +653,7 @@ convert(
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
+    string_properties: Sequence[str] | None = None,
 ) -> ConvertReport | LayeredConvertReport
 ```
 

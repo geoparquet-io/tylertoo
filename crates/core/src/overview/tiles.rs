@@ -521,6 +521,7 @@ impl TilesOptions {
             ),
             ("--feature-order", e.feature_order != defaults.feature_order),
             ("--feature-id", e.feature_id.is_some()),
+            ("--string-property", !e.string_properties.is_empty()),
             ("--keep-overview", self.keep_overview.is_some()),
             ("--tile-range", e.tile_range.is_some()),
         ]
