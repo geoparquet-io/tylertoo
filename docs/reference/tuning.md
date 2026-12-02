@@ -171,6 +171,13 @@ Use [`--spill-dir`](cli.md#option-spill-dir) or `TMPDIR` on real local disk with
 A tmpfs `/tmp` counts against the memory limit. A slow network volume makes
 staging, intermediate writes, and spill reads slow.
 
+[`--remote-staging`](cli.md#option-remote-staging) picks how remote input reaches that disk. `full`
+stages everything before the build starts, so it reads the network once.
+`rolling` stages a few whole input files ahead of each read, then frees them.
+It needs far less disk but fetches some columns twice, and it saves nothing on
+a single input file. `auto` uses `rolling` for a `--shard coarse` job, or when
+`full` would not fit on the disk. The output is identical in every mode.
+
 ### When the memory check refuses a build
 
 Read the estimate in the preflight message. Reduce the selected input with a

@@ -1773,6 +1773,39 @@ impl core::marker::Unpin for tylertoo_core::ReaderError
 impl core::marker::UnsafeUnpin for tylertoo_core::ReaderError
 impl !core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ReaderError
 impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ReaderError
+#[non_exhaustive] pub enum tylertoo_core::RemoteStaging
+pub tylertoo_core::RemoteStaging::Auto
+pub tylertoo_core::RemoteStaging::Full
+pub tylertoo_core::RemoteStaging::Rolling
+impl tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::as_str(self) -> &'static str
+impl core::clone::Clone for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::clone(&self) -> tylertoo_core::RemoteStaging
+impl core::cmp::Eq for tylertoo_core::RemoteStaging
+impl core::cmp::PartialEq for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::eq(&self, &tylertoo_core::RemoteStaging) -> bool
+impl core::default::Default for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::default() -> tylertoo_core::RemoteStaging
+impl core::fmt::Debug for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for tylertoo_core::RemoteStaging
+impl core::marker::StructuralPartialEq for tylertoo_core::RemoteStaging
+impl core::str::traits::FromStr for tylertoo_core::RemoteStaging
+pub type tylertoo_core::RemoteStaging::Err = alloc::string::String
+pub fn tylertoo_core::RemoteStaging::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::RemoteStaging
+pub fn tylertoo_core::RemoteStaging::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for tylertoo_core::RemoteStaging
+impl core::marker::Send for tylertoo_core::RemoteStaging
+impl core::marker::Sync for tylertoo_core::RemoteStaging
+impl core::marker::Unpin for tylertoo_core::RemoteStaging
+impl core::marker::UnsafeUnpin for tylertoo_core::RemoteStaging
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::RemoteStaging
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::RemoteStaging
 #[non_exhaustive] pub enum tylertoo_core::Representation
 pub tylertoo_core::Representation::Geometry
 pub tylertoo_core::Representation::Point
@@ -2463,6 +2496,7 @@ pub tylertoo_core::ConvertOptions::profile: tylertoo_core::MemoryProfile
 pub tylertoo_core::ConvertOptions::properties: tylertoo_core::PropertySelection
 pub tylertoo_core::ConvertOptions::read_batch_size: usize
 pub tylertoo_core::ConvertOptions::read_workers: usize
+pub tylertoo_core::ConvertOptions::remote_staging: tylertoo_core::RemoteStaging
 pub tylertoo_core::ConvertOptions::representation: alloc::vec::Vec<tylertoo_core::RepresentationBand>
 pub tylertoo_core::ConvertOptions::row_group_size_policy: tylertoo_core::RowGroupSizePolicy
 pub tylertoo_core::ConvertOptions::save_plan: core::option::Option<std::path::PathBuf>
@@ -2508,6 +2542,7 @@ pub fn tylertoo_core::ConvertOptions::with_profile(self, tylertoo_core::MemoryPr
 pub fn tylertoo_core::ConvertOptions::with_properties(self, tylertoo_core::PropertySelection) -> Self
 pub fn tylertoo_core::ConvertOptions::with_read_batch_size(self, usize) -> Self
 pub fn tylertoo_core::ConvertOptions::with_read_workers(self, usize) -> Self
+pub fn tylertoo_core::ConvertOptions::with_remote_staging(self, tylertoo_core::RemoteStaging) -> Self
 pub fn tylertoo_core::ConvertOptions::with_representation(self, alloc::vec::Vec<tylertoo_core::RepresentationBand>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_row_group_size_policy(self, tylertoo_core::RowGroupSizePolicy) -> Self
 pub fn tylertoo_core::ConvertOptions::with_save_plan(self, core::option::Option<std::path::PathBuf>) -> Self

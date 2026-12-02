@@ -160,7 +160,8 @@ pub(crate) mod wkb_column;
 pub use overview::convert::{
     convert_to_overviews, write_convert_plan, ClassRanking, ClassRankingError, ConvertError,
     ConvertOptions, ConvertReport, GeneralizationOverrides, InvalidOption, LevelPlan, LevelReport,
-    OutOfRangeExemplar, PlanLevelReport, PlanReport, RepresentationBand, SkippedLevelReport,
+    OutOfRangeExemplar, PlanLevelReport, PlanReport, RemoteStaging, RepresentationBand,
+    SkippedLevelReport,
 };
 pub use overview::{
     assign::{AssignConfig, BudgetKinds, DensityBudgetConfig, FeatureKind, SortDirection},

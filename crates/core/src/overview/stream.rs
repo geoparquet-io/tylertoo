@@ -294,6 +294,14 @@ fn stage_input_pass0(
     if !source.is_remote() {
         return None;
     }
+    // Rolling staging stages each read's windows as it goes
+    // (`read::read_in_order`), never the whole input up front.
+    if source.rolling_stage_window().is_some() {
+        if let Err(e) = reserve_rolling_stage(source, selected_row_groups, None, budget, profile) {
+            log::debug!("[convert] rolling staging could not be priced ({e})");
+        }
+        return None;
+    }
     let t_stage = Instant::now();
     let staged = source.staging_plan(selected_row_groups).and_then(|plan| {
         let report = stage_granted(source, &plan, budget, profile)?;
@@ -349,6 +357,25 @@ pub(super) fn stage_granted(
     report
 }
 
+/// Under rolling staging, charge `budget` for the requests its windows keep
+/// in flight, before anything else is granted: windows stage while the reads
+/// decode and compute, so those are sized against what this leaves. The
+/// charge stays for the run ([`MemoryBudget::staging_bytes`] is what each
+/// window stages within). Nothing for a source that does not roll.
+pub(super) fn reserve_rolling_stage(
+    source: &ConvertSource,
+    row_groups: Option<&RowGroupSelection>,
+    projection: Option<&[usize]>,
+    budget: &mut MemoryBudget,
+    profile: super::level::MemoryProfile,
+) -> Result<(), crate::input::InputError> {
+    if source.rolling_stage_window().is_some() {
+        let plan = source.staging_plan_for(row_groups, projection)?;
+        let _held = budget.stage_requests(profile, plan.largest_request());
+    }
+    Ok(())
+}
+
 /// Before a read of `plan` opens: stage the chunks it will touch of a
 /// remote source, concurrently, which the read would otherwise fetch one at
 /// a time (#788: 52 serial requests for moldova's covering). Granted from a
@@ -361,7 +388,8 @@ pub(super) fn stage_for_read(
     profile: super::level::MemoryProfile,
     what: &str,
 ) {
-    if !source.is_remote() {
+    // Under rolling staging the read stages its own windows.
+    if !source.is_remote() || source.rolling_stage_window().is_some() {
         return;
     }
     let staged = source
@@ -2949,6 +2977,7 @@ impl Preflight {
             self.options.read_batch_size,
             tylertoo_io::byte_array_limit(),
         )?;
+        super::convert::prepare_staging(source, Some(&read), &self.options);
         self.row_groups_read = read.total_selected();
         self.selected_row_groups = Some(read);
         Ok(())
@@ -3172,6 +3201,7 @@ fn preflight_with_memory_limit(
     // #267: nudge toward --bbox / download-first for a large whole-file remote
     // convert (quiet for local inputs and effective bbox extracts).
     super::convert::warn_full_file_remote(source, row_groups_read, row_groups_total, diagnostics);
+    super::convert::prepare_staging(source, selected_row_groups.as_ref(), options);
     if let Some(message) = super::disk::DiskFootprint::conversion(
         source,
         selected_row_groups.as_ref(),

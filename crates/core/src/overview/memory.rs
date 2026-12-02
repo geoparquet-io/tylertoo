@@ -561,6 +561,10 @@ impl MemoryBudget {
         };
         self.fit(profile, MemoryPhase::Stage, price, want, 1)
     }
+    /// Bytes granted to remote staging and not released.
+    pub(super) fn staging_bytes(&self) -> u64 {
+        self.granted[MemoryPhase::Stage as usize]
+    }
     /// Row groups the writer may encode at once (#296, #545), per
     /// [`fit`](Self::fit): the pool's threads wanted, [`ENCODE_FLOOR`]
     /// (#545's measured floor, main's `bounded` cap) at the floor, priced at

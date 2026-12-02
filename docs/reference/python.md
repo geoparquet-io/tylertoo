@@ -80,6 +80,7 @@ overview(
     in_flight_batches: int = 0,
     read_workers: int = 0,
     spill_dir: str | os.PathLike[str] | None = None,
+    remote_staging: Literal['auto', 'full', 'rolling'] = "auto",
     save_plan: str | os.PathLike[str] | None = None,
     plan: str | os.PathLike[str] | None = None,
 ) -> OverviewReport
@@ -168,6 +169,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `in_flight_batches`: [Concurrent batches](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
 * `read_workers`: [Reader threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
 * `spill_dir`: [Staging directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for remote input.
+* `remote_staging`: How remote input is [staged](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"full"`, `"rolling"` or `"auto"` (the default).
 * `save_plan`: Save the convert plan (pass 1 and the level assignment) here and continue converting.
 * `plan`: Reuse a saved convert plan, skipping pass 1. Its fingerprint must match this run's version, options and inputs.
 
@@ -656,6 +658,7 @@ convert(
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
+    remote_staging: Literal['auto', 'full', 'rolling'] = "auto",
 ) -> ConvertReport | LayeredConvertReport
 ```
 

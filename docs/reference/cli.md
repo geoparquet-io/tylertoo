@@ -523,6 +523,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-in-flight-batches"></a>`--in-flight-batches <N\|auto>` | `in_flight_batches` | Read batches in flight at once, or `auto` to size it to the cores. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |
 | <a id="option-read-workers"></a>`--read-workers <N\|auto>` | `read_workers` | Reader threads for both passes, or `auto` to size each pass to the core count, up to 4. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |
 | `--spill-dir <PATH>` | `spill_dir` | Directory for spill files: staged remote input, and on `tiles` the intermediate overview. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
+| <a id="option-remote-staging"></a>`--remote-staging <REMOTE_STAGING>` | `remote_staging` | How remote input is staged to local disk. `full` stages it all first, `rolling` stages it in windows that need less disk, and `auto` picks `rolling` for a sharded coarse job or when `full` would not fit. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. Possible values: `auto`, `full`, `rolling`. |
 | <a id="option-save-plan"></a>`--save-plan <PATH>` | `save_plan` | Save the convert plan to PATH and continue converting. Reuse it with `--plan`; sharded builds share one plan. |
 | <a id="option-plan"></a>`--plan <PATH>` | `plan` | Reuse a convert plan, skipping the first pass and level assignment. Its fingerprint must match this run's version, flags, and inputs. |
 
@@ -576,5 +577,6 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | `TYLERTOO_STAGING_CONCURRENCY` | Experimental, not stable API: maximum concurrent staging requests. |
 | `TYLERTOO_STAGING_MEM_BUDGET_BYTES` | Experimental, not stable API: staging memory budget in bytes. |
 | `TYLERTOO_STAGING_COALESCE_BYTES` | Experimental, not stable API: staging request coalescing window in bytes. |
+| `TYLERTOO_ROLLING_STAGE_WINDOW` | Experimental, not stable API: input bytes per rolling-staging window. |
 | `TYLERTOO_PROFILE_JSON` | Path for structured pipeline profiling output. |
 | `TYLERTOO_TILE_TRACE` | Path for the per-tile export trace. |

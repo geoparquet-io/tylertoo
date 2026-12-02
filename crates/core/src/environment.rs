@@ -9,6 +9,7 @@ pub const ENVIRONMENT: &[(&str, &str)] = &[
     (crate::input::CONCURRENCY_VAR, "Experimental, not stable API: maximum concurrent staging requests."),
     (crate::input::MEM_BUDGET_VAR, "Experimental, not stable API: staging memory budget in bytes."),
     (crate::input::COALESCE_VAR, "Experimental, not stable API: staging request coalescing window in bytes."),
+    (crate::overview::convert::ROLLING_WINDOW_ENV, "Experimental, not stable API: input bytes per rolling-staging window."),
     ("TYLERTOO_PROFILE_JSON", "Path for structured pipeline profiling output."),
     (crate::tile_trace::ENV, "Path for the per-tile export trace."),
 ];

@@ -212,8 +212,8 @@ impl TilesShard {
 impl TilesShard {
     #[doc(hidden)]
     /// What *every* job of a fleet applies to its convert, whether or not it
-    /// goes on to build tiles (#498): the data shard's row-pruning range and
-    /// the fleet's cut digest. The digest is fingerprinted and the range is
+    /// goes on to build tiles (#498): the data shard's row-pruning range,
+    /// the fleet's cut digest and the coarse job's rolling staging. The digest is fingerprinted and the range is
     /// not — the cut is fleet-wide, this job's slice of it is not.
     ///
     /// Separate from the coarse job's build ceiling because a `--plan-only`
@@ -224,6 +224,13 @@ impl TilesShard {
     pub fn apply_selection(&self, convert: &mut ConvertOptions) {
         convert.shard = self.range;
         convert.shard_plan_digest = Some(self.cut_digest.clone());
+        // The coarse job reads the whole input to draw only the zooms below
+        // the pivot: staging it all up front costs the input's size in disk
+        // for a few thousand coarse features, so it stages in rolling
+        // windows unless told otherwise.
+        if self.range.is_none() && convert.remote_staging == super::convert::RemoteStaging::Auto {
+            convert.remote_staging = super::convert::RemoteStaging::Rolling;
+        }
     }
 
     /// Every convert-side consequence of a tile-building job (#498/#541):
@@ -1117,7 +1124,7 @@ pub(super) fn resolve_on_source<'a>(
     }
     // The estimate's staged sample lands in the spill; place it where the
     // conversion will (#272) before the first chunk creates the file.
-    source.set_spill_dir(convert.spill_dir.as_deref());
+    super::convert::place_staging(source, &convert);
     let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert, None)
         .map_err(TilesError::Convert)?
     {
@@ -1519,7 +1526,8 @@ fn convert_with_cells(
     if let Some(job) = &options.shard {
         job.verify_source(&source)?;
     }
-    source.set_spill_dir(options.convert.spill_dir.as_deref());
+    let selected = selected_convert(options);
+    super::convert::place_staging(&source, &selected);
     let schema = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
     let gates = super::layer_column::Gates::new(&source, &schema, &options.convert)
         .map_err(TilesError::Convert)?;
@@ -1562,6 +1570,7 @@ fn convert_with_cells(
             in_flight_batches: c.in_flight_batches,
             read_workers: c.read_workers,
             spill_dir: c.spill_dir.clone(),
+            remote_staging: selected.remote_staging,
             ..ConvertOptions::default()
         };
         log::info!("[tiles] cell band {band}: counting the features in each cell");
@@ -1893,6 +1902,16 @@ pub fn intermediate_space_preflight(
     space_preflight(&input.source().ok()?, None, output, options, remedies)
 }
 
+/// The convert options with the shard's selection applied, for a read or an
+/// estimate that runs before the facade applies the shard's own options.
+fn selected_convert(options: &TilesOptions) -> Cow<'_, ConvertOptions> {
+    let mut convert = Cow::Borrowed(&options.convert);
+    if let Some(job) = &options.shard {
+        job.apply_selection(convert.to_mut());
+    }
+    convert
+}
+
 /// [`intermediate_space_preflight`] on an open source, reading `selection`.
 /// A `--layer-column` run (#821) also stages its split copy of the input
 /// there and retains all layer overviews through the join. The whole input's
@@ -1905,10 +1924,11 @@ pub(super) fn space_preflight(
     remedies: SpaceRemedies<'_>,
 ) -> Option<String> {
     let dir = intermediate_dir(options, output);
+    let convert = selected_convert(options);
     let mut footprint = super::disk::DiskFootprint::conversion(
         source,
         selection,
-        &options.convert,
+        &convert,
         Some(&dir.join("overview.parquet")),
     )
     .ok()?;
@@ -2365,6 +2385,47 @@ mod tests {
         coarse.validate().expect("the coarse job keeps zoom");
     }
 
+    /// The reads and estimates that run before the shard's options are
+    /// applied (the cell scan, the Python disk preflight) stage as the
+    /// coarse job itself does, and that staging is charged to the budget
+    /// the reads are sized from.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_coarse_job_rolls_before_its_options_apply() {
+        use super::super::{level::MemoryProfile, memory::MemoryBudget};
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let point = geo::Geometry::Point(geo::Point::new(1., 2.));
+        super::super::testutil::write_input(&input, &[Some(point)], false, None);
+        let bytes = std::fs::read(&input).unwrap();
+        let job = |range| TilesShard {
+            role: ShardRole::Coarse,
+            range,
+            pivot_zoom: 5,
+            cut_digest: "deadbeef".to_string(),
+            binding: None,
+        };
+        let mut options = TilesOptions::default();
+        for (shard, rolls) in [(None, false), (Some(job(None)), true)] {
+            options.shard = shard;
+            let objects = vec![("a.parquet", bytes.clone()), ("b.parquet", bytes.clone())];
+            let (source, _) = crate::input::test_memory_multi_source(objects);
+            let convert = selected_convert(&options);
+            super::super::convert::place_staging(&source, &convert);
+            assert_eq!(source.rolling_stage_window().is_some(), rolls);
+            let mut budget = MemoryBudget::with_available(Some(1 << 30));
+            let before = budget.available();
+            let profile = MemoryProfile::Auto;
+            super::super::stream::reserve_rolling_stage(&source, None, None, &mut budget, profile)
+                .unwrap();
+            assert_eq!(budget.staging_bytes() > 0, rolls);
+            assert_eq!(
+                budget.available(),
+                before.map(|b| b - budget.staging_bytes())
+            );
+        }
+    }
+
     /// the row pruning, the fingerprinted cut digest and the coarse job's
     /// ceiling — the three fields callers used to hand-sync.
     #[test]
@@ -2412,7 +2473,12 @@ mod tests {
             cut_digest: "deadbeef".to_string(),
             binding: None,
         };
+        let mut plan_only = convert.clone();
+        coarse.apply_selection(&mut plan_only);
+        let rolling = super::super::convert::RemoteStaging::Rolling;
+        assert_eq!(plan_only.remote_staging, rolling, "a plan-only run too");
         coarse.apply_to_convert(&mut convert, &ExportOptions::default());
+        assert_eq!(convert.remote_staging, rolling);
         assert_eq!(convert.shard, None, "the coarse job prunes no rows");
         assert_eq!(convert.shard_plan_digest.as_deref(), Some("deadbeef"));
         assert_eq!(

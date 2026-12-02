@@ -2444,6 +2444,7 @@ fn cell_resources(opts: &PyramidOptions) -> ConvertOptions {
         in_flight_batches: c.in_flight_batches,
         read_workers: c.read_workers,
         spill_dir: c.spill_dir.clone(),
+        remote_staging: c.remote_staging,
         ..ConvertOptions::default()
     }
 }

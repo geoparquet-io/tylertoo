@@ -435,6 +435,72 @@ pub(super) const KNOWN_ROAD_CLASSES: &[&str] = &[
 /// contain before auto-detection treats it as Overture roads.
 pub(super) const ROAD_VOCAB_MIN_DISTINCT: usize = 3;
 
+/// How a remote input is staged to local disk for the passes
+/// ([`ConvertOptions::remote_staging`]). Output is identical whichever is
+/// chosen; only disk, network traffic and time differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum RemoteStaging {
+    /// `full`, unless the full staging would not fit the spill volume's free
+    /// space, or the run is a sharded build's coarse job (which reads the
+    /// whole input to draw only the coarse zooms): then `rolling`. The
+    /// default.
+    #[default]
+    Auto,
+    /// Pass 0 stages every selected row group's projected columns before
+    /// the passes start (#286/#788): the network is read once, and the spill
+    /// grows to the whole staged input.
+    Full,
+    /// Each read stages windows of about [`ROLLING_STAGE_WINDOW`] bytes ahead
+    /// of the reader and frees each one once read, so the spill holds about
+    /// two windows. Every pass fetches the columns it reads, so the network
+    /// carries more than `full` does (pass 1's geometry is fetched again in
+    /// pass 2).
+    Rolling,
+}
+
+impl RemoteStaging {
+    /// The CLI / Python spelling, the inverse of [`FromStr`](std::str::FromStr).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteStaging::Auto => "auto",
+            RemoteStaging::Full => "full",
+            RemoteStaging::Rolling => "rolling",
+        }
+    }
+}
+
+/// The spelling [`RemoteStaging::as_str`] gives.
+impl std::fmt::Display for RemoteStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RemoteStaging {
+    type Err = String;
+
+    /// Parse the CLI / Python spelling (auto|full|rolling), case-sensitively.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(RemoteStaging::Auto),
+            "full" => Ok(RemoteStaging::Full),
+            "rolling" => Ok(RemoteStaging::Rolling),
+            other => Err(format!(
+                "invalid remote staging '{other}' (auto|full|rolling)"
+            )),
+        }
+    }
+}
+
+/// Staged bytes per window under [`RemoteStaging::Rolling`]. The spill holds
+/// about two windows: the one being read and the one being fetched.
+pub const ROLLING_STAGE_WINDOW: u64 = 2 << 30;
+
+/// Overrides [`ROLLING_STAGE_WINDOW`], in bytes.
+pub(crate) const ROLLING_WINDOW_ENV: &str = "TYLERTOO_ROLLING_STAGE_WINDOW";
+
 /// Options for [`convert_to_overviews`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -852,6 +918,20 @@ pub struct ConvertOptions {
     )]
     #[cfg_attr(feature = "cli", arg(help = "Directory for spill files: staged remote input, and on `tiles` the intermediate overview. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub spill_dir: Option<PathBuf>,
+    /// How a remote input is staged to the local disk spill
+    /// ([`RemoteStaging`]): all at once before the passes (`full`), in
+    /// windows freed as each read moves on (`rolling`), or chosen per run
+    /// (`auto`, the default). Output is identical either way. No effect on
+    /// local input.
+    #[serde(with = "super::config::spelled")]
+    #[cfg_attr(feature = "cli", arg(
+        long,
+        default_value = ConvertOptions::default().remote_staging.as_str(),
+        value_parser = super::config::cli::spelled::<RemoteStaging>(&["auto", "full", "rolling"]),
+        help_heading = "Memory & performance"
+    ))]
+    #[cfg_attr(feature = "cli", arg(help = "How remote input is staged to local disk. `full` stages it all first, `rolling` stages it in windows that need less disk, and `auto` picks `rolling` for a sharded coarse job or when `full` would not fit. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
+    pub remote_staging: RemoteStaging,
     /// Write the **convert plan artifact** to this path once pass 1 and the
     /// level assignment are done, then carry on with the conversion.
     ///
@@ -1041,6 +1121,7 @@ with_setters!(ConvertOptions {
     with_filter => filter: Option<String>,
     with_properties => properties: PropertySelection,
     with_spill_dir => spill_dir: Option<PathBuf>,
+    with_remote_staging => remote_staging: RemoteStaging,
     with_save_plan => save_plan: Option<PathBuf>,
     with_plan => plan: Option<PathBuf>,
     with_shard => shard: Option<TileRange>,
@@ -1808,6 +1889,7 @@ impl Default for ConvertOptions {
             filter: None,
             properties: PropertySelection::default(),
             spill_dir: None,
+            remote_staging: RemoteStaging::Auto,
             save_plan: None,
             plan: None,
             shard: None,
@@ -4346,6 +4428,100 @@ pub(super) fn build_verified_cluster_tables(
     Ok(tables)
 }
 
+/// Set where `source` spills what it stages (#219, #272; no-op for local
+/// inputs, which never spill), before its first read, and an explicit choice
+/// of rolling staging or not. `auto` waits for [`prepare_staging`]: weighing
+/// it reads the footer of every part it covers (#815), so it needs the row
+/// groups first.
+pub(super) fn place_staging(source: &ConvertSource, options: &ConvertOptions) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    if options.remote_staging != RemoteStaging::Auto {
+        set_staging(source, rolling_stage_window(source, None, options));
+    }
+}
+
+/// [`place_staging`], and `auto` resolved for a read of `row_groups` (`None`
+/// = all). Each read that stages calls it once its row groups, and for the
+/// passes the property projection, are known.
+pub(super) fn prepare_staging(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    set_staging(source, rolling_stage_window(source, row_groups, options));
+}
+
+fn set_staging(source: &ConvertSource, window: Option<u64>) {
+    if window.is_some() && source.rolling_stage_window().is_none() {
+        // Rolling reads free only their own windows, so what an earlier read
+        // staged in full (the auto-zoom sample) goes first.
+        source.release_spills(0..source.parts().len());
+    }
+    source.set_rolling_stage_window(window);
+}
+
+/// The rolling-staging window [`ConvertOptions::remote_staging`] resolves
+/// to for `row_groups` of `source`: `None` for local input or full staging. `auto` stages in
+/// full only when the projected footprint fits the spill volume's free
+/// space (with a 5% margin); an unknown footprint or free space keeps full
+/// staging, the established behaviour. (A sharded coarse job's `auto` was
+/// already made `rolling` by the `tiles` facade.)
+pub(super) fn rolling_stage_window(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) -> Option<u64> {
+    if !source.is_remote() {
+        return None;
+    }
+    match options.remote_staging {
+        RemoteStaging::Full => None,
+        RemoteStaging::Rolling => Some(rolling_window_bytes()),
+        RemoteStaging::Auto => {
+            // What an earlier read staged no longer needs free space.
+            let staged = source.staging_plan(row_groups).ok()?.bytes_to_fetch();
+            let dir = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
+            let free = fs4::available_space(&dir).ok()?;
+            #[cfg(test)]
+            let free = TEST_FREE_SPACE.get().unwrap_or(free);
+            (staged.saturating_add(staged / 20) > free).then(|| {
+                log::info!(
+                    "[convert] staging remote input in rolling windows: the full staging \
+                     ({staged} B) would not fit the {free} B free in {}",
+                    dir.display()
+                );
+                rolling_window_bytes()
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a rolling window small enough that a tiny input spans
+    /// several windows.
+    pub(super) static TEST_ROLLING_WINDOW: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Test seam: the spill volume's free bytes, as `auto` staging sees them.
+    pub(super) static TEST_FREE_SPACE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ROLLING_STAGE_WINDOW`], or [`ROLLING_WINDOW_ENV`] (bytes) when
+/// set to a positive integer, or the test override.
+pub(super) fn rolling_window_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_ROLLING_WINDOW.get() {
+        return w;
+    }
+    std::env::var(ROLLING_WINDOW_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&w| w > 0)
+        .unwrap_or(ROLLING_STAGE_WINDOW)
+}
+
 /// The option normalization every conversion entry point runs before any
 /// input is read: knob sanity, the property projection, the spill directory,
 /// the mode-combination checks, and the ladder/mode rewrites.
@@ -4363,10 +4539,8 @@ fn normalize_convert_options(
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
     validate_options(options)?;
-    // #272: place the remote-input disk spill (#219) where the caller asked
-    // (no-op for local inputs, which never spill). Before the `auto`
-    // estimate, whose staged sample lands in the same spill.
-    source.set_spill_dir(options.spill_dir.as_deref());
+    // Before the `auto` estimate, whose staged sample lands in the same spill.
+    place_staging(source, options);
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
@@ -16500,6 +16674,203 @@ mod tests {
                 pm_single.len(),
                 pm_multi.len()
             );
+        }
+
+        /// Rolling remote staging (`--remote-staging rolling`) must produce
+        /// the same PMTiles as full staging and as a local read, while the
+        /// spill holds only a couple of parts at a time: each read stages a
+        /// window ahead, reads it, and frees it.
+        #[test]
+        fn rolling_remote_staging_matches_full_staging() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let ranges = [0..3, 3..5, 5..7, 7..9, 9..n];
+            let objects = |tag: &str| -> Vec<(String, Vec<u8>)> {
+                ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        (
+                            format!("{tag}-{i:03}.parquet"),
+                            partition_bytes(&geoms, r.clone(), Some(2)),
+                        )
+                    })
+                    .collect()
+            };
+            let source = |tag: &str| {
+                let objs = objects(tag);
+                crate::input::test_memory_multi_source(
+                    objs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+                )
+                .0
+            };
+            let opts = |staging| ConvertOptions {
+                remote_staging: staging,
+                ..multi_test_options()
+            };
+
+            let full_src = source("full");
+            let full_bytes = full_src.bytes_to_stage(None).unwrap();
+            let full = convert_sources_and_export(
+                &full_src,
+                dir.path(),
+                "full",
+                &opts(RemoteStaging::Full),
+            );
+
+            ROLLING_PEAK_SPILL.store(0, Relaxed);
+            ROLLING_WINDOWS_READ.store(0, Relaxed);
+            let rolling_src = source("rolling");
+            // About one part per window.
+            let window = full_bytes / ranges.len() as u64;
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(window));
+            let rolling = convert_sources_and_export(
+                &rolling_src,
+                dir.path(),
+                "rolling",
+                &opts(RemoteStaging::Rolling),
+            );
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
+
+            assert!(
+                full == rolling,
+                "rolling staging must not change the output"
+            );
+            let windows = ROLLING_WINDOWS_READ.load(Relaxed);
+            assert!(
+                windows >= 2 * (ranges.len() - 1),
+                "both passes read in windows: {windows}"
+            );
+            let peak = ROLLING_PEAK_SPILL.load(Relaxed);
+            assert!(
+                peak > 0 && peak < full_bytes,
+                "the spill holds a window or two ({peak} B), not the whole input ({full_bytes} B)"
+            );
+            assert!(
+                rolling_src.parts().iter().all(|p| p.spill_bytes() == 0),
+                "every window's spill is released"
+            );
+        }
+
+        /// `auto` weighs the columns and row groups the passes read: an input
+        /// too large for the spill volume as a whole still stages in full
+        /// when the part of it a run reads fits.
+        #[test]
+        fn auto_staging_weighs_what_the_run_reads() {
+            use crate::overview::convert::{place_staging, prepare_staging, TEST_FREE_SPACE};
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..2).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let parts = [0..3, 3..n].map(|r| partition_bytes(&geoms, r, Some(2)));
+                let objects = names.iter().map(String::as_str).zip(parts);
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = multi_test_options();
+            let src = source("rows");
+            let whole = src.bytes_to_stage(None).unwrap();
+            TEST_FREE_SPACE.set(Some(whole));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            // Before the row groups are known nothing is weighed, so no
+            // part's released footer is read again (#815).
+            let fresh = source("fresh");
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            place_staging(&fresh, &opts);
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            let first = crate::input_set::RowGroupSelection::from_parts(vec![vec![0], vec![]]);
+            prepare_staging(&src, Some(&first), &opts);
+            assert!(src.rolling_stage_window().is_none());
+
+            // Chunks already on disk need no more room; once the rest does
+            // not fit, they are freed for the windows.
+            let held = src.staging_plan(Some(&first)).unwrap();
+            src.stage_within(&held, u64::MAX).unwrap();
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_none());
+            assert!(src.parts()[0].spill_bytes() > 0);
+            TEST_FREE_SPACE.set(Some(1));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            assert_eq!(src.parts()[0].spill_bytes(), 0);
+            TEST_FREE_SPACE.set(Some(whole));
+
+            // The conversion decides again behind its property projection.
+            for (properties, rolls) in [
+                (PropertySelection::default(), true),
+                (
+                    PropertySelection {
+                        exclude_all: true,
+                        ..PropertySelection::default()
+                    },
+                    false,
+                ),
+            ] {
+                let src = source(if rolls { "all" } else { "geometry" });
+                let opts = ConvertOptions {
+                    properties,
+                    ..multi_test_options()
+                };
+                convert_sources_and_export(&src, dir.path(), "auto", &opts);
+                assert_eq!(src.rolling_stage_window().is_some(), rolls);
+            }
+            TEST_FREE_SPACE.set(None);
+        }
+
+        /// The `--max-zoom auto` sample runs before the conversion decides
+        /// anything else: under rolling staging it too reads in windows and
+        /// frees each one, through the convert and the tiles entry points.
+        #[test]
+        fn auto_zoom_sample_rolls_too() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let parts: Vec<Vec<u8>> = [0..3, 3..6, 6..n]
+                .map(|r| partition_bytes(&geoms, r, Some(2)))
+                .to_vec();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..3).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let objects = names.iter().map(String::as_str).zip(parts.clone());
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = ConvertOptions {
+                auto_max_zoom: true,
+                remote_staging: RemoteStaging::Rolling,
+                ..multi_test_options()
+            };
+            type Sample = fn(&crate::input_set::ConvertSource, &ConvertOptions);
+            let entries: [(&str, Sample); 2] = [
+                ("convert", |s, o| {
+                    let diagnostics = crate::diagnostics::Diagnostics::silent();
+                    super::super::normalize_convert_options(s, o, None, &diagnostics).unwrap();
+                }),
+                ("tiles", |s, o| {
+                    let options = std::borrow::Cow::Borrowed(o);
+                    crate::overview::tiles::resolve_on_source(s, None, options).unwrap();
+                }),
+            ];
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(1));
+            for (tag, sample) in entries {
+                ROLLING_PEAK_SPILL.store(0, Relaxed);
+                ROLLING_WINDOWS_READ.store(0, Relaxed);
+                let src = source(tag);
+                sample(&src, &opts);
+                assert!(ROLLING_WINDOWS_READ.load(Relaxed) >= 3, "{tag}");
+                assert!(ROLLING_PEAK_SPILL.load(Relaxed) > 0, "{tag}");
+                assert!(src.parts().iter().all(|p| p.spill_bytes() == 0), "{tag}");
+            }
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
         }
 
         /// #262 end-to-end guard: a full conversion from an `http://` input must
