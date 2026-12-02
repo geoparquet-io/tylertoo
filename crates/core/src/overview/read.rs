@@ -458,6 +458,226 @@ pub(super) fn read_in_order_capped<F>(
 where
     F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
 {
+    if let Some(window) = source.rolling_stage_window() {
+        if !source.reads_locally(row_groups, projection) {
+            return read_rolling(
+                source,
+                (row_groups, projection),
+                tuning,
+                max_depth,
+                window,
+                &mut on_batch,
+            );
+        }
+    }
+    read_in_order_direct(source, row_groups, projection, tuning, max_depth, on_batch)
+}
+
+/// [`read_in_order_capped`] for a remote input under rolling staging
+/// ([`ConvertSource::set_rolling_stage_window`]): the read is cut into
+/// windows of consecutive parts of about `window` staged bytes each. Window
+/// `k + 1` is staged on a background thread while window `k` is read from
+/// the disk spill (in parallel, since it is fully staged), and window `k`'s
+/// parts release their spill as soon as it has been read. The spill
+/// therefore holds about two windows, not the whole read.
+///
+/// Delivers exactly what [`read_in_order_direct`] over the whole read
+/// delivers: windows end on part boundaries, where the sequential reader's
+/// batches end anyway, every window reads at the batch size planned for the
+/// whole read, and offsets continue across windows.
+fn read_rolling<F>(
+    source: &ConvertSource,
+    (row_groups, projection): (Option<&RowGroupSelection>, Option<&[usize]>),
+    tuning: ReadTuning,
+    max_depth: Option<usize>,
+    window: u64,
+    on_batch: &mut F,
+) -> Result<(), ConvertError>
+where
+    F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
+{
+    // Planned once for the whole read: a window's own plan could only be
+    // larger (fewer parts to cap it), so every window reads at this size.
+    let batch_size = source.read_batch_rows(
+        row_groups,
+        projection,
+        tuning.batch_size.max(1),
+        tylertoo_io::byte_array_limit(),
+    )?;
+    let tuning = ReadTuning {
+        batch_size,
+        ..tuning
+    };
+    let full: Vec<Vec<usize>> = match row_groups {
+        Some(sel) => sel.parts().to_vec(),
+        None => source
+            .part_row_group_row_counts()?
+            .iter()
+            .map(|groups| (0..groups.len()).collect())
+            .collect(),
+    };
+    let all = RowGroupSelection::from_parts(full.clone());
+    let part_bytes = source
+        .staging_plan_for(Some(&all), projection)?
+        .part_bytes();
+    let windows = rolling_windows(&part_bytes, window);
+    let select = |parts: &std::ops::Range<usize>| {
+        RowGroupSelection::from_parts(
+            full.iter()
+                .enumerate()
+                .map(|(i, groups)| {
+                    if parts.contains(&i) {
+                        groups.clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
+        )
+    };
+    log::info!(
+        "[convert] rolling staging: {} B over {} window(s) of up to ~{window} B",
+        part_bytes.iter().sum::<u64>(),
+        windows.len()
+    );
+    // Only the parts this read windows over are released, never another
+    // part's spill.
+    let admission = crate::input::unbudgeted_stage_admission();
+    let result = std::thread::scope(|scope| {
+        let stage = |parts: std::ops::Range<usize>| {
+            let selection = select(&parts);
+            scope.spawn(move || {
+                source
+                    .staging_plan_for(Some(&selection), projection)
+                    .and_then(|plan| source.stage_within(&plan, admission))
+            })
+        };
+        let mut next = windows.first().map(|w| stage(w.clone()));
+        let mut base = 0usize;
+        // Released at the end of every window, and on the way out for a
+        // window an early stop or an error left staged or half-read.
+        let release_from = |k: usize| {
+            for parts in windows.iter().skip(k).take(2) {
+                source.release_spills(parts.clone());
+            }
+        };
+        for (k, parts) in windows.iter().enumerate() {
+            let staged = next
+                .take()
+                .expect("each window is staged before it is read")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            match staged {
+                Ok(r) if r.failed_requests > 0 => log::warn!(
+                    "[convert] rolling staging left {} B of window {k} unstaged ({}); \
+                     the read fetches those chunks over the network",
+                    r.unstaged_bytes,
+                    r.first_error.as_deref().unwrap_or("unknown error")
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!(
+                    "[convert] rolling staging of window {k} failed ({e}); the read \
+                     fetches it over the network"
+                ),
+            }
+            next = windows.get(k + 1).map(|w| stage(w.clone()));
+            #[cfg(test)]
+            {
+                let held: u64 = source
+                    .parts()
+                    .iter()
+                    .map(crate::input::InputSource::spill_bytes)
+                    .sum();
+                ROLLING_PEAK_SPILL.fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+                ROLLING_WINDOWS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let selection = select(parts);
+            let rows =
+                usize::try_from(source.selected_row_count(Some(&selection))?).unwrap_or(usize::MAX);
+            let mut stopped = false;
+            let read = read_in_order_direct(
+                source,
+                Some(&selection),
+                projection,
+                tuning,
+                max_depth,
+                |batch, offset, read_dur| {
+                    let flow = on_batch(batch, base + offset, read_dur)?;
+                    stopped |= matches!(flow, ReadFlow::Stop);
+                    Ok(flow)
+                },
+            );
+            if read.is_err() || stopped {
+                // Let the next window's staging land before freeing it.
+                if let Some(handle) = next.take() {
+                    let _ = handle.join();
+                }
+                release_from(k);
+                return read;
+            }
+            source.release_spills(parts.clone());
+            base += rows;
+        }
+        Ok(())
+    });
+    result
+}
+
+// Test counters for `read_rolling`: the most spill bytes held across every
+// part when a window starts being read (the window just staged plus whatever
+// the next one has landed so far), and the windows read. Process-wide,
+// because the passes read on their own reader threads; only the one test
+// that resets them reads them.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only counter read by one test"
+)]
+pub(super) static ROLLING_PEAK_SPILL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test-only counter read by one test"
+)]
+pub(super) static ROLLING_WINDOWS_READ: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut parts into consecutive windows of at most `window` staged bytes,
+/// never fewer than one part each (a part larger than the window is a window
+/// of its own). Parts are the unit because a part's sequential batches end
+/// at its last row: a window boundary there changes no batch.
+fn rolling_windows(part_bytes: &[u64], window: u64) -> Vec<std::ops::Range<usize>> {
+    let mut windows = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (i, &b) in part_bytes.iter().enumerate() {
+        if i > start && bytes.saturating_add(b) > window {
+            windows.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(b);
+    }
+    if start < part_bytes.len() {
+        windows.push(start..part_bytes.len());
+    }
+    windows
+}
+
+/// [`read_in_order_capped`] without rolling staging: the read as one
+/// sequential or parallel pass.
+fn read_in_order_direct<F>(
+    source: &ConvertSource,
+    row_groups: Option<&RowGroupSelection>,
+    projection: Option<&[usize]>,
+    tuning: ReadTuning,
+    max_depth: Option<usize>,
+    mut on_batch: F,
+) -> Result<(), ConvertError>
+where
+    F: FnMut(RecordBatch, usize, Duration) -> Result<ReadFlow, ConvertError>,
+{
     // The reader's own plan (#858): the parallel merge regroups to the yield
     // the sequential reader delivers, never past a narrow key (#857).
     let batch_size = source.read_batch_rows(

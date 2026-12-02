@@ -206,6 +206,14 @@ impl StagingPlan {
             .fold(0, u64::saturating_add)
     }
 
+    /// Each part's share of [`Self::bytes_to_stage`], in read order.
+    pub(crate) fn part_bytes(&self) -> Vec<u64> {
+        self.parts
+            .iter()
+            .map(crate::input::PartStaging::bytes_to_stage)
+            .collect()
+    }
+
     /// Bytes of the largest request across every part (0 when nothing is
     /// left to fetch).
     pub(crate) fn largest_request(&self) -> u64 {
@@ -677,6 +685,40 @@ impl ConvertSource {
     pub fn set_spill_dir(&self, dir: Option<&Path>) {
         for part in self.parts() {
             part.set_spill_dir(dir);
+        }
+    }
+
+    /// Stage remote input in rolling windows of about `window` bytes instead
+    /// of all at once (`None`: pass 0 stages the whole read up front, the
+    /// default).
+    ///
+    /// Under rolling staging pass 0 stages nothing. Each read of the input
+    /// instead stages a window of consecutive parts ahead of the reader,
+    /// reads it from the disk spill, and releases those parts' spill before
+    /// moving on, so the spill holds about two windows (the one being read
+    /// and the one being fetched) however large the input is. The price is
+    /// network traffic: every pass fetches the columns it reads, where full
+    /// staging fetched each column once for all passes. See
+    /// `overview::read::read_in_order`. No-op for local parts.
+    pub fn set_rolling_stage_window(&self, window: Option<u64>) {
+        for part in self.parts() {
+            part.set_rolling_stage_window(window);
+        }
+    }
+
+    /// The rolling-staging window ([`Self::set_rolling_stage_window`]), or
+    /// `None` when the input is local or stages up front.
+    pub(crate) fn rolling_stage_window(&self) -> Option<u64> {
+        self.parts()
+            .iter()
+            .find_map(InputSource::rolling_stage_window)
+    }
+
+    /// Release the disk spill of each part in `parts` (indices in read
+    /// order), freeing its space; see [`InputSource::release_spill`].
+    pub(crate) fn release_spills(&self, parts: std::ops::Range<usize>) {
+        for part in &self.parts()[parts] {
+            part.release_spill();
         }
     }
 
