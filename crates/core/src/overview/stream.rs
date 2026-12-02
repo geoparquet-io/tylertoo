@@ -295,7 +295,9 @@ fn stage_input_pass0(
     (budget, profile): (&mut MemoryBudget, super::level::MemoryProfile),
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Option<Pass0Record> {
-    if !source.is_remote() {
+    // Rolling staging stages each read's windows as it goes
+    // (`read::read_in_order`), never the whole input up front.
+    if !source.is_remote() || source.rolling_stage_window().is_some() {
         return None;
     }
     let t_stage = Instant::now();
@@ -365,7 +367,8 @@ pub(super) fn stage_for_read(
     profile: super::level::MemoryProfile,
     what: &str,
 ) {
-    if !source.is_remote() {
+    // Under rolling staging the read stages its own windows.
+    if !source.is_remote() || source.rolling_stage_window().is_some() {
         return;
     }
     let staged = source

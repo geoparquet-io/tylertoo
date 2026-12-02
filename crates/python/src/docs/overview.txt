@@ -159,6 +159,8 @@ Args:
         or `0` to size from the CPU count.
     spill_dir: [Staging directory](https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files)
         for remote input.
+    remote_staging: How remote input is [staged](https://geoparquet-io.github.io/tylertoo/guides/scaling/#spill-files):
+        `"full"`, `"rolling"` or `"auto"` (the default).
     save_plan: Save the convert plan (pass 1 and the level
         assignment) here and continue converting.
     plan: Reuse a saved convert plan, skipping pass 1. Its

@@ -243,6 +243,13 @@ impl TilesShard {
     /// Idempotent.
     pub(crate) fn apply_to_convert(&self, convert: &mut ConvertOptions, export: &ExportOptions) {
         self.apply_selection(convert);
+        // The coarse job reads the whole input to draw only the zooms below
+        // the pivot: staging it all up front costs the input's size in disk
+        // for a few thousand coarse features, so it stages in rolling
+        // windows unless told otherwise.
+        if self.range.is_none() && convert.remote_staging == super::convert::RemoteStaging::Auto {
+            convert.remote_staging = super::convert::RemoteStaging::Rolling;
+        }
         if self.range.is_none()
             && !export.coverage_fill
             && matches!(convert.levels, LevelPlan::ZoomRange { .. })

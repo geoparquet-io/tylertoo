@@ -481,6 +481,52 @@ impl InputSource {
         }
     }
 
+    /// Drop everything a remote part's disk spill holds (#219), freeing its
+    /// disk space at once (the spill file is anonymous). Later reads fetch
+    /// over the network, or from whatever is staged next. No-op for a local
+    /// file. Rolling staging ([`crate::input_set::ConvertSource::rolling_stage_window`])
+    /// calls this once a read has finished with a part.
+    pub(crate) fn release_spill(&self) {
+        match self {
+            InputSource::Local(_) => {}
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.release_spill(),
+        }
+    }
+
+    /// Set (or clear, with `None`) this part's rolling-staging window: see
+    /// [`crate::input_set::ConvertSource::set_rolling_stage_window`]. No-op
+    /// for a local file.
+    #[cfg_attr(not(feature = "remote"), allow(clippy::unused_self))]
+    pub(crate) fn set_rolling_stage_window(&self, window: Option<u64>) {
+        #[cfg(not(feature = "remote"))]
+        let _ = window;
+        #[cfg(feature = "remote")]
+        if let InputSource::Remote(r) = self {
+            r.set_rolling_stage_window(window);
+        }
+    }
+
+    /// This part's rolling-staging window, `None` for a local file or when
+    /// pass 0 stages the whole read up front.
+    pub(crate) fn rolling_stage_window(&self) -> Option<u64> {
+        match self {
+            InputSource::Local(_) => None,
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.rolling_stage_window(),
+        }
+    }
+
+    /// Bytes this part's disk spill currently reserves (test seam).
+    #[cfg(test)]
+    pub(crate) fn spill_bytes(&self) -> u64 {
+        match self {
+            InputSource::Local(_) => 0,
+            #[cfg(feature = "remote")]
+            InputSource::Remote(r) => r.spill_bytes(),
+        }
+    }
+
     /// Drop a remote object's decoded footer (#815); a later open re-parses
     /// it, from the kept encoded tail when there is one.
     pub(crate) fn release_footer(&self) {
@@ -1733,6 +1779,46 @@ pub(crate) mod remote {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .dir = dir.map(Path::to_path_buf);
+        }
+
+        /// See [`super::InputSource::set_rolling_stage_window`].
+        #[cfg_attr(not(feature = "remote"), allow(clippy::unused_self))]
+        pub(crate) fn set_rolling_stage_window(&self, window: Option<u64>) {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rolling_window = window;
+        }
+
+        /// See [`super::InputSource::rolling_stage_window`].
+        pub(crate) fn rolling_stage_window(&self) -> Option<u64> {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rolling_window
+        }
+
+        /// See [`super::InputSource::spill_bytes`].
+        #[cfg(test)]
+        pub(crate) fn spill_bytes(&self) -> u64 {
+            self.spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write_offset
+        }
+
+        /// See [`super::InputSource::release_spill`]. Keeps the spill's
+        /// directory, window and disabled state; drops the file (freeing its
+        /// space) and every chunk it indexed, staged or still landing.
+        pub(crate) fn release_spill(&self) {
+            let mut spill = self
+                .spill
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spill.file = None;
+            spill.index.clear();
+            spill.pending.clear();
+            spill.write_offset = 0;
         }
 
         /// Parse (and cache) the footer, returning the shared metadata.
@@ -3113,6 +3199,11 @@ pub(crate) mod remote {
         /// missing bytes. A chunk joins `index` only once all of its pieces
         /// have landed.
         pending: std::collections::HashMap<u64, PendingChunk>,
+        /// Rolling staging's window in bytes (`None`: pass 0 stages the whole
+        /// read up front). Kept here, beside the spill directory, because it
+        /// is a property of how this part's spill is used; see
+        /// `ConvertSource::set_rolling_stage_window`.
+        rolling_window: Option<u64>,
     }
 
     /// A chunk whose pieces are still landing (#727 §1): its reserved slot

@@ -259,6 +259,17 @@ impl DiskFootprint {
         let scratch = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
         // The staging owner accounts for projected columns and selected row groups.
         let staged = source.bytes_to_stage(selection)?;
+        // Rolling staging holds the window being read and the one being
+        // fetched, never the whole input.
+        let rolling = source
+            .rolling_stage_window()
+            .or(match options.remote_staging {
+                super::convert::RemoteStaging::Rolling if source.is_remote() => {
+                    Some(super::convert::rolling_window_bytes())
+                }
+                _ => None,
+            });
+        let staged = rolling.map_or(staged, |w| staged.min(w.saturating_mul(2)));
         footprint.add(&scratch, "staged input", staged, false);
         if let Some(output) = overview {
             let levels = options.levels.resolve(options.gsd_base)?;

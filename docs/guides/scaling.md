@@ -254,6 +254,18 @@ this change cut NZ parcels from about 33 s to 26 s, with byte-identical output.
   to local disk, using about as much space as those chunks. Both passes read
   the staged data. Local inputs never stage. A free-space check warns of a
   shortfall, and a full `$TMPDIR` fails the run. Set `--spill-dir` on large remote runs.
+  `--remote-staging` (Python: `remote_staging`) picks how. `full` stages
+  every chunk before the passes start, so the network is read once and the
+  stage file grows to the whole staged input. `rolling` stages about 2 GiB of
+  whole input partitions ahead of each read and frees them once read, so the
+  stage file holds about 4 GiB however large the input is. Each pass then
+  fetches the columns it reads, so pass 2 fetches pass 1's geometry a second
+  time. `auto`, the default, uses `rolling` for a sharded build's
+  `--shard coarse` job, which reads the whole input to draw only the coarse
+  zooms, and when `full` would not fit the spill volume, and `full` otherwise.
+  The output is identical in every mode. A single remote file is one
+  partition, so `rolling` saves nothing on it. `TYLERTOO_ROLLING_STAGE_WINDOW`
+  (bytes) changes the window size.
 - **`tiles` intermediate overview.** It goes to `--spill-dir`, else `$TMPDIR`,
   else the output directory, and export deletes it when done.
   `--keep-overview PATH` retains it.
