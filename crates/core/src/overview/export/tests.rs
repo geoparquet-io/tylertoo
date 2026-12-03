@@ -11922,3 +11922,130 @@ fn string_property_rejects_unknown_column() {
         "{err:?}"
     );
 }
+
+/// #942: a 64-bit property left as a number is watched for values a
+/// JavaScript double cannot hold: past 2^53 in magnitude, of either sign,
+/// plain or dictionary-encoded. 2^53 itself is exact. A `--string-property`
+/// column reaches the tile as text, so it is not watched.
+#[test]
+fn wide_integer_columns_are_recorded_past_2_pow_53() {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{DictionaryArray, Int32Array, UInt64Array};
+
+    let edge = 1_i64 << 53;
+    let uedge = 1_u64 << 53;
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("at_edge", DataType::Int64, true),
+        Field::new("past_neg", DataType::Int64, true),
+        Field::new("min", DataType::Int64, true),
+        Field::new("u_edge", DataType::UInt64, true),
+        Field::new("u_past", DataType::UInt64, true),
+        Field::new("nulls", DataType::Int64, true),
+        Field::new("dict", dict_type, true),
+        Field::new("as_text", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 0]),
+        Arc::new(Int64Array::from(vec![edge + 1])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(edge), Some(-edge)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), Some(-edge - 1)])),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
+            Arc::new(UInt64Array::from(vec![Some(uedge), Some(0)])),
+            Arc::new(UInt64Array::from(vec![Some(uedge + 1), None])),
+            Arc::new(Int64Array::from(vec![None::<i64>, None])),
+            Arc::new(dict),
+            Arc::new(Int64Array::from(vec![Some(i64::MAX), None])),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(&schema, 8, &["as_text".to_string()])
+        .unwrap();
+    AttrColumns::new(&schema, 8, &published, None)
+        .extract(&batch)
+        .unwrap();
+    assert_eq!(
+        published.wide_integer_columns(),
+        vec!["dict", "min", "past_neg", "u_past"]
+    );
+}
+
+/// #942: an MVT export whose integer property holds a value past 2^53 says
+/// so once, as a report diagnostic naming the property, however many
+/// levels and batches hold it. `--string-property` on that column silences
+/// it, and the ids within 2^53 of an ordinary export never raise it.
+#[test]
+fn wide_integer_property_is_reported_once_per_export() {
+    use crate::diagnostics::Diagnostic;
+
+    let wide = |report: &ExportReport| -> Vec<(String, usize)> {
+        report
+            .diagnostics
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::WideIntegerProperty { name, count } => Some((name.clone(), *count)),
+                _ => None,
+            })
+            .collect()
+    };
+    let points = |n: usize| -> Vec<Geometry<f64>> {
+        (0..n)
+            .map(|i| Geometry::Point(Point::new(-3.7 + i as f64 * 0.01, 40.0)))
+            .collect()
+    };
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[
+            (vec![big, big + 1, big + 2], points(3)),
+            (vec![big, big + 1], points(2)),
+        ],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let report = export_pmtiles(tin.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![("id".to_string(), 1)]);
+
+    let as_text = ExportOptions::default().with_string_properties(vec!["id".to_string()]);
+    let report = export_pmtiles(tin.path(), tout.path(), &as_text).unwrap();
+    assert_eq!(wide(&report), vec![]);
+
+    let narrow = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(narrow.path(), &[(vec![1, 2, 3], points(3))]);
+    let report = export_pmtiles(narrow.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![]);
+}
+
+/// #942: an MLT tile keeps an integer past 2^53 as a 64-bit column, which
+/// GL JS reads exactly (as a `BigInt`), so the MVT-only warning stays quiet.
+#[cfg(feature = "mlt")]
+#[test]
+fn wide_integer_property_is_not_reported_for_mlt() {
+    use crate::diagnostics::Diagnostic;
+
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[(vec![big], vec![Geometry::Point(Point::new(-3.7, 40.0))])],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let mlt = ExportOptions::default().with_tile_format(TileFormat::Mlt);
+    let report = export_pmtiles(tin.path(), tout.path(), &mlt).unwrap();
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+}

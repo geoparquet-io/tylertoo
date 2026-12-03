@@ -607,6 +607,7 @@ impl TilesOptions {
             &self.convert,
             &self.export.feature_order,
             self.export.feature_id.as_deref(),
+            &self.export.string_properties,
         )?;
         if run == Run::PlanOnly && self.convert.save_plan.is_none() {
             return Err(ConfigError::PlanOnlyWithoutSavePlan.into());
@@ -1029,11 +1030,13 @@ fn check_keep_overview(keep_overview: Option<&Path>) -> Result<(), ConfigError> 
     Ok(())
 }
 
-/// The feature-order / feature-id vs property-selection guard (#386/#443).
+/// The feature-order / feature-id / string-property vs property-selection
+/// guard (#386/#443/#942).
 fn check_knob_columns(
     options: &ConvertOptions,
     feature_order: &FeatureOrder,
     feature_id: Option<&str>,
+    string_properties: &[String],
 ) -> Result<(), ConfigError> {
     if let FeatureOrder::Column { name, .. } = feature_order {
         if !options.properties.keeps(name) {
@@ -1055,6 +1058,12 @@ fn check_knob_columns(
                 op: spec.op.as_str().to_string(),
             });
         }
+    }
+    if let Some(name) = string_properties
+        .iter()
+        .find(|name| !options.properties.keeps(name))
+    {
+        return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
     Ok(())
 }
@@ -2752,17 +2761,27 @@ mod tests {
             name: "rank".to_string(),
             descending: false,
         };
-        let err = check_knob_columns(&excluded, &order, None).unwrap_err();
+        let err = check_knob_columns(&excluded, &order, None, &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-order reads it; keep it in the \
              selection or drop the knob"
         );
 
-        let err = check_knob_columns(&excluded, &FeatureOrder::Input, Some("rank")).unwrap_err();
+        let err =
+            check_knob_columns(&excluded, &FeatureOrder::Input, Some("rank"), &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-id reads it; keep it in the \
+             selection or drop the flag"
+        );
+
+        // #942: refused before the convert runs, not after it at export.
+        let err = check_knob_columns(&excluded, &FeatureOrder::Input, None, &["rank".into()])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "property \"rank\" is excluded but --string-property writes it; keep it in the \
              selection or drop the flag"
         );
 
@@ -2773,7 +2792,8 @@ mod tests {
             }],
             ..ConvertOptions::default()
         };
-        let err = check_knob_columns(&accumulated, &FeatureOrder::Input, Some("pop")).unwrap_err();
+        let err =
+            check_knob_columns(&accumulated, &FeatureOrder::Input, Some("pop"), &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "--feature-id column \"pop\" is also --accumulate-attribute pop:sum; a \
@@ -2782,7 +2802,13 @@ mod tests {
         );
 
         // Kept columns pass.
-        check_knob_columns(&ConvertOptions::default(), &order, Some("rank")).unwrap();
+        check_knob_columns(
+            &ConvertOptions::default(),
+            &order,
+            Some("rank"),
+            &["rank".into()],
+        )
+        .unwrap();
     }
 
     /// The guard also runs inside the facade itself, so a binding that

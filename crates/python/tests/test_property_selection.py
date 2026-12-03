@@ -184,3 +184,13 @@ class TestStringProperties:
     def test_unknown_name_raises_value_error(self) -> None:
         with pytest.raises(ValueError, match="string-property"):
             self._export(string_properties=["nope"])
+
+    def test_excluded_name_is_refused_before_the_convert(self, tmp_path: Path) -> None:
+        # #942: no input file: the guard must fire before convert reads it.
+        with pytest.raises(tylertoo.ConfigError, match="--string-property"):
+            tylertoo.convert(
+                str(tmp_path / "never-read.parquet"),
+                str(tmp_path / "out.pmtiles"),
+                exclude_properties=["id"],
+                string_properties=["id"],
+            )

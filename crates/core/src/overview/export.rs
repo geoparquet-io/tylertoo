@@ -731,8 +731,10 @@ pub struct ExportOptions {
     /// `-T NAME:string`). For 64-bit ids such as quadbin or S2 cells:
     /// JavaScript clients read MVT numbers as doubles, which round integers
     /// past 2^53. Decided per column, so the type is the same in every
-    /// tile, level and input partition; the overview keeps the number for
-    /// sorting, filtering and clustering.
+    /// tile, level and input partition. The overview keeps the number for
+    /// convert's sort key, filter, accumulators and clustering;
+    /// `--feature-order` reads the tile's value, so it sorts this property
+    /// as text.
     #[serde(
         serialize_with = "super::properties::serialize_names",
         deserialize_with = "super::properties::deserialize_names"
@@ -2617,6 +2619,7 @@ fn export_pmtiles_validated(
         },
         diagnostics,
     );
+    report_wide_integer_properties(&published, options.tile_format, diagnostics);
 
     #[cfg(test)]
     let work = work.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2671,6 +2674,22 @@ fn export_pmtiles_validated(
         #[cfg(test)]
         per_zoom: progress.profile.per_zoom.clone(),
     })
+}
+
+/// Name, once each, the properties an MVT export wrote as numbers past 2^53
+/// (#942). An MLT tile keeps such a column 64-bit, which GL JS reads
+/// exactly, as a `BigInt`; only MVT's doubles round it.
+fn report_wide_integer_properties(
+    published: &PublishedNames,
+    format: TileFormat,
+    sink: &crate::diagnostics::Diagnostics,
+) {
+    if !matches!(format, TileFormat::Mvt) {
+        return;
+    }
+    for name in published.wide_integer_columns() {
+        sink.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
+    }
 }
 
 impl ExportReport {

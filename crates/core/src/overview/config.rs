@@ -300,6 +300,18 @@ pub enum ConfigError {
         /// The excluded property.
         name: String,
     },
+    /// `--string-property` names a property the convert's selection
+    /// excludes (#942): the column would be gone from the intermediate
+    /// before export could write it as text.
+    #[error(
+        "property {name:?} is excluded but --string-property writes it; keep it in the \
+         selection or drop the flag"
+    )]
+    #[non_exhaustive]
+    StringPropertyExcluded {
+        /// The excluded property.
+        name: String,
+    },
     /// `--feature-id` names an accumulated column: a cluster's aggregated
     /// value identifies no single feature (#443).
     #[error(

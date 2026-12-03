@@ -281,9 +281,10 @@ pub(super) struct PublishedNames {
     /// Decided once per export from the schema, so a column has the same
     /// type in every tile, level, input partition and shard.
     pub(super) stringified: HashSet<String>,
-    /// Columns already warned about for holding integers past 2^53, shared
-    /// by every view and batch of one export so each warns once.
-    pub(super) wide_warned: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Published names of the 64-bit integer properties seen holding a
+    /// value past 2^53 (#942), shared by every view and batch of one export,
+    /// so the report names each once. Sorted, so the report is too.
+    pub(super) wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 impl PublishedNames {
@@ -318,7 +319,7 @@ impl PublishedNames {
             properties: None,
             canonical: None,
             stringified: HashSet::new(),
-            wide_warned: Arc::default(),
+            wide_columns: Arc::default(),
         }
     }
 
@@ -370,7 +371,7 @@ impl PublishedNames {
             properties: Some(descriptor.properties().iter().copied().collect()),
             canonical: None,
             stringified: HashSet::new(),
-            wide_warned: Arc::default(),
+            wide_columns: Arc::default(),
         };
         names
     }
@@ -600,6 +601,17 @@ impl PublishedNames {
         self.stringified.contains(schema_name)
     }
 
+    /// The properties written as numbers that held an integer past 2^53 in
+    /// the batches extracted so far (#942), by published name, sorted.
+    pub(super) fn wide_integer_columns(&self) -> Vec<String> {
+        self.wide_columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// Whether a schema column is withheld from the tiles entirely.
     pub(super) fn is_suppressed(&self, schema_name: &str) -> bool {
         self.suppressed.contains(schema_name)
@@ -707,7 +719,7 @@ pub(super) struct AttrColumns<'a> {
     pub(super) input_row: Option<usize>,
     /// Per entry of `props`: how the column is written (#942).
     text: Vec<TextMode>,
-    wide_warned: Arc<std::sync::Mutex<HashSet<String>>>,
+    wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// How [`AttrColumns`] hands a property column to the row writer (#942).
@@ -721,9 +733,6 @@ enum TextMode {
     /// JavaScript client cannot hold exactly.
     WatchWide,
 }
-
-/// Largest integer magnitude a JavaScript number (an IEEE double) holds exactly.
-const MAX_SAFE_JS_INTEGER: u64 = 1 << 53;
 
 impl<'a> AttrColumns<'a> {
     pub(super) fn new(
@@ -766,14 +775,16 @@ impl<'a> AttrColumns<'a> {
             feature_id,
             input_row: input_row_column(schema),
             text,
-            wide_warned: published.wide_warned.clone(),
+            wide_columns: published.wide_columns.clone(),
         }
     }
 
     /// Column `idx` as the row writer should see it: cast to text when it
     /// is a `--string-property` (#942). A 64-bit integer column left as a
-    /// number is checked once per batch, and the first one holding a value
-    /// past 2^53 is reported (once per column per export).
+    /// number is checked once per batch, and one holding a value past 2^53
+    /// is recorded in [`PublishedNames::wide_integer_columns`]; the export
+    /// reports it once, as a
+    /// [`crate::diagnostics::Diagnostic::WideIntegerProperty`].
     fn column(&self, batch: &RecordBatch, k: usize) -> Result<arrow_array::ArrayRef, ExportError> {
         let (idx, name) = &self.props[k];
         let col = batch.column(*idx);
@@ -781,19 +792,14 @@ impl<'a> AttrColumns<'a> {
             TextMode::AsIs => Ok(col.clone()),
             TextMode::Cast => Ok(arrow_cast::cast(col.as_ref(), &DataType::Utf8)?),
             TextMode::WatchWide => {
-                if exceeds_js_safe_integer(col.as_ref())
-                    && self
-                        .wide_warned
+                if exceeds_exact_double(col.as_ref()) {
+                    let mut wide = self
+                        .wide_columns
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(name.to_string())
-                {
-                    log::warn!(target: LOG_TARGET,
-                        "[export] property {name:?} holds integers above 2^53; JavaScript \
-                         clients such as MapLibre GL JS read MVT numbers as doubles and \
-                         round them, so an id becomes a different id. Pass \
-                         --string-property {name} to write it as exact text"
-                    );
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !wide.contains(&**name) {
+                        wide.insert(name.to_string());
+                    }
                 }
                 Ok(col.clone())
             }
@@ -831,17 +837,26 @@ impl<'a> AttrColumns<'a> {
     }
 }
 
-/// Whether a 64-bit integer column holds a value whose magnitude is past
-/// 2^53, which a JavaScript number cannot represent exactly.
-fn exceeds_js_safe_integer(col: &dyn arrow_array::Array) -> bool {
+/// Whether a 64-bit integer column, plain or dictionary-encoded, holds a
+/// value a double cannot hold exactly (magnitude past 2^53). A dictionary
+/// is judged by its values, which can include entries no row uses: a rare
+/// false alarm beats reading the keys.
+fn exceeds_exact_double(col: &dyn arrow_array::Array) -> bool {
+    use crate::tile_format::MAX_EXACT_DOUBLE_INTEGER;
+    use arrow_arith::aggregate::{max, min};
     use arrow_array::types::{Int64Type, UInt64Type};
+    let past = |v: i128| v.abs() > MAX_EXACT_DOUBLE_INTEGER;
+    if let Some(dict) = col.as_any_dictionary_opt() {
+        return exceeds_exact_double(dict.values().as_ref());
+    }
     if let Some(a) = col.as_primitive_opt::<Int64Type>() {
-        let lo = arrow_arith::aggregate::min(a).unwrap_or(0);
-        let hi = arrow_arith::aggregate::max(a).unwrap_or(0);
-        return lo.unsigned_abs() > MAX_SAFE_JS_INTEGER || hi.unsigned_abs() > MAX_SAFE_JS_INTEGER;
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|v| past(v.into()));
     }
     if let Some(a) = col.as_primitive_opt::<UInt64Type>() {
-        return arrow_arith::aggregate::max(a).unwrap_or(0) > MAX_SAFE_JS_INTEGER;
+        return max(a).is_some_and(|v| past(v.into()));
     }
     false
 }
