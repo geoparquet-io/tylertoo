@@ -433,12 +433,21 @@ impl Diagnostic {
                 Self::CoveringRejected { reason: a, .. },
                 Self::CoveringRejected { reason: b, .. },
             ) => a == b,
-            (Self::PropertySkipped { name: a, .. }, Self::PropertySkipped { name: b, .. })
-            | (
-                Self::WideIntegerProperty { name: a, .. },
-                Self::WideIntegerProperty { name: b, .. },
-            ) => a == b,
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+            _ => {
+                std::mem::discriminant(self) == std::mem::discriminant(other)
+                    && self.property_name() == other.property_name()
+            }
+        }
+    }
+
+    /// The property a per-property event is about, which keys its count
+    /// (#434, #942); `None` for every other kind.
+    fn property_name(&self) -> Option<&str> {
+        match self {
+            Self::PropertySkipped { name, .. } | Self::WideIntegerProperty { name, .. } => {
+                Some(name)
+            }
+            _ => None,
         }
     }
 
