@@ -1038,8 +1038,12 @@ fn check_knob_columns(
     feature_id: Option<&str>,
     string_properties: &[String],
 ) -> Result<(), ConfigError> {
+    // A column the convert writes is not the selection's to drop.
+    let excluded = |name: &str| {
+        !options.properties.keeps(name) && !super::convert::writes_property(options, name)
+    };
     if let FeatureOrder::Column { name, .. } = feature_order {
-        if !options.properties.keeps(name) {
+        if excluded(name) {
             return Err(ConfigError::FeatureOrderColumnExcluded { name: name.clone() });
         }
     }
@@ -1059,10 +1063,7 @@ fn check_knob_columns(
             });
         }
     }
-    if let Some(name) = string_properties
-        .iter()
-        .find(|name| !options.properties.keeps(name))
-    {
+    if let Some(name) = string_properties.iter().find(|name| excluded(name)) {
         return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
     Ok(())
@@ -1779,7 +1780,6 @@ fn cell_table_options(
     layer: &str,
     table: &arrow_schema::Schema,
 ) -> TilesOptions {
-    let export = &parent.export;
     TilesOptions {
         convert: ConvertOptions {
             levels: LevelPlan::ZoomRange {
@@ -1789,24 +1789,7 @@ fn cell_table_options(
             ..read.clone()
         }
         .verbatim(),
-        // The cell tables carry only cells: no feature column to order or
-        // id by, and the merged archive's metadata is the merge's. A
-        // `--string-property` name the table holds (`point_count`, an
-        // accumulator, a category count) is text at every zoom of the layer;
-        // the others name feature columns.
-        export: ExportOptions {
-            metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
-            feature_order: FeatureOrder::default(),
-            feature_id: None,
-            string_properties: export
-                .string_properties
-                .iter()
-                .filter(|name| table.field_with_name(name).is_ok())
-                .cloned()
-                .collect(),
-            ..export.clone()
-        }
-        .verbatim(),
+        export: super::cells::cell_table_export(&parent.export, table).verbatim(),
         layer_name: Some(layer.to_string()),
         temp_compression: parent.temp_compression,
         ..TilesOptions::default()
@@ -2673,16 +2656,31 @@ mod tests {
             Field::new("cell", DataType::Utf8, false),
             Field::new("point_count", DataType::Int64, false),
         ]);
-        let parent = TilesOptions {
-            export: ExportOptions::default()
-                .with_string_properties(vec!["id".into(), "point_count".into()]),
+        let order = |name: &str| FeatureOrder::Column {
+            name: name.to_string(),
+            descending: true,
+        };
+        let parent = |feature_order| TilesOptions {
+            export: ExportOptions {
+                feature_order,
+                feature_id: Some("id".into()),
+                ..ExportOptions::default()
+                    .with_string_properties(vec!["id".into(), "point_count".into()])
+            },
             ..TilesOptions::default()
         };
-        let cells = cell_table_options(3, &ConvertOptions::default(), &parent, "cells", &table);
+        let read = ConvertOptions::default();
+        let cells = cell_table_options(3, &read, &parent(order("point_count")), "cells", &table);
         assert_eq!(
             cells.export.string_properties,
             vec!["point_count".to_string()]
         );
+        // An order the table holds the column of applies here too; the
+        // feature id never does.
+        assert_eq!(cells.export.feature_order, order("point_count"));
+        assert_eq!(cells.export.feature_id, None);
+        let cells = cell_table_options(3, &read, &parent(order("id")), "cells", &table);
+        assert_eq!(cells.export.feature_order, FeatureOrder::Input);
     }
 
     #[test]
@@ -2799,6 +2797,46 @@ mod tests {
             crate::error::Classify::kind(&err),
             crate::error::ErrorKind::Usage
         );
+    }
+
+    /// #942 review: the property selection picks input columns, so it does
+    /// not decide the ones the convert writes itself: `point_count` and the
+    /// `COL:value` counts under clustering, `coalesced_count` under line
+    /// coalescing. A knob may name one that an include list leaves out; an
+    /// input column the list leaves out is still refused.
+    #[test]
+    fn knobs_may_name_the_columns_the_convert_writes() {
+        use crate::overview::properties::PropertySelection;
+
+        let options = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some("kind".into()),
+            coalesce_lines: true,
+            properties: PropertySelection {
+                include: Some(vec!["id".into()]),
+                ..PropertySelection::default()
+            },
+            ..ConvertOptions::default()
+        };
+        let order = FeatureOrder::Column {
+            name: "point_count".into(),
+            descending: true,
+        };
+        let written = ["point_count", "kind:a", "kind:other", "coalesced_count"];
+        let written: Vec<String> = written.iter().map(ToString::to_string).collect();
+        check_knob_columns(&options, &order, None, &written).unwrap();
+        for name in ["name", "kind", "kindred:a"] {
+            assert!(
+                check_knob_columns(&options, &FeatureOrder::Input, None, &[name.into()]).is_err(),
+                "{name} is an input column"
+            );
+        }
+        let unclustered = ConvertOptions {
+            cluster: false,
+            coalesce_lines: false,
+            ..options
+        };
+        check_knob_columns(&unclustered, &order, None, &[]).unwrap_err();
     }
 
     /// #386/#443: the knob-column guard fires before any work, with the

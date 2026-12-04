@@ -2328,23 +2328,26 @@ fn build_pyramid_validated(
                 error,
             })
         };
-        let tile = |input: &Path, (lo, hi): (u8, u8), convert: &ConvertOptions| {
-            tile_source_band(
-                input,
-                &band.layer,
-                (lo, hi),
-                convert,
-                opts,
-                diagnostics,
-                &SourceBandWork {
-                    named: &named,
-                    shared_zooms: &shared_zooms,
-                },
-            )
-        };
+        let tile =
+            |input: &Path, (lo, hi): (u8, u8), convert: &ConvertOptions, export: &ExportOptions| {
+                tile_source_band(
+                    input,
+                    &band.layer,
+                    (lo, hi),
+                    convert,
+                    opts,
+                    diagnostics,
+                    &SourceBandWork {
+                        named: &named,
+                        shared_zooms: &shared_zooms,
+                        export,
+                    },
+                )
+            };
 
+        let range = (band.min_zoom, band.max_zoom);
         let (archive, retained) = match band.cells {
-            None => tile(&band.input, (band.min_zoom, band.max_zoom), &opts.convert)?,
+            None => tile(&band.input, range, &opts.convert, &opts.export)?,
             Some(system) => {
                 // #332: one cell table per zoom, each tiled verbatim at its
                 // own zoom, then stitched into the band's one archive.
@@ -2363,7 +2366,7 @@ fn build_pyramid_validated(
                     &source,
                     None,
                     system,
-                    (band.min_zoom, band.max_zoom),
+                    range,
                     rollup,
                     &paths,
                     &resources,
@@ -2373,7 +2376,8 @@ fn build_pyramid_validated(
                 let verbatim = resources.verbatim();
                 let mut zooms = Vec::with_capacity(tables.len());
                 for (z, table) in (band.min_zoom..=band.max_zoom).zip(&tables) {
-                    zooms.push((z, tile(table, (z, z), &verbatim)?));
+                    let export = cell_table_export(table, &band.layer, &opts.export)?;
+                    zooms.push((z, tile(table, (z, z), &verbatim, &export)?));
                 }
                 drop(tables);
                 let parts: Vec<Band> = zooms
@@ -2444,11 +2448,29 @@ fn cell_resources(opts: &PyramidOptions) -> ConvertOptions {
     }
 }
 
+/// The options the cell table at `table` exports with: the run's, less
+/// what names a column the table does not hold
+/// ([`crate::overview::cells::cell_table_export`]).
+fn cell_table_export(
+    table: &Path,
+    layer: &str,
+    export: &ExportOptions,
+) -> Result<ExportOptions, PyramidError> {
+    let columns = crate::input_set::ConvertSource::resolve_path(table)
+        .and_then(|table| table.schema())
+        .map_err(|e| PyramidError::band_convert(layer.to_string(), e.into()))?;
+    Ok(crate::overview::cells::cell_table_export(export, &columns))
+}
+
 type TiledSourceBand = (Reserved, Vec<(Reserved, JointSource)>);
 
 struct SourceBandWork<'a> {
     named: &'a dyn Fn(&str) -> Result<Reserved, PyramidError>,
     shared_zooms: &'a [u8],
+    /// The options the band exports with, before its own range, layer and
+    /// spill: the run's for a source band, a cell table's for a cell band
+    /// ([`crate::overview::cells::cell_table_export`]).
+    export: &'a ExportOptions,
 }
 
 fn tile_source_band(
@@ -2463,6 +2485,7 @@ fn tile_source_band(
     let SourceBandWork {
         named,
         shared_zooms,
+        export,
     } = *work;
     let overview = named(".parquet")?;
     let archive = named(".pmtiles")?;
@@ -2495,15 +2518,11 @@ fn tile_source_band(
         min_zoom: Some(lo),
         // #427: the band's export spill goes where its intermediates go,
         // unless the caller placed it explicitly.
-        spill_dir: opts
-            .export
-            .spill_dir
-            .clone()
-            .or_else(|| opts.work_dir.clone()),
+        spill_dir: export.spill_dir.clone().or_else(|| opts.work_dir.clone()),
         // The final archive's metadata is `opts.metadata`, applied by the
         // merge; an intermediate archive passes nothing on.
         metadata: TilesetMetadata::default(),
-        ..opts.export.clone()
+        ..export.clone()
     };
     let (report, members) = crate::overview::export::export_pmtiles_for_join(
         &overview,
@@ -4769,6 +4788,7 @@ mod tests {
                 &SourceBandWork {
                     named: &named,
                     shared_zooms: &shared_zooms,
+                    export: &opts.export,
                 },
             )
             .unwrap();
@@ -4820,6 +4840,7 @@ mod tests {
             &SourceBandWork {
                 named: &named,
                 shared_zooms: &[],
+                export: &opts.export,
             },
         )
         .unwrap();
@@ -6528,6 +6549,70 @@ mod tests {
                 .sum::<usize>(),
             tiles.len()
         );
+    }
+
+    /// #942 review: a cell table holds `cell`, `point_count`, its
+    /// accumulators and category counts, never a feature column, so an
+    /// option naming a feature column must not fail a cell band, as in
+    /// `tiles`: `--string-property` keeps the names the table holds, and
+    /// `--feature-id` and the property selection are the feature band's
+    /// alone, as the docs say.
+    #[test]
+    fn cell_bands_take_only_the_export_options_their_table_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("points.parquet");
+        let geoms = (0..20)
+            .map(|i| {
+                Some(geo::Geometry::Point(geo::Point::new(
+                    -160.0 + f64::from(i) * 16.0,
+                    10.0,
+                )))
+            })
+            .collect::<Vec<_>>();
+        crate::overview::testutil::write_input(&input, &geoms, false, None);
+        let bands = [
+            Band::new(&input, "pts", 0, 1).with_cells(CellSystem::Grid),
+            Band::new(&input, "pts", 2, 3),
+        ];
+        let output = dir.path().join("cells.pmtiles");
+        let build = |export: ExportOptions| {
+            let _ = std::fs::remove_file(&output);
+            let opts = PyramidOptions {
+                export,
+                work_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            build_pyramid(&bands, &output, &opts).unwrap_or_else(|e| panic!("{e}"));
+        };
+
+        build(ExportOptions::default().with_string_properties(vec!["id".into()]));
+        let mut ids = 0;
+        for raw in decoded_tiles(&output).values() {
+            let tile = crate::vector_tile::Tile::decode(raw.as_slice()).unwrap();
+            for layer in &tile.layers {
+                for feature in &layer.features {
+                    for pair in feature.tags.chunks(2) {
+                        if layer.keys[pair[0] as usize] == "id" {
+                            assert!(layer.values[pair[1] as usize].string_value.is_some());
+                            ids += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(ids > 0, "the feature zooms write `id` as text");
+
+        build(ExportOptions {
+            feature_id: Some("id".into()),
+            ..Default::default()
+        });
+        build(ExportOptions {
+            properties: crate::overview::properties::PropertySelection {
+                include: Some(vec!["id".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
     }
 
     #[test]
