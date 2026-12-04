@@ -259,7 +259,7 @@ time, the overview still contains them.
 integer ids past 2^53, such as quadbin or S2 cells: JavaScript clients read
 tile numbers as doubles and round them. An MVT export warns about each
 integer property it writes as a number (a 64-bit integer, or a decimal
-without a fraction) that holds a value past 2^53, or below -2^52: MVT
+without a fraction) that holds a value past 2^53, or below –2^52: MVT
 stores a negative integer zigzag-encoded, which a JavaScript decoder reads
 exactly only that far. The overview keeps the number, so
 [`--sort-key`](cli.md#option-sort-key), [`--filter`](cli.md#option-filter),
