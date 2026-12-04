@@ -90,11 +90,11 @@ pub fn tylertoo_io::BatchWriter<W>::flush(&mut self) -> core::result::Result<(),
 pub fn tylertoo_io::BatchWriter<W>::in_progress_size(&self) -> usize
 pub fn tylertoo_io::BatchWriter<W>::into_serialized_writer(self) -> core::result::Result<(parquet::file::writer::SerializedFileWriter<W>, parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory), parquet::errors::ParquetError>
 pub fn tylertoo_io::BatchWriter<W>::write(&mut self, &arrow_array::record_batch::RecordBatch) -> core::result::Result<(), parquet::errors::ParquetError>
-impl<W> core::marker::Freeze for tylertoo_io::BatchWriter<W> where parquet::arrow::arrow_writer::ArrowWriter<W>: core::marker::Freeze
-impl<W> core::marker::Send for tylertoo_io::BatchWriter<W> where parquet::arrow::arrow_writer::ArrowWriter<W>: core::marker::Send
+impl<W> core::marker::Freeze for tylertoo_io::BatchWriter<W> where W: core::marker::Freeze
+impl<W> core::marker::Send for tylertoo_io::BatchWriter<W>
 impl<W> !core::marker::Sync for tylertoo_io::BatchWriter<W>
-impl<W> core::marker::Unpin for tylertoo_io::BatchWriter<W> where parquet::arrow::arrow_writer::ArrowWriter<W>: core::marker::Unpin
-impl<W> core::marker::UnsafeUnpin for tylertoo_io::BatchWriter<W> where parquet::arrow::arrow_writer::ArrowWriter<W>: core::marker::UnsafeUnpin
+impl<W> core::marker::Unpin for tylertoo_io::BatchWriter<W> where W: core::marker::Unpin
+impl<W> core::marker::UnsafeUnpin for tylertoo_io::BatchWriter<W> where W: core::marker::UnsafeUnpin
 impl<W> !core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::BatchWriter<W>
 impl<W> !core::panic::unwind_safe::UnwindSafe for tylertoo_io::BatchWriter<W>
 pub struct tylertoo_io::IpcFileWriter<W: core::io::write::Write>(_)
@@ -103,13 +103,13 @@ pub fn tylertoo_io::IpcFileWriter<W>::finish(&mut self) -> core::result::Result<
 pub fn tylertoo_io::IpcFileWriter<W>::into_inner(self) -> core::result::Result<W, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::IpcFileWriter<W>::try_new(W, &arrow_schema::schema::Schema) -> core::result::Result<Self, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::IpcFileWriter<W>::write(&mut self, &arrow_array::record_batch::RecordBatch) -> core::result::Result<(), arrow_schema::error::ArrowError>
-impl<W> core::marker::Freeze for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::marker::Freeze
-impl<W> core::marker::Send for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::marker::Send
-impl<W> core::marker::Sync for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::marker::Sync
-impl<W> core::marker::Unpin for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::marker::Unpin
-impl<W> core::marker::UnsafeUnpin for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::marker::UnsafeUnpin
-impl<W> core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::panic::unwind_safe::RefUnwindSafe
-impl<W> core::panic::unwind_safe::UnwindSafe for tylertoo_io::IpcFileWriter<W> where arrow_ipc::writer::FileWriter<W>: core::panic::unwind_safe::UnwindSafe
+impl<W> core::marker::Freeze for tylertoo_io::IpcFileWriter<W> where W: core::marker::Freeze
+impl<W> core::marker::Send for tylertoo_io::IpcFileWriter<W> where W: core::marker::Send
+impl<W> core::marker::Sync for tylertoo_io::IpcFileWriter<W> where W: core::marker::Sync
+impl<W> core::marker::Unpin for tylertoo_io::IpcFileWriter<W> where W: core::marker::Unpin
+impl<W> core::marker::UnsafeUnpin for tylertoo_io::IpcFileWriter<W> where W: core::marker::UnsafeUnpin
+impl<W> core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::IpcFileWriter<W> where W: core::panic::unwind_safe::RefUnwindSafe
+impl<W> core::panic::unwind_safe::UnwindSafe for tylertoo_io::IpcFileWriter<W> where W: core::panic::unwind_safe::UnwindSafe
 pub struct tylertoo_io::IpcIndexedReader
 impl tylertoo_io::IpcIndexedReader
 pub fn tylertoo_io::IpcIndexedReader::read_batch(&self, u64, u64) -> core::result::Result<arrow_array::record_batch::RecordBatch, arrow_schema::error::ArrowError>
@@ -132,11 +132,11 @@ pub type tylertoo_io::IpcStreamReader<R>::Item = core::result::Result<arrow_arra
 pub fn tylertoo_io::IpcStreamReader<R>::next(&mut self) -> core::option::Option<Self::Item>
 impl<R: core::fmt::Debug + alloc::io::read::Read> core::fmt::Debug for tylertoo_io::IpcStreamReader<R>
 pub fn tylertoo_io::IpcStreamReader<R>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<R> core::marker::Freeze for tylertoo_io::IpcStreamReader<R> where arrow_ipc::reader::StreamReader<SpillInput<R>>: core::marker::Freeze
-impl<R> core::marker::Send for tylertoo_io::IpcStreamReader<R> where arrow_ipc::reader::StreamReader<SpillInput<R>>: core::marker::Send
-impl<R> core::marker::Sync for tylertoo_io::IpcStreamReader<R> where arrow_ipc::reader::StreamReader<SpillInput<R>>: core::marker::Sync
-impl<R> core::marker::Unpin for tylertoo_io::IpcStreamReader<R> where arrow_ipc::reader::StreamReader<SpillInput<R>>: core::marker::Unpin
-impl<R> core::marker::UnsafeUnpin for tylertoo_io::IpcStreamReader<R> where arrow_ipc::reader::StreamReader<SpillInput<R>>: core::marker::UnsafeUnpin
+impl<R> core::marker::Freeze for tylertoo_io::IpcStreamReader<R> where R: core::marker::Freeze
+impl<R> core::marker::Send for tylertoo_io::IpcStreamReader<R> where R: core::marker::Send
+impl<R> core::marker::Sync for tylertoo_io::IpcStreamReader<R> where R: core::marker::Sync
+impl<R> core::marker::Unpin for tylertoo_io::IpcStreamReader<R> where R: core::marker::Unpin
+impl<R> core::marker::UnsafeUnpin for tylertoo_io::IpcStreamReader<R> where R: core::marker::UnsafeUnpin
 impl<R> !core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::IpcStreamReader<R>
 impl<R> !core::panic::unwind_safe::UnwindSafe for tylertoo_io::IpcStreamReader<R>
 pub struct tylertoo_io::IpcStreamWriter<W: core::io::write::Write>
@@ -147,13 +147,13 @@ pub fn tylertoo_io::IpcStreamWriter<W>::finish(&mut self) -> core::result::Resul
 pub fn tylertoo_io::IpcStreamWriter<W>::try_new(W, &arrow_schema::schema::Schema) -> core::result::Result<Self, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::IpcStreamWriter<W>::try_new_with_compression(W, &arrow_schema::schema::Schema, tylertoo_io::IpcCompression) -> core::result::Result<Self, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::IpcStreamWriter<W>::write(&mut self, &arrow_array::record_batch::RecordBatch) -> core::result::Result<(), arrow_schema::error::ArrowError>
-impl<W> core::marker::Freeze for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::marker::Freeze
-impl<W> core::marker::Send for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::marker::Send
-impl<W> core::marker::Sync for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::marker::Sync
-impl<W> core::marker::Unpin for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::marker::Unpin
-impl<W> core::marker::UnsafeUnpin for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::marker::UnsafeUnpin
-impl<W> core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::panic::unwind_safe::RefUnwindSafe
-impl<W> core::panic::unwind_safe::UnwindSafe for tylertoo_io::IpcStreamWriter<W> where SpillWriter<W>: core::panic::unwind_safe::UnwindSafe
+impl<W> core::marker::Freeze for tylertoo_io::IpcStreamWriter<W>
+impl<W> core::marker::Send for tylertoo_io::IpcStreamWriter<W> where W: core::marker::Send
+impl<W> core::marker::Sync for tylertoo_io::IpcStreamWriter<W> where W: core::marker::Sync
+impl<W> core::marker::Unpin for tylertoo_io::IpcStreamWriter<W>
+impl<W> core::marker::UnsafeUnpin for tylertoo_io::IpcStreamWriter<W>
+impl<W> core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::IpcStreamWriter<W> where W: core::panic::unwind_safe::RefUnwindSafe
+impl<W> core::panic::unwind_safe::UnwindSafe for tylertoo_io::IpcStreamWriter<W> where W: core::panic::unwind_safe::UnwindSafe
 pub struct tylertoo_io::LargestByteArrayColumn
 pub tylertoo_io::LargestByteArrayColumn::column: alloc::string::String
 pub tylertoo_io::LargestByteArrayColumn::total_bytes: u64
@@ -266,11 +266,11 @@ pub fn tylertoo_io::UntrustedIpcReader<R>::schema(&self) -> arrow_schema::schema
 impl<R: alloc::io::read::Read + core::io::seek::Seek> core::iter::traits::iterator::Iterator for tylertoo_io::UntrustedIpcReader<R>
 pub type tylertoo_io::UntrustedIpcReader<R>::Item = core::result::Result<arrow_array::record_batch::RecordBatch, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::UntrustedIpcReader<R>::next(&mut self) -> core::option::Option<Self::Item>
-impl<R> core::marker::Freeze for tylertoo_io::UntrustedIpcReader<R> where arrow_ipc::reader::FileReader<R>: core::marker::Freeze
-impl<R> core::marker::Send for tylertoo_io::UntrustedIpcReader<R> where arrow_ipc::reader::FileReader<R>: core::marker::Send
-impl<R> core::marker::Sync for tylertoo_io::UntrustedIpcReader<R> where arrow_ipc::reader::FileReader<R>: core::marker::Sync
-impl<R> core::marker::Unpin for tylertoo_io::UntrustedIpcReader<R> where arrow_ipc::reader::FileReader<R>: core::marker::Unpin
-impl<R> core::marker::UnsafeUnpin for tylertoo_io::UntrustedIpcReader<R> where arrow_ipc::reader::FileReader<R>: core::marker::UnsafeUnpin
+impl<R> core::marker::Freeze for tylertoo_io::UntrustedIpcReader<R> where R: core::marker::Freeze
+impl<R> core::marker::Send for tylertoo_io::UntrustedIpcReader<R> where R: core::marker::Send
+impl<R> core::marker::Sync for tylertoo_io::UntrustedIpcReader<R> where R: core::marker::Sync
+impl<R> core::marker::Unpin for tylertoo_io::UntrustedIpcReader<R> where R: core::marker::Unpin
+impl<R> core::marker::UnsafeUnpin for tylertoo_io::UntrustedIpcReader<R> where R: core::marker::UnsafeUnpin
 impl<R> !core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::UntrustedIpcReader<R>
 impl<R> !core::panic::unwind_safe::UnwindSafe for tylertoo_io::UntrustedIpcReader<R>
 pub const tylertoo_io::BYTE_ARRAY_BATCH_LIMIT: u64

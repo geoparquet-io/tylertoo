@@ -475,16 +475,22 @@ similarity-rs --threshold 0.95 --min-lines 10 --skip-test \
   --fail-on-duplicates crates/core/src crates/cli/src crates/python/src
 npx --yes jscpd@4.0.5 --config .jscpd.json
 
-# Public API surface against the baseline in
-# crates/core/api/tylertoo-core.txt. The Public API
-# step in ci.yml pins the nightly, because rustdoc
-# output drifts between nightlies.
-cargo install cargo-public-api        # once
+# Public API surface against the baselines in
+# crates/core/api/tylertoo-core.txt and
+# crates/io/api/tylertoo-io.txt. The Public API
+# step in ci.yml pins the nightly and the tool,
+# because their output drifts between versions:
+# reinstall when either pin changes.
+cargo install cargo-public-api \
+  --version 0.53.0 --locked           # once per pin
 rustup toolchain install \
-  nightly-2026-09-15                  # once
+  nightly-2026-09-15                  # once per pin
 cd crates/core
 cargo +nightly-2026-09-15 public-api \
   --simplified | diff -u api/tylertoo-core.txt -
+cd ../io
+cargo +nightly-2026-09-15 public-api \
+  --simplified | diff -u api/tylertoo-io.txt -
 cd ../..
 
 # Supply chain (policy in deny.toml)
