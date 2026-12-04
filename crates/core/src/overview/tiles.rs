@@ -1751,11 +1751,13 @@ fn tile_cell_table(
     parent: &TilesOptions,
     layer: &str,
 ) -> Result<Box<TilesReport>, TilesError> {
-    let cells = cell_table_options(z, read, parent, layer);
     let input = TilesInput::Path(table.to_path_buf());
+    let source = input.source().map_err(TilesError::Convert)?;
+    let columns = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
+    let cells = cell_table_options(z, read, parent, layer, &columns);
     match convert_to_pmtiles_validated(
         &input,
-        || input.source(),
+        move || Ok(source),
         archive,
         &cells.validate()?,
         &mut (),
@@ -1768,12 +1770,14 @@ fn tile_cell_table(
 }
 
 /// The run that tiles one zoom's cell table: the parent's export and temp
-/// codec, verbatim at `z`.
+/// codec, verbatim at `z`. `table` is the cell table's schema: the parent's
+/// `--string-property` names that it holds stay text here too (#942).
 fn cell_table_options(
     z: u8,
     read: &ConvertOptions,
     parent: &TilesOptions,
     layer: &str,
+    table: &arrow_schema::Schema,
 ) -> TilesOptions {
     let export = &parent.export;
     TilesOptions {
@@ -1786,11 +1790,20 @@ fn cell_table_options(
         }
         .verbatim(),
         // The cell tables carry only cells: no feature column to order or
-        // id by, and the merged archive's metadata is the merge's.
+        // id by, and the merged archive's metadata is the merge's. A
+        // `--string-property` name the table holds (`point_count`, an
+        // accumulator, a category count) is text at every zoom of the layer;
+        // the others name feature columns.
         export: ExportOptions {
             metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
             feature_order: FeatureOrder::default(),
             feature_id: None,
+            string_properties: export
+                .string_properties
+                .iter()
+                .filter(|name| table.field_with_name(name).is_ok())
+                .cloned()
+                .collect(),
             ..export.clone()
         }
         .verbatim(),
@@ -2621,9 +2634,55 @@ mod tests {
                 temp_compression: codec,
                 ..TilesOptions::default()
             };
-            let cells = cell_table_options(3, &ConvertOptions::default(), &parent, "cells");
+            let cells = cell_table_options(
+                3,
+                &ConvertOptions::default(),
+                &parent,
+                "cells",
+                &arrow_schema::Schema::empty(),
+            );
             assert_eq!(cells.temp_compression, codec);
         }
+    }
+
+    /// #942: a cell table holds only `cell`, `point_count`, its accumulators
+    /// and category counts, so `--string-property`, which names feature
+    /// columns, must not fail a cell band. The cell zooms take the names
+    /// their table holds; the feature zooms take them all.
+    #[test]
+    fn cell_bands_take_the_string_properties_their_table_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("points.parquet");
+        points_input(&input);
+        let mut options = zoomed_options(3, 4);
+        options.cell_bands = vec![CellBand::new(
+            0,
+            2,
+            crate::overview::cells::CellSystem::Grid,
+        )];
+        options.export.string_properties = vec!["id".into()];
+        convert_to_pmtiles(
+            &TilesInput::Path(input),
+            &dir.path().join("o.pmtiles"),
+            &options,
+        )
+        .expect("a cell band takes --string-property id");
+
+        use arrow_schema::{DataType, Field, Schema};
+        let table = Schema::new(vec![
+            Field::new("cell", DataType::Utf8, false),
+            Field::new("point_count", DataType::Int64, false),
+        ]);
+        let parent = TilesOptions {
+            export: ExportOptions::default()
+                .with_string_properties(vec!["id".into(), "point_count".into()]),
+            ..TilesOptions::default()
+        };
+        let cells = cell_table_options(3, &ConvertOptions::default(), &parent, "cells", &table);
+        assert_eq!(
+            cells.export.string_properties,
+            vec!["point_count".to_string()]
+        );
     }
 
     #[test]
