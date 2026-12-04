@@ -74,6 +74,7 @@ Args:
     extent: See `export_pmtiles()`.
     partition_wave: See `export_pmtiles()`.
     feature_id: See `export_pmtiles()`.
+    string_properties: See `export_pmtiles()`.
     keep_overview: Keep the intermediate overview file at this path
         instead of removing it. Its directory must exist.
     temp_compression: Compression of the temporary intermediate

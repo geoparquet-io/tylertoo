@@ -14,7 +14,7 @@ Diagnostics go to Python's `logging` under the `tylertoo_core` logger: the warni
 
 Input must be sorted in Hilbert order (`gpio sort hilbert`); tylertoo never reorders rows. `overview()` and `convert()` raise a `UserWarning` when the input is not sorted by location.
 
-Advice a caller owes a response to (unsorted input, a disk that may run out, a size valve that fell back to `valve_scope="tile"`) is a `UserWarning`, not a log record: raised as the call returns, whether it succeeds or fails, whatever the logging configuration.
+Advice a caller owes a response to (unsorted input, a disk that may run out, a size valve that fell back to `valve_scope="tile"`, an integer property JavaScript clients would round) is a `UserWarning`, not a log record: raised as the call returns, whether it succeeds or fails, whatever the logging configuration.
 
 ## `overview`
 
@@ -254,6 +254,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `exclude_properties`: Drop these properties from the tiles. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property, writing geometry-only tiles. `include_properties` overrides it.
 * `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID.
+* `string_properties`: Properties to write as text in every tile, such as 64-bit ids (quadbin, S2 cells) that JavaScript clients would round past 2^53 as numbers. Each name must be a property the export writes.
 * `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) used when memory runs short.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
 * `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
@@ -368,6 +369,7 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `extent`: See `export_pmtiles()`.
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`. Every GeoParquet band must have the column.
+* `string_properties`: See `export_pmtiles()`. Every GeoParquet band must have each column; a cell band writes as text the ones its cells hold, such as `point_count`.
 * `include_properties`: Keep only these properties in the tiles of GeoParquet bands. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles of GeoParquet bands. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property from the tiles of GeoParquet bands. `include_properties` overrides it.
@@ -694,6 +696,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `extent`: See `export_pmtiles()`.
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`.
+* `string_properties`: See `export_pmtiles()`.
 * `keep_overview`: Keep the intermediate overview file at this path instead of removing it. Its directory must exist.
 * `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.

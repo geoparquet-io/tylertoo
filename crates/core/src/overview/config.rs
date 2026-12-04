@@ -380,11 +380,11 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
-    /// A knob reads the `--layer-column` column, which no layer keeps
-    /// (#821).
+    /// A knob reads or writes the `--layer-column` column, which no layer
+    /// keeps (#821).
     #[error(
         "--layer-column {name:?} decides each feature's layer and is not kept as a property, \
-         so {knob} cannot read it"
+         so {knob} cannot use it"
     )]
     #[non_exhaustive]
     LayerColumnReadByKnob {
