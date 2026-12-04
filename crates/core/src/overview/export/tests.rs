@@ -11844,3 +11844,235 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
 fn stage_logs_keep_the_export_target() {
     assert_eq!(LOG_TARGET, "tylertoo_core::overview::export");
 }
+
+/// #942: `--string-property` writes a 64-bit id as its exact decimal text,
+/// in every row, and advertises the field as `String`. JS clients read MVT
+/// integers as doubles, so an id above 2^53 would otherwise round.
+#[test]
+fn string_property_writes_wide_integers_as_exact_text() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("cell", DataType::UInt64, true),
+        Field::new("rank", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let big = 5_256_304_690_232_033_279_i64;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(big), None])) as ArrayRef,
+            Arc::new(arrow_array::UInt64Array::from(vec![
+                Some(u64::MAX),
+                Some(7),
+            ])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(&schema, 3, &["geoid".to_string(), "cell".to_string()])
+        .unwrap();
+    let mut attrs = AttrColumns::new(&schema, 3, &published, None)
+        .extract(&batch)
+        .unwrap();
+    let pairs = |p: &SharedProps| -> Vec<(String, PropertyValue)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        pairs(&attrs.props(0)),
+        vec![
+            ("geoid".to_string(), PropertyValue::String(big.to_string())),
+            (
+                "cell".to_string(),
+                PropertyValue::String(u64::MAX.to_string())
+            ),
+            ("rank".to_string(), PropertyValue::Int(1)),
+        ]
+    );
+    // A null stays absent, as for any other column.
+    assert_eq!(
+        pairs(&attrs.props(1)),
+        vec![
+            ("cell".to_string(), PropertyValue::String("7".into())),
+            ("rank".to_string(), PropertyValue::Int(2)),
+        ]
+    );
+    let fields = field_metadata(&schema, Some(3), &published);
+    assert_eq!(fields.get("geoid").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("cell").map(String::as_str), Some("String"));
+    assert_eq!(fields.get("rank").map(String::as_str), Some("Number"));
+}
+
+/// #942: `--string-property` names published properties; a name the export
+/// does not publish is a typo and fails before any tile is written.
+#[test]
+fn string_property_rejects_unknown_column() {
+    let schema = Schema::new(vec![
+        Field::new("geoid", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]);
+    let err = PublishedNames::identity()
+        .with_string_properties(&schema, 1, &["goeid".to_string()])
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExportError::UnknownStringProperty { name, .. } if name == "goeid"),
+        "{err:?}"
+    );
+}
+
+/// #942: an integer property left as a number is watched for values a
+/// JavaScript MVT decoder reads as a rounded double: past 2^53, or below
+/// -2^52, since a negative int is zigzag-encoded (`2|v| - 1`) and decoded
+/// as a double before the sign is restored. Plain or dictionary-encoded,
+/// 64-bit or an unscaled decimal (scale <= 0), which the encoder writes as
+/// an int. A `--string-property` column reaches the tile as text, so it is
+/// not watched, and nor is a decimal with a fraction.
+#[test]
+fn wide_integer_columns_are_recorded_where_javascript_rounds_them() {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{Decimal128Array, DictionaryArray, Int32Array, UInt64Array};
+
+    let edge = 1_i64 << 53;
+    let neg_edge = -(1_i64 << 52);
+    let uedge = 1_u64 << 53;
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+    let decimal = |values: Vec<Option<i128>>, scale: i8| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(20, scale)
+                .unwrap(),
+        )
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("at_edge", DataType::Int64, true),
+        Field::new("past_neg", DataType::Int64, true),
+        Field::new("min", DataType::Int64, true),
+        Field::new("u_edge", DataType::UInt64, true),
+        Field::new("u_past", DataType::UInt64, true),
+        Field::new("nulls", DataType::Int64, true),
+        Field::new("dict", dict_type, true),
+        Field::new("as_text", DataType::Int64, true),
+        Field::new("dec_edge", DataType::Decimal128(20, 0), true),
+        Field::new("dec_past", DataType::Decimal128(20, 0), true),
+        Field::new("dec_shifted", DataType::Decimal128(20, -3), true),
+        Field::new("dec_fraction", DataType::Decimal128(20, 2), true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let dict = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 0]),
+        Arc::new(Int64Array::from(vec![edge + 1])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(edge), Some(neg_edge)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), Some(neg_edge - 1)])),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
+            Arc::new(UInt64Array::from(vec![Some(uedge), Some(0)])),
+            Arc::new(UInt64Array::from(vec![Some(uedge + 1), None])),
+            Arc::new(Int64Array::from(vec![None::<i64>, None])),
+            Arc::new(dict),
+            Arc::new(Int64Array::from(vec![Some(i64::MAX), None])),
+            decimal(vec![Some(edge.into()), Some(neg_edge.into())], 0),
+            decimal(vec![Some(i128::from(edge) + 1), None], 0),
+            // 10^13 × 10^3 = 10^16, past 2^53 once scaled.
+            decimal(vec![Some(10_i128.pow(13)), None], -3),
+            decimal(vec![Some(1 << 60), None], 2),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(&schema, 12, &["as_text".to_string()])
+        .unwrap();
+    AttrColumns::new(&schema, 12, &published, None)
+        .extract(&batch)
+        .unwrap();
+    assert_eq!(
+        published.wide_integer_columns(),
+        vec![
+            "dec_past",
+            "dec_shifted",
+            "dict",
+            "min",
+            "past_neg",
+            "u_past"
+        ]
+    );
+}
+
+/// #942: an MVT export whose integer property holds a value past 2^53 says
+/// so once, as a report diagnostic naming the property, however many
+/// levels and batches hold it. `--string-property` on that column silences
+/// it, and the ids within 2^53 of an ordinary export never raise it.
+#[test]
+fn wide_integer_property_is_reported_once_per_export() {
+    use crate::diagnostics::Diagnostic;
+
+    let wide = |report: &ExportReport| -> Vec<(String, usize)> {
+        report
+            .diagnostics
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::WideIntegerProperty { name, count } => Some((name.clone(), *count)),
+                _ => None,
+            })
+            .collect()
+    };
+    let points = |n: usize| -> Vec<Geometry<f64>> {
+        (0..n)
+            .map(|i| Geometry::Point(Point::new(-3.7 + i as f64 * 0.01, 40.0)))
+            .collect()
+    };
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[
+            (vec![big, big + 1, big + 2], points(3)),
+            (vec![big, big + 1], points(2)),
+        ],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let report = export_pmtiles(tin.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![("id".to_string(), 1)]);
+
+    let as_text = ExportOptions::default().with_string_properties(vec!["id".to_string()]);
+    let report = export_pmtiles(tin.path(), tout.path(), &as_text).unwrap();
+    assert_eq!(wide(&report), vec![]);
+
+    let narrow = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(narrow.path(), &[(vec![1, 2, 3], points(3))]);
+    let report = export_pmtiles(narrow.path(), tout.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(wide(&report), vec![]);
+}
+
+/// #942: an MLT tile keeps an integer past 2^53 as a 64-bit column, which
+/// GL JS reads exactly (as a `BigInt`), so the MVT-only warning stays quiet.
+#[cfg(feature = "mlt")]
+#[test]
+fn wide_integer_property_is_not_reported_for_mlt() {
+    use crate::diagnostics::Diagnostic;
+
+    let big = (1_i64 << 62) + 1;
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_fixture(
+        tin.path(),
+        &[(vec![big], vec![Geometry::Point(Point::new(-3.7, 40.0))])],
+    );
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let mlt = ExportOptions::default().with_tile_format(TileFormat::Mlt);
+    let report = export_pmtiles(tin.path(), tout.path(), &mlt).unwrap();
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+}

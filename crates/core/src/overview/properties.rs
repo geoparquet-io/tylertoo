@@ -42,8 +42,8 @@ pub struct PropertySelection {
     /// Properties dropped (`-x`). Ignored when `include` is given.
     #[serde(
         rename = "exclude_properties",
-        serialize_with = "serialize_exclude",
-        deserialize_with = "deserialize_exclude"
+        serialize_with = "serialize_names",
+        deserialize_with = "deserialize_names"
     )]
     #[cfg_attr(
         feature = "cli",
@@ -106,7 +106,8 @@ pub enum PropertySelectionError {
     RequiredByKnob { name: String, knob: String },
 }
 
-fn serialize_exclude<S: serde::Serializer>(
+/// A name list, written as `null` when empty (Python's default `None`).
+pub(crate) fn serialize_names<S: serde::Serializer>(
     names: &[String],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -118,7 +119,8 @@ fn serialize_exclude<S: serde::Serializer>(
     }
 }
 
-fn deserialize_exclude<'de, D: serde::Deserializer<'de>>(
+/// A name list, with `null` (Python's `None`) read as empty.
+pub(crate) fn deserialize_names<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     use serde::Deserialize;

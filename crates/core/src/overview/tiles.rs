@@ -521,6 +521,7 @@ impl TilesOptions {
             ),
             ("--feature-order", e.feature_order != defaults.feature_order),
             ("--feature-id", e.feature_id.is_some()),
+            ("--string-property", !e.string_properties.is_empty()),
             ("--keep-overview", self.keep_overview.is_some()),
             ("--tile-range", e.tile_range.is_some()),
         ]
@@ -606,6 +607,7 @@ impl TilesOptions {
             &self.convert,
             &self.export.feature_order,
             self.export.feature_id.as_deref(),
+            &self.export.string_properties,
         )?;
         if run == Run::PlanOnly && self.convert.save_plan.is_none() {
             return Err(ConfigError::PlanOnlyWithoutSavePlan.into());
@@ -1028,14 +1030,20 @@ fn check_keep_overview(keep_overview: Option<&Path>) -> Result<(), ConfigError> 
     Ok(())
 }
 
-/// The feature-order / feature-id vs property-selection guard (#386/#443).
+/// The feature-order / feature-id / string-property vs property-selection
+/// guard (#386/#443/#942).
 fn check_knob_columns(
     options: &ConvertOptions,
     feature_order: &FeatureOrder,
     feature_id: Option<&str>,
+    string_properties: &[String],
 ) -> Result<(), ConfigError> {
+    // A column the convert writes is not the selection's to drop.
+    let excluded = |name: &str| {
+        !options.properties.keeps(name) && !super::convert::writes_property(options, name)
+    };
     if let FeatureOrder::Column { name, .. } = feature_order {
-        if !options.properties.keeps(name) {
+        if excluded(name) {
             return Err(ConfigError::FeatureOrderColumnExcluded { name: name.clone() });
         }
     }
@@ -1054,6 +1062,9 @@ fn check_knob_columns(
                 op: spec.op.as_str().to_string(),
             });
         }
+    }
+    if let Some(name) = string_properties.iter().find(|name| excluded(name)) {
+        return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
     Ok(())
 }
@@ -1741,11 +1752,13 @@ fn tile_cell_table(
     parent: &TilesOptions,
     layer: &str,
 ) -> Result<Box<TilesReport>, TilesError> {
-    let cells = cell_table_options(z, read, parent, layer);
     let input = TilesInput::Path(table.to_path_buf());
+    let source = input.source().map_err(TilesError::Convert)?;
+    let columns = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
+    let cells = cell_table_options(z, read, parent, layer, &columns);
     match convert_to_pmtiles_validated(
         &input,
-        || input.source(),
+        move || Ok(source),
         archive,
         &cells.validate()?,
         &mut (),
@@ -1758,14 +1771,15 @@ fn tile_cell_table(
 }
 
 /// The run that tiles one zoom's cell table: the parent's export and temp
-/// codec, verbatim at `z`.
+/// codec, verbatim at `z`. `table` is the cell table's schema: the parent's
+/// `--string-property` names that it holds stay text here too (#942).
 fn cell_table_options(
     z: u8,
     read: &ConvertOptions,
     parent: &TilesOptions,
     layer: &str,
+    table: &arrow_schema::Schema,
 ) -> TilesOptions {
-    let export = &parent.export;
     TilesOptions {
         convert: ConvertOptions {
             levels: LevelPlan::ZoomRange {
@@ -1775,15 +1789,7 @@ fn cell_table_options(
             ..read.clone()
         }
         .verbatim(),
-        // The cell tables carry only cells: no feature column to order or
-        // id by, and the merged archive's metadata is the merge's.
-        export: ExportOptions {
-            metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
-            feature_order: FeatureOrder::default(),
-            feature_id: None,
-            ..export.clone()
-        }
-        .verbatim(),
+        export: super::cells::cell_table_export(&parent.export, table).verbatim(),
         layer_name: Some(layer.to_string()),
         temp_compression: parent.temp_compression,
         ..TilesOptions::default()
@@ -2611,9 +2617,70 @@ mod tests {
                 temp_compression: codec,
                 ..TilesOptions::default()
             };
-            let cells = cell_table_options(3, &ConvertOptions::default(), &parent, "cells");
+            let cells = cell_table_options(
+                3,
+                &ConvertOptions::default(),
+                &parent,
+                "cells",
+                &arrow_schema::Schema::empty(),
+            );
             assert_eq!(cells.temp_compression, codec);
         }
+    }
+
+    /// #942: a cell table holds only `cell`, `point_count`, its accumulators
+    /// and category counts, so `--string-property`, which names feature
+    /// columns, must not fail a cell band. The cell zooms take the names
+    /// their table holds; the feature zooms take them all.
+    #[test]
+    fn cell_bands_take_the_string_properties_their_table_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("points.parquet");
+        points_input(&input);
+        let mut options = zoomed_options(3, 4);
+        options.cell_bands = vec![CellBand::new(
+            0,
+            2,
+            crate::overview::cells::CellSystem::Grid,
+        )];
+        options.export.string_properties = vec!["id".into()];
+        convert_to_pmtiles(
+            &TilesInput::Path(input),
+            &dir.path().join("o.pmtiles"),
+            &options,
+        )
+        .expect("a cell band takes --string-property id");
+
+        use arrow_schema::{DataType, Field, Schema};
+        let table = Schema::new(vec![
+            Field::new("cell", DataType::Utf8, false),
+            Field::new("point_count", DataType::Int64, false),
+        ]);
+        let order = |name: &str| FeatureOrder::Column {
+            name: name.to_string(),
+            descending: true,
+        };
+        let parent = |feature_order| TilesOptions {
+            export: ExportOptions {
+                feature_order,
+                feature_id: Some("id".into()),
+                ..ExportOptions::default()
+                    .with_string_properties(vec!["id".into(), "point_count".into()])
+            },
+            ..TilesOptions::default()
+        };
+        let read = ConvertOptions::default();
+        let cells = cell_table_options(3, &read, &parent(order("point_count")), "cells", &table);
+        assert_eq!(
+            cells.export.string_properties,
+            vec!["point_count".to_string()]
+        );
+        // An order the table holds the column of applies here too; the
+        // feature id never does.
+        assert_eq!(cells.export.feature_order, order("point_count"));
+        assert_eq!(cells.export.feature_id, None);
+        let cells = cell_table_options(3, &read, &parent(order("id")), "cells", &table);
+        assert_eq!(cells.export.feature_order, FeatureOrder::Input);
     }
 
     #[test]
@@ -2732,6 +2799,46 @@ mod tests {
         );
     }
 
+    /// #942 review: the property selection picks input columns, so it does
+    /// not decide the ones the convert writes itself: `point_count` and the
+    /// `COL:value` counts under clustering, `coalesced_count` under line
+    /// coalescing. A knob may name one that an include list leaves out; an
+    /// input column the list leaves out is still refused.
+    #[test]
+    fn knobs_may_name_the_columns_the_convert_writes() {
+        use crate::overview::properties::PropertySelection;
+
+        let options = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some("kind".into()),
+            coalesce_lines: true,
+            properties: PropertySelection {
+                include: Some(vec!["id".into()]),
+                ..PropertySelection::default()
+            },
+            ..ConvertOptions::default()
+        };
+        let order = FeatureOrder::Column {
+            name: "point_count".into(),
+            descending: true,
+        };
+        let written = ["point_count", "kind:a", "kind:other", "coalesced_count"];
+        let written: Vec<String> = written.iter().map(ToString::to_string).collect();
+        check_knob_columns(&options, &order, None, &written).unwrap();
+        for name in ["name", "kind", "kindred:a"] {
+            assert!(
+                check_knob_columns(&options, &FeatureOrder::Input, None, &[name.into()]).is_err(),
+                "{name} is an input column"
+            );
+        }
+        let unclustered = ConvertOptions {
+            cluster: false,
+            coalesce_lines: false,
+            ..options
+        };
+        check_knob_columns(&unclustered, &order, None, &[]).unwrap_err();
+    }
+
     /// #386/#443: the knob-column guard fires before any work, with the
     /// CLI's exact wording — for `feature_order`, `feature_id`, and an
     /// accumulated `feature_id` column.
@@ -2751,17 +2858,27 @@ mod tests {
             name: "rank".to_string(),
             descending: false,
         };
-        let err = check_knob_columns(&excluded, &order, None).unwrap_err();
+        let err = check_knob_columns(&excluded, &order, None, &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-order reads it; keep it in the \
              selection or drop the knob"
         );
 
-        let err = check_knob_columns(&excluded, &FeatureOrder::Input, Some("rank")).unwrap_err();
+        let err =
+            check_knob_columns(&excluded, &FeatureOrder::Input, Some("rank"), &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-id reads it; keep it in the \
+             selection or drop the flag"
+        );
+
+        // #942: refused before the convert runs, not after it at export.
+        let err = check_knob_columns(&excluded, &FeatureOrder::Input, None, &["rank".into()])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "property \"rank\" is excluded but --string-property writes it; keep it in the \
              selection or drop the flag"
         );
 
@@ -2772,7 +2889,8 @@ mod tests {
             }],
             ..ConvertOptions::default()
         };
-        let err = check_knob_columns(&accumulated, &FeatureOrder::Input, Some("pop")).unwrap_err();
+        let err =
+            check_knob_columns(&accumulated, &FeatureOrder::Input, Some("pop"), &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "--feature-id column \"pop\" is also --accumulate-attribute pop:sum; a \
@@ -2781,7 +2899,13 @@ mod tests {
         );
 
         // Kept columns pass.
-        check_knob_columns(&ConvertOptions::default(), &order, Some("rank")).unwrap();
+        check_knob_columns(
+            &ConvertOptions::default(),
+            &order,
+            Some("rank"),
+            &["rank".into()],
+        )
+        .unwrap();
     }
 
     /// The guard also runs inside the facade itself, so a binding that

@@ -88,6 +88,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-partition-wave"></a>`--partition-wave <N\|auto>` | `partition_wave` | Partitions to export at once, or `auto` to size the wave to the cores and free memory. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |
 | <a id="option-feature-order"></a>`--feature-order <input\|COLUMN[:asc\|:desc]>` | `feature_order` | Feature order within each tile: `input` preserves source row order; `COLUMN[:asc\|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. A `pyramid` band without that column keeps input order with a warning. Default: `input`. |
 | <a id="option-feature-id"></a>`--feature-id <COLUMN>` | `feature_id` | Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id. |
+| <a id="option-string-property"></a>`--string-property <NAME>` | `string_properties` | Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53. |
 | <a id="option-report"></a>`--report <PATH>` | CLI only | Write a JSON report with `convert` and `export` sections, matching the reports of `overview` and `export-pmtiles`. |
 | <a id="option-verbose"></a>`-v`, `--verbose` | CLI only | Print per-level and per-zoom breakdowns. |
 | <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists. |
@@ -201,6 +202,7 @@ tylertoo export-pmtiles [OPTIONS] <INPUT> <OUTPUT>
 | `--tile-range <LO..HI>` | `tile_range` | Emit only the tiles in this tile-id range, `LO..HI`: two tile ids at one zoom, plus their descendants. Ranges that partition a zoom give disjoint archives, which `tylertoo merge` can join. |
 | <a id="option-zoom-ceiling"></a>`--zoom-ceiling <ZOOM>` | `zoom_ceiling` | Emit only the tiles at or below this zoom, the coarse half of a sharded build. A partial overview kept from `tiles --shard coarse` needs a ceiling at or below its own. |
 | `--feature-id <COLUMN>` | `feature_id` | Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id. |
+| `--string-property <NAME>` | `string_properties` | Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53. |
 | <a id="option-preset"></a>`--preset <tippecanoe>` | `preset` | Start from another tool's export defaults instead of tylertoo's; options you pass still override them. `tippecanoe` sets its tile buffer, size caps, size valve, one valve threshold per zoom (`--valve-scope zoom`) and max-zoom simplification: <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>. Possible values: `tippecanoe`. |
 | `--report <PATH>` | CLI only | Write the JSON export report, with per-zoom tile and feature counts, to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
@@ -328,6 +330,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 | `--partition-wave <N\|auto>` | `partition_wave` | Partitions to export at once, or `auto` to size the wave to the cores and free memory. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |
 | `--feature-order <input\|COLUMN[:asc\|:desc]>` | `feature_order` | Feature order within each tile: `input` preserves source row order; `COLUMN[:asc\|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. A `pyramid` band without that column keeps input order with a warning. Default: `input`. |
 | `--feature-id <COLUMN>` | `feature_id` | Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id. |
+| `--string-property <NAME>` | `string_properties` | Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53. |
 | `--include-property <NAME>` | `include_properties` | Keep only these properties in the tiles (repeatable). The input keeps every column, and the `--feature-order` column must stay. |
 | `--exclude-property <NAME>` | `exclude_properties` | Drop these properties from the tiles (repeatable). `--include-property` overrides it. |
 | `--exclude-all-properties` | `exclude_all_properties` | Drop every property, writing geometry-only tiles. `--include-property` overrides it. |
