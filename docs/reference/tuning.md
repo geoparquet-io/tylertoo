@@ -258,7 +258,10 @@ time, the overview still contains them.
 [`--string-property`](cli.md#option-string-property) writes a property as text in every tile. Use it for
 integer ids past 2^53, such as quadbin or S2 cells: JavaScript clients read
 tile numbers as doubles and round them. An MVT export warns about each
-integer property past 2^53 that it writes as a number. The overview keeps the number, so
+integer property it writes as a number (a 64-bit integer, or a decimal
+without a fraction) that holds a value past 2^53, or below -2^52: MVT
+stores a negative integer zigzag-encoded, which a JavaScript decoder reads
+exactly only that far. The overview keeps the number, so
 [`--sort-key`](cli.md#option-sort-key), [`--filter`](cli.md#option-filter),
 [`--accumulate-attribute`](cli.md#option-accumulate-attribute) and
 [`--cluster`](cli.md#option-cluster) still read it. [`--feature-order`](cli.md#option-feature-order)

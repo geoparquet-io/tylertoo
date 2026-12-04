@@ -11923,18 +11923,29 @@ fn string_property_rejects_unknown_column() {
     );
 }
 
-/// #942: a 64-bit property left as a number is watched for values a
-/// JavaScript double cannot hold: past 2^53 in magnitude, of either sign,
-/// plain or dictionary-encoded. 2^53 itself is exact. A `--string-property`
-/// column reaches the tile as text, so it is not watched.
+/// #942: an integer property left as a number is watched for values a
+/// JavaScript MVT decoder reads as a rounded double: past 2^53, or below
+/// -2^52, since a negative int is zigzag-encoded (`2|v| - 1`) and decoded
+/// as a double before the sign is restored. Plain or dictionary-encoded,
+/// 64-bit or an unscaled decimal (scale <= 0), which the encoder writes as
+/// an int. A `--string-property` column reaches the tile as text, so it is
+/// not watched, and nor is a decimal with a fraction.
 #[test]
-fn wide_integer_columns_are_recorded_past_2_pow_53() {
+fn wide_integer_columns_are_recorded_where_javascript_rounds_them() {
     use arrow_array::types::Int32Type;
-    use arrow_array::{DictionaryArray, Int32Array, UInt64Array};
+    use arrow_array::{Decimal128Array, DictionaryArray, Int32Array, UInt64Array};
 
     let edge = 1_i64 << 53;
+    let neg_edge = -(1_i64 << 52);
     let uedge = 1_u64 << 53;
     let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+    let decimal = |values: Vec<Option<i128>>, scale: i8| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(20, scale)
+                .unwrap(),
+        )
+    };
     let schema = Arc::new(Schema::new(vec![
         Field::new("at_edge", DataType::Int64, true),
         Field::new("past_neg", DataType::Int64, true),
@@ -11944,6 +11955,10 @@ fn wide_integer_columns_are_recorded_past_2_pow_53() {
         Field::new("nulls", DataType::Int64, true),
         Field::new("dict", dict_type, true),
         Field::new("as_text", DataType::Int64, true),
+        Field::new("dec_edge", DataType::Decimal128(20, 0), true),
+        Field::new("dec_past", DataType::Decimal128(20, 0), true),
+        Field::new("dec_shifted", DataType::Decimal128(20, -3), true),
+        Field::new("dec_fraction", DataType::Decimal128(20, 2), true),
         Field::new("geometry", DataType::Binary, true),
     ]));
     let dict = DictionaryArray::<Int32Type>::try_new(
@@ -11954,27 +11969,39 @@ fn wide_integer_columns_are_recorded_past_2_pow_53() {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from(vec![Some(edge), Some(-edge)])) as ArrayRef,
-            Arc::new(Int64Array::from(vec![Some(1), Some(-edge - 1)])),
+            Arc::new(Int64Array::from(vec![Some(edge), Some(neg_edge)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), Some(neg_edge - 1)])),
             Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
             Arc::new(UInt64Array::from(vec![Some(uedge), Some(0)])),
             Arc::new(UInt64Array::from(vec![Some(uedge + 1), None])),
             Arc::new(Int64Array::from(vec![None::<i64>, None])),
             Arc::new(dict),
             Arc::new(Int64Array::from(vec![Some(i64::MAX), None])),
+            decimal(vec![Some(edge.into()), Some(neg_edge.into())], 0),
+            decimal(vec![Some(i128::from(edge) + 1), None], 0),
+            // 10^13 × 10^3 = 10^16, past 2^53 once scaled.
+            decimal(vec![Some(10_i128.pow(13)), None], -3),
+            decimal(vec![Some(1 << 60), None], 2),
             Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 2])),
         ],
     )
     .unwrap();
     let published = PublishedNames::identity()
-        .with_string_properties(&schema, 8, &["as_text".to_string()])
+        .with_string_properties(&schema, 12, &["as_text".to_string()])
         .unwrap();
-    AttrColumns::new(&schema, 8, &published, None)
+    AttrColumns::new(&schema, 12, &published, None)
         .extract(&batch)
         .unwrap();
     assert_eq!(
         published.wide_integer_columns(),
-        vec!["dict", "min", "past_neg", "u_past"]
+        vec![
+            "dec_past",
+            "dec_shifted",
+            "dict",
+            "min",
+            "past_neg",
+            "u_past"
+        ]
     );
 }
 

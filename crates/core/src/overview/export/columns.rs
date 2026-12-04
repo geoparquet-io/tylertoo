@@ -729,8 +729,9 @@ enum TextMode {
     AsIs,
     /// Cast to text (`--string-property` on a numeric or boolean column).
     Cast,
-    /// As read, but a 64-bit integer column, checked for values a
-    /// JavaScript client cannot hold exactly.
+    /// As read, but an integer column written as an MVT int (64-bit, or a
+    /// decimal with scale <= 0), checked for values a JavaScript client
+    /// cannot read exactly.
     WatchWide,
 }
 
@@ -757,7 +758,10 @@ impl<'a> AttrColumns<'a> {
                     is_string_type(dt) || is_temporal_scalar(dt) || is_json_encoded(dt);
                 if published.is_stringified(field.name()) && !already_text {
                     TextMode::Cast
-                } else if matches!(dt, DataType::Int64 | DataType::UInt64) {
+                } else if matches!(
+                    dt,
+                    DataType::Int64 | DataType::UInt64 | DataType::Decimal128(_, ..=0)
+                ) {
                     TextMode::WatchWide
                 } else {
                     TextMode::AsIs
@@ -837,15 +841,19 @@ impl<'a> AttrColumns<'a> {
     }
 }
 
-/// Whether a 64-bit integer column, plain or dictionary-encoded, holds a
-/// value a double cannot hold exactly (magnitude past 2^53). A dictionary
-/// is judged by its values, which can include entries no row uses: a rare
-/// false alarm beats reading the keys.
+/// Whether an integer column the encoder writes as an MVT int (64-bit, or
+/// a decimal with scale <= 0), plain or dictionary-encoded, holds a value
+/// a JavaScript decoder reads as a rounded double: past 2^53, or below
+/// -2^52. A negative int is written zigzag-encoded, `2|v| - 1`, which the
+/// decoder reads as a double before it restores the sign (pbf's
+/// `readSVarint`), so it stays exact only to -2^52. A dictionary is judged
+/// by its values, which can include entries no row uses: a rare false
+/// alarm beats reading the keys.
 fn exceeds_exact_double(col: &dyn arrow_array::Array) -> bool {
     use crate::tile_format::MAX_EXACT_DOUBLE_INTEGER;
     use arrow_arith::aggregate::{max, min};
-    use arrow_array::types::{Int64Type, UInt64Type};
-    let past = |v: i128| v.abs() > MAX_EXACT_DOUBLE_INTEGER;
+    use arrow_array::types::{Decimal128Type, Int64Type, UInt64Type};
+    let past = |v: i128| !(-(MAX_EXACT_DOUBLE_INTEGER / 2)..=MAX_EXACT_DOUBLE_INTEGER).contains(&v);
     if let Some(dict) = col.as_any_dictionary_opt() {
         return exceeds_exact_double(dict.values().as_ref());
     }
@@ -857,6 +865,15 @@ fn exceeds_exact_double(col: &dyn arrow_array::Array) -> bool {
     }
     if let Some(a) = col.as_primitive_opt::<UInt64Type>() {
         return max(a).is_some_and(|v| past(v.into()));
+    }
+    if let DataType::Decimal128(_, scale @ ..=0) = col.data_type() {
+        // The value is `raw × 10^-scale`; one too large to scale is wide.
+        let unit = 10_i128.checked_pow(u32::from(scale.unsigned_abs()));
+        let a = col.as_primitive::<Decimal128Type>();
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|raw| unit.and_then(|m| raw.checked_mul(m)).is_none_or(past));
     }
     false
 }

@@ -142,9 +142,10 @@ pub enum Diagnostic {
         name: String,
         data_type: String,
     },
-    /// A 64-bit integer property written as an MVT number holds a value
-    /// past 2^53, which JavaScript decoders read as a double and round
-    /// (#942). `name` is the published name `--string-property` takes.
+    /// An integer property written as an MVT int (64-bit, or a decimal
+    /// with scale <= 0) holds a value past 2^53, or below -2^52 (a negative
+    /// int is zigzag-encoded), which JavaScript decoders read as a double
+    /// and round (#942). `name` is the published name `--string-property` takes.
     #[non_exhaustive]
     WideIntegerProperty { count: usize, name: String },
     #[non_exhaustive]
@@ -533,7 +534,7 @@ impl fmt::Display for Diagnostic {
                 Ok(())
             }
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
-            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53; JavaScript clients such as MapLibre GL JS read MVT numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
+            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read MVT numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),
