@@ -1060,8 +1060,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Public API's pinned nightly: see the TOOLCHAIN EXCEPTION note there.
+      # Public API's pinned nightly and tool: see the TOOLCHAIN EXCEPTION
+      # note there.
       NIGHTLY: nightly-2026-09-15
+      PUBLIC_API_VERSION: "0.53.0"
       VALE_VERSION: "3.24.0"
       VALE_SHA256: 867534ddb678abca7f214bc4706ead0922bd5252ffe8035fc227013f66c8b214
     steps:
@@ -1305,8 +1307,9 @@ jobs:
       # an intentional change is landed by regenerating the baseline in the
       # same PR:
       #
-      #   cd crates/core
-      #   rustup toolchain install $NIGHTLY   # the pin above
+      #   cargo install cargo-public-api --version $PUBLIC_API_VERSION --locked
+      #   rustup toolchain install $NIGHTLY   # both pins above
+      #   cd crates/core   # and crates/io, for tylertoo-io.txt
       #   cargo +$NIGHTLY public-api --simplified > api/tylertoo-core.txt
       #
       # TOOLCHAIN EXCEPTION: this is the one check with a pinned toolchain.
@@ -1317,9 +1320,15 @@ jobs:
       # `core::io::error::Error`. The pin makes the diff mean "the API
       # changed", not "rustc changed". Bump it deliberately, regenerating
       # the baseline in the same commit.
+      #
+      # cargo-public-api is pinned for the same reason: 0.53.0 printed the
+      # auto-trait impls of io's generic types differently from 0.52.0, and
+      # the unpinned install failed every branch with no source change.
+      # Bump it with the nightly (a newer release may need a newer rustdoc
+      # JSON format), regenerating both baselines.
       - name: Install cargo-public-api
         if: ${{ !cancelled() && needs.plan.outputs.rust == 'true' }}
-        run: cargo install cargo-public-api --locked
+        run: cargo install cargo-public-api --version "$PUBLIC_API_VERSION" --locked
 
       - name: Diff the public API against the baseline
         if: ${{ !cancelled() && needs.plan.outputs.rust == 'true' }}
@@ -1330,7 +1339,9 @@ jobs:
               cargo "+$NIGHTLY" public-api --simplified > api-current.txt
               if ! diff -u "api/tylertoo-$crate.txt" api-current.txt; then
                 echo "::error::tylertoo-$crate public API changed."
-                echo "Regenerate the baseline in this PR if the change is intended:"
+                echo "Regenerate the baseline in this PR if the change is intended,"
+                echo "with the pinned tool (an older one renders it differently):"
+                echo "  cargo install cargo-public-api --version $PUBLIC_API_VERSION --locked"
                 echo "  cd crates/$crate && cargo +$NIGHTLY public-api \\"
                 echo "    --simplified > api/tylertoo-$crate.txt"
                 exit 1
