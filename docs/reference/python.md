@@ -212,6 +212,7 @@ export_pmtiles(
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
     spill_dir: str | os.PathLike[str] | None = None,
     profile: Literal['auto', 'speed', 'bounded'] = "auto",
     workers: int | None = None,
@@ -231,7 +232,6 @@ export_pmtiles(
     zoom_ceiling: int | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
-    string_properties: Sequence[str] | None = None,
 ) -> ExportReport
 ```
 
@@ -328,6 +328,7 @@ pyramid(
     extent: int = 4096,
     partition_wave: int = 0,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
@@ -336,7 +337,6 @@ pyramid(
     memory_limit: int | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
-    string_properties: Sequence[str] | None = None,
 ) -> PyramidReport
 ```
 
@@ -602,6 +602,7 @@ convert(
     extent: int = 4096,
     partition_wave: int = 0,
     feature_id: str | None = None,
+    string_properties: Sequence[str] | None = None,
     keep_overview: str | os.PathLike[str] | None = None,
     temp_compression: Literal['lz4', 'zstd'] = "lz4",
     tile_range: str | None = None,
@@ -655,7 +656,6 @@ convert(
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
-    string_properties: Sequence[str] | None = None,
 ) -> ConvertReport | LayeredConvertReport
 ```
 
