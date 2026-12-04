@@ -11,14 +11,16 @@
 #                   baseline, and a build on the declared MSRV
 #   Check           rustfmt, clippy (-D warnings + curated lint set in
 #                   Cargo.toml [workspace.lints]), cargo-shear, unit tests,
-#                   jscpd and similarity-rs duplicate detection
+#                   the dhat memory guards, jscpd and similarity-rs
+#                   duplicate detection
 #   Test            the `quick` nextest tier (ubuntu/macos stable; beta on
 #                   main) — see .config/nextest.toml (#457); installs the
 #                   pinned tippecanoe so the tippecanoe-decode golden test
 #                   runs rather than skips (#420)
 #   Slow Tests      the slow tests `quick` excludes; Test + Slow Tests
 #                   together cover the `full` tier, split into three shards
-#                   (ubuntu on PRs; ubuntu + macos on main)
+#                   (ubuntu on PRs; ubuntu + macos on main). Both build
+#                   without dhat-heap (#950), whose guards run in Check
 #   Python Quality  ruff check/format (docstrings: pydocstyle, pydoclint,
 #                   W505), mypy + stubtest, ty, doctests, vulture, xenon,
 #                   pip-audit — all via uv against the committed lockfile
@@ -221,6 +223,11 @@ jobs:
         with:
           tool: similarity-rs@0.5.0
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-nextest
+
       - name: Install Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -287,6 +294,19 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --locked --lib --all-features
+
+      - name: Run the dhat memory guards
+        # The only run of the six dhat-only guards: the Test and Slow Tests
+        # jobs build without dhat-heap (#950). Each one measures the heap
+        # peak with dhat, which is valid only with one test per process, so
+        # under plain `cargo test` (the step above) it prints "skipped" and
+        # passes without asserting. nextest runs one test per process.
+        # Same features as the step above, so it reuses that build. A new
+        # dhat guard needs a name this filter selects, or it runs nowhere.
+        run: >-
+          cargo nextest run --locked --lib --all-features
+          --ignore-default-filter
+          -E 'package(tylertoo-core) & test(/_peak_live_bytes_|cascade_provenance/)'
 
       # Main only; see CACHES in the header.
       - name: Save cargo build cache
@@ -356,8 +376,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-${{ matrix.rust }}-cargo-build-target-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.rust }}-cargo-build-target-
+          # `nodhat`: these builds dropped dhat-heap (#950). Under the old
+          # key main got an exact hit on a dhat build and never saved a new
+          # one. The second restore key starts the first run warm.
+          key: ${{ runner.os }}-${{ matrix.rust }}-cargo-build-nodhat-target-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.rust }}-cargo-build-nodhat-target-
+            ${{ runner.os }}-${{ matrix.rust }}-cargo-build-target-
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
@@ -406,22 +431,32 @@ jobs:
           eval "$(scripts/setup_go_pmtiles.sh --print-path)"
           echo "PMTILES_BIN=$PMTILES_BIN" >> "$GITHUB_ENV"
 
+      - name: Select the test features (all but dhat-heap)
+        # dhat-heap makes dhat::Alloc the global allocator of every test
+        # binary and of the CLI they spawn, and dhat takes one global lock on
+        # every allocation even when no profiler runs: core's unit tests ran
+        # ~26% slower with it, and its slowest tests 2-2.7x (#950). Every
+        # other workspace feature stays on; the script reads them from the
+        # manifests and fails if the list would still build dhat. The Check
+        # job runs the dhat-only memory guards and keeps the profiling build
+        # compiling.
+        shell: bash
+        run: |
+          features=$(scripts/ci/test_features.sh)
+          echo "TEST_FEATURES=$features" >> "$GITHUB_ENV"
+
       - name: Run all tests (quick tier)
         # `quick` excludes the slow end-to-end suites (#524) and the manual
         # large-polygon regression test (see tests/fixtures/realdata/README.md)
         # — see .config/nextest.toml for the full filter and rationale (#457).
-        # nextest runs every test from every binary in parallel.
-        run: cargo nextest run --locked --all-features --profile quick
+        # nextest runs every test from every binary in parallel. Without
+        # dhat-heap this also runs the mimalloc memory-probe test (#876),
+        # which had a default-features step of its own.
+        run: cargo nextest run --locked --features "$TEST_FEATURES" --profile quick
 
       - name: Run doctests
-        # nextest does not run doctests.
-        run: cargo test --locked --all-features --doc
-
-      - name: Run the mimalloc memory-probe test (default features)
-        # `--all-features` enables dhat-heap, which compiles this test out;
-        # it pins the CLI allocator's release before the export probe (#876).
-        if: runner.os == 'Linux'
-        run: cargo nextest run --locked -p tylertoo --test memory_probe_release --profile quick
+        # nextest does not run doctests. Same features: one build.
+        run: cargo test --locked --features "$TEST_FEATURES" --doc
 
       # Main only; see CACHES in the header.
       - name: Save cargo build cache
@@ -517,8 +552,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-stable-cargo-build-target-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: ${{ runner.os }}-stable-cargo-build-target-
+          key: ${{ runner.os }}-stable-cargo-build-nodhat-target-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-stable-cargo-build-nodhat-target-
+            ${{ runner.os }}-stable-cargo-build-target-
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
@@ -544,6 +581,20 @@ jobs:
           eval "$(scripts/setup_go_pmtiles.sh --print-path)"
           echo "PMTILES_BIN=$PMTILES_BIN" >> "$GITHUB_ENV"
 
+      - name: Select the test features (all but dhat-heap)
+        # dhat-heap makes dhat::Alloc the global allocator of every test
+        # binary and of the CLI they spawn, and dhat takes one global lock on
+        # every allocation even when no profiler runs: core's unit tests ran
+        # ~26% slower with it, and its slowest tests 2-2.7x (#950). Every
+        # other workspace feature stays on; the script reads them from the
+        # manifests and fails if the list would still build dhat. The Check
+        # job runs the dhat-only memory guards and keeps the profiling build
+        # compiling.
+        shell: bash
+        run: |
+          features=$(scripts/ci/test_features.sh)
+          echo "TEST_FEATURES=$features" >> "$GITHUB_ENV"
+
       - name: Run slow tests (${{ matrix.shard }})
         env:
           SHARD: ${{ matrix.shard }}
@@ -556,7 +607,7 @@ jobs:
             rest) shard="not ($heavy | $determinism)" ;;
             *) echo "::error::unknown shard $SHARD"; exit 1 ;;
           esac
-          cargo nextest run --locked --all-features \
+          cargo nextest run --locked --features "$TEST_FEATURES" \
             --ignore-default-filter -E "not default() & ($shard)"
 
       # Main only; see CACHES in the header.
