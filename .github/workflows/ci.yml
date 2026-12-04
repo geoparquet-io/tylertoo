@@ -286,6 +286,9 @@ jobs:
         run: similarity-rs --threshold 0.938 --min-lines 10 --skip-test --fail-on-duplicates crates/io/src crates/core/src crates/cli/src crates/python/src
 
       - name: Run unit tests
+        # --all-features on purpose: the dhat-only memory guards (the
+        # *_peak_live_bytes_is_bounded and valve cost tests) run here. The
+        # Test and Slow Tests jobs leave dhat-heap out.
         run: cargo test --locked --lib --all-features
 
       # Main only; see CACHES in the header.
@@ -406,22 +409,35 @@ jobs:
           eval "$(scripts/setup_go_pmtiles.sh --print-path)"
           echo "PMTILES_BIN=$PMTILES_BIN" >> "$GITHUB_ENV"
 
+      - name: Select the test features (all but dhat-heap)
+        # dhat-heap makes dhat::Alloc the global allocator of every test
+        # binary and of the CLI they spawn, and dhat takes one global lock on
+        # every allocation even when no profiler runs: core's unit tests ran
+        # ~26% slower with it, and its slowest tests 2-2.7x (#950). Every
+        # other workspace feature stays on, read from the manifests so a new
+        # feature is tested without editing this list. The Check job's unit
+        # tests keep --all-features for the dhat-only memory guards, and its
+        # clippy keeps the profiling build compiling.
+        shell: bash
+        run: |
+          features=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
+            [.packages[] | .name as $p | .features | keys[]
+             | select(. != "default" and (startswith("dhat") | not))
+             | "\($p)/\(.)"] | join(",")')
+          echo "TEST_FEATURES=$features" >> "$GITHUB_ENV"
+
       - name: Run all tests (quick tier)
         # `quick` excludes the slow end-to-end suites (#524) and the manual
         # large-polygon regression test (see tests/fixtures/realdata/README.md)
         # — see .config/nextest.toml for the full filter and rationale (#457).
-        # nextest runs every test from every binary in parallel.
-        run: cargo nextest run --locked --all-features --profile quick
+        # nextest runs every test from every binary in parallel. Without
+        # dhat-heap this also runs the mimalloc memory-probe test (#876),
+        # which had a default-features step of its own.
+        run: cargo nextest run --locked --features "$TEST_FEATURES" --profile quick
 
       - name: Run doctests
-        # nextest does not run doctests.
-        run: cargo test --locked --all-features --doc
-
-      - name: Run the mimalloc memory-probe test (default features)
-        # `--all-features` enables dhat-heap, which compiles this test out;
-        # it pins the CLI allocator's release before the export probe (#876).
-        if: runner.os == 'Linux'
-        run: cargo nextest run --locked -p tylertoo --test memory_probe_release --profile quick
+        # nextest does not run doctests. Same features: one build.
+        run: cargo test --locked --features "$TEST_FEATURES" --doc
 
       # Main only; see CACHES in the header.
       - name: Save cargo build cache
@@ -544,6 +560,23 @@ jobs:
           eval "$(scripts/setup_go_pmtiles.sh --print-path)"
           echo "PMTILES_BIN=$PMTILES_BIN" >> "$GITHUB_ENV"
 
+      - name: Select the test features (all but dhat-heap)
+        # dhat-heap makes dhat::Alloc the global allocator of every test
+        # binary and of the CLI they spawn, and dhat takes one global lock on
+        # every allocation even when no profiler runs: core's unit tests ran
+        # ~26% slower with it, and its slowest tests 2-2.7x (#950). Every
+        # other workspace feature stays on, read from the manifests so a new
+        # feature is tested without editing this list. The Check job's unit
+        # tests keep --all-features for the dhat-only memory guards, and its
+        # clippy keeps the profiling build compiling.
+        shell: bash
+        run: |
+          features=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
+            [.packages[] | .name as $p | .features | keys[]
+             | select(. != "default" and (startswith("dhat") | not))
+             | "\($p)/\(.)"] | join(",")')
+          echo "TEST_FEATURES=$features" >> "$GITHUB_ENV"
+
       - name: Run slow tests (${{ matrix.shard }})
         env:
           SHARD: ${{ matrix.shard }}
@@ -556,7 +589,7 @@ jobs:
             rest) shard="not ($heavy | $determinism)" ;;
             *) echo "::error::unknown shard $SHARD"; exit 1 ;;
           esac
-          cargo nextest run --locked --all-features \
+          cargo nextest run --locked --features "$TEST_FEATURES" \
             --ignore-default-filter -E "not default() & ($shard)"
 
       # Main only; see CACHES in the header.
