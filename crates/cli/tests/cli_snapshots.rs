@@ -28,10 +28,10 @@ fn cli_snapshots() {
         // backtrace to every `Error: ...`. This turns off error backtraces
         // only: a panic in a case still prints one.
         .env("RUST_LIB_BACKTRACE", "0")
-        // CI runs this under `--all-features`, which compiles in the dhat
-        // profiler: on exit it prints a heap summary to stderr and writes
-        // dhat-heap.json into the working directory (crates/cli, for the
-        // unsandboxed cases).
+        // A local `--all-features` run compiles in the dhat profiler (CI's
+        // test jobs leave it out): on exit it prints a heap summary to
+        // stderr and writes dhat-heap.json into the working directory
+        // (crates/cli, for the unsandboxed cases).
         .env("TYLERTOO_DHAT", "off")
         // Pin the memory figure: the host's (under a cgroup limit, a
         // `memory budget from cgroup limit` line) is not the CLI's output.

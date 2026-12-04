@@ -56,8 +56,9 @@
 # parcel valve diagnostic. Keep it in both slow filters even when explicitly
 # enabling ignored tests, so quick runs do not pick it up.
 # `valve_encode_peak_live_bytes_matches_price` and its vertex-heavy variant
-# are dhat-only ledgers (~27s and ~110s).
-# Run explicitly with --ignore-default-filter and --features dhat-heap.
+# are dhat-only ledgers (~27s and ~110s). CI's Check job runs them with the
+# other four dhat guards (--all-features --ignore-default-filter); CI's Test
+# and Slow Tests jobs build without dhat-heap, so they compile out there.
 #
 # Plain `cargo test` (not nextest) ignores this file entirely: it runs
 # everything in whatever binary it's pointed at, slow tests included, with
