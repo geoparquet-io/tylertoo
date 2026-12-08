@@ -17,6 +17,15 @@ Related canonical documents:
   [archived pipeline performance history](archive/bench/overview-PROFILE.md)
   (performance methodology + history).
 
+## Shared owner history
+
+The ownership audit (#779) found fixes that reached only one implementation
+of a shared concept. Of 23 fix PRs to `convert.rs`, 15 also edited
+`stream.rs`. The 2 GiB reader fix reached two of four paths
+(#577 → #606/#607), and the geometry column had four resolvers
+(#518 → #676). The shared-owner refactors landed in #787, followed by the
+parallelism owners in #818. `AGENTS.md` lists the current owners.
+
 ## Decision Record: Legacy Tiles Pipeline Removed (#177, 2026-07-03)
 
 The legacy per-tile pipeline (`crates/core/src/pipeline.rs`, `Converter`, the streaming
