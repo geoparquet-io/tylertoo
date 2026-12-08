@@ -31,6 +31,10 @@ Args:
         geometry-only tiles. `include_properties` overrides it.
     feature_id: Integer column to use as the MVT feature ID. By default,
         features have no ID.
+    string_properties: Properties to write as text in every tile, such
+        as 64-bit ids (quadbin, S2 cells) that JavaScript clients
+        would round past 2^53 as numbers. Each name must be a property
+        the export writes.
     spill_dir: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory)
         used when memory runs short.
     profile: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory):

@@ -333,3 +333,59 @@ def test_an_unsorted_input_warning_ignores_the_log_level(tmp_path):
     finally:
         logger.setLevel(level)
     assert raised[0].filename == __file__
+
+
+def _write_wide_ids(path: Path) -> Path:
+    """A row of points whose ``id`` is past 2^53, as quadbin ids are (#942)."""
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+    }
+    points = [struct.pack("<BIdd", 1, 1, i * 0.01, 0.0) for i in range(8)]
+    ids = pa.array([(1 << 62) + i for i in range(8)], type=pa.int64())
+    pq.write_table(
+        pa.table({"geometry": points, "id": ids}).replace_schema_metadata(
+            {b"geo": json.dumps(metadata).encode()}
+        ),
+        path,
+    )
+    return path
+
+
+def _wide_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    return [str(w.message) for w in caught if "2^53" in str(w.message)]
+
+
+@pytest.mark.parametrize("command", ["export_pmtiles", "pyramid"])
+def test_a_wide_integer_property_warns_once(tmp_path, command):
+    """#942: an integer id past 2^53 is one ``UserWarning`` naming the flag."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    overview = tmp_path / "wide-ov.parquet"
+    tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
+    out = str(tmp_path / "wide.pmtiles")
+    run: Callable[[], object]
+    if command == "pyramid":
+        run = lambda: tylertoo.pyramid([f"0-4:{overview}"], out)  # noqa: E731
+    else:
+        run = lambda: tylertoo.export_pmtiles(str(overview), out)  # noqa: E731
+    with pytest.warns(UserWarning, match="--string-property id") as raised:
+        run()
+    assert len(_wide_warnings(list(raised))) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"string_properties": ["id"]}, {"tile_format": "mlt"}],
+    ids=["string-property", "mlt"],
+)
+def test_text_or_mlt_ids_do_not_warn(tmp_path, kwargs):
+    """#942: no warning once the id is text, or in MLT, which GL JS reads
+    as an exact 64-bit ``BigInt``."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    overview = tmp_path / "wide-ov.parquet"
+    tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tylertoo.export_pmtiles(str(overview), str(tmp_path / "wide.pmtiles"), **kwargs)
+    assert _wide_warnings(caught) == []

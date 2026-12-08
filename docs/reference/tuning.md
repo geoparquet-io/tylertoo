@@ -255,6 +255,18 @@ Keep columns required by filtering, ranking, ordering, or identifiers.
 At conversion time, excluded properties can avoid decoding work; at export
 time, the overview still contains them.
 
+[`--string-property`](cli.md#option-string-property) writes a property as text in every tile. Use it for
+integer ids past 2^53, such as quadbin or S2 cells: JavaScript clients read
+tile numbers as doubles and round them. An MVT export warns about each
+integer property it writes as a number (a 64-bit integer, or a decimal
+without a fraction) that holds a value past 2^53, or below –2^52: MVT
+stores a negative integer zigzag-encoded, which a JavaScript decoder reads
+exactly only that far. The overview keeps the number, so
+[`--sort-key`](cli.md#option-sort-key), [`--filter`](cli.md#option-filter),
+[`--accumulate-attribute`](cli.md#option-accumulate-attribute) and
+[`--cluster`](cli.md#option-cluster) still read it. [`--feature-order`](cli.md#option-feature-order)
+reads the tiles' value, so it sorts that property as text: `10` before `9`.
+
 ## Output layout
 
 For reusable overviews, [`--row-group-size`](cli.md#option-row-group-size) sets the row-group cap.
