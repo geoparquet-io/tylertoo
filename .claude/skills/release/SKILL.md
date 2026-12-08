@@ -39,19 +39,41 @@ git tag -d vX.Y.Z
 # `uv sync --locked` fails:
 (cd crates/python && uv lock)
 
-# Check the build, then run the release benchmarks on the benchmark machine.
-# The run takes several hours and resumes after a failure.
+# Check the build. Decide whether benchmarks need a rerun as described below.
 cargo check
-benchmarks/release.sh
-# Use --skip africa to leave the committed Africa result in place.
-# Commit benchmarks/results/, docs/benchmarks.md, and the READMEs.
-# Paste the --diff table printed by the run into the PR.
+```
 
-# Push the branch, open the PR, merge it. Then:
+Compare the recorded benchmark SHA in `benchmarks/results/` to the release
+SHA. Reuse results when intervening changes cannot affect measured
+behavior, including dependency, build, and benchmark configuration. A
+version-only mismatch is not a rerun trigger. Explain the affected
+benchmark before proposing a rerun. For behavior changes that affect the
+measurements, run `benchmarks/release.sh` on the benchmark machine once the
+candidate stabilizes. Estimate time and CPU, and get approval before this
+several-hour run. It resumes after a failure; `--skip africa` retains the
+committed Africa result. Commit updated results, `docs/benchmarks.md`, and
+the READMEs, and paste the printed `--diff` table into the PR.
+
+CI only warns when the results are older than the version in `Cargo.toml`; nothing blocks.
+
+Prepare release notes from changes landed on `main`; feature-branch commit
+history is squashed. Curate `CHANGELOG.md` before opening the release PR.
+Push the branch, open the PR, and get explicit sign-off before merging or
+publishing. Before dispatch, validate all affected platforms using the
+build and test matrices in `.github/workflows/ci.yml` and `release.yml`.
+The release workflow does not wait for every platform build before crate
+publication: `release-rust` needs only `verify`.
+
+After the merge and platform validation, dispatch the release:
+
+```bash
 gh workflow run release.yml --ref main
 ```
 
-CI only warns when the results are older than the version in `Cargo.toml`; nothing blocks.
+After dispatch, verify GitHub assets, PyPI wheels and sdist, and all three
+crates (`tylertoo-io`, `tylertoo-core`, `tylertoo`) independently on their
+registries. Report partial publication explicitly. A successful crate
+publish does not prove wheels succeeded.
 
 Never `git push --tags` from the release branch. The
 release workflow's `verify` job refuses a tag whose
@@ -66,6 +88,12 @@ commit. To resume a failed release, run it on the tag:
 2. **CI version-check job**: Fails PRs with mismatched versions
 3. **Commitizen config** (`.cz.toml`): Single source of truth for `version_files`
 4. **Release `verify` job** (`.github/workflows/release.yml`): Publishes only from a commit on `main` whose `Cargo.toml` version matches the tag
+
+## Release handback
+
+State whether the release is a draft PR, merged awaiting dispatch,
+publishing, partially published, or verified on registries. Name the next
+action and owner. If the PR is ready for review, say that explicitly.
 
 ## Do not
 

@@ -107,13 +107,20 @@ For public docstrings, CLI help, and `///` docs:
    cargo check
    ```
 
-4. Update the release benchmarks:
+4. Review the release benchmarks:
 
-   1. Run `benchmarks/release.sh` on the benchmark machine. It takes several
-      hours and resumes after a failure. Use `--skip africa` to leave the
-      committed Africa result in place.
-   2. Commit `benchmarks/results/`, `docs/benchmarks.md`, and the READMEs.
-   3. Paste the `--diff` table it prints into the PR.
+   Compare the recorded SHA in `benchmarks/results/` to the release SHA.
+   Reuse results when intervening changes cannot affect measured behavior.
+   Include dependencies, build settings, and benchmark configuration in the
+   review. A version-only mismatch does not require a rerun. Explain which
+   benchmark needs a rerun and why before proposing one.
+
+   For changes that affect the measurements, run `benchmarks/release.sh`
+   on the benchmark machine once the candidate stabilizes. It takes several
+   hours and resumes after a failure. Use `--skip africa` to leave the
+   committed Africa result in place. Commit `benchmarks/results/`,
+   `docs/benchmarks.md`, and the READMEs, and paste the printed `--diff`
+   table into the PR.
 
    CI only warns when the results are older than the version in `Cargo.toml`; nothing blocks.
 
