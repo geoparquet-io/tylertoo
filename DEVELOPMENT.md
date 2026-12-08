@@ -181,8 +181,8 @@ so log lines stay out of the snapshots. `NO_COLOR=1` keeps a
 `CLICOLOR_FORCE` in your shell from adding color codes, and
 `RUST_LIB_BACKTRACE=0` keeps a `RUST_BACKTRACE=1` from adding a
 backtrace to each `Error:` line. The test also sets
-`TYLERTOO_DHAT=off`: CI tests with `--all-features`, and a `dhat-heap`
-build otherwise prints a heap summary on exit. The test runs in the
+`TYLERTOO_DHAT=off`: under `--all-features`, a `dhat-heap` build
+otherwise prints a heap summary on exit. The test runs in the
 `quick` tier. `TYLERTOO_SNAPSHOT_BIN=<path>` runs the cases against
 another `tylertoo`; CI's Python Quality job points it at the wheel's
 script, `crates/python/.venv/bin/tylertoo`, so `python -m tylertoo`
@@ -452,8 +452,15 @@ table: what each asserts, its scope, and the command that reproduces it.
 cargo clippy --all-targets --all-features \
   -- -D warnings
 
-# Doctests (CI: the Test job)
+# Doctests (CI: the Test job, which builds
+# every feature but dhat-heap: scripts/ci/test_features.sh)
 cargo test --all-features --doc
+
+# dhat memory guards (CI: the Check job). nextest only:
+# under cargo test they print "skipped" and pass
+cargo nextest run --lib --all-features \
+  --ignore-default-filter -E 'package(tylertoo-core)
+  & test(/_peak_live_bytes_|cascade_provenance/)'
 
 # Format
 cargo fmt --all --check

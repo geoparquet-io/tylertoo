@@ -3,8 +3,9 @@
 //! The nightly fuzz run (`.github/workflows/fuzz.yml`) is the only thing that
 //! builds `fuzz/`, so without this a hook could stop compiling, or a seed
 //! could stop reaching the code it was cut for, and nobody would hear until
-//! the next night. CI runs the test tiers with `--all-features`, which turns
-//! on `fuzzing`, so this runs on every PR.
+//! the next night. CI's test tiers build every feature but `dhat-heap`
+//! (`scripts/ci/test_features.sh`), `fuzzing` included, so this runs on
+//! every PR.
 //!
 //! Each seed must come back without a panic. Seeds cut from real inputs must
 //! also come back `Ok`: a seed the hook rejects early only fuzzes the
