@@ -23,8 +23,8 @@
 #   Python Quality  ruff check/format (docstrings: pydocstyle, pydoclint,
 #                   W505), mypy + stubtest, ty, doctests, vulture, xenon,
 #                   pip-audit — all via uv against the committed lockfile
-#   Python Tests    the binding's pytest suite on Windows (main) and macOS
-#                   (nightly), the other two wheel platforms (Linux runs in
+#   Python Tests    the binding's pytest suite on Windows and (nightly)
+#                   macOS, the other two wheel platforms (Linux runs in
 #                   Python Quality)
 #   Docs            the committed CLI + Python reference (docs/reference/)
 #                   matches regeneration from source; rustdoc -D warnings;
@@ -42,16 +42,15 @@
 # WHAT RUNS WHEN. The org's free plan runs 20 jobs at once, 5 of them on
 # macOS, across every PR and every push to main. A PR that started ~31 jobs
 # spent most of its hour queued, so PRs run a smaller set:
-#   pull_request    Linux only: Test (stable), Slow Tests, Check, Lint,
-#                   Python Quality, Docs, Gate scripts.
+#   pull_request    Test (stable), Slow Tests, Check, Lint, Python Quality,
+#                   Docs and Gate scripts on Linux; Python Tests on Windows.
 #                   A PR that touches only docs (scripts/ci/docs_only.sh)
 #                   runs just Plan, Lint, Docs, Gate scripts and the gate.
 #                   One that touches only docs and the Python side
 #                   (scripts/ci/python_only.sh: crates/python outside its
-#                   Rust, examples/) also runs Check and Python Quality, and
+#                   Rust, examples/) also runs Check and the Python jobs, and
 #                   skips Test, Slow Tests and Lint's build steps.
-#   push to main    adds the beta Test lane, Coverage, and Python Tests on
-#                   Windows. This is also the backstop for two PRs that pass
+#   push to main    adds the beta Test lane and Coverage. This is also the backstop for two PRs that pass
 #                   apart and break together: there is no merge queue (it
 #                   re-ran every green PR for ~24 min, #756), and the
 #                   required checks are not strict, so a PR merges without
@@ -158,13 +157,13 @@ jobs:
             fi
           fi
 
-          # os: Test and Slow Tests. python_os: Python Tests, off PRs only
+          # os: Test and Slow Tests. python_os: Python Tests
           # (Linux is covered by Python Quality).
           rust_channels='["stable","beta"]'
-          python_os='[]'
+          python_os='["windows-latest"]'
           case "$EVENT" in
             pull_request) os='["ubuntu-latest"]'; rust_channels='["stable"]' ;;
-            push) os='["ubuntu-latest"]'; python_os='["windows-latest"]' ;;
+            push) os='["ubuntu-latest"]' ;;
             schedule) os='["macos-latest"]'; python_os='["macos-latest"]' ;;
             *)
               os='["ubuntu-latest","macos-latest"]'
@@ -758,13 +757,13 @@ jobs:
 
   # The binding's pytest suite on the other two wheel platforms (#678).
   # Release builds macOS and Windows wheels but only import-checks them;
-  # this runs the Python API on Windows after each merge and on macOS
-  # nightly, not on PRs. Python Quality keeps the lint/type/audit steps,
+  # this runs the Python API on Windows before merge and on macOS
+  # nightly. Python Quality keeps the lint/type/audit steps,
   # which do not depend on the OS, on Linux only.
   python-tests:
     name: Python Tests (${{ matrix.os }})
     needs: plan
-    if: github.event_name != 'pull_request'
+    if: needs.plan.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:

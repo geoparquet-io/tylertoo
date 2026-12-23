@@ -131,8 +131,8 @@ have this problem.
 CI mirrors the tiers. The Test job runs `quick`, and the Slow Tests job
 runs the set that `quick` excludes, in two shards split by test binary:
 `shard-merge` and `rest`. A pull request runs both on Ubuntu with stable
-Rust. Every push to `main` also runs the beta Test lane, Coverage, and
-Python Tests on Windows.
+Rust, and the Python Tests on Windows. Every push to `main` also runs the
+beta Test lane and Coverage.
 
 macOS runs once a night on `main`, because its runners are scarce. When a
 nightly job fails, the run opens an issue labelled `macos-nightly`. To run
@@ -143,7 +143,7 @@ same changes that call for `full` locally.
 A pull request that changes only docs skips the Rust and Python jobs;
 `scripts/ci/docs_only.sh` decides. One that changes only docs and the
 Python side (`crates/python/` outside its Rust `src/`, and `examples/`)
-runs Check, Python Quality and Docs but skips the other Rust jobs and
+runs Check, the Python jobs and Docs but skips the other Rust jobs and
 Archive e2e; `scripts/ci/python_only.sh` decides.
 
 Branch protection requires two checks: `CI passed` (fails when any other

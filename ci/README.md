@@ -1,9 +1,9 @@
 # CI tools
 
 `CI passed` aggregates the jobs in `.github/workflows/ci.yml`. A failed or
-cancelled dependency fails that status. Python-only PRs run Check, Lint and
-Python Quality; they may skip the Rust integration matrix. Coverage and
-Python Tests on Windows run on `main`, and the macOS jobs run nightly.
+cancelled dependency fails that status. Python-only PRs run Check, Lint,
+Python Quality and Python Tests; they may skip the Rust integration matrix.
+Coverage runs on `main`, and the macOS jobs run nightly.
 
 | Tool | Scope and configuration | Local command |
 |---|---|---|
