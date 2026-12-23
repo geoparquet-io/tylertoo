@@ -327,7 +327,12 @@ jobs:
           fi
 
           TITLE="tippecanoe parity gate is failing"
-          BODY="The ${EVENT} tylertoo vs tippecanoe comparison (#420) is outside its tolerance bands.
+          BODY="Impact: P2. Users of main may get tiles whose feature counts,
+          detail or size drifted from tippecanoe's. Workaround: none known until
+          the breach is triaged. Raise the priority if ordinary data comes out
+          wrong.
+
+          The ${EVENT} tylertoo vs tippecanoe comparison (#420) is outside its tolerance bands.
 
           Run: $RUN_URL (the full per-zoom table is in the job summary; the JSON record is the \`tippecanoe-parity\` artifact)
 
@@ -351,7 +356,7 @@ jobs:
             gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL"
           else
             echo "Opening new issue"
-            gh issue create --title "$TITLE" --label tippecanoe-parity --body "$BODY"
+            gh issue create --title "$TITLE" --label "tippecanoe-parity,P2,bug" --body "$BODY"
           fi
 
       - name: Fail the job on a breach

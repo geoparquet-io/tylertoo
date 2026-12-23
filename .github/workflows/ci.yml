@@ -1508,7 +1508,13 @@ jobs:
             --color B60205 2>/dev/null || true
 
           FAILED=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result == "failure") | "- \(.key)"')
-          BODY="The nightly macOS run on main failed. PRs and merges do not run macOS, so any merge since the last green nightly run may be the cause.
+          BODY="Impact: P2. The nightly macOS run on main failed; macOS users
+          building from main may hit the same failure, and a release would ship
+          it. Workaround: none known until the failure is triaged. Raise the
+          priority if ordinary data fails or comes out wrong.
+
+          PRs and merges do not run macOS, so any merge since the last green
+          nightly run may be the cause.
 
           Run: $RUN_URL
 
@@ -1526,5 +1532,5 @@ jobs:
             gh issue edit "$EXISTING" --body "$BODY"
             gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL"
           else
-            gh issue create --title "Nightly macOS CI is failing" --label macos-nightly --body "$BODY"
+            gh issue create --title "Nightly macOS CI is failing" --label "macos-nightly,P2,bug" --body "$BODY"
           fi
