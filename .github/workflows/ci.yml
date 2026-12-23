@@ -7,31 +7,31 @@
 #   Plan            decides what this run tests (see "WHAT RUNS WHEN")
 #   Lint            one runner for the small checks: version fields in sync,
 #                   cargo-audit + cargo-deny, zizmor on these workflows,
-#                   Vale + proselint on the handwritten docs, the public-API
-#                   baseline, and a build on the declared MSRV
+#                   Vale + proselint on the handwritten docs, jscpd
+#                   duplicate detection, the public-API baseline, and a
+#                   build on the declared MSRV
 #   Check           rustfmt, clippy (-D warnings + curated lint set in
-#                   Cargo.toml [workspace.lints]), cargo-shear, unit tests,
-#                   the dhat memory guards, jscpd and similarity-rs
-#                   duplicate detection
-#   Test            the `quick` nextest tier (ubuntu/macos stable; beta on
-#                   main) — see .config/nextest.toml (#457); installs the
+#                   Cargo.toml [workspace.lints]), cargo-shear, the dhat
+#                   memory guards, and similarity-rs duplicate detection
+#   Test            the `quick` nextest tier (stable; beta off PRs) — see .config/nextest.toml (#457); installs the
 #                   pinned tippecanoe so the tippecanoe-decode golden test
 #                   runs rather than skips (#420)
 #   Slow Tests      the slow tests `quick` excludes; Test + Slow Tests
-#                   together cover the `full` tier, split into three shards
-#                   (ubuntu on PRs; ubuntu + macos on main). Both build
-#                   without dhat-heap (#950), whose guards run in Check
+#                   together cover the `full` tier, split into two shards.
+#                   Both build without dhat-heap (#950), whose guards run
+#                   in Check
 #   Python Quality  ruff check/format (docstrings: pydocstyle, pydoclint,
 #                   W505), mypy + stubtest, ty, doctests, vulture, xenon,
 #                   pip-audit — all via uv against the committed lockfile
-#   Python Tests    the binding's pytest suite on macOS and Windows, the
-#                   other two wheel platforms (Linux runs in Python Quality)
+#   Python Tests    the binding's pytest suite on Windows (main) and macOS
+#                   (nightly), the other two wheel platforms (Linux runs in
+#                   Python Quality)
 #   Docs            the committed CLI + Python reference (docs/reference/)
 #                   matches regeneration from source; rustdoc -D warnings;
 #                   tests/docs runs both tutorials, the README quickstart,
 #                   the --help flag check, and the strict site build
-#   Coverage        cargo-llvm-cov -> lcov; Codecov native project targets
-#                   cover workspace, core and CLI
+#   Coverage        cargo-llvm-cov -> lcov, on main; Codecov native project
+#                   targets cover workspace, core and CLI
 #   Gate scripts    pytest for scripts/ci/tests (archive verifier, the
 #                   bench list and exemptions, the docs generator, and this
 #                   file's CI passed wiring) and the benchmark harness, plus
@@ -42,24 +42,30 @@
 # WHAT RUNS WHEN. The org's free plan runs 20 jobs at once, 5 of them on
 # macOS, across every PR and every push to main. A PR that started ~31 jobs
 # spent most of its hour queued, so PRs run a smaller set:
-#   pull_request    Test on ubuntu + macos stable; Slow Tests on ubuntu.
+#   pull_request    Linux only: Test (stable), Slow Tests, Check, Lint,
+#                   Python Quality, Docs, Gate scripts.
 #                   A PR that touches only docs (scripts/ci/docs_only.sh)
-#                   runs just Plan, Lint, Docs and the gate. One that
-#                   touches only docs and the Python side
+#                   runs just Plan, Lint, Docs, Gate scripts and the gate.
+#                   One that touches only docs and the Python side
 #                   (scripts/ci/python_only.sh: crates/python outside its
-#                   Rust, examples/) also runs the Python jobs, and skips
-#                   Test, Slow Tests, Coverage and Lint's build steps. Check and
-#                   cargo-deny still run, alongside Python Quality.
-#   push to main    everything: adds the beta Test lanes and the macOS Slow
-#                   Tests, so a macOS-only or beta break shows up on the
-#                   merge that caused it. This is also the backstop for two
-#                   PRs that pass apart and break together: there is no
-#                   merge queue (it re-ran every green PR for ~24 min, #756),
-#                   and the required checks are not strict, so a PR merges
-#                   without being rebased onto the latest main.
-#   workflow_dispatch  everything, on any branch. Run it on a PR that
-#                   changes pipeline internals, sharding, determinism or
-#                   platform-sensitive code, before merging.
+#                   Rust, examples/) also runs Check and Python Quality, and
+#                   skips Test, Slow Tests and Lint's build steps.
+#   push to main    adds the beta Test lane, Coverage, and Python Tests on
+#                   Windows. This is also the backstop for two PRs that pass
+#                   apart and break together: there is no merge queue (it
+#                   re-ran every green PR for ~24 min, #756), and the
+#                   required checks are not strict, so a PR merges without
+#                   being rebased onto the latest main.
+#   schedule        macOS only, nightly on main: Test (stable and beta), Slow
+#                   Tests, Python Tests. macOS runners are scarce: in
+#                   Nov-Dec 2026, 20 of 57 PR runs and 5 of 20 merges did
+#                   not get every macOS job through, and only 2 of those
+#                   jobs were real failures. A failure opens an issue; a
+#                   night with no runners is only a red run.
+#   workflow_dispatch  everything, on any branch, macOS included. Run it on a
+#                   PR that changes pipeline internals, sharding, determinism
+#                   or platform-sensitive code, before merging, and on main
+#                   before a release.
 # A job skipped on purpose reports "skipped", which `CI passed` accepts.
 #
 # CACHES. Each job restores its target/ cache (exact key, else the newest
@@ -68,14 +74,14 @@
 # and evicted main's, which PRs restore from (#756). The beta lanes run
 # only on main against a moving toolchain, so they don't cache target/.
 #
-# Benchmarks run in codspeed.yml (per PR), bench-regression.yml (label or
+# Benchmarks run in codspeed.yml (label, push to main), bench-regression.yml (label or
 # manual dispatch) and bench-nightly.yml (the nightly tier); the tippecanoe parity
-# gate (#420) runs in tippecanoe-compare.yml (PRs, push to main, weekly).
+# gate (#420) runs in e2e.yml, beside the archive checks.
 #
 # TOOLCHAIN POLICY: floating `stable` for all gates, with a `beta` lane in the
 # Test matrix as the early-warning system for upcoming rustc/clippy breakage
 # (a new stable clippy once cost a morning — beta surfaces that a cycle
-# early). The beta lanes run on every push to main, not on PRs: a beta break
+# early). The beta lanes run on main (macOS nightly), not on PRs: a beta break
 # comes from the toolchain, not from the PR, and main sees several pushes a
 # day. We deliberately do NOT pin the toolchain: a pin needs a scheduled
 # bump job that itself rots, while beta failures are visible and actionable.
@@ -90,6 +96,9 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # Nightly: the macOS jobs; see WHAT RUNS WHEN.
+  schedule:
+    - cron: "37 3 * * *"
 
 permissions:
   contents: read
@@ -97,7 +106,7 @@ permissions:
 # Cancel superseded runs on the same PR to keep the feedback loop short.
 # Every other event gets its own group per commit (#779): with one group
 # per ref, a third push to main cancelled the second one's queued run, so
-# 8 of 40 main runs never ran their macOS Slow Tests and beta lanes. Each
+# 8 of 40 main runs never ran their main-only jobs. Each
 # merge to main must get the full run; it is the backstop for PRs that
 # pass apart and break together (see WHAT RUNS WHEN).
 concurrency:
@@ -121,6 +130,7 @@ jobs:
       rust: ${{ steps.plan.outputs.rust }}
       test_matrix: ${{ steps.plan.outputs.test_matrix }}
       slow_matrix: ${{ steps.plan.outputs.slow_matrix }}
+      python_matrix: ${{ steps.plan.outputs.python_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,27 +158,36 @@ jobs:
             fi
           fi
 
-          if [ "$EVENT" = pull_request ]; then
-            test_matrix='{"os":["ubuntu-latest","macos-latest"],"rust":["stable"]}'
-            slow_os='["ubuntu-latest"]'
-          else
-            test_matrix='{"os":["ubuntu-latest","macos-latest"],"rust":["stable","beta"]}'
-            slow_os='["ubuntu-latest","macos-latest"]'
-          fi
-          slow_matrix="{\"os\":$slow_os,\"shard\":[\"heavy\",\"determinism\",\"rest\"]}"
+          # os: Test and Slow Tests. python_os: Python Tests, off PRs only
+          # (Linux is covered by Python Quality).
+          rust_channels='["stable","beta"]'
+          python_os='[]'
+          case "$EVENT" in
+            pull_request) os='["ubuntu-latest"]'; rust_channels='["stable"]' ;;
+            push) os='["ubuntu-latest"]'; python_os='["windows-latest"]' ;;
+            schedule) os='["macos-latest"]'; python_os='["macos-latest"]' ;;
+            *)
+              os='["ubuntu-latest","macos-latest"]'
+              python_os='["macos-latest","windows-latest"]'
+              ;;
+          esac
+          test_matrix="{\"os\":$os,\"rust\":$rust_channels}"
+          slow_matrix="{\"os\":$os,\"shard\":[\"shard-merge\",\"rest\"]}"
+          python_matrix="{\"os\":$python_os}"
 
           {
             echo "code=$code"
             echo "rust=$rust"
             echo "test_matrix=$test_matrix"
             echo "slow_matrix=$slow_matrix"
+            echo "python_matrix=$python_matrix"
           } | tee -a "$GITHUB_OUTPUT"
 
-  # Fast feedback: formatting, lints, dead deps, unit tests
+  # Fast feedback: formatting, lints, dead deps, memory guards
   check:
     name: Check
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -228,11 +247,6 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Install Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -286,23 +300,17 @@ jobs:
         # [package.metadata.cargo-shear] in the owning crate.
         run: cargo shear
 
-      - name: Check for duplicated Rust and Python (jscpd)
-        run: npx --yes jscpd@4.0.5 --config .jscpd.json
-
       - name: Check for duplicated Rust functions (similarity-rs)
         run: similarity-rs --threshold 0.938 --min-lines 10 --skip-test --fail-on-duplicates crates/io/src crates/core/src crates/cli/src crates/python/src
 
-      - name: Run unit tests
-        run: cargo test --locked --lib --all-features
-
       - name: Run the dhat memory guards
         # The only run of the six dhat-only guards: the Test and Slow Tests
-        # jobs build without dhat-heap (#950). Each one measures the heap
-        # peak with dhat, which is valid only with one test per process, so
-        # under plain `cargo test` (the step above) it prints "skipped" and
-        # passes without asserting. nextest runs one test per process.
-        # Same features as the step above, so it reuses that build. A new
-        # dhat guard needs a name this filter selects, or it runs nowhere.
+        # jobs build without dhat-heap (#950) and run the rest of the unit
+        # tests. Each guard measures the heap peak with dhat, which is valid
+        # only with one test per process, so under plain `cargo test` it
+        # prints "skipped" and passes without asserting. nextest runs one
+        # test per process. A new dhat guard needs a name this filter
+        # selects, or it runs nowhere.
         run: >-
           cargo nextest run --locked --lib --all-features
           --ignore-default-filter
@@ -317,8 +325,7 @@ jobs:
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
   # Full test suite
-  # The matrix comes from the plan job: ubuntu + macos stable on PRs, plus
-  # beta on main (see "WHAT RUNS WHEN" in the header).
+  # The matrix comes from the plan job (see "WHAT RUNS WHEN" in the header).
   test:
     name: Test
     needs: plan
@@ -403,7 +410,7 @@ jobs:
       # hard failure on CI when the binary is missing (#420; it skipped
       # silently before, so it had never run here). Pinned tag + commit SHA,
       # built into .tools/ and cached on the setup script's hash - the same
-      # build tippecanoe-compare.yml gates against.
+      # build e2e.yml's parity steps gate against.
       - name: Install tippecanoe build deps (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y libsqlite3-dev zlib1g-dev
@@ -466,7 +473,7 @@ jobs:
           path: target
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
 
-  # Slow Tests: the slow set, split three ways per OS.
+  # Slow Tests: the slow set, split in two per OS.
   #
   # What runs: the slow end-to-end tests that the `quick` nextest profile
   # excludes, selected with `not default()` against the `default-filter` in
@@ -474,21 +481,17 @@ jobs:
   # the `full` profile. They run beside the Test matrix, so no other job
   # waits on them (#524). Stable only, on both OSes: the set holds the
   # determinism and shard-parity tests, which guard platform-sensitive
-  # behavior. PRs run ubuntu only; every push to main adds macOS, so a
-  # macOS-only break surfaces on the merge that caused it (the plan job
-  # builds the matrix; see "WHAT RUNS WHEN" in the header).
+  # behavior. PRs and pushes to main run ubuntu; the nightly run covers macOS
+  # (the plan job builds the matrix; see "WHAT RUNS WHEN" in the header).
   #
-  # Shards: the set is CPU-bound (about 2700 test-seconds against a 4-vCPU
-  # runner; a single runner took 13-17 min), so it is split three ways by
-  # test binary, balanced on measured test-seconds (ubuntu, Oct 2026):
-  #   heavy        sink_downgrade (one 568s test, the floor for any split),
-  #                hostile_geometry_eval, stream_profile_parity   ~825s
-  #   determinism  thread_count_determinism                        ~860s
-  #   rest         everything else in the slow set                ~1000s
-  # `rest` is defined as "not the other two", so a new slow binary lands
-  # there with no edit here. (`--partition count:N/3` dealt tests out one at
-  # a time and put 1850 of the 2700 test-seconds in shard 1.) Rebalance by
-  # moving a binary between the two named filters below.
+  # Shards: the set is CPU-bound (1850-2960 test-seconds on a 4-vCPU ubuntu
+  # runner, Dec 2026), so it is split by test binary:
+  #   shard-merge  shard_merge_parity, ~60-70% of the set on its own; its
+  #                longest test took up to 460s, the floor for any split
+  #   rest         everything else in the slow set
+  # `rest` is defined as "not the other one", so a new slow binary lands
+  # there with no edit here. Before #950 took dhat out of these builds,
+  # sink_downgrade and thread_count_determinism each needed a shard.
   #
   # The golden-tile guard (`convert_guard_golden`, #558) lives in this set,
   # in `rest`, and gates merges through `CI passed`. If Slow Tests ever drops
@@ -599,12 +602,10 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          heavy='binary(sink_downgrade) | binary(hostile_geometry_eval) | binary(stream_profile_parity)'
-          determinism='binary(thread_count_determinism)'
+          merge='binary(shard_merge_parity)'
           case "$SHARD" in
-            heavy) shard="$heavy" ;;
-            determinism) shard="$determinism" ;;
-            rest) shard="not ($heavy | $determinism)" ;;
+            shard-merge) shard="$merge" ;;
+            rest) shard="not $merge" ;;
             *) echo "::error::unknown shard $SHARD"; exit 1 ;;
           esac
           cargo nextest run --locked --features "$TEST_FEATURES" \
@@ -623,7 +624,7 @@ jobs:
   python-quality:
     name: Python Quality
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -757,12 +758,13 @@ jobs:
 
   # The binding's pytest suite on the other two wheel platforms (#678).
   # Release builds macOS and Windows wheels but only import-checks them;
-  # this runs the Python API on both before merge. Python Quality keeps the
-  # lint/type/audit steps, which do not depend on the OS, on Linux only.
+  # this runs the Python API on Windows after each merge and on macOS
+  # nightly, not on PRs. Python Quality keeps the lint/type/audit steps,
+  # which do not depend on the OS, on Linux only.
   python-tests:
     name: Python Tests (${{ matrix.os }})
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -770,8 +772,7 @@ jobs:
       MATURIN_PEP517_ARGS: --profile ci
     strategy:
       fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+      matrix: ${{ fromJSON(needs.plan.outputs.python_matrix) }}
     defaults:
       run:
         # bash on every OS: Windows defaults to pwsh, where the bash syntax
@@ -866,6 +867,7 @@ jobs:
   #   `zensical build --strict`. See tests/docs/conftest.py for the policy.
   docs:
     name: Docs
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -975,11 +977,11 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Coverage reporting
+  # Coverage reporting, on main only: it reruns the Test job's tests to
+  # publish a number, so it says nothing new about a PR's correctness.
   coverage:
     name: Coverage
-    needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1052,7 +1054,7 @@ jobs:
       # hard failure on CI when the binary is missing (#420; it skipped
       # silently before, so it had never run here). Pinned tag + commit SHA,
       # built into .tools/ and cached on the setup script's hash - the same
-      # build tippecanoe-compare.yml gates against.
+      # build e2e.yml's parity steps gate against.
       - name: Install tippecanoe build deps (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y libsqlite3-dev zlib1g-dev
@@ -1108,6 +1110,7 @@ jobs:
   lint:
     name: Lint
     needs: plan
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1229,6 +1232,16 @@ jobs:
         run: |
           scripts/lint-prose.sh --list \
             | xargs vale --no-exit --minAlertLevel=suggestion --output=line
+
+      - name: Install Node
+        if: ${{ !cancelled() && needs.plan.outputs.code == 'true' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Check for duplicated Rust and Python (jscpd)
+        if: ${{ !cancelled() && needs.plan.outputs.code == 'true' }}
+        run: npx --yes jscpd@4.0.5 --config .jscpd.json
 
       # Three toolchains below: the declared MSRV, Public API's pinned
       # nightly, and stable. dtolnay/rust-toolchain makes the last one it
@@ -1405,6 +1418,7 @@ jobs:
   # generator, the benchmark harness, and the published numbers.
   gate-scripts:
     name: Gate scripts
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1446,8 +1460,8 @@ jobs:
 
   # The one CI context branch protection requires. Every job above is
   # blocking through it: it fails when any of them failed or was cancelled.
-  # "skipped" passes, because the plan job skips jobs on purpose (docs-only
-  # PRs; the main-only lanes). A new job must be added to `needs` here or
+  # "skipped" passes, because jobs are skipped on purpose (docs-only PRs; the
+  # main-only and nightly jobs). A new job must be added to `needs` here or
   # it does not gate anything.
   ci-passed:
     name: CI passed
@@ -1465,6 +1479,9 @@ jobs:
       - gate-scripts
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Every job passed or was skipped on purpose
         env:
@@ -1474,4 +1491,41 @@ jobs:
           if echo "$NEEDS" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
             echo "::error::a required CI job failed or was cancelled (listed above)"
             exit 1
+          fi
+
+      # Nobody watches the nightly run, so a failure files an issue. Only
+      # "failure": a macOS job that never got a runner reports "cancelled".
+      - name: Open or update the macOS nightly issue
+        if: failure() && github.event_name == 'schedule' && contains(needs.*.result, 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Make sure the label exists (no-op if it already does).
+          gh label create macos-nightly \
+            --description "Automated nightly macOS CI failures" \
+            --color B60205 2>/dev/null || true
+
+          FAILED=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result == "failure") | "- \(.key)"')
+          BODY="The nightly macOS run on main failed. PRs and merges do not run macOS, so any merge since the last green nightly run may be the cause.
+
+          Run: $RUN_URL
+
+          Failed jobs:
+          $FAILED
+
+          ---
+          _This issue is managed by .github/workflows/ci.yml. It is updated
+          (not duplicated) on every failing nightly run. Close it after a
+          green nightly (or dispatched) run on main._"
+
+          EXISTING=$(gh issue list --label macos-nightly --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body "$BODY"
+            gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL"
+          else
+            gh issue create --title "Nightly macOS CI is failing" --label macos-nightly --body "$BODY"
           fi

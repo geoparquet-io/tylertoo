@@ -1,10 +1,9 @@
-# CodSpeed (#614) — per-PR benchmark signal from instruction counts.
+# CodSpeed (#614) — benchmark signal from instruction counts, by label on PRs.
 #
 # Builds the criterion benches with cargo-codspeed and runs them under
 # CodSpeed's simulation mode, which counts instructions (cache-weighted)
 # instead of timing wall-clock. The count does not depend on the runner's
-# load, so unlike bench-regression.yml this needs no opt-in label, and
-# CodSpeed comments per-bench deltas against the base branch.
+# load, and CodSpeed comments per-bench deltas against the base branch.
 #
 # Bench set (#810): the `cpu` benches of crates/core/benches/benches.toml,
 # minus the [codspeed] exemptions in ci/exemptions.toml, printed by
@@ -13,8 +12,10 @@
 # count) run only in bench-regression.yml's wall-clock gate.
 #
 # What runs when (simulation is slow: every bench runs under Valgrind):
-#   pull_request  only PRs touching crates/core or the build (`paths`), and
-#                 only the benches whose code the PR touches: each bench's
+#   pull_request  only PRs with the `codspeed` label that touch crates/core or
+#                 the build (`paths`): a run takes ~23 min, mostly compiling.
+#                 Adding the label starts it, and later pushes rerun it while
+#                 the label stays. It runs only the benches whose code the PR touches: each bench's
 #                 `paths` in benches.toml (`bench_list.py codspeed`). CodSpeed
 #                 reports the others as "skipped" with their baseline numbers.
 #                 A PR touching no benched code skips every step and passes.
@@ -39,6 +40,7 @@ name: CodSpeed
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     # Keep in step with global_paths in crates/core/benches/benches.toml.
     # No Cargo.lock: a lockfile-only PR (Renovate, an advisory bump) is
     # measured by the run on main after it merges (#759).
@@ -62,9 +64,13 @@ permissions:
 # for the PRs after it, and cancelling one left merges unmeasured.
 # Per commit off PRs (#779): one group per ref let the next push to main
 # cancel this one's queued run, leaving that commit with no CodSpeed
-# baseline for PRs to compare against.
+# baseline for PRs to compare against. A `labeled` event for another label
+# gets its own group, so it can't cancel a run in flight.
 concurrency:
-  group: codspeed-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.sha) }}
+  group: >-
+    codspeed-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.sha) }}${{
+    github.event.action == 'labeled' && github.event.label.name != 'codspeed'
+    && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -73,6 +79,13 @@ env:
 jobs:
   codspeed:
     name: CodSpeed benchmarks
+    # PR: only with the `codspeed` label; adding any other label changes
+    # nothing worth re-benching.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'codspeed') ||
+      (github.event.action != 'labeled' &&
+       contains(github.event.pull_request.labels.*.name, 'codspeed'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

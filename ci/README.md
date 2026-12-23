@@ -1,8 +1,9 @@
 # CI tools
 
 `CI passed` aggregates the jobs in `.github/workflows/ci.yml`. A failed or
-cancelled dependency fails that status. Python-only PRs run Check, Lint,
-Python Quality and Python Tests; they may skip the Rust integration matrix.
+cancelled dependency fails that status. Python-only PRs run Check, Lint and
+Python Quality; they may skip the Rust integration matrix. Coverage and
+Python Tests on Windows run on `main`, and the macOS jobs run nightly.
 
 | Tool | Scope and configuration | Local command |
 |---|---|---|
@@ -36,8 +37,8 @@ with `--skip-test`, but does not inherit the enclosing module's attribute;
 distinct fixture generators carry it explicitly. No files are excluded.
 Jscpd supplies cross-file token comparison and includes the I/O crate.
 
-Check runs clippy, jscpd and similarity-rs on Python-only code changes.
-Lint runs cargo-deny independently of Rust build classification. Python Quality
+Check runs clippy and similarity-rs on Python-only code changes, and Lint
+runs jscpd. Lint runs cargo-deny independently of Rust build classification. Python Quality
 runs vulture. The Gate scripts job runs the `scripts/ci/tests` pytest step
 (the independent archive verifier, the bench list, the exemptions count, the
 docs generator, and a check that `CI passed` needs every job in `ci.yml`), the
@@ -57,7 +58,7 @@ that does not match `benchmarks/fixtures.sha256`.
 `crates/core/benches/benches.toml` is the one bench list.
 `scripts/bench_list.py` reads it for the weekly wall-clock gate
 (`bench-regression.yml` through `scripts/criterion_compare.sh`), for
-CodSpeed's per-PR selection (`codspeed.yml`), and for the generated table in
+CodSpeed's selection on labelled PRs (`codspeed.yml`), and for the generated table in
 `DEVELOPMENT.md`. CodSpeed runs only the CPU-bound benches; it runs on every
 push to `main` so that each PR has a baseline at its base commit.
 

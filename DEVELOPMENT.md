@@ -129,31 +129,34 @@ library under `cargo nextest run`. Integration tests that set
 have this problem.
 
 CI mirrors the tiers. The Test job runs `quick`, and the Slow Tests job
-runs the set that `quick` excludes, in three shards split by test binary:
-`heavy`, `determinism`, and `rest`. A pull request runs Test on Ubuntu
-and macOS with stable Rust, and Slow Tests on Ubuntu. Every push to
-`main` also runs the beta Test lanes and the macOS Slow Tests. To run that
-full set on a branch before merging, start the CI workflow by hand
-(`gh workflow run ci.yml --ref <branch>`). Do this for the same changes
-that call for `full` locally.
+runs the set that `quick` excludes, in two shards split by test binary:
+`shard-merge` and `rest`. A pull request runs both on Ubuntu with stable
+Rust. Every push to `main` also runs the beta Test lane, Coverage, and
+Python Tests on Windows.
+
+macOS runs once a night on `main`, because its runners are scarce. When a
+nightly job fails, the run opens an issue labelled `macos-nightly`. To run
+everything on a branch before merging, macOS included, start the CI
+workflow by hand (`gh workflow run ci.yml --ref <branch>`). Do this for the
+same changes that call for `full` locally.
 
 A pull request that changes only docs skips the Rust and Python jobs;
 `scripts/ci/docs_only.sh` decides. One that changes only docs and the
 Python side (`crates/python/` outside its Rust `src/`, and `examples/`)
-runs the Python jobs and Docs but skips the Rust jobs, Archive e2e and
-tippecanoe parity; `scripts/ci/python_only.sh` decides.
+runs Check, Python Quality and Docs but skips the other Rust jobs and
+Archive e2e; `scripts/ci/python_only.sh` decides.
 
-Branch protection requires three checks: `CI passed` (fails when any
-other CI job fails), `Archive e2e (independent readers)` and
-`tippecanoe parity`. The checks are not strict, so a green PR merges
+Branch protection requires two checks: `CI passed` (fails when any other
+CI job fails) and `Archive e2e (independent readers)`, which includes the
+tippecanoe parity gate. The checks are not strict, so a green PR merges
 without first being brought up to date with `main`, and there is no
 merge queue: the push to `main` runs the full set and catches two PRs
-that pass apart and break together.
+that pass apart and break together on Linux.
 
 The Python jobs and Docs build the extension and the CLI with the `ci`
 Cargo profile: release settings without fat LTO, so the link isn't one
-long serial step. Wheels, release binaries, Archive e2e and tippecanoe
-parity keep `release`. Build caches are saved from `main` only; PRs
+long serial step. Wheels, release binaries, and Archive e2e keep
+`release`. Build caches are saved from `main` only; PRs
 restore them.
 
 To reproduce one shard, take its filter from the Slow Tests job in
@@ -161,7 +164,7 @@ To reproduce one shard, take its filter from the Slow Tests job in
 
 ```bash
 cargo nextest run --ignore-default-filter \
-  -E 'not default() & binary(thread_count_determinism)'
+  -E 'not default() & binary(shard_merge_parity)'
 ```
 
 When a new test takes more than ~20 seconds, add it to the slow set in
@@ -288,12 +291,14 @@ profile and sampling profilers such as samply.
 [CodSpeed](https://codspeed.io). CodSpeed's simulation mode counts
 instructions, weighted by estimated cache cost, rather than timing
 wall-clock. The count does not depend on how busy the shared runner is,
-so unlike the timing gate below it needs no opt-in label. CodSpeed
-comments on the PR with each bench's change against the base branch, and
-its dashboard keeps the history of `main`.
+so it is steadier than the timing gate below. CodSpeed comments on the PR
+with each bench's change against the base branch, and its dashboard keeps
+the history of `main`.
 
-Simulation runs every bench under Valgrind, which is slow, so a PR runs
-only what it can move:
+A run takes about 23 minutes, so on a PR it is opt-in: add the
+**`codspeed` label** to a PR that could change performance. Adding the
+label starts it, and later pushes rerun it while the label stays. A
+labelled PR runs only the benches it can move:
 
 - A PR that touches neither `crates/core/` nor the build doesn't start
   the workflow.
@@ -658,14 +663,15 @@ own archives go through `pmtiles verify`. The tippecanoe-made
 
 ### tippecanoe parity gate
 
-`.github/workflows/tippecanoe-compare.yml` runs on every PR, on each
-push to `main`, and weekly. It tiles the fixtures-v1 inputs with tylertoo
-and with tippecanoe 2.82.0, built from source at a pinned commit.
+This gate is part of the Archive e2e job (`.github/workflows/e2e.yml`) and
+runs whenever that job does, including on every PR. It tiles the fixtures-v1
+inputs with tylertoo and with tippecanoe 2.82.0, built from source at a
+pinned commit.
 It decodes both archives with independent readers and gates the per-zoom
 ratios of tiles, features, distinct IDs, vertices, and bytes against
 `benchmarks/e2e/tippecanoe_tolerances.toml`.
 
-The ratio table lands in the job summary. A failed scheduled run opens
+The ratio table lands in the job summary. A failed run on `main` opens
 an issue labelled `tippecanoe-parity`. `benchmarks/e2e/README.md`,
 "Parity gate", covers the method and the flag mapping. Locally:
 

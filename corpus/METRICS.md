@@ -63,7 +63,7 @@ Notes for the implementer:
   number; render side-by-side PNGs for the human gate.
 
 **Automated in CI (#420):** `benchmarks/e2e/compare_tippecanoe.py`,
-run by `.github/workflows/tippecanoe-compare.yml`, computes these
+run by `.github/workflows/e2e.yml`, computes these
 per-zoom counts for the fixtures-v1 inputs against pinned tippecanoe
 2.79.0 — features at z (MVT instances on both sides, so tile clipping
 cancels), distinct feature ids at z (the dedup-by-id count above,

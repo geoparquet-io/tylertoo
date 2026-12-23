@@ -1094,8 +1094,8 @@ tiles while keeping every count the same.
 
 ## Known Divergences from Tippecanoe (overview pipeline)
 
-Every divergence below has a measured footprint: `.github/workflows/tippecanoe-compare.yml`
-runs `benchmarks/e2e/compare_tippecanoe.py` (#420) on every PR and weekly,
+Every divergence below has a measured footprint: `.github/workflows/e2e.yml`
+runs `benchmarks/e2e/compare_tippecanoe.py` (#420) on every PR and nightly,
 tiling the fixtures-v1 inputs with tylertoo (quality-matched: `--verbatim
 --simplify-factor 1.0`) and pinned tippecanoe 2.79.0 under matched flags, and
 gating the per-zoom tile / feature / distinct-id / vertex / byte ratios

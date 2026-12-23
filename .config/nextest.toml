@@ -28,7 +28,7 @@
 # (nextest has no config-level string interpolation to share one expression.)
 #
 # CI (see ci.yml): the Test matrix and Coverage jobs run `quick`; the
-# "Slow Tests" job runs only the slow set, in three shards split by test
+# "Slow Tests" job runs only the slow set, in two shards split by test
 # binary, via `--ignore-default-filter -E 'not default() & (<shard>)'`.
 # The shards are a CPU split of that one set, not different tests; the
 # catch-all `rest` shard picks up a new slow binary with no ci.yml edit.
