@@ -250,7 +250,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `tile_size_limit`: Maximum raw (uncompressed) tile size in bytes, a backstop behind `max_compressed_tile_size`; `"auto"` is 2.00 MiB, and `0` or `None` is no limit.
 * `simple_clip_fastpath`: Use faster clipping for simple polygons. `False` gives byte-stable output.
 * `partition_wave`: [Partitions in memory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) at once, or `0` to size from CPUs and RAM.
-* `feature_order`: Paint order within a tile: `"input"`, or a property name with an optional `:asc` or `:desc`. A property the overview does not have keeps input order, with a warning.
+* `feature_order`: Use `"input"` to keep input order in each tile, or a property name with an optional `:asc` or `:desc` to sort by that property. If your overview lacks the property, `export_pmtiles()` keeps input order and warns.
 * `min_zoom`: Coarsest zoom to declare when the coarsest levels are empty.
 * `include_properties`: Keep only these properties in the tiles. The overview file keeps every column, and the `feature_order` column must stay. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles. `include_properties` overrides it.
@@ -675,7 +675,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `layer_name`: MVT layer name, or `None` for the input's file stem.
 * `tile_size_limit`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
-* `feature_order`: See `export_pmtiles()`. A property the tiles would not have raises `ValueError`.
+* `feature_order`: See `export_pmtiles()`. If your tiles would lack the property, `convert()` raises `ValueError` before conversion.
 * `spill_dir`: Scratch directory for the intermediate overview and the export's spill (the CLI's `--spill-dir`). Without this, the intermediate goes to `$TMPDIR`, then the output's directory. Set it when `$TMPDIR` is small or a tmpfs. Before reading, a `UserWarning` reports space shortages for staged input and staged layers only. After pass 1, space shortages for the intermediate overview and pass-2 spill are logged as warnings by `tylertoo_core` during the run (with a recheck when pass 2 measures the selected properties), appear in the report as `disk_shortage` diagnostics, and are raised as a `UserWarning` once the run succeeds.
 * `layer_column`: Put each feature in the layer named by its value in this column (the CLI's `--layer-column`), and null or blank values in `"_unknown"`. The column is not written as a property. Thinning uses each layer's own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted once in the report. Excludes `layer_name`, `keep_overview`, `save_plan`, `plan` and `variable_depth`. At most 64 layers.
 * `bands`: The CLI's `--band`, a list of "LO-HI:KIND" strings. Ranges are inclusive; use "Z:KIND" for one zoom. Kinds `geom`, `point` and `square` draw features; `grid`, `h3`, `s2` and `a5` draw occupied grid cells. Cells and features share one tiles layer. Cells carry `cell` (the cell id), `point_count` (features counted by centroid) and per-cell totals. `accumulate_attributes` and `cluster_categories` total into cells without `cluster`. Requires at least one feature band, with contiguous ranges. No overlaps. Uncovered zooms are empty, with a warning. Excludes `min_zoom`, `max_zoom`, `gsds` and `representation`.

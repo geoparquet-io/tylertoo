@@ -623,7 +623,7 @@ pub struct ExportOptions {
         value_name = "input|COLUMN[:asc|:desc]",
         default_value_t = ExportOptions::default().feature_order
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: `input` preserves source row order; `COLUMN[:asc|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. `tiles` refuses a column its tiles would not have; `export-pmtiles`, and a `pyramid` band without it, keep input order with a warning", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: use `input` to keep source row order or `COLUMN[:asc|:desc]` to sort by a property. Most renderers paint in this order unless your style overrides it. If your tiles would lack the column, `tiles` rejects it before conversion. `export-pmtiles` and any `pyramid` band without the column keep input order and warn", long_help = None))]
     pub feature_order: FeatureOrder,
     /// Minimum zoom the archive declares in its metadata, even when the
     /// overview file's coarsest levels are missing (#380).
