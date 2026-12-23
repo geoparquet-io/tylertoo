@@ -575,8 +575,7 @@ Run everything through **uv**, never bare `python` or `pip`:
 
 ```bash
 cd crates/python
-uv sync --group dev
-uv run maturin develop     # build the extension module
+uv sync --group dev        # also builds the extension module
 
 uv run ruff check .        # strict, docstrings included
 uv run ruff format --check .
@@ -596,8 +595,13 @@ uv export --no-emit-project \
 uv run pip-audit -r /tmp/requirements.txt --disable-pip
 
 # A release wheel, in target/wheels/
-uv run maturin build --release
+uvx maturin build --release
 ```
+
+`uv sync` compiles the extension with the `ci` Cargo profile, which skips
+the slow link step of `release`. After a Rust edit, the next `uv run`
+rebuilds it first. To run a command without that rebuild, such as
+`ruff`, use `uv run --no-sync`.
 
 The package uses maturin's mixed layout. `python/tylertoo/__init__.py`
 holds the public API, with its types and docstrings. It passes every
