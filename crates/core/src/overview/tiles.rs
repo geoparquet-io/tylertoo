@@ -957,7 +957,8 @@ pub enum TilesError {
     #[error("{prefix}{0}", prefix = failed_prefix(.0.kind(), "export failed: "))]
     Export(ExportError),
     /// An export option names a column the tiles cannot take from this
-    /// input (#949): found in its footer, before the convert.
+    /// input (#949): found in its footer, before the convert, or for a
+    /// `COL:value` label of `--cluster-categories`, before the export.
     #[error(transparent)]
     ExportColumns(ExportError),
     /// An option refused before any work ([`TilesOptions::validate`], #779).
@@ -1647,15 +1648,7 @@ fn convert_with_cells(
             .map(|_| reserve(".tylertoo-cells-", ".parquet"))
             .collect::<Result<Vec<_>, _>>()?;
         let paths: Vec<&Path> = tables.iter().map(|t| &**t).collect();
-        let c = &options.convert;
-        let read = ConvertOptions {
-            profile: c.profile,
-            in_flight_batches: c.in_flight_batches,
-            read_workers: c.read_workers,
-            spill_dir: c.spill_dir.clone(),
-            remote_staging: selected.remote_staging,
-            ..ConvertOptions::default()
-        };
+        let read = cell_read_options(&options.convert, &selected);
         log::info!("[tiles] cell band {band}: counting the features in each cell");
         super::cells::write_cell_tables(
             &source,
@@ -1670,8 +1663,15 @@ fn convert_with_cells(
         .map_err(|e| in_band(TilesError::Convert(e)))?;
         for (z, table) in (band.min_zoom..=band.max_zoom).zip(&tables) {
             let archive = reserve(".tylertoo-cells-", ".pmtiles")?;
-            let report =
-                tile_cell_table(table, z, &archive, &read, options, &layer).map_err(in_band)?;
+            let report = tile_cell_table(
+                table,
+                z,
+                &archive,
+                &read,
+                (options, &features.export),
+                &layer,
+            )
+            .map_err(in_band)?;
             log::info!(
                 "[tiles] cell band {band}: z{z}: {} tile(s)",
                 report.export.total_tiles
@@ -1838,12 +1838,13 @@ fn tile_cell_table(
     z: u8,
     archive: &Path,
     read: &ConvertOptions,
-    parent: &TilesOptions,
+    (parent, features): (&TilesOptions, &ExportOptions),
     layer: &str,
 ) -> Result<Box<TilesReport>, TilesError> {
     let input = TilesInput::Path(table.to_path_buf());
     let source = input.source().map_err(TilesError::Convert)?;
     let columns = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
+    check_cell_only_columns(&parent.export, features, &columns)?;
     let cells = cell_table_options(z, read, parent, layer, &columns);
     match convert_to_pmtiles_validated(
         &input,
@@ -1857,6 +1858,44 @@ fn tile_cell_table(
             std::io::Error::other(format!("unexpected outcome {other:?}")),
         ))),
     }
+}
+
+/// Refuse a `--feature-order` or `--string-property` name that
+/// [`drop_cell_only_columns`] left to the cells and that their `table` lacks:
+/// a `COL:value` label not in the data, which no run would report (#949).
+fn check_cell_only_columns(
+    export: &ExportOptions,
+    features: &ExportOptions,
+    table: &arrow_schema::Schema,
+) -> Result<(), TilesError> {
+    let lacks = |name: &str| table.field_with_name(name).is_err();
+    let available = || {
+        let names = table.fields().iter().map(|f| f.name());
+        names
+            .filter(|name| *name != crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN)
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let FeatureOrder::Column { name, .. } = &export.feature_order {
+        if features.feature_order == FeatureOrder::Input && lacks(name) {
+            return Err(TilesError::ExportColumns(ExportError::FeatureOrderColumn {
+                name: name.clone(),
+                available: available(),
+            }));
+        }
+    }
+    let kept = &features.string_properties;
+    let left = |name: &&String| !kept.contains(name) && lacks(name);
+    if let Some(name) = export.string_properties.iter().find(left) {
+        return Err(TilesError::ExportColumns(
+            ExportError::UnknownStringProperty {
+                name: name.clone(),
+                available: available(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 /// The run that tiles one zoom's cell table: the parent's export and temp
@@ -1882,6 +1921,19 @@ fn cell_table_options(
         layer_name: Some(layer.to_string()),
         temp_compression: parent.temp_compression,
         ..TilesOptions::default()
+    }
+}
+
+/// How the cells read the input: the run's resources, and the staging its
+/// row selection resolved.
+fn cell_read_options(run: &ConvertOptions, selected: &ConvertOptions) -> ConvertOptions {
+    ConvertOptions {
+        profile: run.profile,
+        in_flight_batches: run.in_flight_batches,
+        read_workers: run.read_workers,
+        spill_dir: run.spill_dir.clone(),
+        remote_staging: selected.remote_staging,
+        ..ConvertOptions::default()
     }
 }
 
@@ -2876,6 +2928,46 @@ mod tests {
         assert!(!written);
         // One layer per row, so two of the three have no `kind:b`.
         run("kind:b", Some("name".into())).0.unwrap();
+    }
+
+    /// #949 review: with cells and no `--cluster`, only the cells hold the
+    /// `COL:value` counts, so a label the data lacks is theirs to refuse.
+    #[test]
+    fn a_label_only_the_cells_could_hold_is_refused_when_the_data_lacks_it() {
+        let run = |export: ExportOptions| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.parquet");
+            points_input(&input);
+            let mut options = zoomed_options(1, 2);
+            options.cell_bands = vec![CellBand::new(0, 0, super::super::cells::CellSystem::Grid)];
+            options.convert.cluster_categories = Some("name".into());
+            options.export = export;
+            convert_to_pmtiles(
+                &TilesInput::Path(input),
+                &dir.path().join("out.pmtiles"),
+                &options,
+            )
+        };
+        let ordered = |name: &str| ExportOptions {
+            feature_order: order_by(name),
+            ..ExportOptions::default()
+        };
+        let text = |name: &str| ExportOptions::default().with_string_properties(vec![name.into()]);
+        for export in [
+            ordered("name:f0"),
+            text("name:f0"),
+            ordered("id"),
+            text("id"),
+        ] {
+            run(export).unwrap();
+        }
+        for export in [ordered("name:missing"), text("name:missing")] {
+            let err = run(export).unwrap_err().to_string();
+            assert!(
+                err.contains("\"name:missing\"") && err.contains("\"name:f0\""),
+                "{err}"
+            );
+        }
     }
 
     /// #949: the early check leaves an input it cannot judge to the convert.
