@@ -1760,6 +1760,8 @@ crates/core/src/
 │                       # parquet or IPC reader
 ├── input.rs            # Input source abstraction: local file or remote
 │                       # object (s3/https/gs) via byte-range reads (#210)
+├── input/s3_credentials.rs # AWS credentials for S3 inputs, cached per store
+│                       # and refreshed by one caller at a time (#954)
 ├── input_set.rs        # ConvertSource: one file/object or an ordered set of
 │                       # partitions read as one dataset (v0.7); owns the
 │                       # per-part footer cache, the sequential SourceStream,
