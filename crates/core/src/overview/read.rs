@@ -113,7 +113,8 @@ struct ReadShape {
 ///
 /// From the footers when [`ReadTuning::footer`] is known
 /// ([`footer_price`]), and never past [`tylertoo_io::decoded_batch_limit`],
-/// the most the reader builds into one batch. Measured
+/// the most the reader builds into one batch, or one row where that is larger
+/// (#955). Measured
 /// (`.788/PROFILE-LOG.md`, dhat): Moldova's 8,192-row batches hold 7.6 MiB
 /// live, priced at 17 MiB this way where the model below charged 64 MiB.
 ///
@@ -128,7 +129,8 @@ fn read_batch_price(tuning: ReadTuning) -> Price {
     let limit = tylertoo_io::decoded_batch_limit();
     match tuning.footer {
         Some(FooterPrice { row_bytes: row, .. }) => Price::new(
-            row.saturating_mul(batch_size).clamp(1, limit.max(1)),
+            row.saturating_mul(batch_size)
+                .clamp(1, limit.max(row).max(1)),
             PriceBasis::Footer,
         ),
         None => Price::model(
@@ -2252,12 +2254,21 @@ mod read_tests {
         assert_eq!((price.bytes, price.basis), (8_192_000, PriceBasis::Footer));
         let huge = read_batch_price(ReadTuning {
             footer: Some(FooterPrice {
-                row_bytes: u64::MAX,
+                row_bytes: 1 << 20,
                 group_rows: 0,
             }),
             ..tuning
         });
         assert_eq!(huge.bytes, tylertoo_io::decoded_batch_limit());
+        // #955: a batch holds at least one row, whatever that row costs.
+        let one_row = read_batch_price(ReadTuning {
+            footer: Some(FooterPrice {
+                row_bytes: 200 << 20,
+                group_rows: 0,
+            }),
+            ..tuning
+        });
+        assert_eq!(one_row.bytes, 200 << 20);
 
         let mut budget = tuning.budget;
         let before = budget.remaining();
