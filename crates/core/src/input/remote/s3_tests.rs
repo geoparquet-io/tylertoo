@@ -109,6 +109,14 @@ fn serve_ecs(throttled: &Arc<Mutex<bool>>) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
+/// An EC2 metadata service that answers every token request with `status`.
+fn serve_ec2_metadata(status: &'static str) -> Arc<Mutex<Vec<String>>> {
+    let (origin, seen) = serve(move |_| (format!("{status}\r\nContent-Length: 0"), Vec::new()));
+    std::env::remove_var("AWS_EC2_METADATA_DISABLED");
+    std::env::set_var("AWS_EC2_METADATA_SERVICE_ENDPOINT", origin);
+    seen
+}
+
 /// Open 40 listed objects of one bucket (a HEAD and the footer each), then
 /// read a range of each.
 fn read_inputs() -> Result<(), InputError> {
@@ -215,13 +223,20 @@ fn public_buckets_are_read_unsigned_when_no_credentials_are_configured() {
 
     // Azure and GCP machines answer at EC2's metadata address, but give no
     // EC2 token. That is no AWS configuration either.
-    let (metadata, asked) = serve(|_| {
-        let status = "400 Bad Request\r\nContent-Length: 0";
-        (status.to_string(), Vec::new())
-    });
-    std::env::remove_var("AWS_EC2_METADATA_DISABLED");
-    std::env::set_var("AWS_EC2_METADATA_SERVICE_ENDPOINT", metadata);
+    let asked = serve_ec2_metadata("400 Bad Request");
     read_inputs().expect("unsigned");
     assert!(matches!(signed_and_unsigned(&s3), (0, 80..)));
     assert!(!asked.lock().unwrap().is_empty(), "the metadata was asked");
+}
+
+#[test]
+fn a_throttled_ec2_metadata_service_is_an_error_and_not_anonymous_access() {
+    if !run_in_child("a_throttled_ec2_metadata_service_is_an_error_and_not_anonymous_access") {
+        return;
+    }
+    let s3 = serve_s3();
+    serve_ec2_metadata("429 Too Many Requests");
+    let error = read_inputs().expect_err("throttled").to_string();
+    assert!(error.contains("AWS_SKIP_SIGNATURE=true"), "{error}");
+    assert_eq!(signed_and_unsigned(&s3), (0, 0));
 }

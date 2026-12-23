@@ -6,13 +6,16 @@
 //! service clients cache. The SDK's `ExpiringCache` is not used, because it
 //! drops the held value before a reload and never backs off.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use aws_config::imds::client::error::ImdsError;
+use aws_config::imds::client::error::{ImdsError, TokenError};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_credential_types::Credentials;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
 use object_store::aws::AwsCredential;
 use object_store::CredentialProvider;
 
@@ -161,22 +164,29 @@ impl CredentialProvider for CachedCredentials {
 /// Whether loading failed because no credentials are configured, rather than
 /// because their source failed.
 ///
-/// Besides the chain's own answer, that is an EC2 metadata address that gives
-/// no token: Azure and GCP machines (so hosted CI runners) answer there too.
-/// Only the immediate source counts, so a profile that names EC2 as its
-/// credential source still reports the failure.
-// shortcut: an EC2 host whose token request fails with an HTTP error reads
-// anonymously too, with a warning; the SDK hides the status that tells it apart.
+/// Besides the chain's own answer, that is an EC2 metadata address that
+/// refuses a token: Azure and GCP machines (so hosted CI runners) answer there
+/// too. A throttled or failing metadata service is a failure. Only the
+/// immediate source counts, so a profile that names EC2 as its credential
+/// source reports any answer without a token.
 pub(super) fn not_configured(error: &CredentialsError) -> bool {
-    matches!(error, CredentialsError::CredentialsNotLoaded(_))
-        || std::error::Error::source(error)
-            .and_then(|e| e.downcast_ref::<ImdsError>())
-            .is_some_and(|e| matches!(e, ImdsError::FailedToLoadToken(_)))
+    if matches!(error, CredentialsError::CredentialsNotLoaded(_)) {
+        return true;
+    }
+    let Some(imds @ ImdsError::FailedToLoadToken(_)) =
+        error.source().and_then(|e| e.downcast_ref())
+    else {
+        return false;
+    };
+    imds.source()
+        .and_then(|e| e.downcast_ref::<SdkError<TokenError, HttpResponse>>())
+        .and_then(SdkError::raw_response)
+        .is_some_and(|r| r.status().as_u16() != 429 && !r.status().is_server_error())
 }
 
 /// An error and its causes. The SDK's errors name only themselves in
 /// `Display`, and its `DisplayErrorContext` dumps `Debug` (raw responses).
-pub(super) fn error_chain(error: &dyn std::error::Error) -> String {
+pub(super) fn error_chain(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

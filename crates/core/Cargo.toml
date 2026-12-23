@@ -50,6 +50,7 @@ remote = [
     "dep:tokio",
     "dep:aws-config",
     "dep:aws-credential-types",
+    "dep:aws-smithy-runtime-api",
     "dep:async-trait",
     "dep:futures-util",
     "dep:url",
@@ -123,6 +124,8 @@ humantime = { version = "2", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync"], optional = true }
 aws-config = { version = "1", optional = true }
 aws-credential-types = { version = "1", optional = true }
+# Names the HTTP response inside aws-config's metadata errors (#954).
+aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true }
 async-trait = { version = "0.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 url = { version = "2", optional = true }
