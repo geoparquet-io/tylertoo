@@ -1957,8 +1957,12 @@ fn repeated_views<T: arrow_array::types::ByteViewType>(
     array: &arrow_array::GenericByteViewArray<T>,
     seen: &mut std::collections::HashSet<(usize, u32)>,
 ) -> u64 {
+    use arrow_array::Array as _;
     let buffers = array.data_buffers();
-    array.views().iter().fold(0u64, |n, &view| {
+    // A null slot can still hold a real value's view; the cast copies none.
+    let valid = |i: &usize| array.is_valid(*i);
+    (0..array.len()).filter(valid).fold(0u64, |n, i| {
+        let view = array.views()[i];
         // Length, prefix, buffer index and offset, 32 bits each.
         let (len, buffer, offset) = (view as u32, (view >> 64) as u32, (view >> 96) as u32);
         if len <= 12 {
@@ -4096,11 +4100,12 @@ mod tests {
 
     /// A list column of `rows`. Large strings: their expansion meets only the
     /// decoded bound, never the i32 ceiling a scaled limit also lowers.
-    fn string_lists(rows: &[Vec<String>]) -> arrow_array::ArrayRef {
+    fn string_lists<V: AsRef<str>>(rows: &[Vec<Option<V>>]) -> arrow_array::ArrayRef {
         use arrow_array::builder::{LargeStringBuilder, ListBuilder};
         let mut lists = ListBuilder::new(LargeStringBuilder::new());
         for row in rows {
-            row.iter().for_each(|v| lists.values().append_value(v));
+            row.iter()
+                .for_each(|v| lists.values().append_option(v.as_ref()));
             lists.append(true);
         }
         Arc::new(lists.finish())
@@ -4162,7 +4167,7 @@ mod tests {
         lists.append(true);
         lists.append(true);
         let native = written(vec![("lists", Arc::new(lists.finish()))], true);
-        let bomb = string_lists(&[vec!["x".repeat(1_000); 202], vec![]]);
+        let bomb = string_lists(&[vec![Some("x".repeat(1_000)); 202], vec![]]);
         let bomb = written(vec![("lists", bomb)], true);
         for rows in [1, 2] {
             let (batches, error) = read_scaled(&native, rows, 100_000);
@@ -4181,13 +4186,25 @@ mod tests {
     #[test]
     fn only_shared_values_count_as_repeats() {
         let limit = 100_000;
-        let lists = |value: usize, n: usize| string_lists(&[vec!["x".repeat(value); n]]);
+        let lists = |value: usize, n: usize| string_lists(&[vec![Some("x".repeat(value)); n]]);
         let split = || vec![("a", lists(1_000, 150)), ("b", lists(1_000, 150))];
         assert!(read_scaled(&written(split(), true), 1, limit).1.is_some());
         assert_eq!(read_scaled(&written(split(), false), 1, limit).1, None);
         let short = |len| written(vec![("a", lists(len, 20_000))], true);
         assert_eq!(read_scaled(&short(12), 1, limit).1, None);
         assert!(read_scaled(&short(13), 1, limit).1.is_some());
+    }
+
+    /// #955 review: the decoder can leave a copy of a real value's view in a
+    /// null slot, and a null casts to no payload, so it is not a repeat.
+    #[test]
+    fn nulls_do_not_count_as_repeats() {
+        for nulls in [1, 3] {
+            let mut row = vec![None; nulls];
+            row.push(Some("x".repeat(250_000)));
+            let file = written(vec![("a", string_lists(&[row]))], false);
+            assert_eq!(read_scaled(&file, 1, 100_000).1, None, "{nulls} nulls");
+        }
     }
 
     proptest::proptest! {
@@ -4198,22 +4215,24 @@ mod tests {
         fn rows_are_refused_exactly_for_their_repeats(
             lens in proptest::collection::vec(0usize..60, 1..12),
             picks in proptest::collection::vec(
-                proptest::collection::vec(0usize..12, 0..40), 1..12),
+                proptest::collection::vec(
+                    proptest::option::weighted(0.8, 0usize..12), 0..40), 1..12),
             dictionary: bool,
             limit in 50u64..600,
         ) {
-            let rows: Vec<Vec<String>> = picks
+            let rows: Vec<Vec<Option<String>>> = picks
                 .iter()
                 .map(|row| {
                     row.iter()
-                        .map(|&i| i % lens.len())
-                        .map(|i| format!("{i:02}{}", "x".repeat(lens[i])))
+                        .map(|pick| pick.map(|i| i % lens.len()))
+                        .map(|pick| pick.map(|i| format!("{i:02}{}", "x".repeat(lens[i]))))
                         .collect()
                 })
                 .collect();
-            let repeats = |row: &Vec<String>| {
+            let repeats = |row: &Vec<Option<String>>| {
                 let mut seen = std::collections::HashSet::new();
                 row.iter()
+                    .flatten()
                     .filter(|v| v.len() > 12 && !seen.insert(*v))
                     .map(|v| v.len() as u64)
                     .sum::<u64>()
