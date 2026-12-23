@@ -277,6 +277,14 @@ pub(super) struct PublishedNames {
     /// §13.2). Decided from the footer alone, so every build (sharded or
     /// not, at any thread count) withholds it from the same tiles.
     pub(super) canonical: Option<(usize, Box<PublishedNames>)>,
+    /// Schema field names written as text (`--string-property`, #942).
+    /// Decided once per export from the schema, so a column has the same
+    /// type in every tile, level, input partition and shard.
+    pub(super) stringified: HashSet<String>,
+    /// Published names of the 64-bit integer properties seen holding a
+    /// value past 2^53 (#942), shared by every view and batch of one export,
+    /// so the report names each once. Sorted, so the report is too.
+    pub(super) wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 impl PublishedNames {
@@ -310,6 +318,8 @@ impl PublishedNames {
             geometry: None,
             properties: None,
             canonical: None,
+            stringified: HashSet::new(),
+            wide_columns: Arc::default(),
         }
     }
 
@@ -360,6 +370,8 @@ impl PublishedNames {
             geometry: descriptor.geometry_name().map(str::to_owned),
             properties: Some(descriptor.properties().iter().copied().collect()),
             canonical: None,
+            stringified: HashSet::new(),
+            wide_columns: Arc::default(),
         };
         names
     }
@@ -553,6 +565,53 @@ impl PublishedNames {
         Ok(self)
     }
 
+    /// Write the properties `names` (published names, as `--include-property`
+    /// takes them) as text (#942). Every name must be a property this
+    /// export publishes; a column that already reaches the tile as text
+    /// (strings, temporals, JSON-encoded nested values) is accepted and
+    /// unchanged.
+    pub(super) fn with_string_properties(
+        mut self,
+        schema: &Schema,
+        geom_idx: usize,
+        names: &[String],
+    ) -> Result<Self, ExportError> {
+        if names.is_empty() {
+            return Ok(self);
+        }
+        let exported = property_columns(schema, geom_idx, &self);
+        for name in names {
+            let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) else {
+                return Err(ExportError::UnknownStringProperty {
+                    name: name.clone(),
+                    available: exported
+                        .iter()
+                        .map(|(_, n)| format!("{n:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            };
+            self.stringified.insert(schema.field(*idx).name().clone());
+        }
+        Ok(self)
+    }
+
+    /// Whether a schema column is written as text (#942).
+    pub(super) fn is_stringified(&self, schema_name: &str) -> bool {
+        self.stringified.contains(schema_name)
+    }
+
+    /// The properties written as numbers that held an integer past 2^53 in
+    /// the batches extracted so far (#942), by published name, sorted.
+    pub(super) fn wide_integer_columns(&self) -> Vec<String> {
+        self.wide_columns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     /// Whether a schema column is withheld from the tiles entirely.
     pub(super) fn is_suppressed(&self, schema_name: &str) -> bool {
         self.suppressed.contains(schema_name)
@@ -658,6 +717,22 @@ pub(super) struct AttrColumns<'a> {
     /// The overview's `input_row` column (#768), absent from overviews
     /// written before it.
     pub(super) input_row: Option<usize>,
+    /// Per entry of `props`: how the column is written (#942).
+    text: Vec<TextMode>,
+    wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
+}
+
+/// How [`AttrColumns`] hands a property column to the row writer (#942).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMode {
+    /// As read.
+    AsIs,
+    /// Cast to text (`--string-property` on a numeric or boolean column).
+    Cast,
+    /// As read, but an integer column written as an MVT int (64-bit, or a
+    /// decimal with scale <= 0), checked for values a JavaScript client
+    /// cannot read exactly.
+    WatchWide,
 }
 
 impl<'a> AttrColumns<'a> {
@@ -671,6 +746,28 @@ impl<'a> AttrColumns<'a> {
             .into_iter()
             .map(|(idx, name)| (idx, Arc::<str>::from(name)))
             .collect();
+        let text = props
+            .iter()
+            .map(|(idx, _)| {
+                let field = schema.field(*idx);
+                let dt = match field.data_type() {
+                    DataType::Dictionary(_, value) => value.as_ref(),
+                    dt => dt,
+                };
+                let already_text =
+                    is_string_type(dt) || is_temporal_scalar(dt) || is_json_encoded(dt);
+                if published.is_stringified(field.name()) && !already_text {
+                    TextMode::Cast
+                } else if matches!(
+                    dt,
+                    DataType::Int64 | DataType::UInt64 | DataType::Decimal128(_, ..=0)
+                ) {
+                    TextMode::WatchWide
+                } else {
+                    TextMode::AsIs
+                }
+            })
+            .collect();
         let names: PropertyNames = props
             .iter()
             .map(|(_, n)| n.clone())
@@ -681,6 +778,35 @@ impl<'a> AttrColumns<'a> {
             names,
             feature_id,
             input_row: input_row_column(schema),
+            text,
+            wide_columns: published.wide_columns.clone(),
+        }
+    }
+
+    /// Column `idx` as the row writer should see it: cast to text when it
+    /// is a `--string-property` (#942). A 64-bit integer column left as a
+    /// number is checked once per batch, and one holding a value past 2^53
+    /// is recorded in [`PublishedNames::wide_integer_columns`]; the export
+    /// reports it once, as a
+    /// [`crate::diagnostics::Diagnostic::WideIntegerProperty`].
+    fn column(&self, batch: &RecordBatch, k: usize) -> Result<arrow_array::ArrayRef, ExportError> {
+        let (idx, name) = &self.props[k];
+        let col = batch.column(*idx);
+        match self.text[k] {
+            TextMode::AsIs => Ok(col.clone()),
+            TextMode::Cast => Ok(arrow_cast::cast(col.as_ref(), &DataType::Utf8)?),
+            TextMode::WatchWide => {
+                if exceeds_exact_double(col.as_ref()) {
+                    let mut wide = self
+                        .wide_columns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !wide.contains(&**name) {
+                        wide.insert(name.to_string());
+                    }
+                }
+                Ok(col.clone())
+            }
         }
     }
 
@@ -694,12 +820,12 @@ impl<'a> AttrColumns<'a> {
     pub(super) fn extract(&self, batch: &RecordBatch) -> Result<BatchAttributes<'a>, ExportError> {
         Ok(BatchAttributes {
             names: self.names.iter().cloned().collect::<Vec<_>>().into(),
-            rows: packed_props::arrow::extract(
-                self.props
-                    .iter()
-                    .map(|(idx, _)| batch.column(*idx).as_ref()),
-                batch.num_rows(),
-            )?,
+            rows: {
+                let cols = (0..self.props.len())
+                    .map(|k| self.column(batch, k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                packed_props::arrow::extract(cols.iter().map(AsRef::as_ref), batch.num_rows())?
+            },
             ids: self.feature_id.map(|fid| {
                 let ids = feature_id_values(batch.column(fid.idx))
                     .map(|v| v.into_iter().map(Result::ok).collect())
@@ -713,6 +839,43 @@ impl<'a> AttrColumns<'a> {
             read: vec![false; batch.num_rows()],
         })
     }
+}
+
+/// Whether an integer column the encoder writes as an MVT int (64-bit, or
+/// a decimal with scale <= 0), plain or dictionary-encoded, holds a value
+/// a JavaScript decoder reads as a rounded double: past 2^53, or below
+/// -2^52. A negative int is written zigzag-encoded, `2|v| - 1`, which the
+/// decoder reads as a double before it restores the sign (pbf's
+/// `readSVarint`), so it stays exact only to -2^52. A dictionary is judged
+/// by its values, which can include entries no row uses: a rare false
+/// alarm beats reading the keys.
+fn exceeds_exact_double(col: &dyn arrow_array::Array) -> bool {
+    use crate::tile_format::MAX_EXACT_DOUBLE_INTEGER;
+    use arrow_arith::aggregate::{max, min};
+    use arrow_array::types::{Decimal128Type, Int64Type, UInt64Type};
+    let past = |v: i128| !(-(MAX_EXACT_DOUBLE_INTEGER / 2)..=MAX_EXACT_DOUBLE_INTEGER).contains(&v);
+    if let Some(dict) = col.as_any_dictionary_opt() {
+        return exceeds_exact_double(dict.values().as_ref());
+    }
+    if let Some(a) = col.as_primitive_opt::<Int64Type>() {
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|v| past(v.into()));
+    }
+    if let Some(a) = col.as_primitive_opt::<UInt64Type>() {
+        return max(a).is_some_and(|v| past(v.into()));
+    }
+    if let DataType::Decimal128(_, scale @ ..=0) = col.data_type() {
+        // The value is `raw × 10^-scale`; one too large to scale is wide.
+        let unit = 10_i128.checked_pow(u32::from(scale.unsigned_abs()));
+        let a = col.as_primitive::<Decimal128Type>();
+        return [min(a), max(a)]
+            .into_iter()
+            .flatten()
+            .any(|raw| unit.and_then(|m| raw.checked_mul(m)).is_none_or(past));
+    }
+    false
 }
 
 /// One batch's extracted [`AttrColumns`].
@@ -924,8 +1087,15 @@ pub(super) fn field_metadata(
     let geom_idx = geom_idx.unwrap_or(usize::MAX);
     candidate_columns(schema, geom_idx, published)
         .filter_map(|(_, f)| {
-            field_type_name(f.data_type())
-                .map(|ty| (published.publish(f.name()).to_string(), ty.to_string()))
+            field_type_name(f.data_type()).map(|ty| {
+                // #942: a `--string-property` reaches every tile as text.
+                let ty = if published.is_stringified(f.name()) {
+                    "String"
+                } else {
+                    ty
+                };
+                (published.publish(f.name()).to_string(), ty.to_string())
+            })
         })
         .collect()
 }

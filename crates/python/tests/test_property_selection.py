@@ -151,3 +151,46 @@ class TestConvertPropertySelection:
                 None,
                 ["id"],  # type: ignore[call-overload]
             )
+
+
+def _field_types(path: Path) -> dict[str, str]:
+    """Property name → advertised type in a PMTiles archive's `vector_layers`."""
+    buf = path.read_bytes()
+    off, length = struct.unpack_from("<QQ", buf, 24)
+    meta = json.loads(gzip.decompress(buf[off : off + length]))
+    return {k: v for layer in meta["vector_layers"] for k, v in layer["fields"].items()}
+
+
+class TestStringProperties:
+    """`string_properties` writes integer ids as exact text (#942)."""
+
+    def _export(self, **export_kwargs: Any) -> dict[str, str]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ovr = Path(tmpdir) / "overview.parquet"
+            pm = Path(tmpdir) / "out.pmtiles"
+            tylertoo.overview(str(OVERTURE_NAMES), str(ovr), max_zoom=6)
+            tylertoo.export_pmtiles(str(ovr), str(pm), **export_kwargs)
+            return _field_types(pm)
+
+    def test_default_keeps_the_integer_a_number(self) -> None:
+        assert self._export()["id"] == "Number"
+
+    def test_named_column_is_advertised_as_text(self) -> None:
+        assert self._export(string_properties=["id"])["id"] == "String"
+
+    def test_none_writes_nothing_as_text(self) -> None:
+        assert self._export(string_properties=None)["id"] == "Number"
+
+    def test_unknown_name_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match="string-property"):
+            self._export(string_properties=["nope"])
+
+    def test_excluded_name_is_refused_before_the_convert(self, tmp_path: Path) -> None:
+        # #942: no input file: the guard must fire before convert reads it.
+        with pytest.raises(tylertoo.ConfigError, match="--string-property"):
+            tylertoo.convert(
+                str(tmp_path / "never-read.parquet"),
+                str(tmp_path / "out.pmtiles"),
+                exclude_properties=["id"],
+                string_properties=["id"],
+            )

@@ -109,6 +109,39 @@ pub(crate) const CELL_COLUMN: &str = "cell";
 /// The columns a cell table writes besides its rollups.
 pub(crate) const RESERVED_COLUMNS: [&str; 3] = [CELL_COLUMN, POINT_COUNT_COLUMN, "geometry"];
 
+/// The export options a cell table is tiled with, from the run's: `tiles`
+/// and `pyramid` both tile their cell tables with these. A cell table
+/// holds `cell`, `point_count`, its accumulators and category counts,
+/// never a feature column. So a `--feature-order` or `--string-property`
+/// (#942) applies where the table holds its column, as on the layer's
+/// feature zooms, and the others name feature columns; there is no
+/// feature id, and the property selection is the feature bands' (the
+/// table writes only its rollups). The merged archive's metadata is the
+/// merge's. `table` is the cell table's schema.
+pub(crate) fn cell_table_export(
+    export: &super::export::ExportOptions,
+    table: &Schema,
+) -> super::export::ExportOptions {
+    use super::export::{ExportOptions, FeatureOrder};
+    let holds = |name: &str| table.field_with_name(name).is_ok();
+    ExportOptions {
+        properties: super::properties::PropertySelection::all(),
+        metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
+        feature_order: match &export.feature_order {
+            FeatureOrder::Column { name, .. } if holds(name) => export.feature_order.clone(),
+            _ => FeatureOrder::default(),
+        },
+        feature_id: None,
+        string_properties: export
+            .string_properties
+            .iter()
+            .filter(|name| holds(name))
+            .cloned()
+            .collect(),
+        ..export.clone()
+    }
+}
+
 // Zoom → resolution, one entry per zoom 0..=30. A cell is sized to about a
 // 4×4 pixel block of a 256-pixel tile: 1/64 of the tile's width, so a tile
 // holds at most ~4,096 cells. Grid cells are exactly that (zoom + 6, capped

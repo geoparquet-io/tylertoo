@@ -29,6 +29,7 @@ Regenerate: cargo run -p tylertoo --features gen-docs -- gen-reference-docs tipp
 | `--cluster-distance` | `tiles --cluster` | A pixel radius in tippecanoe; thinning cells in tylertoo. |
 | `--coalesce` | `tiles --no-coalesce-lines` | Line coalescing is on by default; this tylertoo switch turns it off. |
 | `--use-attribute-for-id` | `tiles --feature-id` |  |
+| `--attribute-type` | `tiles --string-property` | Only the string type. |
 | `tile-join` | `merge` | Use merge for archives with disjoint tiles. |
 | `tile-join` | `pyramid` | Use pyramid for zoom bands. |
 | `tippecanoe-decode` | `decode` | Writes GeoParquet. |

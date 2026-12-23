@@ -446,6 +446,10 @@ pub(super) fn resolve_export_columns(
         options,
         &mut published,
     )?;
+    // #942: after the feature id, which moves its column out of the
+    // properties, so naming it here reads as the unknown property it is.
+    let mut published =
+        published.with_string_properties(reader.schema(), geom_idx, &options.string_properties)?;
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);
     if let Some(fid) = &feature_id {
         validate_feature_id_column((reader, band), fid, level_zooms)?;

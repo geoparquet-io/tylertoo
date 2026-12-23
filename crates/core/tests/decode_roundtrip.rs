@@ -885,3 +885,133 @@ fn decode_geo_footer_is_byte_stable_across_runs() {
         }
     }
 }
+
+/// Write a point partition whose `id` column holds 64-bit ids past 2^53
+/// (quadbin-sized), one per point.
+fn write_wide_id_partition(path: &Path, points: &[(f64, f64)], first_id: i64) {
+    let ids = Int64Array::from(
+        (0..points.len() as i64)
+            .map(|i| first_id + i)
+            .collect::<Vec<_>>(),
+    );
+    let typ = GeometryType::new(Default::default());
+    let mut b = GeometryBuilder::new(typ).with_prefer_multi(false);
+    let geoms: Vec<Geometry<f64>> = points
+        .iter()
+        .map(|&(x, y)| Geometry::Point(Point::new(x, y)))
+        .collect();
+    b.extend_from_iter(geoms.iter().map(Some));
+    let geom_arr = b.finish();
+    let schema = Arc::new(Schema::new(vec![
+        Arc::new(Field::new("id", DataType::Int64, false)),
+        Arc::new(geom_arr.data_type().to_field("geometry", true)),
+    ]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), geom_arr.to_array_ref()]).unwrap();
+    let gpq_options = GeoParquetWriterOptionsBuilder::default()
+        .set_encoding(GeoParquetWriterEncoding::WKB)
+        .set_generate_covering(true)
+        .build();
+    let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &gpq_options).unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, encoder.target_schema(), None).unwrap();
+    writer
+        .write(&encoder.encode_record_batch(&batch).unwrap())
+        .unwrap();
+    writer.append_key_value_metadata(encoder.into_keyvalue().unwrap());
+    writer.close().unwrap();
+}
+
+/// #942: `--string-property` is decided per column, so a 64-bit id reaches
+/// every tile as its exact text: across input partitions, at every zoom,
+/// and on the clustered features of the coarse zooms. The decoded `id`
+/// column is text throughout (one type, never a number in some tiles), and
+/// every value is one of the source ids, unrounded.
+#[test]
+fn string_property_is_exact_text_across_partitions_and_clusters() {
+    use tylertoo_core::internal::overview::tiles::{convert_to_pmtiles, TilesInput, TilesOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parts = dir.path().join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    // Two partitions of a dense grid of points around one city, so the
+    // coarse zooms cluster points from both files into the same tiles.
+    let grid = |x0: f64| -> Vec<(f64, f64)> {
+        (0..400)
+            .map(|i| {
+                (
+                    x0 + f64::from(i % 20) * 0.001,
+                    40.0 + f64::from(i / 20) * 0.001,
+                )
+            })
+            .collect()
+    };
+    let base = (1i64 << 62) + 1; // odd and far past 2^53: a double cannot hold it
+    write_wide_id_partition(&parts.join("a.parquet"), &grid(-3.70), base);
+    write_wide_id_partition(&parts.join("b.parquet"), &grid(-3.68), base + 400);
+    let source: BTreeSet<String> = (0..800).map(|i| (base + i).to_string()).collect();
+
+    let mut options = TilesOptions::default();
+    options.convert = ConvertOptions::default()
+        .with_levels(LevelPlan::ZoomRange {
+            min_zoom: 2,
+            max_zoom: 14,
+        })
+        .with_cluster(true);
+    options.export = ExportOptions::default().with_string_properties(vec!["id".to_string()]);
+    let pmtiles = dir.path().join("wide.pmtiles");
+    convert_to_pmtiles(&TilesInput::Path(parts), &pmtiles, &options).unwrap();
+
+    let decoded = dir.path().join("decoded.parquet");
+    let report = decode_pmtiles(&pmtiles, &decoded, &DecodeOptions::default()).unwrap();
+    assert!(report.features_written > 0);
+
+    let builder = open_parquet(std::fs::File::open(&decoded).unwrap()).unwrap();
+    let id_type = builder
+        .schema()
+        .field_with_name("id")
+        .unwrap()
+        .data_type()
+        .clone();
+    assert_eq!(id_type, DataType::Utf8, "id must be text in every tile");
+    let mut zooms = BTreeSet::new();
+    let mut ids_at_max = BTreeSet::new();
+    let mut clustered_rows = 0usize;
+    for batch in builder.build().unwrap() {
+        let batch = batch.unwrap();
+        let schema = batch.schema();
+        let zoom = batch
+            .column(schema.index_of("zoom").unwrap())
+            .as_primitive::<UInt8Type>()
+            .clone();
+        let id = batch
+            .column(schema.index_of("id").unwrap())
+            .as_string::<i32>()
+            .clone();
+        let count = schema
+            .index_of("point_count")
+            .ok()
+            .map(|i| batch.column(i).clone());
+        for i in 0..batch.num_rows() {
+            assert!(!id.is_null(i), "every feature keeps its id");
+            let value = id.value(i);
+            assert!(source.contains(value), "{value} is not an exact source id");
+            zooms.insert(zoom.value(i));
+            if zoom.value(i) == 14 {
+                ids_at_max.insert(value.to_string());
+            }
+            if count.as_ref().is_some_and(|c| {
+                c.as_primitive_opt::<Int64Type>()
+                    .is_some_and(|c| !c.is_null(i) && c.value(i) > 1)
+            }) {
+                clustered_rows += 1;
+            }
+        }
+    }
+    assert_eq!(
+        ids_at_max, source,
+        "the finest zoom carries every source id"
+    );
+    assert!(zooms.len() > 5, "ids checked across zooms {zooms:?}");
+    assert!(clustered_rows > 0, "the coarse zooms clustered points");
+}

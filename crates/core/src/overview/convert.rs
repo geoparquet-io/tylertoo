@@ -6964,6 +6964,21 @@ pub(super) fn validate_coalesce_schema(
 /// appended only when clustering / coalescing are enabled, so they are reserved
 /// only in those modes — mirroring [`validate_cluster_schema`] /
 /// [`validate_coalesce_schema`].
+/// Whether `name` is a property column the convert writes itself rather
+/// than reads from the input: `point_count` and the `COL:value` category
+/// counts under clustering, `coalesced_count` under line coalescing. The
+/// property selection picks input columns, so it does not decide these.
+pub(crate) fn writes_property(options: &ConvertOptions, name: &str) -> bool {
+    let category_count = || {
+        options.cluster_categories.as_deref().is_some_and(|column| {
+            name.strip_prefix(column)
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+    };
+    (options.cluster && (name == POINT_COUNT_COLUMN || category_count()))
+        || (options.coalesce_lines && name == COALESCED_COUNT_COLUMN)
+}
+
 fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
     let mut names = vec![LEVEL_COLUMN, super::writer::INPUT_ROW_COLUMN];
     if options.cluster {

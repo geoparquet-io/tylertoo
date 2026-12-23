@@ -142,6 +142,12 @@ pub enum Diagnostic {
         name: String,
         data_type: String,
     },
+    /// An integer property written as an MVT int (64-bit, or a decimal
+    /// with scale <= 0) holds a value past 2^53, or below -2^52 (a negative
+    /// int is zigzag-encoded), which JavaScript decoders read as a double
+    /// and round (#942). `name` is the published name `--string-property` takes.
+    #[non_exhaustive]
+    WideIntegerProperty { count: usize, name: String },
     #[non_exhaustive]
     CrsMetadata { count: usize, reason: CrsWarning },
     #[non_exhaustive]
@@ -316,6 +322,7 @@ macro_rules! event_count {
             | Self::ExtentReduced { count, .. }
             | Self::TilesOverLimit { count, .. }
             | Self::PropertySkipped { count, .. }
+            | Self::WideIntegerProperty { count, .. }
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
             | Self::UnusableGeometry { count, .. }
@@ -355,7 +362,10 @@ impl Diagnostic {
     pub fn is_user_warning(&self) -> bool {
         matches!(
             self,
-            Self::DiskShortage { .. } | Self::UnsortedInput { .. } | Self::ValveFloorsShed { .. }
+            Self::DiskShortage { .. }
+                | Self::UnsortedInput { .. }
+                | Self::ValveFloorsShed { .. }
+                | Self::WideIntegerProperty { .. }
         )
     }
     fn count_mut(&mut self) -> &mut usize {
@@ -424,10 +434,21 @@ impl Diagnostic {
                 Self::CoveringRejected { reason: a, .. },
                 Self::CoveringRejected { reason: b, .. },
             ) => a == b,
-            (Self::PropertySkipped { name: a, .. }, Self::PropertySkipped { name: b, .. }) => {
-                a == b
+            _ => {
+                std::mem::discriminant(self) == std::mem::discriminant(other)
+                    && self.property_name() == other.property_name()
             }
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    /// The property a per-property event is about, which keys its count
+    /// (#434, #942); `None` for every other kind.
+    fn property_name(&self) -> Option<&str> {
+        match self {
+            Self::PropertySkipped { name, .. } | Self::WideIntegerProperty { name, .. } => {
+                Some(name)
+            }
+            _ => None,
         }
     }
 
@@ -513,6 +534,7 @@ impl fmt::Display for Diagnostic {
                 Ok(())
             }
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
+            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read MVT numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),

@@ -58,6 +58,7 @@ multipolygons
 noding
 nodata
 quadtree
+quadbins?
 minzoom
 basezoom
 tilesets?

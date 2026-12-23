@@ -3039,6 +3039,7 @@ mod tests {
             (&["--partition-wave", "4"][..], "--partition-wave"),
             (&["--feature-order", "pop:desc"][..], "--feature-order"),
             (&["--feature-id", "id"][..], "--feature-id"),
+            (&["--string-property", "id"][..], "--string-property"),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
             (&["--tile-range", "21..40"][..], "--tile-range"),

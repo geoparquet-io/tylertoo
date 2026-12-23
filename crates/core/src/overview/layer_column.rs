@@ -245,6 +245,9 @@ pub(super) fn check_knobs(
     if let Some(name) = &export.feature_id {
         knobs.push((name.clone(), "--feature-id".to_string()));
     }
+    for name in &export.string_properties {
+        knobs.push((name.clone(), "--string-property".to_string()));
+    }
     match knobs.into_iter().find(|(name, _)| name == column) {
         Some((name, knob)) => Err(super::config::ConfigError::LayerColumnReadByKnob { name, knob }),
         None => Ok(()),
@@ -1392,6 +1395,24 @@ mod tests {
             )),
             "{:?}",
             report.diagnostics
+        );
+    }
+
+    /// `--string-property` on the routing column is refused before any I/O,
+    /// like the other knobs: no layer keeps that column (#942).
+    #[test]
+    fn a_string_property_on_the_routing_column_is_refused() {
+        let mut options = options("crop");
+        options.export.string_properties = vec!["crop".into()];
+        let err = options.validate().map(|_| ()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TilesError::Config(
+                    crate::overview::config::ConfigError::LayerColumnReadByKnob { name, knob }
+                ) if name == "crop" && knob == "--string-property"
+            ),
+            "{err:?}"
         );
     }
 

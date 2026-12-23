@@ -385,6 +385,16 @@ fn metadata_and_property_counters_preserve_the_query_key() {
                 data_type: "List(Utf8)".into(),
             },
         ),
+        (
+            Diagnostic::WideIntegerProperty {
+                count: 2,
+                name: "geoid".into(),
+            },
+            Diagnostic::WideIntegerProperty {
+                count: 3,
+                name: "h3".into(),
+            },
+        ),
     ] {
         let sink = Diagnostics::default();
         sink.extend([first.clone(), second.clone()]);
@@ -588,4 +598,20 @@ fn valve_losses_and_reduced_extents_aggregate_by_zoom() {
         serde_json::from_str::<Vec<Diagnostic>>(&json).unwrap(),
         events
     );
+}
+
+/// #942: a 64-bit property past 2^53 is advice the caller is owed, so
+/// Python raises it as a `UserWarning`. The message names the property and
+/// the flag that fixes it.
+#[test]
+fn wide_integer_property_names_the_flag_and_is_a_user_warning() {
+    let event = Diagnostic::WideIntegerProperty {
+        count: 1,
+        name: "geoid".into(),
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    assert!(message.contains("\"geoid\""), "{message}");
+    assert!(message.contains("2^53"), "{message}");
+    assert!(message.contains("--string-property geoid"), "{message}");
 }

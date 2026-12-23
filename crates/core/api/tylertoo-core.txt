@@ -339,6 +339,8 @@ pub tylertoo_core::ConfigError::SpillDirNotDirectory(std::path::PathBuf)
 #[non_exhaustive] pub tylertoo_core::ConfigError::SpillDirNotWritable
 pub tylertoo_core::ConfigError::SpillDirNotWritable::dir: std::path::PathBuf
 pub tylertoo_core::ConfigError::SpillDirNotWritable::reason: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConfigError::StringPropertyExcluded
+pub tylertoo_core::ConfigError::StringPropertyExcluded::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConfigError::TileBufferTooWide
 pub tylertoo_core::ConfigError::TileBufferTooWide::buffer: u32
 pub tylertoo_core::ConfigError::TileBufferTooWide::max: u32
@@ -725,6 +727,9 @@ pub tylertoo_core::Diagnostic::ValveDropped::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::predictor: bool
 pub tylertoo_core::Diagnostic::ValveFloorsShed::scope: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::WideIntegerProperty
+pub tylertoo_core::Diagnostic::WideIntegerProperty::count: usize
+pub tylertoo_core::Diagnostic::WideIntegerProperty::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::Wrapped
 pub tylertoo_core::Diagnostic::Wrapped::context: core::option::Option<tylertoo_core::RangeContext>
 pub tylertoo_core::Diagnostic::Wrapped::count: usize
@@ -914,6 +919,9 @@ pub tylertoo_core::ExportError::TileExceedsMemory::zoom: u8
 #[non_exhaustive] pub tylertoo_core::ExportError::UnknownProperty
 pub tylertoo_core::ExportError::UnknownProperty::available: alloc::string::String
 pub tylertoo_core::ExportError::UnknownProperty::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ExportError::UnknownStringProperty
+pub tylertoo_core::ExportError::UnknownStringProperty::available: alloc::string::String
+pub tylertoo_core::ExportError::UnknownStringProperty::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::UnsupportedCrs
 pub tylertoo_core::ExportError::UnsupportedCrs::crs: alloc::string::String
 pub tylertoo_core::ExportError::UnsupportedCrs::path: alloc::string::String
@@ -2698,6 +2706,7 @@ pub tylertoo_core::ExportOptions::shared_nodes: bool
 pub tylertoo_core::ExportOptions::simple_clip_fastpath: bool
 pub tylertoo_core::ExportOptions::size_valve: tylertoo_core::SizeValve
 pub tylertoo_core::ExportOptions::spill_dir: core::option::Option<std::path::PathBuf>
+pub tylertoo_core::ExportOptions::string_properties: alloc::vec::Vec<alloc::string::String>
 pub tylertoo_core::ExportOptions::tile_buffer: u32
 pub tylertoo_core::ExportOptions::tile_format: tylertoo_core::TileFormat
 pub tylertoo_core::ExportOptions::tile_range: core::option::Option<tylertoo_core::TileRange>
@@ -2728,6 +2737,7 @@ pub fn tylertoo_core::ExportOptions::with_shared_nodes(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_simple_clip_fastpath(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_size_valve(self, tylertoo_core::SizeValve) -> Self
 pub fn tylertoo_core::ExportOptions::with_spill_dir(self, core::option::Option<std::path::PathBuf>) -> Self
+pub fn tylertoo_core::ExportOptions::with_string_properties(self, alloc::vec::Vec<alloc::string::String>) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_buffer(self, u32) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_format(self, tylertoo_core::TileFormat) -> Self
 pub fn tylertoo_core::ExportOptions::with_tile_range(self, core::option::Option<tylertoo_core::TileRange>) -> Self

@@ -165,6 +165,12 @@ const TIPPECANOE_FLAGS: &[FlagRow] = &[
         note: "",
     },
     FlagRow {
+        tippecanoe: &["--attribute-type"],
+        command: "tiles",
+        tylertoo: &["--string-property"],
+        note: "Only the string type.",
+    },
+    FlagRow {
         tippecanoe: &["tile-join"],
         command: "merge",
         tylertoo: &[],

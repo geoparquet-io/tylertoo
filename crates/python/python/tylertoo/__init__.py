@@ -15,9 +15,10 @@ never reorders rows. `overview()` and `convert()` raise a `UserWarning`
 when the input is not sorted by location.
 
 Advice a caller owes a response to (unsorted input, a disk that may run
-out, a size valve that fell back to `valve_scope="tile"`) is a
-`UserWarning`, not a log record: raised as the call returns, whether
-it succeeds or fails, whatever the logging configuration.
+out, a size valve that fell back to `valve_scope="tile"`, an integer
+property JavaScript clients would round) is a `UserWarning`, not a log
+record: raised as the call returns, whether it succeeds or fails,
+whatever the logging configuration.
 """
 
 from __future__ import annotations
