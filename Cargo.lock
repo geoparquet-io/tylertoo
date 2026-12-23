@@ -4927,6 +4927,7 @@ name = "tylertoo-io"
 version = "0.9.2"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-ipc",
  "arrow-schema",

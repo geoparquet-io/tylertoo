@@ -2959,7 +2959,7 @@ fn join_decoded(
     let mut values = add_listed_values(&[], &first, target, first.num_rows());
     let (mut parts, mut unjoined) = (vec![first], 1);
     // Past a bound the cut is known: the row after an oversized one is not
-    // decoded before the reader refuses it.
+    // decoded before the reader delivers or refuses it.
     while held < rows && bytes <= bound && values.is_some() {
         let batch = match inner.next() {
             Some(Ok(batch)) => batch,
@@ -4193,6 +4193,78 @@ mod tests {
         let short = |len| written(vec![("a", lists(len, 20_000))], true);
         assert_eq!(read_scaled(&short(12), 1, limit).1, None);
         assert!(read_scaled(&short(13), 1, limit).1.is_some());
+    }
+
+    /// #955 review: repeats are found under every nested type, and the same
+    /// values stored plain read.
+    #[test]
+    fn repeats_count_under_every_nested_type() {
+        use arrow_array::{
+            ArrayRef, FixedSizeListArray, LargeBinaryArray, LargeListArray, LargeStringArray,
+            ListArray, MapArray, StructArray,
+        };
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::{DataType, Field};
+        const N: usize = 250;
+        let value = "x".repeat(1_000);
+        let strings: ArrayRef = Arc::new(LargeStringArray::from(vec![value.as_str(); N]));
+        let binary: ArrayRef = Arc::new(LargeBinaryArray::from(vec![value.as_bytes(); N]));
+        let keys: ArrayRef = Arc::new(arrow_array::Int32Array::from_iter_values(0..N as i32));
+        let field = |name: &str, t: &DataType| Arc::new(Field::new(name, t.clone(), false));
+        let list = |values: &ArrayRef| -> ArrayRef {
+            let item = field("item", values.data_type());
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths([N]),
+                values.clone(),
+                None,
+            ))
+        };
+        let item = field("item", strings.data_type());
+        let pairs = StructArray::from(vec![
+            (field("keys", keys.data_type()), keys),
+            (field("values", strings.data_type()), strings.clone()),
+        ]);
+        let entries: ArrayRef = Arc::new(pairs.clone());
+        let columns: [(&str, ArrayRef); 5] = [
+            ("binary", list(&binary)),
+            ("struct", list(&entries)),
+            (
+                "map",
+                Arc::new(MapArray::new(
+                    field("entries", entries.data_type()),
+                    OffsetBuffer::from_lengths([N]),
+                    pairs,
+                    None,
+                    false,
+                )),
+            ),
+            (
+                "large list",
+                Arc::new(LargeListArray::new(
+                    item.clone(),
+                    OffsetBuffer::from_lengths([N]),
+                    strings.clone(),
+                    None,
+                )),
+            ),
+            (
+                "fixed-size list",
+                Arc::new(FixedSizeListArray::new(item, N as i32, strings, None)),
+            ),
+        ];
+        for (name, column) in columns {
+            let read = |dictionary| {
+                read_scaled(
+                    &written(vec![("a", column.clone())], dictionary),
+                    1,
+                    100_000,
+                )
+                .1
+            };
+            assert!(read(true).is_some_and(|e| e.contains("249000")), "{name}");
+            assert_eq!(read(false), None, "{name}");
+        }
     }
 
     /// #955 review: the decoder can leave a copy of a real value's view in a
