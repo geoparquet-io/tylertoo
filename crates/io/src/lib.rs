@@ -70,13 +70,13 @@ pub use parquet::file::writer::SerializedFileWriter;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// One row repeats dictionary values past the decoded batch memory bound.
-    /// A row that is large without repeating is read (#955).
-    #[error("one row repeats dictionary-encoded values that expand by {bytes} bytes, past the {limit_bytes}-byte read batch memory limit; drop or shorten the repeated values in its list columns")]
+    /// One row expands past the memory bound by repeating values. A row that
+    /// is large without repeating is read (#955).
+    #[error("one row of repeated values expands to {bytes} bytes, past the {limit_bytes}-byte limit for its stored size; drop or shorten the repeated values in its list columns")]
     DecodedRowTooLarge {
-        /// Bytes the repeats would add when expanded.
+        /// Bytes the repeated values expand to.
         bytes: u64,
-        /// The read owner's decoded batch bound.
+        /// The bound they pass.
         limit_bytes: u64,
     },
     /// A row cannot fit the byte-offset ceiling even after batch splitting.

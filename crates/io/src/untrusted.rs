@@ -1999,7 +1999,7 @@ fn check_batch_under(batch: &RecordBatch, limit: u64) -> Result<(), ArrowError> 
 /// refine the size; [`UntrustedBatchReader`] checks actual expanded bytes
 /// before casting views, so dictionary expansion and skew cannot defeat it.
 /// Both engines and every reader use this plan. An oversized row is delivered
-/// alone, unless its size is one dictionary value repeated (#955).
+/// alone, unless its size comes from repeating values (#955).
 /// Only the leaves `projection` reads count (all of them when `None`): an
 /// unread list column would otherwise shrink every batch (Overture
 /// buildings' `sources` took a 3-column read to 6 rows per batch).
@@ -2455,6 +2455,17 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
             self.projection.as_ref(),
             self.decode_threads,
         );
+        let groups = self
+            .row_groups
+            .unwrap_or_else(|| (0..self.metadata.metadata().num_row_groups()).collect());
+        // Compressed sizes only: a footer can declare any uncompressed size.
+        let max_row_bytes = decode_bytes(
+            self.metadata.metadata(),
+            &groups,
+            self.projection.as_ref(),
+            usize::MAX,
+        )
+        .saturating_mul(MAX_ROW_EXPANSION);
         let projection = self.projection;
         let open: OpenGroups = Box::new(move |groups, limit| {
             let one = |mask: Option<&ProjectionMask>| {
@@ -2484,9 +2495,6 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
             }
             masks.iter().map(|m| one(Some(m))).collect()
         });
-        let groups = self
-            .row_groups
-            .unwrap_or_else(|| (0..self.metadata.metadata().num_row_groups()).collect());
         let inner = GroupReaders::open(open, groups, self.limit)?;
         let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
             inner
@@ -2509,6 +2517,7 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
             joined: None,
             join_rows,
             limit,
+            max_row_bytes,
         })
     }
 }
@@ -2566,11 +2575,21 @@ fn decode_bytes(
                     sum.saturating_add(c.compressed_size().max(0) as u64)
                 });
             let group_rows = group.num_rows().max(1) as u64;
-            (bytes / group_rows).saturating_mul((rows as u64).min(group_rows))
+            let rows = (rows as u64).min(group_rows);
+            // `rows <= group_rows`, so the quotient is at most `bytes`.
+            (u128::from(bytes) * u128::from(rows) / u128::from(group_rows)) as u64
         })
         .max()
         .unwrap_or(0)
 }
+
+/// How far past its row group's compressed bytes one row over the decoded
+/// bound may expand (#955). Numbers and short strings repeated by run length
+/// hold no shared payload for [`repeated_bytes`] to see, and gigabytes of
+/// them fit in a file of 2 KB: a million times. Measured at 4.5M vertices:
+/// raster outlines 5-41x, and a circle snapped to a grid with 140 duplicate
+/// points a cell 160-1,750x (WKB to native coordinates, zstd 3 to 15).
+const MAX_ROW_EXPANSION: u64 = 1_000;
 
 /// Contiguous runs of `projection`'s leaves (every leaf when `None`), whole
 /// roots each, balanced into at most `splits` masks by their footer bytes
@@ -2824,6 +2843,8 @@ pub struct UntrustedBatchReader {
     /// Rows a yielded batch may join up to (#848).
     join_rows: usize,
     limit: u64,
+    /// Bytes a row past the decoded bound may hold ([`MAX_ROW_EXPANSION`]).
+    max_row_bytes: u64,
 }
 
 /// One batch from `next`, decoded inside the panic boundary. After an error
@@ -2869,8 +2890,9 @@ impl Iterator for UntrustedBatchReader {
             };
             // The cut keeps every batch of two or more rows under both
             // ceilings. A row that alone passes the decoded bound is already
-            // in memory (#955): only the copies the cast below would make of
-            // shared dictionary values can still be refused.
+            // in memory (#955), so it is refused only for repetition: copies
+            // the cast below would make of shared dictionary values, or a
+            // size its compressed bytes cannot account for.
             if batch.num_rows() == 1 {
                 if let Some((column, bytes)) = batch_overflow(&batch, &schema, limit) {
                     return Some(Err(ArrowError::ExternalError(Box::new(
@@ -2881,16 +2903,18 @@ impl Iterator for UntrustedBatchReader {
                         },
                     ))));
                 }
-                let bytes = match batch_bytes(&batch) > decoded_limit(limit) {
-                    true => repeated_bytes(&batch),
-                    false => 0,
+                let bound = decoded_limit(limit);
+                let bytes = batch_bytes(&batch);
+                let refused = if bytes <= bound {
+                    None
+                } else if bytes > self.max_row_bytes {
+                    Some((bytes, self.max_row_bytes.max(bound)))
+                } else {
+                    Some((repeated_bytes(&batch), bound)).filter(|(repeated, _)| *repeated > bound)
                 };
-                if bytes > decoded_limit(limit) {
+                if let Some((bytes, limit_bytes)) = refused {
                     return Some(Err(ArrowError::ExternalError(Box::new(
-                        InputError::DecodedRowTooLarge {
-                            bytes,
-                            limit_bytes: decoded_limit(limit),
-                        },
+                        InputError::DecodedRowTooLarge { bytes, limit_bytes },
                     ))));
                 }
             }
@@ -3518,7 +3542,7 @@ mod tests {
             .map(|c| c.compressed_size() as u64)
             .sum();
         assert!(group > 3 * (160 << 10), "{group}");
-        assert_eq!(decode_bytes(footer, &[0], None, 8192), group / 10 * 10);
+        assert_eq!(decode_bytes(footer, &[0], None, 8192), group);
         assert_eq!(decode_bytes(footer, &[0], None, 1), group / 10);
         assert!(decode_bytes(footer, &[0], None, 1) < SPLIT_MIN_DECODE_BYTES);
         assert_eq!(decode_bytes(footer, &[0], None, 0), 0);
@@ -4163,7 +4187,7 @@ mod tests {
     fn an_oversized_row_reads_unless_it_repeats_wherever_the_cut_puts_it() {
         use arrow_array::builder::{Int64Builder, ListBuilder};
         let mut lists = ListBuilder::new(Int64Builder::new());
-        lists.values().append_slice(&vec![7; 12_000]);
+        (0..12_000).for_each(|i| lists.values().append_value(i));
         lists.append(true);
         lists.append(true);
         let native = written(vec![("lists", Arc::new(lists.finish()))], true);
@@ -4181,8 +4205,7 @@ mod tests {
     }
 
     /// #955: repeats are summed over the row's columns, so a bomb split over
-    /// several is refused; a value stored once per use is not a repeat; and a
-    /// value a view holds inline (12 bytes) expands nothing.
+    /// several is refused, and a value stored once per use is not a repeat.
     #[test]
     fn only_shared_values_count_as_repeats() {
         let limit = 100_000;
@@ -4190,9 +4213,48 @@ mod tests {
         let split = || vec![("a", lists(1_000, 150)), ("b", lists(1_000, 150))];
         assert!(read_scaled(&written(split(), true), 1, limit).1.is_some());
         assert_eq!(read_scaled(&written(split(), false), 1, limit).1, None);
-        let short = |len| written(vec![("a", lists(len, 20_000))], true);
-        assert_eq!(read_scaled(&short(12), 1, limit).1, None);
-        assert!(read_scaled(&short(13), 1, limit).1.is_some());
+    }
+
+    /// #955 review: values with no shared payload (numbers, strings a view
+    /// holds inline) can also be repeated from almost no file bytes. Such a
+    /// row is refused, alone and among others, and read where it is stored
+    /// plain or its group holds enough bytes to account for it.
+    #[test]
+    fn a_row_far_past_its_compressed_bytes_is_refused() {
+        use arrow_array::builder::{Int64Builder, ListBuilder};
+        let mut lists = ListBuilder::new(Int64Builder::new());
+        lists.values().append_slice(&vec![7; 1_000_000]);
+        lists.append(true);
+        lists.append(true);
+        let numbers: arrow_array::ArrayRef = Arc::new(lists.finish());
+        let inline = string_lists(&[vec![Some("x".repeat(12)); 1_000_000], vec![]]);
+        for column in [numbers, inline] {
+            for rows in [1, 2] {
+                let read = |dictionary| {
+                    let file = written(vec![("a", column.clone())], dictionary);
+                    read_scaled(&file, rows, 100_000)
+                };
+                let (batches, error) = read(true);
+                assert!(batches.is_empty());
+                assert!(error.is_some_and(|e| e.contains("one row")));
+                assert_eq!(read(false).1, None);
+            }
+        }
+    }
+
+    /// #955 review: the coarsest honest outline measured, a circle snapped to
+    /// a grid with about 140 duplicate points a cell, still reads.
+    #[test]
+    fn a_grid_snapped_outline_past_the_bound_reads() {
+        use arrow_array::builder::{Float64Builder, ListBuilder};
+        let mut xs = ListBuilder::new(Float64Builder::new());
+        for i in 0..200_000 {
+            let angle = f64::from(i) / 200_000.0 * std::f64::consts::TAU;
+            xs.values().append_value((angle.cos() * 220.0).round());
+        }
+        xs.append(true);
+        let file = written(vec![("x", Arc::new(xs.finish()))], true);
+        assert_eq!(read_scaled(&file, 1, 100_000).1, None);
     }
 
     /// #955 review: repeats are found under every nested type, and the same
