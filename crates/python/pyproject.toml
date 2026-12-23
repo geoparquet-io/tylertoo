@@ -1,5 +1,6 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0"]
+# 1.10 is the first maturin with `editable-profile` (below).
+requires = ["maturin>=1.10,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -83,6 +84,23 @@ module-name = "tylertoo._tylertoo"
 features = ["pyo3/extension-module"]
 # Strip the library for minimum file size
 strip = true
+# `uv sync` and `uv run` install the extension editable: skip release's slow
+# fat-LTO link, as CI does (#948). Wheels still build in release.
+editable-profile = "ci"
+
+[tool.uv]
+# uv rebuilds the extension when one of these changes; by default it watches
+# only pyproject.toml, so tests ran against a stale build after a Rust edit
+# (#948). `../*` is every workspace crate: the extension links them all.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "../../Cargo.toml" },
+    { file = "../../Cargo.lock" },
+    { file = "../*/Cargo.toml" },
+    { file = "../*/build.rs" },
+    { file = "../*/proto/**/*" },
+    { file = "../*/src/**/*" },
+]
 
 [tool.ruff]
 line-length = 88
