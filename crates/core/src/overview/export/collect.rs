@@ -648,8 +648,7 @@ pub(super) fn read_overview(
         band.source,
         Some(&selection),
         roots,
-        tuning,
-        Some(ahead),
+        (tuning, Some(ahead)),
         |batch, _, read| {
             on_batch(batch, read).or_else(|e| {
                 failed = Some(e);

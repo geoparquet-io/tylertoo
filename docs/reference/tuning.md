@@ -171,6 +171,13 @@ Use [`--spill-dir`](cli.md#option-spill-dir) or `TMPDIR` on real local disk with
 A tmpfs `/tmp` counts against the memory limit. A slow network volume makes
 staging, intermediate writes, and spill reads slow.
 
+[`--remote-staging`](cli.md#option-remote-staging) picks how remote input reaches that disk. `full`
+stages everything before the build starts, so it reads the network once.
+`rolling` stages a few whole input files ahead of each read, then frees them.
+It needs far less disk but fetches some columns twice, and it saves nothing on
+a single input file. `auto` uses `rolling` for a `--shard coarse` job, or when
+`full` would not fit on the disk. The output is identical in every mode.
+
 ### When the memory check refuses a build
 
 Read the estimate in the preflight message. Reduce the selected input with a
@@ -180,6 +187,15 @@ Wide property schemas add to the working set; exclude properties you do not need
 If line chaining is the problem, lower [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
 [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines). To size a run, use `true_peak_mib` from the
 `TYLERTOO_PROFILE_JSON` record rather than the process high-water RSS.
+
+Many polygon and line inputs need much less memory, because the first scan
+assigns their levels without a feature table. This applies when the file
+metadata declares only polygons or lines, and the build uses no clustering,
+line chaining, shared-border handling, entry-zoom ladder, polygon thinning,
+`point` representation band for polygons, line ranking, or density budget that covers polygons or lines.
+Builds that draw tiny polygons as squares also need fewer than about 4 billion rows. Lines also need spatially sorted row groups with bounds. The log names
+the path each run takes, and the output is identical on both. If the log recommends adding a
+`bbox` column, rewrite the input with the `gpio` command it prints.
 
 If a single tile exceeds memory, changing [`--partition-wave`](cli.md#option-partition-wave) cannot split it.
 Rebuild with fewer features at that zoom. With [`--verbatim`](cli.md#option-verbatim), turn thinning

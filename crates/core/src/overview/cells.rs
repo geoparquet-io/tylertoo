@@ -41,6 +41,7 @@ use super::convert::{ConvertError, ConvertOptions, GroupInterner};
 use super::level::Crs;
 use super::memory::{MemoryBudget, MemoryPhase};
 use super::read::{footer_price, grant_read_ahead, read_in_order, ReadFlow, ReadPass, ReadTuning};
+use super::stream::reserve_rolling_stage;
 use crate::input_set::ConvertSource;
 
 /// A discrete global grid a cell band aggregates into.
@@ -773,10 +774,11 @@ fn aggregate(
     read: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(Cells, Vec<String>, MemoryBudget, u64), ConvertError> {
-    source.set_spill_dir(read.spill_dir.as_deref());
+    let row_groups = gates.and_then(|g| g.row_groups.as_ref());
+    super::convert::prepare_staging(source, row_groups, read);
     let descriptor = source.resolved_schema()?;
-    let (crs, assumed) =
-        super::convert::crs_from_resolved(descriptor, &source.display_name(), diagnostics)?;
+    let input = source.display_name();
+    let (crs, assumed) = super::convert::crs_from_resolved(descriptor, &input, diagnostics)?;
     if assumed {
         super::convert::warn_assumed_wgs84(source, diagnostics);
     }
@@ -785,12 +787,9 @@ fn aggregate(
         gates.and_then(|g| g.bbox.as_ref()),
         gates.and_then(|g| g.mask.as_ref()),
     );
-    let row_groups = gates.and_then(|g| g.row_groups.as_ref());
     let geom_idx = descriptor
         .geometry_index()
-        .ok_or_else(|| ConvertError::NoGeometryColumn {
-            input: source.display_name(),
-        })?;
+        .ok_or(ConvertError::NoGeometryColumn { input })?;
     // The rollup columns are checked exactly as `--cluster` checks them.
     let check = ConvertOptions {
         accumulate: rollup.accumulate.to_vec(),
@@ -817,6 +816,13 @@ fn aggregate(
 
     let specs = rollup.accumulate.len();
     let mut budget = MemoryBudget::probe();
+    reserve_rolling_stage(
+        source,
+        row_groups,
+        Some(&projection),
+        &mut budget,
+        read.profile,
+    )?;
     // A small input is priced as the batches it can fill, not as full ones.
     let total_rows = source.selected_row_count(row_groups)?;
     let tuning = ReadTuning {

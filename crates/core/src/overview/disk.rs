@@ -258,7 +258,11 @@ impl DiskFootprint {
         let mut footprint = Self::default();
         let scratch = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
         // The staging owner accounts for projected columns and selected row groups.
-        let staged = source.bytes_to_stage(selection)?;
+        let part_bytes = source.staging_plan(selection)?.part_bytes();
+        let staged = match super::convert::rolling_stage_window(source, selection, options) {
+            Some(window) => super::read::rolling_peak_bytes(&part_bytes, window),
+            None => part_bytes.iter().fold(0, |a: u64, &b| a.saturating_add(b)),
+        };
         footprint.add(&scratch, "staged input", staged, false);
         if let Some(output) = overview {
             let levels = options.levels.resolve(options.gsd_base)?;
@@ -302,8 +306,10 @@ impl DiskFootprint {
     }
 
     /// Recheck after assignment using kept rows and the spill reservation's
-    /// output-row price. Staged input already occupies disk, so the probe's
-    /// free bytes account for it. Keep the raw framing bound for both codecs.
+    /// output-row price. Fully staged input already occupies disk, so the
+    /// probe's free bytes account for it; rolling windows were freed after
+    /// pass 1 and are staged again by each pass-2 read. Keep the raw framing
+    /// bound for both codecs.
     pub(super) fn post_pass1(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
@@ -399,6 +405,16 @@ impl DiskFootprint {
             ..Self::default()
         };
         let scratch = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
+        if let Some(window) = source.rolling_stage_window() {
+            let part_bytes = source.staging_plan(selection)?.part_bytes();
+            let staged = super::read::rolling_peak_bytes(&part_bytes, window);
+            // The buffered levels share the first phase's read; each level
+            // past them reads the input again in its own phase.
+            let reads =
+                |phase| phase == 0 || (buffered_levels + 1..=level_rows.len()).contains(&phase);
+            let phases = (0..phase_count).map(|p| if reads(p) { staged } else { 0 });
+            footprint.add_phased(&scratch, "staged input", staged, phases.collect());
+        }
         if !matches!(options.profile, MemoryProfile::Speed) {
             footprint.add_phased(&scratch, "pass-2 spill", spill_phases[0], spill_phases);
         }
@@ -1294,6 +1310,45 @@ mod tests {
             assert!(!footprint.contains("output archive"), "{footprint}");
             assert!(backing < recheck, "{lines:#?}");
         }
+    }
+
+    /// Rolling windows are gone by the recheck and come back with every
+    /// pass-2 read, so it counts them next to what is on disk by then.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn post_pass1_counts_the_rolling_windows_pass_2_stages() {
+        use super::super::convert::LevelPlan;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let geoms = vec![Some(geo::Geometry::Point(geo::Point::new(1.0, 2.0))); 10];
+        super::super::testutil::write_input(&input, &geoms, false, None);
+        let bytes = std::fs::read(&input).unwrap();
+        let (source, _) = crate::input::test_memory_multi_source(vec![("a.parquet", bytes)]);
+        let options = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 0,
+                max_zoom: 2,
+            },
+            ..ConvertOptions::default()
+        };
+        let output = dir.path().join("out.parquet");
+        let staged = |window| {
+            source.set_rolling_stage_window(window);
+            let paths = (output.as_path(), None);
+            let rows = [10; 3];
+            let footprint =
+                DiskFootprint::post_pass1(&source, None, &options, paths, &rows, 2, &[100; 3])
+                    .unwrap();
+            let part = footprint
+                .components
+                .into_iter()
+                .find(|c| c.name == "staged input");
+            part.map(|c| c.phases)
+        };
+        assert_eq!(staged(None), None);
+        let window = source.bytes_to_stage(None).unwrap();
+        // Two buffered levels, then the canonical one, then the export.
+        assert_eq!(staged(Some(1)), Some(vec![window, 0, 0, window, 0]));
     }
 
     #[test]

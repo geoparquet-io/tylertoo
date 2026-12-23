@@ -31,6 +31,7 @@ use arrow_schema::{DataType, SchemaRef};
 use serde::Serialize;
 
 use super::convert::ConvertError;
+use super::read::{read_staged, ReadFlow};
 use super::tiles::{TilesError, TilesInput, TilesOptions, TilesOutcome, TilesReport};
 use crate::atomic_output::{PendingOutput, Reserved};
 use crate::input::InputError;
@@ -364,12 +365,19 @@ fn split(
     gates: &Gates,
     dir: &Path,
     convert: &super::convert::ConvertOptions,
-) -> Result<(Vec<Staged>, u64), LayerColumnError> {
+) -> Result<(Vec<Staged>, u64), TilesError> {
     let field = schema.field(idx);
     let column = field.name().as_str();
-    let metadata = staged_metadata(source)?;
-    let budget = usize::try_from(super::memory::MemoryBudget::probe().allowance(convert.profile))
-        .unwrap_or(usize::MAX);
+    let input = |e: InputError| TilesError::from(LayerColumnError::Input(e));
+    let metadata = staged_metadata(source).map_err(input)?;
+    // The writers buffer while the next window stages, so they get what the
+    // staging leaves.
+    let mut memory = super::memory::MemoryBudget::probe();
+    let row_groups = gates.row_groups.as_ref();
+    super::convert::prepare_staging(source, row_groups, convert);
+    super::stream::reserve_rolling_stage(source, row_groups, None, &mut memory, convert.profile)
+        .map_err(input)?;
+    let budget = usize::try_from(memory.allowance(convert.profile)).unwrap_or(usize::MAX);
     let stage_err = |layer: &str, e: &dyn std::fmt::Display| LayerColumnError::Stage {
         layer: layer.to_string(),
         dir: dir.to_path_buf(),
@@ -379,8 +387,8 @@ fn split(
     // A reprojected input's covering holds source-CRS boxes, and the
     // staged file declares none (see `staged_metadata`): a dedicated
     // covering column is not staged. One that is also a property stays.
-    let resolved = source.resolved_schema()?;
-    let reprojected = reprojects(source)?;
+    let resolved = source.resolved_schema().map_err(input)?;
+    let reprojected = reprojects(source).map_err(input)?;
     let covering = resolved
         .covering()
         .filter(|_| reprojected)
@@ -410,25 +418,22 @@ fn split(
     let geom = match (bbox, mask) {
         (None, None) => None,
         _ => source
-            .resolved_schema()?
+            .resolved_schema()
+            .map_err(input)?
             .geometry_name()
             .and_then(|name| schema.index_of(name).ok()),
     };
-    let row_groups = gates.row_groups.as_ref();
-
     let mut layers: BTreeMap<String, StagedWriter> = BTreeMap::new();
     // The rows of the row groups the gates prune count as dropped too.
-    let pruned = source.selected_row_count(None)? - source.selected_row_count(row_groups)?;
+    let count = |groups| source.selected_row_count(groups).map_err(input);
+    let pruned = count(None)? - count(row_groups)?;
     let mut filtered = u64::try_from(pruned).unwrap_or(0);
     let plan = ReadPlan {
         batch_size: convert.read_batch_size,
         projection: None,
         row_groups,
     };
-    super::stream::stage_for_read(source, &plan, convert.profile, "--layer-column split");
-    let stream = source.open_stream(&plan)?;
-    for batch in stream {
-        let batch = batch?;
+    let mut route = |batch: RecordBatch| -> Result<(), LayerColumnError> {
         // A multi-part source's parts may differ in nullability; write
         // every part under the union schema the source validated.
         let batch = RecordBatch::try_new(Arc::clone(schema), batch.columns().to_vec())
@@ -477,6 +482,27 @@ fn split(
                 .map_err(|e| stage_err(name, &e))?;
         }
         flush_over_budget(&mut layers, budget).map_err(|(name, e)| stage_err(&name, &e))?;
+        Ok(())
+    };
+    let mut failed = None;
+    read_staged(
+        source,
+        &plan,
+        (memory, convert.profile),
+        "--layer-column split",
+        |batch| {
+            Ok(match route(batch) {
+                Ok(()) => ReadFlow::Continue,
+                Err(e) => {
+                    failed = Some(e);
+                    ReadFlow::Stop
+                }
+            })
+        },
+    )
+    .map_err(TilesError::Convert)?;
+    if let Some(e) = failed {
+        return Err(e.into());
     }
 
     let staged = layers
@@ -1091,6 +1117,38 @@ mod tests {
                 assert!(!keys.iter().any(|k| k == "crop"), "{keys:?}");
             }
         }
+    }
+
+    /// Under rolling staging the split reads a remote input in windows and
+    /// frees each one, and routes the same rows as a local read.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn the_split_rolls_its_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("crops.parquet");
+        write_multi_rg_attr_input(&input, &rows());
+        let bytes = std::fs::read(&input).unwrap();
+        let (source, _) = crate::input::test_memory_multi_source(vec![
+            ("a.parquet", bytes.clone()),
+            ("b.parquet", bytes),
+        ]);
+        let schema = source.schema().unwrap();
+        let mut convert = options("crop").convert;
+        convert.remote_staging = super::super::convert::RemoteStaging::Rolling;
+        super::super::convert::TEST_ROLLING_WINDOW.set(Some(1));
+        let gates = Gates::new(&source, &schema, &convert).unwrap();
+        let idx = schema.index_of("crop").unwrap();
+        let _serial = super::super::read::ROLLING_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let windows = &super::super::read::ROLLING_WINDOWS_READ;
+        windows.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (staged, dropped) = split(&source, &schema, idx, &gates, dir.path(), &convert).unwrap();
+        super::super::convert::TEST_ROLLING_WINDOW.set(None);
+        assert_eq!(windows.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let total: u64 = staged.iter().map(|s| s.rows).sum();
+        assert_eq!(total + dropped, 2 * rows().len() as u64);
+        assert!(source.parts().iter().all(|p| p.spill_bytes() == 0));
     }
 
     #[test]

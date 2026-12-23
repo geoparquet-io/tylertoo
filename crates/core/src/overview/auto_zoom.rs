@@ -67,9 +67,12 @@ use crate::diagnostics::{CoveringWarning, Diagnostic, Diagnostics};
 use crate::input_set::{ConvertSource, ReadPlan};
 use crate::tile::MAX_LATITUDE;
 
-use super::convert::{validate_options, ConvertError, ConvertOptions, LevelPlan};
+use super::convert::{prepare_staging, validate_options, ConvertError, ConvertOptions, LevelPlan};
 use super::filter::{parse_filter, BoundFilter};
 use super::level::{Crs, WEBMERC_CIRCUMFERENCE_M};
+use super::memory::MemoryBudget;
+use super::read::{read_staged, ReadFlow};
+use super::stream::reserve_rolling_stage;
 
 /// Ceiling for `--max-zoom auto` (issue #444).
 ///
@@ -706,18 +709,11 @@ pub fn estimate_max_zoom(
     let LevelPlan::ZoomRange { min_zoom, .. } = options.levels else {
         return Err(super::convert::InvalidOption::AutoMaxZoomNeedsZoomRange.into());
     };
-    estimate_with(
-        source,
-        min_zoom,
-        AUTO_MAX_ZOOM_CEILING,
-        options.bbox.as_ref(),
-        options.filter.as_deref(),
-        options.mask.as_ref(),
-        options.profile,
-    )
+    estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)
 }
 
-/// [`estimate_max_zoom`] with its inputs spelled out (tests pin the ceiling).
+/// [`estimate_under`] with its inputs spelled out (tests pin the ceiling).
+#[cfg(test)]
 pub(crate) fn estimate_with(
     source: &ConvertSource,
     min_zoom: u8,
@@ -727,6 +723,25 @@ pub(crate) fn estimate_with(
     mask: Option<&super::mask::MaskSource>,
     profile: super::level::MemoryProfile,
 ) -> Result<AutoZoomEvidence, ConvertError> {
+    let options = ConvertOptions {
+        bbox: bbox.copied(),
+        filter: filter.map(str::to_string),
+        mask: mask.cloned(),
+        profile,
+        ..ConvertOptions::default()
+    };
+    estimate_under(source, min_zoom, ceiling, &options)
+}
+
+/// [`estimate_max_zoom`] below `ceiling`.
+fn estimate_under(
+    source: &ConvertSource,
+    min_zoom: u8,
+    ceiling: u8,
+    options: &ConvertOptions,
+) -> Result<AutoZoomEvidence, ConvertError> {
+    let (bbox, filter) = (options.bbox.as_ref(), options.filter.as_deref());
+    let (mask, profile) = (options.mask.as_ref(), options.profile);
     check_auto_min_zoom(min_zoom, ceiling)?;
     let schema = source.schema()?;
     let descriptor = source.resolved_schema()?;
@@ -817,13 +832,9 @@ pub(crate) fn estimate_with(
         };
         // The conversion that follows reads the same source, so its pass 0
         // skips the chunks staged here.
-        super::stream::stage_for_read(source, &plan, profile, "auto-zoom sample");
-        let stream = source.open_stream(&plan)?;
-
         let mut signals = SampledSignals::new(AUTO_ZOOM_SAMPLE_CAP);
         let mut row: u64 = 0;
-        for batch in stream {
-            let batch = batch?;
+        let on_batch = |batch: arrow_array::RecordBatch| {
             let n = batch.num_rows() as u64;
             // Global rows `row + i` with `(row + i) % stride == 0`.
             let first = (stride - row % stride) % stride;
@@ -833,7 +844,7 @@ pub(crate) fn estimate_with(
                 .map(|i| i as usize)
                 .collect();
             if picks.is_empty() {
-                continue;
+                return Ok(ReadFlow::Continue);
             }
             if let Some(f) = &bound_filter {
                 let mask = f.eval_mask(&batch, &proj);
@@ -865,7 +876,19 @@ pub(crate) fn estimate_with(
                     (cx, cy),
                 );
             }
-        }
+            Ok(ReadFlow::Continue)
+        };
+        prepare_staging(source, plan.row_groups, options);
+        let mut budget = MemoryBudget::probe();
+        reserve_rolling_stage(
+            source,
+            plan.row_groups,
+            plan.projection,
+            &mut budget,
+            profile,
+        )?;
+        let memory = (budget, profile);
+        read_staged(source, &plan, memory, "auto-zoom sample", on_batch)?;
         Ok(signals)
     };
 

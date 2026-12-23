@@ -435,6 +435,72 @@ pub(super) const KNOWN_ROAD_CLASSES: &[&str] = &[
 /// contain before auto-detection treats it as Overture roads.
 pub(super) const ROAD_VOCAB_MIN_DISTINCT: usize = 3;
 
+/// How a remote input is staged to local disk for the passes
+/// ([`ConvertOptions::remote_staging`]). Output is identical whichever is
+/// chosen; only disk, network traffic and time differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum RemoteStaging {
+    /// `full`, unless the full staging would not fit the spill volume's free
+    /// space, or the run is a sharded build's coarse job (which reads the
+    /// whole input to draw only the coarse zooms): then `rolling`. The
+    /// default.
+    #[default]
+    Auto,
+    /// Pass 0 stages every selected row group's projected columns before
+    /// the passes start (#286/#788): the network is read once, and the spill
+    /// grows to the whole staged input.
+    Full,
+    /// Each read stages windows of about [`ROLLING_STAGE_WINDOW`] bytes ahead
+    /// of the reader and frees each one once read, so the spill holds about
+    /// two windows. Every pass fetches the columns it reads, so the network
+    /// carries more than `full` does (pass 1's geometry is fetched again in
+    /// pass 2).
+    Rolling,
+}
+
+impl RemoteStaging {
+    /// The CLI / Python spelling, the inverse of [`FromStr`](std::str::FromStr).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteStaging::Auto => "auto",
+            RemoteStaging::Full => "full",
+            RemoteStaging::Rolling => "rolling",
+        }
+    }
+}
+
+/// The spelling [`RemoteStaging::as_str`] gives.
+impl std::fmt::Display for RemoteStaging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RemoteStaging {
+    type Err = String;
+
+    /// Parse the CLI / Python spelling (auto|full|rolling), case-sensitively.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(RemoteStaging::Auto),
+            "full" => Ok(RemoteStaging::Full),
+            "rolling" => Ok(RemoteStaging::Rolling),
+            other => Err(format!(
+                "invalid remote staging '{other}' (auto|full|rolling)"
+            )),
+        }
+    }
+}
+
+/// Staged bytes per window under [`RemoteStaging::Rolling`]. The spill holds
+/// about two windows: the one being read and the one being fetched.
+pub const ROLLING_STAGE_WINDOW: u64 = 2 << 30;
+
+/// Overrides [`ROLLING_STAGE_WINDOW`], in bytes.
+pub(crate) const ROLLING_WINDOW_ENV: &str = "TYLERTOO_ROLLING_STAGE_WINDOW";
+
 /// Options for [`convert_to_overviews`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -852,6 +918,20 @@ pub struct ConvertOptions {
     )]
     #[cfg_attr(feature = "cli", arg(help = "Directory for spill files: staged remote input, and on `tiles` the intermediate overview. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub spill_dir: Option<PathBuf>,
+    /// How a remote input is staged to the local disk spill
+    /// ([`RemoteStaging`]): all at once before the passes (`full`), in
+    /// windows freed as each read moves on (`rolling`), or chosen per run
+    /// (`auto`, the default). Output is identical either way. No effect on
+    /// local input.
+    #[serde(with = "super::config::spelled")]
+    #[cfg_attr(feature = "cli", arg(
+        long,
+        default_value = ConvertOptions::default().remote_staging.as_str(),
+        value_parser = super::config::cli::spelled::<RemoteStaging>(&["auto", "full", "rolling"]),
+        help_heading = "Memory & performance"
+    ))]
+    #[cfg_attr(feature = "cli", arg(help = "How remote input is staged to local disk. `full` stages it all first, `rolling` stages it in windows that need less disk, and `auto` picks `rolling` for a sharded coarse job or when `full` would not fit. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
+    pub remote_staging: RemoteStaging,
     /// Write the **convert plan artifact** to this path once pass 1 and the
     /// level assignment are done, then carry on with the conversion.
     ///
@@ -1041,6 +1121,7 @@ with_setters!(ConvertOptions {
     with_filter => filter: Option<String>,
     with_properties => properties: PropertySelection,
     with_spill_dir => spill_dir: Option<PathBuf>,
+    with_remote_staging => remote_staging: RemoteStaging,
     with_save_plan => save_plan: Option<PathBuf>,
     with_plan => plan: Option<PathBuf>,
     with_shard => shard: Option<TileRange>,
@@ -1808,6 +1889,7 @@ impl Default for ConvertOptions {
             filter: None,
             properties: PropertySelection::default(),
             spill_dir: None,
+            remote_staging: RemoteStaging::Auto,
             save_plan: None,
             plan: None,
             shard: None,
@@ -2445,14 +2527,18 @@ pub enum ConvertError {
         /// The safety ceiling checked against.
         ceiling: usize,
     },
-    /// The first-pass feature table exceeds a hard cgroup limit.
-    #[error("{}", pass1_memory_floor_message(*rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
+    /// The level assignment's row state exceeds a hard cgroup limit.
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
     Pass1MemoryExceeded {
         /// Exact footer row count.
         rows: u64,
-        /// Feature-table estimate from the memory budget.
+        /// `rows × bytes_per_row`.
         estimated_bytes: u64,
+        /// The per-row price of the level assignment path that would run.
+        bytes_per_row: u64,
+        /// Whether that path is the streamed one, not the feature table.
+        streamed: bool,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
         /// This run's line-coalescing ceiling, when enabled.
@@ -4342,6 +4428,100 @@ pub(super) fn build_verified_cluster_tables(
     Ok(tables)
 }
 
+/// Set where `source` spills what it stages (#219, #272; no-op for local
+/// inputs, which never spill), before its first read, and an explicit choice
+/// of rolling staging or not. `auto` waits for [`prepare_staging`]: weighing
+/// it reads the footer of every part it covers (#815), so it needs the row
+/// groups first.
+pub(super) fn place_staging(source: &ConvertSource, options: &ConvertOptions) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    if options.remote_staging != RemoteStaging::Auto {
+        set_staging(source, rolling_stage_window(source, None, options));
+    }
+}
+
+/// [`place_staging`], and `auto` resolved for a read of `row_groups` (`None`
+/// = all). Each read that stages calls it once its row groups, and for the
+/// passes the property projection, are known.
+pub(super) fn prepare_staging(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) {
+    source.set_spill_dir(options.spill_dir.as_deref());
+    set_staging(source, rolling_stage_window(source, row_groups, options));
+}
+
+fn set_staging(source: &ConvertSource, window: Option<u64>) {
+    if window.is_some() && source.rolling_stage_window().is_none() {
+        // Rolling reads free only their own windows, so what an earlier read
+        // staged in full (the auto-zoom sample) goes first.
+        source.release_spills(0..source.parts().len());
+    }
+    source.set_rolling_stage_window(window);
+}
+
+/// The rolling-staging window [`ConvertOptions::remote_staging`] resolves
+/// to for `row_groups` of `source`: `None` for local input or full staging. `auto` stages in
+/// full only when the projected footprint fits the spill volume's free
+/// space (with a 5% margin); an unknown footprint or free space keeps full
+/// staging, the established behaviour. (A sharded coarse job's `auto` was
+/// already made `rolling` by the `tiles` facade.)
+pub(super) fn rolling_stage_window(
+    source: &ConvertSource,
+    row_groups: Option<&crate::input_set::RowGroupSelection>,
+    options: &ConvertOptions,
+) -> Option<u64> {
+    if !source.is_remote() {
+        return None;
+    }
+    match options.remote_staging {
+        RemoteStaging::Full => None,
+        RemoteStaging::Rolling => Some(rolling_window_bytes()),
+        RemoteStaging::Auto => {
+            // What an earlier read staged no longer needs free space.
+            let staged = source.staging_plan(row_groups).ok()?.bytes_to_fetch();
+            let dir = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
+            let free = fs4::available_space(&dir).ok()?;
+            #[cfg(test)]
+            let free = TEST_FREE_SPACE.get().unwrap_or(free);
+            (staged.saturating_add(staged / 20) > free).then(|| {
+                log::info!(
+                    "[convert] staging remote input in rolling windows: the full staging \
+                     ({staged} B) would not fit the {free} B free in {}",
+                    dir.display()
+                );
+                rolling_window_bytes()
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a rolling window small enough that a tiny input spans
+    /// several windows.
+    pub(super) static TEST_ROLLING_WINDOW: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Test seam: the spill volume's free bytes, as `auto` staging sees them.
+    pub(super) static TEST_FREE_SPACE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ROLLING_STAGE_WINDOW`], or [`ROLLING_WINDOW_ENV`] (bytes) when
+/// set to a positive integer, or the test override.
+pub(super) fn rolling_window_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_ROLLING_WINDOW.get() {
+        return w;
+    }
+    std::env::var(ROLLING_WINDOW_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&w| w > 0)
+        .unwrap_or(ROLLING_STAGE_WINDOW)
+}
+
 /// The option normalization every conversion entry point runs before any
 /// input is read: knob sanity, the property projection, the spill directory,
 /// the mode-combination checks, and the ladder/mode rewrites.
@@ -4359,10 +4539,8 @@ fn normalize_convert_options(
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
     validate_options(options)?;
-    // #272: place the remote-input disk spill (#219) where the caller asked
-    // (no-op for local inputs, which never spill). Before the `auto`
-    // estimate, whose staged sample lands in the same spill.
-    source.set_spill_dir(options.spill_dir.as_deref());
+    // Before the `auto` estimate, whose staged sample lands in the same spill.
+    place_staging(source, options);
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
@@ -5541,6 +5719,68 @@ pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 /// warns needs a fresh billion-row run, not arithmetic.)
 const PASS1_RECOMMENDED_FACTOR: f64 = 3.3;
 
+/// What the #543 preflight prices an input row at: the per-row floor the
+/// level assignment path keeps resident, the whole-job multiple over it, and
+/// what the floor holds (for the messages).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Pass1Price {
+    pub(super) bytes_per_row: u64,
+    /// The part of `bytes_per_row` the path cannot run without. Only this
+    /// refuses a run; the rest is an estimate, which only warns.
+    pub(super) required_per_row: u64,
+    pub(super) factor: f64,
+    pub(super) holds: &'static str,
+}
+
+impl Pass1Price {
+    /// The table path: the pass-1 feature table, × [`PASS1_RECOMMENDED_FACTOR`].
+    pub(super) const TABLE: Self = Self {
+        bytes_per_row: PASS1_BYTES_PER_ROW,
+        required_per_row: PASS1_BYTES_PER_ROW,
+        factor: PASS1_RECOMMENDED_FACTOR,
+        holds: "the first-pass feature table",
+    };
+
+    /// The streamed path (#928) at its per-row floor
+    /// (`assign_stream::streamed_bytes_per_row`). The table path's multiple
+    /// covers the winner grids and the per-row scan vectors on top of the
+    /// table; the streamed path keeps neither, and pass 2's buffers are
+    /// bounded by the memory budget rather than by the row count. Its
+    /// multiple is headroom only: no billion-row run has calibrated it.
+    /// `required_per_row` is its row tables alone.
+    pub(super) fn streamed(bytes_per_row: u64, required_per_row: u64) -> Self {
+        Self {
+            bytes_per_row,
+            required_per_row,
+            factor: 1.5,
+            holds: "the streamed level assignment's row tables and working maps",
+        }
+    }
+
+    /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
+    fn of(streamed: bool, bytes_per_row: u64) -> Self {
+        if streamed {
+            Self::streamed(bytes_per_row, bytes_per_row)
+        } else {
+            Self::TABLE
+        }
+    }
+
+    fn floor(self, rows: u64) -> u64 {
+        rows.saturating_mul(self.bytes_per_row)
+    }
+
+    /// The whole job's modelled bytes per row: the floor × the multiple.
+    pub(super) fn whole_job_per_row(self) -> f64 {
+        self.bytes_per_row as f64 * self.factor
+    }
+
+    /// The realistic whole-job need: the floor × the multiple.
+    fn recommended_total_bytes(self, estimated_bytes: u64) -> u64 {
+        (estimated_bytes as f64 * self.factor) as u64
+    }
+}
+
 /// Escape hatch (#543): downgrades the pass-1 memory-floor hard error to a
 /// warning, for setups where the estimate or the probe is known to be wrong
 /// for this box. On for `1`, `true`, `yes` or `on` (trimmed,
@@ -5596,17 +5836,15 @@ pub(super) struct Pass1MemoryReport {
     pub(super) outcome: Pass1MemoryOutcome,
     /// Footer-counted input rows the verdict was formed from.
     pub(super) rows: u64,
-    /// `rows ×` [`PASS1_BYTES_PER_ROW`].
+    /// `rows × bytes_per_row`.
     pub(super) estimated_bytes: u64,
+    /// The per-row price of the level assignment path that runs (#928):
+    /// [`PASS1_BYTES_PER_ROW`] on the table path.
+    pub(super) bytes_per_row: u64,
     /// The probed figure and which term supplied it; `None` when nothing
     /// could be probed.
     pub(super) limit_bytes: Option<u64>,
     pub(super) limit_source: Option<&'static str>,
-}
-
-/// The realistic whole-job need: the floor × [`PASS1_RECOMMENDED_FACTOR`].
-fn recommended_total_bytes(estimated_bytes: u64) -> u64 {
-    (estimated_bytes as f64 * PASS1_RECOMMENDED_FACTOR) as u64
 }
 
 /// #543 decision (pure). `limit = None` (nothing could be probed, e.g.
@@ -5632,6 +5870,7 @@ enum Pass1MemoryVerdict {
 }
 
 fn pass1_memory_verdict(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     per_feature_filter_active: bool,
@@ -5639,17 +5878,14 @@ fn pass1_memory_verdict(
     let Some(limit) = limit else {
         return Pass1MemoryVerdict::Fits;
     };
-    let estimated_bytes = super::memory::MemoryBudget::with_available(None).estimate(
-        super::memory::MemoryPhase::Scan,
-        rows,
-        None,
-    );
-    if estimated_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
+    let estimated_bytes = price.floor(rows);
+    let required_bytes = rows.saturating_mul(price.required_per_row);
+    if required_bytes > limit.bytes && limit.source.is_hard() && !per_feature_filter_active {
         Pass1MemoryVerdict::Exceeds {
             estimated_bytes,
             limit_bytes: limit.bytes,
         }
-    } else if recommended_total_bytes(estimated_bytes) > limit.bytes {
+    } else if price.recommended_total_bytes(estimated_bytes) > limit.bytes {
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
@@ -5661,6 +5897,7 @@ fn pass1_memory_verdict(
 
 /// The #543 warning body (pure, so its wording is unit-testable).
 fn pass1_memory_warn_message(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit: MemoryLimit,
@@ -5668,9 +5905,9 @@ fn pass1_memory_warn_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     let floor_over = if estimated_bytes > limit.bytes {
-        " The feature table alone is over it."
+        format!(" Memory for {} alone is over it.", price.holds)
     } else {
-        ""
+        String::new()
     };
     let upper_bound = if per_feature_filter_active {
         " The row count is an upper bound: --bbox or --filter can drop rows during the scan."
@@ -5680,13 +5917,14 @@ fn pass1_memory_warn_message(
     format!(
         "[convert] Memory warning. The recommended total exceeds the limit. \
          The run will continue but may run out of memory.{floor_over}{upper_bound} {}",
-        pass1_memory_calculation(rows, estimated_bytes, limit, coalesce_max_level_rows),
+        pass1_memory_calculation(price, rows, estimated_bytes, limit, coalesce_max_level_rows),
     )
 }
 
 /// Shared arithmetic and remedies for both preflight outcomes. Keep the
 /// values unrounded so even a small input's estimate can be checked.
 fn pass1_memory_calculation(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit: MemoryLimit,
@@ -5703,15 +5941,17 @@ fn pass1_memory_calculation(
         )
     });
     format!(
-        "{rows} rows × {PASS1_BYTES_PER_ROW} bytes/row = {} for the first-pass feature \
-         table; × {PASS1_RECOMMENDED_FACTOR} = {} recommended for the whole job. \
+        "{rows} rows × {} bytes/row = {} for {}; × {} = {} recommended for the whole job. \
          Limit: {} ({}). Use a bigger machine, or replay with --plan to skip the first \
          pass. Create the plan on a machine with enough memory: a sharded build does not \
          help, because its coarse job runs the same first pass. If the detected limit is \
          wrong, set --memory-limit. Set {SKIP_MEMORY_PREFLIGHT_ENV}=true to downgrade a \
          preflight failure to a warning.{coalescing} See {MEMORY_SIZING_DOC}.",
+        price.bytes_per_row,
         human_bytes(estimated_bytes),
-        human_bytes(recommended_total_bytes(estimated_bytes)),
+        price.holds,
+        price.factor,
+        human_bytes(price.recommended_total_bytes(estimated_bytes)),
         human_bytes(limit.bytes),
         limit.source.describe(),
     )
@@ -5729,15 +5969,18 @@ fn skip_preflight_hint(phase: &str) -> String {
 
 /// The message body of [`ConvertError::Pass1MemoryExceeded`].
 fn pass1_memory_floor_message(
+    price: Pass1Price,
     rows: u64,
     estimated_bytes: u64,
     limit_bytes: u64,
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     format!(
-        "Memory preflight failed. The row count is exact. The feature table alone \
+        "Memory preflight failed. The row count is exact. Memory for {} alone \
          exceeds the hard cgroup limit, so this run cannot fit. {}",
+        price.holds,
         pass1_memory_calculation(
+            price,
             rows,
             estimated_bytes,
             MemoryLimit {
@@ -5764,6 +6007,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
     };
     [
         pass1_memory_warn_message(
+            Pass1Price::TABLE,
             rows,
             estimated_bytes,
             limit,
@@ -5771,6 +6015,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
             Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
         ),
         pass1_memory_floor_message(
+            Pass1Price::TABLE,
             rows,
             estimated_bytes,
             limit.bytes,
@@ -5790,6 +6035,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
 /// that was warned about and then OOM-killed anyway leaves the warning in the
 /// machine-readable record and not only in a log nobody kept.
 pub(super) fn preflight_pass1_memory(
+    price: Pass1Price,
     rows: u64,
     limit: Option<MemoryLimit>,
     skip_on_exceed: bool,
@@ -5801,23 +6047,18 @@ pub(super) fn preflight_pass1_memory(
         outcome,
         rows,
         estimated_bytes,
+        bytes_per_row: price.bytes_per_row,
         limit_bytes: limit.map(|l| l.bytes),
         limit_source: limit.map(|l| l.source.describe()),
     };
-    match pass1_memory_verdict(rows, limit, per_feature_filter_active) {
-        Pass1MemoryVerdict::Fits => Ok(report(
-            Pass1MemoryOutcome::Fits,
-            super::memory::MemoryBudget::with_available(None).estimate(
-                super::memory::MemoryPhase::Scan,
-                rows,
-                None,
-            ),
-        )),
+    match pass1_memory_verdict(price, rows, limit, per_feature_filter_active) {
+        Pass1MemoryVerdict::Fits => Ok(report(Pass1MemoryOutcome::Fits, price.floor(rows))),
         Pass1MemoryVerdict::Warn {
             estimated_bytes,
             limit,
         } => {
             diagnostics.warn(pass1_memory_warn_message(
+                price,
                 rows,
                 estimated_bytes,
                 limit,
@@ -5835,6 +6076,7 @@ pub(super) fn preflight_pass1_memory(
                     "[convert] {SKIP_MEMORY_PREFLIGHT_ENV} set: downgrading the memory \
                      preflight failure to a warning. {}",
                     pass1_memory_floor_message(
+                        price,
                         rows,
                         estimated_bytes,
                         limit_bytes,
@@ -5849,6 +6091,8 @@ pub(super) fn preflight_pass1_memory(
                 Err(ConvertError::Pass1MemoryExceeded {
                     rows,
                     estimated_bytes,
+                    bytes_per_row: price.bytes_per_row,
+                    streamed: price != Pass1Price::TABLE,
                     limit_bytes,
                     coalesce_max_level_rows,
                 })
@@ -8765,49 +9009,62 @@ mod tests {
 
     #[test]
     fn pass1_memory_messages_calculation_matches_verdict() {
-        for (rows, source, filtered, coalesce_ceiling) in [
-            (10, MemoryLimitSource::CgroupMax, false, Some(7)),
+        for (price, rows, source, filtered, coalesce_ceiling) in [
             (
+                Pass1Price::TABLE,
+                10,
+                MemoryLimitSource::CgroupMax,
+                false,
+                Some(7),
+            ),
+            (
+                Pass1Price::streamed(7, 7),
+                1_000,
+                MemoryLimitSource::CgroupMax,
+                false,
+                None,
+            ),
+            (
+                Pass1Price::TABLE,
                 1_580_000_000,
                 MemoryLimitSource::MemAvailable,
                 true,
                 Some(DEFAULT_COALESCE_MAX_LEVEL_ROWS),
             ),
             (
+                Pass1Price::TABLE,
                 u64::MAX / PASS1_BYTES_PER_ROW,
                 MemoryLimitSource::Override,
                 false,
                 None,
             ),
             (
+                Pass1Price::TABLE,
                 1_580_000_000,
                 MemoryLimitSource::CgroupHigh,
                 false,
                 Some(123_456),
             ),
         ] {
-            let estimate = super::super::memory::MemoryBudget::with_available(None).estimate(
-                super::super::memory::MemoryPhase::Scan,
-                rows,
-                None,
-            );
+            let estimate = price.floor(rows);
             let limit = MemoryLimit {
                 bytes: estimate / 2,
                 source,
             };
-            let verdict = pass1_memory_verdict(rows, Some(limit), filtered);
+            let verdict = pass1_memory_verdict(price, rows, Some(limit), filtered);
             assert!(
                 matches!(verdict, Pass1MemoryVerdict::Warn { estimated_bytes, .. }
                 | Pass1MemoryVerdict::Exceeds { estimated_bytes, .. } if estimated_bytes == estimate)
             );
             let warning =
-                pass1_memory_warn_message(rows, estimate, limit, filtered, coalesce_ceiling);
-            let error = pass1_memory_floor_message(rows, estimate, limit.bytes, coalesce_ceiling);
+                pass1_memory_warn_message(price, rows, estimate, limit, filtered, coalesce_ceiling);
+            let error =
+                pass1_memory_floor_message(price, rows, estimate, limit.bytes, coalesce_ceiling);
             let sized = |bytes: u64| message_numbers(&human_bytes(bytes));
-            let mut expected = vec![rows as f64, PASS1_BYTES_PER_ROW as f64];
+            let mut expected = vec![rows as f64, price.bytes_per_row as f64];
             expected.extend(sized(estimate));
-            expected.push(PASS1_RECOMMENDED_FACTOR);
-            expected.extend(sized((estimate as f64 * PASS1_RECOMMENDED_FACTOR) as u64));
+            expected.push(price.factor);
+            expected.extend(sized(price.recommended_total_bytes(estimate)));
             expected.extend(sized(limit.bytes));
             if let Some(ceiling) = coalesce_ceiling {
                 expected.extend([ceiling as f64, COALESCE_NOMINAL_BYTES_PER_LINE as f64]);
@@ -8850,22 +9107,67 @@ mod tests {
         use crate::error::Classify;
         let rows = 1_000;
         let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
-        let error = preflight_pass1_memory(
-            rows,
-            limit,
-            false,
-            false,
-            None,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::error::ErrorKind::Resource);
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("{rows} rows × {PASS1_BYTES_PER_ROW} bytes/row =")),
-            "{error}"
-        );
+        // #928: the refusal names the price of the path that would have run.
+        for price in [Pass1Price::TABLE, Pass1Price::streamed(7, 1)] {
+            let error = preflight_pass1_memory(
+                price,
+                rows,
+                limit,
+                false,
+                false,
+                None,
+                &crate::diagnostics::Diagnostics::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::error::ErrorKind::Resource);
+            let message = error.to_string();
+            for want in [
+                format!("{rows} rows × {} bytes/row =", price.bytes_per_row),
+                format!("for {}; × {} =", price.holds, price.factor),
+            ] {
+                assert!(message.contains(&want), "missing {want:?}: {message}");
+            }
+        }
+    }
+
+    /// #928: a planet buildings plan (2.54B polygon rows, bounded row groups,
+    /// `--save-plan`, the accumulator on) on the streamed path fits a 32 GiB
+    /// host; the table path's 42 B/row floor does not.
+    #[test]
+    fn streamed_planet_buildings_pass_the_preflight_at_32_gib() {
+        use super::super::assign_stream::streamed_bytes_per_row;
+        let rows = 2_540_000_000u64;
+        // `min_levels` 1 + kinds 1 + carriers 4, no line cells, evicted patches.
+        let streamed = Pass1Price::streamed(streamed_bytes_per_row(6, 0, true, true), 2);
+        for source in [
+            MemoryLimitSource::CgroupMax,
+            MemoryLimitSource::MemAvailable,
+        ] {
+            let limit = mem_limit(32 << 30, source);
+            assert_eq!(
+                pass1_memory_verdict(streamed, rows, limit, false),
+                Pass1MemoryVerdict::Fits
+            );
+        }
+        // The table path warns on an advisory figure and refuses a hard one.
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::MemAvailable),
+                false
+            ),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                rows,
+                mem_limit(32 << 30, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
     }
 
     /// #543: the verdict's boundaries — the realistic need
@@ -8880,11 +9182,11 @@ mod tests {
         let floor = 10 * PASS1_BYTES_PER_ROW;
         let need = (floor as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         assert_eq!(
-            pass1_memory_verdict(10, hard(need), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need), false),
             Pass1MemoryVerdict::Fits
         );
         assert_eq!(
-            pass1_memory_verdict(10, hard(need - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(need - 1), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
                 limit: hard(need - 1).unwrap(),
@@ -8892,7 +9194,7 @@ mod tests {
         );
         // Floor exactly at the hard limit: still only warns.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
                 limit: hard(floor).unwrap(),
@@ -8900,14 +9202,14 @@ mod tests {
         );
         // Strictly over the hard limit: errors.
         assert_eq!(
-            pass1_memory_verdict(10, hard(floor - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor - 1), false),
             Pass1MemoryVerdict::Exceeds {
                 estimated_bytes: floor,
                 limit_bytes: floor - 1,
             }
         );
         assert_eq!(
-            pass1_memory_verdict(u64::MAX, None, false),
+            pass1_memory_verdict(Pass1Price::TABLE, u64::MAX, None, false),
             Pass1MemoryVerdict::Fits
         );
     }
@@ -8923,7 +9225,7 @@ mod tests {
             MemoryLimitSource::CgroupHigh,
         ] {
             assert_eq!(
-                pass1_memory_verdict(1_000, mem_limit(1, source), false),
+                pass1_memory_verdict(Pass1Price::TABLE, 1_000, mem_limit(1, source), false),
                 Pass1MemoryVerdict::Warn {
                     estimated_bytes: 1_000 * PASS1_BYTES_PER_ROW,
                     limit: mem_limit(1, source).unwrap(),
@@ -8932,7 +9234,28 @@ mod tests {
             );
         }
         assert!(matches!(
-            pass1_memory_verdict(1_000, mem_limit(1, MemoryLimitSource::CgroupMax), false),
+            pass1_memory_verdict(
+                Pass1Price::TABLE,
+                1_000,
+                mem_limit(1, MemoryLimitSource::CgroupMax),
+                false
+            ),
+            Pass1MemoryVerdict::Exceeds { .. }
+        ));
+    }
+
+    /// #928 review: the streamed price includes maps and carriers the footers
+    /// only estimate, so it warns over a hard limit the row tables fit.
+    #[test]
+    fn pass1_memory_verdict_refuses_streamed_runs_on_row_tables_alone() {
+        let price = Pass1Price::streamed(8, 2);
+        let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(2_000), false),
+            Pass1MemoryVerdict::Warn { .. }
+        ));
+        assert!(matches!(
+            pass1_memory_verdict(price, 1_000, hard(1_999), false),
             Pass1MemoryVerdict::Exceeds { .. }
         ));
     }
@@ -8943,10 +9266,11 @@ mod tests {
     fn pass1_memory_verdict_never_hard_errors_under_a_per_feature_filter() {
         let limit = mem_limit(1, MemoryLimitSource::CgroupMax);
         assert!(matches!(
-            pass1_memory_verdict(1_000, limit, true),
+            pass1_memory_verdict(Pass1Price::TABLE, 1_000, limit, true),
             Pass1MemoryVerdict::Warn { .. }
         ));
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             limit,
             false,
@@ -8971,13 +9295,14 @@ mod tests {
         let rows = 1_580_000_000u64;
         let limit = mem_limit(192 << 30, MemoryLimitSource::CgroupMax);
         assert_eq!(
-            pass1_memory_verdict(rows, limit, false),
+            pass1_memory_verdict(Pass1Price::TABLE, rows, limit, false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: rows * PASS1_BYTES_PER_ROW,
                 limit: limit.unwrap(),
             }
         );
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             rows,
             limit,
             false,
@@ -8988,6 +9313,7 @@ mod tests {
         .is_ok());
         assert_eq!(
             pass1_memory_verdict(
+                Pass1Price::TABLE,
                 rows,
                 mem_limit(360 << 30, MemoryLimitSource::CgroupMax),
                 false
@@ -9004,7 +9330,14 @@ mod tests {
             bytes: 192 << 30,
             source: MemoryLimitSource::MemAvailable,
         };
-        let msg = pass1_memory_warn_message(rows, rows * PASS1_BYTES_PER_ROW, limit, false, None);
+        let msg = pass1_memory_warn_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            limit,
+            false,
+            None,
+        );
         for want in [
             "available memory (MemAvailable)",
             "run will continue",
@@ -9020,6 +9353,7 @@ mod tests {
         assert!(!msg.contains("alone is over it"), "{msg}");
 
         let filtered = pass1_memory_warn_message(
+            Pass1Price::TABLE,
             rows,
             rows * PASS1_BYTES_PER_ROW,
             MemoryLimit {
@@ -9042,7 +9376,13 @@ mod tests {
     #[test]
     fn pass1_memory_floor_message_names_numbers_doc_and_escape_hatch() {
         let rows = 1_580_000_000u64;
-        let msg = pass1_memory_floor_message(rows, rows * PASS1_BYTES_PER_ROW, 64 << 30, None);
+        let msg = pass1_memory_floor_message(
+            Pass1Price::TABLE,
+            rows,
+            rows * PASS1_BYTES_PER_ROW,
+            64 << 30,
+            None,
+        );
         for want in [
             "cgroup hard memory limit (memory.max)",
             "row count is exact",
@@ -9075,6 +9415,7 @@ mod tests {
     fn preflight_pass1_memory_fits_and_fails() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
@@ -9084,6 +9425,7 @@ mod tests {
         )
         .is_ok());
         let err = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             false,
@@ -9109,6 +9451,7 @@ mod tests {
     fn preflight_pass1_memory_skip_hatch_downgrades_error_to_ok() {
         let hard = mem_limit(1_000, MemoryLimitSource::CgroupMax);
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             false,
@@ -9118,6 +9461,7 @@ mod tests {
         )
         .is_err());
         assert!(preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard,
             true,
@@ -9136,6 +9480,7 @@ mod tests {
     fn preflight_pass1_memory_reports_its_verdict() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
         let fits = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_000,
             hard(1 << 30),
             false,
@@ -9157,6 +9502,7 @@ mod tests {
         // not failed.
         let need = (10.0 * PASS1_BYTES_PER_ROW as f64 * PASS1_RECOMMENDED_FACTOR).ceil() as u64;
         let warned = preflight_pass1_memory(
+            Pass1Price::TABLE,
             10,
             hard(need - 1),
             false,
@@ -9169,6 +9515,7 @@ mod tests {
 
         // Over a hard limit, but the hatch is set.
         let forced = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             hard(1_000),
             true,
@@ -9182,6 +9529,7 @@ mod tests {
 
         // Nothing probed: the preflight never invents a limit.
         let unknown = preflight_pass1_memory(
+            Pass1Price::TABLE,
             1_580_000_000,
             None,
             false,
@@ -16326,6 +16674,203 @@ mod tests {
                 pm_single.len(),
                 pm_multi.len()
             );
+        }
+
+        /// Rolling remote staging (`--remote-staging rolling`) must produce
+        /// the same PMTiles as full staging and as a local read, while the
+        /// spill holds only a couple of parts at a time: each read stages a
+        /// window ahead, reads it, and frees it.
+        #[test]
+        fn rolling_remote_staging_matches_full_staging() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let ranges = [0..3, 3..5, 5..7, 7..9, 9..n];
+            let objects = |tag: &str| -> Vec<(String, Vec<u8>)> {
+                ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        (
+                            format!("{tag}-{i:03}.parquet"),
+                            partition_bytes(&geoms, r.clone(), Some(2)),
+                        )
+                    })
+                    .collect()
+            };
+            let source = |tag: &str| {
+                let objs = objects(tag);
+                crate::input::test_memory_multi_source(
+                    objs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+                )
+                .0
+            };
+            let opts = |staging| ConvertOptions {
+                remote_staging: staging,
+                ..multi_test_options()
+            };
+
+            let full_src = source("full");
+            let full_bytes = full_src.bytes_to_stage(None).unwrap();
+            let full = convert_sources_and_export(
+                &full_src,
+                dir.path(),
+                "full",
+                &opts(RemoteStaging::Full),
+            );
+
+            ROLLING_PEAK_SPILL.store(0, Relaxed);
+            ROLLING_WINDOWS_READ.store(0, Relaxed);
+            let rolling_src = source("rolling");
+            // About one part per window.
+            let window = full_bytes / ranges.len() as u64;
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(window));
+            let rolling = convert_sources_and_export(
+                &rolling_src,
+                dir.path(),
+                "rolling",
+                &opts(RemoteStaging::Rolling),
+            );
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
+
+            assert!(
+                full == rolling,
+                "rolling staging must not change the output"
+            );
+            let windows = ROLLING_WINDOWS_READ.load(Relaxed);
+            assert!(
+                windows >= 2 * (ranges.len() - 1),
+                "both passes read in windows: {windows}"
+            );
+            let peak = ROLLING_PEAK_SPILL.load(Relaxed);
+            assert!(
+                peak > 0 && peak < full_bytes,
+                "the spill holds a window or two ({peak} B), not the whole input ({full_bytes} B)"
+            );
+            assert!(
+                rolling_src.parts().iter().all(|p| p.spill_bytes() == 0),
+                "every window's spill is released"
+            );
+        }
+
+        /// `auto` weighs the columns and row groups the passes read: an input
+        /// too large for the spill volume as a whole still stages in full
+        /// when the part of it a run reads fits.
+        #[test]
+        fn auto_staging_weighs_what_the_run_reads() {
+            use crate::overview::convert::{place_staging, prepare_staging, TEST_FREE_SPACE};
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let dir = tempfile::tempdir().unwrap();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..2).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let parts = [0..3, 3..n].map(|r| partition_bytes(&geoms, r, Some(2)));
+                let objects = names.iter().map(String::as_str).zip(parts);
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = multi_test_options();
+            let src = source("rows");
+            let whole = src.bytes_to_stage(None).unwrap();
+            TEST_FREE_SPACE.set(Some(whole));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            // Before the row groups are known nothing is weighed, so no
+            // part's released footer is read again (#815).
+            let fresh = source("fresh");
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            place_staging(&fresh, &opts);
+            assert_eq!(fresh.resident_footers().unwrap(), 1);
+            let first = crate::input_set::RowGroupSelection::from_parts(vec![vec![0], vec![]]);
+            prepare_staging(&src, Some(&first), &opts);
+            assert!(src.rolling_stage_window().is_none());
+
+            // Chunks already on disk need no more room; once the rest does
+            // not fit, they are freed for the windows.
+            let held = src.staging_plan(Some(&first)).unwrap();
+            src.stage_within(&held, u64::MAX).unwrap();
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_none());
+            assert!(src.parts()[0].spill_bytes() > 0);
+            TEST_FREE_SPACE.set(Some(1));
+            prepare_staging(&src, None, &opts);
+            assert!(src.rolling_stage_window().is_some());
+            assert_eq!(src.parts()[0].spill_bytes(), 0);
+            TEST_FREE_SPACE.set(Some(whole));
+
+            // The conversion decides again behind its property projection.
+            for (properties, rolls) in [
+                (PropertySelection::default(), true),
+                (
+                    PropertySelection {
+                        exclude_all: true,
+                        ..PropertySelection::default()
+                    },
+                    false,
+                ),
+            ] {
+                let src = source(if rolls { "all" } else { "geometry" });
+                let opts = ConvertOptions {
+                    properties,
+                    ..multi_test_options()
+                };
+                convert_sources_and_export(&src, dir.path(), "auto", &opts);
+                assert_eq!(src.rolling_stage_window().is_some(), rolls);
+            }
+            TEST_FREE_SPACE.set(None);
+        }
+
+        /// The `--max-zoom auto` sample runs before the conversion decides
+        /// anything else: under rolling staging it too reads in windows and
+        /// frees each one, through the convert and the tiles entry points.
+        #[test]
+        fn auto_zoom_sample_rolls_too() {
+            use crate::overview::read::{ROLLING_PEAK_SPILL, ROLLING_TEST, ROLLING_WINDOWS_READ};
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = ROLLING_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let geoms = synthetic_geometries();
+            let n = geoms.len();
+            let parts: Vec<Vec<u8>> = [0..3, 3..6, 6..n]
+                .map(|r| partition_bytes(&geoms, r, Some(2)))
+                .to_vec();
+            let source = |tag: &str| {
+                let names: Vec<String> = (0..3).map(|i| format!("{tag}-{i}.parquet")).collect();
+                let objects = names.iter().map(String::as_str).zip(parts.clone());
+                crate::input::test_memory_multi_source(objects.collect()).0
+            };
+            let opts = ConvertOptions {
+                auto_max_zoom: true,
+                remote_staging: RemoteStaging::Rolling,
+                ..multi_test_options()
+            };
+            type Sample = fn(&crate::input_set::ConvertSource, &ConvertOptions);
+            let entries: [(&str, Sample); 2] = [
+                ("convert", |s, o| {
+                    let diagnostics = crate::diagnostics::Diagnostics::silent();
+                    super::super::normalize_convert_options(s, o, None, &diagnostics).unwrap();
+                }),
+                ("tiles", |s, o| {
+                    let options = std::borrow::Cow::Borrowed(o);
+                    crate::overview::tiles::resolve_on_source(s, None, options).unwrap();
+                }),
+            ];
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(Some(1));
+            for (tag, sample) in entries {
+                ROLLING_PEAK_SPILL.store(0, Relaxed);
+                ROLLING_WINDOWS_READ.store(0, Relaxed);
+                let src = source(tag);
+                sample(&src, &opts);
+                assert!(ROLLING_WINDOWS_READ.load(Relaxed) >= 3, "{tag}");
+                assert!(ROLLING_PEAK_SPILL.load(Relaxed) > 0, "{tag}");
+                assert!(src.parts().iter().all(|p| p.spill_bytes() == 0), "{tag}");
+            }
+            crate::overview::convert::TEST_ROLLING_WINDOW.set(None);
         }
 
         /// #262 end-to-end guard: a full conversion from an `http://` input must
