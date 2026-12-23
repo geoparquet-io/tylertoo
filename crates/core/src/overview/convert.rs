@@ -3654,6 +3654,28 @@ pub(crate) fn convert_to_overviews_strategy(
     convert_to_overviews_source_strategy(&source, output_path.as_ref(), options, strategy)
 }
 
+/// Why the requested line coalescing will not run, or `None` when it will or
+/// was not asked for.
+fn coalescing_inert(options: &ConvertOptions) -> Option<&'static str> {
+    // Q3 / #364: coalescing replaces source lines with merged chains and
+    // re-derives their features, so a chain has no entry zoom to inherit and
+    // the coalescer's own gate would re-drop the lines a ladder promoted.
+    // Partitioning cannot represent a merged chain at all (§2.3).
+    match options.mode {
+        _ if !options.coalesce_lines => None,
+        Mode::Partitioning => Some(
+            "line coalescing is inert in partitioning mode (feature-once / \
+             geometry-verbatim contract); converting without it",
+        ),
+        _ if options.entry_zoom.is_some() => Some(
+            "line coalescing is inert with an entry-zoom ladder (a merged chain \
+             has no entry zoom to inherit, and coalescing would re-gate the \
+             lines the ladder promoted); converting without it",
+        ),
+        _ => None,
+    }
+}
+
 /// Adjustments both pipelines make before converting, or `None` to use the
 /// options as given.
 ///
@@ -3662,23 +3684,7 @@ pub(crate) fn convert_to_overviews_strategy(
 /// and direct library users included, where the untouched defaults delete the
 /// features a ladder has just promoted.
 pub(crate) fn adjusted_for_ladder_and_mode(options: &ConvertOptions) -> Option<ConvertOptions> {
-    // Q3 / #364: coalescing replaces source lines with merged chains and
-    // re-derives their features, so a chain has no entry zoom to inherit and
-    // the coalescer's own gate would re-drop the lines a ladder promoted.
-    // Partitioning cannot represent a merged chain at all (§2.3).
-    let coalescing_off = options.coalesce_lines
-        && match options.mode {
-            Mode::Partitioning => Some(
-                "line coalescing is inert in partitioning mode (feature-once / \
-                 geometry-verbatim contract); converting without it",
-            ),
-            _ if options.entry_zoom.is_some() => Some(
-                "line coalescing is inert with an entry-zoom ladder (a merged chain \
-                 has no entry zoom to inherit, and coalescing would re-gate the \
-                 lines the ladder promoted); converting without it",
-            ),
-            _ => None,
-        }
+    let coalescing_off = coalescing_inert(options)
         .inspect(|why| log::info!("{why}"))
         .is_some();
 
@@ -7213,14 +7219,90 @@ pub(super) fn validate_coalesce_schema(
 /// counts under clustering, `coalesced_count` under line coalescing. The
 /// property selection picks input columns, so it does not decide these.
 pub(crate) fn writes_property(options: &ConvertOptions, name: &str) -> bool {
-    let category_count = || {
-        options.cluster_categories.as_deref().is_some_and(|column| {
-            name.strip_prefix(column)
-                .is_some_and(|rest| rest.starts_with(':'))
-        })
-    };
-    (options.cluster && (name == POINT_COUNT_COLUMN || category_count()))
+    (options.cluster && name == POINT_COUNT_COLUMN)
+        || writes_category_count(options, name)
         || (options.coalesce_lines && name == COALESCED_COUNT_COLUMN)
+}
+
+/// Whether `name` is a `COL:value` count column of `--cluster-categories
+/// COL` (#827). Which values exist is known only from the data.
+pub(crate) fn writes_category_count(options: &ConvertOptions, name: &str) -> bool {
+    options.cluster
+        && options
+            .cluster_categories
+            .as_deref()
+            .is_some_and(|column| is_category_count(column, name))
+}
+
+/// Whether `name` is spelled `COL:value` for `column`.
+pub(crate) fn is_category_count(column: &str, name: &str) -> bool {
+    name.strip_prefix(column)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The columns and renames of the overview that converting `source` under
+/// `options` will write, from its footer alone, with the options as the
+/// convert ends up using them (#949). The steps are the convert's own, in its
+/// order: selection, coalescing, reserved-name renames, appended columns.
+///
+/// The `--cluster-categories` counts are missing, as their labels come from
+/// the data ([`writes_category_count`]). `None` when the input has no
+/// geometry column, which the convert reports itself.
+pub(crate) fn predicted_overview(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<Option<(crate::resolved_schema::ResolvedSchema, ConvertOptions)>, ConvertError> {
+    let file_schema = source.file_schema()?;
+    let resolved = source.resolved_schema()?;
+    let Some(geom_idx) = resolved.geometry_index() else {
+        return Ok(None);
+    };
+    let input_schema = if options.properties.is_identity() {
+        file_schema
+    } else {
+        let knobs = knob_columns(options, &file_schema);
+        let keep = options
+            .properties
+            .resolve(&file_schema, geom_idx, &knobs, &mut |_| {})?;
+        Arc::new(file_schema.project(&keep)?)
+    };
+    let mut options = options.clone();
+    options.coalesce_lines &= coalescing_inert(&options).is_none();
+    let input = resolved.transformed(input_schema, &[]);
+    let (schema, renames) = resolve_reserved_column_collisions(
+        &input,
+        &mut options,
+        &crate::diagnostics::Diagnostics::silent(),
+    );
+    let renamed = input.transformed(schema, &renames);
+    let Some(geom_idx) = renamed.geometry_index() else {
+        return Ok(None);
+    };
+    let geom_field = Arc::new(renamed.schema().field(geom_idx).clone());
+    let (_, _, out) = level_schemas(&renamed, geom_field, &options, None);
+    Ok(Some((input.transformed(Arc::new(out), &renames), options)))
+}
+
+/// The three writer schemas: `source` (base), `cluster` (+ `point_count` when
+/// clustering, Q4), and `out` (+ `coalesced_count` when coalescing, Q3).
+pub(super) fn level_schemas(
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+    geom_out_field: Arc<Field>,
+    options: &ConvertOptions,
+    categories: Option<&ClusterCategories>,
+) -> (Schema, Schema, Schema) {
+    let source_schema = build_source_schema(descriptor, geom_out_field);
+    let cluster_schema = if options.cluster {
+        append_point_count_field(&source_schema, categories)
+    } else {
+        source_schema.clone()
+    };
+    let out_schema = if options.coalesce_lines {
+        append_coalesced_count_field(&cluster_schema)
+    } else {
+        cluster_schema.clone()
+    };
+    (source_schema, cluster_schema, out_schema)
 }
 
 fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
@@ -7918,24 +8000,7 @@ pub(super) fn build_generalization(
         },
         // Recorded only when clustering was applied; a non-clustered run emits
         // a byte-identical footer to before this feature existed.
-        clustering: if options.cluster {
-            Some(ClusteringProvenance {
-                enabled: true,
-                point_count_column: POINT_COUNT_COLUMN.to_string(),
-                accumulated: options
-                    .accumulate
-                    .iter()
-                    .map(|s| AccumulatedColumn {
-                        column: s.column.clone(),
-                        op: s.op.as_str().to_string(),
-                    })
-                    .collect(),
-                // Known only after pass 1; `create_level_writer` fills it in.
-                categories: None,
-            })
-        } else {
-            None
-        },
+        clustering: clustering_provenance(options),
         // #359: record which source columns were moved aside for a reserved
         // overview column, so the export can publish them under the name the
         // caller's data actually had. Absent when nothing collided, keeping
@@ -7954,6 +8019,24 @@ pub(super) fn build_generalization(
         // actually truncated the level plan (see `Generalization::zoom_ceiling`).
         zoom_ceiling: None,
     }
+}
+
+/// The footer's clustering block; `None` when clustering is off.
+pub(crate) fn clustering_provenance(options: &ConvertOptions) -> Option<ClusteringProvenance> {
+    options.cluster.then(|| ClusteringProvenance {
+        enabled: true,
+        point_count_column: POINT_COUNT_COLUMN.to_string(),
+        accumulated: options
+            .accumulate
+            .iter()
+            .map(|s| AccumulatedColumn {
+                column: s.column.clone(),
+                op: s.op.as_str().to_string(),
+            })
+            .collect(),
+        // Known only after pass 1; `create_level_writer` fills it in.
+        categories: None,
+    })
 }
 
 /// Whether any chain table joined two or more segments (#379 / #541 review).

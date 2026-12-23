@@ -297,22 +297,13 @@ impl PublishedNames {
     /// Resolve publication names for `schema` from a file's `renamed_columns`
     /// provenance (output name → source name; see [`Generalization`]), with
     /// `suppressed` the schema columns the export withholds (#379).
-    #[cfg(test)]
     pub(super) fn from_renames(
         renames: &BTreeMap<String, String>,
         schema: &Schema,
         suppressed: HashSet<String>,
     ) -> Self {
-        let restored = crate::resolved_schema::publication_names(schema, renames, &suppressed);
-        for (renamed, source) in &restored {
-            log::info!(target: LOG_TARGET,
-                "[export] publishing overview column {renamed:?} under its \
-                 source name {source:?} (it was renamed on convert to clear \
-                 the reserved overview column, #288/#359)"
-            );
-        }
         Self {
-            restored,
+            restored: crate::resolved_schema::publication_names(schema, renames, &suppressed),
             suppressed,
             covering: None,
             geometry: None,
@@ -461,10 +452,6 @@ impl PublishedNames {
                     .find(|n| self.is_suppressed(n) && self.publish(n) == name)
                     .cloned();
                 if let Some(schema_name) = withheld {
-                    log::info!(target: LOG_TARGET,
-                        "[export] exporting {schema_name:?} after all: it was withheld \
-                         (#379) but --include-property names it"
-                    );
                     self.suppressed.remove(&schema_name);
                 }
             }
@@ -514,19 +501,6 @@ impl PublishedNames {
                 }
             }
         }
-        // Every column the selection can address, exportable or not (#434):
-        // excluding a binary column the export would otherwise drop with a
-        // warning is a real choice, not a no-op, and silences that warning.
-        let candidates: Vec<(usize, String)> = candidate_columns(schema, geom_idx, &self)
-            .map(|(i, f)| (i, self.publish(f.name()).to_string()))
-            .collect();
-        for name in &selection.exclude {
-            if !candidates.iter().any(|(_, n)| n == name) {
-                log::warn!(target: LOG_TARGET,
-                    "[export] excluded property {name:?} is not exported by this file anyway"
-                );
-            }
-        }
         if let FeatureOrder::Column { name, .. } = feature_order {
             if published.contains(&name.as_str()) && !selection.keeps(name) {
                 return Err(ExportError::PropertyRequiredByKnob {
@@ -535,33 +509,14 @@ impl PublishedNames {
                 });
             }
         }
-        let mut dropped = 0usize;
-        for (idx, name) in &candidates {
-            if !selection.keeps(name) {
-                self.suppressed.insert(schema.field(*idx).name().clone());
-                if exportable.iter().any(|(i, _)| i == idx) {
-                    dropped += 1;
-                }
-            }
-        }
-        let kept: Vec<&str> = published
-            .iter()
-            .copied()
-            .filter(|n| selection.keeps(n))
+        // Every column the selection can address, exportable or not (#434):
+        // excluding a binary column the export would otherwise drop with a
+        // warning is a real choice, not a no-op, and silences that warning.
+        let dropped: Vec<String> = candidate_columns(schema, geom_idx, &self)
+            .filter(|(_, f)| !selection.keeps(self.publish(f.name())))
+            .map(|(_, f)| f.name().clone())
             .collect();
-        log::info!(target: LOG_TARGET,
-            "[export] property selection: keeping {} of {} ({}), dropping {dropped}",
-            kept.len(),
-            published.len(),
-            if kept.is_empty() {
-                "none — geometry only".to_string()
-            } else {
-                kept.iter()
-                    .map(|n| format!("{n:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        );
+        self.suppressed.extend(dropped);
         Ok(self)
     }
 
@@ -569,12 +524,14 @@ impl PublishedNames {
     /// takes them) as text (#942). Every name must be a property this
     /// export publishes; a column that already reaches the tile as text
     /// (strings, temporals, JSON-encoded nested values) is accepted and
-    /// unchanged.
+    /// unchanged. A name that only `selection` withholds is reported as
+    /// excluded, not as unknown (#949).
     pub(super) fn with_string_properties(
         mut self,
         schema: &Schema,
         geom_idx: usize,
         names: &[String],
+        selection: &PropertySelection,
     ) -> Result<Self, ExportError> {
         if names.is_empty() {
             return Ok(self);
@@ -582,6 +539,15 @@ impl PublishedNames {
         let exported = property_columns(schema, geom_idx, &self);
         for name in names {
             let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) else {
+                let withheld = |f: &Arc<arrow_schema::Field>| {
+                    self.is_suppressed(f.name()) && self.publish(f.name()) == name
+                };
+                if !selection.keeps(name) && schema.fields().iter().any(withheld) {
+                    return Err(ExportError::PropertyRequiredByKnob {
+                        name: name.clone(),
+                        knob: "--string-property".to_string(),
+                    });
+                }
                 return Err(ExportError::UnknownStringProperty {
                     name: name.clone(),
                     available: exported
@@ -632,6 +598,59 @@ impl PublishedNames {
             .get(schema_name)
             .map_or(schema_name, String::as_str)
     }
+}
+
+/// Log, once per export, the names restored and what `selection` (#386) did to
+/// the columns `before` publishes. Apart from the [`PublishedNames`] steps,
+/// which also run on an overview that is not written yet ([`check_columns`]).
+pub(super) fn log_published_names(
+    schema: &Schema,
+    geom_idx: usize,
+    (before, after): (&PublishedNames, &PublishedNames),
+    selection: &PropertySelection,
+) {
+    for (renamed, source) in &before.restored {
+        log::info!(target: LOG_TARGET,
+            "[export] publishing overview column {renamed:?} under its \
+             source name {source:?} (it was renamed on convert to clear \
+             the reserved overview column, #288/#359)"
+        );
+    }
+    if selection.is_identity() {
+        return;
+    }
+    for name in before.suppressed.difference(&after.suppressed) {
+        log::info!(target: LOG_TARGET,
+            "[export] exporting {name:?} after all: it was withheld \
+             (#379) but --include-property names it"
+        );
+    }
+    let candidates: Vec<&str> = candidate_columns(schema, geom_idx, before)
+        .map(|(_, f)| before.publish(f.name()))
+        .collect();
+    for name in &selection.exclude {
+        if !candidates.contains(&name.as_str()) {
+            log::warn!(target: LOG_TARGET,
+                "[export] excluded property {name:?} is not exported by this file anyway"
+            );
+        }
+    }
+    let kept: Vec<String> = property_columns(schema, geom_idx, after)
+        .into_iter()
+        .map(|(_, n)| format!("{n:?}"))
+        .collect();
+    let restored = before.suppressed.difference(&after.suppressed).count();
+    let total = property_columns(schema, geom_idx, before).len() + restored;
+    log::info!(target: LOG_TARGET,
+        "[export] property selection: keeping {} of {total} ({}), dropping {}",
+        kept.len(),
+        if kept.is_empty() {
+            "none — geometry only".to_string()
+        } else {
+            kept.join(", ")
+        },
+        total - kept.len(),
+    );
 }
 
 /// The `(index, published name)` of every exportable property column:

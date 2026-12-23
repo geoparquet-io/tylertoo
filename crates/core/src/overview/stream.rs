@@ -47,9 +47,8 @@ use super::coalesce::{
 };
 use super::config::ValidatedConfig;
 use super::convert::{
-    append_coalesced_count_field, append_point_count_field, apply_cluster_columns,
-    apply_coalesced_count, build_generalization, build_geometry_column, build_level_batch,
-    build_source_schema, class_ranking_provenance, cluster_category_column, coalesce_effective,
+    apply_cluster_columns, apply_coalesced_count, build_generalization, build_geometry_column,
+    build_level_batch, class_ranking_provenance, cluster_category_column, coalesce_effective,
     coalesce_table_merged, coalesced_count_column, count_vertices, extract_class_ranks,
     extract_numeric_values, extract_sort_keys, fill_level_bytes, mixed_geometry_field,
     overture_road_ranking, record_coalesce_merged, record_level_outcome, resolve_pass_read_workers,
@@ -1100,18 +1099,7 @@ pub(super) fn build_level_schemas(
         geom_name,
         super::convert::geometry_field_metadata(input_schema, geom_idx, crs),
     );
-    let source_schema = build_source_schema(descriptor, geom_out_field);
-    let cluster_schema = if options.cluster {
-        append_point_count_field(&source_schema, categories)
-    } else {
-        source_schema.clone()
-    };
-    let out_schema = if options.coalesce_lines {
-        append_coalesced_count_field(&cluster_schema)
-    } else {
-        cluster_schema.clone()
-    };
-    (source_schema, cluster_schema, out_schema)
+    super::convert::level_schemas(descriptor, geom_out_field, options, categories)
 }
 
 /// Build the writer options both convert paths use: the shared knobs plus the

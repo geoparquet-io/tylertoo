@@ -11001,11 +11001,20 @@ fn feature_id_conflicts_with_feature_order_on_the_same_column() {
     .unwrap_err();
     assert!(matches!(
         err,
-        ExportError::FeatureIdColumn {
+        ExportError::Config(ConfigError::FeatureIdColumn {
             column,
             reason: FeatureIdColumnProblem::ConflictsWithFeatureOrder,
-        } if column == "id"
+        }) if column == "id"
     ));
+    let err = export_with_feature_id(
+        tmp.path(),
+        ExportOptions {
+            feature_id: Some("id".to_string()),
+            ..ExportOptions::default().with_string_properties(vec!["id".into()])
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--string-property"), "{err}");
 }
 
 /// An unknown column and a non-integer column (the fixture's string
@@ -11871,7 +11880,12 @@ fn string_property_writes_wide_integers_as_exact_text() {
     )
     .unwrap();
     let published = PublishedNames::identity()
-        .with_string_properties(&schema, 3, &["geoid".to_string(), "cell".to_string()])
+        .with_string_properties(
+            &schema,
+            3,
+            &["geoid".to_string(), "cell".to_string()],
+            &PropertySelection::default(),
+        )
         .unwrap();
     let mut attrs = AttrColumns::new(&schema, 3, &published, None)
         .extract(&batch)
@@ -11915,7 +11929,12 @@ fn string_property_rejects_unknown_column() {
         Field::new("geometry", DataType::Binary, true),
     ]);
     let err = PublishedNames::identity()
-        .with_string_properties(&schema, 1, &["goeid".to_string()])
+        .with_string_properties(
+            &schema,
+            1,
+            &["goeid".to_string()],
+            &PropertySelection::default(),
+        )
         .unwrap_err();
     assert!(
         matches!(&err, ExportError::UnknownStringProperty { name, .. } if name == "goeid"),
@@ -11987,7 +12006,12 @@ fn wide_integer_columns_are_recorded_where_javascript_rounds_them() {
     )
     .unwrap();
     let published = PublishedNames::identity()
-        .with_string_properties(&schema, 12, &["as_text".to_string()])
+        .with_string_properties(
+            &schema,
+            12,
+            &["as_text".to_string()],
+            &PropertySelection::default(),
+        )
         .unwrap();
     AttrColumns::new(&schema, 12, &published, None)
         .extract(&batch)

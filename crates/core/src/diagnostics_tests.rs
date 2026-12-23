@@ -615,3 +615,20 @@ fn wide_integer_property_names_the_flag_and_is_a_user_warning() {
     assert!(message.contains("2^53"), "{message}");
     assert!(message.contains("--string-property geoid"), "{message}");
 }
+
+/// #949: a `--feature-order` column a layer lacks is advice the caller is
+/// owed, naming the layer and what it could sort by.
+#[test]
+fn absent_feature_order_column_is_a_user_warning() {
+    let event = Diagnostic::FeatureOrderColumnAbsent {
+        count: 1,
+        name: "rnak".into(),
+        layer: "roads".into(),
+        available: vec!["id".into(), "rank".into()],
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    for part in ["--feature-order", "\"rnak\"", "\"roads\"", "id, rank"] {
+        assert!(message.contains(part), "{message}");
+    }
+}

@@ -20,7 +20,11 @@ Args:
     tile_size_limit: See `export_pmtiles()`. `"auto"` is no limit
         with `verbatim`.
     simple_clip_fastpath: See `export_pmtiles()`.
-    feature_order: See `export_pmtiles()`.
+    feature_order: See `export_pmtiles()`. If your tiles would lack
+        the property, `convert()` raises `ValueError` before
+        conversion, except it checks `COL:value` counts from
+        `cluster_categories` after conversion because their labels
+        come from the data.
     spill_dir: Scratch directory for the intermediate overview and
         the export's spill (the CLI's `--spill-dir`). Without this,
         the intermediate goes to `$TMPDIR`, then the output's

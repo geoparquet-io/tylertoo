@@ -78,6 +78,14 @@ def _write_source(path: Path, slivers: bool = False) -> Path:
     return path
 
 
+def _with_bad_ids(path: Path) -> Path:
+    """Add a `bad` column no feature id can come from: only the export, which
+    reads its values, can tell."""
+    table = pq.read_table(path)
+    pq.write_table(table.append_column("bad", pa.array([-1] * len(table))), path)
+    return path
+
+
 def _take_spilled(losses: Any, spill_path: Path) -> list[dict[str, Any]]:
     """Read and delete a spilled loss report the caller now owns."""
     assert losses["count"] == ROWS - 1
@@ -135,15 +143,15 @@ def test_export_losses_spill_as_caller_owned_jsonl(tmp_path, spill):
 def test_failed_conversion_leaves_no_spilled_files(tmp_path, spill):
     """Export fails after convert recorded thousands of losses; nothing leaks."""
     spill_path, spill_dir = spill
-    source = _write_source(tmp_path / "losses.parquet")
-    with pytest.raises(RuntimeError, match="feature"):
+    source = _with_bad_ids(_write_source(tmp_path / "losses.parquet"))
+    with pytest.raises(ValueError, match="--feature-id"):
         tylertoo.convert(
             str(source),
             str(tmp_path / "failed.pmtiles"),
             min_zoom=0,
             max_zoom=0,
             filter="id = 0",
-            feature_id="geometry",
+            feature_id="bad",
             spill_dir=spill_dir,
         )
     assert list(spill_path.iterdir()) == []
@@ -294,17 +302,17 @@ def test_a_shed_valve_prediction_warns_from_every_export(
 def test_a_failed_run_still_warns_about_unsorted_input(tmp_path):
     """#768: the warning is raised when pass 1 finds it, so a run that then
     fails still tells its caller to sort the input."""
-    source = _write_unsorted(tmp_path / "unsorted.parquet")
+    source = _with_bad_ids(_write_unsorted(tmp_path / "unsorted.parquet"))
     with (
         pytest.warns(UserWarning, match="not sorted by location"),
-        pytest.raises(RuntimeError, match="feature"),
+        pytest.raises(ValueError, match="--feature-id"),
     ):
         tylertoo.convert(
             str(source),
             str(tmp_path / "failed.pmtiles"),
             min_zoom=0,
             max_zoom=4,
-            feature_id="geometry",
+            feature_id="bad",
         )
 
 

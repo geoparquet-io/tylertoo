@@ -606,6 +606,29 @@ bounds (bbox fast path skips the clip when fully inside), MVT-encode
 `StreamingPmtilesWriter`. No global external sort, no per-tile budget retry
 loop.
 
+**Before conversion, `tiles` checks export column names (#949).**
+When you set `--feature-id`, `--string-property`, or `--feature-order`, you name
+columns in the overview file that `tiles` has not yet written.
+`export::check_columns` applies the export's resolution steps to the schema
+that `predicted_overview` derives from the input footer using the convert's
+steps. This keeps conversion and export in agreement on renames and selections.
+The check accepts every name that export would accept;
+`check_columns_tests.rs` verifies this against real overviews. Because only
+the data can determine the ID values, the labels behind `COL:value` columns,
+and whether any line merged, export checks these during the run. If no lines
+merge, export omits `coalesced_count`, leaving the name available for an input
+column, so the check considers both outcomes. `tiles` runs the check before
+conversion, including for layers split by `--layer-column` and alongside cell
+bands. `pyramid` checks every GeoParquet band before tiling the first one. If
+your tiles would lack the `--feature-order` column, `tiles` rejects the name.
+If the column is unavailable to `export-pmtiles` or a `pyramid` band, export
+keeps input order and warns with `Diagnostic::FeatureOrderColumnAbsent`.
+After conversion, when the `COL:value` labels are known, `tiles` uses
+`export::check_category_order` to reject a `--feature-order` label that the
+data lacks; sharded jobs apply the same check to labels replayed from the
+convert plan. A `--layer-column` layer has its own labels, so `tiles` warns
+instead.
+
 **The pre-export scan reads the bbox covering (#730).** Before any tiles,
 `scan_all_levels` counts each level's members per tile. Partition planning,
 wave-read bboxes and shard restriction (#498) all come from those counts.

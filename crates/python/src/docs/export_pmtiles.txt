@@ -18,8 +18,10 @@ Args:
         `False` gives byte-stable output.
     partition_wave: [Partitions in memory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory)
         at once, or `0` to size from CPUs and RAM.
-    feature_order: Paint order within a tile: `"input"`, or a
-        property name with an optional `:asc` or `:desc`.
+    feature_order: Use `"input"` to keep input order in each tile, or
+        a property name with an optional `:asc` or `:desc` to sort by
+        that property. If your overview lacks the property,
+        `export_pmtiles()` keeps input order and warns.
     min_zoom: Coarsest zoom to declare when the coarsest levels are
         empty.
     include_properties: Keep only these properties in the tiles.

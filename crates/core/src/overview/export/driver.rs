@@ -1,4 +1,10 @@
 use super::*;
+use crate::overview::coalesce::COALESCED_COUNT_COLUMN;
+use crate::overview::convert::{
+    clustering_provenance, is_category_count, predicted_overview, writes_category_count,
+    ConvertError, ConvertOptions,
+};
+use crate::overview::level::ClusteringProvenance;
 
 /// Split the level plans into consecutive groups that export concurrently
 /// (#647).
@@ -419,16 +425,24 @@ pub(super) fn resolve_export_columns(
             by_name
         );
     }
-    let mut published = PublishedNames::from_reader(reader).with_selection(
-        reader.schema(),
+    let schema = reader.schema();
+    let clustering = reader
+        .meta()
+        .generalization
+        .as_ref()
+        .and_then(|g| g.clustering.as_ref());
+    let names = PublishedNames::from_reader(reader);
+    let selected = names.clone().with_selection(
+        schema,
         geom_idx,
         &options.properties,
         &options.feature_order,
     )?;
+    log_published_names(schema, geom_idx, (&names, &selected), &options.properties);
     // #434: said once per column, here, where the schema is resolved once
     // per export -- never from the per-batch extraction, which would repeat
     // it for every row group of every level.
-    let skipped = skipped_property_columns(reader.schema(), geom_idx, &published);
+    let skipped = skipped_property_columns(schema, geom_idx, &selected);
     for col in &skipped {
         log::warn!(target: LOG_TARGET,
             "[export] not exporting property {:?}: its type {} has no MVT encoding \
@@ -439,17 +453,8 @@ pub(super) fn resolve_export_columns(
             col.data_type
         );
     }
-    let feature_id = resolve_feature_id(
-        reader.schema(),
-        geom_idx,
-        reader.meta(),
-        options,
-        &mut published,
-    )?;
-    // #942: after the feature id, which moves its column out of the
-    // properties, so naming it here reads as the unknown property it is.
-    let mut published =
-        published.with_string_properties(reader.schema(), geom_idx, &options.string_properties)?;
+    let (mut published, feature_id) =
+        resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);
     if let Some(fid) = &feature_id {
         validate_feature_id_column((reader, band), fid, level_zooms)?;
@@ -459,6 +464,162 @@ pub(super) fn resolve_export_columns(
         feature_id,
         skipped,
     })
+}
+
+/// The `--feature-id` and `--string-property` columns, resolved on the
+/// `selected` names. The id first: it moves its column out of the properties.
+fn resolve_moved_columns(
+    mut selected: PublishedNames,
+    (schema, geom_idx): (&Schema, usize),
+    clustering: Option<&ClusteringProvenance>,
+    options: &ExportOptions,
+) -> Result<(PublishedNames, Option<ResolvedFeatureId>), ExportError> {
+    let feature_id = resolve_feature_id(schema, geom_idx, clustering, options, &mut selected)?;
+    let published = selected.with_string_properties(
+        schema,
+        geom_idx,
+        &options.string_properties,
+        &options.properties,
+    )?;
+    Ok((published, feature_id))
+}
+
+/// What a run does about a `--feature-order` column its tiles do not carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbsentOrder {
+    /// `tiles`: one input, so the name is a typo.
+    Refuse,
+    /// `pyramid`, whose bands have columns of their own, and the layers of
+    /// `--layer-column`, whose category labels are their own: the export warns.
+    Warn,
+}
+
+/// Whether an export under `options` can take its columns from the overview
+/// that converting `source` under `convert` will write (#949): the rules of
+/// [`resolve_export_columns`], on the schema
+/// [`predicted_overview`](crate::overview::convert::predicted_overview) reads
+/// off the input's footer, so a mistyped name fails before the convert.
+///
+/// It must accept every name the export would. What only the data settles is
+/// let through, for the export to judge: an id's values, the labels behind
+/// `--cluster-categories` columns, and whether any line merged, which decides
+/// who publishes the name `coalesced_count`.
+///
+/// The outer error is the convert's own, for an input it cannot take.
+pub(crate) fn check_columns(
+    source: &crate::input_set::ConvertSource,
+    convert: &ConvertOptions,
+    options: &ExportOptions,
+    absent_order: AbsentOrder,
+) -> Result<Result<(), ExportError>, ConvertError> {
+    let orders =
+        absent_order == AbsentOrder::Refuse && options.feature_order != FeatureOrder::Input;
+    if options.feature_id.is_none()
+        && options.string_properties.is_empty()
+        && options.properties.is_identity()
+        && !orders
+    {
+        return Ok(Ok(()));
+    }
+    let Some((overview, convert)) = predicted_overview(source, convert)? else {
+        return Ok(Ok(()));
+    };
+    let (schema, Some(geom_idx)) = (overview.schema(), overview.geometry_index()) else {
+        return Ok(Ok(()));
+    };
+    let options = without_category_counts(options, &convert);
+    let clustering = clustering_provenance(&convert);
+    let resolve = |suppressed: HashSet<String>| {
+        let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
+        names.geometry = overview.geometry_name().map(str::to_owned);
+        let selected = names.with_selection(
+            schema,
+            geom_idx,
+            &options.properties,
+            &options.feature_order,
+        )?;
+        let (published, _) =
+            resolve_moved_columns(selected, (schema, geom_idx), clustering.as_ref(), &options)?;
+        match &options.feature_order {
+            FeatureOrder::Column { name, .. }
+                if orders && order_column_is_absent(schema, &published, &options.feature_order) =>
+            {
+                Err(ExportError::FeatureOrderColumn {
+                    name: name.clone(),
+                    available: published_property_names(schema, &published)
+                        .iter()
+                        .map(|n| format!("{n:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                })
+            }
+            _ => Ok(()),
+        }
+    };
+    // The export withholds the counter when no line merged (#379), which
+    // frees its name for an input column that was moved aside from it.
+    let counted = resolve(HashSet::new());
+    if counted.is_err() && convert.coalesce_lines {
+        let withheld = HashSet::from([COALESCED_COUNT_COLUMN.to_string()]);
+        return Ok(resolve(withheld).or(counted));
+    }
+    Ok(counted)
+}
+
+/// Refuse a `--feature-order` by a `COL:value` count column the written
+/// `overview` does not have: the one name [`check_columns`] lets through that
+/// can still be a typo. The labels come from the whole input, and a sharded
+/// fleet replays them from its plan, so every job agrees.
+pub(crate) fn check_category_order(
+    overview: &Path,
+    order: &FeatureOrder,
+) -> Result<(), ExportError> {
+    let FeatureOrder::Column { name, .. } = order else {
+        return Ok(());
+    };
+    let reader = OverviewReader::open(overview)?;
+    let Some(categories) = reader
+        .meta()
+        .generalization
+        .as_ref()
+        .and_then(|g| g.clustering.as_ref())
+        .and_then(|c| c.categories.as_ref())
+        .filter(|c| is_category_count(&c.column, name))
+    else {
+        return Ok(());
+    };
+    let columns: Vec<String> = categories
+        .values
+        .iter()
+        .map(|value| categories.count_column(value))
+        .collect();
+    if columns.contains(name) {
+        return Ok(());
+    }
+    Err(ExportError::FeatureOrderColumn {
+        name: name.clone(),
+        available: columns
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    })
+}
+
+/// `options` without the `--cluster-categories` count columns it names:
+/// their labels are values of the data.
+fn without_category_counts(options: &ExportOptions, convert: &ConvertOptions) -> ExportOptions {
+    let count = |name: &str| writes_category_count(convert, name);
+    let mut options = options.clone();
+    options.feature_id = options.feature_id.filter(|name| !count(name));
+    options.string_properties.retain(|name| !count(name));
+    if let Some(include) = &mut options.properties.include {
+        include.retain(|name| !count(name));
+    }
+    if matches!(&options.feature_order, FeatureOrder::Column { name, .. } if count(name)) {
+        options.feature_order = FeatureOrder::Input;
+    }
+    options
 }
 
 /// What [`resolve_export_columns`] settled once per export.

@@ -757,9 +757,9 @@ class TestExportPmtilesIntegration:
             pm = Path(tmpdir) / "out.pmtiles"
             report = tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="s2_id")
             assert report["total_tiles"] > 0
-            with pytest.raises(RuntimeError, match='--feature-id column "nope"'):
+            with pytest.raises(ValueError, match='--feature-id column "nope"'):
                 tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="nope")
-            with pytest.raises(RuntimeError, match="cast a string or float id"):
+            with pytest.raises(ValueError, match="cast a string or float id"):
                 tylertoo.export_pmtiles(str(ovr), str(pm), feature_id="bf_source")
 
     def test_export_rejects_non_overview_input(self):
@@ -814,13 +814,57 @@ class TestFeatureOrder:
             with pytest.raises((ValueError, RuntimeError)):
                 tylertoo.export_pmtiles(str(BUILDINGS), str(out), feature_order=":asc")
 
-    @pytest.mark.parametrize("spec", ["input", "level", "level:asc", "level:desc"])
+    @pytest.mark.parametrize("spec", ["input", "s2_id", "s2_id:asc", "s2_id:desc"])
     def test_accepts_the_documented_spellings(self, spec):
         """Every spelling the docstring advertises must run to completion."""
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir) / "out.pmtiles"
             tylertoo.convert(str(BUILDINGS), str(out), max_zoom=1, feature_order=spec)
             assert out.stat().st_size > 0
+
+
+@needs_buildings
+class TestMistypedExportColumns:
+    """#949: the name is checked against the input, before the convert."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"feature_id": "s2id"},
+            {"string_properties": ["s2id"]},
+            {"feature_order": "s2id"},
+        ],
+    )
+    def test_convert_raises_value_error_and_writes_nothing(self, tmp_path, kwargs):
+        out = tmp_path / "out.pmtiles"
+        overview = tmp_path / "overview.parquet"
+        with pytest.raises(ValueError, match=r'"s2id".*"s2_id"'):
+            tylertoo.convert(
+                str(BUILDINGS),
+                str(out),
+                max_zoom=1,
+                keep_overview=str(overview),
+                **kwargs,
+            )
+        assert not out.exists()
+        assert not overview.exists(), "the convert ran first"
+
+    def test_export_warns_about_an_absent_order_column(self, tmp_path):
+        overview = tmp_path / "overview.parquet"
+        tylertoo.overview(str(BUILDINGS), str(overview), max_zoom=1)
+        with pytest.warns(UserWarning, match='--feature-order names "s2id"'):
+            tylertoo.export_pmtiles(
+                str(overview), str(tmp_path / "out.pmtiles"), feature_order="s2id"
+            )
+
+    def test_an_id_another_option_reads_is_a_config_error(self, tmp_path):
+        with pytest.raises(tylertoo.ConfigError, match="--string-property"):
+            tylertoo.convert(
+                "never-read.parquet",
+                str(tmp_path / "out.pmtiles"),
+                feature_id="s2_id",
+                string_properties=["s2_id"],
+            )
 
 
 OVERTURE_NAMES = FIXTURES_DIR / "properties" / "overture-names.parquet"

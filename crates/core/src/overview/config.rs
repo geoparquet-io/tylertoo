@@ -312,6 +312,16 @@ pub enum ConfigError {
         /// The excluded property.
         name: String,
     },
+    /// `--feature-id` moves its column out of the tile properties, and
+    /// another option reads the same column there (#443, #949).
+    #[error("--feature-id column {column:?} {reason}")]
+    #[non_exhaustive]
+    FeatureIdColumn {
+        /// The `--feature-id` column, as the caller named it.
+        column: String,
+        /// The option it conflicts with.
+        reason: super::export::FeatureIdColumnProblem,
+    },
     /// `--feature-id` names an accumulated column: a cluster's aggregated
     /// value identifies no single feature (#443).
     #[error(
