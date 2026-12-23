@@ -72,7 +72,7 @@ pub use parquet::file::writer::SerializedFileWriter;
 pub enum Error {
     /// One row expands past the memory bound by repeating values. A row that
     /// is large without repeating is read (#955).
-    #[error("one row of repeated values expands to {bytes} bytes, past the {limit_bytes}-byte limit for its stored size; drop or shorten the repeated values in its list columns")]
+    #[error("one row of repeated values expands to {bytes} bytes, past the {limit_bytes}-byte limit for its stored size; drop or shorten them")]
     DecodedRowTooLarge {
         /// Bytes the repeated values expand to.
         bytes: u64,
