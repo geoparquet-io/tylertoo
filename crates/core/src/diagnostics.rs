@@ -148,6 +148,16 @@ pub enum Diagnostic {
     /// and round (#942). `name` is the published name `--string-property` takes.
     #[non_exhaustive]
     WideIntegerProperty { count: usize, name: String },
+    /// `--feature-order` names a property `layer` does not carry, so its
+    /// features keep the input order (#361, #949).
+    #[non_exhaustive]
+    FeatureOrderColumnAbsent {
+        count: usize,
+        name: String,
+        layer: String,
+        /// The properties the layer does carry.
+        available: Vec<String>,
+    },
     #[non_exhaustive]
     CrsMetadata { count: usize, reason: CrsWarning },
     #[non_exhaustive]
@@ -335,6 +345,7 @@ macro_rules! event_count {
             | Self::TilesOverLimit { count, .. }
             | Self::PropertySkipped { count, .. }
             | Self::WideIntegerProperty { count, .. }
+            | Self::FeatureOrderColumnAbsent { count, .. }
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
             | Self::UnusableGeometry { count, .. }
@@ -379,6 +390,7 @@ impl Diagnostic {
                 | Self::UnsortedInput { .. }
                 | Self::ValveFloorsShed { .. }
                 | Self::WideIntegerProperty { .. }
+                | Self::FeatureOrderColumnAbsent { .. }
                 | Self::AssignMemoryUnderestimated { .. }
         )
     }
@@ -549,6 +561,7 @@ impl fmt::Display for Diagnostic {
             }
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
             Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read MVT numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
+            Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),

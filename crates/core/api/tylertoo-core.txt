@@ -298,6 +298,9 @@ pub tylertoo_core::ConfigError::EntryZoomConflict
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdAccumulated
 pub tylertoo_core::ConfigError::FeatureIdAccumulated::name: alloc::string::String
 pub tylertoo_core::ConfigError::FeatureIdAccumulated::op: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdColumn
+pub tylertoo_core::ConfigError::FeatureIdColumn::column: alloc::string::String
+pub tylertoo_core::ConfigError::FeatureIdColumn::reason: tylertoo_core::FeatureIdColumnProblem
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureIdColumnExcluded
 pub tylertoo_core::ConfigError::FeatureIdColumnExcluded::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConfigError::FeatureOrderColumnExcluded
@@ -666,6 +669,11 @@ pub tylertoo_core::Diagnostic::EncodeQuantized::count: usize
 pub tylertoo_core::Diagnostic::ExtentReduced::count: usize
 pub tylertoo_core::Diagnostic::ExtentReduced::min_extent: u32
 pub tylertoo_core::Diagnostic::ExtentReduced::zoom: u8
+#[non_exhaustive] pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::available: alloc::vec::Vec<alloc::string::String>
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::count: usize
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::layer: alloc::string::String
+pub tylertoo_core::Diagnostic::FeatureOrderColumnAbsent::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::FullResolutionFallback
 pub tylertoo_core::Diagnostic::FullResolutionFallback::count: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::InvalidAfterEncode
@@ -875,6 +883,9 @@ pub tylertoo_core::ExportError::DeclaredMinZoomTooFine::declared: u8
 #[non_exhaustive] pub tylertoo_core::ExportError::FeatureIdColumn
 pub tylertoo_core::ExportError::FeatureIdColumn::column: alloc::string::String
 pub tylertoo_core::ExportError::FeatureIdColumn::reason: tylertoo_core::FeatureIdColumnProblem
+#[non_exhaustive] pub tylertoo_core::ExportError::FeatureOrderColumn
+pub tylertoo_core::ExportError::FeatureOrderColumn::available: alloc::string::String
+pub tylertoo_core::ExportError::FeatureOrderColumn::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::InvalidFeatureId
 pub tylertoo_core::ExportError::InvalidFeatureId::column: alloc::string::String
 pub tylertoo_core::ExportError::InvalidFeatureId::level: usize
@@ -970,6 +981,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ExportError
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::Accumulated
 pub tylertoo_core::FeatureIdColumnProblem::Accumulated::op: alloc::string::String
 pub tylertoo_core::FeatureIdColumnProblem::ConflictsWithFeatureOrder
+pub tylertoo_core::FeatureIdColumnProblem::ConflictsWithStringProperty
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::NotFound
 pub tylertoo_core::FeatureIdColumnProblem::NotFound::available: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::FeatureIdColumnProblem::NotInteger
@@ -2103,6 +2115,7 @@ pub tylertoo_core::TilesError::Convert(tylertoo_core::ConvertError)
 pub tylertoo_core::TilesError::EmptyCoarseArchive(tylertoo_core::ExportError)
 pub tylertoo_core::TilesError::EmptyShardArchive(tylertoo_core::ExportError)
 pub tylertoo_core::TilesError::Export(tylertoo_core::ExportError)
+pub tylertoo_core::TilesError::ExportColumns(tylertoo_core::ExportError)
 #[non_exhaustive] pub tylertoo_core::TilesError::IntermediateCreate
 pub tylertoo_core::TilesError::IntermediateCreate::dir: std::path::PathBuf
 pub tylertoo_core::TilesError::IntermediateCreate::source: core::io::error::Error

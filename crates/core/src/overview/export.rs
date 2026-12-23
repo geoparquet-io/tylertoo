@@ -183,6 +183,7 @@ mod scan;
 mod store;
 mod valve;
 pub(crate) mod variable_depth;
+pub(crate) use self::driver::{check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
 pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
@@ -622,7 +623,7 @@ pub struct ExportOptions {
         value_name = "input|COLUMN[:asc|:desc]",
         default_value_t = ExportOptions::default().feature_order
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: `input` preserves source row order; `COLUMN[:asc|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. A `pyramid` band without that column keeps input order with a warning", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Feature order within each tile: `input` preserves source row order; `COLUMN[:asc|:desc]` sorts by a property. Most renderers paint in this order unless the style overrides it. `tiles` refuses a column its tiles would not have; `export-pmtiles`, and a `pyramid` band without it, keep input order with a warning", long_help = None))]
     pub feature_order: FeatureOrder,
     /// Minimum zoom the archive declares in its metadata, even when the
     /// overview file's coarsest levels are missing (#380).
@@ -939,6 +940,23 @@ impl ExportOptions {
 
     pub(crate) fn check(&self) -> Result<(), ConfigError> {
         super::config::check_run_resources(self.workers, self.memory_limit)?;
+        if let Some(column) = &self.feature_id {
+            let reason = match &self.feature_order {
+                FeatureOrder::Column { name, .. } if name == column => {
+                    Some(FeatureIdColumnProblem::ConflictsWithFeatureOrder)
+                }
+                _ if self.string_properties.contains(column) => {
+                    Some(FeatureIdColumnProblem::ConflictsWithStringProperty)
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Err(ConfigError::FeatureIdColumn {
+                    column: column.clone(),
+                    reason,
+                });
+            }
+        }
         for (option, zoom) in [
             ("--min-zoom / min_zoom", self.min_zoom),
             ("--zoom-ceiling / zoom_ceiling", self.zoom_ceiling),
@@ -1466,6 +1484,15 @@ pub enum ExportError {
     #[non_exhaustive]
     UnknownStringProperty { name: String, available: String },
 
+    /// `tiles --feature-order` names no property the tiles carry (#949).
+    /// `export-pmtiles` and `pyramid` keep the input order and warn.
+    #[error(
+        "--feature-order column {name:?} is not a property the tiles carry \
+         (available: {available})"
+    )]
+    #[non_exhaustive]
+    FeatureOrderColumn { name: String, available: String },
+
     /// `--include-property` names a column the file has but the export
     /// cannot encode (#434): a binary column, or another Arrow type with
     /// neither an MVT scalar nor a JSON rendering. Distinguished from
@@ -1500,9 +1527,8 @@ pub enum ExportError {
     PropertyRequiredByKnob { name: String, knob: String },
 
     /// `--feature-id` (#443) names a column that cannot supply MVT feature
-    /// ids at all: absent, not an integer type, also the `--feature-order`
-    /// column, or aggregated by `--accumulate-attribute`. Raised before any
-    /// row is read.
+    /// ids at all: absent, not an integer type, or aggregated by
+    /// `--accumulate-attribute`. Raised before any row is read.
     #[error("--feature-id column {column:?} {reason}")]
     #[non_exhaustive]
     FeatureIdColumn {
@@ -1620,6 +1646,9 @@ impl crate::error::Classify for ExportError {
             }
             ExportError::UnknownProperty { .. }
             | ExportError::UnknownStringProperty { .. }
+            | ExportError::FeatureOrderColumn { .. }
+            | ExportError::FeatureIdColumn { .. }
+            | ExportError::InvalidFeatureId { .. }
             | ExportError::UnsupportedProperty { .. }
             | ExportError::CoveringProperty { .. }
             | ExportError::PropertyRequiredByKnob { .. }
@@ -2220,7 +2249,17 @@ fn export_pmtiles_validated(
     // `--feature-order level` work on an input whose own `level` column was
     // renamed to clear the reserved one: the source name is restored on
     // export, so that is the key the tile carries and the key to sort on.
-    warn_if_order_column_is_absent(reader.schema(), &published, &options.feature_order);
+    // `tiles` refuses such a name before its convert ([`check_columns`]).
+    if let FeatureOrder::Column { name, .. } = &options.feature_order {
+        if order_column_is_absent(reader.schema(), &published, &options.feature_order) {
+            diagnostics.once(crate::diagnostics::Diagnostic::FeatureOrderColumnAbsent {
+                count: 1,
+                name: name.clone(),
+                layer: options.layer_name.clone(),
+                available: published_property_names(reader.schema(), &published),
+            });
+        }
+    }
     writer.set_fields(field_metadata(
         reader.schema(),
         reader.resolved_schema().geometry_index(),
@@ -2825,6 +2864,8 @@ fn export_member_bytes(
 mod encode_cost_tests;
 mod packed_props;
 
+#[cfg(test)]
+mod check_columns_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

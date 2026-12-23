@@ -421,6 +421,18 @@ pub(crate) struct CellRollup<'a> {
     pub categories: Option<&'a str>,
 }
 
+impl CellRollup<'_> {
+    /// Whether a cell table with these rollups holds a property `name`.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        name == CELL_COLUMN
+            || name == POINT_COUNT_COLUMN
+            || self.accumulate.iter().any(|spec| spec.column == name)
+            || self
+                .categories
+                .is_some_and(|column| super::convert::is_category_count(column, name))
+    }
+}
+
 /// Refuse rollups that would name two columns of a cell table (#332): a
 /// table writes one column per spec, named after its source, beside its
 /// own cell id, count, geometry and category columns.

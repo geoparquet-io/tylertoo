@@ -635,6 +635,17 @@ impl TilesOptions {
         }
         let mut features = self.clone();
         features.cell_bands = Vec::new();
+        // What the selection withholds from the feature zooms, the cells may
+        // still hold; the rest needs the input's columns (`convert_with_cells`).
+        drop_cell_only_columns(&mut features.export, self.cell_rollup(), |export| {
+            check_knob_columns(
+                &self.convert,
+                &export.feature_order,
+                None,
+                &export.string_properties,
+            )
+            .is_ok()
+        });
         let convert = &mut features.convert;
         if !convert.cluster {
             convert.accumulate = Vec::new();
@@ -648,6 +659,14 @@ impl TilesOptions {
                 .join(","),
         );
         Cow::Owned(features)
+    }
+
+    /// What each [`TilesOptions::cell_bands`] table rolls up.
+    fn cell_rollup(&self) -> super::cells::CellRollup<'_> {
+        super::cells::CellRollup {
+            accumulate: &self.convert.accumulate,
+            categories: self.convert.cluster_categories.as_deref(),
+        }
     }
 
     /// The rules [`TilesOptions::cell_bands`] add (#332): what a cell band
@@ -721,10 +740,7 @@ impl TilesOptions {
                          a plan into; give it --save-plan, or lower the shard plan's pivot",
             });
         }
-        super::cells::check_rollup_columns(super::cells::CellRollup {
-            accumulate: &self.convert.accumulate,
-            categories: self.convert.cluster_categories.as_deref(),
-        })?;
+        super::cells::check_rollup_columns(self.cell_rollup())?;
         if let Some(job) = &self.shard {
             if let Some(b) = self
                 .cell_bands
@@ -940,6 +956,10 @@ pub enum TilesError {
     /// The export half failed; prefixed like [`TilesError::Convert`].
     #[error("{prefix}{0}", prefix = failed_prefix(.0.kind(), "export failed: "))]
     Export(ExportError),
+    /// An export option names a column the tiles cannot take from this
+    /// input (#949): found in its footer, before the convert.
+    #[error(transparent)]
+    ExportColumns(ExportError),
     /// An option refused before any work ([`TilesOptions::validate`], #779).
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -1012,7 +1032,7 @@ impl crate::error::Classify for TilesError {
         match self {
             TilesError::Config(_) => crate::error::ErrorKind::Usage,
             TilesError::Convert(e) => e.kind(),
-            TilesError::Export(e) => e.kind(),
+            TilesError::Export(e) | TilesError::ExportColumns(e) => e.kind(),
             TilesError::LayerColumn(e) => e.kind(),
             TilesError::Layer { source, .. } | TilesError::CellBand { source, .. } => source.kind(),
             TilesError::Merge(e) => e.kind(),
@@ -1107,6 +1127,58 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
     let source = input.source().map_err(TilesError::Convert)?;
     let convert = resolve_on_source(&source, options.shard.as_ref(), convert)?;
     write_convert_plan_sources(&source, &convert).map_err(TilesError::Convert)
+}
+
+/// Refuse a `--feature-id`, `--string-property` or `--feature-order` column
+/// the tiles would not have, before the convert that would find out (#949).
+pub(super) fn check_export_columns(
+    source: &ConvertSource,
+    convert: &ConvertOptions,
+    export: &ExportOptions,
+) -> Result<(), TilesError> {
+    use super::export::{check_columns, AbsentOrder};
+    check_columns(source, convert, export, AbsentOrder::Refuse)
+        .map_err(TilesError::Convert)?
+        .map_err(TilesError::ExportColumns)
+}
+
+/// Leave to the cell zooms the `--feature-order` and `--string-property`
+/// names that only their tables hold: the mirror of
+/// [`super::cells::cell_table_export`]. `features` says whether the feature
+/// zooms can take an export's columns.
+fn drop_cell_only_columns(
+    export: &mut ExportOptions,
+    cells: super::cells::CellRollup<'_>,
+    features: impl Fn(&ExportOptions) -> bool,
+) {
+    let naming = |order: FeatureOrder, text: Vec<String>| ExportOptions {
+        feature_order: order,
+        string_properties: text,
+        ..ExportOptions::default()
+    };
+    if let FeatureOrder::Column { name, .. } = &export.feature_order {
+        if cells.holds(name) && !features(&naming(export.feature_order.clone(), Vec::new())) {
+            export.feature_order = FeatureOrder::Input;
+        }
+    }
+    export.string_properties.retain(|name| {
+        !cells.holds(name) || features(&naming(FeatureOrder::Input, vec![name.clone()]))
+    });
+}
+
+/// The options of the feature zooms beside [`TilesOptions::cell_bands`], with
+/// the columns their export names checked against `source`.
+fn feature_zooms(
+    source: &ConvertSource,
+    options: &TilesOptions,
+) -> Result<TilesOptions, TilesError> {
+    let mut features = options.features().into_owned();
+    let (convert, export) = (&features.convert, &mut features.export);
+    drop_cell_only_columns(export, options.cell_rollup(), |export| {
+        check_export_columns(source, convert, export).is_ok()
+    });
+    check_export_columns(source, convert, export)?;
+    Ok(features)
 }
 
 /// The facade's one input-reading preamble, on the source it then converts:
@@ -1230,6 +1302,8 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // the conversion all read this source. Before the declared zoom range
     // below, which needs the resolved finest zoom.
     let source = open().map_err(TilesError::Convert)?;
+    // Before `resolve_on_source`, whose `auto` estimate reads a sample.
+    check_export_columns(&source, &convert_options, &options.export)?;
     let convert_options = resolve_on_source(&source, options.shard.as_ref(), convert_options)?;
 
     // The declared zoom range (#380): only a zoom plan has one. `None` for a
@@ -1500,16 +1574,22 @@ fn convert_with_cells(
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
     use crate::pyramid::{Band, BandMergeOptions};
-    let features = options.features();
+    crate::atomic_output::check_writable(output)?;
+    // Opened once: the cells read it first, then the feature run, which
+    // finds the fetched chunks in the source's disk spill (#219). The
+    // cell read projects its own columns, so it finishes before the
+    // feature run locks the source's columns.
+    let source = open().map_err(TilesError::Convert)?;
+    // Ahead of the data shard's own path, so every job of a fleet agrees.
+    let features = feature_zooms(&source, options)?;
     if options
         .shard
         .as_ref()
         .is_some_and(|job| job.range.is_some())
     {
         let config = features.validate()?;
-        return convert_to_pmtiles_validated(input, open, output, &config, observer);
+        return convert_to_pmtiles_validated(input, || Ok(source), output, &config, observer);
     }
-    crate::atomic_output::check_writable(output)?;
     let layer = options
         .layer_name
         .clone()
@@ -1517,11 +1597,6 @@ fn convert_with_cells(
     let diagnostics = crate::diagnostics::Diagnostics::default();
     warn_band_gaps(options, &diagnostics);
 
-    // Opened once: the cells read it first, then the feature run, which
-    // finds the fetched chunks in the source's disk spill (#219). The
-    // cell read projects its own columns, so it finishes before the
-    // feature run locks the source's columns.
-    let source = open().map_err(TilesError::Convert)?;
     // A footer check: before the cells read anything.
     if let Some(job) = &options.shard {
         job.verify_source(&source)?;
@@ -1579,10 +1654,7 @@ fn convert_with_cells(
             Some(&gates),
             band.system,
             (band.min_zoom, band.max_zoom),
-            super::cells::CellRollup {
-                accumulate: &c.accumulate,
-                categories: c.cluster_categories.as_deref(),
-            },
+            options.cell_rollup(),
             &paths,
             &read,
             &diagnostics,
@@ -2559,6 +2631,232 @@ mod tests {
         coarse.apply_selection(&mut convert);
         assert_eq!(convert.shard_plan_digest.as_deref(), Some("deadbeef"));
         assert_eq!(convert.zoom_ceiling, None);
+    }
+
+    /// Run `options` on a points input; the error, once sure nothing was
+    /// converted first.
+    fn refused_before_the_convert(options: &TilesOptions) -> TilesError {
+        struct Never;
+        impl TilesObserver for Never {
+            fn overview_written(&mut self, _: &IntermediateOverview, _: &ConvertReport) {
+                panic!("the convert ran before the option was refused");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        points_input(&input);
+        let output = dir.path().join("out.pmtiles");
+        let err =
+            convert_to_pmtiles_observed(&TilesInput::Path(input), &output, options, &mut Never)
+                .unwrap_err();
+        assert!(!output.exists(), "{err}");
+        err
+    }
+
+    fn order_by(name: &str) -> FeatureOrder {
+        FeatureOrder::Column {
+            name: name.into(),
+            descending: false,
+        }
+    }
+
+    /// #949: a mistyped export column fails on the input's footer, not after
+    /// the whole convert, on every path `tiles` takes.
+    #[test]
+    fn a_mistyped_export_column_fails_before_the_convert() {
+        use crate::error::{Classify, ErrorKind};
+
+        let paths: Vec<(&str, TilesOptions)> = vec![
+            ("plain", zoomed_options(0, 2)),
+            (
+                "layer column",
+                TilesOptions {
+                    layer_column: Some("name".into()),
+                    ..zoomed_options(0, 2)
+                },
+            ),
+            (
+                "cells",
+                TilesOptions {
+                    cell_bands: vec![CellBand::new(0, 0, super::super::cells::CellSystem::Grid)],
+                    ..zoomed_options(1, 2)
+                },
+            ),
+            (
+                "coarse job of cells",
+                TilesOptions {
+                    cell_bands: vec![CellBand::new(0, 1, super::super::cells::CellSystem::Grid)],
+                    shard: Some(shard_job(None, 2)),
+                    ..zoomed_options(2, 3)
+                },
+            ),
+            (
+                "data shard of cells",
+                TilesOptions {
+                    cell_bands: vec![CellBand::new(0, 1, super::super::cells::CellSystem::Grid)],
+                    shard: Some(shard_job(
+                        Some(TileRange::new(2, 5, 20).expect("the whole z2 range")),
+                        2,
+                    )),
+                    ..zoomed_options(2, 3)
+                },
+            ),
+        ];
+        let exports: [(&str, ExportOptions); 3] = [
+            (
+                "--feature-id",
+                ExportOptions {
+                    feature_id: Some("idd".into()),
+                    ..ExportOptions::default()
+                },
+            ),
+            (
+                "--string-property",
+                ExportOptions::default().with_string_properties(vec!["idd".into()]),
+            ),
+            (
+                "--feature-order",
+                ExportOptions {
+                    feature_order: order_by("idd"),
+                    ..ExportOptions::default()
+                },
+            ),
+        ];
+        for (path, options) in &paths {
+            for (flag, export) in &exports {
+                let err = refused_before_the_convert(&TilesOptions {
+                    export: export.clone(),
+                    ..options.clone()
+                });
+                let message = err.to_string();
+                assert!(
+                    matches!(err, TilesError::ExportColumns(_)),
+                    "{path} {flag}: {err:?}"
+                );
+                assert_eq!(err.kind(), ErrorKind::Input, "{path} {flag}");
+                assert!(
+                    message.contains("\"idd\"") && message.contains("\"id\""),
+                    "{path} {flag} names the typo and what there is: {message}"
+                );
+                assert!(!message.contains("export failed"), "{message}");
+            }
+        }
+        // A column that exists, of a type that is no id.
+        let mut options = zoomed_options(0, 2);
+        options.export.feature_id = Some("name".into());
+        let err = refused_before_the_convert(&options);
+        assert!(err.to_string().contains("integer"), "{err}");
+    }
+
+    /// #949: `--feature-id` moves its column out of the properties the other
+    /// two flags read; the options alone show it, so nothing is opened.
+    #[test]
+    fn a_feature_id_another_option_reads_is_refused_unread() {
+        let id = || Some("id".to_string());
+        for (export, flag) in [
+            (
+                ExportOptions {
+                    feature_id: id(),
+                    feature_order: order_by("id"),
+                    ..ExportOptions::default()
+                },
+                "--feature-order",
+            ),
+            (
+                ExportOptions {
+                    feature_id: id(),
+                    ..ExportOptions::default().with_string_properties(vec!["id".into()])
+                },
+                "--string-property",
+            ),
+        ] {
+            let options = TilesOptions {
+                export,
+                ..zoomed_options(0, 2)
+            };
+            let err = convert_to_pmtiles(
+                &TilesInput::Path("never-read.parquet".into()),
+                Path::new("never-written.pmtiles"),
+                &options,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    TilesError::Config(_) | TilesError::Export(ExportError::Config(_))
+                ),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(flag), "{err}");
+        }
+    }
+
+    /// #949: names only the convert's output has still pass, and the cell
+    /// zooms keep the ones only their tables hold.
+    #[test]
+    fn columns_the_run_itself_writes_pass_the_early_check() {
+        let run = |options: &TilesOptions| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.parquet");
+            points_input(&input);
+            let out = dir.path().join("out.pmtiles");
+            convert_to_pmtiles(&TilesInput::Path(input), &out, options)
+                .unwrap_or_else(|e| panic!("{e}: {:?}", options.export));
+        };
+        let mut clustered = zoomed_options(0, 2);
+        clustered.convert.cluster = true;
+        clustered.convert.cluster_categories = Some("name".into());
+        for name in ["point_count", "name:f0", "coalesced_count", "id"] {
+            clustered.export.feature_order = order_by(name);
+            run(&clustered);
+        }
+        clustered.export.feature_order = FeatureOrder::Input;
+        clustered.export.string_properties = vec!["point_count".into(), "name:other".into()];
+        run(&TilesOptions {
+            export: ExportOptions::default().with_string_properties(vec!["point_count".into()]),
+            ..clustered.clone()
+        });
+
+        let mut cells = zoomed_options(1, 2);
+        cells.cell_bands = vec![CellBand::new(0, 0, super::super::cells::CellSystem::Grid)];
+        for name in ["point_count", "cell"] {
+            cells.export = ExportOptions {
+                feature_order: order_by(name),
+                ..ExportOptions::default().with_string_properties(vec![name.into()])
+            };
+            cells.convert.properties = Default::default();
+            run(&cells);
+            cells.convert.properties.include = Some(vec!["name".into()]);
+            run(&cells);
+        }
+    }
+
+    /// #949: the early check leaves an input it cannot judge to the convert.
+    #[test]
+    fn the_early_check_leaves_an_input_without_geometry_to_the_convert() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        let file = std::fs::File::create(&input).unwrap();
+        let mut writer =
+            tylertoo_io::test_support::ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut options = zoomed_options(0, 1);
+        options.export.feature_id = Some("nope".into());
+        let err = convert_to_pmtiles(
+            &TilesInput::Path(input),
+            &dir.path().join("out.pmtiles"),
+            &options,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TilesError::Convert(_)), "{err:?}");
     }
 
     /// The facade's happy path: a PMTiles archive, a combined report whose

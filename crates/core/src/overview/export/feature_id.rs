@@ -43,12 +43,12 @@ use tylertoo_io::Statistics;
 #[cfg(test)]
 use crate::mvt::PropertyValue;
 
-use super::super::level::OverviewsMeta;
+use super::super::level::ClusteringProvenance;
 use super::super::reader::OverviewReader;
 use super::super::writer::LEVEL_COLUMN;
 use super::{
-    is_supported_scalar, read_overview, BandRead, ExportError, ExportOptions, FeatureOrder,
-    PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
+    is_supported_scalar, read_overview, BandRead, ExportError, ExportOptions, PublishedNames,
+    ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
 };
 
 /// Why a `--feature-id` column cannot be used at all (#443); carried by
@@ -74,6 +74,9 @@ pub enum FeatureIdColumnProblem {
     /// `--feature-order` names the same column: `--feature-id` removes it
     /// from the tile properties that sort reads.
     ConflictsWithFeatureOrder,
+    /// `--string-property` names the same column: `--feature-id` removes it
+    /// from the tile properties that option writes as text.
+    ConflictsWithStringProperty,
     /// The column was aggregated across clustered points at convert time
     /// (`--accumulate-attribute`), so a cluster's value is a sum/min/max/mean
     /// of several ids -- an id of no feature.
@@ -88,10 +91,9 @@ pub enum FeatureIdColumnProblem {
 impl fmt::Display for FeatureIdColumnProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound { available } => write!(
-                f,
-                "is not a column of the overview file (available: {available})"
-            ),
+            Self::NotFound { available } => {
+                write!(f, "is not a column of the data (available: {available})")
+            }
             Self::NotInteger { data_type } => write!(
                 f,
                 "has type {data_type}, but MVT feature ids are unsigned 64-bit integers: use an \
@@ -101,6 +103,10 @@ impl fmt::Display for FeatureIdColumnProblem {
             Self::ConflictsWithFeatureOrder => f.write_str(
                 "is also the --feature-order column: --feature-id removes it from the tile \
                  properties --feature-order sorts by, so the two cannot share a column",
+            ),
+            Self::ConflictsWithStringProperty => f.write_str(
+                "is also a --string-property: --feature-id removes it from the tile \
+                 properties, so there is no property to write as text",
             ),
             Self::Accumulated { op } => write!(
                 f,
@@ -171,22 +177,19 @@ fn column_error(name: &str, reason: FeatureIdColumnProblem) -> ExportError {
 /// column, mirroring tippecanoe, whose `attribute_for_id` block extracts the
 /// id before its own `-x`/`-y`/`-X` filter is consulted (`serial.cpp`). So
 /// naming the id column in either selection flag is a harmless no-op.
+///
+/// `clustering` is the overview's clustering provenance, which names the
+/// accumulated columns.
 pub(super) fn resolve_feature_id(
     schema: &Schema,
     geom_idx: usize,
-    meta: &OverviewsMeta,
+    clustering: Option<&ClusteringProvenance>,
     options: &ExportOptions,
     published: &mut PublishedNames,
 ) -> Result<Option<ResolvedFeatureId>, ExportError> {
     let Some(name) = &options.feature_id else {
         return Ok(None);
     };
-    if matches!(&options.feature_order, FeatureOrder::Column { name: order, .. } if order == name) {
-        return Err(column_error(
-            name,
-            FeatureIdColumnProblem::ConflictsWithFeatureOrder,
-        ));
-    }
     let candidates = || {
         schema
             .fields()
@@ -213,15 +216,11 @@ pub(super) fn resolve_feature_id(
             },
         ));
     }
-    let accumulated = meta
-        .generalization
-        .as_ref()
-        .and_then(|g| g.clustering.as_ref())
-        .and_then(|c| {
-            c.accumulated
-                .iter()
-                .find(|a| a.column == *field.name() || a.column == *name)
-        });
+    let accumulated = clustering.and_then(|c| {
+        c.accumulated
+            .iter()
+            .find(|a| a.column == *field.name() || a.column == *name)
+    });
     if let Some(a) = accumulated {
         return Err(column_error(
             name,
@@ -574,14 +573,6 @@ mod tests {
         }
     }
 
-    fn meta() -> OverviewsMeta {
-        serde_json::from_value(serde_json::json!({
-            "version": "0.1.0",
-            "levels": [{"gsd": 1.0, "row_group_end": 0}],
-        }))
-        .unwrap()
-    }
-
     /// Resolution matches by published name, ignores suppression already
     /// recorded (an `--exclude-property` of the id column is a no-op), and
     /// suppresses the column itself.
@@ -589,14 +580,14 @@ mod tests {
     fn resolves_independent_of_suppression_and_suppresses_the_column() {
         let mut published = PublishedNames::identity();
         published.suppress("id");
-        let fid = resolve_feature_id(&schema(), 3, &meta(), &opts("id"), &mut published)
+        let fid = resolve_feature_id(&schema(), 3, None, &opts("id"), &mut published)
             .unwrap()
             .unwrap();
         assert_eq!((fid.idx, fid.name.as_str()), (0, "id"));
         assert!(published.is_suppressed("id"));
 
         let mut published = PublishedNames::identity();
-        resolve_feature_id(&schema(), 3, &meta(), &opts("id"), &mut published).unwrap();
+        resolve_feature_id(&schema(), 3, None, &opts("id"), &mut published).unwrap();
         assert!(published.is_suppressed("id"), "the id is moved, not copied");
     }
 
@@ -607,7 +598,7 @@ mod tests {
         let mut published = PublishedNames::identity();
         published.suppress("name");
         let err =
-            resolve_feature_id(&schema(), 3, &meta(), &opts("nope"), &mut published).unwrap_err();
+            resolve_feature_id(&schema(), 3, None, &opts("nope"), &mut published).unwrap_err();
         match err {
             ExportError::FeatureIdColumn {
                 column,
@@ -622,24 +613,16 @@ mod tests {
 
     #[test]
     fn accumulated_column_is_rejected() {
-        let meta: OverviewsMeta = serde_json::from_value(serde_json::json!({
-            "version": "0.1.0",
-            "levels": [{"gsd": 1.0, "row_group_end": 0}],
-            "generalization": {
-                "engine": "tylertoo",
-                "levels": [],
-                "clustering": {
-                    "enabled": true,
-                    "point_count_column": "point_count",
-                    "accumulated": [{"column": "id", "op": "sum"}],
-                },
-            },
+        let clustering: ClusteringProvenance = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "point_count_column": "point_count",
+            "accumulated": [{"column": "id", "op": "sum"}],
         }))
         .unwrap();
         let err = resolve_feature_id(
             &schema(),
             3,
-            &meta,
+            Some(&clustering),
             &opts("id"),
             &mut PublishedNames::identity(),
         )
@@ -663,7 +646,7 @@ mod tests {
         let r = resolve_feature_id(
             &schema(),
             3,
-            &meta(),
+            None,
             &ExportOptions::default(),
             &mut published,
         )

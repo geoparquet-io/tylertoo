@@ -728,6 +728,7 @@ pub(super) fn convert_by_layer(
     check_knobs(&convert, &options.export, column, Some(&file_schema))?;
     convert.properties =
         stage_columns(&source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
+    super::tiles::check_export_columns(&source, &convert, &options.export)?;
     let schema = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
     let idx = schema
         .index_of(column)

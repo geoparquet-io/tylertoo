@@ -2281,6 +2281,10 @@ fn build_pyramid_validated(
         PyramidError::InvalidConfig(crate::InvalidConfigError::MetadataTooLarge { message })
     })?;
 
+    // #949: the export's columns too, from each GeoParquet band's footer. A
+    // cell band takes only the names its tables hold.
+    check_band_columns(bands.iter().zip(&kinds), opts)?;
+
     // Keeps every intermediate alive for the merge and unlinks them on drop —
     // including the early-return paths below. TempPaths, not open
     // NamedTempFiles: convert and export publish by renaming a sibling over
@@ -2432,6 +2436,40 @@ fn build_pyramid_validated(
 /// Tile one GeoParquet `input` into `layer` across zooms `lo..=hi`: the
 /// ordinary convert → export chain, with intermediates from `named`. Returns
 /// the band's archive.
+/// Refuse an export option naming a column a GeoParquet band will not have,
+/// before any band is tiled (#949). A `--feature-order` column a band lacks is
+/// not one: its export warns.
+fn check_band_columns<'a>(
+    bands: impl Iterator<Item = (&'a Band, &'a BandSource)>,
+    opts: &PyramidOptions,
+) -> Result<(), PyramidError> {
+    let export = &opts.export;
+    if export.feature_id.is_none()
+        && export.string_properties.is_empty()
+        && export.properties.is_identity()
+    {
+        return Ok(());
+    }
+    for (band, _) in
+        bands.filter(|(band, kind)| **kind == BandSource::Source && band.cells.is_none())
+    {
+        let source = crate::input_set::ConvertSource::resolve_path(&band.input)
+            .map_err(|e| PyramidError::band_convert(band.layer.clone(), e.into()))?;
+        crate::overview::export::check_columns(
+            &source,
+            &opts.convert,
+            export,
+            crate::overview::export::AbsentOrder::Warn,
+        )
+        .map_err(|error| PyramidError::band_convert(band.layer.clone(), error))?
+        .map_err(|error| PyramidError::BandExport {
+            layer: band.layer.clone(),
+            error,
+        })?;
+    }
+    Ok(())
+}
+
 /// The caller's resource settings for a cell band; the cell tables need no
 /// others.
 fn cell_resources(opts: &PyramidOptions) -> ConvertOptions {
@@ -6614,6 +6652,109 @@ mod tests {
             },
             ..Default::default()
         });
+    }
+
+    /// #949: a column the second band lacks is refused before the first band
+    /// is tiled. A `--feature-order` one is each band's own to warn about.
+    #[test]
+    fn a_column_a_later_band_lacks_is_refused_before_any_band_is_tiled() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let geoms = [Some(geo::Geometry::Point(geo::Point::new(10.0, 10.0)))];
+        let extra = |column: &str| {
+            let input = dir.path().join(format!("{column}.parquet"));
+            let field = arrow_schema::Field::new(column, arrow_schema::DataType::Int64, false);
+            let values = Arc::new(arrow_array::Int64Array::from(vec![7]));
+            crate::overview::testutil::write_input_columns(
+                &input,
+                &geoms,
+                false,
+                vec![(field, values)],
+            );
+            input
+        };
+        let bands = [
+            Band::new(extra("pop"), "one", 0, 1),
+            Band::new(extra("rank"), "two", 2, 3),
+        ];
+        let output = dir.path().join("out.pmtiles");
+        let build = |export: ExportOptions| {
+            let opts = PyramidOptions {
+                export,
+                work_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            build_pyramid(&bands, &output, &opts)
+        };
+        let ordered = ExportOptions {
+            feature_order: crate::overview::export::FeatureOrder::Column {
+                name: "pop".into(),
+                descending: false,
+            },
+            ..Default::default()
+        };
+        let report = build(ordered).unwrap();
+        let absent: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d,
+                    crate::diagnostics::Diagnostic::FeatureOrderColumnAbsent { .. }
+                )
+            })
+            .collect();
+        assert_eq!(absent.len(), 1, "{:?}", report.diagnostics);
+        assert!(absent[0].to_string().contains("\"two\""), "{}", absent[0]);
+
+        // Band one's footer reads and its rows do not: tiling it first fails.
+        let mut bytes = std::fs::read(&bands[0].input).unwrap();
+        bytes[4..200].fill(0xff);
+        std::fs::write(&bands[0].input, bytes).unwrap();
+        let include = crate::overview::properties::PropertySelection {
+            include: Some(vec!["pop".into()]),
+            ..Default::default()
+        };
+        for export in [
+            ExportOptions {
+                feature_id: Some("pop".into()),
+                ..Default::default()
+            },
+            ExportOptions::default().with_string_properties(vec!["pop".into()]),
+            ExportOptions {
+                properties: include,
+                ..Default::default()
+            },
+        ] {
+            let err = build(export).unwrap_err();
+            assert!(
+                matches!(&err, PyramidError::BandExport { layer, .. } if layer == "two"),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// #949: a pyramid of cells alone may write `point_count` as text beside
+    /// a selection that does not name it.
+    #[test]
+    fn a_cells_only_pyramid_ignores_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("points.parquet");
+        let geoms = [Some(geo::Geometry::Point(geo::Point::new(10.0, 10.0)))];
+        crate::overview::testutil::write_input(&input, &geoms, false, None);
+        let opts = PyramidOptions {
+            export: ExportOptions {
+                properties: crate::overview::properties::PropertySelection {
+                    include: Some(vec!["name".into()]),
+                    ..Default::default()
+                },
+                ..ExportOptions::default().with_string_properties(vec!["point_count".into()])
+            },
+            work_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let bands = [Band::new(&input, "pts", 0, 1).with_cells(CellSystem::Grid)];
+        build_pyramid(&bands, &dir.path().join("cells.pmtiles"), &opts).unwrap();
     }
 
     #[test]

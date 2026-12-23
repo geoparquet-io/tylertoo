@@ -141,31 +141,12 @@ impl<'a> OrderKey<'a> {
     }
 }
 
-/// Warn when `order` names a column the layer does not publish.
+/// Whether `order` names a column the layer will not publish. `false` for
+/// [`FeatureOrder::Input`], which names nothing.
 ///
 /// Checked against the published property names rather than the raw schema, so
 /// it stays right for a column whose name was restored from the rename
 /// provenance (#359) and for one that is deliberately not exported.
-pub(super) fn warn_if_order_column_is_absent(
-    schema: &Schema,
-    published: &PublishedNames,
-    order: &FeatureOrder,
-) {
-    let FeatureOrder::Column { name, .. } = order else {
-        return;
-    };
-    if !order_column_is_absent(schema, published, order) {
-        return;
-    }
-    log::warn!(target: LOG_TARGET,
-        "--feature-order names {name:?}, which this layer does not publish, so \
-         the order is unchanged (input row order). Available: {}",
-        published_property_names(schema, published).join(", ")
-    );
-}
-
-/// Whether `order` names a column the layer will not publish. `false` for
-/// [`FeatureOrder::Input`], which names nothing.
 pub(super) fn order_column_is_absent(
     schema: &Schema,
     published: &PublishedNames,
