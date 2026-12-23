@@ -1037,6 +1037,9 @@ fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
 }
 
 #[cfg(feature = "remote")]
+mod s3_credentials;
+
+#[cfg(feature = "remote")]
 pub(crate) mod remote {
     //! Remote object-store backend (`remote` feature).
 
@@ -1048,7 +1051,7 @@ pub(crate) mod remote {
     use std::sync::{Arc, Mutex};
 
     use bytes::Bytes;
-    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
     use object_store::client::{
         HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     };
@@ -1058,13 +1061,13 @@ pub(crate) mod remote {
     // ObjectStoreExt: object_store 0.14 moved `get_range` and `head` off the
     // base trait onto an extension trait.
     use object_store::{
-        ClientConfigKey, ClientOptions, CredentialProvider, GetOptions, ObjectStore,
-        ObjectStoreExt, ObjectStoreScheme,
+        ClientConfigKey, ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
     };
     use tylertoo_io::ParquetError;
     use tylertoo_io::ReaderMetadata;
     use url::Url;
 
+    use super::s3_credentials::CachedCredentials;
     use super::{param_name, redact_query, FetchStats, InputError, InputReader};
 
     /// Readahead for the *sequential* read path
@@ -2290,14 +2293,15 @@ pub(crate) mod remote {
         };
         builder = builder.with_region(region);
 
-        // Credentials: probe the chain once; if it resolves, install a
-        // refreshing bridge provider (SSO/STS credentials expire), else go
-        // unsigned for public buckets.
+        // Credentials: probe the chain once; if it resolves, cache what it
+        // returned and refresh from there (SSO/STS credentials expire), else
+        // go unsigned for public buckets.
         let mut anonymous = true;
         if let Some(provider) = sdk_config.credentials_provider() {
             match runtime().block_on(provider.provide_credentials()) {
-                Ok(_) => {
-                    builder = builder.with_credentials(Arc::new(SdkCredentialBridge(provider)));
+                Ok(first) => {
+                    builder = builder
+                        .with_credentials(Arc::new(CachedCredentials::new(provider, &first)));
                     anonymous = false;
                 }
                 Err(e) => {
@@ -2478,34 +2482,6 @@ pub(crate) mod remote {
             "client options from {CLIENT_VAR_PREFIX}*: {}",
             list.join(", ")
         ))
-    }
-
-    /// Bridges the AWS SDK credential chain (profiles, SSO, IMDS, ...) into
-    /// `object_store`'s credential provider, re-resolving on each request so
-    /// expiring credentials refresh (the SDK chain caches internally).
-    #[derive(Debug)]
-    struct SdkCredentialBridge(aws_credential_types::provider::SharedCredentialsProvider);
-
-    #[async_trait::async_trait]
-    impl CredentialProvider for SdkCredentialBridge {
-        type Credential = AwsCredential;
-
-        async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-            use aws_credential_types::provider::ProvideCredentials;
-            let creds =
-                self.0
-                    .provide_credentials()
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "S3",
-                        source: Box::new(e),
-                    })?;
-            Ok(Arc::new(AwsCredential {
-                key_id: creds.access_key_id().to_string(),
-                secret_key: creds.secret_access_key().to_string(),
-                token: creds.session_token().map(str::to_string),
-            }))
-        }
     }
 
     /// Floor for the per-reader column-chunk fetch cache. The true working set
