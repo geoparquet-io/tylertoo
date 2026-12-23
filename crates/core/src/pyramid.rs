@@ -2433,9 +2433,6 @@ fn build_pyramid_validated(
     Ok(report)
 }
 
-/// Tile one GeoParquet `input` into `layer` across zooms `lo..=hi`: the
-/// ordinary convert → export chain, with intermediates from `named`. Returns
-/// the band's archive.
 /// Refuse an export option naming a column a GeoParquet band will not have,
 /// before any band is tiled (#949). A `--feature-order` column a band lacks is
 /// not one: its export warns.
@@ -2512,6 +2509,9 @@ struct SourceBandWork<'a> {
     export: &'a ExportOptions,
 }
 
+/// Tile one GeoParquet `input` into `layer` across zooms `lo..=hi`: the
+/// ordinary convert → export chain, with intermediates from `named`. Returns
+/// the band's archive.
 fn tile_source_band(
     input: &Path,
     layer: &str,
