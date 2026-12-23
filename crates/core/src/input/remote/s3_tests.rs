@@ -188,9 +188,10 @@ fn a_throttled_credential_endpoint_is_an_error_and_not_anonymous_access() {
         "nothing was sent unsigned"
     );
 
-    // One per connecting worker at most, not one per listed input.
+    // The inputs connecting at once share the failure. A second load is only
+    // for a worker that reached the store just as the first one failed.
     let asked = ecs.lock().unwrap().len();
-    assert!(asked <= 8, "asked the throttled endpoint {asked} times");
+    assert!(asked <= 2, "asked the throttled endpoint {asked} times");
 
     // The failure is not cached: the same process reads once ECS recovers.
     *throttled.lock().unwrap() = false;

@@ -1049,6 +1049,7 @@ pub(crate) mod remote {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use bytes::Bytes;
     use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -1233,15 +1234,30 @@ pub(crate) mod remote {
                     .or_default(),
             ),
         };
-        let mut cached = slot
+        let arrived = Instant::now();
+        let mut slot = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, store)) = cached.as_ref().filter(|(built_from, _)| *built_from == env) {
+        if let Some((_, store)) = slot.store.as_ref().filter(|(from, _)| *from == env) {
             return Ok((Arc::clone(store), location));
+        }
+        // Share a failure with the callers that waited through it: each would
+        // sit out the same credential timeout in turn. Later ones try again.
+        if let Some((_, _, message)) = slot
+            .failure
+            .as_ref()
+            .filter(|(ended, from, _)| *ended >= arrived && *from == env)
+        {
+            return Err(InputError::RemoteConfig(message.clone()));
         }
         let mut warning = None;
         let store: Arc<dyn ObjectStore> = match scheme {
-            ObjectStoreScheme::AmazonS3 => build_s3(&url, &overrides, &mut warning)?,
+            ObjectStoreScheme::AmazonS3 => {
+                build_s3(&url, &overrides, &mut warning).map_err(|message| {
+                    slot.failure = Some((Instant::now(), env.clone(), message.clone()));
+                    InputError::RemoteConfig(message)
+                })?
+            }
             ObjectStoreScheme::GoogleCloudStorage => Arc::new(
                 overrides
                     .iter()
@@ -1279,18 +1295,25 @@ pub(crate) mod remote {
                 })
             }
         };
-        *cached = Some((env, Arc::clone(&store)));
-        drop(cached);
+        slot.store = Some((env, Arc::clone(&store)));
+        drop(slot);
         if let Some(warning) = warning {
             log::warn!("{warning}");
         }
         Ok((store, location))
     }
 
-    /// Cached stores per origin, each with the [`store_env`] that built it.
-    /// A slot stays locked while its store is built.
-    type StoreCache = std::collections::HashMap<String, Arc<Mutex<Option<CachedStore>>>>;
-    type CachedStore = (StoreEnv, Arc<dyn ObjectStore>);
+    /// One [`StoreSlot`] per origin, locked while its store is built.
+    type StoreCache = std::collections::HashMap<String, Arc<Mutex<StoreSlot>>>;
+
+    /// An origin's store and its last failed build, each with the
+    /// [`store_env`] it was built from.
+    #[derive(Default)]
+    struct StoreSlot {
+        store: Option<(StoreEnv, Arc<dyn ObjectStore>)>,
+        /// When it ended, and why.
+        failure: Option<(Instant, StoreEnv, String)>,
+    }
 
     /// The variables a store or client was built from: see [`store_env`].
     type StoreEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
@@ -2282,14 +2305,16 @@ pub(crate) mod remote {
     /// If the chain has nothing configured the store falls back to unsigned
     /// requests, so public buckets work anonymously; `AWS_SKIP_SIGNATURE=true`
     /// asks for that without consulting the chain.
-    /// The caller logs `warning`, once the store's slot is unlocked.
+    /// The caller logs `warning`, once the store's slot is unlocked. An error
+    /// is a message naming the bucket, since every input there shares it.
     fn build_s3(
         url: &Url,
         overrides: &[(ClientConfigKey, String)],
         warning: &mut Option<String>,
-    ) -> Result<Arc<dyn ObjectStore>, InputError> {
+    ) -> Result<Arc<dyn ObjectStore>, String> {
         use aws_credential_types::provider::ProvideCredentials;
 
+        let bucket = &url[..url::Position::BeforePath];
         // `from_env` honors explicit AWS_* env overrides (region, endpoint,
         // static keys); `with_url` extracts the bucket (and, for
         // virtual-hosted https URLs, the region embedded in the host).
@@ -2308,10 +2333,10 @@ pub(crate) mod remote {
             sdk_config.region().map(AsRef::as_ref),
             custom_endpoint_configured(),
         ) else {
-            return Err(InputError::RemoteConfig(format!(
-                "no AWS region configured for {url}: set AWS_REGION (e.g. \
+            return Err(format!(
+                "no AWS region configured for {bucket}: set AWS_REGION (e.g. \
                  AWS_REGION=us-east-2) or add a region to your AWS profile"
-            )));
+            ));
         };
         builder = builder.with_region(region);
 
@@ -2330,12 +2355,12 @@ pub(crate) mod remote {
                 builder.with_credentials(Arc::new(CachedCredentials::new(provider, &first)))
             }
             Some((Err(e), _)) if !not_configured(&e) => {
-                return Err(InputError::RemoteConfig(format!(
-                    "cannot load AWS credentials for {url}: {}. If the bucket is \
+                return Err(format!(
+                    "cannot load AWS credentials for {bucket}: {}. If the bucket is \
                      public, set AWS_SKIP_SIGNATURE=true to read it without \
                      credentials",
                     error_chain(&e)
-                )));
+                ));
             }
             Some((Err(e), _)) => {
                 *warning = Some(format!(
@@ -2352,7 +2377,7 @@ pub(crate) mod remote {
         }
 
         Ok(Arc::new(builder.build().map_err(|e| {
-            InputError::RemoteConfig(format!("cannot configure S3 store for {url}: {e}"))
+            format!("cannot configure S3 store for {bucket}: {e}")
         })?))
     }
 
