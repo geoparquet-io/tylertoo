@@ -1308,8 +1308,10 @@ pub fn byte_array_limit() -> u64 {
     BYTE_ARRAY_BATCH_LIMIT
 }
 
-/// Maximum expanded Arrow bytes in one read batch. Leave room for decode,
-/// casts and queued batches; i32 offset safety alone is not a memory budget.
+/// Maximum expanded Arrow bytes in one read batch of two or more rows.
+///
+/// Leaves room for decode, casts and queued batches; i32 offset safety alone
+/// is not a memory budget. One row past it is a batch of its own (#955).
 pub fn decoded_batch_limit() -> u64 {
     decoded_limit(byte_array_limit())
 }
@@ -1440,8 +1442,8 @@ fn narrow_key(data_type: &arrow_schema::DataType) -> bool {
 /// allocate 64-bit keys), 5 per list or map value, 9 per large list or union
 /// value and 1 per struct or fixed-size list value. The same rows cost the
 /// same in any batch, and in the decoded views a reader holds as in the
-/// input's own types after the cast back. Both the cut
-/// ([`concat_prefix_rows`]) and the refusal of an oversized row use it.
+/// input's own types after the cast back. The cut ([`concat_prefix_rows`])
+/// uses it, and [`repeated_bytes`] is measured only for a row past the bound.
 /// [`null_bytes`] repeats these per-value costs and must change with them.
 fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
     use arrow_array::cast::AsArray;
@@ -1891,6 +1893,85 @@ fn batch_bytes(batch: &RecordBatch) -> u64 {
     })
 }
 
+/// Payload bytes the cast from views adds to `batch` by copying a value once
+/// per use where the views share it: one dictionary entry used many times.
+///
+/// Summed over all columns, and a property of the rows alone, not of the
+/// buffers a cut leaves them in (#858). A value of up to 12 bytes is held in
+/// its view and shares nothing. A column whose own type is a dictionary is
+/// counted like any other, though its cast interns the values again.
+fn repeated_bytes(batch: &RecordBatch) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    batch.columns().iter().fold(0u64, |n, c| {
+        n.saturating_add(repeated_in(c.as_ref(), &mut seen))
+    })
+}
+
+/// [`repeated_bytes`] of one decoded array. `seen` holds the address and
+/// length of every value met: one dictionary can be several of an array's
+/// buffers, so a buffer index does not identify a value.
+fn repeated_in(
+    array: &dyn arrow_array::Array,
+    seen: &mut std::collections::HashSet<(usize, u32)>,
+) -> u64 {
+    use arrow_array::cast::AsArray;
+    use arrow_array::Array as _;
+    use arrow_schema::DataType;
+    match array.data_type() {
+        DataType::Utf8View => repeated_views(array.as_string_view(), seen),
+        DataType::BinaryView => repeated_views(array.as_binary_view(), seen),
+        DataType::List(_) => {
+            let a = array.as_list::<i32>();
+            let (from, to) = (a.value_offsets()[0], a.value_offsets()[a.len()]);
+            let values = a.values().slice(from as usize, (to - from) as usize);
+            repeated_in(values.as_ref(), seen)
+        }
+        DataType::LargeList(_) => {
+            let a = array.as_list::<i64>();
+            let (from, to) = (a.value_offsets()[0], a.value_offsets()[a.len()]);
+            let values = a.values().slice(from as usize, (to - from) as usize);
+            repeated_in(values.as_ref(), seen)
+        }
+        DataType::Map(_, _) => {
+            let a = array.as_map();
+            let (from, to) = (a.value_offsets()[0], a.value_offsets()[a.len()]);
+            repeated_in(
+                &a.entries().slice(from as usize, (to - from) as usize),
+                seen,
+            )
+        }
+        DataType::FixedSizeList(_, _) => {
+            repeated_in(array.as_fixed_size_list().values().as_ref(), seen)
+        }
+        DataType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .fold(0u64, |n, c| n.saturating_add(repeated_in(c.as_ref(), seen))),
+        _ => 0,
+    }
+}
+
+/// [`repeated_in`] of the views of one byte array.
+fn repeated_views<T: arrow_array::types::ByteViewType>(
+    array: &arrow_array::GenericByteViewArray<T>,
+    seen: &mut std::collections::HashSet<(usize, u32)>,
+) -> u64 {
+    let buffers = array.data_buffers();
+    array.views().iter().fold(0u64, |n, &view| {
+        // Length, prefix, buffer index and offset, 32 bits each.
+        let (len, buffer, offset) = (view as u32, (view >> 64) as u32, (view >> 96) as u32);
+        if len <= 12 {
+            return n;
+        }
+        let value = buffers[buffer as usize].as_ptr() as usize + offset as usize;
+        match seen.insert((value, len)) {
+            true => n,
+            false => n.saturating_add(u64::from(len)),
+        }
+    })
+}
+
 fn check_batch_under(batch: &RecordBatch, limit: u64) -> Result<(), ArrowError> {
     match batch_overflow(batch, &batch.schema(), limit) {
         Some((column, bytes)) => Err(ArrowError::ParquetError(format!(
@@ -1913,7 +1994,8 @@ fn check_batch_under(batch: &RecordBatch, limit: u64) -> Result<(), ArrowError> 
 /// Fixed-width values and byte views are bounded before decode. Statistics
 /// refine the size; [`UntrustedBatchReader`] checks actual expanded bytes
 /// before casting views, so dictionary expansion and skew cannot defeat it.
-/// Both engines and every reader use this plan. An oversized row is refused.
+/// Both engines and every reader use this plan. An oversized row is delivered
+/// alone, unless its size is one dictionary value repeated (#955).
 /// Only the leaves `projection` reads count (all of them when `None`): an
 /// unread list column would otherwise shrink every batch (Overture
 /// buildings' `sources` took a 3-column read to 6 rows per batch).
@@ -2782,7 +2864,9 @@ impl Iterator for UntrustedBatchReader {
                 Err(e) => return Some(Err(e)),
             };
             // The cut keeps every batch of two or more rows under both
-            // ceilings; a row that alone passes one is refused.
+            // ceilings. A row that alone passes the decoded bound is already
+            // in memory (#955): only the copies the cast below would make of
+            // shared dictionary values can still be refused.
             if batch.num_rows() == 1 {
                 if let Some((column, bytes)) = batch_overflow(&batch, &schema, limit) {
                     return Some(Err(ArrowError::ExternalError(Box::new(
@@ -2793,7 +2877,10 @@ impl Iterator for UntrustedBatchReader {
                         },
                     ))));
                 }
-                let bytes = batch_bytes(&batch);
+                let bytes = match batch_bytes(&batch) > decoded_limit(limit) {
+                    true => repeated_bytes(&batch),
+                    false => 0,
+                };
                 if bytes > decoded_limit(limit) {
                     return Some(Err(ArrowError::ExternalError(Box::new(
                         InputError::DecodedRowTooLarge {
@@ -3993,33 +4080,159 @@ mod tests {
         assert_eq!(carried.column(0).as_list::<i32>().value_offsets()[0], 0);
     }
 
-    /// #858 review: a row is refused by the measure that cuts batches, so it
-    /// is refused alone and among other rows alike. 12,000 Int64 list values
-    /// cost 204 KB, past the 200 KB decode limit of a 100 KB ceiling.
+    /// One file of `columns`, dictionary-encoded or plain.
+    fn written(columns: Vec<(&str, arrow_array::ArrayRef)>, dictionary: bool) -> std::fs::File {
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(dictionary)
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        file
+    }
+
+    /// A list column of `rows`. Large strings: their expansion meets only the
+    /// decoded bound, never the i32 ceiling a scaled limit also lowers.
+    fn string_lists(rows: &[Vec<String>]) -> arrow_array::ArrayRef {
+        use arrow_array::builder::{LargeStringBuilder, ListBuilder};
+        let mut lists = ListBuilder::new(LargeStringBuilder::new());
+        for row in rows {
+            row.iter().for_each(|v| lists.values().append_value(v));
+            lists.append(true);
+        }
+        Arc::new(lists.finish())
+    }
+
+    /// The rows read before the end or the first error, and that error.
+    fn read_scaled(
+        file: &std::fs::File,
+        rows: usize,
+        limit: u64,
+    ) -> (Vec<RecordBatch>, Option<String>) {
+        let mut reader = open_parquet(file.try_clone().unwrap())
+            .unwrap()
+            .with_batch_rows(rows)
+            .build()
+            .unwrap();
+        reader.limit = limit;
+        let mut batches = Vec::new();
+        for batch in reader {
+            match batch {
+                Ok(batch) => batches.push(batch),
+                Err(e) => return (batches, Some(e.to_string())),
+            }
+        }
+        (batches, None)
+    }
+
+    /// #955: a polygon past the 64 MiB batch bound is already decoded when
+    /// the reader measures it, so it is delivered, not refused.
     #[test]
-    fn an_oversized_row_is_refused_wherever_the_cut_puts_it() {
+    fn a_plain_row_past_the_batch_bound_reads() {
+        let row = vec![7u8; (64 << 20) + 1];
+        let wkb = arrow_array::BinaryArray::from(vec![b"a".as_slice(), &row, b"b"]);
+        let file = written(vec![("geometry", Arc::new(wkb.clone()))], true);
+        let (batches, error) = read_scaled(&file, 1024, BYTE_ARRAY_BATCH_LIMIT);
+        assert_eq!(error, None);
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            [1, 1, 1],
+            "rows around the large one are not joined to it"
+        );
+        for (i, batch) in batches.iter().enumerate() {
+            assert!(batch.column(0).as_ref() == &wkb.slice(i, 1) as &dyn arrow_array::Array);
+        }
+    }
+
+    /// #858 review, #955: whether a row is refused depends on the row, not on
+    /// the cut. 12,000 Int64 list values cost 204 KB, past the 200 KB decode
+    /// limit of a 100 KB ceiling, and read; one value repeated from a
+    /// dictionary to the same size is refused, alone and among other rows.
+    #[test]
+    fn an_oversized_row_reads_unless_it_repeats_wherever_the_cut_puts_it() {
         use arrow_array::builder::{Int64Builder, ListBuilder};
-        use arrow_array::ArrayRef;
-        use parquet::arrow::ArrowWriter;
         let mut lists = ListBuilder::new(Int64Builder::new());
         lists.values().append_slice(&vec![7; 12_000]);
         lists.append(true);
         lists.append(true);
-        let batch =
-            RecordBatch::try_from_iter([("lists", Arc::new(lists.finish()) as ArrayRef)]).unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let native = written(vec![("lists", Arc::new(lists.finish()))], true);
+        let bomb = string_lists(&[vec!["x".repeat(1_000); 202], vec![]]);
+        let bomb = written(vec![("lists", bomb)], true);
         for rows in [1, 2] {
-            let mut reader = open_parquet(file.try_clone().unwrap())
-                .unwrap()
-                .with_batch_rows(rows)
-                .build()
-                .unwrap();
-            reader.limit = 100_000;
-            let err = reader.next().unwrap().unwrap_err().to_string();
-            assert!(err.contains("204"), "{rows}-row batches: {err}");
+            let (batches, error) = read_scaled(&native, rows, 100_000);
+            assert_eq!(error, None, "{rows}-row batches");
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            let (batches, error) = read_scaled(&bomb, rows, 100_000);
+            assert!(batches.is_empty());
+            let error = error.expect("a repeating row is refused");
+            assert!(error.contains("201000"), "{rows}-row batches: {error}");
+        }
+    }
+
+    /// #955: repeats are summed over the row's columns, so a bomb split over
+    /// several is refused; a value stored once per use is not a repeat; and a
+    /// value a view holds inline (12 bytes) expands nothing.
+    #[test]
+    fn only_shared_values_count_as_repeats() {
+        let limit = 100_000;
+        let lists = |value: usize, n: usize| string_lists(&[vec!["x".repeat(value); n]]);
+        let split = || vec![("a", lists(1_000, 150)), ("b", lists(1_000, 150))];
+        assert!(read_scaled(&written(split(), true), 1, limit).1.is_some());
+        assert_eq!(read_scaled(&written(split(), false), 1, limit).1, None);
+        let short = |len| written(vec![("a", lists(len, 20_000))], true);
+        assert_eq!(read_scaled(&short(12), 1, limit).1, None);
+        assert!(read_scaled(&short(13), 1, limit).1.is_some());
+    }
+
+    proptest::proptest! {
+        /// #955: over random rows, a read delivers every row as written up to
+        /// the first whose dictionary repeats expand past the bound, and is
+        /// refused there, at every batch size.
+        #[test]
+        fn rows_are_refused_exactly_for_their_repeats(
+            lens in proptest::collection::vec(0usize..60, 1..12),
+            picks in proptest::collection::vec(
+                proptest::collection::vec(0usize..12, 0..40), 1..12),
+            dictionary: bool,
+            limit in 50u64..600,
+        ) {
+            let rows: Vec<Vec<String>> = picks
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&i| i % lens.len())
+                        .map(|i| format!("{i:02}{}", "x".repeat(lens[i])))
+                        .collect()
+                })
+                .collect();
+            let repeats = |row: &Vec<String>| {
+                let mut seen = std::collections::HashSet::new();
+                row.iter()
+                    .filter(|v| v.len() > 12 && !seen.insert(*v))
+                    .map(|v| v.len() as u64)
+                    .sum::<u64>()
+            };
+            let refused = rows.iter().position(|r| dictionary && repeats(r) > 2 * limit);
+            let lists = string_lists(&rows);
+            let file = written(vec![("lists", lists.clone())], dictionary);
+            for batch_rows in [1, 3, 1024] {
+                let (batches, error) = read_scaled(&file, batch_rows, limit);
+                proptest::prop_assert_eq!(error.is_some(), refused.is_some(), "{:?}", error);
+                let mut at = 0;
+                for batch in &batches {
+                    let n = batch.num_rows();
+                    proptest::prop_assert!(n == 1 || batch_bytes(batch) <= 2 * limit);
+                    proptest::prop_assert!(batch.column(0) == &lists.slice(at, n));
+                    at += n;
+                }
+                proptest::prop_assert_eq!(at, refused.unwrap_or(rows.len()));
+            }
         }
     }
 
