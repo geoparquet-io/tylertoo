@@ -1067,7 +1067,7 @@ pub(crate) mod remote {
     use tylertoo_io::ReaderMetadata;
     use url::Url;
 
-    use super::s3_credentials::CachedCredentials;
+    use super::s3_credentials::{error_chain, not_configured, CachedCredentials};
     use super::{param_name, redact_query, FetchStats, InputError, InputReader};
 
     /// Readahead for the *sequential* read path
@@ -1329,6 +1329,14 @@ pub(crate) mod remote {
         true
     }
 
+    /// Whether a valid `object_store` boolean option is on, in its syntax.
+    fn config_flag(value: &str) -> bool {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes" | "y"
+        )
+    }
+
     /// Mirror the reachable `ClientOptions` settings: `object_store`'s client
     /// builder is private and its redirect policy leaks signed queries (#843).
     fn signed_client(options: &ClientOptions) -> object_store::Result<HttpClient> {
@@ -1380,12 +1388,8 @@ pub(crate) mod remote {
             keys.dedup();
             for key in keys {
                 let Some(value) = value(key) else { continue };
-                // Match object_store's boolean syntax (values have already
-                // been validated by client_overrides).
-                let enabled = matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "on" | "yes" | "y"
-                );
+                // Values have already been validated by client_overrides.
+                let enabled = config_flag(&value);
                 builder = match key {
                     AllowHttp => builder.https_only(!enabled),
                     NoSystemCertificates if enabled => builder.tls_certs_only(std::iter::empty()),
@@ -2263,8 +2267,9 @@ pub(crate) mod remote {
     /// Build an S3 store for `url` with the standard AWS credential chain
     /// (env, shared config/credentials incl. `AWS_PROFILE`, SSO, IMDS —
     /// what DuckDB's `credential_chain` provider and gpio users expect).
-    /// If the chain resolves no credentials the store falls back to
-    /// unsigned requests, so public buckets work anonymously.
+    /// If the chain has nothing configured the store falls back to unsigned
+    /// requests, so public buckets work anonymously; `AWS_SKIP_SIGNATURE=true`
+    /// asks for that without consulting the chain.
     fn build_s3(url: &Url) -> Result<Arc<dyn ObjectStore>, InputError> {
         use aws_credential_types::provider::ProvideCredentials;
 
@@ -2293,28 +2298,38 @@ pub(crate) mod remote {
         };
         builder = builder.with_region(region);
 
-        // Credentials: probe the chain once; if it resolves, cache what it
-        // returned and refresh from there (SSO/STS credentials expire), else
-        // go unsigned for public buckets.
-        let mut anonymous = true;
-        if let Some(provider) = sdk_config.credentials_provider() {
-            match runtime().block_on(provider.provide_credentials()) {
-                Ok(first) => {
-                    builder = builder
-                        .with_credentials(Arc::new(CachedCredentials::new(provider, &first)));
-                    anonymous = false;
-                }
-                Err(e) => {
-                    log::warn!(
-                        "no AWS credentials resolved ({e}); \
-                         falling back to unsigned (anonymous) S3 requests"
-                    );
-                }
+        // Credentials: load once here and refresh from there (SSO/STS
+        // credentials expire). Only a chain with nothing configured goes
+        // unsigned, for public buckets: any other failure is the user's to
+        // see, not to be turned into S3's "access denied" (#954).
+        let skip_signature = builder
+            .get_config_value(&AmazonS3ConfigKey::SkipSignature)
+            .is_some_and(|v| config_flag(&v));
+        let provider = sdk_config
+            .credentials_provider()
+            .filter(|_| !skip_signature);
+        builder = match provider.map(|p| (runtime().block_on(p.provide_credentials()), p)) {
+            Some((Ok(first), provider)) => {
+                builder.with_credentials(Arc::new(CachedCredentials::new(provider, &first)))
             }
-        }
-        if anonymous {
-            builder = builder.with_skip_signature(true);
-        }
+            Some((Err(e), _)) if !not_configured(&e) => {
+                return Err(InputError::RemoteConfig(format!(
+                    "cannot load AWS credentials for {url}: {}. If the bucket is \
+                     public, set AWS_SKIP_SIGNATURE=true to read it without \
+                     credentials",
+                    error_chain(&e)
+                )));
+            }
+            Some((Err(e), _)) => {
+                log::warn!(
+                    "no AWS credentials resolved ({}); \
+                     falling back to unsigned (anonymous) S3 requests",
+                    error_chain(&e)
+                );
+                builder.with_skip_signature(true)
+            }
+            None => builder.with_skip_signature(true),
+        };
         for (k, v) in effective_client_overrides() {
             builder = builder.with_config(AmazonS3ConfigKey::Client(k), v);
         }
@@ -2332,6 +2347,9 @@ pub(crate) mod remote {
         env.or_else(|| sdk.map(str::to_owned))
             .or_else(|| custom_endpoint.then(|| "us-east-1".to_owned()))
     }
+
+    #[cfg(test)]
+    mod s3_tests;
 
     #[cfg(test)]
     mod region_tests {

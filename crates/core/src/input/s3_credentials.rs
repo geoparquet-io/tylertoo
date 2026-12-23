@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use aws_config::imds::client::error::ImdsError;
+use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_credential_types::Credentials;
 use object_store::aws::AwsCredential;
@@ -156,6 +158,22 @@ impl CredentialProvider for CachedCredentials {
     }
 }
 
+/// Whether loading failed because no credentials are configured, rather than
+/// because their source failed.
+///
+/// Besides the chain's own answer, that is an EC2 metadata address that gives
+/// no token: Azure and GCP machines (so hosted CI runners) answer there too.
+/// Only the immediate source counts, so a profile that names EC2 as its
+/// credential source still reports the failure.
+// shortcut: an EC2 host whose token request fails with an HTTP error reads
+// anonymously too, with a warning; the SDK hides the status that tells it apart.
+pub(super) fn not_configured(error: &CredentialsError) -> bool {
+    matches!(error, CredentialsError::CredentialsNotLoaded(_))
+        || std::error::Error::source(error)
+            .and_then(|e| e.downcast_ref::<ImdsError>())
+            .is_some_and(|e| matches!(e, ImdsError::FailedToLoadToken(_)))
+}
+
 /// An error and its causes. The SDK's errors name only themselves in
 /// `Display`, and its `DisplayErrorContext` dumps `Debug` (raw responses).
 pub(super) fn error_chain(error: &dyn std::error::Error) -> String {
@@ -173,7 +191,6 @@ mod tests {
     use std::sync::Mutex;
 
     use aws_credential_types::credential_fn::provide_credentials_fn;
-    use aws_credential_types::provider::error::CredentialsError;
     use proptest::prelude::*;
 
     use super::*;
