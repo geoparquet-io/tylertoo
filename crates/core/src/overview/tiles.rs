@@ -1844,7 +1844,10 @@ fn tile_cell_table(
     let input = TilesInput::Path(table.to_path_buf());
     let source = input.source().map_err(TilesError::Convert)?;
     let columns = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
-    check_cell_only_columns(&parent.export, features, &columns)?;
+    // An empty table has no labels; its convert says that nothing was drawn.
+    if source.selected_row_count(None).is_ok_and(|rows| rows > 0) {
+        check_cell_only_columns(&parent.export, features, &columns)?;
+    }
     let cells = cell_table_options(z, read, parent, layer, &columns);
     match convert_to_pmtiles_validated(
         &input,
@@ -2934,11 +2937,12 @@ mod tests {
     /// `COL:value` counts, so a label the data lacks is theirs to refuse.
     #[test]
     fn a_label_only_the_cells_could_hold_is_refused_when_the_data_lacks_it() {
-        let run = |export: ExportOptions| {
+        let run_in = |export: ExportOptions, bbox: Option<[f64; 4]>| {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("in.parquet");
             points_input(&input);
             let mut options = zoomed_options(1, 2);
+            options.convert.bbox = bbox;
             options.cell_bands = vec![CellBand::new(0, 0, super::super::cells::CellSystem::Grid)];
             options.convert.cluster_categories = Some("name".into());
             options.export = export;
@@ -2948,6 +2952,7 @@ mod tests {
                 &options,
             )
         };
+        let run = |export| run_in(export, None);
         let ordered = |name: &str| ExportOptions {
             feature_order: order_by(name),
             ..ExportOptions::default()
@@ -2968,6 +2973,9 @@ mod tests {
                 "{err}"
             );
         }
+        // Nothing selected: that is the error, not the label.
+        let err = run_in(ordered("name:f0"), Some([100.0, 50.0, 101.0, 51.0])).unwrap_err();
+        assert!(err.to_string().contains("no output rows"), "{err}");
     }
 
     /// #949: the early check leaves an input it cannot judge to the convert.
