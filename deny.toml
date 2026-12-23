@@ -9,6 +9,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Unsound advisories fail for direct dependencies only. This is cargo-deny's
+# default, written out so that a change of default cannot fail every branch.
+# Transitive ones still show as `cargo audit` warnings: heapless 0.8 (via geo
+# 0.33 -> rstar 0.12) has no fix we can take (#952).
+unsound = "workspace"
 # Keep this list as short as possible. Earlier exceptions were all resolved by
 # dependency bumps rather than waived: arrow 59 dropped `paste`, indicatif 0.18
 # dropped `number_prefix`, and object_store 0.14 reached quick-xml 0.41 and
@@ -111,6 +116,16 @@ skip = [
     { crate = "syn@1.0.109", reason = "#779: derive-debug 0.1 (mlt-core)" },
     { crate = "num-bigint@0.4.8", reason = "#332: bigdecimal 0.4 (s2); arrow is on 0.5" },
     { crate = "miniz_oxide@0.8.9", reason = "#779: backtrace 0.3 (dhat-heap); flate2 uses 0.9" },
+    # Not in the committed Cargo.lock yet: the weekly audit re-resolves the lock
+    # from scratch and meets these first (#956). Until the next lockfile bump,
+    # cargo-deny warns that they are unmatched or unnecessary.
+    { crate = "lock_api@0.4.14", reason = "#956: parking_lot 0.12 via dhat 0.3 (dhat-heap); object_store 0.14.3 uses 0.13" },
+    { crate = "parking_lot@0.12.5", reason = "#956: dhat 0.3 (dhat-heap); object_store 0.14.3 uses 0.13" },
+    { crate = "parking_lot_core@0.9.12", reason = "#956: parking_lot 0.12 via dhat 0.3 (dhat-heap)" },
+    { crate = "redox_syscall@0.5.18", reason = "#956: parking_lot_core 0.9 via dhat 0.3 (Redox only)" },
+    { crate = "windows-link@0.100.0", reason = "#956: jni 0.22.5 via rustls-platform-verifier (Windows only)" },
+    { crate = "windows-link@0.101.0", reason = "#956: windows-sys 0.101 and tokio 1.55 (Windows only)" },
+    { crate = "windows-sys@0.101.0", reason = "#956: anstyle-query 1.1.6 and others; the rest are on 0.61 (Windows only)" },
     # syn 2 -> 3 and thiserror 1 -> 2 are ecosystem-wide migrations.
     { crate = "syn@2.0.119", reason = "#779: pyo3-macros, prost-derive, thiserror-impl 1 and others still on syn 2" },
     { crate = "thiserror@1.0.69", reason = "#779: geoarrow-schema 0.9, wkb 0.9, wkt 0.14" },
