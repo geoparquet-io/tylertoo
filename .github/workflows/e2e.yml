@@ -31,6 +31,14 @@
 #      benchmarks/e2e/invariant_exemptions.toml, each tied to an open issue.
 #      PRs run defaults plus each fixture's most bug-prone setting; pushes
 #      to main, the nightly schedule and dispatches run the full matrix.
+#   5. The tippecanoe parity gate (#420): the pinned tippecanoe, built from
+#      source (benchmarks/e2e/setup_tippecanoe.sh, cached in .tools/ on the
+#      script's hash), tiles the same fixtures with matched flags, and
+#      benchmarks/e2e/compare_tippecanoe.py gates the per-zoom ratios
+#      against benchmarks/e2e/tippecanoe_tolerances.toml. The table goes to
+#      the job summary and the JSON record to an artifact; a failure off a
+#      PR opens (or updates) an issue labelled `tippecanoe-parity`.
+#      Steps 1-4 and step 5 each run even when the other fails.
 #
 # Our own tests only ever read our archives with our own code; the writer
 # is self-implemented (the pmtiles crate is read-only). A self-consistent-
@@ -49,10 +57,12 @@ name: Archive e2e
 on:
   push:
     branches: [main]
+  # Every PR, whatever its base: a stacked PR changes what lands on main
+  # just as much as one opened against it.
   pull_request:
-    branches: [main]
   workflow_dispatch:
-  # Nightly: the full invariant matrix (step 4) on main.
+  # Nightly on main: the full invariant matrix (step 4), and parity drift
+  # that no merge caused (a runner image change).
   schedule:
     - cron: "17 5 * * *"
 
@@ -107,6 +117,9 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,10 +149,10 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install protoc
+      - name: Install protoc and tippecanoe build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libsqlite3-dev zlib1g-dev
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -150,7 +163,17 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-guard-target-${{ hashFiles('**/Cargo.lock') }}
 
+      # Before step 1, so step 5 still has uv when an earlier step fails.
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            scripts/verify_archive.py
+            benchmarks/e2e/compare_tippecanoe.py
+
       - name: Build release binary
+        id: build
         run: cargo build --release --package tylertoo
 
       # Step 1: the structural guard, keeping the archives for steps 2-3.
@@ -189,12 +212,6 @@ jobs:
 
       # Step 3: the Python readers. uv resolves the script's PEP 723 inline
       # dependencies (pinned pmtiles + mapbox-vector-tile).
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          enable-cache: true
-          cache-dependency-glob: scripts/verify_archive.py
-
       - name: Decode sampled tiles with pmtiles + mapbox-vector-tile
         run: |
           status=0
@@ -237,3 +254,113 @@ jobs:
           path: e2e-archives/
           retention-days: 7
           if-no-files-found: ignore
+
+      # Step 5: the parity gate. The pinned tippecanoe is built from source
+      # into .tools/. The cache key is the setup script's hash: the tag and the commit SHA live in that
+      # script, so a re-pin is a new cache entry, and a hit still re-checks
+      # the checkout's HEAD against the pinned SHA.
+      - name: Cache tippecanoe
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .tools/tippecanoe-*
+            .tools/src-*
+          key: tippecanoe-${{ hashFiles('benchmarks/e2e/setup_tippecanoe.sh') }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build tippecanoe (pinned tag + SHA)
+        id: tippecanoe
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: benchmarks/e2e/setup_tippecanoe.sh
+
+      - name: Check documented tippecanoe flags
+        if: ${{ !cancelled() && steps.tippecanoe.outcome == 'success' }}
+        run: |
+          eval "$(benchmarks/e2e/setup_tippecanoe.sh --print-path)"
+          python3 scripts/ci/check_tippecanoe_flags.py "$TIPPECANOE_BIN" crates/cli/docs/tippecanoe-tables.md
+
+      - name: Compare tylertoo vs tippecanoe (tolerance-gated)
+        id: compare
+        if: ${{ !cancelled() && steps.tippecanoe.outcome == 'success' }}
+        # continue-on-error so the record is uploaded and the issue opened
+        # before the job is failed at the end.
+        continue-on-error: true
+        run: |
+          uv run benchmarks/e2e/compare_tippecanoe.py \
+            --json parity.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the parity record
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tippecanoe-parity
+          path: parity.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Open or update the parity issue
+        # Not on PR runs: their failure is the PR's red check, and an issue
+        # per red PR would be noise.
+        if: >-
+          !cancelled() && steps.compare.outcome == 'failure'
+          && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Make sure the label exists (no-op if it already does).
+          gh label create tippecanoe-parity \
+            --description "Automated tylertoo vs tippecanoe parity gate failures" \
+            --color B60205 2>/dev/null || true
+
+          if [ -f parity.json ]; then
+            BREACHES=$(python3 -c '
+          import json
+          d = json.load(open("parity.json"))
+          print("\n".join(f"- {b}" for b in d["breaches"]) or "- (no breach list: the run failed before comparing)")
+          ')
+          else
+            BREACHES="- the run failed before producing a record (tippecanoe missing or at the wrong version, a fixture missing, or a tool crashed); see the log"
+          fi
+
+          TITLE="tippecanoe parity gate is failing"
+          BODY="Impact: P2. Users of main may get tiles whose feature counts,
+          detail or size drifted from tippecanoe's. Workaround: none known until
+          the breach is triaged. Raise the priority if ordinary data comes out
+          wrong.
+
+          The ${EVENT} tylertoo vs tippecanoe comparison (#420) is outside its tolerance bands.
+
+          Run: $RUN_URL (the full per-zoom table is in the job summary; the JSON record is the \`tippecanoe-parity\` artifact)
+
+          Breaches:
+          $BREACHES
+
+          ---
+          _This issue is managed by .github/workflows/e2e.yml. It is
+          updated (not duplicated) on every failing run on main. Close it only
+          after a full green scheduled (or dispatched) run on main, once the
+          ratio is back in band or the band in
+          benchmarks/e2e/tippecanoe_tolerances.toml has been moved on purpose
+          (new measurement in its comment)._"
+
+          EXISTING=$(gh issue list --label tippecanoe-parity --state open \
+            --json number --jq '.[0].number // empty')
+
+          if [ -n "$EXISTING" ]; then
+            echo "Updating existing issue #$EXISTING"
+            gh issue edit "$EXISTING" --body "$BODY"
+            gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL"
+          else
+            echo "Opening new issue"
+            gh issue create --title "$TITLE" --label "tippecanoe-parity,P2,bug" --body "$BODY"
+          fi
+
+      - name: Fail the job on a breach
+        if: ${{ !cancelled() && steps.compare.outcome == 'failure' }}
+        run: |
+          echo "::error::tylertoo vs tippecanoe parity is outside tolerance (see the job summary)"
+          exit 1

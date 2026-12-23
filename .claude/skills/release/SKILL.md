@@ -64,7 +64,14 @@ build and test matrices in `.github/workflows/ci.yml` and `release.yml`.
 The release workflow does not wait for every platform build before crate
 publication: `release-rust` needs only `verify`.
 
-After the merge and platform validation, dispatch the release:
+PRs and merges don't run macOS. After the merge, run the full CI on `main`
+and wait for it to pass:
+
+```bash
+gh workflow run ci.yml --ref main
+```
+
+Then dispatch the release:
 
 ```bash
 gh workflow run release.yml --ref main

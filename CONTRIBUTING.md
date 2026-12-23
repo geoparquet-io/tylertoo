@@ -133,7 +133,14 @@ For public docstrings, CLI help, and `///` docs:
      --body "Release vX.Y.Z"
    ```
 
-7. After the merge, start the release from `main`:
+7. After the merge, run the full CI on `main`, which adds the macOS jobs
+   that PRs and merges skip, and wait for it to pass:
+
+   ```bash
+   gh workflow run ci.yml --ref main
+   ```
+
+8. Start the release from `main`:
 
    ```bash
    gh workflow run release.yml --ref main
