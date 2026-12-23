@@ -1180,7 +1180,8 @@ pub(crate) mod remote {
     /// prefix listing and its N per-part sources, or N `--files-from`
     /// manifest entries in the same bucket, all share one store instance
     /// (the AWS credential chain probe in [`build_s3`] is otherwise paid
-    /// per part).
+    /// per part). Inputs that connect at once wait for the first one's store
+    /// (#954); other origins are not held up.
     pub(crate) fn store_and_location(
         url_str: &str,
     ) -> Result<(Arc<dyn ObjectStore>, ObjectPath), InputError> {
@@ -1215,19 +1216,32 @@ pub(crate) mod remote {
             .query()
             .filter(|_| matches!(scheme, ObjectStoreScheme::Http));
         let key = url[..url::Position::BeforePath].to_ascii_lowercase();
-        let stores = STORES.get_or_init(Default::default);
         let env = store_env();
-        if let Some((_, store)) = stores
+        // Read before a slot is locked, because it logs: a logger (Python's)
+        // could re-enter a conversion of the same origin.
+        let overrides = effective_client_overrides();
+        // One slot per origin, so a changed environment replaces its store
+        // rather than growing the cache.
+        let slot = match query {
+            Some(_) => Arc::default(),
+            None => Arc::clone(
+                STORES
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(key.clone())
+                    .or_default(),
+            ),
+        };
+        let mut cached = slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .filter(|(built_from, _)| query.is_none() && *built_from == env)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, store)) = cached.as_ref().filter(|(built_from, _)| *built_from == env) {
             return Ok((Arc::clone(store), location));
         }
-        let overrides = effective_client_overrides();
+        let mut warning = None;
         let store: Arc<dyn ObjectStore> = match scheme {
-            ObjectStoreScheme::AmazonS3 => build_s3(&url)?,
+            ObjectStoreScheme::AmazonS3 => build_s3(&url, &overrides, &mut warning)?,
             ObjectStoreScheme::GoogleCloudStorage => Arc::new(
                 overrides
                     .iter()
@@ -1265,20 +1279,18 @@ pub(crate) mod remote {
                 })
             }
         };
-        // A concurrent resolve may have raced us; either instance works,
-        // last insert wins. One entry per origin, so a changed environment
-        // replaces its store rather than growing the cache.
-        if query.is_none() {
-            stores
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, (env, Arc::clone(&store)));
+        *cached = Some((env, Arc::clone(&store)));
+        drop(cached);
+        if let Some(warning) = warning {
+            log::warn!("{warning}");
         }
         Ok((store, location))
     }
 
     /// Cached stores per origin, each with the [`store_env`] that built it.
-    type StoreCache = std::collections::HashMap<String, (StoreEnv, Arc<dyn ObjectStore>)>;
+    /// A slot stays locked while its store is built.
+    type StoreCache = std::collections::HashMap<String, Arc<Mutex<Option<CachedStore>>>>;
+    type CachedStore = (StoreEnv, Arc<dyn ObjectStore>);
 
     /// The variables a store or client was built from: see [`store_env`].
     type StoreEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
@@ -2270,7 +2282,12 @@ pub(crate) mod remote {
     /// If the chain has nothing configured the store falls back to unsigned
     /// requests, so public buckets work anonymously; `AWS_SKIP_SIGNATURE=true`
     /// asks for that without consulting the chain.
-    fn build_s3(url: &Url) -> Result<Arc<dyn ObjectStore>, InputError> {
+    /// The caller logs `warning`, once the store's slot is unlocked.
+    fn build_s3(
+        url: &Url,
+        overrides: &[(ClientConfigKey, String)],
+        warning: &mut Option<String>,
+    ) -> Result<Arc<dyn ObjectStore>, InputError> {
         use aws_credential_types::provider::ProvideCredentials;
 
         // `from_env` honors explicit AWS_* env overrides (region, endpoint,
@@ -2321,17 +2338,17 @@ pub(crate) mod remote {
                 )));
             }
             Some((Err(e), _)) => {
-                log::warn!(
+                *warning = Some(format!(
                     "no AWS credentials resolved ({}); \
                      falling back to unsigned (anonymous) S3 requests",
                     error_chain(&e)
-                );
+                ));
                 builder.with_skip_signature(true)
             }
             None => builder.with_skip_signature(true),
         };
-        for (k, v) in effective_client_overrides() {
-            builder = builder.with_config(AmazonS3ConfigKey::Client(k), v);
+        for (k, v) in overrides {
+            builder = builder.with_config(AmazonS3ConfigKey::Client(*k), v);
         }
 
         Ok(Arc::new(builder.build().map_err(|e| {

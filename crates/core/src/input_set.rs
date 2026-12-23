@@ -2015,7 +2015,7 @@ const LIST_CONNECT_CONCURRENCY: usize = 8;
 /// concurrency ([`LIST_CONNECT_CONCURRENCY`]). Results are written into
 /// per-index slots, so the returned vector always matches `entries` order
 /// regardless of completion order — the row-order invariant — and the
-/// first error (by entry index) wins.
+/// first error (by entry index) wins. No entry is started after an error.
 #[expect(
     clippy::disallowed_types,
     reason = "#779: per-input metadata caches and per-call worker coordination"
@@ -2047,7 +2047,13 @@ where
                     break;
                 }
                 let (context, entry) = &entries[i];
-                *slots[i].lock().expect("entry slot lock") = Some(resolve(context, entry));
+                let resolved = resolve(context, entry);
+                if resolved.is_err() {
+                    // Entries are claimed in order, so every entry before
+                    // this one still gets its slot filled (#954).
+                    next.store(entries.len(), Ordering::Relaxed);
+                }
+                *slots[i].lock().expect("entry slot lock") = Some(resolved);
             });
         }
     });
@@ -2056,7 +2062,7 @@ where
         .map(|slot| {
             slot.into_inner()
                 .expect("entry slot lock")
-                .expect("every slot filled by a worker")
+                .expect("every slot before an error filled by a worker")
         })
         .collect()
 }
@@ -3564,6 +3570,23 @@ b.parquet
                 vec![20, 10, 0, 1],
                 "parts follow entry order verbatim"
             );
+        }
+
+        #[test]
+        fn explicit_list_stops_claiming_entries_after_an_error() {
+            // #954: every further input of a bucket whose credentials do not
+            // load would ask the credential source again.
+            let entries: Vec<(String, String)> = (0..200)
+                .map(|i| (format!("entry {i}"), format!("e{i}")))
+                .collect();
+            let calls = std::sync::Mutex::new(0usize);
+            resolve_list_entries(&entries, |_, entry| {
+                *calls.lock().unwrap() += 1;
+                Err(InputError::RemoteConfig(entry.to_string()))
+            })
+            .unwrap_err();
+            let calls = *calls.lock().unwrap();
+            assert!(calls <= super::super::LIST_CONNECT_CONCURRENCY, "{calls}");
         }
 
         /// Parallel completion order must not change WHICH error surfaces:

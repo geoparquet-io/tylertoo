@@ -140,13 +140,34 @@ fn signed_and_unsigned(s3: &Mutex<Vec<String>>) -> (usize, usize) {
 }
 
 #[test]
+fn inputs_of_one_bucket_share_a_store_and_a_credential_load() {
+    if !run_in_child("inputs_of_one_bucket_share_a_store_and_a_credential_load") {
+        return;
+    }
+    let s3 = serve_s3();
+    let ecs = serve_ecs(&Arc::new(Mutex::new(false)));
+    read_inputs().expect("signed");
+    assert!(matches!(signed_and_unsigned(&s3), (80.., 0)));
+    assert_eq!(ecs.lock().unwrap().len(), 1, "one credential load");
+
+    // Inputs that race to open a new bucket get the same store.
+    let store = || store_and_location("s3://raced954/0.parquet").unwrap().0;
+    let stores: Vec<_> = std::thread::scope(|scope| {
+        let racing: Vec<_> = (0..8).map(|_| scope.spawn(store)).collect();
+        racing.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(stores.iter().all(|s| Arc::ptr_eq(s, &stores[0])));
+    assert_eq!(ecs.lock().unwrap().len(), 2, "one more for its bucket");
+}
+
+#[test]
 fn a_throttled_credential_endpoint_is_an_error_and_not_anonymous_access() {
     if !run_in_child("a_throttled_credential_endpoint_is_an_error_and_not_anonymous_access") {
         return;
     }
     let s3 = serve_s3();
     let throttled = Arc::new(Mutex::new(true));
-    serve_ecs(&throttled);
+    let ecs = serve_ecs(&throttled);
     let error = read_inputs().expect_err("throttled").to_string();
     assert!(error.contains("429"), "names the cause: {error}");
     assert!(
@@ -158,6 +179,10 @@ fn a_throttled_credential_endpoint_is_an_error_and_not_anonymous_access() {
         (0, 0),
         "nothing was sent unsigned"
     );
+
+    // One per connecting worker at most, not one per listed input.
+    let asked = ecs.lock().unwrap().len();
+    assert!(asked <= 8, "asked the throttled endpoint {asked} times");
 
     // The failure is not cached: the same process reads once ECS recovers.
     *throttled.lock().unwrap() = false;
