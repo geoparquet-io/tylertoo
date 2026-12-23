@@ -1265,11 +1265,14 @@ pub(super) fn convert_to_pmtiles_validated(
     config: &super::config::ValidatedConfig<'_, TilesOptions>,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
-    convert_to_pmtiles_retaining_overview(input, open, output, config, observer, None)
+    let labels = super::export::AbsentOrder::Refuse;
+    convert_to_pmtiles_retaining_overview(input, open, output, config, observer, None, labels)
 }
 
 /// The layered path retains its temporary overview through the join without
 /// changing the temporary codec or the public `keep_overview` contract.
+/// `labels` is what to do about a `--feature-order` by a `COL:value` count the
+/// data turns out not to have.
 pub(super) fn convert_to_pmtiles_retaining_overview(
     input: &TilesInput,
     open: impl FnOnce() -> Result<ConvertSource, ConvertError>,
@@ -1277,6 +1280,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     config: &super::config::ValidatedConfig<'_, TilesOptions>,
     observer: &mut dyn TilesObserver,
     retained: Option<(&Path, &mut Option<super::export::JointSource>, &[u8])>,
+    labels: super::export::AbsentOrder,
 ) -> Result<TilesOutcome, TilesError> {
     let options = config.options();
     // #452: before the intermediate is created — which would otherwise be
@@ -1497,6 +1501,10 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         space_warning,
     };
     observer.overview_written(&intermediate, &convert_report);
+    if labels == super::export::AbsentOrder::Refuse {
+        super::export::check_category_order(&overview_path, &options.export.feature_order)
+            .map_err(TilesError::ExportColumns)?;
+    }
 
     let export_opts = ExportOptions {
         layer_name,
@@ -2829,6 +2837,45 @@ mod tests {
             cells.convert.properties.include = Some(vec!["name".into()]);
             run(&cells);
         }
+    }
+
+    /// #949 review: which `COL:value` labels exist is known once the convert
+    /// ran. `tiles` refuses one that does not, rather than leave the order
+    /// out; a layer of `--layer-column`, with labels of its own, warns.
+    #[test]
+    fn an_order_by_a_label_the_data_lacks_is_refused_after_the_convert() {
+        let run = |name: &str, layer_column: Option<String>| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.parquet");
+            let geoms = [0.5, 10.0, -30.0].map(|x| Some(Geometry::Point(Point::new(x, 0.5))));
+            let kinds = arrow_array::StringArray::from(vec!["a", "b", "a"]);
+            let kind = arrow_schema::Field::new("kind", arrow_schema::DataType::Utf8, false);
+            let extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
+                vec![(kind, std::sync::Arc::new(kinds))];
+            crate::overview::testutil::write_input_columns(&input, &geoms, false, extra);
+            let output = dir.path().join("out.pmtiles");
+            let mut options = zoomed_options(0, 2);
+            options.convert.cluster = true;
+            options.convert.cluster_categories = Some("kind".into());
+            options.export.feature_order = order_by(name);
+            options.layer_column = layer_column;
+            let result = convert_to_pmtiles(&TilesInput::Path(input), &output, &options);
+            (result, output.exists())
+        };
+        run("kind:b", None).0.unwrap();
+        let (result, written) = run("kind:missing", None);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("\"kind:b\""), "{err}");
+        assert!(!written);
+        // One layer per row, so two of the three have no `kind:b`.
+        run("kind:b", Some("name".into())).0.unwrap();
     }
 
     /// #949: the early check leaves an input it cannot judge to the convert.

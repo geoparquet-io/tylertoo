@@ -810,6 +810,7 @@ pub(super) fn convert_by_layer(
             &config,
             &mut (),
             retain_overviews.then_some((&overview, &mut retained_export, shared_zooms.as_slice())),
+            super::export::AbsentOrder::Warn,
         ) {
             Ok(TilesOutcome::Converted(report)) => report,
             Err(TilesError::Convert(e)) if super::tiles::convert_produced_nothing(&e) => {

@@ -1,7 +1,8 @@
 use super::*;
 use crate::overview::coalesce::COALESCED_COUNT_COLUMN;
 use crate::overview::convert::{
-    clustering_provenance, predicted_overview, writes_category_count, ConvertError, ConvertOptions,
+    clustering_provenance, is_category_count, predicted_overview, writes_category_count,
+    ConvertError, ConvertOptions,
 };
 use crate::overview::level::ClusteringProvenance;
 
@@ -488,7 +489,8 @@ fn resolve_moved_columns(
 pub(crate) enum AbsentOrder {
     /// `tiles`: one input, so the name is a typo.
     Refuse,
-    /// `pyramid`: each band has its own columns; its export warns.
+    /// `pyramid`, whose bands have columns of their own, and the layers of
+    /// `--layer-column`, whose category labels are their own: the export warns.
     Warn,
 }
 
@@ -562,6 +564,46 @@ pub(crate) fn check_columns(
         return Ok(resolve(withheld).or(counted));
     }
     Ok(counted)
+}
+
+/// Refuse a `--feature-order` by a `COL:value` count column the written
+/// `overview` does not have: the one name [`check_columns`] lets through that
+/// can still be a typo. The labels come from the whole input, and a sharded
+/// fleet replays them from its plan, so every job agrees.
+pub(crate) fn check_category_order(
+    overview: &Path,
+    order: &FeatureOrder,
+) -> Result<(), ExportError> {
+    let FeatureOrder::Column { name, .. } = order else {
+        return Ok(());
+    };
+    let reader = OverviewReader::open(overview)?;
+    let Some(categories) = reader
+        .meta()
+        .generalization
+        .as_ref()
+        .and_then(|g| g.clustering.as_ref())
+        .and_then(|c| c.categories.as_ref())
+        .filter(|c| is_category_count(&c.column, name))
+    else {
+        return Ok(());
+    };
+    let columns: Vec<String> = categories
+        .values
+        .iter()
+        .map(|value| categories.count_column(value))
+        .collect();
+    if columns.contains(name) {
+        return Ok(());
+    }
+    Err(ExportError::FeatureOrderColumn {
+        name: name.clone(),
+        available: columns
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    })
 }
 
 /// `options` without the `--cluster-categories` count columns it names:

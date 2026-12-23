@@ -7235,7 +7235,7 @@ pub(crate) fn writes_category_count(options: &ConvertOptions, name: &str) -> boo
 }
 
 /// Whether `name` is spelled `COL:value` for `column`.
-pub(super) fn is_category_count(column: &str, name: &str) -> bool {
+pub(crate) fn is_category_count(column: &str, name: &str) -> bool {
     name.strip_prefix(column)
         .is_some_and(|rest| rest.starts_with(':'))
 }

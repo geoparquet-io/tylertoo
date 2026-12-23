@@ -183,7 +183,7 @@ mod scan;
 mod store;
 mod valve;
 pub(crate) mod variable_depth;
-pub(crate) use self::driver::{check_columns, AbsentOrder};
+pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
 pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
@@ -2249,7 +2249,8 @@ fn export_pmtiles_validated(
     // `--feature-order level` work on an input whose own `level` column was
     // renamed to clear the reserved one: the source name is restored on
     // export, so that is the key the tile carries and the key to sort on.
-    // `tiles` refuses such a name before its convert ([`check_columns`]).
+    // `tiles` refuses such a name before its convert ([`check_columns`]), or
+    // a `COL:value` one after it ([`check_category_order`]).
     if let FeatureOrder::Column { name, .. } = &options.feature_order {
         if order_column_is_absent(reader.schema(), &published, &options.feature_order) {
             diagnostics.once(crate::diagnostics::Diagnostic::FeatureOrderColumnAbsent {

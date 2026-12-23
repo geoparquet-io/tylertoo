@@ -623,6 +623,11 @@ bands. `pyramid` checks every GeoParquet band before tiling the first one. If
 your tiles would lack the `--feature-order` column, `tiles` rejects the name.
 If the column is unavailable to `export-pmtiles` or a `pyramid` band, export
 keeps input order and warns with `Diagnostic::FeatureOrderColumnAbsent`.
+After conversion, when the `COL:value` labels are known, `tiles` uses
+`export::check_category_order` to reject a `--feature-order` label that the
+data lacks; sharded jobs apply the same check to labels replayed from the
+convert plan. A `--layer-column` layer has its own labels, so `tiles` warns
+instead.
 
 **The pre-export scan reads the bbox covering (#730).** Before any tiles,
 `scan_all_levels` counts each level's members per tile. Partition planning,
