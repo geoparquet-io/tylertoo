@@ -4613,6 +4613,8 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
+    // Before the normalization, which may open the input.
+    crate::atomic_output::check_writable(output_path)?;
     let adjusted = normalize_convert_options(source, options, Some(output_path), diagnostics)?;
     let options = adjusted.as_ref().unwrap_or(options);
     let validated = options.validate()?;
@@ -4635,7 +4637,6 @@ fn convert_to_overviews_validated(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
-    crate::atomic_output::check_writable(output_path)?;
     super::stream::run_stages(source, output_path, config, strategy, diagnostics, archive)
 }
 

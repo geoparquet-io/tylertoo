@@ -397,6 +397,15 @@ fn row_groups_are_selected_by_level_and_cells() {
         30
     );
     assert_eq!(reader.row_groups(2, Some(&[[0, 0, 0, world]])).len(), 0);
+    // A selection that leaves groups out still reads in input order.
+    let mut some = reader.row_groups(2, None);
+    some.retain(|g| g % 3 != 0);
+    let rows: Vec<u64> = read(&reader, 2, &some, &[], 4)
+        .unwrap()
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<UInt64Type>().values().to_vec())
+        .collect();
+    assert!(rows.len() > 1000 && rows.windows(2).all(|w| w[0] < w[1]));
 
     let narrow = LevelsWriterOptions {
         row_group: GroupCap {
