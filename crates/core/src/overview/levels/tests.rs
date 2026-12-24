@@ -1230,3 +1230,18 @@ proptest! {
         check_case(&case);
     }
 }
+
+/// Each batch a merge builds ahead is held decoded and built.
+#[test]
+fn a_merge_builds_ahead_only_as_wide_as_its_read() {
+    let ahead = |workers, profile| {
+        super::reader::build_ahead(&ReadTuning {
+            profile,
+            ..tuning(workers, 10)
+        })
+    };
+    assert_eq!(ahead(16, MemoryProfile::Bounded), 1);
+    assert_eq!(ahead(1, MemoryProfile::Auto), 1);
+    assert_eq!(ahead(3, MemoryProfile::Speed), 3);
+    assert_eq!(ahead(16, MemoryProfile::Speed), 8);
+}

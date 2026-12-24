@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
-use arrow_array::{Array, Int32Array, RecordBatch};
+use arrow_array::{Array, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use rayon::prelude::*;
@@ -18,10 +18,12 @@ use super::super::convert::ConvertError;
 use super::super::read::{read_in_order_capped, ReadFlow, ReadTuning};
 use super::super::reader::ReaderError;
 use super::super::writer::is_covering_column;
-use super::{is_own_column, overviews_json, own, Footer, Group, LevelsMeta, LEVELS_COLUMN};
+use super::LEVELS_COLUMN;
+use super::{is_own_column, overviews_json, own, FileLevel, Footer, Group, LevelsMeta};
 use crate::input::{InputError, InputSource};
 use crate::input_set::{ConvertSource, LeafView, RowGroupSelection, ViewRows};
 use crate::resolved_schema::ResolvedSchema;
+use crate::MemoryProfile;
 
 /// An open feature-once file, of either layout.
 #[derive(Debug)]
@@ -69,14 +71,16 @@ impl LevelsReader {
             .map_err(|e| wrong(e.to_string()))?;
         let (schema, roots) = published(&footer, &resolved);
         let ordered = in_order(&footer.groups);
-        let entries = match ordered {
-            true => mixed_entries(path, &footer, &metadata).map_err(footer_error)?,
+        let mut selections = match ordered {
+            true => selections(path, &footer, &metadata).map_err(footer_error)?,
             false => Vec::new(),
         };
         let views = (0..footer.meta.levels.len())
             .map(|level| {
-                let index = footer.meta.levels[level].index;
-                let rows = ordered.then(|| rows_up_to(&entries, index));
+                let rows = ordered.then(|| ViewRows {
+                    decoded: Arc::new(selections.iter_mut().map(|g| g[level].take()).collect()),
+                    filled: LEVELS_COLUMN.into(),
+                });
                 view(path, &footer, &metadata, level, rows)
             })
             .collect::<crate::Result<_>>()
@@ -261,7 +265,7 @@ impl LevelsReader {
                 self.footer.groups[g].map(|group| (group, rows))
             })
             .collect();
-        let mut merge = Merge::new(&groups, batch_rows.max(1));
+        let mut merge = Merge::new(&groups, batch_rows.max(1), build_ahead(&tuning));
         let mut flow = ReadFlow::Continue;
         read_in_order_capped(
             &self.views[level],
@@ -298,7 +302,7 @@ impl LevelsReader {
                 workers: 1,
                 avg_geom_bytes: None,
                 footer: None,
-                profile: crate::MemoryProfile::Bounded,
+                profile: MemoryProfile::Bounded,
             };
             self.read_level(level, &groups, &every, (tuning, None), |batch, _| {
                 rows += batch.num_rows();
@@ -357,19 +361,21 @@ fn published(footer: &Footer, resolved: &ResolvedSchema) -> (SchemaRef, Vec<usiz
     (Arc::new(Schema::new(fields)), roots)
 }
 
-/// The `level` of each row, of the row groups whose rows do not all share one.
-fn mixed_entries(
+/// Per row group and level, the rows in at that level, `None` for all of them:
+/// from the `level` pages of the groups that hold more than one.
+fn selections(
     path: &Path,
     footer: &Footer,
     metadata: &ReaderMetadata,
-) -> Result<Vec<Option<Int32Array>>, ParquetError> {
+) -> Result<Vec<Vec<Option<RowSelection>>>, ParquetError> {
+    let levels = &footer.meta.levels;
     footer
         .groups
         .par_iter()
         .enumerate()
         .map(|(i, group)| {
             if group.is_none_or(|g| g.levels.0 == g.levels.1) {
-                return Ok(None);
+                return Ok(vec![None; levels.len()]);
             }
             let rows = usize::try_from(metadata.metadata().row_group(i).num_rows()).unwrap_or(0);
             let pages =
@@ -382,7 +388,13 @@ fn mixed_entries(
             for batch in pages {
                 entries.extend_from_slice(batch?.column(0).as_primitive::<Int32Type>().values());
             }
-            Ok(Some(entries.into()))
+            let rows_in = |level: &FileLevel| {
+                let index = i32::from(level.index);
+                let rows = BooleanBuffer::collect_bool(entries.len(), |i| entries[i] <= index);
+                (rows.count_set_bits() < rows.len())
+                    .then(|| RowSelection::from_boolean_buffer(rows))
+            };
+            Ok(levels.iter().map(rows_in).collect())
         })
         .collect()
 }
@@ -391,24 +403,6 @@ fn mixed_entries(
 fn in_order(groups: &[Option<Group>]) -> bool {
     let groups: Vec<_> = groups.iter().flatten().collect();
     groups.windows(2).all(|w| w[0].rows.1 < w[1].rows.0)
-}
-
-/// The rows of a level: of those in at level `index`, the ones that draw.
-fn rows_up_to(entries: &[Option<Int32Array>], index: u8) -> ViewRows {
-    let decoded = entries
-        .iter()
-        .map(|entries| {
-            let entries = entries.as_ref()?.values();
-            let within =
-                BooleanBuffer::collect_bool(entries.len(), |i| entries[i] <= i32::from(index));
-            (within.count_set_bits() < within.len())
-                .then(|| RowSelection::from_boolean_buffer(within))
-        })
-        .collect();
-    ViewRows {
-        decoded: Arc::new(decoded),
-        filled: LEVELS_COLUMN.into(),
-    }
 }
 
 /// The file restricted to level `level`'s child of every per-level column, and
@@ -468,8 +462,9 @@ struct Merge<'a> {
     seen: usize,
     /// The batch being filled.
     next: Picks,
-    /// Full batches to build, up to [`BUILD_AHEAD`].
+    /// Full batches to build, up to `ahead` ([`build_ahead`]).
     ready: Vec<Picks>,
+    ahead: usize,
     batch_rows: usize,
     waited: Duration,
 }
@@ -482,9 +477,17 @@ struct Picks {
     rows: Vec<(usize, usize)>,
 }
 
-/// Batches built at once: the copy is most of a merge's work, and picking
-/// rows for the next batch needs none of it.
-const BUILD_AHEAD: usize = 8;
+/// Batches a merge builds at once: the copy is most of its work, and picking
+/// rows for the next batch needs none of it. Each is held twice, decoded and
+/// built, so a read told to hold little builds one.
+/// shortcut: outside the read's grant, charge it if a product's export peaks
+/// past its budget.
+pub(super) fn build_ahead(tuning: &ReadTuning) -> usize {
+    match tuning.profile {
+        MemoryProfile::Bounded => 1,
+        MemoryProfile::Auto | MemoryProfile::Speed => tuning.workers.clamp(1, 8),
+    }
+}
 
 /// A decoded batch and which of its rows draw.
 struct Waiting {
@@ -547,7 +550,7 @@ impl Run {
 type Sink<'s> = dyn FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError> + 's;
 
 impl<'a> Merge<'a> {
-    fn new(groups: &'a [(Group, usize)], batch_rows: usize) -> Self {
+    fn new(groups: &'a [(Group, usize)], batch_rows: usize, ahead: usize) -> Self {
         let mut ends: Vec<u64> = Vec::new();
         let run_of = groups
             .iter()
@@ -571,6 +574,7 @@ impl<'a> Merge<'a> {
             seen: 0,
             next: Picks::default(),
             ready: Vec::new(),
+            ahead,
             batch_rows,
             waited: Duration::ZERO,
         }
@@ -674,7 +678,7 @@ impl<'a> Merge<'a> {
                 for run in &mut self.runs {
                     run.source = None;
                 }
-                if self.ready.len() == BUILD_AHEAD {
+                if self.ready.len() == self.ahead {
                     if let ReadFlow::Stop = self.emit(sink)? {
                         return Ok(ReadFlow::Stop);
                     }
@@ -685,23 +689,29 @@ impl<'a> Merge<'a> {
 
     /// Build the ready batches and hand them on in order.
     fn emit(&mut self, sink: &mut Sink<'_>) -> Result<ReadFlow, ConvertError> {
+        let ready = std::mem::take(&mut self.ready);
         // Threads of its own, not the pool: the pool's workers may be waiting
         // for these rows.
-        let ready = std::mem::take(&mut self.ready);
-        let built = std::thread::scope(|scope| {
-            let threads: Vec<_> = ready
-                .iter()
-                .map(|p| {
-                    std::thread::Builder::new()
-                        .name("tylertoo-merge".into())
-                        .spawn_scoped(scope, || gather(&p.sources, &p.rows))
-                })
-                .collect::<Result<_, _>>()?;
-            let join = |t: std::thread::ScopedJoinHandle<'_, _>| {
-                t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-            };
-            Ok::<Vec<_>, std::io::Error>(threads.into_iter().map(join).collect())
-        })?;
+        let threads = || {
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = ready
+                    .iter()
+                    .map(|p| {
+                        std::thread::Builder::new()
+                            .name("tylertoo-merge".into())
+                            .spawn_scoped(scope, || gather(&p.sources, &p.rows))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let join = |t: std::thread::ScopedJoinHandle<'_, _>| {
+                    t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                };
+                Ok::<Vec<_>, std::io::Error>(threads.into_iter().map(join).collect())
+            })
+        };
+        let built = match ready.as_slice() {
+            [one] => vec![gather(&one.sources, &one.rows)],
+            _ => threads()?,
+        };
         for batches in built {
             for batch in batches? {
                 if let ReadFlow::Stop = sink(batch, std::mem::take(&mut self.waited))? {

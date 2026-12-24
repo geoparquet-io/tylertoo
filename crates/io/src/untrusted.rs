@@ -5103,8 +5103,6 @@ mod tests {
         assert!(err.contains("block"), "{err}");
     }
 
-    /// Dictionaries arrow does not merge pass an Int8 key by their size alone;
-    /// their picked values pass it only when there are too many.
     /// A file whose writer named a dictionary of fixed-size binary, as pyarrow
     /// does, is copied without changing a value, at the top level and nested.
     #[test]
@@ -5216,6 +5214,8 @@ mod tests {
         }
     }
 
+    /// Dictionaries arrow does not merge pass an Int8 key by their size alone;
+    /// their picked values pass it only when there are too many.
     #[test]
     fn interleave_delivered_joins_narrow_dictionaries_by_their_picked_values() {
         use arrow_array::cast::AsArray;
