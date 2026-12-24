@@ -31,6 +31,8 @@ pub(super) struct GroupRows {
     pub(super) row_group: usize,
     pub(super) first: u64,
     pub(super) last: u64,
+    /// The last row that it or any group before it may hold.
+    pub(super) reach: u64,
 }
 
 impl FeatureOnce {
@@ -198,7 +200,6 @@ impl OverviewFile {
                 Ok(FilePlane::new(crs, finest_zoom, opts))
             }
             Self::Once(f) => {
-                f.reader.resolved_schema().record_diagnostics(diagnostics);
                 let grid = f.reader.meta().grid();
                 if Grid::for_tiles(finest_zoom, opts.extent).exponent() > grid.exponent() {
                     return Err(ReaderError::Conformance(format!(
@@ -346,6 +347,16 @@ impl OverviewFile {
     /// ([`Self::rows_by_input`]), by their first.
     pub(super) fn rows_of_groups(&self, level: usize) -> Result<Vec<GroupRows>, ReaderError> {
         let groups = self.band(level)?;
+        let mut reach = 0;
+        let mut group = |row_group, (first, last): (u64, u64)| {
+            reach = last.max(reach);
+            GroupRows {
+                row_group,
+                first,
+                last,
+                reach,
+            }
+        };
         Ok(match self {
             Self::Bands(r) => {
                 let mut next = 0;
@@ -356,24 +367,13 @@ impl OverviewFile {
                     .map(|row_group| {
                         let first = next;
                         next += rows(row_group);
-                        GroupRows {
-                            row_group,
-                            first,
-                            last: next - 1,
-                        }
+                        group(row_group, (first, next - 1))
                     })
                     .collect()
             }
             Self::Once(f) => groups
                 .into_iter()
-                .filter_map(|row_group| {
-                    let (first, last) = f.reader.group_rows(row_group)?;
-                    Some(GroupRows {
-                        row_group,
-                        first,
-                        last,
-                    })
-                })
+                .filter_map(|g| Some(group(g, f.reader.group_rows(g)?)))
                 .collect(),
         })
     }
@@ -437,6 +437,56 @@ impl OverviewFile {
                 failed.map_or(Ok(()), Err)
             }
         }
+    }
+
+    /// Of `group`, the rows of `wanted` by level, ascending
+    /// ([`Self::rows_by_input`]), with every column, and their names.
+    pub(super) fn read_wanted(
+        &self,
+        group: &GroupRows,
+        wanted: &BTreeMap<usize, Vec<u64>>,
+        mut on_batch: impl FnMut(usize, &RecordBatch, &[u64]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        if let Self::Once(f) = self {
+            let at: BTreeMap<usize, usize> = f.levels.iter().copied().zip(0..).collect();
+            let wanted = wanted
+                .iter()
+                .map(|(&level, rows)| (f.levels[level], rows.clone()))
+                .collect();
+            let mut failed = None;
+            f.reader
+                .read_rows(group.row_group, &wanted, |level, batch, ids| {
+                    let done = on_batch(at[&level], batch, ids);
+                    failed = done.err();
+                    Ok(if failed.is_some() {
+                        ReadFlow::Stop
+                    } else {
+                        ReadFlow::Continue
+                    })
+                })
+                .map_err(read_error)?;
+            return failed.map_or(Ok(()), Err);
+        }
+        for (&level, rows) in wanted {
+            let last = rows.last().copied().unwrap_or(0);
+            self.read_rows(level, std::slice::from_ref(group), None, |batch, ids| {
+                let (names, places): (Vec<u64>, Vec<u32>) = rows
+                    .iter()
+                    .filter_map(|r| Some((r, ids.binary_search(r).ok()? as u32)))
+                    .unzip();
+                if !names.is_empty() {
+                    let places = arrow_array::UInt32Array::from(places);
+                    let taken = arrow_select::take::take_record_batch(batch, &places)?;
+                    on_batch(level, &taken, &names)?;
+                }
+                Ok(if ids.last().is_some_and(|&id| id >= last) {
+                    ReadFlow::Stop
+                } else {
+                    ReadFlow::Continue
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// The level-banded reader, for tests of that format.

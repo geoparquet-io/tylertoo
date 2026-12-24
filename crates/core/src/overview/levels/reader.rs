@@ -1,18 +1,18 @@
 //! Reads one level of a feature-once file, in input order.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
-use arrow_array::{Array, RecordBatch};
-use arrow_buffer::BooleanBuffer;
+use arrow_array::{Array, RecordBatch, UInt32Array};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use rayon::prelude::*;
-use tylertoo_io::{ParquetError, ReaderMetadata, RowSelection, Statistics};
+use tylertoo_io::{ParquetError, ProjectionMask, ReaderMetadata, RowSelection, Statistics};
 
 use super::super::convert::ConvertError;
 use super::super::read::{read_in_order_capped, ReadFlow, ReadTuning};
@@ -28,6 +28,7 @@ use crate::MemoryProfile;
 /// An open feature-once file, of either layout.
 #[derive(Debug)]
 pub(in crate::overview) struct LevelsReader {
+    path: PathBuf,
     resolved: ResolvedSchema,
     metadata: ReaderMetadata,
     footer: Footer,
@@ -86,6 +87,7 @@ impl LevelsReader {
             .collect::<crate::Result<_>>()
             .map_err(|e| wrong(e.to_string()))?;
         Ok(Self {
+            path: path.to_path_buf(),
             resolved,
             metadata,
             footer,
@@ -238,16 +240,7 @@ impl LevelsReader {
             .iter()
             .map(|&i| read.binary_search(&self.roots[i]).expect("read"))
             .collect();
-        let flatten = |batch: &RecordBatch| {
-            let columns = at
-                .iter()
-                .map(|&i| match self.is_per_level(read[i]) {
-                    true => batch.column(i).as_struct().column(0).clone(),
-                    false => batch.column(i).clone(),
-                })
-                .collect();
-            RecordBatch::try_new(schema.clone(), columns)
-        };
+        let flatten = |batch: &RecordBatch| self.at_level(batch, &schema, (&read, &at), 0);
 
         let selection = RowGroupSelection::from_parts(vec![row_groups.to_vec()]);
         // The rows a decoded batch may hold bound a merged one too, by their
@@ -295,6 +288,119 @@ impl LevelsReader {
         )?;
         if matches!(flow, ReadFlow::Continue) {
             merge.finish(&mut on_batch)?;
+        }
+        Ok(())
+    }
+
+    /// `batch`, of the file columns `read`, as `schema`, whose columns lie
+    /// `at` those places in it, at the level of each struct's child `child`.
+    fn at_level(
+        &self,
+        batch: &RecordBatch,
+        schema: &SchemaRef,
+        (read, at): (&[usize], &[usize]),
+        child: usize,
+    ) -> Result<RecordBatch, arrow_schema::ArrowError> {
+        let columns = at
+            .iter()
+            .map(|&i| match self.is_per_level(read[i]) {
+                true => batch.column(i).as_struct().column(child).clone(),
+                false => batch.column(i).clone(),
+            })
+            .collect();
+        RecordBatch::try_new(schema.clone(), columns)
+    }
+
+    /// Of row group `row_group`, the rows of `wanted`, which holds levels and
+    /// ascending input rows for each: with every column, as that level has
+    /// them, and beside their input rows. Decodes the group once, however
+    /// many levels are asked for, and of it only these rows.
+    pub(in crate::overview) fn read_rows(
+        &self,
+        row_group: usize,
+        wanted: &BTreeMap<usize, Vec<u64>>,
+        mut on_batch: impl FnMut(usize, &RecordBatch, &[u64]) -> Result<ReadFlow, ConvertError>,
+    ) -> Result<(), ConvertError> {
+        let Some(group) = self.footer.groups[row_group] else {
+            return Ok(());
+        };
+        let open = |roots: &[usize], leaves: Option<&[usize]>| {
+            let descr = self.metadata.metadata().file_metadata().schema_descr();
+            let mut mask = ProjectionMask::roots(descr, roots.iter().copied());
+            if let Some(leaves) = leaves {
+                mask.intersect(&ProjectionMask::leaves(descr, leaves.iter().copied()));
+            }
+            let file = File::open(&self.path)?;
+            let file = tylertoo_io::open_parquet_with_metadata(file, self.metadata.clone());
+            Ok::<_, ConvertError>(file.with_projection(mask).with_row_groups(vec![row_group]))
+        };
+        // Where each wanted row is. Input rows ascend in a group.
+        let rows = usize::try_from(self.metadata.metadata().row_group(row_group).num_rows());
+        let rows = rows.unwrap_or(0);
+        let mut ids: Vec<u64> = Vec::new();
+        if (group.rows.1 - group.rows.0).checked_add(1) != Some(rows as u64) {
+            let pages = open(&[self.footer.input_row], None)?.build();
+            for batch in pages? {
+                let batch = batch?;
+                ids.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+            }
+        }
+        let place = |row: &u64| match ids.is_empty() {
+            true => usize::try_from(row.checked_sub(group.rows.0)?).ok(),
+            false => ids.binary_search(row).ok(),
+        };
+        let mut found = BooleanBufferBuilder::new(rows);
+        found.append_n(rows, false);
+        for i in wanted.values().flatten().filter_map(place) {
+            if i < rows {
+                found.set_bit(i, true);
+            }
+        }
+        let found = found.finish();
+        if found.count_set_bits() == 0 {
+            return Ok(());
+        }
+        let mut selected = vec![None; row_group + 1];
+        selected[row_group] = Some(RowSelection::from_boolean_buffer(found));
+
+        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
+        let read = self.file_columns(&every);
+        let at: Vec<usize> = every
+            .iter()
+            .map(|&i| read.binary_search(&self.roots[i]).expect("read"))
+            .collect();
+        let leaves: Vec<usize> = wanted
+            .keys()
+            .flat_map(|&level| self.views[level].leaves().unwrap_or(&[]))
+            .copied()
+            .collect();
+        let batches = open(&read, Some(&leaves))?
+            .with_selected_rows(Arc::new(selected))
+            .build();
+        for batch in batches? {
+            let batch = batch?;
+            // A level's child comes before those of the levels after it.
+            for (child, (&level, rows)) in wanted.iter().enumerate() {
+                let batch = self.at_level(&batch, &self.schema, (&read, &at), child)?;
+                let packed = batch.column(every.len() - 1).as_binary::<i32>();
+                let ids = input_rows(&batch);
+                let of_level = (0..batch.num_rows()).filter(|&i| {
+                    packed.is_valid(i)
+                        && packed.value_length(i) > 0
+                        && rows.binary_search(&ids[i]).is_ok()
+                });
+                let kept = UInt32Array::from_iter_values(of_level.map(|i| i as u32));
+                if kept.is_empty() {
+                    continue;
+                }
+                let batch = match kept.len() == batch.num_rows() {
+                    true => batch,
+                    false => arrow_select::take::take_record_batch(&batch, &kept)?,
+                };
+                if matches!(on_batch(level, &batch, input_rows(&batch))?, ReadFlow::Stop) {
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }

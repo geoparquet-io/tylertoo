@@ -2886,6 +2886,8 @@ mod packed_props;
 #[cfg(test)]
 mod check_columns_tests;
 #[cfg(test)]
+mod once_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "export/valve_cost_tests.rs"]
