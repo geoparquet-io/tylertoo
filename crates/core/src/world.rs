@@ -179,7 +179,7 @@ impl Grid {
 
     /// Append `g`, in world units, to `buf`. Any geometry that is already on
     /// cell centres comes back from [`Self::unpack`] bit for bit, except a
-    /// ring of one vertex, which comes back empty.
+    /// ring of one vertex, which comes back closed by itself.
     pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
         Packer {
             grid: self,
@@ -264,7 +264,7 @@ impl Packer<'_> {
         self.count(1 + p.interiors().len());
         for r in std::iter::once(p.exterior()).chain(p.interiors()) {
             // `geo` closes every ring, so the last vertex repeats the first.
-            let open = &r.0[..r.0.len().saturating_sub(1)];
+            let open = &r.0[..r.0.len() - usize::from(r.0.len() > 1)];
             self.count(open.len());
             self.coords(open);
         }
@@ -450,6 +450,20 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_ring_of_one_vertex_keeps_it() {
+        let grid = Grid::for_tiles(14, 4096);
+        let at = grid.snap(from_lnglat(1.0, 2.0));
+        let one = Polygon::new(LineString(vec![at]), vec![]);
+        assert_eq!(one.exterior().0.len(), 1);
+        let mut buf = Vec::new();
+        grid.pack(&mut buf, &one.into());
+        let Ok(Geometry::Polygon(back)) = grid.unpack(&buf) else {
+            panic!("no polygon");
+        };
+        assert_eq!(back.exterior().0, [at, at]);
+    }
+
     fn round_trip(grid: Grid, g: &Geometry<f64>) -> Geometry<f64> {
         let mut buf = Vec::new();
         grid.pack(&mut buf, g);
@@ -482,7 +496,7 @@ mod tests {
 
     fn leaf() -> impl Strategy<Value = Geometry<f64>> {
         let coords = |n| prop::collection::vec(position(), n);
-        // Closed by `geo`, so no ring has the one vertex that is not kept.
+        // Closed by `geo`, so no ring has one vertex, which comes back twice.
         let ring = || coords(0..6).prop_filter("one vertex", |c| c.len() != 1);
         let poly = move || {
             (ring(), prop::collection::vec(ring(), 0..3)).prop_map(|(e, i)| {

@@ -60,7 +60,7 @@ pub(super) struct WaveRows {
 /// The read half of [`process_wave`]: the wave's members, bucketed per
 /// partition.
 pub(super) struct CollectedWave {
-    pub(super) buckets: Vec<Vec<Member>>,
+    pub(super) buckets: Vec<Vec<PackedMember>>,
     pub(super) rows_read: u64,
     pub(super) collect_secs: f64,
 }
@@ -73,7 +73,7 @@ pub(super) fn collect_wave(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<CollectedWave, ExportError> {
     let t_collect = Instant::now();
-    let mut buckets: Vec<Vec<Member>> = (0..wave.len()).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<PackedMember>> = (0..wave.len()).map(|_| Vec::new()).collect();
     let rows_read = collect_into(ctx, wave, &mut buckets, diagnostics)?;
     Ok(CollectedWave {
         buckets,
@@ -1062,7 +1062,7 @@ pub(super) fn clip_group(
                         crate::tile_trace::job(zoom, || {
                             ExportTimers::time(&timers.clip, || {
                                 let mut members = shared_tile_members(
-                                    MemberSource::Owned(g),
+                                    (&g, &mut None),
                                     finest_zoom,
                                     ctx.zoom,
                                     (ctx.plane.grid, ctx.opts),
@@ -1230,11 +1230,15 @@ pub(super) fn finish_group(
 /// multi-wave level's single read (#740) into a [`MemberStore`], whose waves
 /// the drain then takes, or replays from spill, one at a time.
 pub(super) trait MemberSink: Send {
-    fn append(&mut self, partition: usize, members: Vec<Member>) -> Result<(), ExportError>;
+    fn append(&mut self, partition: usize, members: Vec<PackedMember>) -> Result<(), ExportError>;
 }
 
-impl MemberSink for Vec<Vec<Member>> {
-    fn append(&mut self, partition: usize, mut members: Vec<Member>) -> Result<(), ExportError> {
+impl MemberSink for Vec<Vec<PackedMember>> {
+    fn append(
+        &mut self,
+        partition: usize,
+        mut members: Vec<PackedMember>,
+    ) -> Result<(), ExportError> {
         let bucket = &mut self[partition];
         if bucket.is_empty() {
             *bucket = members;
@@ -1254,7 +1258,7 @@ pub(super) struct LevelStoreSink<'a> {
 }
 
 impl MemberSink for LevelStoreSink<'_> {
-    fn append(&mut self, partition: usize, members: Vec<Member>) -> Result<(), ExportError> {
+    fn append(&mut self, partition: usize, members: Vec<PackedMember>) -> Result<(), ExportError> {
         let wave = self.plan.wave_of(partition);
         members
             .into_iter()
@@ -1280,7 +1284,7 @@ pub(super) struct ChunkInput<'a> {
 /// `(input row, feature id)` of each of its rows that carries a
 /// `--feature-id`, in row order.
 pub(super) struct ChunkMembers {
-    pub(super) buckets: Vec<Vec<Member>>,
+    pub(super) buckets: Vec<Vec<PackedMember>>,
     pub(super) losses: Vec<(u64, u64)>,
 }
 
@@ -1526,76 +1530,35 @@ fn owned_members(geom: &Geometry<f64>, pieces: Vec<(u64, TilePiece)>) -> Vec<(u6
         .collect()
 }
 
-/// A feature's decoded geometry, as [`shared_tile_members`] takes it: its
-/// own, or shared with other levels (the partitioning fill, #815).
-pub(super) enum MemberSource<'a> {
-    Owned(Geometry<f64>),
-    Shared(&'a Arc<Geometry<f64>>),
-}
-
-/// `source`'s members at `zoom`, at its finest-zoom simplification when
-/// `finest` is set, as member geometries. A tile that holds the feature
-/// whole takes the geometry instead of a copy (manby holds each feature
-/// once): an owned geometry moves into its one whole tile, or into one `Arc`
-/// that two or more share; a shared source is shared as it is. A point holds
-/// no coordinate heap, so its tiles hold it inline.
+/// `src`'s members at `zoom`, at its finest-zoom simplification when `finest`
+/// is set, packed. The tiles that hold the feature whole share one packed
+/// copy, `whole`, which the caller keeps for the feature's other levels.
+/// Packing snaps a clipped piece's own vertices, at tile edges and crossings,
+/// to the grid.
 pub(super) fn shared_tile_members(
-    source: MemberSource<'_>,
+    (src, whole): (&Geometry<f64>, &mut Option<MemberGeom>),
     finest: Finest<'_>,
     zoom: u8,
     (grid, opts): (Grid, &ExportOptions),
     (key_lo, key_hi): (u64, u64),
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Vec<(u64, MemberGeom)> {
-    let src: &Geometry<f64> = match &source {
-        MemberSource::Owned(g) => g,
-        MemberSource::Shared(g) => g,
+) -> TileMembers {
+    let geom = finest_zoom_geometry(src, finest, opts, diagnostics);
+    let mut simplified = None;
+    let whole = match geom {
+        std::borrow::Cow::Owned(_) => &mut simplified,
+        std::borrow::Cow::Borrowed(_) => whole,
     };
-    let point = matches!(src, Geometry::Point(_));
-    let simplified = match finest_zoom_geometry(src, finest, opts, diagnostics) {
-        std::borrow::Cow::Owned(g) => Some(g),
-        std::borrow::Cow::Borrowed(_) => None,
-    };
-    let pieces = feature_tile_pieces(
-        simplified.as_ref().unwrap_or(src),
-        zoom,
-        opts,
-        key_lo,
-        key_hi,
-        None,
-        diagnostics,
-    );
-    let mut left = pieces
-        .iter()
-        .filter(|(_, piece)| matches!(piece, TilePiece::Whole))
-        .count();
-    let (shared, mut owned) = match (simplified, source) {
-        _ if left == 0 => (None, None),
-        (None, MemberSource::Shared(g)) if !point => (Some(Arc::clone(g)), None),
-        (None, MemberSource::Shared(g)) => (None, Some((**g).clone())),
-        (Some(g), _) | (None, MemberSource::Owned(g)) if left > 1 && !point => {
-            (Some(Arc::new(g)), None)
-        }
-        (Some(g), _) | (None, MemberSource::Owned(g)) => (None, Some(g)),
-    };
-    pieces
+    feature_tile_pieces(&geom, zoom, opts, key_lo, key_hi, None, diagnostics)
         .into_iter()
-        .map(|(key, piece)| match piece {
-            TilePiece::Whole => {
-                left -= 1;
-                let geom = match &shared {
-                    Some(g) => MemberGeom::Shared(Arc::clone(g)),
-                    // The last whole tile takes it; earlier ones (points) copy.
-                    None if left == 0 => MemberGeom::Owned(owned.take().expect("whole geometry")),
-                    None => MemberGeom::Owned(owned.clone().expect("whole geometry")),
-                };
-                (key, geom)
-            }
-            TilePiece::Clipped(mut g) => {
-                // The clip's own vertices, at tile edges and crossings.
-                g.map_coords_in_place(|c| grid.snap(c));
-                (key, MemberGeom::Owned(g))
-            }
+        .map(|(key, piece)| {
+            let geom = match piece {
+                TilePiece::Whole => whole
+                    .get_or_insert_with(|| MemberGeom::pack(grid, &geom))
+                    .clone(),
+                TilePiece::Clipped(g) => MemberGeom::pack(grid, &g),
+            };
+            (key, geom)
         })
         .collect()
 }
@@ -2249,8 +2212,7 @@ mod tests {
                             geo::coord! { x: x + dx, y: y + dy },
                         )
                         .to_polygon(),
-                    )
-                    .into(),
+                    ),
                     props: SharedProps::new(vec![(Arc::from("n"), PropertyValue::UInt(i))]),
                     id: Some(i),
                     bbox,
@@ -2483,8 +2445,7 @@ mod tests {
                     geo::coord! { x: lng1, y: tb.lat_max },
                 )
                 .to_polygon(),
-            )
-            .into(),
+            ),
             props: SharedProps::new(vec![(
                 Arc::from("name"),
                 PropertyValue::String(name.to_string()),

@@ -1332,7 +1332,7 @@ fn valve_sample_bytes(
                                     key: t.key,
                                     seq: attrs.input_row(k, place),
                                     rank: attrs.rank(k, u64::from(*r)),
-                                    geom: g.into(),
+                                    geom: g,
                                     props: props.clone(),
                                     id,
                                     bbox: GapBox::NONE,

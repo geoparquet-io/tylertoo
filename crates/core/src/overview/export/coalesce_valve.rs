@@ -213,7 +213,7 @@ impl Merged<'_> {
         }
         self.members
             .iter()
-            .map(|&i| match &*self.ordered[i].geom {
+            .map(|&i| match &self.ordered[i].geom {
                 Geometry::Rect(_) => 5,
                 Geometry::Triangle(_) => 4,
                 g => g.coords_count(),
@@ -402,7 +402,7 @@ mod tests {
             seq,
             rank: super::super::point_rank(seq),
             bbox: GapBox::of(&geom),
-            geom: geom.into(),
+            geom,
             props: SharedProps::new(vec![(Arc::from("n"), crate::mvt::PropertyValue::UInt(seq))]),
             id: Some(seq * 10),
             layer,
@@ -619,7 +619,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out
             .iter()
-            .all(|m| std::ptr::eq(m.geometry(), &*m.target.geom)));
+            .all(|m| std::ptr::eq(m.geometry(), &m.target.geom)));
     }
 
     #[test]

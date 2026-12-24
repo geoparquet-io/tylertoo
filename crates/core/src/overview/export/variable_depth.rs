@@ -26,11 +26,11 @@ use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
     export_level_groups, for_each_member_key, group_schedule, key_to_xy, plan_level, plan_levels,
-    size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key, BandRead, CheckpointCtx,
-    EncodedTile, ExportError, ExportLevelCtx, ExportOptions, ExportProgress, ExportTimers,
-    FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory, LevelScan, Member, PartitionBudget,
-    PublishedNames, ResolvedFeatureId, StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT,
-    DEFAULT_TILE_SIZE_LIMIT,
+    size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key, unpack_tile, BandRead,
+    CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions, ExportProgress,
+    ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
+    PackedMember, PartitionBudget, PublishedNames, ResolvedFeatureId, StreamingPmtilesWriter,
+    TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
 use crate::tile::{TileBounds, TileCoord};
@@ -988,7 +988,7 @@ pub(super) struct Probed {
 /// Probe one wave's tiles from their canonical `members`, adding the ones
 /// that stop to `level`.
 fn probe_wave(
-    mut members: Vec<Member>,
+    mut members: Vec<PackedMember>,
     ctx: &LevelCtx<'_>,
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -997,19 +997,19 @@ fn probe_wave(
     members.par_sort_unstable_by_key(|m| (m.key, m.seq));
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
-    let mut tiles: Vec<(usize, &mut [Member])> = members
+    let mut tiles: Vec<(usize, &mut [PackedMember])> = members
         .chunk_by_mut(|a, b| a.key == b.key)
         .enumerate()
         .collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
-    let mut stops: Vec<(usize, &[Member], TileMvt, Vec<_>)> = tiles
+    let mut stops: Vec<(usize, &[PackedMember], TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
         .map(|(i, tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
             sort_tile_for_encode(tile, &opts.feature_order);
-            let tile: &[Member] = tile;
-            Ok(probe_tile(ctx.gzip_cache, tile, zoom, opts)?
+            let tile: &[PackedMember] = tile;
+            Ok(probe_tile(ctx.gzip_cache, &unpack_tile(tile)?, zoom, opts)?
                 .map(|(mvt, events)| (i, tile, mvt, events)))
         })
         .filter_map(Result::transpose)

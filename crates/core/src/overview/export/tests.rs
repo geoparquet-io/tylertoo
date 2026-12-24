@@ -2993,7 +2993,7 @@ fn parallel_encode_threshold_counts_vertices() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: placed(&geom).into(),
+        geom: placed(&geom),
         props: SharedProps::new(Vec::new()),
         id: None,
         bbox: GapBox::NONE,
@@ -3064,7 +3064,7 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
                 key: 0,
                 seq: i as u64,
                 rank: point_rank(i as u64),
-                geom: placed(&geom).into(),
+                geom: placed(&geom),
                 props: SharedProps::new(props),
                 id: None,
                 bbox: GapBox::NONE,
@@ -4334,7 +4334,7 @@ pub(super) fn tile_mvt(key: u64, geom: &Geometry<f64>, zoom: u8, opts: &ExportOp
         key,
         seq: 0,
         rank: point_rank(0),
-        geom: geom.clone().into(),
+        geom: geom.clone(),
         props: SharedProps::new(Vec::new()),
         id: None,
         bbox: GapBox::NONE,
@@ -4537,127 +4537,63 @@ fn out_of_domain_point_is_drawn_at_its_wrapped_longitude() {
     }
 }
 
-/// Every tile that holds a feature whole shares the decoded geometry
+/// Every tile that holds a feature whole shares one packed geometry
 /// instead of holding its own copy (manby holds each feature once).
 #[test]
 fn tiles_holding_a_feature_whole_share_its_geometry() {
     let opts = ExportOptions::default();
     let zoom = 4;
-    let square = |x: f64, y: f64| {
-        placed(&Geometry::Polygon(
-            geo::Rect::new(
-                geo::coord! { x: x, y: y },
-                geo::coord! { x: x + 1e-6, y: y + 1e-6 },
-            )
-            .to_polygon(),
-        ))
+    let square = |x: f64, y: f64| placed(&rect_polygon(x, y, x + 1e-6, y + 1e-6));
+    let split = |g: &Geometry<f64>, whole: &mut Option<MemberGeom>| {
+        shared_tile_members(
+            (g, whole),
+            None,
+            zoom,
+            (plane().grid, &opts),
+            (0, u64::MAX),
+            &crate::diagnostics::Diagnostics::default(),
+        )
     };
-    // On the x=7 | x=8 border: inside both tiles' buffers.
-    let source = Arc::new(square(1e-7, 10.0));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    assert_eq!(members.len(), 2);
-    let shared = |members: &[(u64, MemberGeom)], key: u64, source: &Arc<Geometry<f64>>| {
-        members
-            .iter()
-            .any(|(k, g)| *k == key && matches!(g, MemberGeom::Shared(g) if Arc::ptr_eq(g, source)))
+    let shares = |g: &MemberGeom, whole: &Option<MemberGeom>| match (g, whole) {
+        (MemberGeom::Packed(_, a), Some(MemberGeom::Packed(_, b))) => Arc::ptr_eq(a, b),
+        _ => false,
     };
-    for (key, _) in &members {
-        assert!(
-            shared(&members, *key, &source),
-            "tile {key} holds its own copy"
-        );
+    // On the x=7 | x=8 border: inside both tiles' buffers, at every level.
+    let (source, mut whole) = (square(1e-7, 10.0), None);
+    for _level in 0..2 {
+        let members = split(&source, &mut whole);
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|(_, g)| shares(g, &whole)));
     }
-
-    // Without a geometry other levels share, two whole tiles share one
-    // copy, and a single whole tile holds its own.
-    let members = shared_tile_members(
-        MemberSource::Owned((*source).clone()),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    let [(_, MemberGeom::Shared(a)), (_, MemberGeom::Shared(b))] = &members[..] else {
-        panic!("two whole tiles hold their own copies");
-    };
-    assert!(Arc::ptr_eq(a, b));
-    let inside = square(11.0, 10.0);
-    let coords = |g: &Geometry<f64>| match g {
-        Geometry::Polygon(p) => p.exterior().0.as_ptr(),
-        _ => unreachable!(),
-    };
-    let decoded = coords(&inside);
-    let members = shared_tile_members(
-        MemberSource::Owned(inside),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
-    let [(_, MemberGeom::Owned(g))] = &members[..] else {
-        panic!("one whole tile holds its own geometry");
-    };
-    assert_eq!(coords(g), decoded, "the tile copied the decoded geometry");
 
     // A feature past the direct clip budget takes the cascade: the one
     // tile that holds it whole shares it too.
     let line: geo::LineString<f64> = (0..=DIRECT_CLIP_BUDGET)
         .map(|i| geo::coord! { x: 11.0 + i as f64 * 1e-6, y: 10.0 })
         .collect();
-    let source = Arc::new(placed(&Geometry::LineString(line)));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    let mut whole = None;
+    let members = split(&placed(&Geometry::LineString(line)), &mut whole);
     assert_eq!(members.len(), 1);
-    assert!(
-        shared(&members, members[0].0, &source),
-        "the cascade copied it"
-    );
+    assert!(shares(&members[0].1, &whole), "the cascade copied it");
 
     // On the world edge, the stored copy's tile shares it; the shifted
     // copy in the far tile's buffer is its own.
     let lng = 180.0 - 0.5 * buffer_deg(zoom, &opts);
-    let source = Arc::new(square(lng, 10.0));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    let mut whole = None;
+    let members = split(&square(lng, 10.0), &mut whole);
     let y = crate::tile::lng_lat_to_tile(lng, 10.0, zoom).y;
-    assert!(shared(&members, tile_key(15, y, zoom), &source));
-    assert!(!shared(&members, tile_key(0, y, zoom), &source));
+    for (key, g) in &members {
+        assert_eq!(shares(g, &whole), *key == tile_key(15, y, zoom));
+    }
+    assert_eq!(members.len(), 2);
 
-    // A point has no coordinates to share: each tile holds it inline.
-    let source = Arc::new(placed(&Geometry::Point(geo::Point::new(1e-6, 10.0))));
-    let members = shared_tile_members(
-        MemberSource::Shared(&source),
-        None,
-        zoom,
-        (plane().grid, &opts),
-        (0, u64::MAX),
-        &crate::diagnostics::Diagnostics::default(),
-    );
+    // A point needs no heap: each tile holds it inline.
+    let point = placed(&Geometry::Point(geo::Point::new(1e-6, 10.0)));
+    let members = split(&point, &mut None);
     assert_eq!(members.len(), 2);
     assert!(members
         .iter()
-        .all(|(_, g)| matches!(g, MemberGeom::Owned(_))));
+        .all(|(_, g)| matches!(g, MemberGeom::Point(_))));
 }
 
 /// Tile buffers continue across the antimeridian. A point just west of
@@ -5713,7 +5649,7 @@ fn member_codec_survives_truncation_and_byte_flips() {
         key: 9,
         seq: 3,
         rank: point_rank(3),
-        geom: placed(&Geometry::Point(Point::new(1.5, -2.5))).into(),
+        geom: placed(&Geometry::Point(Point::new(1.5, -2.5))),
         props: SharedProps::new(vec![
             ("empty".into(), PropertyValue::String(String::new())),
             ("s".into(), PropertyValue::String("héllo".into())),
@@ -5730,7 +5666,7 @@ fn member_codec_survives_truncation_and_byte_flips() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &member, &names);
+    encode_member(&mut bytes, &packed(member), &names);
     for end in 0..bytes.len() {
         assert!(
             decode_member(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
@@ -6815,7 +6751,7 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
         key: tile_key(tiles[0].x, tiles[0].y, 4),
         seq: 0,
         rank: point_rank(0),
-        geom: placed(&poly).into(),
+        geom: placed(&poly),
         props: SharedProps::new(vec![]),
         id: None,
         bbox: GapBox::NONE,
@@ -7138,7 +7074,7 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: placed(&f.geom).into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(if i < 2 {
                 vec![]
             } else {
@@ -7263,7 +7199,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: placed(&f.geom).into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: None,
             bbox,
@@ -7328,7 +7264,7 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: placed(&f.geom).into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: None,
             bbox,
@@ -7411,7 +7347,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         rows.iter()
             .enumerate()
             .map(|(i, r)| Member {
-                geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)).into(),
+                geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)),
                 ..point_member(0.0, 0.0, i as u64)
             })
             .collect()
@@ -7898,7 +7834,7 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: placed(&f.geom).into(),
+            geom: placed(&f.geom),
             props: SharedProps::new(vec![]),
             id: Some(i as u64),
             bbox: GapBox::of(&placed(&f.geom)),
@@ -8012,7 +7948,7 @@ fn members_of(features: &[AnyFeature]) -> Vec<Member> {
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: SharedProps::new(vec![("n".into(), PropertyValue::UInt(seq))]),
                 id: Some(seq),
                 bbox,
@@ -8021,6 +7957,75 @@ fn members_of(features: &[AnyFeature]) -> Vec<Member> {
         }
     }
     members
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    /// #870: a member packed, spilled, read back and unpacked encodes the
+    /// tiles its own geometry does, clipped pieces included.
+    #[test]
+    fn packed_and_spilled_members_encode_the_same_tiles(
+        features in any_features(),
+        cap in 400usize..6000,
+    ) {
+        assert_packing_free(&features, cap);
+    }
+}
+
+fn assert_packing_free(features: &[AnyFeature], cap: usize) {
+    let opts = ExportOptions {
+        tile_size_limit: Some(cap),
+        ..Default::default()
+    };
+    let (bounds, diagnostics) = (
+        |k| tile_box(TileCoord::new(key_to_xy(k, 10).0, key_to_xy(k, 10).1, 10)),
+        Default::default(),
+    );
+    let mut tiles: BTreeMap<u64, Vec<Member>> = BTreeMap::new();
+    for m in members_of(features) {
+        tiles.entry(m.key).or_default().push(m);
+    }
+    for (key, members) in tiles {
+        let encode = |members: &[Member]| {
+            let mut fill = FillTally::default();
+            encode_tile(
+                &test_gzip_cache(),
+                members,
+                &bounds(key),
+                &opts,
+                &[],
+                &mut fill,
+                &diagnostics,
+            )
+            .data
+        };
+        let want = encode(&members);
+        let mut names = SpillNames::default();
+        let mut bytes = Vec::new();
+        let packed: Vec<PackedMember> = members.into_iter().map(packed).collect();
+        for m in &packed {
+            names.register(m.props.names());
+            encode_member(&mut bytes, m, &names);
+        }
+        let mut cur = SpillCursor::new(&bytes);
+        let back: Vec<PackedMember> = packed
+            .iter()
+            .map(|_| decode_member(&mut cur, &names).unwrap())
+            .collect();
+        assert!(cur.is_empty());
+        for members in [&packed, &back] {
+            assert_eq!(want, encode(&unpack_tile(members).unwrap()));
+        }
+    }
+}
+
+/// The smallest cases of [`packed_and_spilled_members_encode_the_same_tiles`]:
+/// each kind across the border of two tiles, its cuts off the grid.
+#[test]
+fn packed_pieces_on_a_tile_border_encode_the_same() {
+    for kind in 0..3 {
+        assert_packing_free(&[(kind, 0.345_678, 0.1, 0.019, 0)], 6000);
+    }
 }
 
 /// The encoded tiles of `members` at z10, under a cap that merges.
@@ -8582,7 +8587,7 @@ fn encode_members_for_test(
                 key,
                 seq: i as u64,
                 rank: point_rank(i as u64),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id: None,
                 bbox,
@@ -9053,7 +9058,7 @@ pub(super) fn point_member(x: f64, y: f64, seq: u64) -> Member {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: placed(&Geometry::Point(Point::new(x, y))).into(),
+        geom: placed(&Geometry::Point(Point::new(x, y))),
         props: SharedProps::new(Vec::new()),
         id: None,
         bbox: GapBox::NONE,
@@ -9307,6 +9312,7 @@ fn wave_buckets_hold_exactly_their_members() {
             key: i,
             ..point_member(0.0, 0.0, i)
         })
+        .map(packed)
         .collect();
     let buckets = bucket_members(members, &wave).unwrap();
     assert_eq!(
@@ -9391,7 +9397,7 @@ fn member_spill_codec_roundtrip_is_exact() {
             key: tile_key(7, 11, 5) + i as u64,
             seq: u64::MAX - i as u64,
             rank: point_rank(u64::MAX - i as u64),
-            geom: placed(&g).into(),
+            geom: placed(&g),
             props: SharedProps::new(props.clone()),
             id,
             // #745: both the "no box" sentinel and real values.
@@ -9405,6 +9411,7 @@ fn member_spill_codec_roundtrip_is_exact() {
         let mut buf = Vec::new();
         let mut names = SpillNames::default();
         names.register(m.props.names());
+        let m = packed(m);
         encode_member(&mut buf, &m, &names);
         let mut cur = SpillCursor::new(&buf);
         let back = decode_member(&mut cur, &names).unwrap();
@@ -9417,6 +9424,7 @@ fn member_spill_codec_roundtrip_is_exact() {
             "feature id must survive the spill (geometry {i})"
         );
         assert_eq!(back.props, m.props);
+        assert_eq!(back.geom.unpack().unwrap(), m.geom.unpack().unwrap());
         let mut buf2 = Vec::new();
         encode_member(&mut buf2, &back, &names);
         assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
@@ -9429,7 +9437,7 @@ fn member_spill_rejects_invalid_utf8() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))).into(),
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
         props: SharedProps::new(vec![(
             "text".into(),
             PropertyValue::String("utf8-marker".into()),
@@ -9441,7 +9449,7 @@ fn member_spill_rejects_invalid_utf8() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &member, &names);
+    encode_member(&mut bytes, &packed(member), &names);
     let offset = bytes
         .windows(b"utf8-marker".len())
         .position(|w| w == b"utf8-marker")
@@ -9717,7 +9725,7 @@ fn partitioning_fill_builds_properties_only_for_rows_with_members() {
 }
 
 /// #815: in a partitioning fill a feature that no level clips is held
-/// once. Every level's member of it shares the decoded geometry, where
+/// once. Every level's member of it shares the packed geometry, where
 /// each level held its own copy (the copies were most of a Moldova
 /// partitioning export's peak heap).
 #[test]
@@ -9738,12 +9746,15 @@ fn partitioning_fill_holds_an_unclipped_feature_once() {
             (vec![3], vec![square(-60.3, 5.3)]),
         ],
     );
-    let members: Vec<&Member> = store.buckets.iter().flatten().flatten().collect();
+    let members: Vec<&PackedMember> = store.buckets.iter().flatten().flatten().collect();
     // At least one member per feature and level it renders at.
     assert!(members.len() >= 2 + 3 + 4, "{}", members.len());
-    let held: HashSet<*const Geometry<f64>> = members
+    let held: HashSet<*const u8> = members
         .iter()
-        .map(|m| std::ptr::from_ref::<Geometry<f64>>(&m.geom))
+        .map(|m| match &m.geom {
+            MemberGeom::Packed(_, bytes) => bytes.as_ptr(),
+            MemberGeom::Point(_) => panic!("a square is packed"),
+        })
         .collect();
     assert_eq!(held.len(), 4, "one geometry per feature");
 }
@@ -9763,16 +9774,16 @@ fn member_store_ram_wave_reuses_its_allocation() {
                 .push(
                     0,
                     0,
-                    Member {
+                    packed(Member {
                         key: 0,
                         seq,
                         rank: point_rank(seq),
-                        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
+                        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))),
                         props: SharedProps::new(vec![]),
                         id: None,
                         bbox: GapBox::NONE,
                         layer: 0,
-                    },
+                    }),
                 )
                 .unwrap();
         }
@@ -9805,20 +9816,20 @@ fn member_store_spill_segments_roundtrip() {
         key,
         seq,
         rank: point_rank(seq),
-        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))),
         props: SharedProps::new(vec![("id".into(), PropertyValue::Int(seq as i64))]),
         id: None,
         bbox: GapBox::NONE,
         layer: 0,
     };
-    store.push(0, 0, mk(0, 0)).unwrap();
-    store.push(0, 1, mk(1, 1)).unwrap();
+    store.push(0, 0, packed(mk(0, 0))).unwrap();
+    store.push(0, 1, packed(mk(1, 1))).unwrap();
     // Force a mid-fill flush so wave 0 spans two spill segments.
     store.flush_bucket(0, 0).unwrap();
-    store.push(0, 0, mk(0, 2)).unwrap();
+    store.push(0, 0, packed(mk(0, 2))).unwrap();
     store.finish_fill().unwrap();
     // Also exercise a RAM remainder after the completed spill segments.
-    store.push(0, 0, mk(0, 3)).unwrap();
+    store.push(0, 0, packed(mk(0, 3))).unwrap();
 
     let w0 = store.take_wave(0, 0).unwrap();
     let w1 = store.take_wave(0, 1).unwrap();
@@ -9834,27 +9845,31 @@ fn member_store_spill_segments_roundtrip() {
     );
 }
 
-/// The fill-phase budget's per-member cost: the `Member` struct, 16 B per
-/// coordinate, and the packed row's bytes (a tag per column, a 4 B length
+/// The fill-phase budget's per-member cost: the `Member` struct, the
+/// packed geometry with its `Arc`'s counts, and the packed row's bytes (a tag per column, a 4 B length
 /// and the text for a string, else the 1-8 B payload). The schema table
 /// is shared and not charged (#461).
 #[test]
 fn member_bytes_estimate_charges_handles_and_payloads() {
-    let m = |props: Vec<(Arc<str>, PropertyValue)>| Member {
-        key: 0,
-        seq: 0,
-        rank: point_rank(0),
-        geom: placed(&Geometry::LineString(LineString::from(vec![
-            (0.0, 0.0),
-            (1.0, 1.0),
-        ])))
-        .into(),
-        props: SharedProps::new(props),
-        id: None,
-        bbox: GapBox::NONE,
-        layer: 0,
+    let m = |props: Vec<(Arc<str>, PropertyValue)>| {
+        packed(Member {
+            key: 0,
+            seq: 0,
+            rank: point_rank(0),
+            geom: placed(&Geometry::LineString(LineString::from(vec![
+                (0.0, 0.0),
+                (1.0, 1.0),
+            ]))),
+            props: SharedProps::new(props),
+            id: None,
+            bbox: GapBox::NONE,
+            layer: 0,
+        })
     };
-    let base = std::mem::size_of::<Member>() + 2 * 16;
+    let MemberGeom::Packed(_, geom) = m(vec![]).geom else {
+        panic!("a line is packed");
+    };
+    let base = std::mem::size_of::<PackedMember>() + 16 + geom.len();
     assert_eq!(member_bytes_estimate(&m(vec![])), base);
     let long_name: Arc<str> = "a_very_long_property_name".into();
     assert_eq!(
@@ -9884,7 +9899,7 @@ fn member_store_spill_reload_shares_schema_tables() {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
         props: SharedProps::new(props),
         id: None,
         bbox: GapBox::NONE,
@@ -9899,14 +9914,18 @@ fn member_store_spill_reload_shares_schema_tables() {
             ],
         )
     };
-    store.push(0, 0, full(0)).unwrap();
+    store.push(0, 0, packed(full(0))).unwrap();
     // A null `name` puts `rank` at position 0.
     store
-        .push(0, 0, mk(1, vec![("rank".into(), PropertyValue::Int(1))]))
+        .push(
+            0,
+            0,
+            packed(mk(1, vec![("rank".into(), PropertyValue::Int(1))])),
+        )
         .unwrap();
-    store.push(0, 0, full(2)).unwrap();
+    store.push(0, 0, packed(full(2))).unwrap();
     store.flush_bucket(0, 0).unwrap();
-    store.push(0, 0, full(3)).unwrap();
+    store.push(0, 0, packed(full(3))).unwrap();
     store.finish_fill().unwrap();
 
     let w = store.take_wave(0, 0).unwrap();
@@ -9958,16 +9977,18 @@ fn member_store_buffer_is_priced_from_measured_members() {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
         props: SharedProps::new(Vec::new()),
         id: None,
         bbox: GapBox::NONE,
         layer: 0,
     };
-    let per_member = member_bytes_estimate(&member(0));
+    let per_member = member_bytes_estimate(&packed(member(0)));
     let n = 20 * SPILL_SEGMENT_MEMBERS;
     for seq in 0..n as u64 {
-        store.push(0, (seq % 3) as usize, member(seq)).unwrap();
+        store
+            .push(0, (seq % 3) as usize, packed(member(seq)))
+            .unwrap();
         if seq + 1 == SPILL_SEGMENT_MEMBERS as u64 {
             assert_eq!(
                 store.buffer,
@@ -10005,16 +10026,16 @@ fn member_store_parallel_segments_roundtrip_in_order() {
             .push(
                 0,
                 0,
-                Member {
+                packed(Member {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
                     props: SharedProps::new(vec![(name, PropertyValue::UInt(seq))]),
                     id: None,
                     bbox: GapBox::NONE,
                     layer: 0,
-                },
+                }),
             )
             .unwrap();
     }
@@ -12168,12 +12189,13 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))),
                     props: SharedProps::new(Vec::new()),
                     id: None,
                     bbox: GapBox::NONE,
                     layer: 0,
                 })
+                .map(packed)
                 .collect();
             store.flush_bucket(0, 0).unwrap();
             store.spill.as_ref().unwrap().segments[0][0]
@@ -12201,8 +12223,7 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
             geom: placed(&Geometry::Point(Point::new(
                 -170.0 + (i % 300) as f64 * 0.5,
                 10.0 + (i / 300) as f64 * 0.5,
-            )))
-            .into(),
+            ))),
             props: SharedProps::new(Vec::new()),
             id: None,
             bbox: GapBox::NONE,

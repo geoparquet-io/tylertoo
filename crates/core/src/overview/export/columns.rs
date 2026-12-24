@@ -17,6 +17,12 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
+/// Test-support: a member as the stores hold it.
+#[cfg(test)]
+pub(super) fn packed(m: Member) -> PackedMember {
+    m.with_geom(MemberGeom::pack(plane::lonlat::plane().grid, &m.geom))
+}
+
 #[cfg(test)]
 pub(super) fn encode_level_tiles(
     features: &[Feature],
@@ -55,7 +61,7 @@ pub(super) fn encode_level_tiles(
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id,
                 bbox: GapBox::of(&placed),

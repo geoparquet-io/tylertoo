@@ -98,7 +98,7 @@ pub(super) enum OrderKey<'a> {
 }
 
 impl<'a> OrderKey<'a> {
-    pub(super) fn of(m: &'a Member, name: &str) -> Self {
+    pub(super) fn of<G>(m: &'a Member<G>, name: &str) -> Self {
         let Some((_, v)) = m.props.iter().find(|(k, _)| *k == name) else {
             return Self::Missing;
         };
@@ -192,9 +192,9 @@ pub(super) fn published_property_names(schema: &Schema, published: &PublishedNam
 /// not already in `seq` order (which is the case after the oversized-tile
 /// valve has ranked by vertex count). `descending` reverses the column only;
 /// tied features keep input order either way.
-pub(super) fn compare_by_feature_order(
-    a: &Member,
-    b: &Member,
+pub(super) fn compare_by_feature_order<G>(
+    a: &Member<G>,
+    b: &Member<G>,
     name: &str,
     descending: bool,
 ) -> std::cmp::Ordering {
@@ -203,7 +203,7 @@ pub(super) fn compare_by_feature_order(
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
 
-pub(super) fn sort_members_for_encode(members: &mut [Member], order: &FeatureOrder) {
+pub(super) fn sort_members_for_encode<G: Send>(members: &mut [Member<G>], order: &FeatureOrder) {
     // #876: timed as a wall only; a per-key body would cost more than the key.
     crate::tile_trace::wait("sort", |_| {
         members.par_sort_unstable_by_key(|m| (m.key, m.seq));
@@ -219,7 +219,7 @@ pub(super) fn sort_members_for_encode(members: &mut [Member], order: &FeatureOrd
 
 /// One tile's members, already in `(key, seq)` order, into feature order:
 /// [`sort_members_for_encode`]'s per-tile step.
-pub(super) fn sort_tile_for_encode(tile: &mut [Member], order: &FeatureOrder) {
+pub(super) fn sort_tile_for_encode<G>(tile: &mut [Member<G>], order: &FeatureOrder) {
     if let FeatureOrder::Column { name, descending } = order {
         tile.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
     }
@@ -228,8 +228,8 @@ pub(super) fn sort_tile_for_encode(tile: &mut [Member], order: &FeatureOrder) {
 /// Record which of a tile's members reached it and which were lost, by
 /// source row, when a `--feature-id` is set (#443): a source drawn in any
 /// tile at any zoom is never lost.
-pub(super) fn account_sources(
-    members: &[Member],
+pub(super) fn account_sources<G>(
+    members: &[Member<G>],
     mvt: &TileMvt,
     zoom: u8,
     opts: &ExportOptions,
@@ -323,7 +323,7 @@ pub(super) fn encode_members(
 ) -> Result<Vec<EncodedTile>, ExportError> {
     encode_layer_members(
         gzip_cache,
-        members,
+        members.into_iter().map(packed).collect(),
         zoom,
         &TileEncoding::single(opts),
         fills,
@@ -334,7 +334,7 @@ pub(super) fn encode_members(
 
 pub(super) fn encode_layer_members(
     gzip_cache: &Arc<TileGzipCache>,
-    mut members: Vec<Member>,
+    mut members: Vec<PackedMember>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
@@ -350,7 +350,7 @@ pub(super) fn encode_layer_members(
 
     // Runs of equal key. `members` is sorted by key above, so consecutive
     // grouping is total grouping.
-    let groups: Vec<&[Member]> = members.chunk_by(|a, b| a.key == b.key).collect();
+    let groups: Vec<&[PackedMember]> = members.chunk_by(|a, b| a.key == b.key).collect();
 
     // Encode AND gzip-compress every tile in the parallel section, so the serial
     // writer loop only dedups and appends bytes (issue #227). Compression must
@@ -358,7 +358,6 @@ pub(super) fn encode_layer_members(
     // stays byte-identical to the old serial `add_tile_with_count` path.
     // #535: `encode` is timed per tile, inside this closure (core-seconds).
     let encode_tile = |g: &[Member]| -> Option<Result<EncodedTile, ExportError>> {
-        let _encode = ExportTimers::scope(&timers.encode);
         let (x, y) = key_to_xy(g[0].key, zoom);
         let tb = tile_box(TileCoord::new(x, y, zoom));
         // #788: the tile's fill is owned for the encode and dropped once
@@ -392,9 +391,14 @@ pub(super) fn encode_layer_members(
         Some(encoded_tile(x, y, mvt, fill_tally))
     };
     // #876: each tile's span in the trace, with what it encoded to.
-    let encode_group = |g: &[Member]| {
+    let encode_group = |g: &[PackedMember]| {
         let span = crate::tile_trace::tile(g[0].key, zoom);
-        let done = encode_tile(g);
+        let _encode = ExportTimers::scope(&timers.encode);
+        let g = match unpack_tile(g) {
+            Ok(g) => g,
+            Err(error) => return Some(Err(error)),
+        };
+        let done = encode_tile(&g);
         if let Some(span) = span {
             let t = done.as_ref().and_then(|r| r.as_ref().ok());
             span.close(&crate::tile_trace::TileFacts {
@@ -571,8 +575,7 @@ pub(super) fn fill_features(
     let proj = crate::mvt::TileProjector::new(tb, opts.extent);
     // A polygon fill takes a polygon's tags when the tile has polygons: a
     // road's or a point's would colour it by the wrong attributes.
-    let polygonal =
-        |m: &Member| matches!(*m.geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
+    let polygonal = |m: &Member| matches!(m.geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
     let any_polygon = members.iter().any(polygonal);
     let hosts: Vec<[f64; 4]> = members
         .iter()
@@ -978,7 +981,7 @@ impl<'a> JoinedTileFitter<'a> {
         );
         let mut replacements = BTreeMap::new();
         for wave in plan.waves() {
-            let mut buckets: Vec<Vec<Member>> = (0..wave.len()).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<Vec<PackedMember>> = (0..wave.len()).map(|_| Vec::new()).collect();
             let mut layers = Vec::new();
             let mut seq_base = 0;
             for OpenedJointSource {
@@ -1485,7 +1488,7 @@ mod tests {
             key: 0,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(seq as f64 * 0.001, 0.0)).into(),
+            geom: Geometry::Point(Point::new(seq as f64 * 0.001, 0.0)),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
             bbox: GapBox::NONE,
@@ -1644,7 +1647,7 @@ mod tests {
             key,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+            geom: Geometry::Point(Point::new(0.0, 0.0)),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
             bbox: GapBox::NONE,
@@ -1677,7 +1680,7 @@ mod tests {
             key: 0,
             seq,
             rank: point_rank(seq),
-            geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+            geom: Geometry::Point(Point::new(0.0, 0.0)),
             props: SharedProps::new(vec![("n".into(), v)]),
             id: None,
             bbox: GapBox::NONE,
@@ -1755,7 +1758,7 @@ mod tests {
                     key: 0,
                     seq: n as u64,
                     rank: point_rank(n as u64),
-                    geom: Geometry::LineString(LineString::from(coords)).into(),
+                    geom: Geometry::LineString(LineString::from(coords)),
                     props: SharedProps::new(Vec::new()),
                     id: None,
                     bbox: GapBox::NONE,
@@ -1778,15 +1781,12 @@ mod tests {
         let mut members: Vec<Member> = (0..90)
             .map(|i| point_member(-170.0 + 3.7 * i as f64, 10.0, i))
             .collect();
-        members.extend((90..100).map(|i| {
-            Member {
-                geom: Geometry::MultiPoint(geo::MultiPoint(vec![
-                    Point::new(0.499 * WORLD, i as f64),
-                    Point::new(-0.501 * WORLD, i as f64),
-                ]))
-                .into(),
-                ..point_member(0.0, 0.0, i)
-            }
+        members.extend((90..100).map(|i| Member {
+            geom: Geometry::MultiPoint(geo::MultiPoint(vec![
+                Point::new(0.499 * WORLD, i as f64),
+                Point::new(-0.501 * WORLD, i as f64),
+            ])),
+            ..point_member(0.0, 0.0, i)
         }));
         let kept: Vec<u64> = select_kept_members(&members, 10)
             .iter()
@@ -1803,7 +1803,7 @@ mod tests {
     #[test]
     fn only_a_pair_one_world_apart_draws_one_point() {
         let pair = |a: (f64, f64), b: (f64, f64)| Member {
-            geom: Geometry::MultiPoint(geo::MultiPoint(vec![a.into(), b.into()])).into(),
+            geom: Geometry::MultiPoint(geo::MultiPoint(vec![a.into(), b.into()])),
             ..point_member(0.0, 0.0, 0)
         };
         let (east, west) = (0.498 * WORLD, -0.4997 * WORLD);
@@ -1919,7 +1919,7 @@ mod tests {
                     key: 0,
                     seq: i,
                     rank: point_rank(i),
-                    geom: Geometry::LineString(coords.into_iter().collect()).into(),
+                    geom: Geometry::LineString(coords.into_iter().collect()),
                     props: SharedProps::new(vec![(
                         "level".into(),
                         PropertyValue::Double(i as f64),

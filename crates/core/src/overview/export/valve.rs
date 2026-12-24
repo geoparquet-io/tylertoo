@@ -474,7 +474,7 @@ pub(super) fn merge_to_fit(
         let cached = quantized.get_or_insert_with(|| {
             crate::tile_trace::stage(Stage::Quantize, || {
                 crate::mvt::QuantizedPolygons::new(
-                    ordered.iter().map(|m| (&*m.geom, u64::from(m.layer))),
+                    ordered.iter().map(|m| (&m.geom, u64::from(m.layer))),
                     tb,
                     opts.extent,
                 )
@@ -882,7 +882,7 @@ mod diagnostic_row_alignment {
             key: 0,
             seq: row as u64,
             rank: point_rank(row as u64),
-            geom: geom.into(),
+            geom,
             props: SharedProps::new(vec![]),
             id: Some(100 + row as u64),
             bbox,
@@ -1015,7 +1015,7 @@ mod diagnostic_row_alignment {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     props: SharedProps::new(vec![]),
                     id: Some(100 + row as u64),
                     bbox,
@@ -1105,7 +1105,7 @@ mod diagnostic_row_alignment {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     id: Some(7),
                     props: SharedProps::new(vec![]),
                     bbox: GapBox::NONE,
@@ -1163,7 +1163,7 @@ mod diagnostic_row_alignment {
             key: 0,
             seq: 0,
             rank: point_rank(0),
-            geom: triangle.into(),
+            geom: triangle,
             props: SharedProps::new(vec![]),
             id: Some(7),
             bbox: GapBox::NONE,

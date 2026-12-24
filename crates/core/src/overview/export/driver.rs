@@ -1539,7 +1539,7 @@ pub(super) fn collect_unit(
     (w, wave): (usize, &[Partition]),
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Vec<Member>>, ExportError> {
+) -> Result<Vec<Vec<PackedMember>>, ExportError> {
     if wave.is_empty() {
         return Ok(Vec::new());
     }

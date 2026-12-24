@@ -40,9 +40,6 @@ pub const WEBMERC_CIRCUMFERENCE_M: f64 = 40_075_016.69;
 /// Assumed tile-band reference for the GSD derivation (§5.2, ~4x a 256px tile).
 pub const GSD_TILE_BASE: f64 = 1024.0;
 
-/// Equatorial meters per degree, for the export's lon/lat tolerances.
-pub const METERS_PER_DEGREE: f64 = 111_320.0;
-
 /// The coordinates a file's geometry is stored in (spec Q3 / §7.1).
 ///
 /// Convert computes in Web Mercator meters whatever the input stores (#870): each
