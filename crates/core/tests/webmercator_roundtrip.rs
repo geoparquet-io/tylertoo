@@ -373,8 +373,10 @@ fn a_lonlat_file_and_its_mercator_twin_make_the_same_tiles() {
     }
     assert_eq!(left.len(), right.len());
 
-    // What the lon/lat input's overview stores is what it says it stores.
-    let declared = overview_declared_crs(&a.join("ov.parquet")).expect("a declared CRS");
+    // Each overview keeps its input's coordinates, and declares their CRS:
+    // GeoParquet takes a column without one for lon/lat.
+    assert_eq!(overview_declared_crs(&a.join("ov.parquet")), None);
+    let declared = overview_declared_crs(&b.join("ov.parquet")).expect("a declared CRS");
     assert!(declared.contains("3857"), "{declared}");
 }
 

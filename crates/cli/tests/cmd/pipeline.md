@@ -36,20 +36,12 @@ $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 ```console
 $ tylertoo validate ov.parquet
 Validating ov.parquet
-  [PASS] geoparquet_geo_metadata: 'geo' metadata present with geometry column(s)
-  [PASS] geoparquet_covering_declared: bbox covering declared
-  [PASS] overviews_key_present: 'geo:overviews' present and parses
-  [PASS] overviews_version: version 0.2.0 (MAJOR 0 supported)
-  [PASS] overviews_structure: levels/gsd/zoom/canonical invariants satisfied
-  [PASS] mode_canonical: duplicating: canonical_level == L-1
-  [PASS] level_column: 'level' is INT32 NOT NULL
-  [PASS] level_footer_consistency: every row group's level stats match the footer
-  [PASS] coalesce_mode: coalescing metadata on a duplicating-mode file
-  [PASS] coalesce_count_column: "coalesced_count" is INT32 NOT NULL
-  [PASS] coalesce_count_values: coalesced_count >= 1 everywhere; canonical level all 1
-  [PASS] covering_stats: all row groups carry covering min/max statistics
+  [PASS] geo_overviews_valid: version 0.3.0, 7 level(s), 2^32 grid
+  [PASS] source_geometry: source geometry "geometry" with its bbox covering
+  [PASS] entry_pure_row_groups: each row group holds one level
+  [PASS] rows_match_footer: 20 row(s) ascend, agree with their level and decode
 
-✓ valid overview file (12 checks passed)
+✓ valid overview file (4 checks passed)
 
 ```
 

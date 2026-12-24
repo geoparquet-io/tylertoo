@@ -3588,7 +3588,7 @@ pub fn convert_to_overviews(
         &source,
         output_path.as_ref(),
         options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::Pass2Strategy::product(options),
     )
 }
 
@@ -3618,7 +3618,7 @@ pub fn convert_to_overviews_sources(
         source,
         output_path,
         options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::Pass2Strategy::product(options),
     )
 }
 
@@ -9011,6 +9011,7 @@ mod tests {
 
     use crate::overview::check::validate_file;
     use crate::overview::level::gsd;
+    use crate::overview::levels_support::{near, published_names, Levels};
     use crate::overview::reader::OverviewReader;
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
@@ -10290,18 +10291,6 @@ mod tests {
         b.finish()
     }
 
-    /// Field names of an overview output file, in schema order.
-    fn output_column_names(path: &Path) -> Vec<String> {
-        let file = std::fs::File::open(path).unwrap();
-        let builder = tylertoo_io::open_parquet(file).unwrap();
-        builder
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect()
-    }
-
     /// Write a valid GeoParquet file (WKB, covering) with id/name/rank props and
     /// the given geometries. `extra_level_col` injects a `level` Int32 column to
     /// exercise the reserved-column auto-rename path (#288). `crs_projjson`
@@ -10469,17 +10458,50 @@ mod tests {
         }
     }
 
+    /// Either format: partitioning still writes the level-banded one.
+    trait ReadLevel {
+        fn num_levels(&self) -> usize;
+        fn batches(&self, level: usize) -> Vec<RecordBatch>;
+    }
+
+    impl ReadLevel for Levels {
+        fn num_levels(&self) -> usize {
+            self.num_levels()
+        }
+
+        fn batches(&self, level: usize) -> Vec<RecordBatch> {
+            let read = self.read_level(level, None).unwrap();
+            read.map(Result::unwrap).collect()
+        }
+    }
+
+    impl ReadLevel for OverviewReader {
+        fn num_levels(&self) -> usize {
+            self.num_levels()
+        }
+
+        fn batches(&self, level: usize) -> Vec<RecordBatch> {
+            let read = self.read_level(level, None).unwrap();
+            read.map(Result::unwrap).collect()
+        }
+    }
+
+    fn open_levels(path: &Path) -> Box<dyn ReadLevel> {
+        match Levels::open(path) {
+            Ok(levels) => Box::new(levels),
+            Err(_) => Box::new(OverviewReader::open(path).unwrap()),
+        }
+    }
+
     /// Read (id, name, rank, geometry) for a single level from an overview file.
     fn read_level_rows(
-        reader: &OverviewReader,
+        reader: &(impl ReadLevel + ?Sized),
         level: usize,
     ) -> Vec<(i64, String, f64, Geometry<f64>)> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Float64Type;
-        let rdr = reader.read_level(level, None).unwrap();
         let mut out = Vec::new();
-        for batch in rdr {
-            let batch = batch.unwrap();
+        for batch in reader.batches(level) {
             let ids = batch
                 .column(batch.schema().index_of("id").unwrap())
                 .as_primitive::<arrow_array::types::Int64Type>()
@@ -10829,8 +10851,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
-        assert_eq!(reader.mode(), Mode::Duplicating);
+        let reader = Levels::open(tout.path()).unwrap();
         let canonical = reader.num_levels() - 1;
 
         // Canonical row count == input row count, values identical & in order.
@@ -10840,10 +10861,9 @@ mod tests {
             assert_eq!(*id, i as i64);
             assert_eq!(name, &format!("f{i}"));
             assert_eq!(*rank, (geoms.len() - i) as f64);
-            assert_eq!(
-                geom,
-                &mercator(&geoms[i]),
-                "canonical geometry must be verbatim"
+            assert!(
+                near(geom, &mercator(&geoms[i])),
+                "canonical geometry must be the source's: {geom:?}"
             );
         }
 
@@ -11087,8 +11107,8 @@ mod tests {
         );
 
         // (3) Row for row, geometry for geometry.
-        let full_rdr = OverviewReader::open(&full_out).unwrap();
-        let capped_rdr = OverviewReader::open(&capped_out).unwrap();
+        let full_rdr = Levels::open(&full_out).unwrap();
+        let capped_rdr = Levels::open(&capped_out).unwrap();
         for (level, spec) in capped.levels.iter().enumerate() {
             assert_eq!(
                 read_level_rows(&capped_rdr, level),
@@ -11127,10 +11147,8 @@ mod tests {
         );
         assert!(validate_file(&full_out).unwrap().is_valid());
 
-        // (5) And the two pass-2 engines still agree under the cap. The
-        // Pipelined engine folds the unmaterialized fine steps inline as a
-        // prefix to its incremental cascade; Serial re-derives each level
-        // from the full chain. Same bytes, or one of the two is wrong.
+        // (5) And the serial engine, which derives each level from the full
+        // chain, agrees with the one that cascades past the cap.
         let serial_out = dir.join("serial.parquet");
         let serial = convert_to_overviews_strategy(
             &input,
@@ -11145,11 +11163,15 @@ mod tests {
         assert_eq!(serial.levels.len(), capped.levels.len());
         let serial_rdr = OverviewReader::open(&serial_out).unwrap();
         for level in 0..capped.levels.len() {
-            assert_eq!(
-                read_level_rows(&serial_rdr, level),
-                read_level_rows(&capped_rdr, level),
-                "level {level}: the Serial and Pipelined engines disagree under a ceiling"
-            );
+            let serial = read_level_rows(&serial_rdr, level);
+            let capped = read_level_rows(&capped_rdr, level);
+            assert_eq!(serial.len(), capped.len());
+            for (a, b) in serial.iter().zip(&capped) {
+                assert!(
+                    (a.0, &a.1, a.2) == (b.0, &b.1, b.2) && near(&a.3, &b.3),
+                    "level {level}: the engines disagree under a ceiling: {a:?}, {b:?}"
+                );
+            }
         }
         (full, full_out, capped, capped_out)
     }
@@ -11227,7 +11249,7 @@ mod tests {
         // membership is a fine suffix of any level it reaches) yet present
         // at a capped coarse level.
         let ids_at = |path: &Path, level: usize| -> std::collections::BTreeSet<i64> {
-            read_level_rows(&OverviewReader::open(path).unwrap(), level)
+            read_level_rows(&Levels::open(path).unwrap(), level)
                 .into_iter()
                 .map(|r| r.0)
                 .collect()
@@ -11302,38 +11324,25 @@ mod tests {
         )
         .unwrap();
 
-        // The premise: the two files' own statistics disagree. The full file
-        // spans more than one count, which the statistic fold refuses (#399),
-        // so its max is read from the data.
-        let full_rdr = OverviewReader::open(&full_out).unwrap();
-        let capped_rdr = OverviewReader::open(&capped_out).unwrap();
-        let full_max = (0..full_rdr.num_levels())
-            .flat_map(|k| full_rdr.read_level(k, None).unwrap())
-            .map(|batch| {
-                use arrow_array::cast::AsArray;
-                use arrow_array::types::Int32Type;
-                let batch = batch.unwrap();
-                let idx = batch.schema().index_of("coalesced_count").unwrap();
-                batch
-                    .column(idx)
-                    .as_primitive::<Int32Type>()
-                    .values()
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(1)
-            })
-            .max()
-            .unwrap();
-        assert!(full_max > 1, "the full run must merge the chain somewhere");
-        assert_eq!(full_rdr.int_column_max("coalesced_count"), None);
+        // The premise: the two files' own counts disagree.
+        let full_rdr = Levels::open(&full_out).unwrap();
+        let capped_rdr = Levels::open(&capped_out).unwrap();
+        let max = |r: &Levels| {
+            (0..r.num_levels())
+                .flat_map(|k| read_coalesced_counts(r, k))
+                .max()
+        };
+        assert!(
+            max(&full_rdr) > Some(1),
+            "the full run must merge the chain somewhere"
+        );
         assert_eq!(
-            capped_rdr.int_column_max("coalesced_count"),
+            max(&capped_rdr),
             Some(1),
             "the chain must merge only finer than the ceiling, or this test proves nothing"
         );
         // ...while the conversion-level record agrees.
-        let merged = |r: &OverviewReader| {
+        let merged = |r: &Levels| {
             r.meta()
                 .generalization
                 .as_ref()
@@ -11731,7 +11740,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for (idx, lvl) in report.levels.iter().enumerate() {
             let rows = read_level_rows(&reader, idx);
             assert!(!rows.is_empty());
@@ -11757,7 +11766,7 @@ mod tests {
         let canonical = read_level_rows(&reader, report.levels.len() - 1);
         assert_eq!(canonical.len(), geoms.len());
         for (i, (_, _, _, g)) in canonical.iter().enumerate() {
-            assert_eq!(g, &mercator(&geoms[i]));
+            assert!(near(g, &mercator(&geoms[i])), "{g:?}");
         }
 
         // Point-band levels have full coverage: the visibility gate is
@@ -11814,8 +11823,8 @@ mod tests {
         });
         assert_eq!(r1.levels.len(), r2.levels.len());
 
-        let rd1 = OverviewReader::open(t_stream.path()).unwrap();
-        let rd2 = OverviewReader::open(t_mem.path()).unwrap();
+        let rd1 = Levels::open(t_stream.path()).unwrap();
+        let rd2 = Levels::open(t_mem.path()).unwrap();
         for lvl in 0..r1.levels.len() {
             assert_eq!(
                 read_level_rows(&rd1, lvl),
@@ -11861,7 +11870,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for (idx, lvl) in report.levels.iter().enumerate() {
             let zoom = lvl.zoom.unwrap();
             let rows = read_level_rows(&reader, idx);
@@ -11926,7 +11935,7 @@ mod tests {
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         // Type-preserving everywhere.
         for idx in 0..report.levels.len() {
             for (_, _, _, g) in read_level_rows(&reader, idx) {
@@ -12325,7 +12334,7 @@ mod tests {
         );
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         // Footer GSDs equal the const-base gsd(z) for each level's zoom, exactly.
         for level in &reader.meta().levels {
             let z = level.zoom.expect("zoom-range plan records zooms");
@@ -12361,7 +12370,7 @@ mod tests {
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         assert!(validate_file(tout.path()).unwrap().is_valid());
         for level in &reader.meta().levels {
             let z = level.zoom.unwrap();
@@ -12579,7 +12588,7 @@ mod tests {
         };
         let report = convert_to_overviews(tin.path(), tout.path(), &opts)
             .expect("a 3857 bbox extract must not fail/NoData");
-        let overview = OverviewReader::open(tout.path()).unwrap();
+        let overview = Levels::open(tout.path()).unwrap();
         let ids = read_all_ids(&overview);
         assert_eq!(
             ids,
@@ -12792,7 +12801,7 @@ mod tests {
             "failures: {:?}",
             report.failures().collect::<Vec<_>>()
         );
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert_eq!(
             names
                 .iter()
@@ -13047,7 +13056,7 @@ mod tests {
     }
 
     /// Coarsest (min) level each `id` appears at, scanned across all levels.
-    fn min_level_by_id(reader: &OverviewReader) -> std::collections::HashMap<i64, usize> {
+    fn min_level_by_id(reader: &Levels) -> std::collections::HashMap<i64, usize> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int64Type;
         let mut out: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
@@ -13179,7 +13188,7 @@ mod tests {
     }
 
     fn ranking_mode_of(path: &Path) -> String {
-        let reader = OverviewReader::open(path).unwrap();
+        let reader = Levels::open(path).unwrap();
         reader
             .meta()
             .generalization
@@ -13262,7 +13271,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let r = reader
             .meta()
             .generalization
@@ -13327,7 +13336,7 @@ mod tests {
                 ..Default::default()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             let ml = min_level_by_id(&reader);
             assert!(
                 ml[&0] < ml[&1],
@@ -13352,7 +13361,7 @@ mod tests {
                 ..Default::default()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             let ml = min_level_by_id(&reader);
             assert!(
                 ml[&1] < ml[&0],
@@ -13365,7 +13374,7 @@ mod tests {
     // --- Q2 density budget --------------------------------------------------
 
     fn density_provenance_of(path: &Path) -> Option<crate::overview::level::DensityProvenance> {
-        let reader = OverviewReader::open(path).unwrap();
+        let reader = Levels::open(path).unwrap();
         reader
             .meta()
             .generalization
@@ -13547,13 +13556,13 @@ mod tests {
         assert!(validate_file(stream_out.path()).unwrap().is_valid());
 
         // Row-level equality per level (ids, attributes, geometry, order).
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = open_levels(mem_out.path());
+        let sr = open_levels(stream_out.path());
         assert_eq!(mr.num_levels(), sr.num_levels());
         for level in 0..mr.num_levels() {
             assert_eq!(
-                read_level_rows(&mr, level),
-                read_level_rows(&sr, level),
+                read_level_rows(&*mr, level),
+                read_level_rows(&*sr, level),
                 "level {level} rows differ"
             );
         }
@@ -14281,7 +14290,7 @@ mod tests {
         // at least one coalesced (merged) line, not just N singletons.
         let tout = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), tout.path(), &base).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let coarse_counts = read_coalesced_counts(&reader, 0);
         assert!(
             coarse_counts.iter().any(|&c| c > 1),
@@ -14322,15 +14331,15 @@ mod tests {
             overviews_footer_json(mem_out.path()),
             overviews_footer_json(stream_out.path())
         );
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(min_level_by_id(&mr), min_level_by_id(&sr));
     }
 
     // --- Q4 point clustering -------------------------------------------------
 
     fn read_count_column<T: arrow_array::types::ArrowPrimitiveType>(
-        reader: &OverviewReader,
+        reader: &Levels,
         level: usize,
         name: &str,
     ) -> Vec<T::Native> {
@@ -14348,12 +14357,12 @@ mod tests {
     }
 
     /// Read the `point_count` column for one level, in row order.
-    fn read_point_counts(reader: &OverviewReader, level: usize) -> Vec<i64> {
+    fn read_point_counts(reader: &Levels, level: usize) -> Vec<i64> {
         read_count_column::<arrow_array::types::Int64Type>(reader, level, "point_count")
     }
 
     /// Read a Float64 column for one level, in row order (None = null).
-    fn read_f64_column(reader: &OverviewReader, level: usize, name: &str) -> Vec<Option<f64>> {
+    fn read_f64_column(reader: &Levels, level: usize, name: &str) -> Vec<Option<f64>> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Float64Type;
         let rdr = reader.read_level(level, None).unwrap();
@@ -14398,7 +14407,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let canonical = reader.num_levels() - 1;
         for level in 0..reader.num_levels() {
             let counts = read_point_counts(&reader, level);
@@ -14446,9 +14455,8 @@ mod tests {
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         let vr = validate_file(tout.path()).unwrap();
         assert!(vr.is_valid(), "{:?}", vr.failures().collect::<Vec<_>>());
-        assert_eq!(vr.check_passed("cluster_category_counts"), Some(true));
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let mut clustered = false;
         for level in 0..reader.num_levels() {
             let mut totals: HashMap<String, i64> = HashMap::new();
@@ -14526,13 +14534,8 @@ mod tests {
                             "{label}: failures: {:?}",
                             vr.failures().collect::<Vec<_>>()
                         );
-                        assert_eq!(
-                            vr.check_passed("cluster_sum_invariant"),
-                            Some(true),
-                            "{label}"
-                        );
 
-                        let reader = OverviewReader::open(tout.path()).unwrap();
+                        let reader = Levels::open(tout.path()).unwrap();
                         let canonical = reader.num_levels() - 1;
                         for level in 0..reader.num_levels() {
                             let counts = read_point_counts(&reader, level);
@@ -14585,7 +14588,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for level in 0..reader.num_levels() {
             let ranks = read_f64_column(&reader, level, "rank");
             let total: f64 = ranks.iter().flatten().sum();
@@ -14612,7 +14615,7 @@ mod tests {
             ..opts.clone()
         };
         convert_to_overviews(tin.path(), tout2.path(), &opts_mean).unwrap();
-        let reader2 = OverviewReader::open(tout2.path()).unwrap();
+        let reader2 = Levels::open(tout2.path()).unwrap();
         for level in 0..reader2.num_levels() {
             let means = read_f64_column(&reader2, level, "rank");
             let counts = read_point_counts(&reader2, level);
@@ -14644,7 +14647,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let c = reader
             .meta()
             .generalization
@@ -14662,7 +14665,7 @@ mod tests {
         // Off by default: no clustering block, no point_count column.
         let tout_off = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), tout_off.path(), &ConvertOptions::default()).unwrap();
-        let r_off = OverviewReader::open(tout_off.path()).unwrap();
+        let r_off = Levels::open(tout_off.path()).unwrap();
         assert!(r_off
             .meta()
             .generalization
@@ -14797,7 +14800,7 @@ mod tests {
             },
         )
         .expect("colliding `Point_Count` column must be auto-renamed, not rejected");
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Point_Count_"),
             "renamed source column present, names={names:?}"
@@ -14814,7 +14817,7 @@ mod tests {
         // Without clustering the column is an ordinary passthrough property
         // (kept verbatim, no reserved column added).
         convert_to_overviews(tin.path(), tout.path(), &ConvertOptions::default()).unwrap();
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Point_Count"),
             "passthrough column kept verbatim, names={names:?}"
@@ -14862,8 +14865,8 @@ mod tests {
         })
         .unwrap();
         convert_to_overviews(tin.path(), stream_out.path(), &base).unwrap();
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         for level in 0..mr.num_levels() {
             assert_eq!(
                 read_point_counts(&mr, level),
@@ -14876,7 +14879,7 @@ mod tests {
     // --- Q3 line coalescing ---------------------------------------------------
 
     /// Read the `coalesced_count` column for one level, in row order.
-    fn read_coalesced_counts(reader: &OverviewReader, level: usize) -> Vec<i32> {
+    fn read_coalesced_counts(reader: &Levels, level: usize) -> Vec<i32> {
         read_count_column::<arrow_array::types::Int32Type>(reader, level, "coalesced_count")
     }
 
@@ -14946,7 +14949,7 @@ mod tests {
             vr.failures().collect::<Vec<_>>()
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let counts0 = read_coalesced_counts(&reader, 0);
         let mut sorted = counts0.clone();
         sorted.sort_unstable();
@@ -14957,10 +14960,9 @@ mod tests {
         let rows = read_level_rows(&reader, canonical);
         assert_eq!(rows.len(), geoms.len());
         for (id, _, _, geom) in &rows {
-            assert_eq!(
-                geom,
-                &mercator(&geoms[*id as usize]),
-                "canonical geometry verbatim (never coalesced)"
+            assert!(
+                near(geom, &mercator(&geoms[*id as usize])),
+                "canonical geometry is the source's (never coalesced): {geom:?}"
             );
         }
         assert!(read_coalesced_counts(&reader, canonical)
@@ -15001,7 +15003,7 @@ mod tests {
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
         assert_eq!(ranking_mode_of(tout.path()), "auto-overture-roads");
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let counts0 = read_coalesced_counts(&reader, 0);
         assert_eq!(
             counts0.iter().filter(|&&c| c == 2).count(),
@@ -15110,7 +15112,7 @@ mod tests {
                 .unwrap_or_else(|e| {
                     panic!("streaming={streaming}: `Coalesced_Count` must be auto-renamed, got {e}")
                 });
-                let names = output_column_names(tout.path());
+                let names = published_names(tout.path());
                 assert!(
                     names.iter().any(|n| n == "Coalesced_Count_"),
                     "streaming={streaming}: renamed source column present, names={names:?}"
@@ -15128,7 +15130,7 @@ mod tests {
             },
         )
         .unwrap();
-        let names = output_column_names(tout.path());
+        let names = published_names(tout.path());
         assert!(
             names.iter().any(|n| n == "Coalesced_Count"),
             "passthrough column kept verbatim, names={names:?}"
@@ -15150,7 +15152,7 @@ mod tests {
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let c = reader
             .meta()
             .generalization
@@ -15178,7 +15180,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r_off = OverviewReader::open(tout_off.path()).unwrap();
+        let r_off = Levels::open(tout_off.path()).unwrap();
         assert!(r_off
             .meta()
             .generalization
@@ -15214,7 +15216,7 @@ mod tests {
             "guard-skipped run behaves like non-coalesced: {:?}",
             report.levels
         );
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         for level in 0..reader.num_levels() {
             assert!(read_coalesced_counts(&reader, level)
                 .iter()
@@ -15265,7 +15267,7 @@ mod tests {
         };
         let t_roomy = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), t_roomy.path(), &roomy).unwrap();
-        let r_roomy = OverviewReader::open(t_roomy.path()).unwrap();
+        let r_roomy = Levels::open(t_roomy.path()).unwrap();
         assert!(
             read_coalesced_counts(&r_roomy, 0).iter().any(|&c| c > 1),
             "inside both limbs the chain must form"
@@ -15280,7 +15282,7 @@ mod tests {
         };
         let t_tight = tempfile::NamedTempFile::new().unwrap();
         convert_to_overviews(tin.path(), t_tight.path(), &tight).unwrap();
-        let r_tight = OverviewReader::open(t_tight.path()).unwrap();
+        let r_tight = Levels::open(t_tight.path()).unwrap();
         for level in 0..r_tight.num_levels() {
             assert!(
                 read_coalesced_counts(&r_tight, level)
@@ -15380,8 +15382,8 @@ mod tests {
         })
         .unwrap();
         convert_to_overviews(tin.path(), stream_out.path(), &base).unwrap();
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         for level in 0..mr.num_levels() {
             assert_eq!(
                 read_coalesced_counts(&mr, level),
@@ -15434,8 +15436,8 @@ mod tests {
             overviews_footer_json(mem_out.path()),
             overviews_footer_json(stream_out.path())
         );
-        let mr = OverviewReader::open(mem_out.path()).unwrap();
-        let sr = OverviewReader::open(stream_out.path()).unwrap();
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(mr.num_levels(), sr.num_levels());
         for level in 0..mr.num_levels() {
             assert_eq!(
@@ -15526,7 +15528,7 @@ mod tests {
             super::super::source::with_eager_input(eager, || {
                 convert_to_overviews(&input, &out, &shard).unwrap()
             });
-            let reader = OverviewReader::open(&out).unwrap();
+            let reader = Levels::open(&out).unwrap();
             (0..reader.num_levels())
                 .flat_map(|l| reader.read_level(l, None).unwrap().map(|b| b.unwrap()))
                 .collect::<Vec<RecordBatch>>()
@@ -15595,7 +15597,7 @@ mod tests {
             },
         )
         .unwrap();
-        let reader = OverviewReader::open(&out).unwrap();
+        let reader = Levels::open(&out).unwrap();
         let counts: Vec<i32> = (0..reader.num_levels())
             .flat_map(|l| reader.read_level(l, None).unwrap().map(|b| b.unwrap()))
             .filter_map(|b| b.column_by_name("coalesced_count").cloned())
@@ -15611,7 +15613,7 @@ mod tests {
     }
 
     /// Read all ids from all levels of an overview file.
-    fn read_all_ids(reader: &OverviewReader) -> Vec<i64> {
+    fn read_all_ids(reader: &Levels) -> Vec<i64> {
         use arrow_array::cast::AsArray;
         let mut ids = Vec::new();
         for level in 0..reader.num_levels() {
@@ -15650,7 +15652,7 @@ mod tests {
         let report_full = convert_to_overviews(tin.path(), tout_full.path(), &opts_full).unwrap();
         assert_eq!(report_full.row_groups_total, 4);
         assert_eq!(report_full.row_groups_read, 4);
-        let reader_full = OverviewReader::open(tout_full.path()).unwrap();
+        let reader_full = Levels::open(tout_full.path()).unwrap();
         let ids_full = read_all_ids(&reader_full);
 
         // Bbox-filtered conversion: keep only (10,10).
@@ -15669,7 +15671,7 @@ mod tests {
             "bbox pruning did not fire: read {} row groups",
             report_bbox.row_groups_read
         );
-        let reader_bbox = OverviewReader::open(tout_bbox.path()).unwrap();
+        let reader_bbox = Levels::open(tout_bbox.path()).unwrap();
         let ids_bbox = read_all_ids(&reader_bbox);
         assert_eq!(ids_bbox, vec![1], "bbox filter kept wrong ids");
 
@@ -15973,7 +15975,7 @@ mod tests {
             vec![0, 2, 3]
         );
         // Exact per-feature filter still applies: only id=1 survives.
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let ids = read_all_ids(&reader);
         assert_eq!(ids, vec![1], "exact filter did not apply");
     }
@@ -16019,7 +16021,7 @@ mod tests {
             ..Default::default()
         };
         let _report_full = convert_to_overviews(tin.path(), tout_full.path(), &opts_full).unwrap();
-        let reader_full = OverviewReader::open(tout_full.path()).unwrap();
+        let reader_full = Levels::open(tout_full.path()).unwrap();
         let ids_full = read_all_ids(&reader_full);
 
         // Bbox containing everything.
@@ -16031,7 +16033,7 @@ mod tests {
         let report_bbox = convert_to_overviews(tin.path(), tout_bbox.path(), &opts_bbox).unwrap();
         // All row groups intersect, so row_groups_read == row_groups_total.
         assert_eq!(report_bbox.row_groups_read, report_bbox.row_groups_total);
-        let reader_bbox = OverviewReader::open(tout_bbox.path()).unwrap();
+        let reader_bbox = Levels::open(tout_bbox.path()).unwrap();
         let ids_bbox = read_all_ids(&reader_bbox);
         assert_eq!(ids_bbox, ids_full);
     }
@@ -16087,7 +16089,7 @@ mod tests {
                     report.row_groups_read, 2,
                     "stats pushdown did not fire (streaming={streaming})"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 2], "streaming={streaming}");
             });
         }
@@ -16115,7 +16117,7 @@ mod tests {
                     report.row_groups_read, 1,
                     "bbox+filter selection must intersect (streaming={streaming})"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1], "streaming={streaming}");
             });
         }
@@ -16149,7 +16151,7 @@ mod tests {
                     report.row_groups_read, 1,
                     "streaming={streaming}: the prune must keep exactly the wrapped group"
                 );
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 // Post-hoc: the feature shifted -360° lies in the bbox.
                 let posthoc: Vec<i64> = (0..coords.len() as i64)
                     .filter(|&id| {
@@ -16186,7 +16188,7 @@ mod tests {
                 let report = convert_to_overviews(tin.path(), tout.path(), &opts)
                     .unwrap_or_else(|e| panic!("streaming={streaming}: {e}"));
                 assert_eq!(report.row_groups_read, 1, "streaming={streaming}");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![0], "streaming={streaming}");
             });
         }
@@ -16227,7 +16229,7 @@ mod tests {
                 let report = convert_to_overviews(tin.path(), tout.path(), &opts)
                     .unwrap_or_else(|e| panic!("streaming={streaming}: {e}"));
                 assert_eq!(report.row_groups_read, 1, "streaming={streaming}");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![0], "streaming={streaming}");
             });
         }
@@ -16358,7 +16360,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 3], "IN (streaming={streaming})");
 
                 // IS NULL keeps exactly the null-confidence row.
@@ -16368,7 +16370,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![3], "IS NULL (streaming={streaming})");
 
                 // Three-valued OR: null confidence is rescued by the crop arm.
@@ -16378,7 +16380,7 @@ mod tests {
                     ..attr_opts()
                 };
                 convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1, 2, 3], "OR (streaming={streaming})");
 
                 // LIKE / NOT ILIKE (#826), through the same option.
@@ -16392,7 +16394,7 @@ mod tests {
                         ..attr_opts()
                     };
                     convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
-                    let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                    let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                     assert_eq!(ids, want, "{filter} (streaming={streaming})");
                 }
             });
@@ -16498,7 +16500,7 @@ mod tests {
 
                 assert_eq!(report.row_groups_total, 4);
                 assert_eq!(report.row_groups_read, 1, "bbox pruning must fire");
-                let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+                let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
                 assert_eq!(ids, vec![1], "only the (10,10) feature survives");
 
                 // No fetched range may touch a pruned row group's data pages.
@@ -16568,7 +16570,7 @@ mod tests {
 
             assert_eq!(report.row_groups_total, 4);
             assert_eq!(report.row_groups_read, 2, "filter pushdown must fire");
-            let ids = read_all_ids(&OverviewReader::open(tout.path()).unwrap());
+            let ids = read_all_ids(&Levels::open(tout.path()).unwrap());
             assert_eq!(ids, vec![1, 2]);
 
             // No fetched range may touch a pruned row group's data pages.
@@ -16613,8 +16615,8 @@ mod tests {
             assert_eq!(report_remote.input_features, report_local.input_features);
             assert_eq!(report_remote.total_rows, report_local.total_rows);
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout_remote.path()).unwrap()),
-                read_all_ids(&OverviewReader::open(tout_local.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_local.path()).unwrap()),
             );
             assert!(report_remote.remote_fetch.is_some());
         }
@@ -16645,7 +16647,7 @@ mod tests {
             // Reference: the local convert of the identical bytes.
             let tout_local = tempfile::NamedTempFile::new().unwrap();
             convert_to_overviews(tin.path(), tout_local.path(), &opts).unwrap();
-            let local_ids = read_all_ids(&OverviewReader::open(tout_local.path()).unwrap());
+            let local_ids = read_all_ids(&Levels::open(tout_local.path()).unwrap());
 
             let source = test_memory_source(bytes, "staged.parquet");
             let tout = tempfile::NamedTempFile::new().unwrap();
@@ -16653,7 +16655,7 @@ mod tests {
 
             // Staging must not change the output.
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout.path()).unwrap()),
+                read_all_ids(&Levels::open(tout.path()).unwrap()),
                 local_ids,
                 "staged remote convert must match the local convert row-for-row"
             );
@@ -17087,8 +17089,8 @@ mod tests {
 
             assert_eq!(report_remote.input_features, report_local.input_features);
             assert_eq!(
-                read_all_ids(&OverviewReader::open(tout_remote.path()).unwrap()),
-                read_all_ids(&OverviewReader::open(tout_local.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
+                read_all_ids(&Levels::open(tout_local.path()).unwrap()),
             );
             let stats = report_remote
                 .remote_fetch
@@ -17278,7 +17280,7 @@ mod tests {
                 "failures: {:?}",
                 vr.failures().collect::<Vec<_>>()
             );
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = open_levels(tout.path());
             assert_eq!(reader.num_levels(), 1);
             let tpm = tempfile::NamedTempFile::new().unwrap();
             let export = crate::overview::export::export_pmtiles(
@@ -17404,7 +17406,7 @@ mod tests {
             "failures: {:?}",
             vr.failures().collect::<Vec<_>>()
         );
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         assert_eq!(reader.num_levels(), 1);
     }
 
@@ -17448,7 +17450,7 @@ mod tests {
                 ..Default::default()
             };
             convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
-            let reader = OverviewReader::open(tout.path()).unwrap();
+            let reader = Levels::open(tout.path()).unwrap();
             (0..reader.num_levels())
                 .map(|level| read_level_rows(&reader, level))
                 .collect()

@@ -284,6 +284,11 @@ impl Pass2Strategy {
         };
         Self::RowsOnce { layout, extent }
     }
+
+    /// An overview written for its own sake, whatever will tile it.
+    pub(crate) fn product(options: &ConvertOptions) -> Self {
+        Self::of(options, true, super::export::DEFAULT_EXTENT)
+    }
 }
 
 /// Streaming counterpart of [`super::convert::convert_to_overviews`], with an
@@ -10039,7 +10044,7 @@ pub(super) mod tests {
             .collect();
         crate::overview::testutil::write_input(&input, &geoms, true, None);
         crate::test_log::take_thread_lines();
-        crate::overview::convert::convert_to_overviews(
+        crate::overview::convert::convert_to_overviews_strategy(
             &input,
             dir.path().join("out.parquet"),
             &crate::overview::convert::ConvertOptions {
@@ -10049,6 +10054,7 @@ pub(super) mod tests {
                 },
                 ..Default::default()
             },
+            Pass2Strategy::Pipelined,
         )
         .unwrap();
         if !logging {
@@ -10107,7 +10113,7 @@ pub(super) mod tests {
             .map(|i| Some(geo::Geometry::Point(geo::Point::new(f64::from(i), 1.0))))
             .collect();
         crate::overview::testutil::write_input(&input, &geoms, true, None);
-        crate::overview::convert::convert_to_overviews(
+        crate::overview::convert::convert_to_overviews_strategy(
             &input,
             dir.path().join("out.parquet"),
             &crate::overview::convert::ConvertOptions {
@@ -10118,6 +10124,7 @@ pub(super) mod tests {
                 profile: MemoryProfile::Bounded,
                 ..Default::default()
             },
+            Pass2Strategy::Pipelined,
         )
         .unwrap();
         let contents = std::fs::read_to_string(json).expect("the profile dump");

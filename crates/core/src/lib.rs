@@ -73,6 +73,10 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+// For test support shared with `tests/`.
+#[cfg(test)]
+extern crate self as tylertoo_core;
+
 use thiserror::Error;
 
 /// `with_*` setters for an options struct (#436), one per public field.

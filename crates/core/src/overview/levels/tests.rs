@@ -1008,18 +1008,18 @@ fn a_product_converts_as_its_source_does() {
         .schema()
         .fields()
         .iter()
-        .map(|f| f.name().clone())
+        .filter(|f| !is_own_column(f))
+        .map(|f| f.name().as_str())
         .collect();
-    assert!(
-        !out.schema().fields().iter().any(|f| is_own_column(f)),
-        "{names:?}"
-    );
-    assert!(
-        !names
-            .iter()
-            .any(|n| n.starts_with("levels") || n.ends_with('_')),
-        "{names:?}"
-    );
+    let source = [
+        "id",
+        "geom_source",
+        "population",
+        "geometry",
+        "kind",
+        "bbox",
+    ];
+    assert_eq!(names, source, "what the input's own overview added is gone");
 }
 
 /// A source column renamed to make room is published under its own name.

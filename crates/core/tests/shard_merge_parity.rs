@@ -53,6 +53,9 @@ use tylertoo_core::internal::shard::{ShardPlan, TileRange};
 
 #[path = "../../../tests/support/fixture.rs"]
 mod fixture;
+mod levels_support;
+
+use levels_support::Levels;
 
 /// One layer name across every job, so `merge_shards` unions one
 /// `vector_layers` entry rather than declaring several.
@@ -1265,9 +1268,7 @@ fn level_capped_coarse_job_matches_monolithic_with_clustered_points() {
 fn coalesced_count_max(p: &Path, levels: impl Iterator<Item = usize>) -> i32 {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
-    use tylertoo_core::internal::overview::reader::OverviewReader;
-
-    let reader = OverviewReader::open(p).expect("open overview");
+    let reader = Levels::open(p).expect("open overview");
     levels
         .flat_map(|k| reader.read_level(k, None).expect("read level"))
         .map(|batch| {
@@ -1348,9 +1349,14 @@ fn sharded_build_matches_monolithic_with_coalesced_line_chains() {
     // proves nothing about them.
     let mono = dir.path().join("premise.parquet");
     convert_to_overviews(&input, &mono, &convert_options(build)).expect("monolithic convert");
-    let reader =
-        tylertoo_core::internal::overview::reader::OverviewReader::open(&mono).expect("open");
-    let (from, finest) = (reader.level_for_zoom(build.pivot), reader.num_levels() - 1);
+    let reader = Levels::open(&mono).expect("open");
+    let (from, finest) = (
+        reader
+            .meta()
+            .levels
+            .partition_point(|l| l.zoom < Some(build.pivot)),
+        reader.num_levels() - 1,
+    );
     assert!(
         coalesced_count_max(&mono, from..finest) > 1,
         "the chains must merge at or past the pivot z{}",
@@ -1442,8 +1448,6 @@ fn write_line_chains(path: &Path) {
 /// differed from the monolithic one.
 #[test]
 fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
-    use tylertoo_core::internal::overview::reader::OverviewReader;
-
     const PIVOT: u8 = 6;
     let dir = tempfile::tempdir().expect("tempdir");
     let dir = dir.path();
@@ -1478,7 +1482,7 @@ fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
     // than one count, which the statistic fold refuses (#399), so its max
     // is read from the data.
     let data_max = |p: &Path| {
-        let levels = OverviewReader::open(p).expect("open overview").num_levels();
+        let levels = Levels::open(p).expect("open overview").num_levels();
         coalesced_count_max(p, 0..levels)
     };
     assert!(
@@ -1486,10 +1490,8 @@ fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
         "the chains must merge somewhere in the monolithic build"
     );
     assert_eq!(
-        OverviewReader::open(&coarse_overview)
-            .expect("open overview")
-            .int_column_max("coalesced_count"),
-        Some(1),
+        data_max(&coarse_overview),
+        1,
         "the chains must merge only past the pivot, or this oracle proves nothing"
     );
 

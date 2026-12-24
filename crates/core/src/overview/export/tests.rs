@@ -3391,11 +3391,10 @@ fn a_permuted_overview_exports_the_same_archive_and_losses() {
         dir.path().join("permuted.parquet"),
     );
     write_wkb_input(&input, &squares, "Polygon");
-    for (mode, scope) in [
-        (Mode::Duplicating, ValveScope::Smooth),
-        (Mode::Duplicating, ValveScope::Tile),
-        (Mode::Partitioning, ValveScope::Smooth),
-    ] {
+    // A feature-once file's rows have one order, so only a level-banded one
+    // can be regrouped.
+    let mode = Mode::Partitioning;
+    for scope in [ValveScope::Smooth, ValveScope::Tile] {
         let mut convert = crate::overview::convert::ConvertOptions::default().with_levels(
             crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 5,
