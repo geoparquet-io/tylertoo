@@ -240,7 +240,7 @@ pub(super) struct ExportWorkTally {
 }
 
 pub(super) struct LevelCtx<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     pub(super) level_idx: usize,
@@ -1119,7 +1119,7 @@ impl MemberStore {
 /// level whose render set includes the band — in partitioning mode, band `j`
 /// feeds levels `{j..N}`.
 pub(super) fn fill_member_store(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     ctx: &FanoutCtx<'_>,
     backing: StoreBacking,
     diagnostics: &crate::diagnostics::Diagnostics,

@@ -89,10 +89,10 @@ fn names(schema: &Schema) -> Vec<String> {
 }
 
 /// The export's verdict on `options`, from the written file.
-fn exported(reader: &OverviewReader, options: &ExportOptions) -> Result<(), String> {
+fn exported(reader: &OverviewFile, options: &ExportOptions) -> Result<(), String> {
     options.check().map_err(|e| e.to_string())?;
     let band = BandRead {
-        source: reader.source(),
+        file: reader,
         budget: MemoryBudget::with_available(None),
         profile: options.profile,
     };
@@ -143,7 +143,7 @@ fn a_name_the_withheld_counter_frees_is_let_through() {
         })
     };
     convert_to_overviews(&input, &overview, &convert).unwrap();
-    let reader = OverviewReader::open(&overview).unwrap();
+    let reader = OverviewFile::open(&overview).unwrap();
     let options = ExportOptions {
         feature_id: Some("COALESCED_COUNT".into()),
         ..ExportOptions::default()
@@ -203,7 +203,7 @@ proptest! {
             let _ = check(&ExportOptions::default().with_string_properties(vec!["id".into()]));
             return Ok(());
         }
-        let reader = OverviewReader::open(&overview).unwrap();
+        let reader = OverviewFile::open(&overview).unwrap();
         for name in names(reader.schema()) {
             let base = || ExportOptions {
                 properties: published.clone(),

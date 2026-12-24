@@ -563,14 +563,6 @@ impl ResolvedSchema {
             Err(problems.join("; "))
         }
     }
-
-    /// Restore data property names without colliding with published columns.
-    pub(crate) fn publication_names(
-        &self,
-        suppressed: &HashSet<String>,
-    ) -> HashMap<String, String> {
-        publication_names(self.schema(), self.renames(), suppressed)
-    }
     /// Another annotated geometry field selected by the legacy name heuristic.
     pub(crate) fn geometry_name_disagreement(&self) -> Option<&str> {
         geometry_name_disagreement(self.schema(), self.geometry_index()?)

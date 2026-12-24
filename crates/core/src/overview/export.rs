@@ -160,7 +160,7 @@ use crate::{
     compression::{Compression, TileGzipCache},
     dedup::TileHasher,
     input::InputError,
-    input_set::{ConvertSource, RowGroupSelection},
+    input_set::RowGroupSelection,
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
     tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
@@ -178,6 +178,7 @@ mod columns;
 mod coverage_fill;
 mod driver;
 mod encode;
+mod file;
 mod plan;
 mod plane;
 mod scan;
@@ -188,7 +189,8 @@ pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
 use self::{
-    collect::*, columns::*, driver::*, encode::*, plan::*, plane::*, scan::*, store::*, valve::*,
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
+    store::*, valve::*,
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
@@ -1754,13 +1756,12 @@ pub fn predicted_valve_floors(
     // The export it predicts validates and applies these first.
     options.validate()?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let reader = OverviewReader::open(overview)?;
-    let crs = crs_from_descriptor(reader.resolved_schema(), overview, &diagnostics)?;
+    let reader = OverviewFile::open(overview)?;
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
-    let plane = FilePlane::new(crs, zooms[zooms.len() - 1], options);
+    let plane = reader.plane(zooms[zooms.len() - 1], options, &diagnostics)?;
     let mut budget = export_budget();
     let band = BandRead {
-        source: reader.source(),
+        file: &reader,
         budget,
         profile: options.profile,
     };
@@ -2118,13 +2119,11 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let reader = OverviewReader::open(input_path)?;
+    let reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
         variable_depth::check_file(&meta, reader.mode())?;
     }
-    let crs = crs_from_descriptor(reader.resolved_schema(), input_path, diagnostics)?;
-
     let num_levels = reader.num_levels();
     // #371: every level's zoom is resolved (and ceiling-checked) before any
     // scan runs — a level whose GSD implies a zoom past `MAX_ZOOM` fails here
@@ -2138,7 +2137,7 @@ fn export_pmtiles_validated(
     // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
     // silently (pre-#506) and what it does now if left unrejected.
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
-    let plane = FilePlane::new(crs, level_zooms[num_levels - 1], options);
+    let plane = reader.plane(level_zooms[num_levels - 1], options, diagnostics)?;
     // #498: the zooms this export will actually emit, which is what #380's
     // declared-minimum rules must be measured against. A data shard starts at
     // the pivot however coarse the overview file is (the coarser levels belong
@@ -2213,7 +2212,7 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
@@ -2265,7 +2264,7 @@ fn export_pmtiles_validated(
     }
     writer.set_fields(field_metadata(
         reader.schema(),
-        reader.resolved_schema().geometry_index(),
+        reader.geometry_index(),
         &published,
     ));
 
@@ -2316,7 +2315,7 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
@@ -2465,7 +2464,7 @@ fn export_pmtiles_validated(
                 // is not charged to the budget; charge a `grant_read_ahead`
                 // if a profile shows the fill's peak RSS growing.
                 band: BandRead {
-                    source: reader.source(),
+                    file: &reader,
                     budget: *budget,
                     profile: options.profile,
                 },
@@ -2539,7 +2538,7 @@ fn export_pmtiles_validated(
     let template = ExportLevelCtx {
         reader: &reader,
         band: BandRead {
-            source: reader.source(),
+            file: &reader,
             // shortcut: the read-ahead is sized from the budget as the levels
             // start and is not charged to it (the old one-thread pipe was not
             // either); charge a `grant_read_ahead` per band read if a profile
@@ -2851,12 +2850,11 @@ impl ExportReport {
 /// Pulled out of `export_pmtiles_run` to keep it
 /// under clippy's function-length ceiling.
 fn export_member_bytes(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     published: &PublishedNames,
     mean_stored_bytes: Option<u64>,
 ) -> Option<u64> {
     let properties = reader
-        .resolved_schema()
         .geometry_index()
         .map_or(0, |g| property_columns(reader.schema(), g, published).len());
     mean_stored_bytes.map(|mean| member_resident_bytes(mean, properties))

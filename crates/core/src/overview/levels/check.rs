@@ -7,7 +7,6 @@ use std::fs::File;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, BinaryArray, RecordBatch, StructArray};
-use geo::CoordsIter;
 use tylertoo_io::ReaderMetadata;
 
 use super::super::check::ValidationReport;
@@ -226,13 +225,12 @@ fn spans(footer: &Footer, children: &[&BinaryArray], r: usize) -> Result<Option<
         if child.is_null(r) || child.value_length(r) == 0 {
             continue;
         }
-        let geometry = grid
-            .unpack(child.value(r))
+        let cells = grid
+            .span(child.value(r))
             .map_err(|e| format!("level {}: {e}", level.index))?;
-        for c in geometry.coords_iter() {
-            let (x, y) = grid.cell(c);
-            let [x0, y0, x1, y1] = spans.unwrap_or([x, y, x, y]);
-            spans = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+        if let Some([x0, y0, x1, y1]) = cells {
+            let s = spans.unwrap_or([x0, y0, x1, y1]);
+            spans = Some([s[0].min(x0), s[1].min(y0), s[2].max(x1), s[3].max(y1)]);
         }
     }
     Ok(spans)

@@ -404,18 +404,19 @@ impl ExportProfile {
 /// seconds with its true overview-file row, not after the coarser levels
 /// export.
 pub(super) fn resolve_export_columns(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     options: &ExportOptions,
     level_zooms: &[u8],
 ) -> Result<ResolvedColumns, ExportError> {
-    let geom_idx =
-        reader
-            .resolved_schema()
-            .geometry_index()
-            .ok_or_else(|| ExportError::NoGeometryColumn {
-                path: Some(reader.path().display().to_string()),
-            })?;
-    if let Some(by_name) = reader.resolved_schema().geometry_name_disagreement() {
+    let geom_idx = reader
+        .geometry_index()
+        .ok_or_else(|| ExportError::NoGeometryColumn {
+            path: Some(reader.path().display().to_string()),
+        })?;
+    let by_name = matches!(reader, OverviewFile::Bands(_))
+        .then(|| reader.resolved_schema().geometry_name_disagreement())
+        .flatten();
+    if let Some(by_name) = by_name {
         log::warn!(target: LOG_TARGET,
             "[export] tiling geometry column {:?}, the file's `primary_column`, not {:?}, \
              which its name suggests; an overview converted before #675 may declare the \
@@ -577,7 +578,7 @@ pub(crate) fn check_category_order(
     let FeatureOrder::Column { name, .. } = order else {
         return Ok(());
     };
-    let reader = OverviewReader::open(overview)?;
+    let reader = OverviewFile::open(overview)?;
     let Some(categories) = reader
         .meta()
         .generalization
@@ -633,7 +634,7 @@ pub(super) struct ResolvedColumns {
 /// Everything one level's pass-2 render reads besides the writer and the
 /// member store.
 pub(super) struct ExportLevelCtx<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     /// This level's scan-pass result (feature count, bounds, tile counts).

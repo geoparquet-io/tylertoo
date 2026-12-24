@@ -532,22 +532,6 @@ impl OverviewReader {
         &self.metadata
     }
 
-    /// Restore original overview row addresses after spatial pruning.
-    pub(crate) fn row_locator(&self, selected: &[usize]) -> crate::input_set::StreamRowLocator {
-        let counts = self
-            .metadata
-            .row_groups()
-            .iter()
-            .map(|group| group.num_rows())
-            .collect();
-        crate::input_set::StreamRowLocator::new(
-            &[counts],
-            Some(&crate::input_set::RowGroupSelection::from_parts(vec![
-                selected.to_vec(),
-            ])),
-        )
-    }
-
     /// `level_idx`'s own row-group band, `start..=end`.
     pub(crate) fn band(&self, level_idx: usize) -> Result<Vec<usize>, ReaderError> {
         let (start, end) = self.level_band(level_idx)?;
