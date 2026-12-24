@@ -579,17 +579,24 @@ pub(crate) fn check_category_order(
         return Ok(());
     };
     let reader = OverviewReader::open(overview)?;
-    let published = PublishedNames::from_reader(&reader);
+    let renames = reader.resolved_schema().renames();
     let Some(categories) = reader
         .meta()
         .generalization
         .as_ref()
         .and_then(|g| g.clustering.as_ref())
         .and_then(|c| c.categories.as_ref())
-        .filter(|c| is_category_count(published.publish(&c.column), name))
+        .filter(|c| {
+            is_category_count(&c.column, name)
+                || (renames.get(&c.column)).is_some_and(|source| is_category_count(source, name))
+        })
     else {
         return Ok(());
     };
+    let published = PublishedNames::from_reader(&reader);
+    if published_property_names(reader.schema(), &published).contains(name) {
+        return Ok(());
+    }
     let columns: Vec<String> = categories
         .values
         .iter()
@@ -599,10 +606,6 @@ pub(crate) fn check_category_order(
                 .to_string()
         })
         .collect();
-    // An input column may be spelled `COL:value` too, if `COL` was renamed.
-    if columns.contains(name) || reader.schema().column_with_name(name).is_some() {
-        return Ok(());
-    }
     Err(ExportError::FeatureOrderColumn {
         name: name.clone(),
         available: columns

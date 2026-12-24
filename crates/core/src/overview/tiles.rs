@@ -2902,7 +2902,7 @@ mod tests {
     /// out; a layer of `--layer-column`, with labels of its own, warns.
     #[test]
     fn an_order_by_a_label_the_data_lacks_is_refused_after_the_convert() {
-        let run = |column: &str, label: &str, layer_column: Option<String>| {
+        let run = |column: &str, name: &str, layer_column: Option<String>| {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("in.parquet");
             let geoms = [0.5, 10.0, -30.0].map(|x| Some(Geometry::Point(Point::new(x, 0.5))));
@@ -2921,31 +2921,44 @@ mod tests {
             let mut options = zoomed_options(0, 2);
             options.convert.cluster = true;
             options.convert.cluster_categories = Some(column.into());
-            options.export.feature_order = order_by(&format!("{column}:{label}"));
+            options.export.feature_order = order_by(name);
             options.layer_column = layer_column;
             let result = convert_to_pmtiles(&TilesInput::Path(input), &output, &options);
             (result, output.exists())
         };
-        run("level", "own", None).0.unwrap();
-        // The convert renames the last two, and the tiles restore them.
-        for column in ["kind", "level", "levels"] {
-            run(column, "b", None).0.unwrap();
-            let (result, written) = run(column, "missing", None);
-            let err = result.unwrap_err();
-            assert!(
-                matches!(
-                    &err,
-                    TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
-                ),
-                "{err:?}"
-            );
-            assert!(
-                err.to_string().contains(&format!("\"{column}:b\"")),
-                "{err}"
-            );
-            assert!(!written);
+        run("level", "level:own", None).0.unwrap();
+        // The convert renames all but the first. The tiles restore the name,
+        // unless a column of the convert's own has it.
+        for (column, published, other) in [
+            ("kind", "kind", "kind"),
+            ("level", "level", "level_"),
+            ("levels", "levels", "levels_"),
+            ("point_count", "point_count_", "point_count"),
+        ] {
+            let present = format!("{published}:b");
+            run(column, &present, None).0.unwrap();
+            for absent in [
+                format!("{published}:missing"),
+                format!("{other}:missing"),
+                format!("{other}:b"),
+            ] {
+                if absent == present {
+                    continue;
+                }
+                let (result, written) = run(column, &absent, None);
+                let err = result.expect_err(&absent);
+                assert!(
+                    matches!(
+                        &err,
+                        TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
+                    ),
+                    "{err:?}"
+                );
+                assert!(err.to_string().contains(&format!("{present:?}")), "{err}");
+                assert!(!written);
+            }
             // One layer per row, so two of the three have no `COL:b`.
-            run(column, "b", Some("name".into())).0.unwrap();
+            run(column, &present, Some("name".into())).0.unwrap();
         }
     }
 
