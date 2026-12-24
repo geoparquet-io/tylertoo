@@ -120,7 +120,9 @@ Vancouver parcels at zoom 12. [Contains information licensed under the Open Gove
   and make archives larger (Vancouver parcels: 11 MB to 14 MB). To cap auto
   at zoom 14, use [`--max-zoom auto:14`](cli.md#option-max-zoom). To fix the
   deepest zoom at 14, use [`--max-zoom 14`](cli.md#option-max-zoom).
-- When the deepest zoom stays the same, polygon archives grow by 1% to 3%.
+- When the deepest zoom stays the same, polygon archives grow: by 1% to 3% in
+  the table, and by about 14% (3.1 GB to 3.6 GB) in the
+  [Brazil tutorial](../tutorials/brazil.md), whose map draws fields from zoom 8.
   Builds with many tiles over the size limit take longer (Rwanda fields:
   14.2 s to 17.3 s) because merging features in those tiles takes more work.
   To undo, use [`--simplify-factor 1`](cli.md#option-simplify-factor).

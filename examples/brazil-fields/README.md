@@ -14,11 +14,11 @@ credentials.
 
 tylertoo streams the input from the bucket. The first build transfers about
 11.6 GB. Allow disk space for staged input, a temporary file of about
-12 GiB, and the 3.1 GB output archive. If you need to use a different disk
+16 GiB, and the 3.6 GB output archive. If you need to use a different disk
 for temporary files, set `TMPDIR` or pass `--spill-dir PATH` to
 `tylertoo tiles`.
 
-Together, the two builds took about 35 minutes on a 64-core machine with a
+Together, the two builds took about 20 minutes on a 64-core machine with a
 40 GB memory cap.
 
 ## 1. Build tiles from the bucket
@@ -48,13 +48,14 @@ tylertoo stats brazil.pmtiles
 ```
 ```text
 ✓ Converted admin:country_code=BR → brazil.pmtiles
-850,534 tiles across z0..z14 in 708.37s
+850,534 tiles across z0..z14 in 325.01s
 ...
 attribute filter: reading 875/879 input row groups
 ...
-(12.33 GiB, removed after export
+(15.87 GiB, removed after export
 ...
-2 tile(s) at z8 written at reduced extent; smallest extent 2048
+10 tile(s) at z8 written at reduced extent; smallest extent 1024
+5 tile(s) at z9 written at reduced extent; smallest extent 1024
 ...
 z    tiles        total     mean      p50      p99      max
 0        1        1,601    1,601    1,601    1,601    1,601
@@ -65,12 +66,12 @@ z    tiles        total     mean      p50      p99      max
 5       15      339,090   22,606    6,332   79,747   79,747
 6       40    1,069,360   26,734   12,233   73,115   73,115
 7      120    3,283,232   27,360   18,626   66,841   67,450
-8      405   78,247,404  193,203  125,836  509,417  511,154
-9    1,379  164,173,708  119,052   71,514  497,698  510,414
-10    4,704  234,519,836   49,855   31,016  277,364  510,527
-11   16,427  341,436,579   20,785   13,100  118,362  263,943
-12   56,869  539,310,112    9,483    6,061   51,409  113,377
-13  187,112  791,225,893    4,228    2,960   20,368   40,476
+8      405   85,746,553  211,719  145,365  510,548  511,855
+9    1,379  195,354,086  141,663   88,906  502,716  510,445
+10    4,704  311,258,227   66,168   41,435  368,077  505,438
+11   16,427  499,368,807   30,399   19,381  167,436  351,576
+12   56,869  701,818,763   12,340    8,101   64,651  139,971
+13  187,112  782,326,001    4,181    2,912   20,341   40,589
 14  583,447  986,072,532    1,690    1,282    6,818   12,790
 ```
 
@@ -133,23 +134,23 @@ Cut 4 shard(s) at pivot z10 for s3://ftw/global-data/predictions/vectors/alpha/r
   shard 3   tiles 858065..=1398100  (540036 pivot tile(s), ~13838304 row(s), 24.9%)
 ...
 ✓ Converted admin:country_code=BR → coarse.pmtiles
-  1,975 tiles across z0..z9 in 131.28s
+  1,975 tiles across z0..z9 in 152.04s
 ...
 ✓ Converted admin:country_code=BR → shard-0.pmtiles
-  334,182 tiles across z10..z14 in 453.97s
+  334,183 tiles across z10..z14 in 182.38s
 ...
 ✓ Converted admin:country_code=BR → shard-1.pmtiles
-  271,771 tiles across z10..z14 in 345.37s
+  271,770 tiles across z10..z14 in 183.86s
 ...
 ✓ Converted admin:country_code=BR → shard-2.pmtiles
-  109,790 tiles across z10..z14 in 81.15s
+  109,790 tiles across z10..z14 in 94.32s
 ...
 ✓ Converted admin:country_code=BR → shard-3.pmtiles
-  132,816 tiles across z10..z14 in 111.67s
+  132,816 tiles across z10..z14 in 106.66s
 ...
-✓ 850,534 tiles (850,109 unique) from 5 archive(s), z0..z14 in 3.99s
+✓ 850,534 tiles (850,109 unique) from 5 archive(s), z0..z14 in 7.53s
 ...
-10    4,704  234,519,671   49,855   31,016  277,364  510,527
+10    4,704  311,258,773   66,168   41,435  368,077  505,456
 ...
 ```
 
