@@ -371,6 +371,63 @@ fn every_level_equals_the_per_level_engines() {
     }
 }
 
+/// A source column whose name the format takes is kept under another one, and
+/// one that only looks like it keeps its own.
+#[test]
+fn a_source_column_with_a_name_the_format_takes_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    let geoms = fixture();
+    let column = |name: &str| {
+        (
+            Field::new(name, DataType::Float64, true),
+            Arc::new(Float64Array::from_iter_values(
+                (0..geoms.len()).map(|i| i as f64),
+            )) as ArrayRef,
+        )
+    };
+    let kinds: StringArray = (0..geoms.len()).map(|i| Some(["a", "b"][i % 2])).collect();
+    let mut columns: Vec<_> = [
+        "extent",
+        "Levels",
+        "levels_point_count",
+        "levels_EXTENT_",
+        "levels_kind:b",
+        "levels_above",
+    ]
+    .map(column)
+    .into();
+    columns.push((Field::new("kind", DataType::Utf8, true), Arc::new(kinds)));
+    super::testutil::write_input_columns(&input, &geoms, true, columns);
+    let options = ConvertOptions {
+        cluster: true,
+        sort_key: Some("extent".into()),
+        accumulate: vec![AccumulateSpec::new("extent", AccumulateOp::Sum)],
+        cluster_categories: Some("kind".into()),
+        ..zooms(0, 6)
+    };
+    let mut seen = Seen::default();
+    check(&input, &options, &mut seen);
+    assert!(seen.levels > 4 && seen.rows > 200, "{seen:?}");
+
+    convert_to_overviews_strategy(&input, &out, &options, once(Layout::Product)).unwrap();
+    let reader = LevelsReader::open(&out).unwrap();
+    let renamed = reader.meta().generalization.clone().unwrap();
+    let renamed: Vec<_> = renamed.renamed_columns.unwrap().into_iter().collect();
+    let pair = |new: &str, old: &str| (new.to_string(), old.to_string());
+    assert_eq!(
+        renamed,
+        [
+            pair("Levels_", "Levels"),
+            pair("_levels_EXTENT_", "levels_EXTENT_"),
+            pair("_levels_kind:b", "levels_kind:b"),
+            pair("_levels_point_count", "levels_point_count"),
+            pair("extent_", "extent"),
+        ]
+    );
+    assert!(reader.schema().field_with_name("levels_above").is_ok());
+}
+
 /// How a file says which column is its geometry.
 #[derive(Debug, Clone, Copy)]
 enum Known<'a> {
