@@ -53,10 +53,11 @@ We used these datasets:
 
 ## Results
 
-The table compares `tylertoo tiles` builds with no flags. Each time reports
-the median of three whole-run builds, interleaved between old and new, one at a
-time, with a 30 GB memory cap. Old builds use commit `ece8939d`; new builds
-use commit `06c6522a` and produce the same bytes as the final version.
+The table compares `tylertoo tiles` builds with no flags. Each time is the
+median of three builds, except world districts, which uses one build per side.
+Builds alternate between old and new, one at a time, with a 30 GB memory cap.
+Old builds use commit `ece8939d`. New builds use commit `06c6522a`
+(`c52107ae` for world districts) and produce the same bytes as the final version.
 The measurements use a 64-core Arm Neoverse-V1 with 123 GiB of
 memory on 2026-12-24.
 
@@ -73,7 +74,7 @@ memory on 2026-12-24.
 | Portland buildings (813,322 polygons) | 99 → 102 MB | 2.9 → 3.1 s | 14 |
 | Vancouver parcels (99,662 polygons) | 11 → 14 MB | 0.6 → 0.7 s | 14 → 15 |
 | Rwanda fields (4.1 million polygons) | 373 → 378 MB | 14.4 → 17.3 s | 14 |
-| World districts (56,276 polygons) | not finished | not finished | 14 → not finished |
+| World districts (56,276 polygons) | 5,647 → 806 MB | 736 → 44 s | 14 → 11 |
 
 Part of the size reduction comes from the shallower deepest zoom.
 Builds take about 1.5 times as long on dense contours, about 20% longer on
