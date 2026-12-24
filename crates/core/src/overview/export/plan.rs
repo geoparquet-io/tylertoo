@@ -120,13 +120,11 @@ pub(super) const DEFAULT_PARTITION_TARGET: usize = 32_768;
 /// of 4, quiet host).
 pub(super) const BOUNDED_MULTI_WAVE_TARGET_PERCENT: usize = 25;
 
-/// How far past its largest wave, in permille, a level group's members in
-/// flight may run, so the next wave or level is collected and starts
-/// encoding while the last partitions before it finish (#815). A bounded
-/// multi-wave level is planned with this slack priced in ([`plan_level`]),
-/// so the overlap stays inside the collect grant; under `auto` and `speed`
-/// every group takes it, within the members [`MemoryPhase::ExportCollect`]
-/// affords ([`level_group_member_cap`]). Slack 0, 12.5% and 50% gave the
+/// How far past its largest wave, in permille, a `bounded` level group's
+/// members in flight may run, so the next wave is collected and starts
+/// encoding while the last partitions before it finish (#815). A multi-wave
+/// level is planned with this slack priced in ([`plan_level`]), so the
+/// overlap stays inside the collect grant. Slack 0, 12.5% and 50% gave the
 /// same NZ wall; this is the middle.
 pub(super) const WAVE_SLACK_PERMILLE: usize = 125;
 
@@ -436,13 +434,23 @@ pub(super) fn memory_safe_wave_members(
     member.map_or(usize::MAX, |m| m.affordable(encoding, profile, budget))
 }
 
+/// Packed member bytes a level group holds in flight per wave slot under
+/// `auto` and `speed`, so they follow the cores as the wave width does
+/// ([`level_group_member_cap`]). 0, 64, 128 and 256 MiB took NZ parcels
+/// 47.8, 41.8, 42.2 and 41.3 s and Mato Grosso fields 34.3, 31.8, 32.3 and
+/// 31.8 s on 16 cores (0: one full wave, as before).
+pub(super) const GROUP_SLOT_BYTES: u64 = 64 << 20;
+
 /// The most members one concurrent level group (#647) may hold at once.
 ///
-/// A serial export holds at most one wave of partitions. One full wave at
-/// the ceiling width, each partition at the planned target, is
-/// `ceiling × partition_target` members, so a group's collected members
-/// stay within what the serial loop already budgets for. When the member
-/// size is known, the cap also narrows to the members
+/// A serial export holds at most one wave of partitions: at the ceiling
+/// width, each partition at the planned target, `ceiling × partition_target`
+/// members. That is `bounded`'s cap. A partition holds at least its target,
+/// so a full wave alone passes it, and the wave behind would wait until the
+/// slowest tile of the one before encodes. `auto` and `speed` therefore hold
+/// [`GROUP_SLOT_BYTES`] of packed members a slot when that is more.
+///
+/// When the member size is known, the cap also narrows to the members
 /// [`MemoryPhase::ExportCollect`] can afford under `profile`, the same estimate
 /// [`memory_safe_wave_members`] uses; under `speed` it does not narrow.
 ///
@@ -464,7 +472,13 @@ pub(super) fn level_group_member_cap(
     let (Some(member), Some(budget)) = (member, budget) else {
         return wave_cap;
     };
-    wave_cap.min(member.affordable(encoding, profile, budget))
+    let packed = match profile {
+        MemoryProfile::Bounded => 0,
+        _ => (ceiling_wave as u64).saturating_mul(GROUP_SLOT_BYTES) / member.held.max(1),
+    };
+    wave_cap
+        .max(usize::try_from(packed).unwrap_or(usize::MAX))
+        .min(member.affordable(encoding, profile, budget))
 }
 
 /// The error for a level whose densest tile cannot fit in `limit` even when
