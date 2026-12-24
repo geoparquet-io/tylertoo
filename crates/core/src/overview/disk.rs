@@ -1216,6 +1216,7 @@ mod tests {
             batch.schema(),
             &batch.schema(),
             &OverviewWriteOptions {
+                blob_leaves: Vec::new(),
                 compression: OverviewCompression::Zstd(1),
                 full_column_stats: true,
                 geometry_columns: vec![],

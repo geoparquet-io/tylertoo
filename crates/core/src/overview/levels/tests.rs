@@ -1,0 +1,971 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, Int64Type, Int8Type, UInt64Type};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+
+use super::super::memory::MemoryBudget;
+use super::super::read::{ReadFlow, ReadTuning};
+use super::super::writer::{OverviewCodec, WriterError};
+use super::reader::LevelsReader;
+use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
+use super::*;
+use crate::input_set::ConvertSource;
+use crate::MemoryProfile;
+
+const ROWS: usize = 3000;
+/// Three levels of a longer plan, as a shard writes them.
+const PLANNED: [u8; 3] = [2, 3, 5];
+
+fn grid() -> Grid {
+    Grid::for_tiles(14, 4096)
+}
+
+fn levels() -> Vec<FileLevel> {
+    PLANNED
+        .iter()
+        .map(|&index| FileLevel {
+            index,
+            gsd: 1000.0 / f64::from(1u32 << index),
+            zoom: Some(index + 4),
+        })
+        .collect()
+}
+
+/// Where row `i` lies: input order is not spatial order.
+fn position(i: usize) -> (f64, f64) {
+    ((i * 37 % 340) as f64 - 170.0, (i * 11 % 120) as f64 - 60.0)
+}
+
+fn cell(i: usize) -> (i64, i64) {
+    let (x, y) = position(i);
+    grid().cell(crate::world::from_lnglat(x, y))
+}
+
+/// Whether row `i` draws at each level: most enter at the finest, some skip a
+/// level in between, a few draw nowhere.
+fn draws(i: usize) -> [bool; 3] {
+    match i % 10 {
+        0 => [true, true, true],
+        1 => [true, false, true],
+        2 | 3 => [false, true, true],
+        4 => [false, true, false],
+        5 => [false; 3],
+        _ => [false, false, true],
+    }
+}
+
+fn blob(i: usize, level: usize) -> Vec<u8> {
+    let (x, y) = position(i);
+    let mut bytes = Vec::new();
+    let at = grid().snap(crate::world::from_lnglat(x, y));
+    // A vertex more per level, so that no level's bytes are another's.
+    let line = geo::LineString::new(vec![at; level + 2]);
+    grid().pack(&mut bytes, &geo::Geometry::LineString(line));
+    bytes
+}
+
+fn wkb(i: usize) -> Vec<u8> {
+    let (x, y) = position(i);
+    let mut b = vec![1u8, 1, 0, 0, 0];
+    b.extend(x.to_le_bytes());
+    b.extend(y.to_le_bytes());
+    b
+}
+
+fn source_schema() -> SchemaRef {
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("geom_source", DataType::Utf8, true),
+        Field::new("population", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true)
+            .with_metadata([("ARROW:extension:name".into(), "geoarrow.wkb".into())].into()),
+        Field::new("kind", dictionary, true),
+    ]))
+}
+
+fn batch(rows: std::ops::Range<usize>) -> LevelsBatch {
+    let column = |a: ArrayRef| a;
+    let of = |f: &dyn Fn(usize) -> i64| -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values(rows.clone().map(f)))
+    };
+    let kinds: DictionaryArray<Int8Type> = rows
+        .clone()
+        .map(|i| Some(["a", "b", "c", "d", "e"][i / 7 % 5]))
+        .collect();
+    let columns = vec![
+        of(&|i| i as i64),
+        column(Arc::new(StringArray::from_iter_values(
+            rows.clone().map(|i| format!("s{i}")),
+        ))),
+        of(&|i| 1000 + i as i64),
+        column(Arc::new(BinaryArray::from_iter_values(
+            rows.clone().map(wkb),
+        ))),
+        column(Arc::new(kinds)),
+    ];
+    LevelsBatch {
+        rows: RecordBatch::try_new(source_schema(), columns).unwrap(),
+        // Input rows of a filtered input have gaps.
+        input_rows: rows.clone().map(|i| i as u64 * 2).collect(),
+        geometry: (0..3)
+            .map(|l| {
+                rows.clone()
+                    .map(|i| match (draws(i)[l], i % 3) {
+                        (true, _) => Some(blob(i, l)),
+                        // Null and empty both say "draws nothing".
+                        (false, 0) => Some(Vec::new()),
+                        (false, _) => None,
+                    })
+                    .collect()
+            })
+            .collect(),
+        attributes: vec![
+            (0..3).map(|l| of(&|i| (i * 10 + l) as i64)).collect(),
+            (0..3)
+                .map(|l| {
+                    Arc::new(Int32Array::from_iter_values(
+                        rows.clone().map(|i| (i + l) as i32),
+                    )) as ArrayRef
+                })
+                .collect(),
+        ],
+        extents: rows
+            .clone()
+            .map(|i| {
+                let (x, y) = cell(i);
+                draws(i).contains(&true).then_some([x, y, x, y])
+            })
+            .collect(),
+    }
+}
+
+fn options(layout: Layout) -> LevelsWriterOptions {
+    LevelsWriterOptions {
+        layout,
+        grid: grid(),
+        levels: levels(),
+        attributes: vec![
+            Field::new("population", DataType::Int64, true),
+            Field::new("point_count", DataType::Int32, true),
+        ],
+        generalization: None,
+        codec: OverviewCodec::Lz4,
+        zstd_level: 3,
+        full_column_stats: false,
+        primary_column: Some("geometry".into()),
+        source_is_subset: false,
+        encode_concurrency: 2,
+        row_group: GroupCap {
+            rows: 100,
+            bytes: 1 << 20,
+        },
+    }
+}
+
+fn write(path: &Path, options: LevelsWriterOptions, step: usize) -> super::writer::Written {
+    let mut writer = LevelsWriter::create(path, &source_schema(), options).unwrap();
+    for start in (0..ROWS).step_by(step) {
+        writer
+            .write(batch(start..(start + step).min(ROWS)))
+            .unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+fn tuning(workers: usize, batch_size: usize) -> ReadTuning {
+    ReadTuning {
+        budget: MemoryBudget::with_available(Some(64 << 30)),
+        batch_size,
+        workers,
+        avg_geom_bytes: None,
+        footer: None,
+        profile: MemoryProfile::Speed,
+    }
+}
+
+fn read(
+    reader: &LevelsReader,
+    level: usize,
+    groups: &[usize],
+    projection: &[usize],
+    workers: usize,
+) -> Result<Vec<RecordBatch>, crate::overview::convert::ConvertError> {
+    let mut out = Vec::new();
+    reader.read_level(
+        level,
+        groups,
+        projection,
+        (tuning(workers, 64), None),
+        |b, _| {
+            out.push(b);
+            Ok(ReadFlow::Continue)
+        },
+    )?;
+    Ok(out)
+}
+
+/// #840: every level reads back as the rows that draw there, in input order
+/// and with that level's geometry and attributes, whichever layout stored
+/// them and however many threads read.
+#[test]
+fn every_level_reads_back_from_either_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    for layout in [Layout::Working, Layout::Product] {
+        let path = dir.path().join("levels.parquet");
+        let written = write(&path, options(layout), 700);
+        let stored = match layout {
+            Layout::Working => ROWS / 10 * 9,
+            Layout::Product => ROWS,
+        };
+        assert_eq!(written.rows, stored as u64);
+        assert_eq!(written.drawn, [600, 1200, 2400]);
+
+        let reader = LevelsReader::open(&path).unwrap();
+        let names: Vec<_> = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        // The accumulated `population` stands where the source's did.
+        assert_eq!(
+            names,
+            [
+                "id",
+                "geom_source",
+                "population",
+                "kind",
+                "point_count",
+                "input_row",
+                "levels"
+            ]
+        );
+        for level in 0..3 {
+            for workers in [1, 4] {
+                let groups = reader.row_groups(level, None);
+                let batches = read(&reader, level, &groups, &[0, 2, 3, 4], workers).unwrap();
+                let mut want = (0..ROWS).filter(|&i| draws(i)[level]);
+                for b in &batches {
+                    assert!(b.num_rows() <= 64);
+                    let kind = arrow_cast::cast(b.column(2), &DataType::Utf8).unwrap();
+                    for r in 0..b.num_rows() {
+                        let i = want.next().unwrap();
+                        assert_eq!(b.column(0).as_primitive::<Int64Type>().value(r), i as i64);
+                        assert_eq!(
+                            b.column(1).as_primitive::<Int64Type>().value(r),
+                            (i * 10 + level) as i64
+                        );
+                        assert_eq!(
+                            kind.as_string::<i32>().value(r),
+                            ["a", "b", "c", "d", "e"][i / 7 % 5]
+                        );
+                        assert_eq!(
+                            b.column(3).as_primitive::<Int32Type>().value(r),
+                            (i + level) as i32
+                        );
+                        assert_eq!(
+                            b.column(4).as_primitive::<UInt64Type>().value(r),
+                            i as u64 * 2
+                        );
+                        assert_eq!(b.column(5).as_binary::<i32>().value(r), blob(i, level));
+                    }
+                }
+                assert_eq!(want.next(), None);
+            }
+        }
+    }
+}
+
+/// A row's three states are three values, and its `level` is the coarsest
+/// that draws.
+#[test]
+fn null_empty_and_drawn_are_three_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+    for b in file.build().unwrap() {
+        let b = b.unwrap();
+        let rows = b.column_by_name("input_row").unwrap();
+        let level = b.column_by_name("level").unwrap();
+        let geometry = b.column_by_name("levels").unwrap().as_struct();
+        let counts = b.column_by_name("levels_point_count").unwrap().as_struct();
+        let primary = b.column_by_name("geometry").unwrap().as_binary::<i32>();
+        for r in 0..b.num_rows() {
+            let i = rows.as_primitive::<UInt64Type>().value(r) as usize / 2;
+            let entry = draws(i).iter().position(|&d| d).unwrap_or(2);
+            assert_eq!(
+                level.as_primitive::<Int32Type>().value(r),
+                i32::from(PLANNED[entry])
+            );
+            assert_eq!(primary.value(r), wkb(i), "the source geometry is verbatim");
+            for (l, &drawn) in draws(i).iter().enumerate() {
+                let child = geometry.column(l).as_binary::<i32>();
+                assert_eq!(child.is_valid(r), l >= entry);
+                assert_eq!(child.value(r), if drawn { blob(i, l) } else { vec![] });
+                assert_eq!(counts.column(l).is_valid(r), drawn);
+            }
+        }
+    }
+}
+
+/// (level range, rows) of each row group.
+fn groups_of(path: &Path) -> Vec<((i64, i64), i64)> {
+    let reader = LevelsReader::open(path).unwrap();
+    let metadata = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    metadata
+        .metadata()
+        .row_groups()
+        .iter()
+        .zip(&reader.footer().groups)
+        .map(|(g, facts)| (facts.unwrap().levels, g.num_rows()))
+        .collect()
+}
+
+/// A product's row groups hold one entry level each and end at the caps, and
+/// neither depends on how the rows were batched.
+#[test]
+fn product_row_groups_are_pure_capped_and_independent_of_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let mut seen = Vec::new();
+    for step in [1, 13, 700, ROWS] {
+        write(&path, options(Layout::Product), step);
+        seen.push(groups_of(&path));
+    }
+    assert!(seen.iter().all(|s| *s == seen[0]));
+    assert!(seen[0]
+        .iter()
+        .all(|((lo, hi), rows)| lo == hi && *rows <= 100));
+    assert_eq!(seen[0].iter().filter(|(_, rows)| *rows < 100).count(), 0);
+
+    let bytes = GroupCap {
+        rows: ROWS,
+        bytes: 20_000,
+    };
+    let small = LevelsWriterOptions {
+        row_group: bytes,
+        ..options(Layout::Product)
+    };
+    write(&path, small, 700);
+    let groups = groups_of(&path);
+    assert!(
+        groups.len() > 10,
+        "the byte cap ends groups too: {groups:?}"
+    );
+    write(&path, options(Layout::Working), 700);
+    let working = groups_of(&path);
+    assert_eq!(working.len(), ROWS / 10 * 9 / 100);
+    assert!(working.iter().all(|((lo, hi), _)| lo < hi));
+}
+
+/// Rows that arrive a few at a time are joined while they wait, in order.
+#[test]
+fn a_group_built_from_single_rows_is_sound() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let plain = [0, 1, 2, 3];
+    let schema = Arc::new(source_schema().project(&plain).unwrap());
+    let mut w = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
+    for i in 0..1000 {
+        let mut one = batch(i..i + 1);
+        one.rows = one.rows.project(&plain).unwrap();
+        w.write(one).unwrap();
+    }
+    assert_eq!(w.finish().unwrap().rows, 1000);
+    assert_eq!(failures(&path), []);
+}
+
+/// Row groups that lie outside the cells asked for are not read.
+#[test]
+fn row_groups_are_selected_by_level_and_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    let per_level: Vec<usize> = (0..3).map(|l| reader.row_groups(l, None).len()).collect();
+    assert_eq!(per_level, [6, 15, 30]);
+    let world = 1i64 << grid().exponent();
+    assert_eq!(
+        reader.row_groups(2, Some(&[[0, 0, world, world]])).len(),
+        30
+    );
+    assert_eq!(reader.row_groups(2, Some(&[[0, 0, 0, world]])).len(), 0);
+    // A selection that leaves groups out still reads in input order.
+    let mut some = reader.row_groups(2, None);
+    some.retain(|g| g % 3 != 0);
+    let rows: Vec<u64> = read(&reader, 2, &some, &[], 4)
+        .unwrap()
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<UInt64Type>().values().to_vec())
+        .collect();
+    assert!(rows.len() > 1000 && rows.windows(2).all(|w| w[0] < w[1]));
+
+    let narrow = LevelsWriterOptions {
+        row_group: GroupCap {
+            rows: 2,
+            bytes: 1 << 20,
+        },
+        ..options(Layout::Working)
+    };
+    write(&path, narrow, 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    let (x, y) = cell(1201);
+    let kept = reader.row_groups(2, Some(&[[x, y, x, y]]));
+    assert!(!kept.is_empty() && kept.len() < 700, "{}", kept.len());
+    let rows: Vec<u64> = read(&reader, 2, &kept, &[], 1)
+        .unwrap()
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<UInt64Type>().values().to_vec())
+        .collect();
+    assert!(rows.contains(&2402));
+}
+
+fn json(version: &str, rest: &str) -> String {
+    format!(r#"{{"version":"{version}","grid_bits":32,{rest}}}"#)
+}
+
+/// #840, spec §3.8: an older file is refused by its version, before the
+/// fields it lacks; a newer minor is read and its new fields are ignored.
+#[test]
+fn the_version_decides_before_the_fields() {
+    let levels = r#""levels":[{"index":0,"gsd":10.0,"zoom":3}]"#;
+    let old =
+        r#"{"version":"0.2.0","mode":"duplicating","levels":[{"row_group_end":0,"gsd":1.0}]}"#;
+    let message = LevelsMeta::from_json(old).unwrap_err().to_string();
+    assert!(
+        message.contains("0.2.0") && message.contains("convert the source again"),
+        "{message}"
+    );
+    for version in ["0.3.0", "0.3.7", "0.12.0"] {
+        let with = json(version, &format!(r#"{levels},"new_field":{{"a":1}}"#));
+        assert_eq!(
+            LevelsMeta::from_json(&with).unwrap().levels.len(),
+            1,
+            "{version}"
+        );
+        assert!(is_feature_once(&with));
+    }
+    assert!(!is_feature_once(old));
+    for version in [
+        "1.0.0",
+        "2.3.0",
+        "0.3",
+        "",
+        "0.3.0-rc1",
+        "0.99999999999999999999.0",
+    ] {
+        let e = LevelsMeta::from_json(&json(version, levels)).unwrap_err();
+        assert!(matches!(e, MetaError::Unsupported(_)), "{version}: {e}");
+    }
+}
+
+#[test]
+fn a_footer_that_contradicts_itself_is_refused() {
+    let level =
+        |index: u8, gsd: f64, zoom: &str| format!(r#"{{"index":{index},"gsd":{gsd:?}{zoom}}}"#);
+    let (a, b) = (level(0, 10.0, ""), level(1, 5.0, ""));
+    let list = |l: &[&String]| {
+        let l: Vec<&str> = l.iter().map(|s| s.as_str()).collect();
+        json("0.3.0", &format!(r#""levels":[{}]"#, l.join(",")))
+    };
+    assert!(LevelsMeta::from_json(&list(&[&a, &b])).is_ok());
+    let zoom = |z: u8| format!(r#","zoom":{z}"#);
+    for bad in [
+        list(&[]),
+        list(&[&b, &a]),
+        list(&[&a, &a]),
+        list(&[&a, &level(1, 10.0, "")]),
+        list(&[&level(0, 0.0, "")]),
+        list(&[&a, &level(1, 5.0, &zoom(4))]),
+        list(&[&level(0, 10.0, &zoom(4)), &level(1, 5.0, &zoom(4))]),
+        list(&[&a]).replace("32", "31"),
+        list(&[&a]).replace("32", "49"),
+    ] {
+        assert!(
+            matches!(LevelsMeta::from_json(&bad), Err(MetaError::Invalid(_))),
+            "{bad}"
+        );
+    }
+}
+
+/// The error of opening `batch` stored under the footer `meta`, with no
+/// statistics for `unstated`.
+fn open_error(batch: &RecordBatch, meta: &str, unstated: &str) -> String {
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[batch], meta, unstated);
+    LevelsReader::open(path.path()).unwrap_err().to_string()
+}
+
+/// A file with a row group per batch.
+fn raw(path: &Path, groups: &[&RecordBatch], meta: &str, unstated: &str) {
+    let options = tylertoo_io::OverviewWriteOptions {
+        compression: tylertoo_io::OverviewCompression::Lz4,
+        full_column_stats: false,
+        geometry_columns: vec![],
+        covering_columns: vec![],
+        blob_leaves: vec![vec![unstated.to_string()]],
+    };
+    let file = std::fs::File::create(path).unwrap();
+    let schema = groups[0].schema();
+    let mut w = tylertoo_io::overview_writer(file, schema.clone(), &schema, &options).unwrap();
+    for group in groups {
+        w.write(group).unwrap();
+        w.flush().unwrap();
+    }
+    w.append_key_value_metadata(tylertoo_io::KeyValue::new(
+        OVERVIEWS_KEY.to_string(),
+        meta.to_string(),
+    ));
+    w.close().unwrap();
+}
+
+/// A working file as one batch, and its footer object.
+fn whole_file() -> (RecordBatch, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Working), ROWS);
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+    let meta = overviews_json(file.metadata()).unwrap().to_string();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let schema = batches[0].schema();
+    let schema = Arc::new(Schema::new(schema.fields().clone()));
+    let batches: Vec<_> = batches
+        .into_iter()
+        .map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap())
+        .collect();
+    (
+        arrow_select::concat::concat_batches(&schema, &batches).unwrap(),
+        meta,
+    )
+}
+
+fn replace(batch: &RecordBatch, name: &str, field: Field, column: ArrayRef) -> RecordBatch {
+    let i = batch.schema().index_of(name).unwrap();
+    let mut fields = batch.schema().fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    fields[i] = Arc::new(field);
+    columns[i] = column;
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// The statistics a reader selects by are required, not assumed.
+#[test]
+fn a_file_its_reader_could_not_select_from_is_refused_at_open() {
+    let (batch, meta) = whole_file();
+    let ok = tempfile::NamedTempFile::new().unwrap();
+    raw(ok.path(), &[&batch], &meta, "none");
+    assert_eq!(
+        LevelsReader::open(ok.path()).unwrap().row_groups(0, None),
+        [0]
+    );
+
+    for column in ["level", "input_row"] {
+        let e = open_error(&batch, &meta, column);
+        assert!(
+            e.contains("no usable statistics") && e.contains(column),
+            "{e}"
+        );
+    }
+    let schema = batch.schema();
+    let level = schema.field_with_name("level").unwrap();
+    let unlisted = Int32Array::from(vec![4; batch.num_rows()]);
+    let e = open_error(
+        &replace(&batch, "level", level.clone(), Arc::new(unlisted)),
+        &meta,
+        "",
+    );
+    assert!(e.contains("which the footer does not list"), "{e}");
+
+    let unmarked = level.clone().with_metadata(Default::default());
+    let column = batch.column_by_name("level").unwrap().clone();
+    let e = open_error(&replace(&batch, "level", unmarked, column), &meta, "");
+    assert!(e.contains("\"level\" is missing"), "{e}");
+
+    let fewer = meta.replace(r#"{"index":2,"#, r#"{"index":1,"#);
+    assert_ne!(fewer, meta);
+    assert!(open_error(&batch, &fewer, "").contains("\"levels\" is missing"));
+}
+
+/// The merge trusts the footer's `input_row` ranges, so rows outside them or
+/// out of order are an error, never a reordered level.
+#[test]
+fn rows_out_of_order_are_an_error() {
+    let (batch, meta) = whole_file();
+    let mut order: Vec<u32> = (0..batch.num_rows() as u32).collect();
+    order.swap(700, 701);
+    let swapped =
+        arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(order))
+            .unwrap();
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&swapped], &meta, "");
+    let reader = LevelsReader::open(path.path()).unwrap();
+    let e = read(&reader, 2, &[0], &[], 1).unwrap_err().to_string();
+    assert!(e.contains("does not ascend"), "{e}");
+}
+
+/// Two files put together repeat an input row in groups of different levels:
+/// an error to the reader, which has no order for them, and to the check.
+#[test]
+fn an_input_row_in_two_groups_is_an_error() {
+    let (batch, meta) = whole_file();
+    let of = |level: i32| {
+        let levels = batch.column_by_name("level").unwrap();
+        let levels = levels.as_primitive::<Int32Type>().values();
+        let rows: Vec<u32> = (0..levels.len() as u32)
+            .filter(|&r| levels[r as usize] == level)
+            .collect();
+        arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(rows))
+            .unwrap()
+    };
+    let (coarse, fine) = (of(2), of(5));
+    let mut rows = fine
+        .column_by_name("input_row")
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    rows[0] = coarse
+        .column_by_name("input_row")
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .value(1);
+    assert!(rows[0] < rows[1]);
+    let field = fine.schema().field_with_name("input_row").unwrap().clone();
+    let fine = replace(
+        &fine,
+        "input_row",
+        field,
+        Arc::new(arrow_array::UInt64Array::from(rows)),
+    );
+
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&coarse, &fine], &meta, "");
+    let reader = LevelsReader::open(path.path()).unwrap();
+    let e = read(&reader, 2, &reader.row_groups(2, None), &[], 1).unwrap_err();
+    assert!(e.to_string().contains("in two row groups"), "{e}");
+    let failed = failures(path.path());
+    assert!(
+        failed
+            .iter()
+            .any(|(_, m)| m == "input row 2 is stored twice"),
+        "{failed:?}"
+    );
+}
+
+/// No row count bounds the values lists of a narrow-keyed dictionary hold, so
+/// a merged batch splits where they pass its keys.
+#[test]
+fn merged_lists_of_narrow_dictionaries_split() {
+    use arrow_array::builder::{ListBuilder, StringDictionaryBuilder};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let tags = |i: usize| [0, 1, 2, 3].map(|k| format!("t{}", (i * 4 + k) % 1000));
+    let lists = |rows: std::ops::Range<usize>| {
+        let mut b = ListBuilder::new(StringDictionaryBuilder::<Int8Type>::new());
+        for i in rows {
+            for tag in tags(i) {
+                b.values().append_value(tag);
+            }
+            b.append(true);
+        }
+        Arc::new(b.finish()) as ArrayRef
+    };
+    let mut fields = source_schema().fields().to_vec();
+    fields[4] = Arc::new(Field::new("tags", lists(0..1).data_type().clone(), true));
+    let schema = Arc::new(Schema::new(fields));
+    let mut w = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
+    for start in (0..ROWS).step_by(20) {
+        let mut b = batch(start..start + 20);
+        let mut columns = b.rows.columns().to_vec();
+        columns[4] = lists(start..start + 20);
+        b.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        w.write(b).unwrap();
+    }
+    w.finish().unwrap();
+    let reader = LevelsReader::open(&path).unwrap();
+    let mut want = (0..ROWS).filter(|&i| draws(i)[2]);
+    for b in read(&reader, 2, &reader.row_groups(2, None), &[3], 1).unwrap() {
+        for r in 0..b.num_rows() {
+            let list = b.column(0).as_list::<i32>().value(r);
+            let list = arrow_cast::cast(&list, &DataType::Utf8).unwrap();
+            let got: Vec<_> = list.as_string::<i32>().iter().flatten().collect();
+            assert_eq!(got, tags(want.next().unwrap()));
+        }
+    }
+    assert_eq!(want.next(), None);
+}
+
+#[test]
+fn the_writer_refuses_what_it_cannot_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    for name in ["LEVEL", "extent", "Levels", "levels_point_count"] {
+        let mut fields = source_schema().fields().to_vec();
+        fields[0] = Arc::new(Field::new(name, DataType::Int64, false));
+        let schema = Arc::new(Schema::new(fields));
+        let Err(e) = LevelsWriter::create(&path, &schema, options(Layout::Working)) else {
+            panic!("{name} was accepted")
+        };
+        assert!(e.to_string().contains(name), "{e}");
+    }
+
+    let started =
+        || LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
+    let mut w = started();
+    w.write(batch(10..20)).unwrap();
+    let e = w.write(batch(19..30)).unwrap_err().to_string();
+    assert!(e.contains("input row 38 came out of order"), "{e}");
+    assert!(
+        w.write(batch(30..40)).is_err(),
+        "a failed writer stays failed"
+    );
+    assert!(w.finish().is_err());
+
+    let mut w = started();
+    let mut wrong = batch(0..10);
+    wrong.extents[0] = None;
+    assert!(w.write(wrong).unwrap_err().to_string().contains("extent"));
+    let mut w = started();
+    let mut wrong = batch(0..10);
+    wrong.geometry.pop();
+    assert!(w.write(wrong).is_err());
+
+    // Row 5 draws nowhere.
+    let mut w = started();
+    w.write(batch(5..6)).unwrap();
+    assert!(matches!(
+        w.finish(),
+        Err(WriterError::AllLevelsEmpty { expected: 3 })
+    ));
+    assert!(!path.exists());
+}
+
+/// Bytes under a null are not the row's: they are dropped, not stored.
+#[test]
+fn bytes_under_a_null_are_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let mut b = batch(0..10);
+    let (offsets, values, _) = b.geometry[2].clone().into_parts();
+    let all: BinaryArray = (0..10).map(|i| Some(blob(i, 2))).collect();
+    assert_ne!(all.value_data(), values.as_slice());
+    let (all_offsets, all_values, _) = all.into_parts();
+    b.geometry[2] = BinaryArray::new(all_offsets, all_values, b.geometry[2].nulls().cloned());
+    drop(offsets);
+    let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
+    w.write(b).unwrap();
+    assert_eq!(w.finish().unwrap().drawn[2], 8);
+    let reader = LevelsReader::open(&path).unwrap();
+    let rows: usize = read(&reader, 2, &reader.row_groups(2, None), &[], 1)
+        .unwrap()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 8);
+}
+
+/// A counter that is 1 wherever a row draws is found from statistics.
+#[test]
+fn a_constant_attribute_is_known_without_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    assert_eq!(reader.attribute_constant("point_count"), None);
+    assert_eq!(reader.attribute_constant("id"), None);
+
+    let mut b = batch(0..50);
+    b.attributes[1] = (0..3)
+        .map(|_| Arc::new(Int32Array::from(vec![1; 50])) as ArrayRef)
+        .collect();
+    let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
+    w.write(b).unwrap();
+    w.finish().unwrap();
+    let reader = LevelsReader::open(&path).unwrap();
+    assert_eq!(reader.attribute_constant("point_count"), Some(1));
+}
+
+/// The names and details of the checks `path` fails.
+fn failures(path: &Path) -> Vec<(String, String)> {
+    crate::overview::check::validate_file(path)
+        .unwrap()
+        .failures()
+        .map(|c| (c.name.clone(), c.message.clone()))
+        .collect()
+}
+
+#[test]
+fn check_passes_a_product_and_names_what_a_working_file_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    assert_eq!(failures(&path), []);
+    write(&path, options(Layout::Working), 700);
+    let names: Vec<_> = failures(&path).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["source_geometry", "entry_pure_row_groups"]);
+}
+
+/// Each rule on the rows catches the one thing wrong with a file.
+#[test]
+fn check_finds_each_kind_of_damaged_row() {
+    let (batch, meta) = whole_file();
+    let schema = batch.schema();
+    let n = batch.num_rows();
+    let field = |name: &str| schema.field_with_name(name).unwrap().clone();
+    let children = |edit: &dyn Fn(usize, usize, Option<Vec<u8>>) -> Option<Vec<u8>>| {
+        let levels = batch.column_by_name("levels").unwrap().as_struct();
+        let edited = (0..3)
+            .map(|l| {
+                let c = levels.column(l).as_binary::<i32>();
+                let child: BinaryArray = (0..n)
+                    .map(|r| edit(l, r, c.is_valid(r).then(|| c.value(r).to_vec())))
+                    .collect();
+                Arc::new(child) as ArrayRef
+            })
+            .collect();
+        let column = arrow_array::StructArray::new(levels.fields().clone(), edited, None);
+        replace(&batch, "levels", field("levels"), Arc::new(column))
+    };
+    // Rows 0 and 1 draw at every level and at the first and last; row 2 from
+    // the second on.
+    let cases = [
+        (
+            replace(
+                &batch,
+                "level",
+                field("level"),
+                Arc::new(Int32Array::from(vec![2; n])),
+            ),
+            "input row 4: level is 2, but it first draws at 3",
+        ),
+        (
+            children(&|l, r, c| if (l, r) == (0, 2) { Some(vec![]) } else { c }),
+            "input row 4: its first level that is not null draws nothing",
+        ),
+        (
+            children(&|l, r, c| if (l, r) == (1, 1) { None } else { c }),
+            "input row 2: null at a level finer than its own",
+        ),
+        (
+            children(&|l, r, c| if (l, r) == (1, 0) { Some(vec![250]) } else { c }),
+            "input row 0: level 3: packed geometry has unknown kind 250",
+        ),
+        (
+            children(&|l, r, c| {
+                if (l, r) == (2, 0) {
+                    Some(blob(1, 0))
+                } else {
+                    c
+                }
+            }),
+            "input row 0: extent is not the cells its geometries span",
+        ),
+    ];
+    for (damaged, want) in cases {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        raw(path.path(), &[&damaged], &meta, "");
+        let failed = failures(path.path());
+        let (_, message) = failed
+            .iter()
+            .find(|(n, _)| n == "rows_match_footer")
+            .unwrap();
+        assert!(message.ends_with(want), "{message}\nwant {want}");
+    }
+}
+
+/// A level is priced by its own child, and the footer's facts reach the
+/// export: the grid, whether the file is a shard's, and its renames.
+#[test]
+fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let shard = LevelsWriterOptions {
+        source_is_subset: true,
+        ..options(Layout::Product)
+    };
+    write(&path, shard, 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    assert_eq!(reader.meta().grid(), grid());
+    assert_eq!(reader.meta().levels, levels());
+    assert!(reader.resolved_schema().source_is_subset());
+    let geometry = *reader.file_columns(&[]).last().unwrap();
+    let cost: Vec<u64> = (0..3)
+        .map(|l| {
+            reader
+                .source(l)
+                .selected_column_bytes(None, geometry)
+                .unwrap()
+        })
+        .collect();
+    let whole = ConvertSource::single(crate::input::InputSource::Local(path))
+        .selected_column_bytes(None, geometry)
+        .unwrap();
+    assert_eq!(cost.iter().sum::<u64>(), whole);
+    assert!(cost[0] < cost[1] && cost[1] < cost[2], "{cost:?}");
+}
+
+/// Read as ordinary data, a kept file is its source: the columns the format
+/// added are no properties, and a new overview does not carry them.
+#[test]
+fn a_product_converts_as_its_source_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = (
+        dir.path().join("in.parquet"),
+        dir.path().join("out.parquet"),
+    );
+    write(&input, options(Layout::Product), 700);
+    let resolved = ConvertSource::single(crate::input::InputSource::Local(input.clone()))
+        .resolved_schema()
+        .unwrap()
+        .clone();
+    let properties: Vec<_> = resolved
+        .properties()
+        .iter()
+        .map(|&i| resolved.schema().field(i).name().as_str())
+        .collect();
+    assert_eq!(properties, ["id", "geom_source", "population", "kind"]);
+    // Nor are they data in a copy that lost the footer key.
+    let mut bare = resolved.schema().as_ref().clone();
+    bare.metadata.remove(OVERVIEWS_KEY);
+    let bare = crate::resolved_schema::ResolvedSchema::resolve(&bare).unwrap();
+    let marked = |i: &usize| is_own_column(bare.schema().field(*i));
+    assert!(!bare.properties().iter().any(marked));
+
+    crate::overview::convert::convert_to_overviews(&input, &output, &Default::default()).unwrap();
+    let out = tylertoo_io::open_parquet(std::fs::File::open(&output).unwrap()).unwrap();
+    let names: Vec<_> = out
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert!(
+        !out.schema().fields().iter().any(|f| is_own_column(f)),
+        "{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("levels") || n.ends_with('_')),
+        "{names:?}"
+    );
+}
+
+/// A source column renamed to make room is published under its own name.
+#[test]
+fn renames_are_read_from_the_footer() {
+    let json = r#"{"version":"0.3.0","grid_bits":32,"levels":[{"index":0,"gsd":1.0}],
+        "generalization":{"renamed_columns":{"extent_":"extent"}}}"#
+        .to_string();
+    let schema = Schema::new(vec![Field::new("extent_", DataType::Utf8, true)])
+        .with_metadata([(OVERVIEWS_KEY.to_string(), json)].into());
+    let resolved = crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap();
+    assert_eq!(resolved.renames()["extent_"], "extent");
+}

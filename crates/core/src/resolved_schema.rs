@@ -705,6 +705,7 @@ fn property_indices(
         .filter(|(i, f)| {
             Some(*i) != geometry_index
                 && !geometry_columns.contains(f.name())
+                && !crate::overview::levels::is_own_column(f)
                 && (!schema
                     .metadata()
                     .contains_key(crate::overview::level::OVERVIEWS_KEY)
@@ -759,8 +760,9 @@ fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
     schema
         .metadata()
         .get(crate::overview::level::OVERVIEWS_KEY)
-        .and_then(|j| crate::overview::level::OverviewsMeta::from_json(j).ok())
-        .and_then(|m| m.generalization.and_then(|g| g.renamed_columns))
+        // The one field every version of the object keeps in the same place.
+        .and_then(|j| serde_json::from_str::<Value>(j).ok())
+        .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
         .unwrap_or_default()
 }
 

@@ -57,13 +57,13 @@ fn band(input: &Path) -> Band {
 #[test]
 fn convert_to_overviews_checks_the_output_first() {
     let c = Case::new("in.parquet");
-    let err = convert_to_overviews(
-        &c.input,
-        c.output("out.parquet"),
-        &ConvertOptions::default(),
-    )
-    .unwrap_err();
-    c.assert_output_error("convert_to_overviews", &err.to_string());
+    // A property selection is resolved against the input's schema.
+    let mut selected = ConvertOptions::default();
+    selected.properties.exclude = vec!["name".into()];
+    for options in [ConvertOptions::default(), selected] {
+        let err = convert_to_overviews(&c.input, c.output("out.parquet"), &options).unwrap_err();
+        c.assert_output_error("convert_to_overviews", &err.to_string());
+    }
 }
 
 #[test]

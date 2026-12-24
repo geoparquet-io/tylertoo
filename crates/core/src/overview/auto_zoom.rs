@@ -226,7 +226,7 @@ impl MaxZoom {
 /// plan carries the estimated zoom and whose flag is cleared
 /// ([`MaxZoom::resolve`]). The one place a conversion turns `auto` into a
 /// zoom, so the CLI, Python and the tiles facade never open a source of
-/// their own for it.
+/// their own for it. The caller has checked the output.
 ///
 /// # Errors
 ///
@@ -234,14 +234,13 @@ impl MaxZoom {
 pub(crate) fn resolve_auto_max_zoom(
     source: &ConvertSource,
     options: &ConvertOptions,
-    output: Option<&std::path::Path>,
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     if !options.auto_max_zoom {
         return Ok(None);
     }
     let mut resolved = options.clone();
     resolved.auto_max_zoom = false;
-    MaxZoom::Auto.resolve(source, &mut resolved, output)?;
+    MaxZoom::Auto.resolve(source, &mut resolved, None)?;
     Ok(Some(resolved))
 }
 

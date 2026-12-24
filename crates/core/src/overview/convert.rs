@@ -3536,14 +3536,13 @@ pub fn write_convert_plan_sources(
         return Err(InvalidOption::CeilingInPlanOnly.into());
     }
     let inert_options: ConvertOptions;
-    let options: &ConvertOptions =
-        match normalize_convert_options(source, options, None, diagnostics)? {
-            Some(adjusted) => {
-                inert_options = adjusted;
-                &inert_options
-            }
-            None => options,
-        };
+    let options: &ConvertOptions = match normalize_convert_options(source, options, diagnostics)? {
+        Some(adjusted) => {
+            inert_options = adjusted;
+            &inert_options
+        }
+        None => options,
+    };
     // #517's rule, applied to the other run that writes no dump: the profile
     // covers pass 2 and the export, neither of which a plan-only run reaches.
     // Said up front rather than exiting 0 with an empty (or untouched) file.
@@ -4083,10 +4082,13 @@ pub(super) fn apply_property_selection(
             .into(),
         );
     }
-    if options.properties.is_identity() {
+    let schema = source.file_schema()?;
+    // A feature-once overview read as ordinary data: the columns its format
+    // added are no part of that data (#840).
+    let any_own = (schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    if options.properties.is_identity() && !any_own {
         return Ok(());
     }
-    let schema = source.file_schema()?;
     let geom_idx = source.resolved_schema()?.geometry_index().ok_or_else(|| {
         ConvertError::NoGeometryColumn {
             input: source.display_name(),
@@ -4553,10 +4555,9 @@ pub(super) fn rolling_window_bytes() -> u64 {
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
-fn normalize_convert_options(
+pub(super) fn normalize_convert_options(
     source: &ConvertSource,
     options: &ConvertOptions,
-    output: Option<&Path>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
@@ -4566,7 +4567,7 @@ fn normalize_convert_options(
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
-    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options, output)?;
+    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
     let options = resolved.as_ref().unwrap_or(options);
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
@@ -4626,7 +4627,9 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
-    let adjusted = normalize_convert_options(source, options, Some(output_path), diagnostics)?;
+    // Before the normalization, which may open the input.
+    crate::atomic_output::check_writable(output_path)?;
+    let adjusted = normalize_convert_options(source, options, diagnostics)?;
     let options = adjusted.as_ref().unwrap_or(options);
     let validated = options.validate()?;
     convert_to_overviews_validated(
@@ -4648,7 +4651,6 @@ fn convert_to_overviews_validated(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
-    crate::atomic_output::check_writable(output_path)?;
     super::stream::run_stages(source, output_path, config, strategy, diagnostics, archive)
 }
 
@@ -16925,7 +16927,7 @@ mod tests {
             let entries: [(&str, Sample); 2] = [
                 ("convert", |s, o| {
                     let diagnostics = crate::diagnostics::Diagnostics::silent();
-                    super::super::normalize_convert_options(s, o, None, &diagnostics).unwrap();
+                    super::super::normalize_convert_options(s, o, &diagnostics).unwrap();
                 }),
                 ("tiles", |s, o| {
                     let options = std::borrow::Cow::Borrowed(o);
