@@ -27,11 +27,7 @@ pub const TIPPECANOE_VERSION: &str = "v2.82.0";
 /// `4f2621186acfec33b63ddf636f665623c0fef2dd`. The generator checks that
 /// these keys equal the defaults changed by [`Preset`].
 pub const TIPPECANOE_SOURCES: &[(&str, &str, &str)] = &[
-    (
-        "drop_gamma",
-        "--drop-gamma",
-        "main.cpp:3192 (gamma disabled; uniform thinning here)",
-    ),
+    ("drop_rate", "--drop-rate", "main.cpp:3191"),
     (
         "simplify_factor",
         "--simplify-factor",
@@ -69,7 +65,6 @@ impl Preset {
     #[must_use]
     pub fn convert(preset: Option<Self>, mut base: ConvertOptions) -> ConvertOptions {
         if preset == Some(Self::Tippecanoe) {
-            // Unchanged by the preset; tippecanoe agrees (main.cpp:3191).
             base.density.drop_rate = 2.5;
             base.density.gamma = 1.0;
             base.simplify.factor = Some(0.25);

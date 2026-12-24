@@ -778,9 +778,8 @@ pub struct ConvertOptions {
     )]
     #[cfg_attr(feature = "cli", arg(help = format!("Count a string column's values per cluster in `COL:value` columns (up to {max_categories} values plus `other`, requires `--cluster`)", max_categories = super::cluster::MAX_CLUSTER_CATEGORIES), long_help = None))]
     pub cluster_categories: Option<String>,
-    /// Enable line network coalescing (plan Q3). **Default `true`** (like
-    /// `line_thinning = 1.0` and the clustering point grid, chosen by
-    /// maintainer render review: defaults should look right). At each
+    /// Enable line network coalescing (plan Q3). **Default `true`**, chosen
+    /// by maintainer render review. At each
     /// non-canonical duplicating level, touching same-class line segments
     /// are chained into single "stroke" LineStrings BEFORE the visibility
     /// gate and thinning run (see [`super::coalesce`]), so fragmented
@@ -798,7 +797,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique", long_help = None))]
     pub coalesce_lines: bool,
     /// Endpoint snap tolerance for coalescing, in GSD multiples (default
-    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 1.0): after exact-endpoint chaining,
+    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 0.0): after exact-endpoint chaining,
     /// chain ends within `factor × gsd` of each other are joined. `<= 0`
     /// disables the snap pass (exact coordinate matching only).
     #[cfg_attr(feature = "cli", arg(
@@ -817,9 +816,9 @@ pub struct ConvertOptions {
     ///
     /// Two limbs, since a row count does not bound memory (#449): the
     /// candidate line count, and the geometry those lines retain — this
-    /// value × 512 B of modelled per-line footprint, i.e. 1.024 GB (≈977
-    /// MiB modelled, ≈1.2 GiB resident) at the default ceiling. The byte
-    /// limb binds first on lines averaging more than ~28 vertices (unsplit
+    /// value × 512 B of modelled per-line footprint, i.e. 5.12 GB (≈4.77
+    /// GiB modelled, with higher resident memory) at the default ceiling.
+    /// The byte limb binds first on lines averaging more than ~28 vertices (unsplit
     /// OSM ways, rivers, boundaries, contours); raise this value to coalesce
     /// such inputs anyway, at a proportional memory cost. Exceeding either skips coalescing. Both are pure
     /// functions of the input, so the verdict is identical across engines,
@@ -833,8 +832,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = "Skip coalescing above this candidate-line count to bound memory. Long lines reach a corresponding geometry-size limit first", long_help = None))]
     pub coalesce_max_level_rows: usize,
     /// Junction continuation threshold for coalescing, in degrees (default
-    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `0` = OFF, per maintainer render
-    /// review — strict degree-2 chaining looks better on road networks).
+    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `60`, per maintainer render review).
     /// When `> 0`: at junction nodes (degree >= 3), compatible incident
     /// lines that continue each other within this deviation from straight
     /// merge best-pair-first, so arterials chain THROUGH same-class
@@ -1745,6 +1743,37 @@ mod generalization_override_tests {
             o.density.enabled,
             o.coalesce_lines,
         )
+    }
+
+    /// #964: the maintainer's picks for points, lines and polygons.
+    #[test]
+    fn the_generalization_defaults_are_the_picks_of_964() {
+        let o = ConvertOptions::default();
+        assert_eq!(
+            (
+                o.assign.point_thinning,
+                o.density.drop_rate,
+                o.density.gamma
+            ),
+            (2.0, 1.75, 1.0)
+        );
+        assert!(!o.density.kinds.lines && !o.density.kinds.polygons);
+        assert_eq!(
+            (o.assign.line_thinning, o.assign.line_visibility),
+            (0.0, 12.0)
+        );
+        assert_eq!(
+            (
+                o.coalesce_snap,
+                o.coalesce_junction_angle,
+                o.coalesce_max_level_rows
+            ),
+            (0.0, 60.0, 10_000_000)
+        );
+        assert_eq!(
+            (o.assign.polygon_thinning, o.assign.polygon_visibility),
+            (0.0, 2.0)
+        );
     }
 
     #[test]
@@ -5727,9 +5756,9 @@ pub(super) fn warn_full_file_remote(
 /// [`PASS1_RECOMMENDED_FACTOR`] total): with coalescing on (the default), a
 /// line input inside the #449 ceiling additionally holds its line geometry
 /// in the pass-1 scratch — up to `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (≈1 GB, ≈1.2 GiB resident at
-/// the defaults) — and the chain stage then peaks at a large multiple of
-/// that on top (#570). The preflight does not fold this in: the scratch
+/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (5.12 GB, ≈4.77 GiB at
+/// the defaults, with higher resident memory). The chain stage then peaks
+/// at a large multiple of that on top (#570). The preflight does not fold this in: the scratch
 /// size depends on the line count and vertex counts, which the footers do
 /// not carry, and a row-count-derived upper bound would warn on every small
 /// line input. The preflight message prints the sizing calculation;
@@ -7955,10 +7984,7 @@ pub(super) fn build_generalization(
         .collect();
     Generalization {
         engine: format!("tylertoo {}", env!("CARGO_PKG_VERSION")),
-        // Only when it differs from the default, as `gsd_base`: a default
-        // footer stays byte-identical (#803 refuses a non-default one).
-        line_thinning: (options.assign.line_thinning
-            != super::assign::AssignConfig::default().line_thinning)
+        line_thinning: (options.assign.line_thinning != super::level::UNRECORDED_LINE_THINNING)
             .then_some(options.assign.line_thinning),
         // Only record the base when it deviates from the default: a default run
         // then produces a byte-identical footer to before this knob existed

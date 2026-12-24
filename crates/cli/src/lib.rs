@@ -3837,8 +3837,8 @@ mod tests {
         assert_eq!(plain.assign.polygon_thinning, 0.0);
         assert_eq!(plain.assign.line_visibility, 2.0);
         assert_eq!(plain.assign.polygon_visibility, 2.0);
-        assert_eq!(plain.assign.line_thinning, 1.0);
-        assert_eq!(plain.assign.point_thinning, 4.0);
+        assert_eq!(plain.assign.line_thinning, 0.0);
+        assert_eq!(plain.assign.point_thinning, 2.0);
     }
 
     #[test]
