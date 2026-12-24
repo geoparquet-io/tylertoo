@@ -2589,7 +2589,7 @@ fn export_pmtiles_validated(
             && options.tile_range.is_none()
             && !options.variable_depth
     }) {
-        let coarse = coarse_levels(&plans, member);
+        let (coarse, members_mib) = coarse_levels(&plans, member);
         if coarse > 0 {
             // `bounded` is granted nothing, and spills what outgrows the
             // store's buffer.
@@ -2597,7 +2597,7 @@ fn export_pmtiles_validated(
                 options.profile,
                 MemoryPhase::ExportCollect,
                 Price::model(1 << 20),
-                COARSE_MEMBERS_MIB,
+                members_mib,
                 0,
             );
             let backing = StoreBacking {

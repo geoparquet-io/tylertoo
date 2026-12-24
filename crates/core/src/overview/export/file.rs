@@ -344,21 +344,31 @@ impl OverviewFile {
     }
 
     /// Read once, in input order, the rows of the first `levels` levels, each
-    /// of which [`Self::drawn_at`] picks its own from.
+    /// of which [`Self::drawn_at`] picks its own from. `tuning` is asked for
+    /// how to read at a price.
     pub(super) fn read_coarse(
         &self,
         levels: usize,
-        (tuning, ahead): (ReadTuning, usize),
-        on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
+        tuning: impl FnOnce(Option<FooterPrice>) -> ReadTuning,
+        ahead: usize,
+        mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
     ) -> Result<(), ConvertError> {
-        match self {
-            Self::Bands(_) => unreachable!("a level-banded file shares no reads"),
-            Self::Once(f) => {
-                let levels = f.levels[levels - 1] + 1;
-                f.reader
-                    .read_coarse(levels, (tuning, Some(ahead)), on_batch)
-            }
-        }
+        let Self::Once(f) = self else {
+            unreachable!("a level-banded file shares no reads");
+        };
+        let last = f.levels[levels - 1];
+        let source = f.reader.coarse_source(last + 1)?;
+        let groups = RowGroupSelection::from_parts(vec![f.reader.row_groups(last, None)]);
+        let every: Vec<usize> = (0..self.schema().fields().len()).collect();
+        let columns = f.reader.file_columns(&every);
+        let price = footer_price(&source, Some(&groups), columns.iter().copied())?;
+        read_in_order_capped(
+            &source,
+            Some(&groups),
+            Some(&columns),
+            (tuning(price), Some(ahead)),
+            |batch, _, read| on_batch(batch, read),
+        )
     }
 
     /// The rows of a [`Self::read_coarse`] batch that draw at `level`.

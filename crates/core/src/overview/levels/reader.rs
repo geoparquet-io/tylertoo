@@ -411,36 +411,22 @@ impl LevelsReader {
         self.ordered
     }
 
-    /// Read once, in input order, the rows that draw at any of the first
-    /// `levels` levels, for [`Self::drawn_at`] to give each level its own. Only
-    /// of a file that [`Self::is_ordered`].
-    pub(in crate::overview) fn read_coarse(
+    /// The file with the children of the first `levels` levels alone, and the
+    /// rows that draw at any of them. Only of a file that
+    /// [`Self::is_ordered`].
+    pub(in crate::overview) fn coarse_source(
         &self,
         levels: usize,
-        (tuning, max_depth): (ReadTuning, Option<usize>),
-        mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
-    ) -> Result<(), ConvertError> {
-        let last = levels - 1;
-        let rows = self.views[last].view_rows();
-        let rows = rows.map(|rows| ViewRows {
+    ) -> Result<ConvertSource, ConvertError> {
+        let rows = self.views[levels - 1].view_rows().map(|rows| ViewRows {
             decoded: Arc::clone(&rows.decoded),
             filled: None,
         });
-        let source = view(&self.path, &self.footer, &self.metadata, 0..levels, rows)
-            .map_err(|e| unordered(&e.to_string()))?;
-        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
-        read_in_order_capped(
-            &source,
-            Some(&RowGroupSelection::from_parts(vec![
-                self.row_groups(last, None)
-            ])),
-            Some(&self.file_columns(&every)),
-            (tuning, max_depth),
-            |batch, _, waited| on_batch(batch, waited),
-        )
+        view(&self.path, &self.footer, &self.metadata, 0..levels, rows)
+            .map_err(|e| unordered(&e.to_string()))
     }
 
-    /// The rows of `batch` ([`Self::read_coarse`]) that draw at `level`, as
+    /// The rows of `batch`, every column of [`Self::coarse_source`], that draw at `level`, as
     /// [`Self::read_level`] gives them with every column.
     pub(in crate::overview) fn drawn_at(
         &self,

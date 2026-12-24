@@ -312,3 +312,37 @@ fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
     assert_eq!(held((190, 200)), [0, 2, 3]);
     assert_eq!(held((1001, 1002)), [0; 0]);
 }
+
+/// The coarse levels read at once are those that fit, and are granted what
+/// they are priced at, not the most they may take.
+#[test]
+fn coarse_levels_stop_at_the_limit_and_the_finest() {
+    let member = MemberPrice {
+        held: 1 << 20,
+        encode: 0,
+    };
+    let plans = |members: &[usize]| -> Vec<LevelPlan> {
+        let level = |&members: &usize| LevelPlan {
+            zoom: 0,
+            partitions: vec![Partition {
+                key_lo: 0,
+                key_hi: 0,
+                bbox: PruneRegion::of(TileBounds::empty()),
+                members,
+            }],
+            wave_starts: Vec::new(),
+            narrowed: false,
+        };
+        members.iter().map(level).collect()
+    };
+    let coarse = |members: &[usize]| coarse_levels(&plans(members), member);
+    assert_eq!(coarse(&[1, 2, 3, 4]), (3, 6));
+    assert_eq!(coarse(&[1, 2, COARSE_MEMBERS_MIB, 4]), (2, 3));
+    assert_eq!(
+        coarse(&[1, COARSE_MEMBERS_MIB, 3]),
+        (0, 0),
+        "one level saves nothing"
+    );
+    assert_eq!(coarse(&[0, 0, 5]), (0, 0));
+    assert_eq!(coarse(&[]), (0, 0));
+}

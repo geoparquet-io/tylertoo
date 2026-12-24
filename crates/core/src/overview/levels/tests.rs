@@ -11,13 +11,13 @@ use arrow_select::concat::concat_batches;
 use proptest::prelude::*;
 
 use super::super::memory::MemoryBudget;
-use super::super::read::{ReadFlow, ReadTuning};
+use super::super::read::{read_in_order, ReadFlow, ReadTuning};
 use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
 use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
 use super::*;
-use crate::input_set::ConvertSource;
+use crate::input_set::{ConvertSource, RowGroupSelection};
 use crate::MemoryProfile;
 
 const ROWS: usize = 3000;
@@ -298,12 +298,18 @@ fn coarse_levels_share_a_read() {
     let columns: Vec<usize> = (0..reader.schema().fields().len()).collect();
     for levels in 1..=3 {
         let mut shared = Vec::new();
-        let read = (tuning(2, 64), None);
-        let keep = |batch, _| {
-            shared.push(batch);
-            Ok(ReadFlow::Continue)
-        };
-        reader.read_coarse(levels, read, keep).unwrap();
+        let groups = RowGroupSelection::from_parts(vec![reader.row_groups(levels - 1, None)]);
+        read_in_order(
+            &reader.coarse_source(levels).unwrap(),
+            Some(&groups),
+            Some(&reader.file_columns(&columns)),
+            tuning(2, 64),
+            |batch, _, _| {
+                shared.push(batch);
+                Ok(ReadFlow::Continue)
+            },
+        )
+        .unwrap();
         let rows = shared.iter().map(RecordBatch::num_rows).sum::<usize>();
         let drawn = (0..ROWS).filter(|&i| draws(i)[..levels].contains(&true));
         assert_eq!(rows, drawn.count(), "only rows that draw are decoded");
