@@ -4811,17 +4811,6 @@ pub fn fuzz_geo_metadata(geo_json: &str) -> Result<Crs, ConvertError> {
 
 use crate::tile::WEBMERC_HALF_M;
 
-/// One EPSG:4326 point (lon/lat degrees) in EPSG:3857 meters. Latitude is
-/// clamped at 89.9, as [`crate::mvt::mercator_y_fraction`] clamps it, so what
-/// lies past the edge of the square world keeps its shape and is clipped away
-/// by the tiles, not flattened onto their edge.
-#[inline]
-pub(crate) fn lnglat_to_webmerc(lng: f64, lat: f64) -> (f64, f64) {
-    use std::f64::consts::PI;
-    let y = lat.clamp(-89.9, 89.9).to_radians().tan().asinh() / PI * WEBMERC_HALF_M;
-    (lng / 180.0 * WEBMERC_HALF_M, y)
-}
-
 /// One world width in Web Mercator meters.
 pub(crate) const WORLD_WIDTH_M: f64 = 2.0 * WEBMERC_HALF_M;
 
@@ -5016,7 +5005,7 @@ pub(crate) struct CrsRange {
     pub text: &'static str,
 }
 
-/// [`lnglat_to_webmerc`] of 89.9° latitude, rounded up.
+/// [`crate::world::lnglat_to_metres`] of 89.9° latitude, rounded up.
 pub(crate) const MERCATOR_MAX_Y_M: f64 = 44_927_335.43;
 
 /// The coordinate range `crs` admits (#429).
@@ -12435,7 +12424,7 @@ mod tests {
         let lonlat = [(40.0, 5.0), (40.5, 5.25), (41.0, 5.5), (41.5, 5.75)];
         let metres: Vec<(f64, f64)> = lonlat
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -16095,7 +16084,7 @@ mod tests {
     fn bbox_wrap_applies_to_pseudo_mercator() {
         let metres: Vec<(f64, f64)> = [(200.0, 10.0), (300.0, 10.0)]
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -16157,7 +16146,7 @@ mod tests {
         );
         assert_eq!(west, [base[0] - world, base[1], base[2] - world, base[3]]);
         assert_eq!(east, [base[0] + world, base[1], base[2] + world, base[3]]);
-        let (x, y) = lnglat_to_webmerc(200.0, 10.0);
+        let (x, y) = crate::world::lnglat_to_metres(200.0, 10.0);
         assert!(q.intersects(&[x, y, x, y]));
     }
 

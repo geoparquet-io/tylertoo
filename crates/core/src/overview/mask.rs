@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(loaded.crs, Some(Crs::Epsg4326));
         // #670: a lon/lat mask is projected.
         let merc = loaded.into_mercator(Crs::Epsg3857);
-        let (x, y) = super::super::convert::lnglat_to_webmerc(1.0, 1.0);
+        let (x, y) = crate::world::lnglat_to_metres(1.0, 1.0);
         assert!(merc.0[0].exterior().0.contains(&Coord { x, y }));
 
         let (_d, line) = write(

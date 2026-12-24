@@ -4132,7 +4132,7 @@ mod tests {
         for z in [2u8, 4, 9, 13] {
             for (lng, lat) in points {
                 let t = crate::tile::lng_lat_to_tile(lng, lat, z);
-                let (x, y) = super::super::convert::lnglat_to_webmerc(lng, lat);
+                let (x, y) = crate::world::lnglat_to_metres(lng, lat);
                 let block = tile_of(&super_cell(x, y, side(z)));
                 assert_eq!(block, tile(t.x.into(), t.y.into()), "z{z} {lng},{lat}");
             }

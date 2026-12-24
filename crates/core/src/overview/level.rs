@@ -62,7 +62,7 @@ impl Crs {
     pub(crate) fn to_mercator(self, x: f64, y: f64) -> (f64, f64) {
         match self {
             Crs::Epsg3857 => (x, y),
-            Crs::Epsg4326 => super::convert::lnglat_to_webmerc(x, y),
+            Crs::Epsg4326 => crate::world::lnglat_to_metres(x, y),
         }
     }
 
