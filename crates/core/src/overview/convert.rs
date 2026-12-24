@@ -17303,6 +17303,7 @@ mod tests {
 
         /// Kind, centre in degrees, and half width and height in meters.
         type Shape = (u8, f64, f64, f64, f64);
+        type Row = (i64, String, f64, Geometry<f64>);
 
         fn geometry(&(kind, lng, lat, w, h): &Shape) -> Geometry<f64> {
             let deg = |m: f64| m / super::super::super::level::METERS_PER_DEGREE;
@@ -17315,11 +17316,13 @@ mod tests {
             }
         }
 
-        /// Each row's coarsest level, from a lon/lat file or its twin.
-        fn min_levels(
+        /// Every level's rows, from a lon/lat file or its twin. The coarsest
+        /// level alone would hide a wrong one: a polygon that is hidden at its
+        /// level still appears above it, as a placeholder square.
+        fn levels(
             geoms: &[Geometry<f64>],
             crs: Option<geoarrow::datatypes::Metadata>,
-        ) -> std::collections::BTreeMap<i64, usize> {
+        ) -> Vec<Vec<Row>> {
             let (tin, tout) = (
                 tempfile::NamedTempFile::new().unwrap(),
                 tempfile::NamedTempFile::new().unwrap(),
@@ -17333,8 +17336,9 @@ mod tests {
                 ..Default::default()
             };
             convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
-            min_level_by_id(&OverviewReader::open(tout.path()).unwrap())
-                .into_iter()
+            let reader = OverviewReader::open(tout.path()).unwrap();
+            (0..reader.num_levels())
+                .map(|level| read_level_rows(&reader, level))
                 .collect()
         }
 
@@ -17353,17 +17357,17 @@ mod tests {
                 None,
             );
             assert_eq!(
-                min_levels(&degrees, None),
-                min_levels(&metres, Some(md)),
+                levels(&degrees, None),
+                levels(&metres, Some(md)),
                 "{shapes:?}"
             );
         }
 
-        /// A strip that is 6 km tall on the ground at 62 N and 13 km in
+        /// A strip that is 23 km tall on the ground at 62 N and 51 km in
         /// Mercator, so its level shows which one was measured.
         #[test]
         fn a_high_latitude_strip_gets_its_twins_level() {
-            check(&[(2, 25.0, 62.0, 200.0, 3_000.0), (0, 0.0, 0.0, 0.0, 0.0)]);
+            check(&[(2, 25.0, 62.8, 700.0, 11_600.0), (0, 0.0, 0.0, 0.0, 0.0)]);
         }
 
         proptest! {
