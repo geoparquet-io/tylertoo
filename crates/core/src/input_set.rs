@@ -73,6 +73,9 @@ pub struct SingleSource {
     meta: std::sync::OnceLock<PartMeta>,
     /// Root columns every read is restricted to (#386); `None` = all.
     projection: std::sync::OnceLock<Vec<usize>>,
+    /// The file leaves every read is restricted to, within the roots it
+    /// asks for ([`ConvertSource::leaf_view`]); `None` = all.
+    leaves: Option<Vec<usize>>,
 }
 
 impl SingleSource {
@@ -85,6 +88,7 @@ impl SingleSource {
             source,
             meta: std::sync::OnceLock::new(),
             projection: std::sync::OnceLock::new(),
+            leaves: None,
         }
     }
 
@@ -451,6 +455,8 @@ pub struct SourceStream<'a> {
     /// Each part's resolved schema, which reprojects its batches (#670).
     resolved: Vec<Arc<crate::resolved_schema::ResolvedSchema>>,
     projection: Option<Vec<usize>>,
+    /// [`SingleSource::leaves`].
+    leaves: Option<&'a [usize]>,
     row_groups: Option<Vec<Vec<usize>>>,
     batch_size: usize,
     /// Threads each local part's batches decode on
@@ -478,6 +484,44 @@ impl ConvertSource {
         let single = SingleSource::new(source);
         single.meta.get_or_init(|| PartMeta::new(resolved, footer));
         ConvertSource::Single(single)
+    }
+
+    /// [`Self::single_parsed`] over a local file, restricted to its Parquet
+    /// leaves `leaves`: a struct column reads, prices and shows only the
+    /// children it keeps (#840: one level of an overview). `resolved` and
+    /// [`Self::schema`] describe the restricted columns, whose roots keep
+    /// their file positions.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#840: the 0.3 reader is next"))]
+    pub(crate) fn leaf_view(
+        source: InputSource,
+        resolved: crate::resolved_schema::ResolvedSchema,
+        footer: ReaderMetadata,
+        leaves: Vec<usize>,
+    ) -> Self {
+        debug_assert!(!source.is_remote(), "staging plans whole roots");
+        let mut single = SingleSource::new(source);
+        single.leaves = Some(leaves);
+        let mut meta = PartMeta::new(resolved, footer);
+        meta.schema = Arc::new(meta.resolved.schema().clone());
+        single.meta.get_or_init(|| meta);
+        ConvertSource::Single(single)
+    }
+
+    /// The leaves of `roots` (file columns; `None` = every one) that reads of
+    /// this source decode. `None` = every leaf of the file.
+    fn leaf_mask(
+        &self,
+        reader: &ReaderMetadata,
+        roots: Option<&[usize]>,
+    ) -> Option<tylertoo_io::ProjectionMask> {
+        leaf_mask(reader, roots, self.leaves())
+    }
+
+    fn leaves(&self) -> Option<&[usize]> {
+        match self {
+            ConvertSource::Single(s) => s.leaves.as_deref(),
+            ConvertSource::Multi(_) => None,
+        }
     }
 
     /// Resolve a CLI-style input string:
@@ -999,6 +1043,7 @@ impl ConvertSource {
             let descr = parquet.file_metadata().schema_descr();
             let leaves: Vec<usize> = (0..descr.num_columns())
                 .filter(|&leaf| descr.get_column_root_idx(leaf) == root)
+                .filter(|leaf| self.leaves().is_none_or(|l| l.contains(leaf)))
                 .collect();
             for rg in crate::input::selected_groups(&parquet, picked) {
                 for &leaf in &leaves {
@@ -1175,12 +1220,7 @@ impl ConvertSource {
                 continue;
             }
             let reader = m.footer(&self.parts()[pi])?;
-            let mask = roots.as_deref().map(|roots| {
-                tylertoo_io::ProjectionMask::roots(
-                    reader.metadata().file_metadata().schema_descr(),
-                    roots.iter().copied(),
-                )
-            });
+            let mask = self.leaf_mask(&reader, roots.as_deref());
             rows = tylertoo_io::read_batch_plan(&reader, picked, mask.as_ref(), rows, limit);
         }
         Ok(rows)
@@ -1379,6 +1419,7 @@ impl ConvertSource {
             metas,
             resolved,
             projection,
+            leaves: self.leaves(),
             row_groups: plan.row_groups.map(|s| s.0.clone()),
             batch_size: plan.batch_size.max(1),
             decode_threads: 1,
@@ -1903,6 +1944,24 @@ fn describe_metadata_diff(
     "maps differ".to_string()
 }
 
+/// The leaves of `roots` that are in `leaves` (`None`: no restriction).
+fn leaf_mask(
+    reader: &ReaderMetadata,
+    roots: Option<&[usize]>,
+    leaves: Option<&[usize]>,
+) -> Option<tylertoo_io::ProjectionMask> {
+    let descr = reader.metadata().file_metadata().schema_descr();
+    let mut mask = roots.map(|r| tylertoo_io::ProjectionMask::roots(descr, r.iter().copied()));
+    if let Some(leaves) = leaves {
+        let leaves = tylertoo_io::ProjectionMask::leaves(descr, leaves.iter().copied());
+        match &mut mask {
+            Some(mask) => mask.intersect(&leaves),
+            None => mask = Some(leaves),
+        }
+    }
+    mask
+}
+
 /// Partition 0's schema with nullability OR-ed across all parts
 /// (any-nullable ⇒ nullable); schema-level metadata from partition 0.
 fn union_schema(metas: &[PartMeta]) -> SchemaRef {
@@ -1928,8 +1987,8 @@ impl SourceStream<'_> {
             .as_ref()
             .expect("an opened part has a selection, so its footer");
         let mut builder = self.parts[i].open_with_metadata(meta)?;
-        if let Some(cols) = &self.projection {
-            builder = builder.with_projection_roots(cols.iter().copied());
+        if let Some(mask) = leaf_mask(meta, self.projection.as_deref(), self.leaves) {
+            builder = builder.with_projection(mask);
         }
         if let Some(sel) = &self.row_groups {
             builder = builder.with_row_groups(sel[i].clone());

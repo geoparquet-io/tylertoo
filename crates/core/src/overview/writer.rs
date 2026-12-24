@@ -650,6 +650,7 @@ impl<W: Write + Send> OverviewWriter<W> {
         let target_schema = encoder.target_schema();
 
         let io_options = tylertoo_io::OverviewWriteOptions {
+            blob_leaves: Vec::new(),
             compression: match options.codec {
                 OverviewCodec::Zstd => tylertoo_io::OverviewCompression::Zstd(options.zstd_level),
                 OverviewCodec::Lz4 => tylertoo_io::OverviewCompression::Lz4,

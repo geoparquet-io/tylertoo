@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use arrow_array::{BinaryArray, Int32Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{BinaryArray, Int32Array, RecordBatch, StringArray, StructArray};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use tylertoo_io::{open_parquet, overview_writer, OverviewCompression, OverviewWriteOptions};
 
 #[test]
@@ -22,6 +22,7 @@ fn overview_writer_preserves_pruning_statistics_and_manual_row_groups() {
     .unwrap();
     for full_column_stats in [false, true] {
         let options = OverviewWriteOptions {
+            blob_leaves: Vec::new(),
             compression: OverviewCompression::Zstd(3),
             full_column_stats,
             geometry_columns: vec!["shape".into()],
@@ -43,11 +44,52 @@ fn overview_writer_preserves_pruning_statistics_and_manual_row_groups() {
     }
 }
 
+/// #840: an overview's per-level geometries are children of one struct, and
+/// a setting on the top-level column does not reach them.
+#[test]
+fn overview_writer_leaves_blob_children_plain() {
+    let child = || BinaryArray::from(vec![b"same".as_slice(); 100]);
+    let fields: Fields = ["l0", "l1"]
+        .map(|n| Field::new(n, DataType::Binary, true))
+        .to_vec()
+        .into();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "levels",
+        DataType::Struct(fields.clone()),
+        false,
+    )]));
+    let column = StructArray::new(fields, vec![Arc::new(child()), Arc::new(child())], None);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+    let options = OverviewWriteOptions {
+        blob_leaves: vec![vec!["levels".into(), "l0".into()]],
+        compression: OverviewCompression::Lz4,
+        full_column_stats: true,
+        geometry_columns: vec![],
+        covering_columns: vec![],
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    let mut writer = overview_writer(&mut file, schema.clone(), &schema, &options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let source = open_parquet(file).unwrap();
+    let group = source.metadata().row_group(0);
+    let plain = |i: usize| {
+        let c = group.column(i);
+        (
+            c.dictionary_page_offset().is_none(),
+            c.statistics().is_none(),
+        )
+    };
+    assert_eq!(plain(0), (true, true), "the blob child");
+    assert_eq!(plain(1), (false, false), "its unlisted sibling");
+}
+
 #[test]
 fn overview_writer_rejects_invalid_compression_before_writing() {
     let schema = Arc::new(Schema::empty());
     let mut bytes = Vec::new();
     let options = OverviewWriteOptions {
+        blob_leaves: Vec::new(),
         compression: OverviewCompression::Zstd(i32::MAX),
         full_column_stats: false,
         geometry_columns: vec![],
