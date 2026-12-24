@@ -658,9 +658,9 @@ pub(super) struct ExportLevelCtx<'a> {
     /// member store is filled: once, into a one-level [`MemberStore`]
     /// (#740), or, `None`, once per wave.
     pub(super) level_read: Option<LevelRead>,
-    /// Resident bytes of one member, the price a level group's cap is sized
-    /// at ([`queued_members`]), when known.
-    pub(super) member_bytes: Option<u64>,
+    /// What one member costs, the price a level group's cap is sized at, when
+    /// known.
+    pub(super) member: Option<MemberPrice>,
     /// #802: the finest level's junction pins ([`finest_level_pins`]).
     pub(super) pins: Option<&'a JunctionNodes>,
     /// #768: the valve floors, with `--valve-scope smooth|zoom`.
@@ -734,7 +734,8 @@ pub(super) fn export_level(
     let (mut level_store, level_grants) = match level.level_read {
         Some(read) if store.is_none() && total_waves > 1 => {
             let t_fill = Instant::now();
-            let (backing, grants) = level_read_backing(read, plan, budget, 0);
+            let (backing, grants) =
+                level_read_backing(read, (plan, &level.scan.tile_counts), budget, 0);
             let filled = fill_level_store(&ctx, plan, backing, diagnostics)?;
             trace_fill(t_fill, level, false);
             (Some(filled), grants)
@@ -1000,7 +1001,7 @@ pub(super) fn export_level_group(
         error: None,
     });
     let in_flight = InFlight {
-        queue: QueueCharge::new(gate.overlap, levels[0].member_bytes),
+        queue: QueueCharge::new(gate.overlap, levels[0].member.map(|m| m.held)),
         ..InFlight::new(if levels.iter().any(|level| level_waves(level.plan) > 1) {
             gate.cap
         } else {
@@ -1026,7 +1027,12 @@ pub(super) fn export_level_group(
                 let mut fill = |floor: usize| -> Result<f64, (usize, ExportError)> {
                     let t_fill = Instant::now();
                     if let Some(read) = level.level_read {
-                        let (backing, g) = level_read_backing(read, level.plan, budget, floor);
+                        let (backing, g) = level_read_backing(
+                            read,
+                            (level.plan, &level.scan.tile_counts),
+                            budget,
+                            floor,
+                        );
                         #[cfg(test)]
                         if let Some(wave) = g.first() {
                             level
@@ -1360,8 +1366,8 @@ pub(super) enum QueueCharge {
     Off,
     /// The partition's members: the member price is unknown.
     Members,
-    /// The tiles' bytes at this many bytes a member, the price the cap was
-    /// sized at.
+    /// The tiles' bytes at this many bytes a member, what the cap holds a
+    /// waiting member at.
     Bytes(u64),
 }
 

@@ -700,24 +700,23 @@ fn partitions_with_members(counts: &[usize]) -> Vec<Partition> {
 fn memory_safe_wave_members_prices_one_member() {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    let dense_bytes = Some(member_resident_bytes(600, 0));
+    let dense = Some(MemberPrice::flat(member_resident_bytes(600, 0)));
     let budget = MemoryBudget::with_available(Some(54 * GIB));
-    let cap = memory_safe_wave_members(dense_bytes, MemoryProfile::Auto, &budget);
+    let cap = memory_safe_wave_members(dense, 0, MemoryProfile::Auto, &budget);
     // 0.5 × 54 GiB at ~1424 B/member ≈ 20M members: the Brazil level
     // that OOM'd at wave 16 (one 6.5M-member partition) fits 3 of them.
     assert_eq!(cap / 6_500_000, 3, "cap {cap}");
 
-    // Fallbacks keep prior behaviour: unknown or zero member size, and
-    // speed, put no member cap on a wave.
-    for bytes in [None, Some(0)] {
-        assert_eq!(
-            memory_safe_wave_members(bytes, MemoryProfile::Auto, &budget),
-            usize::MAX
-        );
-    }
+    // Fallbacks keep prior behaviour: an unknown member size, and speed,
+    // put no member cap on a wave.
+    assert_eq!(
+        memory_safe_wave_members(None, 0, MemoryProfile::Auto, &budget),
+        usize::MAX
+    );
     assert_eq!(
         memory_safe_wave_members(
-            dense_bytes,
+            dense,
+            0,
             MemoryProfile::Auto,
             &MemoryBudget::with_available(Some(8))
         ),
@@ -726,7 +725,8 @@ fn memory_safe_wave_members_prices_one_member() {
     );
     assert_eq!(
         memory_safe_wave_members(
-            dense_bytes,
+            dense,
+            0,
             MemoryProfile::Speed,
             &MemoryBudget::with_available(Some(1 << 20))
         ),
@@ -734,7 +734,8 @@ fn memory_safe_wave_members_prices_one_member() {
         "speed keeps the ceiling: no memory cap (#788)"
     );
     let unprobed = memory_safe_wave_members(
-        dense_bytes,
+        dense,
+        0,
         MemoryProfile::Auto,
         &MemoryBudget::with_available(None),
     );
@@ -742,6 +743,36 @@ fn memory_safe_wave_members_prices_one_member() {
         unprobed < cap,
         "unprobeable RAM is priced by the budget's 4 GiB fallback allowance, not uncapped: {unprobed}"
     );
+}
+
+/// #870: a wave is charged the packed members it holds, and the encode's
+/// workspace only for the tiles that can encode at once.
+#[test]
+fn a_member_cap_charges_the_encode_for_the_densest_tiles_only() {
+    let member = MemberPrice {
+        held: 1_000,
+        encode: 3_000,
+    };
+    let budget = MemoryBudget::with_available(Some(80_000_000));
+    let bytes = export_collect_bytes(MemoryProfile::Auto, &budget);
+    let cap =
+        |encoding| memory_safe_wave_members(Some(member), encoding, MemoryProfile::Auto, &budget);
+    // One tile at a time, or every member encoding: the all-in price.
+    assert_eq!(cap(usize::MAX), 10_000);
+    assert_eq!(cap(10_000), 10_000);
+    assert_eq!(cap(2_000), 34_000);
+    assert_eq!(cap(0), 40_000);
+    // The most that fit, whichever term binds.
+    for encoding in [0, 1, 777, 9_999, 10_000, 10_001, 50_000] {
+        let cost = |m: usize| m as u64 * member.held + m.min(encoding) as u64 * member.encode;
+        assert!(cost(cap(encoding)) <= bytes && cost(cap(encoding) + 1) > bytes);
+        let mean = member.mean(cap(encoding), encoding);
+        assert!(mean * cap(encoding) as u64 >= cost(cap(encoding)));
+    }
+    let cores = crate::overview::convert::run_cores().unwrap();
+    let counts = (0..cores + 5).map(|i| if i < 5 { 1 } else { 10 });
+    assert_eq!(encoding_members(counts), 10 * cores);
+    assert_eq!(encoding_members([3, 4]), if cores == 1 { 4 } else { 7 });
 }
 
 /// #876: a wave is cut by the members actually in it, so one dense
@@ -1822,30 +1853,21 @@ fn early_fill_grant_covers_an_oversized_preceding_wave() {
 fn level_group_member_cap_respects_the_wave_ram_budget() {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+    let price = |bytes| Some(MemberPrice::flat(bytes));
     // Unknown member size or RAM: the wave-shaped cap alone.
     assert_eq!(
         level_group_member_cap(
             6,
             32_768,
             None,
+            0,
             MemoryProfile::Auto,
             Some(&MemoryBudget::with_available(Some(GIB)))
         ),
         6 * 32_768
     );
     assert_eq!(
-        level_group_member_cap(6, 32_768, Some(600), MemoryProfile::Auto, None),
-        6 * 32_768
-    );
-    // A member size of 0 is unknown too, not a free member.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            Some(0),
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(0)))
-        ),
+        level_group_member_cap(6, 32_768, price(600), 0, MemoryProfile::Auto, None),
         6 * 32_768
     );
     // Roomy RAM never widens past the wave-shaped cap.
@@ -1853,7 +1875,8 @@ fn level_group_member_cap_respects_the_wave_ram_budget() {
         level_group_member_cap(
             6,
             32_768,
-            Some(100),
+            price(100),
+            0,
             MemoryProfile::Auto,
             Some(&MemoryBudget::with_available(Some(256 * GIB)))
         ),
@@ -1864,7 +1887,8 @@ fn level_group_member_cap_respects_the_wave_ram_budget() {
         level_group_member_cap(
             16,
             32_768,
-            Some(2000),
+            price(2000),
+            0,
             MemoryProfile::Auto,
             Some(&MemoryBudget::with_available(Some(GIB)))
         ),
@@ -7959,6 +7983,32 @@ fn members_of(features: &[AnyFeature]) -> Vec<Member> {
     members
 }
 
+#[test]
+fn split_tiles_keeps_the_members_of_each_key_together_in_order() {
+    let keys = |runs: &[u64]| -> Vec<Vec<u64>> {
+        let members = runs
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| Member {
+                key,
+                ..packed(point_member(0.0, 0.0, i as u64))
+            })
+            .collect();
+        split_tiles(members)
+            .iter()
+            .map(|t| {
+                assert!(t
+                    .iter()
+                    .all(|m| m.key == t[0].key && runs[m.seq as usize] == m.key));
+                t.iter().map(|m| m.seq).collect()
+            })
+            .collect()
+    };
+    assert!(keys(&[]).is_empty());
+    assert_eq!(keys(&[7, 7, 7]), [vec![0, 1, 2]]);
+    assert_eq!(keys(&[1, 2, 2, 5]), [vec![0], vec![1, 2], vec![3]]);
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(48))]
     /// #870: a member packed, spilled, read back and unpacked encodes the
@@ -8013,7 +8063,7 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
             .map(|_| decode_member(&mut cur, &names).unwrap())
             .collect();
         assert!(cur.is_empty());
-        for members in [&packed, &back] {
+        for members in [packed, back] {
             assert_eq!(want, encode(&unpack_tile(members).unwrap()));
         }
     }
@@ -9569,7 +9619,7 @@ fn bounded_multi_wave_levels_hold_a_quarter_of_the_members_per_wave() {
                 partition_target: 8_000,
                 ceiling_wave: 4,
                 auto_wave: false,
-                member_bytes: None,
+                member: None,
                 fit_member_bytes: None,
                 profile,
                 budget: MemoryBudget::with_available(None),
@@ -12051,10 +12101,10 @@ fn a_forced_level_store_backing_is_used_as_is() {
     let read = LevelRead {
         forced: Some(SinkBacking::Ram),
         ram_budget: 7,
-        member_bytes: Some(100),
+        member: Some(MemberPrice::flat(100)),
         profile: MemoryProfile::Bounded,
     };
-    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {
@@ -12074,13 +12124,13 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
     let read = LevelRead {
         forced: None,
         ram_budget: 7,
-        member_bytes: Some(100),
+        member: Some(MemberPrice::flat(100)),
         profile: MemoryProfile::Auto,
     };
     // A 300 kB budget grants the 1,000-member wave and 666 of the
     // level's 2,000 members.
     let mut budget = MemoryBudget::with_available(Some(300_000));
-    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {
@@ -12092,19 +12142,19 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
     assert_eq!(grants[1].bytes(), 66_600);
 }
 
-/// A level whose footer prices its members at zero bytes has no member
-/// size to grant from: it spills whole and holds no grant.
+/// A level whose member size is unknown has nothing to grant from: it
+/// spills whole and holds no grant.
 #[test]
-fn a_level_with_zero_byte_members_spills_whole() {
+fn a_level_of_unknown_member_size_spills_whole() {
     let plan = LevelPlan::cut(4, partitions_with_members(&[1000, 1000]), 1, usize::MAX);
     let read = LevelRead {
         forced: None,
         ram_budget: 7,
-        member_bytes: Some(0),
+        member: None,
         profile: MemoryProfile::Auto,
     };
     let mut budget = MemoryBudget::with_available(Some(300_000));
-    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {

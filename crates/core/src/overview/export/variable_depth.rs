@@ -26,11 +26,11 @@ use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
     export_level_groups, for_each_member_key, group_schedule, key_to_xy, plan_level, plan_levels,
-    size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key, unpack_tile, BandRead,
-    CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions, ExportProgress,
-    ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
-    PackedMember, PartitionBudget, PublishedNames, ResolvedFeatureId, StreamingPmtilesWriter,
-    TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    size_bboxes, sort_tile_for_encode, split_tiles, tile_box, tile_fit, tile_key, unpack_tile,
+    BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
+    ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory,
+    LevelScan, Member, PackedMember, PartitionBudget, PublishedNames, ResolvedFeatureId,
+    StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
 use crate::tile::{TileBounds, TileCoord};
@@ -997,19 +997,17 @@ fn probe_wave(
     members.par_sort_unstable_by_key(|m| (m.key, m.seq));
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
-    let mut tiles: Vec<(usize, &mut [PackedMember])> = members
-        .chunk_by_mut(|a, b| a.key == b.key)
-        .enumerate()
-        .collect();
+    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
+        split_tiles(members).into_iter().enumerate().collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
-    let mut stops: Vec<(usize, &[PackedMember], TileMvt, Vec<_>)> = tiles
+    let mut stops: Vec<(usize, Vec<Member>, TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
-        .map(|(i, tile)| {
+        .map(|(i, mut tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
-            sort_tile_for_encode(tile, &opts.feature_order);
-            let tile: &[PackedMember] = tile;
-            Ok(probe_tile(ctx.gzip_cache, &unpack_tile(tile)?, zoom, opts)?
+            sort_tile_for_encode(&mut tile, &opts.feature_order);
+            let tile = unpack_tile(tile)?;
+            Ok(probe_tile(ctx.gzip_cache, &tile, zoom, opts)?
                 .map(|(mvt, events)| (i, tile, mvt, events)))
         })
         .filter_map(Result::transpose)
@@ -1018,7 +1016,7 @@ fn probe_wave(
     for (_, tile, mvt, events) in stops {
         // Only the chosen tile's events and sources count, at its zoom; the
         // options' own extent does not enter the accounting.
-        account_sources(tile, &mvt, zoom, opts, diagnostics)?;
+        account_sources(&tile, &mvt, zoom, opts, diagnostics)?;
         diagnostics.extend(events);
         let key = tile[0].key;
         let (x, y) = key_to_xy(key, zoom);
@@ -1027,9 +1025,6 @@ fn probe_wave(
             .terminals
             .push(encoded_tile(x, y, mvt, FillTally::default())?);
     }
-    // Freeing the members one by one is a serial walk over every clipped
-    // geometry; let the pool do it while the next wave reads.
-    rayon::spawn(move || drop(members));
     Ok(())
 }
 

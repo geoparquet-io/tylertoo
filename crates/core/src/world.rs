@@ -148,12 +148,14 @@ impl Grid {
     /// NaN to the world's centre.
     #[inline]
     pub fn cell(self, c: Coord<f64>) -> (i64, i64) {
-        let limit = CELL_LIMIT as f64;
-        let index = |v: f64| {
-            let edge = i64::from(v == HALF_WORLD);
-            (v * self.scale()).floor().clamp(-limit, limit) as i64 + self.half() - edge
-        };
-        (index(c.x), index(-c.y))
+        (self.index(c.x), self.index(-c.y))
+    }
+
+    /// Runs for every vertex decoded and packed. The cast saturates.
+    #[inline(always)]
+    fn index(self, v: f64) -> i64 {
+        let edge = i64::from(v == HALF_WORLD);
+        ((v * self.scale()).floor() as i64).clamp(-CELL_LIMIT, CELL_LIMIT) + self.half() - edge
     }
 
     /// Half a cell, in world units: how far a snap moves a position at most.

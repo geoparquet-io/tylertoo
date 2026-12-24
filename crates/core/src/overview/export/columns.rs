@@ -20,7 +20,8 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
 /// Test-support: a member as the stores hold it.
 #[cfg(test)]
 pub(super) fn packed(m: Member) -> PackedMember {
-    m.with_geom(MemberGeom::pack(plane::lonlat::plane().grid, &m.geom))
+    let geom = MemberGeom::pack(plane::lonlat::plane().grid, &m.geom);
+    m.with_geom(geom)
 }
 
 #[cfg(test)]

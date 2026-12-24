@@ -135,6 +135,14 @@ pub(super) fn with_wave_slack(members: usize) -> usize {
     members.saturating_add(members.saturating_mul(WAVE_SLACK_PERMILLE) / 1000)
 }
 
+/// The most members that fit `cap` with their slack; no cap stays none.
+fn without_wave_slack(cap: usize) -> usize {
+    if cap == usize::MAX {
+        return cap;
+    }
+    (cap as u128 * 1000 / (1000 + WAVE_SLACK_PERMILLE as u128)).max(1) as usize
+}
+
 /// Sentinel for [`ExportOptions::partition_wave`] requesting automatic sizing.
 ///
 /// The size comes from the machine's available parallelism (see
@@ -227,6 +235,11 @@ pub(super) const MEMBER_BASE_BYTES: u64 = 224;
 /// for the fit.
 pub(super) const MEMBER_PROPERTY_BYTES: u64 = 120;
 
+/// Resident bytes each published property adds to a member that waits: its
+/// tag, length and payload in the packed row, where the footer counts a
+/// repeated string once. See [`MemberPrice::held`].
+const HELD_PROPERTY_BYTES: u64 = 24;
+
 /// Extra transient bytes per member when the size valve can merge: grouping,
 /// quantized polygons, interactions and union work alongside collected members.
 ///
@@ -248,7 +261,97 @@ pub(super) const MEMBER_PROPERTY_BYTES: u64 = 120;
 /// returning. Drop/unlimited add nothing.
 pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
 
-/// The shared wave/group/store fit price, including merge-valve workspace.
+/// Resident bytes of a member the export holds (#870): `held` packed, while
+/// it waits for its tile's encode, and `encode` more while the tile encodes.
+/// Only a pool's worth of tiles encode at once ([`encoding_members`]), so a
+/// wave of many small tiles costs little more than its packed members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MemberPrice {
+    pub(super) held: u64,
+    pub(super) encode: u64,
+}
+
+impl MemberPrice {
+    /// From the finest level's mean stored bytes per row and the published
+    /// properties. The packed geometry is well below the stored one, so the
+    /// mean covers it and the property row. Measured per member (2026-12,
+    /// the struct, its packed geometry and its row), at a dataset's finest
+    /// level, and this price:
+    ///
+    /// | dataset | stored | properties | measured | held |
+    /// |---|---|---|---|---|
+    /// | Moldova parcels | 1,047 | 7 | 393 | 1,439 |
+    /// | Mato Grosso fields | 808 | 8 | 351 | 1,224 |
+    /// | NZ parcels | 558 | 10 | 361 | 1,022 |
+    /// | Overture segments | 302 | 20 | 757 | 1,006 |
+    ///
+    /// While its tile encodes, a member costs the whole of
+    /// [`export_member_resident_bytes`], fitted on tiles whose members all
+    /// encode at once: the encode frees the packed member.
+    pub(super) fn new(mean_stored_bytes: u64, properties: usize, opts: &ExportOptions) -> Self {
+        let held = mean_stored_bytes
+            .saturating_add(MEMBER_BASE_BYTES)
+            .saturating_add((properties as u64).saturating_mul(HELD_PROPERTY_BYTES));
+        let encoding = export_member_resident_bytes(
+            member_resident_bytes(mean_stored_bytes, properties),
+            opts,
+        );
+        Self {
+            held,
+            encode: encoding.saturating_sub(held),
+        }
+    }
+
+    /// Test-support: a member that costs the same whether or not it encodes.
+    #[cfg(test)]
+    pub(super) fn flat(held: u64) -> Self {
+        Self { held, encode: 0 }
+    }
+
+    /// The mean bytes of `members`, `encoding` of them in tiles that encode
+    /// at once.
+    pub(super) fn mean(self, members: usize, encoding: usize) -> u64 {
+        let members = members.max(1) as u64;
+        let busy = self.encode.saturating_mul((encoding as u64).min(members));
+        self.held.saturating_add(busy.div_ceil(members))
+    }
+
+    /// The most members `bytes` hold, `encoding` of them in tiles that encode
+    /// at once; at least one.
+    fn members_within(self, bytes: u64, encoding: usize) -> usize {
+        let all = bytes / self.held.saturating_add(self.encode).max(1);
+        let members = if all <= encoding as u64 {
+            all
+        } else {
+            (bytes - self.encode * encoding as u64) / self.held.max(1)
+        };
+        usize::try_from(members).unwrap_or(usize::MAX).max(1)
+    }
+
+    /// The most members [`MemoryPhase::ExportCollect`] affords under
+    /// `profile`; `usize::MAX` under `speed`.
+    fn affordable(self, encoding: usize, profile: MemoryProfile, budget: &MemoryBudget) -> usize {
+        if profile == MemoryProfile::Speed {
+            return usize::MAX;
+        }
+        self.members_within(export_collect_bytes(profile, budget), encoding)
+    }
+}
+
+/// The members of the tiles that may encode at once, from every tile's member
+/// count: at worst the densest tiles, one for each core.
+pub(super) fn encoding_members(tile_counts: impl IntoIterator<Item = usize>) -> usize {
+    let cores = crate::overview::convert::run_cores().unwrap_or(PARTITION_WAVE_MIN);
+    let mut counts: Vec<usize> = tile_counts.into_iter().collect();
+    if counts.len() > cores {
+        counts.select_nth_unstable_by(cores, |a, b| b.cmp(a));
+        counts.truncate(cores);
+    }
+    counts.into_iter().fold(0, usize::saturating_add)
+}
+
+/// The all-in price of a member whose tile encodes, including merge-valve
+/// workspace.
 pub(super) fn export_member_resident_bytes(resident: u64, opts: &ExportOptions) -> u64 {
     resident.saturating_add(if valve_merges(opts) {
         VALVE_TRANSIENT_BYTES_PER_MEMBER
@@ -317,23 +420,16 @@ pub(super) fn auto_partition_wave(
 /// level), where the flat preflight already governed. With RAM unknown the
 /// budget's fallback allowance prices it; under `speed` there is no cap
 /// (#788).
+///
+/// Members are priced packed, and the `encoding` of them that may be in tiles
+/// encoding at once at what that adds ([`MemberPrice`], #870).
 pub(super) fn memory_safe_wave_members(
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
+    encoding: usize,
     profile: MemoryProfile,
     budget: &MemoryBudget,
 ) -> usize {
-    // A footer price: the finest level's mean stored row bytes from the
-    // footer, inflated with the optional valve workspace by
-    // [`export_member_resident_bytes`].
-    member_bytes
-        .filter(|&b| b > 0)
-        .map_or(usize::MAX, |per_member| {
-            budget.affordable(
-                profile,
-                MemoryPhase::ExportCollect,
-                Price::new(per_member, PriceBasis::Footer),
-            )
-        })
+    member.map_or(usize::MAX, |m| m.affordable(encoding, profile, budget))
 }
 
 /// The most members one concurrent level group (#647) may hold at once.
@@ -343,8 +439,7 @@ pub(super) fn memory_safe_wave_members(
 /// `ceiling × partition_target` members, so a group's collected members
 /// stay within what the serial loop already budgets for. When the member
 /// size is known, the cap also narrows to the members
-/// [`MemoryPhase::ExportCollect`] can afford under `profile` at
-/// `member_bytes` each (see [`export_member_resident_bytes`]), the same estimate
+/// [`MemoryPhase::ExportCollect`] can afford under `profile`, the same estimate
 /// [`memory_safe_wave_members`] uses; under `speed` it does not narrow.
 ///
 /// The cap counts members only. A group can also hold the encoded tiles of
@@ -356,19 +451,16 @@ pub(super) fn memory_safe_wave_members(
 pub(super) fn level_group_member_cap(
     ceiling_wave: usize,
     partition_target: usize,
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
+    encoding: usize,
     profile: MemoryProfile,
     budget: Option<&MemoryBudget>,
 ) -> usize {
     let wave_cap = ceiling_wave.saturating_mul(partition_target);
-    let (Some(per_member), Some(budget)) = (member_bytes.filter(|&b| b > 0), budget) else {
+    let (Some(member), Some(budget)) = (member, budget) else {
         return wave_cap;
     };
-    wave_cap.min(budget.affordable(
-        profile,
-        MemoryPhase::ExportCollect,
-        Price::new(per_member, PriceBasis::Footer),
-    ))
+    wave_cap.min(member.affordable(encoding, profile, budget))
 }
 
 /// The error for a level whose densest tile cannot fit in `limit` even when
@@ -550,10 +642,9 @@ pub(super) fn resolve_and_log_partition_wave(
 ///
 /// `ceiling_wave` is the resolved `--partition-wave` upper bound. On `auto`
 /// each level narrows it further from its own densest partition (#311); an
-/// explicit wave is honoured verbatim. `member_bytes` includes merge-valve
-/// workspace; `fit_member_bytes` keeps the historical refusal price from
-/// [`member_resident_bytes`]. Under any wave, a level whose densest tile
-/// cannot fit in `fit_limit` on its own is refused
+/// explicit wave is honoured verbatim. `fit_member_bytes` keeps the
+/// historical refusal price from [`member_resident_bytes`]. Under any wave, a
+/// level whose densest tile cannot fit in `fit_limit` on its own is refused
 /// ([`check_levels_fit`], #665). `fit_limit` is probed fresh rather than
 /// taken from the cached `available_ram`: in a `tiles` run that figure was
 /// fixed during convert's pass 1.
@@ -597,32 +688,32 @@ pub(super) fn plan_level(
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         profile,
         ref budget,
         ..
     } = *inputs;
-    let plan = |target: usize, member_bytes: Option<u64>| {
+    let cap = if auto_wave {
+        let encoding = encoding_members(tile_counts.values().copied());
+        memory_safe_wave_members(member, encoding, profile, budget)
+    } else {
+        usize::MAX
+    };
+    let plan = |target: usize, cap: usize| {
         let partitions = plan_partitions(tile_counts, zoom, target);
-        let cap = if auto_wave {
-            memory_safe_wave_members(member_bytes, profile, budget)
-        } else {
-            usize::MAX
-        };
         LevelPlan::cut(zoom, partitions, ceiling_wave, cap)
     };
     // Per-level memory guard (#311): on `auto`, each wave holds only the
     // members the budget affords, so a dense finest zoom does not OOM the
     // whole run (#876: it narrows only the waves that hold dense
     // partitions). Explicit waves are honoured verbatim.
-    let mut level = plan(partition_target, member_bytes);
+    let mut level = plan(partition_target, cap);
     if profile == MemoryProfile::Bounded && level.wave_count() > 1 {
         // The waves overlap by the slack ([`group_schedule`]): priced in,
         // a wave and its slack fit the grant one wave did.
-        let slack_bytes = member_bytes.map(|b| with_wave_slack(b as usize) as u64);
         level = plan(
             partition_target * BOUNDED_MULTI_WAVE_TARGET_PERCENT / 100,
-            slack_bytes,
+            without_wave_slack(cap),
         );
     }
     if level.narrowed {
@@ -635,12 +726,14 @@ pub(super) fn plan_level(
         let narrowest = level.waves().map(<[Partition]>::len).min().unwrap_or(0);
         log::info!(target: LOG_TARGET,
             "[export] {}: {} waves of {narrowest}–{} partitions, ceiling {ceiling_wave} \
-             (densest partition {densest} members × ~{} B/member resident, {} MiB budget) \
+             (densest partition {densest} members × ~{} B/member held, {} B more while its tile \
+             encodes, {} MiB budget) \
              — #311 density guard",
             label(),
             level.wave_count(),
             level.widest_wave(),
-            member_bytes.unwrap_or(0),
+            member.map_or(0, |m| m.held),
+            member.map_or(0, |m| m.encode),
             export_collect_bytes(profile, budget) / (1024 * 1024),
         );
     }
