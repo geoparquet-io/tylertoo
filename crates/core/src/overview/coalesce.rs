@@ -202,9 +202,10 @@ pub(crate) fn chain_stage_resident_bytes(lines: usize, modelled: u64) -> u64 {
 pub struct CoalesceInput<'a> {
     /// Caller-owned feature identifier (typically the source row index).
     pub index: usize,
-    /// The feature's geometry. Only single `LineString`s participate in
-    /// chaining; `MultiLineString`/`Line` features pass through as
-    /// unmerged singletons (still gated and thinned as chains of one).
+    /// The feature's geometry. Only single lines participate in chaining: a
+    /// `LineString`, or a `MultiLineString` with one part of two or more
+    /// vertices. Everything else passes through as unmerged singletons
+    /// (still gated and thinned as chains of one).
     pub geom: &'a Geometry<f64>,
     /// Cell-winner sort key (Q1 ranking), for priority inheritance.
     pub sort_key: Option<f64>,
@@ -596,6 +597,19 @@ fn assemble_walk<'c>(
     (out_members, out_coords)
 }
 
+/// The run a line chains by: a `LineString`'s, or that of the only part of a
+/// `MultiLineString` with two or more vertices (shorter parts draw nothing,
+/// so they neither block a join nor survive one). `None` is not chainable.
+fn chain_run(g: &Geometry<f64>) -> Option<&[geo::Coord<f64>]> {
+    let parts = match g {
+        Geometry::LineString(ls) => std::slice::from_ref(ls),
+        Geometry::MultiLineString(mls) => &mls.0[..],
+        _ => return None,
+    };
+    let mut drawn = parts.iter().map(|p| &p.0[..]).filter(|c| c.len() >= 2);
+    drawn.next().filter(|_| drawn.next().is_none())
+}
+
 /// Fewest lines [`ExactChains::new`] ranks in parallel.
 const PAR_RANK_MIN_LINES: usize = 4096;
 
@@ -679,19 +693,23 @@ pub struct ExactChains<'a> {
 impl<'a> ExactChains<'a> {
     /// Run the exact-endpoint join over `lines`, and rank them under
     /// `sort_direction`.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic in practice: only lines that have a run are joined.
     pub fn new(
         lines: Vec<CoalesceInput<'a>>,
         junction_angle_deg: f64,
         sort_direction: SortDirection,
     ) -> Self {
-        // Chainable = plain LineString with >= 2 coordinates. Everything else
-        // (MultiLineString, Line, degenerate) is an unmerged singleton.
+        // What `chain_run` refuses (true multi-part, Line, degenerate) is an
+        // unmerged singleton.
         let mut chainable: Vec<usize> = Vec::new(); // positions in `lines`
         let mut singles: Vec<usize> = Vec::new(); // positions in `lines`
         for (pos, l) in lines.iter().enumerate() {
-            match l.geom {
-                Geometry::LineString(ls) if ls.0.len() >= 2 => chainable.push(pos),
-                _ => singles.push(pos),
+            match chain_run(l.geom) {
+                Some(_) => chainable.push(pos),
+                None => singles.push(pos),
             }
         }
         #[cfg(test)]
@@ -716,10 +734,7 @@ impl<'a> ExactChains<'a> {
         } else {
             lines.par_iter().map(rank).collect()
         };
-        let run = |pi: usize| match lines[chainable[pi]].geom {
-            Geometry::LineString(ls) => &ls.0[..],
-            _ => unreachable!("chainable lines are LineStrings"),
-        };
+        let run = |pi: usize| chain_run(lines[chainable[pi]].geom).expect("a chainable line");
         let walks = join_walks(
             chainable.len(),
             run,
@@ -765,8 +780,9 @@ impl<'a> ExactChains<'a> {
     /// Exact-join piece `src`'s coordinate run.
     fn run(&self, src: usize) -> &[geo::Coord<f64>] {
         match &*self.geoms[src] {
+            // Not `chain_run`: joining 0.0 to -0.0 can merge to one vertex.
             Geometry::LineString(ls) => &ls.0[..],
-            _ => unreachable!("an exact-join piece is a LineString"),
+            g => chain_run(g).expect("an unmerged piece is chainable"),
         }
     }
 
@@ -1813,8 +1829,136 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]); // touches mls part 1's end
         let lines = [input(0, &mls), input(1, &b)];
         let out = run(&lines, TINY_GSD);
-        assert_eq!(out.len(), 2, "multilines never chain");
+        assert_eq!(out.len(), 2, "true multi-part lines never chain");
         assert!(out.iter().all(|l| l.count == 1));
+    }
+
+    fn mls(parts: &[&[(f64, f64)]]) -> Geometry<f64> {
+        Geometry::MultiLineString(MultiLineString::new(
+            parts.iter().map(|p| LineString::from(p.to_vec())).collect(),
+        ))
+    }
+
+    #[test]
+    fn one_part_multilinestring_joins_as_its_line_does() {
+        let a = mls(&[&[(0.0, 0.0), (100.0, 0.0)]]);
+        let b = ls(&[(200.0, 0.0), (100.0, 0.0)]);
+        // Parts under two vertices draw nothing, so this is one line too.
+        let c = mls(&[&[], &[(200.0, 0.0), (300.0, 0.0)], &[(9.0, 9.0)]]);
+        let out = run(&[input(0, &a), input(1, &b), input(2, &c)], TINY_GSD);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].count, 3);
+        assert_eq!(
+            coords_of(&out[0].geom),
+            [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
+        );
+    }
+
+    /// Two lines from 0.0 to -0.0 join by bits and dedupe by value.
+    #[test]
+    fn a_join_that_dedupes_to_one_vertex_does_not_panic() {
+        let a = mls(&[&[(0.0, 0.0), (-0.0, 0.0)]]);
+        let b = mls(&[&[(-0.0, 0.0), (-0.0, -0.0)]]);
+        let lines = [input(0, &a), input(1, &b)];
+        let chains = build_chains(&lines, 1.0, 0.0);
+        assert_eq!(coords_of(&chains[0].geom), [(0.0, 0.0)]);
+    }
+
+    #[test]
+    fn unjoined_or_partless_multilinestrings_keep_their_geometry() {
+        for g in [
+            mls(&[&[(0.0, 0.0), (100.0, 0.0)]]),
+            mls(&[&[], &[(0.0, 0.0), (100.0, 0.0)]]),
+            mls(&[&[(0.0, 0.0)], &[(100.0, 0.0)]]),
+            mls(&[&[], &[(100.0, 0.0)]]),
+            mls(&[&[]]),
+            mls(&[]),
+        ] {
+            let touching = ls(&[(500.0, 0.0), (600.0, 0.0)]);
+            let mut cfg = cfg();
+            cfg.line_visibility = 0.0;
+            let lines = [input(0, &g), input(1, &touching)];
+            let out = coalesce_level_lines(
+                &lines,
+                TINY_GSD,
+                Crs::Epsg3857,
+                &cfg,
+                &CoalesceParams::default(),
+            );
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert_eq!(*out[0].geom, g);
+        }
+    }
+
+    proptest::proptest! {
+        /// Lines wrapped in a one-part `MultiLineString`, all or some of
+        /// them, chain as the plain lines do.
+        #[test]
+        fn wrapped_lines_chain_as_plain_ones(
+            // A small jittered grid: shared, snappable and free ends.
+            lines in proptest::collection::vec(
+                proptest::collection::vec((0..5u8, 0..5u8, 0..3u8), 0..5),
+                0..40,
+            ),
+            // 0: plain, 1: one part, 2: beside empty parts.
+            wrap in proptest::collection::vec(0..3u8, 40),
+            groups in 1..3u32,
+            snap in proptest::sample::select(vec![0.0, 1.0, 3.0]),
+            angle in proptest::sample::select(vec![0.0, 30.0, 60.0, 180.0]),
+            gsd in proptest::sample::select(vec![1e-6, 1.0, 10.0]),
+            visibility in proptest::sample::select(vec![0.0, 2.0]),
+            budget in proptest::option::of((1..10usize, 0.5..2.0f64)),
+        ) {
+            let plain: Vec<LineString<f64>> = lines
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .map(|&(x, y, j)| {
+                            (f64::from(x) * 10.0 + f64::from(j) * 0.4, f64::from(y) * 10.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let chains = |wrap: &dyn Fn(usize) -> u8| {
+                let geoms: Vec<Geometry<f64>> = plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| match wrap(i) {
+                        0 => Geometry::LineString(l.clone()),
+                        1 => MultiLineString::new(vec![l.clone()]).into(),
+                        _ => MultiLineString::new(vec![
+                            LineString::new(vec![]),
+                            l.clone(),
+                            LineString::new(vec![]),
+                        ])
+                        .into(),
+                    })
+                    .collect();
+                let inputs: Vec<_> = geoms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, geom)| CoalesceInput {
+                        index: i,
+                        geom,
+                        sort_key: (i % 3 > 0).then_some((i % 4) as f64),
+                        group: i as u32 % groups,
+                    })
+                    .collect();
+                let mut cfg = cfg();
+                cfg.line_visibility = visibility;
+                let params = params(snap, angle, budget);
+                coalesce_level_lines(&inputs, gsd, Crs::Epsg3857, &cfg, &params)
+                    .into_iter()
+                    .map(|c| {
+                        use geo::CoordsIter;
+                        (c.rep, c.count, c.geom.coords_iter().collect::<Vec<_>>())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let want = chains(&|_| 0);
+            proptest::prop_assert_eq!(&chains(&|_| 1), &want);
+            proptest::prop_assert_eq!(&chains(&|i| wrap[i]), &want);
+        }
     }
 
     // --- gate + thinning on chains (THE payoff ordering) ----------------------
@@ -2202,9 +2346,11 @@ mod golden_digest {
         // #850 re-pinned both: the chain budget's cells are laid in Web
         // Mercator and shared out in Z-order with a running total, and a
         // tile it would empty keeps one chain, so it keeps other chains.
-        assert_eq!(merged, 9573, "the generator must keep exercising joins");
+        // One-part `MultiLineString`s joining re-pinned both again: to what the
+        // same cases give with those lines unwrapped.
+        assert_eq!(merged, 10288, "the generator must keep exercising joins");
         assert_eq!(
-            h, 0xa62e_9311_bc67_5b01,
+            h, 0x8368_f608_1275_8151,
             "chain builder output changed against the pre-#570 golden digest"
         );
     }
