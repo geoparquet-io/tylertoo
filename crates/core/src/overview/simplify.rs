@@ -598,8 +598,9 @@ pub struct CascadeStep {
     /// square is floored at (#407); `None` derives the zoom from the GSD the
     /// way the exporter does.
     pub zoom: Option<u8>,
-    /// Remove vertices only ([`simplify_vertices_only`]): set for geometry
-    /// levels from the one thinning counts from down, which drop nothing.
+    /// Remove vertices only ([`simplify_vertices_only`]): set for levels from
+    /// the one thinning counts from down. A point or square band still
+    /// represents polygons its own way.
     pub(crate) keep_all: bool,
 }
 
@@ -981,15 +982,19 @@ impl<'p> CascadeFold<'p> {
                 self.part_sources = (0..parts.0.len()).collect();
             }
         }
-        if step.keep_all && step.repr == Representation::Geometry {
+        let polygonal = matches!(
+            canonical.as_ref(),
+            Geometry::Polygon(_) | Geometry::MultiPolygon(_)
+        );
+        // Bands represent polygons only: lines keep all in any of them.
+        if step.keep_all && (step.repr == Representation::Geometry || !polygonal) {
             let tol = world_tolerance(step.gsd_meters, crs, opts);
             // A polygon of a few tile units is drawn from the source: its few
             // simplified vertices can all round into a line.
+            // shortcut: a hole it fills keeps its simplified border, even
+            // under pins, so a gap under one GSD² can open below the finest
+            // zoom; restore matching rings together if that ever shows.
             let gsd = level_tolerance(step.gsd_meters, crs, 1.0);
-            let polygonal = matches!(
-                canonical.as_ref(),
-                Geometry::Polygon(_) | Geometry::MultiPolygon(_)
-            );
             if polygonal && canonical.unsigned_area() < gsd * gsd {
                 self.current = Some(Arc::clone(canonical));
                 return FoldStep::Keep {

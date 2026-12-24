@@ -2922,11 +2922,19 @@ mod tests {
             coalesce_lines: false,
             ..drop_lines.clone()
         };
+        // A polygon band leaves the lines to the same rule.
+        let band = |spec: &str| ConvertOptions {
+            representation: super::super::convert::parse_representation_spec(spec).unwrap(),
+            ..separate_lines.clone()
+        };
+        let (point_band, square_band) = (band("0-5:point"), band("0-5:square"));
         for (name, source, auto) in [
             ("points", &points, auto_options(16)),
             ("clustered points", &points, cluster),
             ("coalesced lines", &lines, drop_lines),
-            ("lines", &lines, separate_lines),
+            ("lines", &lines, separate_lines.clone()),
+            ("lines, point band", &lines, point_band),
+            ("lines, square band", &lines, square_band),
             ("polygons", &polygons, auto_options(16)),
             ("polygons, no cascade", &polygons, each_level_alone),
         ] {
@@ -2939,6 +2947,8 @@ mod tests {
                     max_zoom: base,
                 },
                 auto_max_zoom: false,
+                // The bands reach past this run's finest level.
+                representation: Vec::new(),
                 ..auto.clone()
             };
             let out = dir.path().join("out.parquet");
