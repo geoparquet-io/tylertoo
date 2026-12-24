@@ -177,7 +177,6 @@ fn push_held(
 }
 
 struct WriterProvenance<'a> {
-    crs: Crs,
     ranking_provenance: RankingProvenance,
     renames: &'a [(String, String)],
 }
@@ -220,7 +219,6 @@ struct CoalescePlan<'a> {
 struct CoalesceCountPlan<'a> {
     level_specs: &'a [(f64, Option<u8>)],
     finest: usize,
-    crs: Crs,
     options: &'a ConvertOptions,
     wave: usize,
 }
@@ -1091,13 +1089,12 @@ pub(super) fn build_level_schemas(
     let geom_idx = input_schema
         .index_of(geom_name)
         .expect("projection retains geometry");
-    let crs = descriptor.crs().expect("preflight checked CRS");
-    // The output geometry field must inherit the INPUT field's geoarrow
-    // extension metadata — above all its CRS. Dropping it made the overview
-    // claim the GeoParquet default (OGC:CRS84) for a metre file (#519).
+    // The overview stores what convert computes in, Web Mercator meters
+    // (#870), and must say so: without a CRS the file claims the GeoParquet
+    // default, OGC:CRS84 (#519).
     let geom_out_field = mixed_geometry_field(
         geom_name,
-        super::convert::geometry_field_metadata(input_schema, geom_idx, crs),
+        super::convert::geometry_field_metadata(input_schema, geom_idx),
     );
     super::convert::level_schemas(descriptor, geom_out_field, options, categories)
 }
@@ -1127,7 +1124,6 @@ pub(super) fn build_writer_options(
         emitted_gsds,
         level_row_counts,
         WriterProvenance {
-            crs: descriptor.crs().expect("preflight checked CRS"),
             ranking_provenance,
             renames: &renames,
         },
@@ -1152,7 +1148,6 @@ fn build_writer_options_with_ceiling(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<OverviewWriterOptions, ConvertError> {
     let WriterProvenance {
-        crs,
         ranking_provenance,
         renames,
     } = inputs;
@@ -1165,7 +1160,6 @@ fn build_writer_options_with_ceiling(
     writer_opts.codec = options.overview_codec;
     writer_opts.generalization = Some(build_generalization(
         emitted_gsds,
-        crs,
         options,
         ranking_provenance,
         renames,
@@ -1225,11 +1219,11 @@ fn build_writer_options_with_ceiling(
     Ok(writer_opts)
 }
 
-/// A shard's read window as a query in the input's CRS: its tile range plus
+/// A shard's read window as a query: its tile range plus
 /// the read margin, with the wrapped copies.
-fn shard_read_query(read: &crate::shard::ShardRead, crs: Crs) -> BboxQuery {
+fn shard_read_query(read: &crate::shard::ShardRead) -> BboxQuery {
     let b = read.range.read_bounds_within(read.margin_tiles);
-    BboxQuery::new(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max], crs)
+    BboxQuery::new(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max])
 }
 
 /// #546: the reps a data shard must read for the coalesce chains that reach
@@ -1246,7 +1240,6 @@ fn shard_read_query(read: &crate::shard::ShardRead, crs: Crs) -> BboxQuery {
 fn shard_chain_reps(
     plan: &mut super::plan_state::ConvertPlan,
     read: &crate::shard::ShardRead,
-    crs: Crs,
 ) -> Result<std::collections::BTreeSet<usize>, ConvertError> {
     let range = &read.range;
     let Some(chains) = &mut plan.chains else {
@@ -1259,7 +1252,7 @@ fn shard_chain_reps(
             .and_then(|&(_, zoom)| zoom)
             .is_none_or(|z| z >= range.pivot_zoom())
     });
-    let window = shard_read_query(read, crs);
+    let window = shard_read_query(read);
     let chains = &*chains;
     chains
         .entries
@@ -1291,7 +1284,6 @@ pub(super) fn select_row_groups_streaming(
     mask_query: Option<&BboxQuery>,
     filter: Option<&super::filter::BoundFilter>,
     shard: Option<crate::shard::ShardRead>,
-    crs: Crs,
 ) -> Result<Option<RowGroupSelection>, ConvertError> {
     let bbox_selection: Option<RowGroupSelection> = match bbox_query {
         Some(q) => Some(source.select_row_groups_any(q.boxes())?),
@@ -1308,7 +1300,7 @@ pub(super) fn select_row_groups_streaming(
     // at lng 200 belongs to the shard covering -160: test the wrapped copies
     // too, as `--bbox` does (#643).
     let shard_selection: Option<RowGroupSelection> = match shard {
-        Some(read) => Some(source.select_row_groups_any(shard_read_query(&read, crs).boxes())?),
+        Some(read) => Some(source.select_row_groups_any(shard_read_query(&read).boxes())?),
         None => None,
     };
     let spatial = [bbox_selection, mask_selection, shard_selection]
@@ -1327,7 +1319,7 @@ pub(super) fn select_row_groups_streaming(
         .reduce(|a, b| a.intersect(&b)))
 }
 
-/// Unsigned area of a polygonal geometry in CRS units², 0 for anything else
+/// Unsigned area of a polygonal geometry in square meters, 0 for anything else
 /// (the accumulator's per-feature input, #384).
 fn polygon_area_f32(g: &Geometry<f64>) -> f32 {
     match g {
@@ -1373,7 +1365,6 @@ fn build_carriers(
     areas: Vec<f32>,
     level_specs: &[(f64, Option<u8>)],
     level_reprs: &[Representation],
-    crs: Crs,
 ) -> Vec<CarrierRows> {
     let acc_levels = accumulate_levels(options, level_specs, level_reprs);
     if !acc_levels.iter().any(|l| l.enabled) {
@@ -1385,7 +1376,6 @@ fn build_carriers(
         cell_winner_levels,
         &areas,
         &acc_levels,
-        crs,
         options.profile,
     );
     let total: usize = carriers.iter().map(Vec::len).sum();
@@ -2443,7 +2433,6 @@ fn coalesce_level_counts(
     memory: MemoryBudget,
     scratch: &CoalesceScratch,
     level_specs: &[(f64, Option<u8>)],
-    crs: Crs,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (Vec<usize>, CoalesceBuild) {
@@ -2456,7 +2445,6 @@ fn coalesce_level_counts(
         CoalesceCountPlan {
             level_specs,
             finest,
-            crs,
             options,
             wave,
         },
@@ -2502,7 +2490,6 @@ fn coalesce_level_counts_in_waves(
     let CoalesceCountPlan {
         level_specs,
         finest,
-        crs,
         options,
         wave,
     } = inputs;
@@ -2538,7 +2525,6 @@ fn coalesce_level_counts_in_waves(
                 level,
                 finest,
                 gsd,
-                crs,
                 options,
                 diagnostics,
             );
@@ -2579,7 +2565,6 @@ fn resolve_winner_tables(
         num_rows,
     } = inputs;
     let memory = *ctx.budget;
-    let crs = ctx.crs;
     let options = ctx.config.options();
     let diagnostics = ctx.diagnostics;
     // --- Winner tables (assignment + Q2 density budget). ---------------------
@@ -2596,7 +2581,6 @@ fn resolve_winner_tables(
         features,
         &level_gsds,
         &options.assign,
-        crs,
         memory
             .allowance(options.profile)
             .saturating_sub(memory.estimate(
@@ -2627,7 +2611,6 @@ fn resolve_winner_tables(
             &level_gsds,
             &options.assign,
             &options.density,
-            crs,
         );
     }
     log::debug!(
@@ -2660,7 +2643,6 @@ fn resolve_winner_tables(
         areas,
         &level_specs,
         &level_reprs,
-        crs,
     );
     drop(cell_winner_levels);
 
@@ -2692,7 +2674,6 @@ fn resolve_winner_tables(
             &level_gsds,
             &acc_feat,
             category_slots.as_deref(),
-            crs,
             options,
         )?)
     } else {
@@ -2789,7 +2770,6 @@ fn level_counts(
     rss: &mut RssTracker,
 ) -> (Vec<usize>, Option<CoalesceBuild>) {
     let memory = *ctx.budget;
-    let crs = ctx.crs;
     let options = ctx.config.options();
     let diagnostics = ctx.diagnostics;
     let mut counts: Vec<usize> = match options.mode {
@@ -2811,7 +2791,7 @@ fn level_counts(
     if let Some(scratch) = coalesce_scratch {
         // Duplicating only (partitioning + coalescing is rejected upstream).
         let (chain_counts, build) =
-            coalesce_level_counts(memory, &scratch, level_specs, crs, options, diagnostics);
+            coalesce_level_counts(memory, &scratch, level_specs, options, diagnostics);
         for (count, chains) in counts.iter_mut().zip(chain_counts) {
             *count += chains;
         }
@@ -3085,12 +3065,12 @@ fn preflight_with_memory_limit(
     let mask = options
         .mask
         .as_ref()
-        .map(|m| super::mask::load_for_input(m, crs, diagnostics))
+        .map(|m| super::mask::load_projected(m, crs, diagnostics))
         .transpose()?;
-    let bbox_query = options.bbox.map(|b| BboxQuery::new(&b, crs));
-    let mask_query = super::mask::mask_query(mask.as_ref(), crs);
+    let bbox_query = options.bbox.map(|b| BboxQuery::new(&b));
+    let mask_query = super::mask::mask_query(mask.as_ref());
     let t_index = Instant::now();
-    let mask = mask.map(|m| super::mask::MaskIndex::new(&m, crs));
+    let mask = mask.map(|m| super::mask::MaskIndex::new(&m));
     if mask.is_some() {
         log::debug!(
             "[profile] mask: load {:.3}s, index {:.3}s",
@@ -3104,7 +3084,6 @@ fn preflight_with_memory_limit(
         mask_query.as_ref(),
         bound_filter.as_ref(),
         options.shard_read(),
-        crs,
     )?;
     if let Some(selection) = &selected_row_groups {
         source.release_unselected(selection)?;
@@ -3158,7 +3137,7 @@ fn preflight_with_memory_limit(
             &descriptor,
             options,
             &acc_cols,
-            (selected_row_groups.as_ref(), selected_rows, crs),
+            (selected_row_groups.as_ref(), selected_rows),
         )?;
         let price = match &assign {
             AssignPath::Table(_) => super::convert::Pass1Price::TABLE,
@@ -3547,7 +3526,6 @@ fn resolve_plan_state(
                 options,
                 inputs.source,
                 inputs.selected_row_groups,
-                inputs.crs,
                 diagnostics,
             )
         }
@@ -3737,7 +3715,6 @@ fn load_plan_state(
     options: &ConvertOptions,
     source: &ConvertSource,
     selected_row_groups: Option<&RowGroupSelection>,
-    crs: Crs,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<PlanState, ConvertError> {
     let t_pass1 = Instant::now();
@@ -3776,7 +3753,7 @@ fn load_plan_state(
     let mut read_selection = None;
     if let Some(read) = options.shard_read() {
         let range = read.range;
-        let reps = shard_chain_reps(&mut plan, &read, crs)?;
+        let reps = shard_chain_reps(&mut plan, &read)?;
         read_selection = super::plan_state::rebase_plan_for_shard(
             &mut plan,
             source,
@@ -5589,7 +5566,7 @@ struct Pass1Output {
     /// existed (#543). The caller resolves the exemplars and emits the
     /// warnings via [`super::convert::BboxTally::finish`].
     bbox_tally: super::convert::BboxTally,
-    /// Per-feature unsigned polygon area in CRS units² (0 for other kinds),
+    /// Per-feature unsigned polygon area in square meters (0 for other kinds),
     /// parallel to `features`; empty unless the tiny-polygon accumulator is
     /// on (#384), since it is the one consumer.
     areas: Vec<f32>,
@@ -5962,6 +5939,9 @@ fn decode_error_at_rows(diag_row_base: usize, chunk_len: usize, e: crate::Error)
 /// one for the row.
 struct ScannedRow {
     kind: FeatureKind,
+    /// In the input's units, which the coordinate-range tallies speak.
+    source_bbox: [f64; 4],
+    /// Web Mercator meters, as everything convert computes with.
     bbox: [f64; 4],
     /// `Some` exactly for the rows [`ScanRows`] was asked to convert.
     geom: Option<Geometry<f64>>,
@@ -5985,6 +5965,8 @@ struct ScannedRow {
 /// counts. Every row is still read, so a value the reader rejects fails the
 /// chunk whether or not the filter keeps it, as before.
 struct ScanRows<'m> {
+    /// What the batch's geometry is stored in.
+    crs: Crs,
     diagnostics: &'m crate::diagnostics::Diagnostics,
     row_base: usize,
     filter_mask: Option<&'m [Option<bool>]>,
@@ -6033,7 +6015,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 out.push(None);
                 continue;
             };
-            let Some((kind, bbox)) = scan_feature_traits(&g) else {
+            let Some((kind, source_bbox)) = scan_feature_traits(&g) else {
                 use geo::CoordsIter;
                 let non_finite = g.try_to_geometry().is_some_and(|g| {
                     g.coords_iter()
@@ -6051,21 +6033,14 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 out.push(None);
                 continue;
             };
-            if let (FeatureKind::Polygon, Some(occ)) = (kind, self.junctions.as_deref_mut()) {
-                super::junction::push_geometry(&g, &mut ring_buf, occ);
-            }
+            let bbox = self.crs.bbox_to_mercator(source_bbox);
             let keep_geom = self.all_geoms || (self.line_geoms && kind == FeatureKind::Line);
-            if let Some(mask) = self.mask {
-                let hit = mask.keep(&g, &bbox);
-                out.push(Some(ScannedRow {
-                    kind,
-                    bbox,
-                    outside_mask: hit.is_none(),
-                    geom: hit.filter(|_| keep_geom),
-                }));
-                continue;
-            }
-            let geom = if keep_geom {
+            let mut outside_mask = false;
+            let geom = if let Some(mask) = self.mask {
+                let hit = mask.keep(&g, self.crs, &bbox);
+                outside_mask = hit.is_none();
+                hit.filter(|_| keep_geom)
+            } else if keep_geom {
                 // `scan_feature_traits` is `Some` only where this conversion
                 // is, so this `None` arm never runs; if it did, the row would
                 // be skipped, as the old path skipped it.
@@ -6073,15 +6048,25 @@ impl GeoArrowVisitor for ScanRows<'_> {
                     out.push(None);
                     continue;
                 };
-                Some(geom)
+                Some(self.crs.geometry_to_mercator(geom))
             } else {
                 None
             };
+            if let (FeatureKind::Polygon, Some(occ)) = (kind, self.junctions.as_deref_mut()) {
+                // A kept geometry is projected already.
+                match &geom {
+                    Some(m) => {
+                        super::junction::push_geometry(m, Crs::Epsg3857, &mut ring_buf, occ);
+                    }
+                    None => super::junction::push_geometry(&g, self.crs, &mut ring_buf, occ),
+                }
+            }
             out.push(Some(ScannedRow {
                 kind,
+                source_bbox,
                 bbox,
                 geom,
-                outside_mask: false,
+                outside_mask,
             }));
         }
         Ok(out)
@@ -6133,6 +6118,7 @@ fn scan_chunk(
     let rows = visit_geoarrow_array(
         garr.as_ref(),
         ScanRows {
+            crs,
             diagnostics,
             row_base: diag_row_base,
             filter_mask,
@@ -6182,6 +6168,7 @@ fn scan_chunk(
         // geometry, both skipped.
         let Some(ScannedRow {
             kind,
+            source_bbox,
             bbox: fbbox,
             geom,
             outside_mask,
@@ -6237,7 +6224,7 @@ fn scan_chunk(
         kept_row[i] = true;
         // #543: the bbox is tallied HERE, while it exists — the table
         // retains only center + squared diagonal.
-        tally.observe(&fbbox, crs, i);
+        tally.observe(&source_bbox, &fbbox, crs, i);
         features.push(&AssignFeature {
             index: i, // chunk-local; the consumer rebases to `chunk_base + i`
             bbox: fbbox,
@@ -6962,7 +6949,6 @@ fn stream_assigner(ctx: &Pass1Ctx<'_>, rows: u64) -> Result<Option<StreamAssigne
         options,
         &level_specs,
         &level_reprs,
-        ctx.crs,
         (usize::try_from(rows).unwrap_or(0), spans),
     );
     assigner.watch_estimate(map_bytes, ctx.source.root_path(), ctx.source.parts().len());
@@ -6992,7 +6978,7 @@ fn decide_assign_path(
     descriptor: &ResolvedSchema,
     options: &ConvertOptions,
     acc_cols: &[usize],
-    (selected, rows, crs): (Option<&RowGroupSelection>, u64, Crs),
+    (selected, rows): (Option<&RowGroupSelection>, u64),
 ) -> Result<AssignPath, ConvertError> {
     use super::assign_stream as sa;
     let level_specs = options.levels.resolve(options.gsd_base)?;
@@ -7017,12 +7003,12 @@ fn decide_assign_path(
         level_reprs: &level_reprs,
         line_widths: level_specs[..finest]
             .iter()
-            .map(|(g, _)| super::assign::gsd_to_coord_units(*g, crs) * options.assign.line_thinning)
+            .map(|(g, _)| *g * options.assign.line_thinning)
             .collect(),
         patch_widths: accumulate_levels(options, &level_specs, &level_reprs)
             .iter()
             .take(finest)
-            .filter_map(|l| super::accumulate::LevelAccumulator::<u32>::new(l, crs).patch_width())
+            .filter_map(|l| super::accumulate::LevelAccumulator::<u32>::new(l).patch_width())
             .collect(),
         bounded_profile: options.profile == super::level::MemoryProfile::Bounded,
     };
@@ -7055,9 +7041,7 @@ fn stream_group_spans(
         let schema = schemas[part];
         for &rg in groups {
             let bounds = schema
-                .bounds()
-                .get(rg)
-                .and_then(Option::as_ref)
+                .mercator_bounds(rg)
                 .filter(|b| !schema.reprojects() && b.xmin <= b.xmax)
                 .map(|b| [b.xmin, b.ymin, b.xmax, b.ymax]);
             spans.push(super::assign_stream::GroupSpan {
@@ -7600,7 +7584,8 @@ fn write_level_streaming(
     Ok((outcome, rows.get(), vertices.get(), level_timers))
 }
 
-/// Decode a batch's selected rows in order for either pass-2 execution mode.
+/// Decode a batch's selected rows in order, in Web Mercator meters (#870),
+/// for either pass-2 execution mode.
 fn decode_selected_geometries(
     batch: &RecordBatch,
     selected: &[usize],
@@ -7615,7 +7600,11 @@ fn decode_selected_geometries(
             .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
         extract_geometries_from_array(garr.as_ref(), &mut geoms, ctx.diagnostics)?;
     }
-    Ok(geoms)
+    // The batch keeps the source geometry; only the decoded copy is projected.
+    Ok(geoms
+        .into_iter()
+        .map(|g| ctx.crs.geometry_to_mercator(g))
+        .collect())
 }
 
 /// Process one input batch for one level: select the level's members from the
@@ -7689,13 +7678,12 @@ pub(super) fn process_level_batch(
                 } else if ctx.is_carrier_row(row_offset + i) {
                     // #384: a carrier stands in for its neighbourhood's
                     // dropped area as one placeholder square.
-                    carrier_square(g, ctx.gsd_m, ctx.zoom, ctx.crs)
+                    carrier_square(g, ctx.gsd_m, ctx.zoom)
                         .map_or(Simplified::Dropped, Simplified::Keep)
                 } else if !ctx.cascade_chain.is_empty() {
                     simplify_cascade_pinned(
                         g,
                         ctx.cascade_chain,
-                        ctx.crs,
                         ctx.simplify,
                         ctx.diagnostics,
                         ctx.pins,
@@ -7705,7 +7693,6 @@ pub(super) fn process_level_batch(
                         g,
                         ctx.gsd_m,
                         ctx.zoom,
-                        ctx.crs,
                         ctx.simplify,
                         ctx.repr,
                         ctx.diagnostics,
@@ -8043,7 +8030,7 @@ pub(super) fn process_batch_cascade(
             // here) pays nothing.
             if !prefix.is_empty() && ml <= finest.orig_level {
                 for step in prefix {
-                    fold.step(g, step, finest.crs, finest.simplify, finest.diagnostics);
+                    fold.step(g, step, finest.simplify, finest.diagnostics);
                 }
             }
             for (li, ctx) in ctxs.iter().enumerate().rev() {
@@ -8054,7 +8041,7 @@ pub(super) fn process_batch_cascade(
                     break; // only geometry ctxs remain: dropped stays dropped
                 }
                 let step = ctx.cascade_chain.last().expect("nonempty cascade chain");
-                match fold.step(g, step, ctx.crs, ctx.simplify, finest.diagnostics) {
+                match fold.step(g, step, ctx.simplify, finest.diagnostics) {
                     FoldStep::Keep { geom, shared: s } => {
                         total += 1;
                         // An unchanged step shares its input's allocation
@@ -8127,7 +8114,7 @@ pub(super) fn process_batch_cascade(
                     // dropped area — one placeholder square.
                     debug_assert_ne!(pos, u32::MAX, "carrier row missing from cascade superset");
                     if let Some(sq) =
-                        carrier_square(geoms[pos as usize].as_ref(), ctx.gsd_m, ctx.zoom, ctx.crs)
+                        carrier_square(geoms[pos as usize].as_ref(), ctx.gsd_m, ctx.zoom)
                     {
                         verts += count_vertices(&sq);
                         kept_idx.push(i);
@@ -10519,7 +10506,6 @@ pub(super) mod tests {
             &[100.0, 50.0, 10.0],
             &counts,
             WriterProvenance {
-                crs: Crs::Epsg4326,
                 ranking_provenance: ranking_provenance(),
                 renames: &[],
             },
@@ -10547,7 +10533,6 @@ pub(super) mod tests {
             &[100.0, 50.0, 10.0],
             &counts,
             WriterProvenance {
-                crs: Crs::Epsg4326,
                 ranking_provenance: ranking_provenance(),
                 renames: &[],
             },
@@ -10590,7 +10575,6 @@ pub(super) mod tests {
             &[100.0, 50.0, 10.0],
             &counts,
             WriterProvenance {
-                crs: Crs::Epsg4326,
                 ranking_provenance: ranking_provenance(),
                 renames: &[],
             },
@@ -11117,11 +11101,10 @@ pub(super) mod tests {
         let tin = tempfile::NamedTempFile::new().unwrap();
         write_multi_rg_input(tin.path(), &coords, true);
         let source = ConvertSource::resolve_path(tin.path()).unwrap();
-        let crs = Crs::Epsg4326;
 
         // No pruning active: no selection, and the reader delivers every group.
         assert!(
-            select_row_groups_streaming(&source, None, None, None, None, crs)
+            select_row_groups_streaming(&source, None, None, None, None)
                 .unwrap()
                 .is_none(),
             "no bbox, filter, or shard means no selection at all"
@@ -11134,16 +11117,10 @@ pub(super) mod tests {
 
         // bbox around (10,10): only row group 1 can intersect it.
         let bbox = [9.0, 9.0, 11.0, 11.0];
-        let sel = select_row_groups_streaming(
-            &source,
-            Some(&BboxQuery::new(&bbox, crs)),
-            None,
-            None,
-            None,
-            crs,
-        )
-        .unwrap()
-        .expect("a bbox always yields a selection");
+        let sel =
+            select_row_groups_streaming(&source, Some(&BboxQuery::new(&bbox)), None, None, None)
+                .unwrap()
+                .expect("a bbox always yields a selection");
         assert_eq!(
             sel.parts(),
             &[vec![1usize]],
@@ -11159,16 +11136,10 @@ pub(super) mod tests {
         // bbox that misses every group: an empty selection reads nothing —
         // no batch is even delivered.
         let nowhere = [100.0, 100.0, 101.0, 101.0];
-        let sel = select_row_groups_streaming(
-            &source,
-            Some(&BboxQuery::new(&nowhere, crs)),
-            None,
-            None,
-            None,
-            crs,
-        )
-        .unwrap()
-        .unwrap();
+        let sel =
+            select_row_groups_streaming(&source, Some(&BboxQuery::new(&nowhere)), None, None, None)
+                .unwrap()
+                .unwrap();
         assert_eq!(sel.total_selected(), 0);
         let (ids, batches) = ids_read_in_order(&source, Some(&sel), 1);
         assert!(
@@ -11196,13 +11167,12 @@ pub(super) mod tests {
         write_multi_rg_attr_input(tin.path(), &rows);
         let source = ConvertSource::resolve_path(tin.path()).unwrap();
         let schema = source.schema().unwrap();
-        let crs = Crs::Epsg4326;
         let expr = parse_filter("confidence > 0.8").unwrap();
         let filter = BoundFilter::bind(&expr, &schema, &[]).unwrap();
 
         // Filter alone: group 0 (0.1) and group 3 (all null) are provably
         // non-matching by their column statistics.
-        let sel = select_row_groups_streaming(&source, None, None, Some(&filter), None, crs)
+        let sel = select_row_groups_streaming(&source, None, None, Some(&filter), None)
             .unwrap()
             .expect("a filter always yields a selection");
         assert_eq!(sel.parts(), &[vec![1usize, 2]], "statistics pushdown");
@@ -11214,11 +11184,10 @@ pub(super) mod tests {
         let bbox = [19.0, 19.0, 21.0, 21.0];
         let sel = select_row_groups_streaming(
             &source,
-            Some(&BboxQuery::new(&bbox, crs)),
+            Some(&BboxQuery::new(&bbox)),
             None,
             Some(&filter),
             None,
-            crs,
         )
         .unwrap()
         .unwrap();
@@ -11232,11 +11201,10 @@ pub(super) mod tests {
         let bbox = [-1.0, -1.0, 1.0, 1.0];
         let sel = select_row_groups_streaming(
             &source,
-            Some(&BboxQuery::new(&bbox, crs)),
+            Some(&BboxQuery::new(&bbox)),
             None,
             Some(&filter),
             None,
-            crs,
         )
         .unwrap()
         .unwrap();
@@ -11265,7 +11233,6 @@ pub(super) mod tests {
             None,
             None,
             Some(crate::shard::ShardRead::wide(range)),
-            Crs::Epsg4326,
         )
         .unwrap()
         .expect("a shard always yields a selection");
@@ -11284,7 +11251,6 @@ pub(super) mod tests {
         let tin = tempfile::NamedTempFile::new().unwrap();
         write_multi_rg_input(tin.path(), &coords, true);
         let source = ConvertSource::resolve_path(tin.path()).unwrap();
-        let crs = Crs::Epsg4326;
 
         // z8 tile x=14 spans lng -160.3..-158.9; with its nine-tile read
         // margin (#768) the bounds stay west of -140, so only the wrapped
@@ -11300,7 +11266,6 @@ pub(super) mod tests {
             None,
             None,
             Some(crate::shard::ShardRead::wide(range)),
-            crs,
         )
         .unwrap()
         .expect("a shard always yields a selection");
@@ -11367,7 +11332,6 @@ pub(super) mod tests {
             areas,
             &[(1000.0, None), (10.0, None)],
             &[Representation::Geometry, Representation::Geometry],
-            Crs::Epsg3857,
         )
     }
 
@@ -11558,7 +11522,6 @@ pub(super) mod tests {
             options,
             &level_specs,
             &reprs,
-            crs,
             (num_rows, &spans),
         );
         assert_eq!(assigner.evicts(), evict);
@@ -11720,14 +11683,8 @@ pub(super) mod tests {
         let t = table(&feats);
         let areas = vec![1.0f32; ROWS];
         let run = |budget: &MemoryBudget| {
-            let mut assigner = StreamAssigner::new(
-                polygons,
-                &options,
-                &level_specs,
-                &reprs,
-                Crs::Epsg3857,
-                (ROWS, &[]),
-            );
+            let mut assigner =
+                StreamAssigner::new(polygons, &options, &level_specs, &reprs, (ROWS, &[]));
             assigner.push_batch(&[(&t, &areas[..], 0, ROWS)], budget)
         };
         assert!(run(&MemoryBudget::with_available(None)).is_ok());
@@ -11819,14 +11776,8 @@ pub(super) mod tests {
         else {
             panic!("the corridor's prediction must admit the streamed path");
         };
-        let mut assigner = StreamAssigner::new(
-            lines,
-            &options,
-            &level_specs,
-            &reprs,
-            Crs::Epsg3857,
-            (rows, &spans),
-        );
+        let mut assigner =
+            StreamAssigner::new(lines, &options, &level_specs, &reprs, (rows, &spans));
         assigner.watch_estimate(map_bytes, "corridor.parquet".into(), 1);
         let tables: Vec<FeatureTable> = groups.iter().map(|g| table(g)).collect();
         let areas = vec![0.0f32; PER_GROUP + 1];
@@ -11889,10 +11840,10 @@ pub(super) mod tests {
             coalesce_lines: false,
             ..Default::default()
         };
-        options.assign.line_thinning = 1e-18;
+        options.assign.line_thinning = 1e-23;
         let line = |index: usize, c: f64| AssignFeature {
             index,
-            bbox: [c, c, c + 1.0, c + 1.0],
+            bbox: [c, c, c + 1e5, c + 1e5],
             kind: FeatureKind::Line,
             sort_key: None,
             entry_level: None,
@@ -12192,22 +12143,9 @@ pub(super) mod tests {
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
             let reprs = [Representation::Geometry; 2];
-            let cw = assign_levels_bounded(
-                &features,
-                &gsds,
-                &options.assign,
-                Crs::Epsg3857,
-                u64::MAX,
-                &reprs,
-            );
-            let budgeted = apply_density_budget(
-                &cw,
-                &features,
-                &gsds,
-                &options.assign,
-                &options.density,
-                Crs::Epsg3857,
-            );
+            let cw = assign_levels_bounded(&features, &gsds, &options.assign, u64::MAX, &reprs);
+            let budgeted =
+                apply_density_budget(&cw, &features, &gsds, &options.assign, &options.density);
             assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
             assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);
             let levels: Vec<u8> = budgeted.assignments.iter().map(|a| a.min_level).collect();
@@ -12218,7 +12156,6 @@ pub(super) mod tests {
                 areas.clone(),
                 &[(1000.0, None), (10.0, None)],
                 &reprs,
-                Crs::Epsg3857,
             );
             assert!(!expected[0].is_empty(), "the accumulator is active");
             if thinning > 0.0 {
@@ -12294,11 +12231,9 @@ pub(super) mod tests {
             let y = c as f64 * 0.5;
             for k in 0..10 {
                 let x0 = -20.0 + k as f64 * 0.01;
-                geoms.push(Geometry::LineString(LineString::from(vec![
-                    (x0, y),
-                    (x0 + 0.005, y + 0.001),
-                    (x0 + 0.01, y),
-                ])));
+                geoms.push(Crs::Epsg4326.geometry_to_mercator(Geometry::LineString(
+                    LineString::from(vec![(x0, y), (x0 + 0.005, y + 0.001), (x0 + 0.01, y)]),
+                )));
             }
         }
         CoalesceScratch {
@@ -12329,7 +12264,6 @@ pub(super) mod tests {
                 MemoryBudget::with_available(None),
                 &scratch,
                 &level_specs,
-                Crs::Epsg4326,
                 &options,
                 &crate::diagnostics::Diagnostics::default(),
             )
@@ -12403,7 +12337,6 @@ pub(super) mod tests {
                     MemoryBudget::with_available(None),
                     &scratch,
                     &level_specs,
-                    Crs::Epsg4326,
                     &options,
                     &crate::diagnostics::Diagnostics::default(),
                 );
@@ -12430,7 +12363,6 @@ pub(super) mod tests {
                 MemoryBudget::with_available(None),
                 &scratch,
                 &level_specs,
-                Crs::Epsg4326,
                 &options,
                 &crate::diagnostics::Diagnostics::default(),
             );
@@ -12483,7 +12415,6 @@ pub(super) mod tests {
                 CoalesceCountPlan {
                     level_specs: &level_specs,
                     finest,
-                    crs: Crs::Epsg4326,
                     options: &options,
                     wave,
                 },
@@ -12675,10 +12606,12 @@ pub(super) mod tests {
                 out.skipped_rows += 1;
                 continue;
             };
-            let Some((kind, fbbox)) = scan_feature(g) else {
+            let Some((kind, source)) = scan_feature(g) else {
                 out.skipped_rows += 1;
                 continue;
             };
+            let g = &Crs::Epsg4326.geometry_to_mercator(g.clone());
+            let fbbox = scan_feature(g).unwrap().1;
             if let Some(q) = bbox_query {
                 if !q.intersects(&fbbox) {
                     continue;
@@ -12702,7 +12635,7 @@ pub(super) mod tests {
             if want_areas {
                 out.areas.push(polygon_area_f32(g));
             }
-            out.tally.observe(&fbbox, Crs::Epsg4326, i);
+            out.tally.observe(&source, &fbbox, Crs::Epsg4326, i);
             out.features.push(&AssignFeature {
                 index: i,
                 bbox: fbbox,
@@ -12782,7 +12715,7 @@ pub(super) mod tests {
         mask: &[Option<bool>],
         region: &[f64; 4],
     ) {
-        let region = BboxQuery::new(region, Crs::Epsg4326);
+        let region = BboxQuery::new(region);
         for collect in [LineCollect::Off, LineCollect::Tally, LineCollect::Collect] {
             for want_areas in [false, true] {
                 for m in [None, Some(mask)] {

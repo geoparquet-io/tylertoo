@@ -17,7 +17,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 
 use super::config::ConfigError;
-use super::convert::{BboxQuery, ConvertError};
+use super::convert::{BboxQuery, ConvertError, WORLD_WIDTH_M};
 use super::level::Crs;
 use crate::diagnostics::{Diagnostic, Diagnostics};
 
@@ -264,28 +264,23 @@ fn collect_polygons(g: Geometry<f64>, out: &mut Vec<Polygon<f64>>) -> Result<(),
 }
 
 impl LoadedMask {
-    /// The mask in the input's CRS: a mask in the other of EPSG:4326 and
-    /// EPSG:3857 is converted vertex by vertex (#670).
-    pub(crate) fn into_input_crs(self, input: Crs) -> MultiPolygon<f64> {
+    /// The mask in Web Mercator meters, projected vertex by vertex, as the
+    /// features it tests are. One without a CRS is in `input`'s.
+    pub(crate) fn into_mercator(self, input: Crs) -> MultiPolygon<f64> {
         use geo::MapCoords;
-        let convert: fn(f64, f64) -> (f64, f64) = match (self.crs, input) {
-            (Some(Crs::Epsg4326), Crs::Epsg3857) => super::convert::lnglat_to_webmerc,
-            (Some(Crs::Epsg3857), Crs::Epsg4326) => super::export::webmerc_to_lnglat,
-            _ => return self.polygons,
-        };
-        self.polygons.map_coords(|c| {
-            let (x, y) = convert(c.x, c.y);
-            Coord { x, y }
-        })
+        let crs = self.crs.unwrap_or(input);
+        self.polygons
+            .map_coords(|c| crs.to_mercator(c.x, c.y).into())
     }
 }
 
-/// Load `source` for an input in `crs` (load, then the CRS conversion), naming
-/// the mask in `diagnostics` when its CRS is an assumption (#451).
+/// Load `source` for an input in `crs`, project it
+/// ([`LoadedMask::into_mercator`]) and name the mask in `diagnostics` when its
+/// CRS is an assumption (#451).
 ///
 /// # Errors
 /// As [`load`].
-pub(crate) fn load_for_input(
+pub(crate) fn load_projected(
     source: &MaskSource,
     crs: Crs,
     diagnostics: &Diagnostics,
@@ -298,15 +293,15 @@ pub(crate) fn load_for_input(
             root: path.display().to_string(),
         });
     }
-    Ok(mask.into_input_crs(crs))
+    Ok(mask.into_mercator(crs))
 }
 
-/// The mask's bbox as a query in `crs` units, with its copies one world
+/// The mask's bbox as a query, with its copies one world
 /// width west and east (#643). It prunes row groups alongside `--bbox`'s
 /// own query; the two are tested apart, so each keeps its wrapped copies.
-pub(crate) fn mask_query(mask: Option<&MultiPolygon<f64>>, crs: Crs) -> Option<BboxQuery> {
+pub(crate) fn mask_query(mask: Option<&MultiPolygon<f64>>) -> Option<BboxQuery> {
     let r = mask?.bounding_rect()?;
-    Some(BboxQuery::in_crs_units(rect_box(r), crs))
+    Some(BboxQuery::in_mercator(rect_box(r)))
 }
 
 fn rect_box(r: geo::Rect<f64>) -> [f64; 4] {
@@ -324,11 +319,10 @@ pub(crate) struct MaskIndex {
     parts: RTree<GeomWithData<Rectangle<[f64; 2]>, Coord<f64>>>,
     /// The mask bbox, and its copies one world width west and east (#643).
     query: BboxQuery,
-    world: f64,
 }
 
 impl MaskIndex {
-    pub(crate) fn new(mask: &MultiPolygon<f64>, crs: Crs) -> Self {
+    pub(crate) fn new(mask: &MultiPolygon<f64>) -> Self {
         use geo::{orient::Direction, LinesIter, Orient};
         // The interval tree counts winding numbers: holes must wind against
         // their exterior.
@@ -348,8 +342,7 @@ impl MaskIndex {
             area: IntervalTreeMultiPolygon::new(mask),
             edges: RTree::bulk_load(mask.lines_iter().collect()),
             parts: RTree::bulk_load(parts),
-            query: mask_query(Some(mask), crs).expect("a mask has a bbox"),
-            world: super::convert::world_width(crs),
+            query: mask_query(Some(mask)).expect("a mask has a bbox"),
         }
     }
 
@@ -358,23 +351,26 @@ impl MaskIndex {
         self.query.intersects(fbbox)
     }
 
-    /// The row check conversion and the zoom estimate share: `g` (bbox
-    /// `fbbox`) as a `geo` geometry when it meets the mask, else `None`.
+    /// The row check conversion and the zoom estimate share: `g`, which is in
+    /// `crs`, projected (its bbox then is `fbbox`) when it meets the mask,
+    /// else `None`.
     pub(crate) fn keep<G: geo_traits::to_geo::ToGeoGeometry<f64>>(
         &self,
         g: &G,
+        crs: Crs,
         fbbox: &[f64; 4],
     ) -> Option<Geometry<f64>> {
         self.may_hit(fbbox)
             .then(|| g.try_to_geometry())
             .flatten()
+            .map(|geom| crs.geometry_to_mercator(geom))
             .filter(|geom| self.intersects(geom, fbbox))
     }
 
     /// Whether `g` (bbox `fbbox`) intersects the mask, or would one world
     /// width away, as `--bbox` matches (#643).
     pub(crate) fn intersects(&self, g: &Geometry<f64>, fbbox: &[f64; 4]) -> bool {
-        let shifts = [0.0, self.world, -self.world];
+        let shifts = [0.0, WORLD_WIDTH_M, -WORLD_WIDTH_M];
         self.query.boxes().iter().zip(shifts).any(|(b, dx)| {
             if !super::convert::bboxes_intersect(fbbox, b) {
                 return false;
@@ -518,7 +514,7 @@ mod tests {
                 (x: 0.5, y: 0.5), (x: 1.5, y: 0.5), (x: 1.5, y: 1.5), (x: 0.5, y: 1.5),
             ]],
         )]);
-        MaskIndex::new(&mask, Crs::Epsg4326)
+        MaskIndex::new(&mask)
     }
 
     fn hit(m: &MaskIndex, g: Geometry<f64>) -> bool {
@@ -583,10 +579,10 @@ mod tests {
                 }
             })
             .collect();
-        let m = MaskIndex::new(
-            &MultiPolygon::new(vec![Polygon::new(LineString::new(ring), vec![])]),
-            Crs::Epsg4326,
-        );
+        let m = MaskIndex::new(&MultiPolygon::new(vec![Polygon::new(
+            LineString::new(ring),
+            vec![],
+        )]));
         assert!(hit(
             &m,
             line_string![(x: -2.0, y: 0.0), (x: 2.0, y: 0.5)].into()
@@ -617,8 +613,9 @@ mod tests {
     #[test]
     fn a_feature_one_world_away_matches_as_bbox_does() {
         let m = l_mask();
-        assert!(hit(&m, point!(x: 363.0, y: 1.0).into()));
-        assert!(!hit(&m, point!(x: 363.0, y: 3.0).into()));
+        let x = 3.0 + WORLD_WIDTH_M;
+        assert!(hit(&m, point!(x: x, y: 1.0).into()));
+        assert!(!hit(&m, point!(x: x, y: 3.0).into()));
     }
 
     fn write(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
@@ -638,8 +635,8 @@ mod tests {
         let loaded = load(&MaskSource::Path(ok)).unwrap();
         assert_eq!(loaded.polygons.0.len(), 1);
         assert_eq!(loaded.crs, Some(Crs::Epsg4326));
-        // #670: a lon/lat mask on an EPSG:3857 input is converted.
-        let merc = loaded.into_input_crs(Crs::Epsg3857);
+        // #670: a lon/lat mask is projected.
+        let merc = loaded.into_mercator(Crs::Epsg3857);
         let (x, y) = super::super::convert::lnglat_to_webmerc(1.0, 1.0);
         assert!(merc.0[0].exterior().0.contains(&Coord { x, y }));
 
@@ -724,7 +721,7 @@ mod tests {
 
         let diagnostics = Diagnostics::silent();
         let mask =
-            load_for_input(&MaskSource::Path(path.clone()), Crs::Epsg4326, &diagnostics).unwrap();
+            load_projected(&MaskSource::Path(path.clone()), Crs::Epsg4326, &diagnostics).unwrap();
         assert_eq!(mask.0.len(), 1);
         let named = diagnostics.snapshot().iter().any(|d| {
             matches!(d, Diagnostic::CrsAssumed { input, .. }
@@ -808,6 +805,6 @@ mod tests {
                 .unwrap();
         let loaded = load(&MaskSource::Wkb(wkb)).unwrap();
         let polygons = loaded.polygons.clone();
-        assert_eq!(loaded.into_input_crs(Crs::Epsg3857), polygons);
+        assert_eq!(loaded.into_mercator(Crs::Epsg3857), polygons);
     }
 }

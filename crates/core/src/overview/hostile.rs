@@ -244,7 +244,7 @@ fn out_of_range_warning_diagnoses_a_projected_crs_only_when_the_values_are_big()
     let m3857 =
         out_of_range_warning(2, 2, Crs::Epsg3857, 30_000_000.0, &[]).expect("a warning is due");
     assert!(
-        m3857.contains("EPSG:3857 coordinate range (±20037508.34 m)")
+        m3857.contains("EPSG:3857 coordinate range (±20037508.34 m in x, ±44927335.43 m")
             && m3857.contains("metadata says EPSG:3857")
             && !m3857.contains("CRS84"),
         "a 3857 input must not be told its metadata says CRS84: {m3857}"
@@ -274,7 +274,7 @@ fn unprojectable_warning_names_the_mercator_domain_and_offers_no_reprojection() 
     assert!(msg.contains("2 of 8 feature(s) (25.0%)"), "{msg}");
     assert!(
         msg.contains(
-            "valid lon/lat but lie outside the Web Mercator tiling domain \
+            "valid coordinates but lie outside the Web Mercator tiling domain \
                       (|lat| > 85.05°); these features cannot be tiled"
         ),
         "{msg}"

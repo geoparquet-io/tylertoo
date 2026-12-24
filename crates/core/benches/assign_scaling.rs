@@ -205,8 +205,8 @@ fn mib(bytes: u64) -> f64 {
 }
 
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
-    DensityBudgetConfig, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, DensityBudgetConfig,
+    FeatureKind, FeatureTable,
 };
 
 /// Web-Mercator GSD (meters per pixel at a 256-px tile) for a zoom level.
@@ -386,21 +386,13 @@ fn main() {
                 // real call chain puts it too.
                 let assign_base = arm();
                 let ta = Instant::now();
-                let cw = assign_levels_bounded(
-                    &features,
-                    &gsds,
-                    &config,
-                    Crs::Epsg3857,
-                    grid_budget,
-                    &[],
-                );
+                let cw = assign_levels_bounded(&features, &gsds, &config, grid_budget, &[]);
                 let assign_s = ta.elapsed().as_secs_f64();
                 let assign_mem = added_since(assign_base);
 
                 let budget_base = arm();
                 let tb = Instant::now();
-                let out =
-                    apply_density_budget(&cw, &features, &gsds, &config, &density, Crs::Epsg3857);
+                let out = apply_density_budget(&cw, &features, &gsds, &config, &density);
                 let budget_s = tb.elapsed().as_secs_f64();
                 let budget_mem = added_since(budget_base);
 

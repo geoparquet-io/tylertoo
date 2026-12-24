@@ -76,7 +76,6 @@ use rayon::prelude::*;
 use super::assign::{
     sort_unstable_maybe_par, AssignConfig, AssignFeature, FeatureKind, Priority, SortDirection,
 };
-use super::level::Crs;
 
 /// Name of the merged-segment-count column written when coalescing is
 /// enabled (INT32, 1 for unmerged rows; always 1 at the canonical level).
@@ -293,7 +292,6 @@ impl Default for CoalesceParams {
 pub fn coalesce_level_lines(
     lines: &[CoalesceInput<'_>],
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'static>> {
@@ -307,9 +305,9 @@ pub fn coalesce_level_lines(
     );
     // One level only, so the chains take the exact join's runs instead of
     // borrowing them: the owned result then copies input lines only.
-    let (chains, prio) = exact.into_chains(snap_tol(gsd_m, crs, params));
+    let (chains, prio) = exact.into_chains(snap_tol(gsd_m, params));
     let count = chains.len();
-    coalesce_chains(chains, count, lines, &prio, gsd_m, crs, config, params)
+    coalesce_chains(chains, count, lines, &prio, gsd_m, config, params)
         .into_iter()
         .map(|c| CoalescedLine {
             rep: c.rep,
@@ -321,10 +319,9 @@ pub fn coalesce_level_lines(
 
 /// A level's snap tolerance: `snap_gsd_factor` GSDs, or none at a
 /// non-positive GSD.
-fn snap_tol(gsd_m: f64, crs: Crs, params: &CoalesceParams) -> f64 {
-    let gsd_units = crs.meters_to_units(gsd_m);
-    if gsd_units > 0.0 {
-        params.snap_gsd_factor * gsd_units
+fn snap_tol(gsd_m: f64, params: &CoalesceParams) -> f64 {
+    if gsd_m > 0.0 {
+        params.snap_gsd_factor * gsd_m
     } else {
         0.0
     }
@@ -340,7 +337,6 @@ fn snap_tol(gsd_m: f64, crs: Crs, params: &CoalesceParams) -> f64 {
 pub fn coalesce_level_lines_with<'e>(
     exact: &'e ExactChains<'_>,
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'e>> {
@@ -357,14 +353,13 @@ pub fn coalesce_level_lines_with<'e>(
         return Vec::new();
     }
     // --- 1+2. Build chains (grouped endpoint joins + junction continuation).
-    let (count, chains) = exact.chains(snap_tol(gsd_m, crs, params));
+    let (count, chains) = exact.chains(snap_tol(gsd_m, params));
     coalesce_chains(
         chains,
         count,
         &exact.lines,
         &exact.prio,
         gsd_m,
-        crs,
         config,
         params,
     )
@@ -372,27 +367,21 @@ pub fn coalesce_level_lines_with<'e>(
 
 /// Steps 3-4 of a level over its `count` chains: merge, gate, thin, budget.
 /// `prio` holds each line's cell-winner priority (Q1), parallel to `lines`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the level's chains, their count, and the level's inputs"
-)]
 fn coalesce_chains<'g>(
     chains: impl IntoIterator<Item = RawChain<'g>>,
     count: usize,
     lines: &[CoalesceInput<'_>],
     prio: &[Priority],
     gsd_m: f64,
-    crs: Crs,
     config: &AssignConfig,
     params: &CoalesceParams,
 ) -> Vec<CoalescedLine<'g>> {
     let budget = params.budget;
-    let gsd_units = crs.meters_to_units(gsd_m);
 
     // --- 3. Merge geometry + inherit the best member's attributes, and
     // --- 4a. gate on the CHAIN's bbox diagonal, one chain at a time: no
     // per-level `Vec` of chains or of merged lines between the steps (#851).
-    let gate = config.line_visibility * gsd_units;
+    let gate = config.line_visibility * gsd_m;
     let gate_sq = gate * gate;
     let mut gated: Vec<(CoalescedLine, AssignFeature)> = Vec::with_capacity(count);
     for chain in chains {
@@ -428,7 +417,7 @@ fn coalesce_chains<'g>(
     }
 
     // --- 4b. Cell-winner thinning among the surviving chains. ----------------
-    let cell_size = gsd_units * config.line_thinning;
+    let cell_size = gsd_m * config.line_thinning;
     let mut survivors = gated;
     if cell_size > 0.0 && !cell_size.is_nan() {
         let gated = &survivors;
@@ -482,7 +471,6 @@ fn coalesce_chains<'g>(
                 &feats,
                 config.sort_direction,
                 gsd_m,
-                crs,
                 gamma,
             );
             chosen.sort_unstable();
@@ -1474,7 +1462,6 @@ mod tests {
         coalesce_level_lines(
             lines,
             gsd_m,
-            Crs::Epsg3857,
             &cfg(),
             &CoalesceParams {
                 junction_angle_deg: 0.0, // strict degree-2 (junction tests are explicit)
@@ -1613,13 +1600,7 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]);
         let c = ls(&[(100.0, 0.0), (100.0, 100.0)]);
         let lines = [input(0, &a), input(1, &b), input(2, &c)];
-        let out = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(
             out.len(),
             2,
@@ -1640,13 +1621,7 @@ mod tests {
         let n = ls(&[(100.0, 0.0), (100.0, 100.0)]);
         let s = ls(&[(100.0, -300.0), (100.0, 0.0)]);
         let lines = [input(0, &e), input(1, &w), input(2, &n), input(3, &s)];
-        let out = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(out.len(), 2, "both through-streets continue: {out:?}");
         assert!(out.iter().all(|l| l.count == 2));
     }
@@ -1659,22 +1634,10 @@ mod tests {
         let branch = ls(&[(100.0, 0.0), (100.0, 100.0)]); // 90° off
         let lines = [input(0, &a), input(1, &bent), input(2, &branch)];
         // 30° threshold: nothing continues (45° and 90° both exceed it).
-        let strict = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let strict = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         assert_eq!(strict.len(), 3, "45° bend exceeds 30°: {strict:?}");
         // 60° threshold: the 45° pair merges; the 90° branch still doesn't.
-        let loose = coalesce_level_lines(
-            &lines,
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 60.0, None),
-        );
+        let loose = coalesce_level_lines(&lines, TINY_GSD, &cfg(), &params(1.0, 60.0, None));
         assert_eq!(loose.len(), 2, "45° bend within 60°: {loose:?}");
         assert_eq!(loose.iter().map(|l| l.count).max(), Some(2));
     }
@@ -1691,13 +1654,7 @@ mod tests {
         ia.group = 1;
         ib.group = 2;
         ic.group = 1;
-        let out = coalesce_level_lines(
-            &[ia, ib, ic],
-            TINY_GSD,
-            Crs::Epsg3857,
-            &cfg(),
-            &params(1.0, 30.0, None),
-        );
+        let out = coalesce_level_lines(&[ia, ib, ic], TINY_GSD, &cfg(), &params(1.0, 30.0, None));
         // Within group 1 the node is degree 2 (a + c) — but they meet at
         // 90°... degree-2 joins are unconditional, so a + c chain; b stays.
         assert_eq!(out.len(), 2, "no cross-group merge: {out:?}");
@@ -1726,7 +1683,7 @@ mod tests {
         let b = ls(&[(100.0, 0.0), (200.0, 0.0)]); // exact match
         let c = ls(&[(200.0000001, 0.0), (300.0, 0.0)]); // near, not exact
         let lines = [input(0, &a), input(1, &b), input(2, &c)];
-        let out = coalesce_level_lines(&lines, 1.0, Crs::Epsg3857, &cfg(), &params(0.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1.0, &cfg(), &params(0.0, 0.0, None));
         assert_eq!(out.len(), 2);
         assert_eq!(out.iter().map(|l| l.count).max(), Some(2));
     }
@@ -1852,8 +1809,7 @@ mod tests {
             line_visibility: 0.5, // gate 500 m < 900 m diag
             ..AssignConfig::default()
         };
-        let out =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(out.len(), 1, "one chain per thinning cell: {out:?}");
     }
 
@@ -1867,8 +1823,7 @@ mod tests {
             line_visibility: 0.1,
             ..AssignConfig::default()
         };
-        let out =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let out = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].rep, 0, "longer chain out-ranks in its cell");
     }
@@ -1901,16 +1856,9 @@ mod tests {
             line_visibility: 0.1,
             ..AssignConfig::default()
         };
-        let all =
-            coalesce_level_lines(&lines, 1000.0, Crs::Epsg3857, &cfg, &params(1.0, 0.0, None));
+        let all = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, None));
         assert_eq!(all.len(), 3, "no budget keeps all: {all:?}");
-        let cut = coalesce_level_lines(
-            &lines,
-            1000.0,
-            Crs::Epsg3857,
-            &cfg,
-            &params(1.0, 0.0, Some((2, 1.0))),
-        );
+        let cut = coalesce_level_lines(&lines, 1000.0, &cfg, &params(1.0, 0.0, Some((2, 1.0))));
         assert_eq!(cut.len(), 2, "budget of 2 binds: {cut:?}");
         let reps: Vec<usize> = cut.iter().map(|c| c.rep).collect();
         assert_eq!(reps, vec![0, 1], "lowest-priority (shortest) chain drops");
@@ -2145,10 +2093,11 @@ mod golden_digest {
             None
         };
         let gsd = [0.0, 1e-6, 0.5, 5.0, 100.0, 5000.0][r.below(6) as usize];
-        let crs = if mode == 1 || r.below(2) == 0 {
-            Crs::Epsg4326
+        // Tiny grids too: the digests were recorded with degree-sized ones.
+        let gsd = if mode == 1 || r.below(2) == 0 {
+            gsd / 111_320.0
         } else {
-            Crs::Epsg3857
+            gsd
         };
         let mut cfg = AssignConfig::default();
         if r.below(3) == 0 {
@@ -2162,7 +2111,7 @@ mod golden_digest {
             junction_angle_deg: junction,
             budget,
         };
-        let out = coalesce_level_lines(&lines, gsd, crs, &cfg, &params);
+        let out = coalesce_level_lines(&lines, gsd, &cfg, &params);
         let merged = out.iter().filter(|c| c.count > 1).count();
         (out, merged)
     }
@@ -2202,9 +2151,11 @@ mod golden_digest {
         // #850 re-pinned both: the chain budget's cells are laid in Web
         // Mercator and shared out in Z-order with a running total, and a
         // tile it would empty keeps one chain, so it keeps other chains.
-        assert_eq!(merged, 9573, "the generator must keep exercising joins");
+        // #870 re-pinned both again: the tiny-grid cases were lon/lat degrees,
+        // whose budget cells were projected first; lines come in meters now.
+        assert_eq!(merged, 9689, "the generator must keep exercising joins");
         assert_eq!(
-            h, 0xa62e_9311_bc67_5b01,
+            h, 0xe1aa_8310_fd8a_3d0c,
             "chain builder output changed against the pre-#570 golden digest"
         );
     }
@@ -2517,14 +2468,8 @@ mod chain_stage_cost_tests {
         let (peak, chains) = pool.install(|| {
             let profiler = dhat::Profiler::builder().testing().build();
             let base = dhat::HeapStats::get().curr_bytes;
-            let chains = coalesce_level_lines_with(
-                &exact,
-                gsd_m,
-                Crs::Epsg3857,
-                &AssignConfig::default(),
-                &params,
-            )
-            .len();
+            let chains =
+                coalesce_level_lines_with(&exact, gsd_m, &AssignConfig::default(), &params).len();
             let peak = dhat::HeapStats::get().max_bytes - base;
             drop(profiler);
             (peak, chains)

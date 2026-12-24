@@ -30,7 +30,7 @@ use tylertoo_core::internal::overview::coalesce::{
     coalesce_level_lines, CoalesceInput, CoalesceParams,
 };
 use tylertoo_core::internal::overview::simplify::{
-    simplify_cascade, simplify_for_level, CascadeStep, Crs, Simplified, SimplifyOptions,
+    simplify_cascade, simplify_for_level, CascadeStep, Simplified, SimplifyOptions,
 };
 
 fn sizes(default: &[usize]) -> Vec<usize> {
@@ -79,15 +79,7 @@ fn bench_junctions(c: &mut Criterion) {
                 })
                 .collect();
             group.bench_with_input(BenchmarkId::new(label, n), &lines, |b, lines| {
-                b.iter(|| {
-                    black_box(coalesce_level_lines(
-                        black_box(lines),
-                        1.,
-                        Crs::Epsg3857,
-                        &config,
-                        &params,
-                    ))
-                });
+                b.iter(|| black_box(coalesce_level_lines(black_box(lines), 1., &config, &params)));
             });
         }
     }
@@ -120,15 +112,7 @@ fn bench_rdp(c: &mut Criterion) {
         let geom = sawtooth_ring(n);
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &geom, |b, geom| {
-            b.iter(|| {
-                black_box(simplify_for_level(
-                    black_box(geom),
-                    1.,
-                    Crs::Epsg3857,
-                    &opts,
-                    &diagnostics,
-                ))
-            });
+            b.iter(|| black_box(simplify_for_level(black_box(geom), 1., &opts, &diagnostics)));
         });
     }
     group.finish();
@@ -176,13 +160,7 @@ fn bench_identity(c: &mut Criterion) {
     for source in &geoms {
         let mut current = source.clone();
         for step in &steps {
-            match simplify_for_level(
-                &current,
-                step.gsd_meters,
-                Crs::Epsg4326,
-                &opts,
-                &diagnostics,
-            ) {
+            match simplify_for_level(&current, step.gsd_meters, &opts, &diagnostics) {
                 Simplified::Keep(next) => {
                     if current == next {
                         equal.push((current.clone(), next.clone()));
@@ -220,7 +198,6 @@ fn bench_identity(c: &mut Criterion) {
                 black_box(simplify_cascade(
                     black_box(source),
                     &steps,
-                    Crs::Epsg4326,
                     &opts,
                     &diagnostics,
                 ));

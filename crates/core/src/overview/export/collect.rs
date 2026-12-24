@@ -162,51 +162,45 @@ pub(super) fn collect_into(
 ) -> Result<u64, ExportError> {
     debug_assert!(!wave.is_empty(), "wave must be non-empty");
 
-    // Row-group pruning is only valid when the file's coordinates (and thus its
-    // row-group bbox statistics) are lon/lat. For 3857 files the stats are in
-    // meters; skip pruning (correct, just unpruned). Prune to the *union* of the
+    // Row groups are pruned in the file's own units. Prune to the *union* of the
     // wave's partition regions (each side of the prime meridian on its own,
     // see [`PruneRegion`]), and of that union shifted ±360°: the export
     // draws a feature stored one world width away at its wrapped position
     // (#342, `wrap_shifts`), so its row group's stats sit there, not over the
     // wave's tiles.
-    let bboxes = match ctx.crs {
-        Crs::Epsg4326 => {
-            let mut region = wave[0].bbox;
-            for p in &wave[1..] {
-                region.expand(&p.bbox);
-            }
-            // #803: with variable depth the wave's tiles can be few and far
-            // apart (the rest stopped), so prune to each tile, not their union.
-            let regions: Vec<PruneRegion> = match ctx.tiles {
-                Some(tiles) => {
-                    let margin = 360.0 / 2f64.powi(i32::from(ctx.zoom));
-                    tiles
-                        .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
-                        .map(|(&key, _)| {
-                            let (x, y) = key_to_xy(key, ctx.zoom);
-                            let mut r = PruneRegion::of(TileCoord::new(x, y, ctx.zoom).bounds());
-                            r.grow(margin);
-                            r
-                        })
-                        .collect()
-                }
-                None => vec![region],
-            };
-            Some(
-                regions
-                    .iter()
-                    .flat_map(PruneRegion::rects)
-                    .flat_map(|b| {
-                        [0.0, -360.0, 360.0].map(|shift| {
-                            [b.lng_min + shift, b.lat_min, b.lng_max + shift, b.lat_max]
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
+    let mut region = wave[0].bbox;
+    for p in &wave[1..] {
+        region.expand(&p.bbox);
+    }
+    // #803: with variable depth the wave's tiles can be few and far
+    // apart (the rest stopped), so prune to each tile, not their union.
+    let regions: Vec<PruneRegion> = match ctx.tiles {
+        Some(tiles) => {
+            let margin = 360.0 / 2f64.powi(i32::from(ctx.zoom));
+            tiles
+                .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
+                .map(|(&key, _)| {
+                    let (x, y) = key_to_xy(key, ctx.zoom);
+                    let mut r = PruneRegion::of(TileCoord::new(x, y, ctx.zoom).bounds());
+                    r.grow(margin);
+                    r
+                })
+                .collect()
         }
-        Crs::Epsg3857 => None,
+        None => vec![region],
     };
+    let bboxes: Vec<[f64; 4]> = regions
+        .iter()
+        .flat_map(PruneRegion::rects)
+        .flat_map(|b| {
+            [0.0, -360.0, 360.0]
+                .map(|shift| [b.lng_min + shift, b.lat_min, b.lng_max + shift, b.lat_max])
+        })
+        .map(|b| match ctx.crs {
+            Crs::Epsg4326 => b,
+            Crs::Epsg3857 => Crs::Epsg4326.bbox_to_mercator(b),
+        })
+        .collect();
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
     // `clip_group` and `finish_group` charge their own `decode`/`clip`.
@@ -223,7 +217,7 @@ pub(super) fn collect_into(
     // where each one starts and which band it belongs to.
     let selected = ctx
         .reader
-        .selected_row_groups_any(ctx.level_idx, bboxes.as_deref())?;
+        .selected_row_groups_any(ctx.level_idx, Some(&bboxes))?;
     let mut rows = WaveRows {
         read: 0,
         gaps: RowGapCursor::new(ctx.reader.row_group_bands(&selected))
@@ -985,7 +979,10 @@ pub(super) fn finest_zoom_geometry<'g>(
         return std::borrow::Cow::Borrowed(geom);
     };
     // Export geometry is lon/lat whatever the file's CRS (`decode_geometry_chunk`).
-    let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg4326, factor);
+    let tol = level_tolerance(
+        super::super::level::gsd(zoom) / super::super::level::METERS_PER_DEGREE,
+        factor,
+    );
     // Part by part and ring by ring, so nothing but vertices goes: a part or
     // ring under the tolerance keeps its own geometry, as a whole feature
     // does, since at the finest level it can still span tile units.
