@@ -39,6 +39,8 @@ pub mod level;
 pub(crate) mod levels;
 pub mod mask;
 mod memory;
+#[cfg(test)]
+mod once_shard_tests;
 mod pass2;
 #[cfg(test)]
 mod pass2_tests;
