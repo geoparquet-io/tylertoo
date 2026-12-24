@@ -159,8 +159,9 @@ impl std::str::FromStr for Mode {
 /// written (levels are written coarse→fine). This profile decides how much
 /// memory every phase may hold: how that per-level output is buffered, and how
 /// wide the read-ahead, the compute window and the writer's encodes run
-/// (`MemoryBudget::fit`, #788). It changes **speed and peak memory only**;
-/// output bytes are identical across all profiles and thread counts.
+/// (`MemoryBudget::fit`, #788). It changes only speed and peak memory, except
+/// for large line inputs with default coalescing limits. Output bytes are
+/// identical across thread counts.
 ///
 /// `bounded` keeps main's footprint *for the same allocator*. The CLI and
 /// Python extension also disable mimalloc's purge delay under `bounded`
@@ -224,6 +225,10 @@ impl std::str::FromStr for MemoryProfile {
         }
     }
 }
+
+/// The line-thinning factor a footer leaves out (§3.5): the default when
+/// [`Generalization::line_thinning`] was added, not today's.
+pub(crate) const UNRECORDED_LINE_THINNING: f64 = 1.0;
 
 /// OPTIONAL, informative per-level generalization provenance (§3.5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,9 +305,8 @@ pub struct Generalization {
     pub density_drop: Option<DensityProvenance>,
     /// OPTIONAL line-thinning provenance (§3.5, additive; informative;
     /// #803): the `--line-thinning` grid cell, as a multiple of the level
-    /// GSD, when it was not the default. Absent on a default run, so its
-    /// footer is byte-identical to before this field existed, and on files
-    /// written before it; readers MUST tolerate its absence.
+    /// GSD, when it was not 1. Absent on files
+    /// written before this field; readers MUST tolerate its absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_thinning: Option<f64>,
     /// OPTIONAL point-clustering provenance (§3.5, additive; spec §12 draft).

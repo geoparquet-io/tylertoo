@@ -640,6 +640,8 @@ fn run_plan_only(
 
 const MADAGASCAR: (&str, u8) = ("fieldmaps-madagascar-adm4.parquet", 8);
 const ROADS: (&str, u8) = ("road-detections.parquet", 12);
+// Both arms pin the line gate: at #964's default of 12, too few roads pass it
+// for the budget to bind.
 const DEFAULT_ARM: (&str, &[&str]) = (
     "default",
     &[
@@ -649,6 +651,8 @@ const DEFAULT_ARM: (&str, &[&str]) = (
         "1",
         "--drop-rate",
         "1.65",
+        "--line-visibility",
+        "2",
     ],
 );
 const BOUND_ARM: (&str, &[&str]) = (
@@ -660,6 +664,8 @@ const BOUND_ARM: (&str, &[&str]) = (
         "1",
         "--drop-rate",
         "6",
+        "--line-visibility",
+        "2",
     ],
 );
 
@@ -726,7 +732,13 @@ fn density_budget_binds_in_both_plan_arms() {
             &unbudgeted,
             1,
             max_zoom,
-            &["--no-density-drop", "--polygon-thinning", "1"],
+            &[
+                "--no-density-drop",
+                "--polygon-thinning",
+                "1",
+                "--line-visibility",
+                "2",
+            ],
         ));
 
         for ((arm, _), counts) in [DEFAULT_ARM, BOUND_ARM].iter().zip(&arm_counts) {

@@ -349,3 +349,21 @@ fn auto_spilling_up_front_keeps_its_encodes_and_spills_raw() {
          bounded's {bounded_encode} B"
     );
 }
+
+/// #938: pass 2 priced its window at a full read batch however few rows the
+/// input has. These 3 rows of ~1.5 MB each cost 3.2 GB a batch of 256, which
+/// left the sinks nothing and spilled them all, with a warning.
+#[test]
+fn an_input_smaller_than_a_read_batch_keeps_its_sinks_in_ram() {
+    let Some(input) = fixture::realdata("fieldmaps-boundaries.parquet") else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (auto_bytes, auto) = run_overview(dir.path(), &input, "auto", Some("2000000000"));
+    let sink = &auto["pass2"]["sink"];
+    assert!(sink["sampled_rows"].as_u64() > Some(0), "{auto}");
+    assert!(sink["budget_bytes"].as_u64() > Some(0), "{auto}");
+    assert_eq!(sink["downgraded_to_spill"], false, "{auto}");
+    let (bounded_bytes, _) = run_overview(dir.path(), &input, "bounded", None);
+    assert!(auto_bytes == bounded_bytes, "RAM sinks changed the output");
+}

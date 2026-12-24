@@ -66,7 +66,7 @@ fn convert_at(factor: f64, gsd_base: f64) {
         })
         .with_simplify(
             SimplifyOptions::default()
-                .with_factor(factor)
+                .with_factor(Some(factor))
                 .with_collapse(CollapseMode::Square),
         )
         .with_gsd_base(gsd_base);

@@ -27,11 +27,7 @@ pub const TIPPECANOE_VERSION: &str = "v2.82.0";
 /// `4f2621186acfec33b63ddf636f665623c0fef2dd`. The generator checks that
 /// these keys equal the defaults changed by [`Preset`].
 pub const TIPPECANOE_SOURCES: &[(&str, &str, &str)] = &[
-    (
-        "drop_gamma",
-        "--drop-gamma",
-        "main.cpp:3192 (gamma disabled; uniform thinning here)",
-    ),
+    ("drop_rate", "--drop-rate", "main.cpp:3191"),
     (
         "simplify_factor",
         "--simplify-factor",
@@ -69,10 +65,9 @@ impl Preset {
     #[must_use]
     pub fn convert(preset: Option<Self>, mut base: ConvertOptions) -> ConvertOptions {
         if preset == Some(Self::Tippecanoe) {
-            // Unchanged by the preset; tippecanoe agrees (main.cpp:3191).
             base.density.drop_rate = 2.5;
             base.density.gamma = 1.0;
-            base.simplify.factor = 0.25;
+            base.simplify.factor = Some(0.25);
         }
         base
     }
@@ -112,7 +107,7 @@ mod tests {
     type PresetFields = (
         f64,
         f64,
-        f64,
+        Option<f64>,
         u32,
         Option<usize>,
         Option<usize>,
@@ -143,7 +138,7 @@ mod tests {
             (
                 2.5,
                 1.0,
-                0.25,
+                Some(0.25),
                 5,
                 Some(500_000),
                 None,
@@ -152,10 +147,11 @@ mod tests {
                 ValveScope::Zoom,
             )
         );
-        let mut expected = tiles(json!({}));
+        // The preset's max zoom is fixed, as tippecanoe's is.
+        let mut expected = tiles(json!({"max_zoom": 14}));
         expected.convert.density.drop_rate = 2.5;
         expected.convert.density.gamma = 1.0;
-        expected.convert.simplify.factor = 0.25;
+        expected.convert.simplify.factor = Some(0.25);
         expected.export.tile_buffer = 5;
         expected.export.compressed_tile_size_limit = Some(500_000);
         expected.export.tile_size_limit = None;
@@ -199,7 +195,7 @@ mod tests {
             match key {
                 "drop_rate" => expected.0 = 3.0,
                 "drop_gamma" => expected.1 = 2.0,
-                "simplify_factor" => expected.2 = 0.5,
+                "simplify_factor" => expected.2 = Some(0.5),
                 "tile_buffer" => expected.3 = 12,
                 "max_compressed_tile_size" => expected.4 = Some(1_000_000),
                 "tile_size_limit" => expected.5 = Some(4_000_000),

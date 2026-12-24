@@ -313,11 +313,21 @@ fn every_level_equals_the_per_level_engines() {
     };
     let mut no_cascade = base.clone();
     no_cascade.simplify.cascade = false;
+    // As `--max-zoom auto` plans when vertex spacing deepens its choice.
+    let deepened = ConvertOptions {
+        thinning_base_zoom: Some(4),
+        ..base.clone()
+    };
+    let mut deepened_no_cascade = deepened.clone();
+    deepened_no_cascade.simplify.cascade = false;
     let mut drop = base.clone();
     drop.simplify.collapse = CollapseMode::Drop;
     let cases = [
         ("default", base.clone()),
         ("no cascade", no_cascade),
+        ("clusters past a thinning base", clustered(deepened.clone())),
+        ("thinning base", deepened),
+        ("thinning base, no cascade", deepened_no_cascade),
         ("drop", drop),
         ("clusters", clustered(base.clone())),
         (
@@ -793,6 +803,7 @@ proptest! {
             Just(CollapseMode::Square),
         ],
         ceiling in proptest::option::of(0u8..8),
+        thinning_base in proptest::option::of(0u8..8),
         (read_batch_size, max_row_group_size) in (1usize..70, 1usize..40),
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -805,6 +816,7 @@ proptest! {
             max_row_group_size,
             full_column_stats: full,
             zoom_ceiling: ceiling.map(|c| c.clamp(min_zoom, max_zoom)),
+            thinning_base_zoom: thinning_base.map(|z| z.clamp(min_zoom, max_zoom)),
             ..zooms(min_zoom, max_zoom)
         };
         options.simplify.cascade = cascade;

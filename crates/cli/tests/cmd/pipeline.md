@@ -21,14 +21,14 @@ The same conversion in two steps: build the overview file, check it, export it.
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
 ✓ Overview overture-names.parquet → ov.parquet  (Duplicating mode)
-  20 input features → 43 rows across 7 levels in [..]s
+  20 input features → 58 rows across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           1  [..]
-    1      19567.88           1           1  [..]
-    2       9783.94           3           3  [..]
-    3       4891.97           4           4  [..]
-    4       2445.98           5           5  [..]
-    5       1222.99           9           9  [..]
+    1      19567.88           3           3  [..]
+    2       9783.94           4           4  [..]
+    3       4891.97           5           5  [..]
+    4       2445.98           9           9  [..]
+    5       1222.99          16          16  [..]
     6        611.50          20          20  [..]
 
 ```
@@ -50,14 +50,14 @@ $ tylertoo export-pmtiles ov.parquet out.pmtiles
 Exporting ov.parquet → out.pmtiles
   mode=duplicating zooms z0..z6
   z0  (level 0):       1 tiles,         1 features
-  z1  (level 1):       1 tiles,         1 features
-  z2  (level 2):       1 tiles,         3 features
-  z3  (level 3):       1 tiles,         4 features
-  z4  (level 4):       1 tiles,         5 features
-  z5  (level 5):       1 tiles,         9 features
+  z1  (level 1):       1 tiles,         3 features
+  z2  (level 2):       1 tiles,         4 features
+  z3  (level 3):       1 tiles,         5 features
+  z4  (level 4):       1 tiles,         9 features
+  z5  (level 5):       1 tiles,        16 features
   z6  (level 6):       1 tiles,        20 features
 
-✓ 7 tiles, 43 features, 0 oversized tiles in [..]s
+✓ 7 tiles, 58 features, 0 oversized tiles in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -66,22 +66,22 @@ Exporting ov.parquet → out.pmtiles
 $ tylertoo stats out.pmtiles
 z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
-1      1    155   155  155  155  155
-2      1    214   214  214  214  214
-3      1    235   235  235  235  235
-4      1    258   258  258  258  258
-5      1    345   345  345  345  345
+1      1    214   214  214  214  214
+2      1    235   235  235  235  235
+3      1    258   258  258  258  258
+4      1    345   345  345  345  345
+5      1    485   485  485  485  485
 6      1    552   552  552  552  552
 
 Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    345
-4   2   6    258
-3   1   3    235
-2   0   1    214
+5   5  12    485
+4   2   6    345
+3   1   3    258
+2   0   1    235
+1   0   0    214
 0   0   0    155
-1   0   0    155
 
 ```
 
@@ -122,21 +122,21 @@ $ tylertoo -q merge quiet.pmtiles out.pmtiles
 $ tylertoo stats -q quiet.pmtiles
 z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
-1      1    155   155  155  155  155
-2      1    214   214  214  214  214
-3      1    235   235  235  235  235
-4      1    258   258  258  258  258
-5      1    345   345  345  345  345
+1      1    214   214  214  214  214
+2      1    235   235  235  235  235
+3      1    258   258  258  258  258
+4      1    345   345  345  345  345
+5      1    485   485  485  485  485
 6      1    552   552  552  552  552
 
 Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    345
-4   2   6    258
-3   1   3    235
-2   0   1    214
+5   5  12    485
+4   2   6    345
+3   1   3    258
+2   0   1    235
+1   0   0    214
 0   0   0    155
-1   0   0    155
 
 ```

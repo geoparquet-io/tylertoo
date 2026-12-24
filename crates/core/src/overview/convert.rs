@@ -52,9 +52,9 @@ use super::cluster::{
     ClusterTables, POINT_COUNT_COLUMN,
 };
 use super::coalesce::{
-    coalesce_level_lines_with, CoalesceParams, ExactChains, COALESCED_COUNT_COLUMN,
-    COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS, DEFAULT_JUNCTION_ANGLE_DEG,
-    DEFAULT_SNAP_GSD_FACTOR,
+    coalesce_level_lines_with, CoalesceParams, ExactChains, BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+    COALESCED_COUNT_COLUMN, COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+    DEFAULT_JUNCTION_ANGLE_DEG, DEFAULT_SNAP_GSD_FACTOR,
 };
 use super::ladder::{
     build_ladder, dense_rank_span, entry_levels, EntryZoomKind, EntryZoomLadder, EntryZoomSpec,
@@ -533,6 +533,20 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip = false))]
     pub auto_max_zoom: bool,
+    /// The caller named no max zoom, so `auto` gives way where it does not
+    /// serve (#964): `TilesOptions::settle_max_zoom`, the only reader.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) max_zoom_unset: bool,
+    /// The zoom thinning counts from when it is coarser than the plan's
+    /// `max_zoom`: the assignment, the density budget and coalescing treat it
+    /// as their finest level. From it down, every level keeps every feature as
+    /// its own row and only loses vertices (tippecanoe's base zoom). `None`:
+    /// count from `max_zoom`.
+    /// Only the `auto_max_zoom` resolution sets it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) thinning_base_zoom: Option<u8>,
     /// Thinning / visibility / sort configuration for level assignment.
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
@@ -659,8 +673,8 @@ pub struct ConvertOptions {
     pub read_batch_size: usize,
     /// Memory/throughput profile for the streaming pass-2 engine (#213/#212).
     /// Default [`MemoryProfile::Auto`], resolved per mode + estimated output
-    /// size at convert entry. Changes speed and peak memory only — output is
-    /// byte-identical across profiles.
+    /// size at convert entry. Changes only speed and peak memory, except for
+    /// large line inputs with default coalescing limits.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
         long,
@@ -769,9 +783,8 @@ pub struct ConvertOptions {
     )]
     #[cfg_attr(feature = "cli", arg(help = format!("Count a string column's values per cluster in `COL:value` columns (up to {max_categories} values plus `other`, requires `--cluster`)", max_categories = super::cluster::MAX_CLUSTER_CATEGORIES), long_help = None))]
     pub cluster_categories: Option<String>,
-    /// Enable line network coalescing (plan Q3). **Default `true`** (like
-    /// `line_thinning = 1.0` and the clustering point grid, chosen by
-    /// maintainer render review: defaults should look right). At each
+    /// Enable line network coalescing (plan Q3). **Default `true`**, chosen
+    /// by maintainer render review. At each
     /// non-canonical duplicating level, touching same-class line segments
     /// are chained into single "stroke" LineStrings BEFORE the visibility
     /// gate and thinning run (see [`super::coalesce`]), so fragmented
@@ -789,7 +802,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique", long_help = None))]
     pub coalesce_lines: bool,
     /// Endpoint snap tolerance for coalescing, in GSD multiples (default
-    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 1.0): after exact-endpoint chaining,
+    /// [`DEFAULT_SNAP_GSD_FACTOR`] = 0.0): after exact-endpoint chaining,
     /// chain ends within `factor × gsd` of each other are joined. `<= 0`
     /// disables the snap pass (exact coordinate matching only).
     #[cfg_attr(feature = "cli", arg(
@@ -800,32 +813,31 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = "Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly", long_help = None))]
     pub coalesce_snap: f64,
-    /// Per-level candidate ceiling for coalescing (default
-    /// [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]): chaining holds the level's
-    /// candidate line geometries in memory at once, so inputs over this
-    /// ceiling skip coalescing (with a log) instead of breaking the
-    /// streaming pipeline's memory bound.
+    /// Optional per-level candidate limit for line coalescing.
     ///
-    /// Two limbs, since a row count does not bound memory (#449): the
-    /// candidate line count, and the geometry those lines retain — this
-    /// value × 512 B of modelled per-line footprint, i.e. 1.024 GB (≈977
-    /// MiB modelled, ≈1.2 GiB resident) at the default ceiling. The byte
-    /// limb binds first on lines averaging more than ~28 vertices (unsplit
-    /// OSM ways, rivers, boundaries, contours); raise this value to coalesce
-    /// such inputs anyway, at a proportional memory cost. Exceeding either skips coalescing. Both are pure
-    /// functions of the input, so the verdict is identical across engines,
-    /// machines and read-batch sizes.
-    #[cfg_attr(feature = "cli", arg(
-        long,
-        value_name = "ROWS",
-        default_value_t = ConvertOptions::default().coalesce_max_level_rows,
-        help_heading = "Line coalescing"
-    ))]
-    #[cfg_attr(feature = "cli", arg(help = "Skip coalescing above this candidate-line count to bound memory. Long lines reach a corresponding geometry-size limit first", long_help = None))]
-    pub coalesce_max_level_rows: usize,
+    /// Unset by default: join up to [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]
+    /// (10,000,000) candidate lines or 5.12 GB of modelled line geometry,
+    /// whichever comes first. The byte limit uses 512 bytes per line, so
+    /// long lines can reach it before the count limit.
+    /// Above 2,000,000 lines or 1.024 GB of modelled geometry, the join must
+    /// also fit the run's memory allowance: 60% of detected memory or
+    /// `--memory-limit`. Otherwise, skip joining and warn with
+    /// `--coalesce-max-level-rows` as the remedy. `--profile bounded` stops
+    /// at 2,000,000 lines; `--profile speed` skips the memory check.
+    ///
+    /// With no value set, results can depend on the machine's free memory.
+    /// Pass 1 decides once; a saved `--plan` carries that decision for shards
+    /// and replays. A value set by the user is the only limit, regardless of
+    /// memory: it sets both the line count and the modelled geometry limit
+    /// at that count times 512 bytes.
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, value_name = "ROWS", help_heading = "Line coalescing")
+    )]
+    #[cfg_attr(feature = "cli", arg(help = "Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check", long_help = None))]
+    pub coalesce_max_level_rows: Option<usize>,
     /// Junction continuation threshold for coalescing, in degrees (default
-    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `0` = OFF, per maintainer render
-    /// review — strict degree-2 chaining looks better on road networks).
+    /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `60`, per maintainer render review).
     /// When `> 0`: at junction nodes (degree >= 3), compatible incident
     /// lines that continue each other within this deviation from straight
     /// merge best-pair-first, so arterials chain THROUGH same-class
@@ -1116,7 +1128,7 @@ with_setters!(ConvertOptions {
     with_cluster_categories => cluster_categories: Option<String>,
     with_coalesce_lines => coalesce_lines: bool,
     with_coalesce_snap => coalesce_snap: f64,
-    with_coalesce_max_level_rows => coalesce_max_level_rows: usize,
+    with_coalesce_max_level_rows => coalesce_max_level_rows: Option<usize>,
     with_coalesce_junction_angle => coalesce_junction_angle: f64,
     with_bbox => bbox: Option<[f64; 4]>,
     with_mask => mask: Option<super::mask::MaskSource>,
@@ -1133,6 +1145,8 @@ with_setters!(ConvertOptions {
 } internal {
     overview_codec,
     shard_buffer_margin_only,
+    max_zoom_unset,
+    thinning_base_zoom,
 });
 
 /// Default rows per read batch for the streaming pipeline (H3).
@@ -1464,7 +1478,7 @@ impl ConvertOptions {
             ("polygon-thinning", self.assign.polygon_thinning),
             ("line-visibility", self.assign.line_visibility),
             ("polygon-visibility", self.assign.polygon_visibility),
-            ("simplify-factor", self.simplify.factor),
+            ("simplify-factor", self.simplify.factor.unwrap_or_default()),
             ("drop-rate", self.density.drop_rate),
             ("drop-gamma", self.density.gamma),
             ("coalesce-snap", self.coalesce_snap),
@@ -1521,10 +1535,26 @@ impl ConvertOptions {
         self.assign.polygon_thinning = 0.0;
         self.assign.line_visibility = 0.0;
         self.assign.polygon_visibility = 0.0;
-        self.simplify.factor = 0.0;
+        self.simplify.factor = Some(0.0);
         self.density.enabled = false;
         self.coalesce_lines = false;
         self
+    }
+
+    /// [`Self::coalesce_max_level_rows`], or its default for the profile.
+    pub(super) fn coalesce_ceiling(&self) -> usize {
+        self.coalesce_max_level_rows.unwrap_or(match self.profile {
+            MemoryProfile::Bounded => BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+            MemoryProfile::Auto | MemoryProfile::Speed => DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+        })
+    }
+
+    /// The level thinning counts from: [`Self::thinning_base_zoom`]'s, or
+    /// the finest. The levels past it keep every feature.
+    pub(super) fn thinning_level(&self, level_specs: &[(f64, Option<u8>)]) -> usize {
+        self.thinning_base_zoom
+            .and_then(|base| level_specs.iter().position(|&(_, z)| z == Some(base)))
+            .unwrap_or(level_specs.len().saturating_sub(1))
     }
 
     /// Set every generalization knob from the caller's explicit values,
@@ -1606,7 +1636,11 @@ impl ConvertOptions {
             overrides.polygon_visibility,
             defaults.assign.polygon_visibility,
         );
-        self.simplify.factor = tuned(overrides.simplify_factor, defaults.simplify.factor);
+        self.simplify.factor = overrides.simplify_factor.or(if verbatim {
+            Some(0.0)
+        } else {
+            defaults.simplify.factor
+        });
         self.density.enabled = overrides
             .density_drop
             .unwrap_or(!verbatim && defaults.density.enabled);
@@ -1661,7 +1695,7 @@ impl ConvertOptions {
             && self.assign.polygon_thinning == 0.0
             && self.assign.line_visibility == 0.0
             && self.assign.polygon_visibility == 0.0
-            && self.simplify.factor == 0.0
+            && self.simplify.factor == Some(0.0)
             && !self.density.enabled
             && !self.coalesce_lines
     }
@@ -1711,7 +1745,7 @@ mod generalization_override_tests {
     use super::*;
     use crate::overview::assign::CLUSTER_POINT_THINNING_DEFAULT;
 
-    fn knobs(o: &ConvertOptions) -> ([f64; 6], bool, bool) {
+    fn knobs(o: &ConvertOptions) -> ([f64; 7], bool, bool) {
         (
             [
                 o.assign.point_thinning,
@@ -1719,11 +1753,43 @@ mod generalization_override_tests {
                 o.assign.polygon_thinning,
                 o.assign.line_visibility,
                 o.assign.polygon_visibility,
-                o.simplify.factor,
+                o.simplify.factor_for(false),
+                o.simplify.factor_for(true),
             ],
             o.density.enabled,
             o.coalesce_lines,
         )
+    }
+
+    /// #964: the maintainer's picks for points, lines and polygons.
+    #[test]
+    fn the_generalization_defaults_are_the_picks_of_964() {
+        let o = ConvertOptions::default();
+        assert_eq!(
+            (
+                o.assign.point_thinning,
+                o.density.drop_rate,
+                o.density.gamma
+            ),
+            (2.0, 1.75, 1.0)
+        );
+        assert!(!o.density.kinds.lines && !o.density.kinds.polygons);
+        assert_eq!(
+            (o.assign.line_thinning, o.assign.line_visibility),
+            (0.0, 12.0)
+        );
+        assert_eq!(
+            (
+                o.coalesce_snap,
+                o.coalesce_junction_angle,
+                o.coalesce_ceiling()
+            ),
+            (0.0, 60.0, 10_000_000)
+        );
+        assert_eq!(
+            (o.assign.polygon_thinning, o.assign.polygon_visibility),
+            (0.0, 2.0)
+        );
     }
 
     #[test]
@@ -1756,7 +1822,7 @@ mod generalization_override_tests {
             .with_generalization(&overrides, true)
             .unwrap();
         assert_eq!(o.assign.polygon_thinning, 8.0);
-        assert_eq!(o.simplify.factor, 0.5);
+        assert_eq!(o.simplify.factor, Some(0.5));
         assert!(o.density.enabled);
         assert!(o.coalesce_lines);
         assert_eq!(o.assign.line_thinning, 0.0);
@@ -1851,6 +1917,25 @@ mod generalization_override_tests {
     }
 }
 
+#[cfg(test)]
+impl ConvertOptions {
+    /// The defaults before #964, which older tests' fixtures and pinned
+    /// digests were worked out for.
+    pub(crate) fn pre_964() -> Self {
+        let mut o = Self::default();
+        o.assign.point_thinning = 4.0;
+        o.assign.line_thinning = 1.0;
+        o.assign.line_visibility = 2.0;
+        o.density.drop_rate = 2.5;
+        o.density.gamma = 1.5;
+        o.simplify.factor = Some(1.0);
+        o.coalesce_snap = 1.0;
+        o.coalesce_junction_angle = 0.0;
+        o.coalesce_max_level_rows = Some(2_000_000);
+        o
+    }
+}
+
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
@@ -1860,6 +1945,8 @@ impl Default for ConvertOptions {
                 max_zoom: 6,
             },
             auto_max_zoom: false,
+            max_zoom_unset: false,
+            thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,
             sort_key: None,
@@ -1884,7 +1971,7 @@ impl Default for ConvertOptions {
             cluster_categories: None,
             coalesce_lines: true,
             coalesce_snap: DEFAULT_SNAP_GSD_FACTOR,
-            coalesce_max_level_rows: DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+            coalesce_max_level_rows: None,
             coalesce_junction_angle: DEFAULT_JUNCTION_ANGLE_DEG,
             bbox: None,
             mask: None,
@@ -2955,7 +3042,10 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     non_negative("polygon-thinning", options.assign.polygon_thinning)?;
     non_negative("line-visibility", options.assign.line_visibility)?;
     non_negative("polygon-visibility", options.assign.polygon_visibility)?;
-    non_negative("simplify-factor", options.simplify.factor)?;
+    non_negative(
+        "simplify-factor",
+        options.simplify.factor.unwrap_or_default(),
+    )?;
     // Below 1 the budget used to clamp silently to 1; refuse it instead.
     if options.density.enabled && options.density.gamma < 1.0 {
         return Err(InvalidOption::DropGamma {
@@ -5668,11 +5758,14 @@ pub(super) fn warn_full_file_remote(
 ///
 /// **Line coalescing is not in this estimate** (nor in the ×
 /// [`PASS1_RECOMMENDED_FACTOR`] total): with coalescing on (the default), a
-/// line input inside the #449 ceiling additionally holds its line geometry
-/// in the pass-1 scratch — up to `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (≈1 GB, ≈1.2 GiB resident at
-/// the defaults) — and the chain stage then peaks at a large multiple of
-/// that on top (#570). The preflight does not fold this in: the scratch
+/// line input within the coalescing limits also holds its line geometry
+/// in the pass-1 scratch, up to the resolved candidate limit times
+/// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (5.12 GB, ≈4.77 GiB at
+/// the default ceiling, with higher resident memory). Above 2,000,000 lines
+/// or 1.024 GB modelled, the default guard also checks the chain-stage need
+/// against the run's memory allowance. A user-set limit or `--profile speed`
+/// skips that check. The chain stage can peak at a large multiple of the
+/// retained geometry (#570). The preflight does not include this: the scratch
 /// size depends on the line count and vertex counts, which the footers do
 /// not carry, and a row-count-derived upper bound would warn on every small
 /// line input. The preflight message prints the sizing calculation;
@@ -7639,7 +7732,8 @@ impl GroupInterner {
 /// candidate count — `budget(L) = num_lines / drop_rate^(finest − L)`, with
 /// the same [`MIN_DENSITY_LEVEL_FEATURES`](super::assign) floor and
 /// spatial-fairness gamma — so coalescing does not bypass the mid-zoom cap
-/// the budget was calibrated for. Deterministic; shared verbatim by both
+/// the budget was calibrated for. `finest` is the level thinning counts from
+/// ([`ConvertOptions::thinning_level`]). Deterministic; shared verbatim by both
 /// pipelines (and the streaming counting pass) so their outputs and hints
 /// stay identical.
 pub(super) fn coalesce_level_chains<'e>(
@@ -7743,29 +7837,60 @@ pub(super) fn build_level_coalesce_table_and_hint(
     (table, hint)
 }
 
-/// The retained-geometry limb of the coalescing memory guard (#449), in
-/// bytes: `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`]. Saturating, so
-/// `coalesce_max_level_rows: usize::MAX` ("never guard") does not wrap into
-/// a ceiling of zero.
-pub(super) fn coalesce_max_geom_bytes(options: &ConvertOptions) -> u64 {
-    (options.coalesce_max_level_rows as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE)
+/// The coalescing memory guard (#449): what the candidate lines may reach
+/// before joining is skipped.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CoalesceGuard {
+    /// Lines: [`ConvertOptions::coalesce_ceiling`], never above what one
+    /// level's chaining can index ([`super::coalesce::MAX_CHAIN_LINES`]), so
+    /// `usize::MAX` ("never guard") skips coalescing on a larger input
+    /// instead of panicking in the join.
+    max_rows: usize,
+    /// The geometry those lines retain: the ceiling ×
+    /// [`COALESCE_NOMINAL_BYTES_PER_LINE`], saturating.
+    max_bytes: u64,
+    /// The memory the join must fit once the lines pass
+    /// [`BOUNDED_COALESCE_MAX_LEVEL_ROWS`]; `None` when the caller named the
+    /// ceiling (#964).
+    memory: Option<u64>,
 }
 
-/// The line-count limb of the coalescing memory guard:
-/// `coalesce_max_level_rows`, never above what one level's chaining can index
-/// ([`super::coalesce::MAX_CHAIN_LINES`]), so `usize::MAX` ("never guard")
-/// skips coalescing on a larger input instead of panicking in the join.
-pub(super) fn coalesce_max_rows(options: &ConvertOptions) -> usize {
-    options
-        .coalesce_max_level_rows
-        .min(super::coalesce::MAX_CHAIN_LINES)
+impl CoalesceGuard {
+    pub(super) fn new(options: &ConvertOptions, budget: &super::memory::MemoryBudget) -> Self {
+        let ceiling = options.coalesce_ceiling();
+        Self {
+            max_rows: ceiling.min(super::coalesce::MAX_CHAIN_LINES),
+            max_bytes: (ceiling as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE),
+            memory: options
+                .coalesce_max_level_rows
+                .is_none()
+                .then(|| budget.allowance(options.profile)),
+        }
+    }
+
+    /// The memory limb alone: `(needed, held)` when the join does not fit.
+    fn short_of_memory(&self, lines: usize, bytes: u64) -> Option<(u64, u64)> {
+        let floor = BOUNDED_COALESCE_MAX_LEVEL_ROWS;
+        let small = lines <= floor && bytes <= floor as u64 * COALESCE_NOMINAL_BYTES_PER_LINE;
+        let needed = super::coalesce::chain_stage_price(lines, bytes);
+        self.memory
+            .filter(|&held| !small && needed > held)
+            .map(|held| (needed, held))
+    }
+
+    /// Whether these totals skip coalescing. Every limb only grows with the
+    /// totals, so a scan may stop collecting at the first trip.
+    pub(super) fn trips(&self, lines: usize, bytes: u64) -> bool {
+        lines > self.max_rows
+            || bytes > self.max_bytes
+            || self.short_of_memory(lines, bytes).is_some()
+    }
 }
 
 /// Whether coalescing is effectively active for this conversion: enabled,
-/// and the candidate lines fit the memory guard — **both** limbs of it, the
-/// row count and the geometry bytes those rows retain
-/// ([`coalesce_max_geom_bytes`], #449). Logs when the guard trips (the file
+/// and the candidate lines fit the memory guard — **every** limb of it, the
+/// row count and the geometry bytes those rows retain, and the run's memory
+/// when the ceiling is the default ([`CoalesceGuard`], #449). Logs when the guard trips (the file
 /// still carries the `coalesced_count` column, all 1, and the coalescing
 /// provenance).
 ///
@@ -7776,6 +7901,7 @@ pub(super) fn coalesce_max_rows(options: &ConvertOptions) -> usize {
 /// identical between them and across read-batch sizes.
 pub(super) fn coalesce_effective(
     options: &ConvertOptions,
+    budget: &super::memory::MemoryBudget,
     num_lines: usize,
     line_bytes: u64,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -7783,17 +7909,27 @@ pub(super) fn coalesce_effective(
     if !options.coalesce_lines {
         return false;
     }
-    let max_bytes = coalesce_max_geom_bytes(options);
-    let max_rows = coalesce_max_rows(options);
-    let rows_over = num_lines > max_rows;
-    let bytes_over = line_bytes > max_bytes;
-    if rows_over || bytes_over {
-        diagnostics.warn(coalesce_skipped_message(
-            num_lines, line_bytes, max_rows, max_bytes,
-        ));
-        return false;
+    let guard = CoalesceGuard::new(options, budget);
+    if !guard.trips(num_lines, line_bytes) {
+        return true;
     }
-    true
+    let (max_rows, max_bytes) = (guard.max_rows, guard.max_bytes);
+    diagnostics.warn(if num_lines > max_rows || line_bytes > max_bytes {
+        coalesce_skipped_message(num_lines, line_bytes, max_rows, max_bytes)
+    } else {
+        let (needed, held) = guard
+            .short_of_memory(num_lines, line_bytes)
+            .unwrap_or_default();
+        format!(
+            "coalescing skipped: joining {num_lines} candidate line(s) needs about {} and this \
+             run may hold {}. Coarse levels keep the lines unjoined. To join them anyway, set \
+             --coalesce-max-level-rows {DEFAULT_COALESCE_MAX_LEVEL_ROWS}, or give the run more \
+             memory (--memory-limit). Output keeps the coalesced_count column (all 1).",
+            human_bytes(needed),
+            human_bytes(held),
+        )
+    });
+    false
 }
 
 /// The "coalescing skipped" warning (pure, so its wording is unit-testable):
@@ -7904,7 +8040,9 @@ pub(super) fn resolve_entry_levels(
     // the whole premise is that the strongest signal is the smallest geometry.
     // Orthogonal mechanisms, so this warns rather than overriding; the CLI
     // composes them by defaulting `--collapse` on alongside a ladder.
-    if matches!(options.simplify.collapse, CollapseMode::Drop) && options.simplify.factor > 0.0 {
+    if matches!(options.simplify.collapse, CollapseMode::Drop)
+        && options.simplify.factor_for(true) > 0.0
+    {
         diagnostics.warn(
             "[assign] entry-zoom ladder with --collapse off: a laddered feature \
              admitted to a coarse level is still DROPPED there if its geometry \
@@ -7976,7 +8114,8 @@ pub(super) fn build_generalization(
         .iter()
         .map(|&gsd_m| GeneralizationLevel {
             simplify_tolerance_m: match options.mode {
-                Mode::Duplicating => options.simplify.factor * gsd_m,
+                // The coarser of the two defaults, which bounds both.
+                Mode::Duplicating => options.simplify.factor_for(false) * gsd_m,
                 Mode::Partitioning => 0.0,
             },
             thinning_factor: options.assign.polygon_thinning,
@@ -7986,10 +8125,7 @@ pub(super) fn build_generalization(
         .collect();
     Generalization {
         engine: format!("tylertoo {}", env!("CARGO_PKG_VERSION")),
-        // Only when it differs from the default, as `gsd_base`: a default
-        // footer stays byte-identical (#803 refuses a non-default one).
-        line_thinning: (options.assign.line_thinning
-            != super::assign::AssignConfig::default().line_thinning)
+        line_thinning: (options.assign.line_thinning != super::level::UNRECORDED_LINE_THINNING)
             .then_some(options.assign.line_thinning),
         // Only record the base when it deviates from the default: a default run
         // then produces a byte-identical footer to before this knob existed
@@ -8068,7 +8204,13 @@ pub(super) fn build_generalization(
                 // per-level candidate ceiling are REQUIRED provenance so the
                 // generalization is reproducible from the file alone.
                 junction_angle: Some(options.coalesce_junction_angle),
-                max_level_rows: Some(options.coalesce_max_level_rows as u64),
+                // The default, not the profile's share of it: the output of a
+                // line set that joins either way is the same under both.
+                max_level_rows: Some(
+                    options
+                        .coalesce_max_level_rows
+                        .unwrap_or(DEFAULT_COALESCE_MAX_LEVEL_ROWS) as u64,
+                ),
                 coalesced_count_column: COALESCED_COUNT_COLUMN.to_string(),
                 // Known only once the chain tables are built, which happens
                 // after the writer (and so this block) exists: pass 2 fills
@@ -13333,7 +13475,7 @@ mod tests {
                     max_zoom: 10,
                 },
                 no_auto_rank: true, // force size fallback
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
             let reader = Levels::open(tout.path()).unwrap();
@@ -13358,7 +13500,7 @@ mod tests {
                     ranks: vec![("motorway".to_string(), 5.0), ("footway".to_string(), 1.0)],
                     unknown_rank: 0.0,
                 }),
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
             let reader = Levels::open(tout.path()).unwrap();
@@ -14282,7 +14424,7 @@ mod tests {
                 collapse: CollapseMode::Square, // #384 tiny-polygon accumulator on
                 ..Default::default()
             },
-            ..Default::default() // coalesce_lines is on by default
+            ..ConvertOptions::pre_964() // coalesce_lines is on by default
         };
         assert_streaming_equivalent(tin.path(), &base);
 
@@ -14913,7 +15055,7 @@ mod tests {
                 max_zoom: 10,
             },
             no_auto_rank: true,
-            ..Default::default() // coalescing is ON by default
+            ..ConvertOptions::pre_964() // coalescing is ON by default
         };
 
         // Baseline (opt-out): fragments vanish from the coarse level.
@@ -14968,6 +15110,68 @@ mod tests {
         assert!(read_coalesced_counts(&reader, canonical)
             .iter()
             .all(|&c| c == 1));
+    }
+
+    /// One line wrapped in a `MultiLineString` joins, end to end, as the
+    /// plain line does; a true multi-part line beside it does not.
+    #[test]
+    fn coalesce_joins_one_part_multilinestrings() {
+        use geo::MultiLineString;
+        let mut plain = fragment_chain_geoms(6);
+        // Two parts, the first touching the chain's far end.
+        plain.push(Geometry::MultiLineString(MultiLineString::new(vec![
+            LineString::from(vec![(0.06, 0.0), (0.16, 0.0)]),
+            LineString::from(vec![(0.3, 0.3), (0.4, 0.3)]),
+        ])));
+        let wrap = |every: usize| -> Vec<Geometry<f64>> {
+            let one_part = |(i, g): (usize, &Geometry<f64>)| match g {
+                Geometry::LineString(l) if i % every == 0 => {
+                    Geometry::MultiLineString(MultiLineString::new(vec![l.clone()]))
+                }
+                g => g.clone(),
+            };
+            plain.iter().enumerate().map(one_part).collect()
+        };
+        let opts = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 4,
+                max_zoom: 10,
+            },
+            no_auto_rank: true,
+            ..ConvertOptions::pre_964()
+        };
+        let coarse = |geoms: &[Geometry<f64>], streaming: bool| {
+            let tin = tempfile::NamedTempFile::new().unwrap();
+            let tout = tempfile::NamedTempFile::new().unwrap();
+            write_input(tin.path(), geoms, false, None);
+            super::super::source::with_eager_input(!streaming, || {
+                convert_to_overviews(tin.path(), tout.path(), &opts).unwrap()
+            });
+            assert!(validate_file(tout.path()).unwrap().is_valid());
+            let reader = Levels::open(tout.path()).unwrap();
+            let canonical = reader.num_levels() - 1;
+            for (id, _, _, geom) in read_level_rows(&reader, canonical) {
+                assert!(
+                    near(&geom, &mercator(&geoms[id as usize])),
+                    "canonical stays verbatim: {geom:?}"
+                );
+            }
+            (
+                read_level_rows(&reader, 0),
+                read_coalesced_counts(&reader, 0),
+            )
+        };
+        let want = coarse(&plain, true);
+        assert!(want.1.contains(&6), "the plain lines chain: {:?}", want.1);
+        for every in [1, 2] {
+            for streaming in [true, false] {
+                assert_eq!(
+                    coarse(&wrap(every), streaming),
+                    want,
+                    "every {every}th wrapped"
+                );
+            }
+        }
     }
 
     #[test]
@@ -15148,7 +15352,7 @@ mod tests {
             coalesce_lines: true,
             coalesce_snap: 1.5,
             coalesce_junction_angle: 30.0,
-            coalesce_max_level_rows: 123_456,
+            coalesce_max_level_rows: Some(123_456),
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
@@ -15207,7 +15411,7 @@ mod tests {
             },
             no_auto_rank: true,
             coalesce_lines: true,
-            coalesce_max_level_rows: 2, // < 6 lines → guard trips
+            coalesce_max_level_rows: Some(2), // < 6 lines → guard trips
             ..Default::default()
         };
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
@@ -15262,7 +15466,7 @@ mod tests {
         // 6 rows fit a 1000-row ceiling and ~29 KiB fits its 500 KiB byte
         // limb: the fragments chain into one visible artery.
         let roomy = ConvertOptions {
-            coalesce_max_level_rows: 1000,
+            coalesce_max_level_rows: Some(1000),
             ..base.clone()
         };
         let t_roomy = tempfile::NamedTempFile::new().unwrap();
@@ -15277,7 +15481,7 @@ mod tests {
         // 6 rows still fit a 40-row ceiling — but ~29 KiB does not fit its
         // 40 × 512 = 20 KiB byte limb, so coalescing is skipped.
         let tight = ConvertOptions {
-            coalesce_max_level_rows: 40,
+            coalesce_max_level_rows: Some(40),
             ..base.clone()
         };
         let t_tight = tempfile::NamedTempFile::new().unwrap();
@@ -15302,14 +15506,53 @@ mod tests {
     fn coalesce_guard_caps_rows_at_what_chaining_can_index() {
         let options = ConvertOptions {
             coalesce_lines: true,
-            coalesce_max_level_rows: usize::MAX,
+            coalesce_max_level_rows: Some(usize::MAX),
             ..ConvertOptions::default()
         };
         let cap = super::super::coalesce::MAX_CHAIN_LINES;
         let diagnostics = crate::diagnostics::Diagnostics::default();
-        assert_eq!(coalesce_max_rows(&options), cap);
-        assert!(coalesce_effective(&options, cap, 0, &diagnostics));
-        assert!(!coalesce_effective(&options, cap + 1, 0, &diagnostics));
+        let budget = super::super::memory::MemoryBudget::with_available(Some(1));
+        assert!(coalesce_effective(&options, &budget, cap, 0, &diagnostics));
+        assert!(!coalesce_effective(
+            &options,
+            &budget,
+            cap + 1,
+            0,
+            &diagnostics
+        ));
+    }
+
+    /// #964: with no ceiling named, a join above the old 2M ceiling must fit
+    /// the run's memory, and `bounded` keeps that ceiling. A named one joins.
+    #[test]
+    fn an_unnamed_coalesce_ceiling_yields_to_memory() {
+        // The review's input: 9.5M lines of 8 vertices.
+        let (lines, bytes) = (9_500_000, 9_500_000 * (56 + 8 * 16));
+        let joins = |rows, profile, gib: u64, lines, bytes| {
+            let options = ConvertOptions {
+                coalesce_max_level_rows: rows,
+                profile,
+                ..ConvertOptions::default()
+            };
+            let budget = super::super::memory::MemoryBudget::with_available(Some(gib << 30));
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let joins = coalesce_effective(&options, &budget, lines, bytes, &diagnostics);
+            (joins, diagnostics.snapshot())
+        };
+        use MemoryProfile::{Auto, Bounded, Speed};
+        let (joined, warnings) = joins(None, Auto, 4, lines, bytes);
+        assert!(!joined);
+        let text = format!("{warnings:?}");
+        assert!(text.contains("--coalesce-max-level-rows"), "{text}");
+        assert!(joins(None, Auto, 30, lines, bytes).0);
+        assert!(joins(None, Speed, 4, lines, bytes).0);
+        assert!(!joins(None, Bounded, 100, lines, bytes).0);
+        assert!(joins(Some(10_000_000), Bounded, 4, lines, bytes).0);
+        // At the old ceiling the join never asks for memory, as before.
+        assert!(joins(None, Bounded, 1, 2_000_000, 1_024_000_000).0);
+        assert!(joins(None, Auto, 1, 2_000_000, 1_024_000_000).0);
+        // Both limbs of the default ceiling still hold.
+        assert!(!joins(None, Auto, 1000, 10_000_001, 0).0);
     }
 
     /// #569 review: the skip warning names the limb that tripped and prints
