@@ -242,6 +242,7 @@ pub(super) const UNASSIGNED_LEVEL: u8 = u8::MAX;
 
 /// A level actually emitted to the output (levels with zero winners are
 /// omitted and renumbered, spec §7.3, matching the in-memory path).
+#[cfg_attr(test, derive(Clone, Debug))]
 struct EmitLevel {
     /// Index in the *resolved* level plan (drives winner-table membership).
     orig: u8,
