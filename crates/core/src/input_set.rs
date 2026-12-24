@@ -92,15 +92,16 @@ pub(crate) struct ViewRows {
     /// Per row group, the rows decoded; `None` = all.
     pub decoded: Arc<Vec<Option<tylertoo_io::RowSelection>>>,
     /// Of those, a read that has this struct column delivers the rows whose
-    /// first child, a binary one, holds any bytes.
-    pub filled: String,
+    /// first child, a binary one, holds any bytes. `None`: all of them.
+    pub filled: Option<String>,
 }
 
 impl ViewRows {
     fn keep(&self, batch: RecordBatch) -> Result<RecordBatch, arrow_schema::ArrowError> {
         use arrow_array::cast::AsArray;
         use arrow_array::Array;
-        let Some(column) = batch.column_by_name(&self.filled) else {
+        let filled = self.filled.as_deref();
+        let Some(column) = filled.and_then(|name| batch.column_by_name(name)) else {
             return Ok(batch);
         };
         let bytes = column.as_struct().column(0).as_binary::<i32>();

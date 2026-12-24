@@ -337,6 +337,42 @@ impl OverviewFile {
         }
     }
 
+    /// Whether [`Self::read_coarse`] saves reads: every level's read decodes
+    /// most of such a file.
+    pub(super) fn shares_reads(&self) -> bool {
+        matches!(self, Self::Once(f) if f.reader.is_ordered())
+    }
+
+    /// Read once, in input order, the rows of the first `levels` levels, each
+    /// of which [`Self::drawn_at`] picks its own from.
+    pub(super) fn read_coarse(
+        &self,
+        levels: usize,
+        (tuning, ahead): (ReadTuning, usize),
+        on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
+    ) -> Result<(), ConvertError> {
+        match self {
+            Self::Bands(_) => unreachable!("a level-banded file shares no reads"),
+            Self::Once(f) => {
+                let levels = f.levels[levels - 1] + 1;
+                f.reader
+                    .read_coarse(levels, (tuning, Some(ahead)), on_batch)
+            }
+        }
+    }
+
+    /// The rows of a [`Self::read_coarse`] batch that draw at `level`.
+    pub(super) fn drawn_at(
+        &self,
+        batch: &RecordBatch,
+        level: usize,
+    ) -> Result<RecordBatch, arrow_schema::ArrowError> {
+        match self {
+            Self::Bands(_) => unreachable!("a level-banded file shares no reads"),
+            Self::Once(f) => f.reader.drawn_at(batch, f.levels[level]),
+        }
+    }
+
     /// Whether a row goes by its input row, or, in a level-banded file, by
     /// its place in its band.
     pub(super) fn rows_by_input(&self) -> bool {
@@ -487,15 +523,6 @@ impl OverviewFile {
             })?;
         }
         Ok(())
-    }
-
-    /// Hold the rows of the coarse levels decoded, in `limit` bytes, where
-    /// each level's read would decode them again.
-    pub(super) fn keep_coarse(&mut self, limit: u64) -> Result<(), ExportError> {
-        match self {
-            Self::Bands(_) => Ok(()),
-            Self::Once(f) => f.reader.keep_coarse(limit).map_err(read_error),
-        }
     }
 
     /// The level-banded reader, for tests of that format.

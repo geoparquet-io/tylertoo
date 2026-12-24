@@ -125,6 +125,7 @@ pub(super) fn fill_level_store(
         &plan.partitions,
         &mut LevelStoreSink {
             store: &mut store,
+            level: 0,
             plan,
         },
         diagnostics,
@@ -146,6 +147,144 @@ pub(super) fn fill_level_store(
         backing.backing,
         store.buffer >> 20,
         backing.resident >> 20,
+        store.spilled_bytes() >> 20,
+    );
+    Ok(store)
+}
+
+/// The most the members of the coarse levels may take ([`fill_coarse_levels`]).
+pub(super) const COARSE_MEMBERS_MIB: usize = 512;
+
+/// How many of the coarsest `plans` to read at once: at least two, or none,
+/// and never the finest, whose rows are most of the file.
+pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice) -> usize {
+    let mut held = 0u64;
+    let coarse = plans[..plans.len().saturating_sub(1)]
+        .iter()
+        .take_while(|plan| {
+            let members: usize = plan.partitions.iter().map(|p| p.members).sum();
+            held = held.saturating_add(member.held.saturating_mul(members as u64));
+            held <= (COARSE_MEMBERS_MIB << 20) as u64
+        })
+        .count();
+    if coarse < 2 || held == 0 {
+        0
+    } else {
+        coarse
+    }
+}
+
+/// Read the rows of the coarse `levels` in one pass over a file in input
+/// order, and clip and route each level's members into one [`MemberStore`]
+/// for the levels to drain.
+///
+/// PERF (#870): each level's own read of such a file decodes most of it, to
+/// keep few rows. On segments, 14 such reads made `tiles` 18% slower than on
+/// a level-banded file.
+pub(super) fn fill_coarse_levels(
+    levels: &[ExportLevelCtx<'_>],
+    plans: &[LevelPlan],
+    backing: StoreBacking,
+    timers: &ExportTimers,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<MemberStore, ExportError> {
+    let t_collect = Instant::now();
+    let (first, last) = (&levels[0], levels.len() - 1);
+    let (reader, band) = (first.reader, first.band);
+    let mut store = MemberStore::new(
+        plans,
+        backing.backing,
+        backing.ram_budget,
+        first.options.spill_dir.as_deref(),
+    )?;
+    store.resident = backing.resident;
+    let ctxs: Vec<LevelCtx<'_>> = levels.iter().map(|l| l.level_ctx(timers)).collect();
+    let mut tr = FinishTrace::default();
+    let mut step = |batches: Vec<RecordBatch>| -> Result<Option<GroupResidency>, ExportError> {
+        let clipped: Vec<Option<ClippedGroup>> = crate::tile_trace::wait("fill_clip", |site| {
+            let clip = |ctx: &LevelCtx<'_>| {
+                let wave = &plans[ctx.level_idx].partitions;
+                let mut drawn: Vec<RecordBatch> = (batches.par_iter())
+                    .map(|b| reader.drawn_at(b, ctx.level_idx))
+                    .collect::<Result<_, _>>()?;
+                drawn.retain(|b| b.num_rows() > 0);
+                if wave.is_empty() || drawn.is_empty() {
+                    return Ok(None);
+                }
+                clip_group(ctx, wave, drawn, site, diagnostics).map(Some)
+            };
+            (ctxs.par_iter())
+                .map(clip)
+                .collect::<Result<_, ExportError>>()
+        })?;
+        let mut held = GroupResidency {
+            arrow: batches.iter().map(RecordBatch::get_array_memory_size).sum(),
+            members: 0,
+            rows: batches.iter().map(RecordBatch::num_rows).sum(),
+            max_batch_rows: batches.iter().map(RecordBatch::num_rows).max().unwrap_or(0),
+        };
+        for (ctx, group) in ctxs.iter().zip(clipped) {
+            let Some(group) = group else { continue };
+            let plan = &plans[ctx.level_idx];
+            let level = finish_group(
+                ctx,
+                &plan.partitions,
+                group,
+                // A feature-once file's rows name themselves.
+                &mut WaveRows { read: 0, first: 0 },
+                &mut LevelStoreSink {
+                    store: &mut store,
+                    level: ctx.level_idx,
+                    plan,
+                },
+                &mut tr,
+                diagnostics,
+            )?;
+            held.arrow += level.arrow;
+            held.members += level.members;
+        }
+        Ok(Some(held))
+    };
+    let selected = reader.row_groups(last, None)?;
+    let tuning = band_tuning(band, last, &selected, None, ReadPass::Build)?;
+    let mut group = CollectGroup::sized(band.profile, &band.budget);
+    let ahead = group.max_rows.div_ceil(EXPORT_BATCH_SIZE);
+    let mut rows_read = 0;
+    scoped_pipe(
+        SINGLE_READ_IN_FLIGHT,
+        |tx: &Sender<RecordBatch>| -> Result<(), ExportError> {
+            let send = |batch, read| {
+                add_nanos(&timers.band_read, read);
+                // A closed channel is the consumer's error: stop cleanly.
+                Ok(match tx.send(batch) {
+                    Ok(()) => ReadFlow::Continue,
+                    Err(_) => ReadFlow::Stop,
+                })
+            };
+            reader
+                .read_coarse(levels.len(), (tuning, ahead), send)
+                .map_err(read_error)
+        },
+        |rx| {
+            rx.into_iter().try_for_each(|batch: RecordBatch| {
+                rows_read += batch.num_rows();
+                let bytes = batch.get_array_memory_size();
+                group.push(batch, bytes, &mut step)
+            })
+        },
+    )?;
+    if !group.batches.is_empty() {
+        group.flush(&mut step)?;
+    }
+    store.finish_fill()?;
+    add_nanos(&timers.spill_write, store.flush_time);
+    log::debug!(target: LOG_TARGET,
+        "[profile]     {} coarse levels read at once: rows_read={rows_read} collect={:.2}s \
+         ({} member(s), {} MiB, spilled {} MiB)",
+        levels.len(),
+        t_collect.elapsed().as_secs_f64(),
+        store.pushed_members,
+        store.pushed_bytes >> 20,
         store.spilled_bytes() >> 20,
     );
     Ok(store)
@@ -1287,11 +1426,13 @@ impl MemberSink for Vec<Vec<PackedMember>> {
     }
 }
 
-/// A one-level [`MemberStore`] as a [`MemberSink`] over all of the level's
+/// A level of a [`MemberStore`] as a [`MemberSink`] over all of the level's
 /// partitions: a partition's members go to its wave's bucket.
 pub(super) struct LevelStoreSink<'a> {
     pub(super) store: &'a mut MemberStore,
-    /// The level whose waves the store's buckets are.
+    /// The level of the store.
+    pub(super) level: usize,
+    /// The level whose waves that level's buckets are.
     pub(super) plan: &'a LevelPlan,
 }
 
@@ -1300,7 +1441,7 @@ impl MemberSink for LevelStoreSink<'_> {
         let wave = self.plan.wave_of(partition);
         members
             .into_iter()
-            .try_for_each(|m| self.store.push(0, wave, m))
+            .try_for_each(|m| self.store.push(self.level, wave, m))
     }
 }
 

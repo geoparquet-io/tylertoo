@@ -730,6 +730,7 @@ pub(super) fn export_level(
         start,
         ..
     } = *level;
+    store = store.filter(|s| s.holds(level_idx));
     let zoom = plan.zoom;
     let timers = &progress.profile.timers;
 
@@ -861,6 +862,7 @@ pub(super) fn build_fills_if_asked(
 /// one was filled, and the run's budget, which grants a multi-wave level's
 /// own store (#740).
 pub(super) struct LevelMemory<'s> {
+    /// It may hold the coarser levels alone ([`MemberStore::holds`]).
     pub(super) store: Option<&'s mut MemberStore>,
     pub(super) budget: &'s mut MemoryBudget,
 }
@@ -1027,6 +1029,7 @@ pub(super) fn export_level_group(
                 break;
             }
             injected_fault(level, fail_level).map_err(|e| (i, e))?;
+            let mut store = store.as_deref_mut().filter(|s| s.holds(level.level_idx));
             let multi_wave = level_waves(level.plan) > 1;
             let mut level_store = None;
             let mut grants = Vec::new();

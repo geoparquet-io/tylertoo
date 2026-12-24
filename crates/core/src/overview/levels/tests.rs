@@ -287,33 +287,41 @@ fn every_level_reads_back_from_either_layout() {
     }
 }
 
-/// The coarse levels kept decoded read as from the file, whichever row groups
-/// and columns are asked for, and a limit too small keeps none.
+/// One read of the coarse levels gives each the rows that its own read gives.
 #[test]
-fn kept_coarse_levels_read_as_from_the_file() {
+fn coarse_levels_share_a_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("levels.parquet");
     write(&path, options(Layout::Working), 700);
-    let file = LevelsReader::open(&path).unwrap();
-    let mut kept = LevelsReader::open(&path).unwrap();
-    kept.keep_coarse(1 << 10).unwrap();
-    assert!(!kept.keeps(0), "over the limit");
-    kept.keep_coarse(1 << 30).unwrap();
-    assert!(kept.keeps(1) && !kept.keeps(2), "all but the finest");
-    for level in 0..3 {
-        let all = file.row_groups(level, None);
-        let some: Vec<usize> = all.iter().copied().step_by(3).collect();
-        assert!(some.len() > 1);
-        for groups in [&all, &some] {
-            for columns in [&[0, 2, 3, 4][..], &[]] {
-                let rows = |reader| {
-                    let batches = read(reader, level, groups, columns, 2).unwrap();
-                    concat_batches(&batches[0].schema(), &batches).unwrap()
-                };
-                assert_eq!(rows(&file), rows(&kept));
-            }
+    let reader = LevelsReader::open(&path).unwrap();
+    assert!(reader.is_ordered());
+    let columns: Vec<usize> = (0..reader.schema().fields().len()).collect();
+    for levels in 1..=3 {
+        let mut shared = Vec::new();
+        let read = (tuning(2, 64), None);
+        let keep = |batch, _| {
+            shared.push(batch);
+            Ok(ReadFlow::Continue)
+        };
+        reader.read_coarse(levels, read, keep).unwrap();
+        let rows = shared.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let drawn = (0..ROWS).filter(|&i| draws(i)[..levels].contains(&true));
+        assert_eq!(rows, drawn.count(), "only rows that draw are decoded");
+        for level in 0..levels {
+            let own = read_all(&reader, level, &columns);
+            let of_shared: Vec<_> = (shared.iter())
+                .map(|b| reader.drawn_at(b, level).unwrap())
+                .collect();
+            assert_eq!(own, concat_batches(own.schema_ref(), &of_shared).unwrap());
         }
     }
+    write(&path, options(Layout::Product), 700);
+    assert!(!LevelsReader::open(&path).unwrap().is_ordered());
+}
+
+fn read_all(reader: &LevelsReader, level: usize, columns: &[usize]) -> RecordBatch {
+    let batches = read(reader, level, &reader.row_groups(level, None), columns, 2).unwrap();
+    concat_batches(batches[0].schema_ref(), &batches).unwrap()
 }
 
 /// A row's three states are three values, and its `level` is the coarsest

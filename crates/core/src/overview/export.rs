@@ -2088,10 +2088,6 @@ fn export_pmtiles_run(
     )
 }
 
-/// The most memory the decoded rows of coarse levels take, in MiB. Holds all
-/// but the finest level of a segments extract.
-const COARSE_ROWS_MIB: usize = 512;
-
 #[expect(
     clippy::too_many_lines,
     reason = "#779: export orchestration keeps scan, writer and checkpoint lifetimes explicit"
@@ -2123,7 +2119,7 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let mut reader = OverviewFile::open(input_path)?;
+    let reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
         variable_depth::check_file(&meta, reader.mode())?;
@@ -2448,18 +2444,6 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
-    // Every level's grant but these was sized; what is left holds the coarse
-    // rows. A shard's few row groups are not worth the whole file's.
-    if options.tile_range.is_none() {
-        let grant = budget.fit(
-            options.profile,
-            MemoryPhase::ExportCollect,
-            Price::model(1 << 20),
-            COARSE_ROWS_MIB,
-            0,
-        );
-        reader.keep_coarse(grant.bytes())?;
-    }
     let mut store = if single_read {
         let backing = knobs.backing_override.unwrap_or_else(|| {
             fill_backing(
@@ -2527,7 +2511,7 @@ fn export_pmtiles_validated(
     // budget's: in RAM when the level fits, otherwise spilling what the
     // grant does not cover ([`level_read_backing`]). The forced legacy read
     // keeps the per-wave reads (the tests' oracle).
-    let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
+    let level_read = (!single_read && !knobs.force_legacy_pass2).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
         member,
@@ -2595,6 +2579,42 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
+    // The coarse levels of a file in input order share one read. Not with a
+    // tile range, whose reads skip most row groups, nor with variable depth,
+    // which plans its finer levels as it goes.
+    let mut coarse_grant = None;
+    if let Some(member) = member.filter(|_| {
+        level_read.is_some()
+            && reader.shares_reads()
+            && options.tile_range.is_none()
+            && !options.variable_depth
+    }) {
+        let coarse = coarse_levels(&plans, member);
+        if coarse > 0 {
+            // `bounded` is granted nothing, and spills what outgrows the
+            // store's buffer.
+            let grant = budget.fit(
+                options.profile,
+                MemoryPhase::ExportCollect,
+                Price::model(1 << 20),
+                COARSE_MEMBERS_MIB,
+                0,
+            );
+            let backing = StoreBacking {
+                backing: SinkBacking::Spill,
+                ram_budget: store_ram,
+                resident: usize::try_from(grant.bytes()).unwrap_or(usize::MAX),
+            };
+            coarse_grant = Some(grant);
+            store = Some(fill_coarse_levels(
+                &levels[..coarse],
+                &plans[..coarse],
+                backing,
+                &progress.profile.timers,
+                diagnostics,
+            )?);
+        }
+    }
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),
@@ -2653,6 +2673,9 @@ fn export_pmtiles_validated(
 
     budget.release(store_grant);
     budget.release(gzip_grant);
+    if let Some(grant) = coarse_grant {
+        budget.release(grant);
+    }
     progress.profile.walls.levels = t_levels.elapsed().as_secs_f64();
     progress.enter_phase("finalize");
 

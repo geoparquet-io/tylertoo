@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,6 @@ use arrow_array::types::{Int32Type, UInt64Type};
 use arrow_array::{Array, BooleanArray, RecordBatch, UInt32Array};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
-use arrow_select::concat::concat_batches;
 use rayon::prelude::*;
 use tylertoo_io::{ParquetError, ProjectionMask, ReaderMetadata, RowSelection, Statistics};
 
@@ -40,40 +40,6 @@ pub(in crate::overview) struct LevelsReader {
     ordered: bool,
     /// Per level, the file with that level's children alone.
     views: Vec<ConvertSource>,
-    /// The rows of the coarse levels, once decoded ([`Self::keep_coarse`]).
-    coarse: Option<Coarse>,
-}
-
-/// Rows of a kept batch, and of what is read from several: columns nest deep,
-/// so a copy costs more by the batch than by the row.
-const KEPT_ROWS: usize = 8 * tylertoo_io::DEFAULT_BATCH_ROWS;
-
-/// Bytes in memory for an uncompressed byte in the file, about: measured 1.0 on
-/// fields without simplification, 1.7 on simplified ones and 3.1 on segments.
-/// Past the limit nothing is kept.
-const DECODED_PER_STORED: u64 = 2;
-
-/// `parts` in runs of at least [`KEPT_ROWS`], and what is left of them.
-fn full_batches<T>(parts: &[T], rows: impl Fn(&T) -> usize) -> Vec<&[T]> {
-    let mut full = Vec::new();
-    let (mut from, mut held) = (0, 0);
-    for (i, part) in parts.iter().enumerate() {
-        held += rows(part);
-        if held >= KEPT_ROWS || (held > 0 && i + 1 == parts.len()) {
-            full.push(&parts[from..=i]);
-            (from, held) = (i + 1, 0);
-        }
-    }
-    full
-}
-
-/// Every column of the rows that draw at a coarse level.
-#[derive(Debug)]
-struct Coarse {
-    /// The levels it answers for: those up to here.
-    levels: usize,
-    /// The rows in the file's order, and how many each row group gave.
-    batches: Vec<(Vec<(usize, usize)>, RecordBatch)>,
 }
 
 impl LevelsReader {
@@ -115,9 +81,9 @@ impl LevelsReader {
             .map(|level| {
                 let rows = ordered.then(|| ViewRows {
                     decoded: Arc::new(selections.iter_mut().map(|g| g[level].take()).collect()),
-                    filled: LEVELS_COLUMN.into(),
+                    filled: Some(LEVELS_COLUMN.into()),
                 });
-                view(path, &footer, &metadata, level, rows)
+                view(path, &footer, &metadata, level..level + 1, rows)
             })
             .collect::<crate::Result<_>>()
             .map_err(|e| wrong(e.to_string()))?;
@@ -130,7 +96,6 @@ impl LevelsReader {
             roots,
             ordered,
             views,
-            coarse: None,
         })
     }
 
@@ -278,9 +243,6 @@ impl LevelsReader {
             .collect();
         let flatten = |batch: &RecordBatch| self.at_level(batch, &schema, (&read, &at), 0);
 
-        if let Some(coarse) = self.coarse.as_ref().filter(|c| level < c.levels) {
-            return self.read_kept(coarse, level, (row_groups, &published), on_batch);
-        }
         let selection = RowGroupSelection::from_parts(vec![row_groups.to_vec()]);
         // The rows a decoded batch may hold bound a merged one too, by their
         // bytes. `gather` splits what a row count cannot bound.
@@ -444,176 +406,58 @@ impl LevelsReader {
         Ok(())
     }
 
-    /// Decode the rows of as many coarse levels as take at most `limit` bytes
-    /// at once, and answer those levels' reads from them.
-    ///
-    /// PERF: a working file is in input order, so a read of any level decodes
-    /// nearly every row group and drops most of it at a coarse level. On
-    /// segments that made `tiles` a fifth slower than on a level-banded file.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#870: what is joined is under the limit, far from 2 GiB"
-    )]
-    pub(in crate::overview) fn keep_coarse(&mut self, limit: u64) -> Result<(), ConvertError> {
-        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
-        let read = self.file_columns(&every);
-        let metadata = self.metadata.metadata();
-        let descr = metadata.file_metadata().schema_descr();
-        // Uncompressed bytes of a leaf in the whole file.
-        let bytes = |leaf: usize| -> u64 {
-            let groups = metadata.row_groups().iter();
-            groups
-                .map(|g| g.column(leaf).uncompressed_size().max(0) as u64)
-                .sum()
-        };
-        let whole = (0..descr.num_columns())
-            .filter(|&leaf| read.contains(&descr.get_column_root_idx(leaf)))
-            .filter(|&leaf| !self.is_per_level(descr.get_column_root_idx(leaf)));
-        let row = whole.map(bytes).sum::<u64>() as f64
-            / metadata.file_metadata().num_rows().max(1) as f64;
-        let mut leaves: Vec<usize> = Vec::new();
-        let (mut drawn, mut stored) = (0, 0);
-        let mut levels = 0;
-        // The finest level is read once, from the file.
-        let coarse = self.views.len().saturating_sub(1);
-        for (view, level) in self.views.iter().zip(&self.footer.meta.levels).take(coarse) {
-            let own = view.leaves().unwrap_or(&[]);
-            let news = own.iter().filter(|leaf| !leaves.contains(leaf));
-            let of_level = news.filter(|&&l| self.is_per_level(descr.get_column_root_idx(l)));
-            drawn += of_level.map(|&leaf| bytes(leaf)).sum::<u64>();
-            let with = (row * level.features as f64) as u64 + drawn;
-            if with > limit / DECODED_PER_STORED {
-                break;
-            }
-            leaves.extend(own);
-            stored = with;
-            levels += 1;
-        }
-        if !self.ordered || levels < 2 {
-            return Ok(());
-        }
-        let rows = self.views[levels - 1].view_rows();
-        let rows = rows.expect("an ordered file's views select their rows");
-        let mut mask = ProjectionMask::roots(descr, read.iter().copied());
-        mask.intersect(&ProjectionMask::leaves(descr, leaves));
-        let decode = |g: usize| -> Result<Vec<RecordBatch>, ConvertError> {
-            let last = self.footer.meta.levels[levels - 1].index;
-            if self.footer.groups[g].is_none_or(|g| g.levels.0 > i64::from(last)) {
-                return Ok(Vec::new());
-            }
-            let file = File::open(&self.path)?;
-            tylertoo_io::open_parquet_with_metadata(file, self.metadata.clone())
-                .with_projection(mask.clone())
-                .with_row_groups(vec![g])
-                .with_selected_rows(rows.decoded.clone())
-                .build()?
-                .map(|batch| Ok(batch?))
-                .collect()
-        };
-        let mut batches = Vec::new();
-        let mut held = 0u64;
-        let count = self.footer.groups.len();
-        let step = 4 * rayon::current_num_threads();
-        for from in (0..count).step_by(step) {
-            let decoded: Vec<_> = (from..count.min(from + step))
-                .into_par_iter()
-                .map(|g| Ok::<_, ConvertError>((g, decode(g)?)))
-                .collect::<Result<_, _>>()?;
-            let parts: Vec<(usize, RecordBatch)> = decoded
-                .into_iter()
-                .flat_map(|(g, batches)| batches.into_iter().map(move |b| (g, b)))
-                .collect();
-            let bytes = |(_, b): &(usize, RecordBatch)| b.get_array_memory_size() as u64;
-            // Repeated values decode to more than the footer says.
-            // shortcut: checked a step at a time, check a group at a time if
-            // one step's rows outgrow memory.
-            if parts.iter().map(bytes).sum::<u64>() > limit {
-                log::debug!("coarse levels decode to more than {limit} B: read from the file");
-                return Ok(());
-            }
-            let joined = full_batches(&parts, |(_, b)| b.num_rows())
-                .into_par_iter()
-                .map(|parts| {
-                    let rows = parts.iter().map(|(g, b)| (*g, b.num_rows())).collect();
-                    let schema = parts[0].1.schema();
-                    let batch = concat_batches(&schema, parts.iter().map(|(_, b)| b))?;
-                    Ok::<_, ConvertError>((rows, batch))
-                });
-            let joined: Vec<(Vec<_>, RecordBatch)> = joined.collect::<Result<_, _>>()?;
-            let bytes = joined.iter().map(|(_, b)| b.get_array_memory_size() as u64);
-            held += bytes.sum::<u64>();
-            if held > limit {
-                log::debug!("coarse levels hold more than {limit} B: read from the file");
-                return Ok(());
-            }
-            batches.extend(joined);
-        }
-        log::debug!("{levels} coarse level(s) kept decoded: {held} B, {stored} B in the file");
-        self.coarse = Some(Coarse { levels, batches });
-        Ok(())
+    /// Whether one read of the file gives any level's rows in input order.
+    pub(in crate::overview) fn is_ordered(&self) -> bool {
+        self.ordered
     }
 
-    /// Whether `level` is read from the rows kept.
-    #[cfg(test)]
-    pub(super) fn keeps(&self, level: usize) -> bool {
-        self.coarse.as_ref().is_some_and(|c| level < c.levels)
-    }
-
-    /// [`Self::read_level`] from the rows kept, with the columns `published`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#870: what is joined is under the limit, far from 2 GiB"
-    )]
-    fn read_kept(
+    /// Read once, in input order, the rows that draw at any of the first
+    /// `levels` levels, for [`Self::drawn_at`] to give each level its own. Only
+    /// of a file that [`Self::is_ordered`].
+    pub(in crate::overview) fn read_coarse(
         &self,
-        coarse: &Coarse,
-        level: usize,
-        (row_groups, published): (&[usize], &[usize]),
+        levels: usize,
+        (tuning, max_depth): (ReadTuning, Option<usize>),
         mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
     ) -> Result<(), ConvertError> {
-        let schema = Arc::new(self.schema.project(published)?);
+        let last = levels - 1;
+        let rows = self.views[last].view_rows();
+        let rows = rows.map(|rows| ViewRows {
+            decoded: Arc::clone(&rows.decoded),
+            filled: None,
+        });
+        let source = view(&self.path, &self.footer, &self.metadata, 0..levels, rows)
+            .map_err(|e| unordered(&e.to_string()))?;
+        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
+        read_in_order_capped(
+            &source,
+            Some(&RowGroupSelection::from_parts(vec![
+                self.row_groups(last, None)
+            ])),
+            Some(&self.file_columns(&every)),
+            (tuning, max_depth),
+            |batch, _, waited| on_batch(batch, waited),
+        )
+    }
+
+    /// The rows of `batch` ([`Self::read_coarse`]) that draw at `level`, as
+    /// [`Self::read_level`] gives them with every column.
+    pub(in crate::overview) fn drawn_at(
+        &self,
+        batch: &RecordBatch,
+        level: usize,
+    ) -> Result<RecordBatch, ArrowError> {
         let every: Vec<usize> = (0..self.schema.fields().len()).collect();
         let read = self.file_columns(&every);
-        let at: Vec<usize> = published
-            .iter()
-            .map(|&i| read.binary_search(&self.roots[i]).expect("read"))
+        let at: Vec<usize> = (self.roots.iter())
+            .map(|root| read.binary_search(root).expect("read"))
             .collect();
-        let drawn = |(groups, batch): &(Vec<(usize, usize)>, RecordBatch)| {
-            let batch = self.at_level(batch, &schema, (&read, &at), level)?;
-            let packed = batch.column(at.len() - 1).as_binary::<i32>();
-            let wanted = groups
-                .iter()
-                .flat_map(|(g, rows)| std::iter::repeat_n(row_groups.contains(g), *rows));
-            let drawn: BooleanArray = wanted
-                .enumerate()
-                .map(|(i, wanted)| Some(wanted && packed.is_valid(i) && packed.value_length(i) > 0))
-                .collect();
-            arrow_select::filter::filter_record_batch(&batch, &drawn)
-        };
-        let kept = coarse.batches.iter();
-        let kept: Vec<_> = kept
-            .filter(|(groups, _)| groups.iter().any(|(g, _)| row_groups.contains(g)))
+        let batch = self.at_level(batch, &self.schema, (&read, &at), level)?;
+        let packed = batch.column(at.len() - 1).as_binary::<i32>();
+        let drawn: BooleanArray = (0..packed.len())
+            .map(|i| Some(packed.is_valid(i) && packed.value_length(i) > 0))
             .collect();
-        let mut last = None;
-        for some in kept.chunks(rayon::current_num_threads()) {
-            let drawn: Vec<RecordBatch> = some
-                .par_iter()
-                .map(|kept| drawn(kept))
-                .collect::<Result<_, ArrowError>>()?;
-            for batch in &drawn {
-                ascend(&mut last, input_rows(batch))?;
-            }
-            let joined: Vec<RecordBatch> = full_batches(&drawn, RecordBatch::num_rows)
-                .into_par_iter()
-                .map(|parts| concat_batches(&schema, parts))
-                .collect::<Result<_, _>>()?;
-            for batch in joined {
-                if matches!(on_batch(batch, Duration::ZERO)?, ReadFlow::Stop) {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+        arrow_select::filter::filter_record_batch(&batch, &drawn)
     }
 
     /// Every level's selection, statistics and rows, as the export asks for
@@ -737,13 +581,13 @@ fn in_order(groups: &[Option<Group>]) -> bool {
     groups.windows(2).all(|w| w[0].rows.1 < w[1].rows.0)
 }
 
-/// The file restricted to level `level`'s child of every per-level column, and
-/// to `rows`.
+/// The file restricted to the children of `levels` of every per-level column,
+/// and to `rows`.
 fn view(
     path: &Path,
     footer: &Footer,
     metadata: &ReaderMetadata,
-    level: usize,
+    levels: Range<usize>,
     rows: Option<ViewRows>,
 ) -> crate::Result<ConvertSource> {
     let per_level =
@@ -751,11 +595,12 @@ fn view(
     let descr = metadata.metadata().file_metadata().schema_descr();
     // A child can span several leaves (an attribute of a nested type), so
     // leaves are told apart by the child's name.
-    let child = footer.meta.levels[level].child();
+    let kept = footer.meta.levels[levels.clone()].iter();
+    let kept: Vec<String> = kept.map(FileLevel::child).collect();
     let leaves = (0..descr.num_columns())
         .filter(|&leaf| {
             !per_level(descr.get_column_root_idx(leaf))
-                || descr.column(leaf).path().parts().get(1) == Some(&child)
+                || (descr.column(leaf).path().parts().get(1)).is_some_and(|c| kept.contains(c))
         })
         .collect();
     let fields: Vec<Arc<Field>> = metadata
@@ -767,7 +612,7 @@ fn view(
             DataType::Struct(children) if per_level(root) => Arc::new(
                 (**field)
                     .clone()
-                    .with_data_type(DataType::Struct([children[level].clone()].into())),
+                    .with_data_type(DataType::Struct(children[levels.clone()].into())),
             ),
             _ => field.clone(),
         })
