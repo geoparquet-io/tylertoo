@@ -7324,24 +7324,50 @@ pub(super) fn level_schemas(
     (source_schema, cluster_schema, out_schema)
 }
 
-fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
-    let mut names = vec![LEVEL_COLUMN, super::writer::INPUT_ROW_COLUMN];
-    if options.cluster {
-        names.push(POINT_COUNT_COLUMN);
+/// The name an output of `options` takes that a source column `name` would
+/// collide with, whatever its case. Beyond the per-level engines' columns
+/// these are the feature-once file's: `extent`, `levels`, and `levels_X` for
+/// each count or accumulated column `X`, which may itself gain a `_` here.
+fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
+    let counts = [
+        (options.cluster, POINT_COUNT_COLUMN),
+        (options.coalesce_lines, COALESCED_COUNT_COLUMN),
+    ];
+    let counts = || counts.into_iter().filter(|c| c.0).map(|c| c.1);
+    if let Some(name) = [
+        LEVEL_COLUMN,
+        super::writer::INPUT_ROW_COLUMN,
+        super::levels::EXTENT_COLUMN,
+        super::levels::LEVELS_COLUMN,
+    ]
+    .into_iter()
+    .chain(counts())
+    .find(|r| name.eq_ignore_ascii_case(r))
+    {
+        return Some(name);
     }
-    if options.coalesce_lines {
-        names.push(COALESCED_COUNT_COLUMN);
+    fn after<'n>(name: &'n str, prefix: &str) -> Option<&'n str> {
+        let (head, rest) = name.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(rest)
     }
-    names
+    let attribute = after(name, super::levels::ATTRIBUTE_PREFIX)?;
+    let of = |column: &str| after(attribute, column).map(|rest| rest.trim_start_matches('_'));
+    let taken = counts().any(|c| attribute.eq_ignore_ascii_case(c))
+        || options.cluster
+            && ((options.accumulate.iter()).any(|a| of(&a.column) == Some(""))
+                || (options.cluster_categories.as_deref())
+                    .is_some_and(|c| of(c).is_some_and(|rest| rest.starts_with(':'))));
+    taken.then_some("levels_*")
 }
 
 /// Rename any input column that collides (case-insensitively) with a reserved
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
 /// `point_count`, etc. converts instead of being rejected (#288). Each
-/// colliding column is renamed by appending `_`, looping until the name is
-/// unique against both the existing columns and the reserved names. The
-/// reserved output column stays authoritative.
+/// colliding column is renamed by appending `_` (a `levels_*` one by
+/// prepending it), looping until the name is unique against both the existing
+/// columns and the reserved names ([`reserved_as`]). The reserved output
+/// column stays authoritative.
 ///
 /// The rename is metadata-only and **order-preserving** — type, nullability,
 /// and field metadata are kept, and columns are not reordered — so every
@@ -7358,13 +7384,7 @@ pub(super) fn resolve_reserved_column_collisions(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (SchemaRef, Vec<(String, String)>) {
     let input_schema = descriptor.schema();
-    let reserved = reserved_output_columns(options);
-    let match_reserved = |name: &str| -> Option<&'static str> {
-        reserved
-            .iter()
-            .copied()
-            .find(|r| name.eq_ignore_ascii_case(r))
-    };
+    let match_reserved = |name: &str| reserved_as(options, name);
 
     let mut taken: HashSet<String> = input_schema
         .fields()
@@ -7382,8 +7402,13 @@ pub(super) fn resolve_reserved_column_collisions(
         };
         // Append `_` until the candidate collides with no existing column and
         // no reserved name. `_` can never introduce a `geom`/`geometry`
-        // substring, so geometry detection stays unaffected.
-        let mut candidate = format!("{name}_");
+        // substring, so geometry detection stays unaffected. A leading one
+        // takes a name out of `levels_*`, where the category labels, and so
+        // the names, are not known yet.
+        let mut candidate = match reserved_name {
+            "levels_*" => format!("_{name}"),
+            _ => format!("{name}_"),
+        };
         while taken.contains(&candidate.to_ascii_lowercase())
             || match_reserved(&candidate).is_some()
         {

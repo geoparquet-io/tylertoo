@@ -40,7 +40,7 @@ pub(super) const LEVELS_COLUMN: &str = "levels";
 /// The struct column holding the cells a row spans, over all its levels.
 pub(super) const EXTENT_COLUMN: &str = "extent";
 /// Prefix of a per-level attribute's column.
-const ATTRIBUTE_PREFIX: &str = "levels_";
+pub(super) const ATTRIBUTE_PREFIX: &str = "levels_";
 /// Field-metadata key marking a column this format adds. Its value is empty,
 /// or the name a per-level attribute is published under.
 const OWN_COLUMN_KEY: &str = "tylertoo:overview";
@@ -65,6 +65,16 @@ fn own(field: Field, publishes: &str) -> Field {
 /// The physical column of the per-level attribute `name`.
 fn attribute_column(name: &str) -> String {
     format!("{ATTRIBUTE_PREFIX}{name}")
+}
+
+/// Whether feature-once files, and no others, may take the column `name`,
+/// whatever its case.
+pub(crate) fn reserves(name: &str) -> bool {
+    name.eq_ignore_ascii_case(EXTENT_COLUMN)
+        || name.eq_ignore_ascii_case(LEVELS_COLUMN)
+        || name
+            .get(..ATTRIBUTE_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(ATTRIBUTE_PREFIX))
 }
 
 /// Every column name a file with the per-level attributes `attributes` takes:

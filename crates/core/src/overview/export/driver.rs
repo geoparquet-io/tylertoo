@@ -522,14 +522,15 @@ pub(crate) fn check_columns(
     {
         return Ok(Ok(()));
     }
-    let Some((overview, convert)) = predicted_overview(source, convert)? else {
+    let Some((overview, renamed)) = predicted_overview(source, convert)? else {
         return Ok(Ok(()));
     };
     let (schema, Some(geom_idx)) = (overview.schema(), overview.geometry_index()) else {
         return Ok(Ok(()));
     };
-    let options = without_category_counts(options, &convert);
-    let clustering = clustering_provenance(&convert);
+    // The tiles restore a renamed column's name where it is free (#359).
+    let options = without_category_counts(options, &[convert, &renamed]);
+    let clustering = clustering_provenance(&renamed);
     let resolve = |suppressed: HashSet<String>| {
         let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
         names.geometry = overview.geometry_name().map(str::to_owned);
@@ -560,7 +561,7 @@ pub(crate) fn check_columns(
     // The export withholds the counter when no line merged (#379), which
     // frees its name for an input column that was moved aside from it.
     let counted = resolve(HashSet::new());
-    if counted.is_err() && convert.coalesce_lines {
+    if counted.is_err() && renamed.coalesce_lines {
         let withheld = HashSet::from([COALESCED_COUNT_COLUMN.to_string()]);
         return Ok(resolve(withheld).or(counted));
     }
@@ -579,24 +580,33 @@ pub(crate) fn check_category_order(
         return Ok(());
     };
     let reader = OverviewFile::open(overview)?;
+    let renames = reader.resolved_schema().renames();
     let Some(categories) = reader
         .meta()
         .generalization
         .as_ref()
         .and_then(|g| g.clustering.as_ref())
         .and_then(|c| c.categories.as_ref())
-        .filter(|c| is_category_count(&c.column, name))
+        .filter(|c| {
+            is_category_count(&c.column, name)
+                || (renames.get(&c.column)).is_some_and(|source| is_category_count(source, name))
+        })
     else {
         return Ok(());
     };
+    let published = PublishedNames::from_reader(&reader);
+    if published_property_names(reader.schema(), &published).contains(name) {
+        return Ok(());
+    }
     let columns: Vec<String> = categories
         .values
         .iter()
-        .map(|value| categories.count_column(value))
+        .map(|value| {
+            published
+                .publish(&categories.count_column(value))
+                .to_string()
+        })
         .collect();
-    if columns.contains(name) {
-        return Ok(());
-    }
     Err(ExportError::FeatureOrderColumn {
         name: name.clone(),
         available: columns
@@ -609,8 +619,8 @@ pub(crate) fn check_category_order(
 
 /// `options` without the `--cluster-categories` count columns it names:
 /// their labels are values of the data.
-fn without_category_counts(options: &ExportOptions, convert: &ConvertOptions) -> ExportOptions {
-    let count = |name: &str| writes_category_count(convert, name);
+fn without_category_counts(options: &ExportOptions, converts: &[&ConvertOptions]) -> ExportOptions {
+    let count = |name: &str| converts.iter().any(|c| writes_category_count(c, name));
     let mut options = options.clone();
     options.feature_id = options.feature_id.filter(|name| !count(name));
     options.string_properties.retain(|name| !count(name));

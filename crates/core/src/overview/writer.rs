@@ -1655,7 +1655,7 @@ pub(crate) fn covering_name_for(column_name: &str) -> String {
 /// (#202). `Constant` (and any level/file without zoom metadata) returns the
 /// base cap; `ZoomScaled` doubles it per zoom step below the finest level's
 /// zoom, saturating at `usize::MAX`.
-fn effective_rg_cap(
+pub(super) fn effective_rg_cap(
     base: usize,
     policy: RowGroupSizePolicy,
     level_zoom: Option<u8>,

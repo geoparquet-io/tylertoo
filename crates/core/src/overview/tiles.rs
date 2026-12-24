@@ -1379,7 +1379,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         None,
         &convert_options,
-        Some(&overview_path),
+        Some((&overview_path, super::stream::Pass2Strategy::Pipelined)),
     )
     .ok()
     .and_then(|footprint| footprint.warning(CLI_REMEDIES));
@@ -2064,7 +2064,10 @@ pub(super) fn space_preflight(
         source,
         selection,
         &convert,
-        Some(&dir.join("overview.parquet")),
+        Some((
+            &dir.join("overview.parquet"),
+            super::stream::Pass2Strategy::Pipelined,
+        )),
     )
     .ok()?;
     if options.layer_column.is_some() {
@@ -2899,38 +2902,64 @@ mod tests {
     /// out; a layer of `--layer-column`, with labels of its own, warns.
     #[test]
     fn an_order_by_a_label_the_data_lacks_is_refused_after_the_convert() {
-        let run = |name: &str, layer_column: Option<String>| {
+        let run = |column: &str, name: &str, layer_column: Option<String>| {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("in.parquet");
             let geoms = [0.5, 10.0, -30.0].map(|x| Some(Geometry::Point(Point::new(x, 0.5))));
             let kinds = arrow_array::StringArray::from(vec!["a", "b", "a"]);
-            let kind = arrow_schema::Field::new("kind", arrow_schema::DataType::Utf8, false);
-            let extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
+            let kind = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
+            let mut extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
                 vec![(kind, std::sync::Arc::new(kinds))];
+            if column == "level" {
+                // Taken for a label's count only once the column is renamed.
+                let own =
+                    arrow_schema::Field::new("level:own", extra[0].0.data_type().clone(), false);
+                extra.push((own, extra[0].1.clone()));
+            }
             crate::overview::testutil::write_input_columns(&input, &geoms, false, extra);
             let output = dir.path().join("out.pmtiles");
             let mut options = zoomed_options(0, 2);
             options.convert.cluster = true;
-            options.convert.cluster_categories = Some("kind".into());
+            options.convert.cluster_categories = Some(column.into());
             options.export.feature_order = order_by(name);
             options.layer_column = layer_column;
             let result = convert_to_pmtiles(&TilesInput::Path(input), &output, &options);
             (result, output.exists())
         };
-        run("kind:b", None).0.unwrap();
-        let (result, written) = run("kind:missing", None);
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
-            ),
-            "{err:?}"
-        );
-        assert!(err.to_string().contains("\"kind:b\""), "{err}");
-        assert!(!written);
-        // One layer per row, so two of the three have no `kind:b`.
-        run("kind:b", Some("name".into())).0.unwrap();
+        run("level", "level:own", None).0.unwrap();
+        // The convert renames all but the first. The tiles restore the name,
+        // unless a column of the convert's own has it.
+        for (column, published, other) in [
+            ("kind", "kind", "kind"),
+            ("level", "level", "level_"),
+            ("levels", "levels", "levels_"),
+            ("point_count", "point_count_", "point_count"),
+        ] {
+            let present = format!("{published}:b");
+            run(column, &present, None).0.unwrap();
+            for absent in [
+                format!("{published}:missing"),
+                format!("{other}:missing"),
+                format!("{other}:b"),
+            ] {
+                if absent == present {
+                    continue;
+                }
+                let (result, written) = run(column, &absent, None);
+                let err = result.expect_err(&absent);
+                assert!(
+                    matches!(
+                        &err,
+                        TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
+                    ),
+                    "{err:?}"
+                );
+                assert!(err.to_string().contains(&format!("{present:?}")), "{err}");
+                assert!(!written);
+            }
+            // One layer per row, so two of the three have no `COL:b`.
+            run(column, &present, Some("name".into())).0.unwrap();
+        }
     }
 
     /// #949 review: with cells and no `--cluster`, only the cells hold the
