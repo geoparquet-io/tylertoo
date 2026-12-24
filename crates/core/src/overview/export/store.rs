@@ -19,6 +19,14 @@ impl MemberGeom {
         MemberGeom::Packed(grid, bytes.into())
     }
 
+    /// `bytes`, a valid packed geometry that spans `bbox`, as they are.
+    pub(super) fn of_packed(grid: Grid, bytes: &[u8], bbox: &TileBounds) -> Self {
+        if bytes[0] == 0 {
+            return MemberGeom::Point(geo::Point::new(bbox.lng_min, bbox.lat_min));
+        }
+        MemberGeom::Packed(grid, bytes.into())
+    }
+
     pub(super) fn unpack(&self) -> Result<Geometry<f64>, ExportError> {
         match self {
             MemberGeom::Point(p) => Ok(Geometry::Point(*p)),

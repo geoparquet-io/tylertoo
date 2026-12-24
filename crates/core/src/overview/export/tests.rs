@@ -8073,6 +8073,111 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
     }
 }
 
+/// A feature-once file's geometry near a tile corner at z13: its kind, the
+/// corner (the world's own, or one inside it), and per part its vertices, in
+/// half buffers from the corner.
+type PackedShape = (u8, bool, Vec<Vec<(i64, i64)>>);
+
+/// The members of `shape` at z13 from its bytes, and from the geometry
+/// unpacked, clipped and packed again.
+fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, finest: bool) {
+    let plane = FilePlane {
+        crs: None,
+        grid: Grid::for_tiles(14, 4096),
+    };
+    // A z13 tile is 2^19 cells wide; its 5 px buffer, 10240.
+    let corner = if *edge { 0 } else { 4099 << 19 };
+    let ring = |part: &[(i64, i64)]| -> LineString<f64> {
+        let cell = |d: i64| corner + d * 5120;
+        part.iter()
+            .map(|&(x, y)| plane.grid.centre((cell(x), cell(y))))
+            .collect()
+    };
+    let polygon = |part: &Vec<_>| geo::Polygon::new(ring(part), vec![]);
+    let geom: Geometry<f64> = match kind {
+        0 => Point(ring(&parts[0]).0[0]).into(),
+        1 => ring(&parts[0]).into(),
+        2 => geo::MultiLineString(parts.iter().map(|p| ring(p)).collect()).into(),
+        3 => polygon(&parts[0]).into(),
+        4 => geo::MultiPolygon(parts.iter().map(polygon).collect()).into(),
+        5 => geo::MultiPoint(ring(&parts[0]).points().collect()).into(),
+        _ => Geometry::GeometryCollection(geo::GeometryCollection(vec![
+            ring(&parts[0]).into(),
+            polygon(&parts[0]).into(),
+        ])),
+    };
+    let mut bytes = Vec::new();
+    plane.grid.pack(&mut bytes, &geom);
+    let opts = ExportOptions {
+        max_zoom_simplify_factor: factor,
+        ..Default::default()
+    };
+    let finest = finest.then_some((13, None));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let (gap, got) = file::packed_tile_members(
+        &bytes,
+        finest,
+        13,
+        (plane, &opts),
+        (0, u64::MAX),
+        &diagnostics,
+    )
+    .unwrap();
+    let mut placed = plane.grid.unpack(&bytes).unwrap();
+    plane.place_geometry(&mut placed);
+    let want = shared_tile_members(
+        (&placed, &mut None),
+        finest,
+        13,
+        (plane.grid, &opts),
+        (0, u64::MAX),
+        &diagnostics,
+    );
+    let shown = |members: TileMembers| -> BTreeMap<u64, String> {
+        let shown = |g: MemberGeom| match g {
+            MemberGeom::Point(p) => format!("{p:?}"),
+            MemberGeom::Packed(_, bytes) => format!("{bytes:?}"),
+        };
+        members.into_iter().map(|(k, g)| (k, shown(g))).collect()
+    };
+    assert_eq!(shown(got), shown(want));
+    assert_eq!(gap, GapBox::of(&placed));
+}
+
+/// The smallest cases of [`a_packed_shape_passes_as_its_clip_would`]: whole
+/// in four tiles, a repeated vertex, a ring closed twice, cut, simplified at
+/// the finest zoom, and copied past the date line.
+#[test]
+fn packed_shapes_by_a_tile_corner_pass_as_their_clips_would() {
+    let whole = vec![(-1, -1), (1, -1), (1, 1)];
+    let repeat = vec![(-1, -1), (1, -1), (1, -1), (1, 1), (0, 1)];
+    let closed = vec![(-1, -1), (1, -1), (1, 1), (0, 1), (-1, -1), (-1, -1)];
+    let cut = vec![(-1, -1), (9, -1), (9, 9)];
+    let straight = vec![(-1, -1), (0, 0), (1, 1)];
+    for part in [whole, repeat, closed, cut, straight] {
+        for (kind, edge) in (0..7).flat_map(|k| [(k, false), (k, true)]) {
+            for (factor, finest) in [(None, false), (None, true), (Some(1.0), true)] {
+                assert_passing_free(&(kind, edge, vec![part.clone()]), factor, finest);
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// A member is the file's bytes only where the clip would have left them.
+    #[test]
+    fn a_packed_shape_passes_as_its_clip_would(
+        kind in 0u8..7,
+        edge in proptest::bool::weighted(0.2),
+        parts in proptest::collection::vec(
+            proptest::collection::vec((-3i64..5, -3i64..5), 2..7), 1..3),
+        factor in proptest::option::of(proptest::sample::select(vec![0.0, 0.25, 40.0])),
+        finest in proptest::bool::ANY,
+    ) {
+        assert_passing_free(&(kind, edge, parts), factor, finest);
+    }
+}
+
 /// The smallest cases of [`packed_and_spilled_members_encode_the_same_tiles`]:
 /// each kind across the border of two tiles, its cuts off the grid.
 #[test]

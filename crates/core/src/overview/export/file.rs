@@ -456,13 +456,64 @@ pub(super) fn unpack(
     plane: FilePlane,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
     let packed = column.as_binary::<i32>();
-    range
-        .map(|i| {
-            let mut g = plane.grid.unpack(packed.value(i)).map_err(damaged)?;
-            plane.place_geometry(&mut g);
-            Ok(g)
-        })
-        .collect()
+    range.map(|i| unpack_one(packed.value(i), plane)).collect()
+}
+
+fn unpack_one(bytes: &[u8], plane: FilePlane) -> Result<Geometry<f64>, ExportError> {
+    let mut g = plane.grid.unpack(bytes).map_err(damaged)?;
+    plane.place_geometry(&mut g);
+    Ok(g)
+}
+
+/// The box of a packed geometry, over every vertex, and whether
+/// [`FilePlane::place_geometry`] may have a vertex to drop from it.
+fn packed_box(bytes: &[u8], plane: FilePlane) -> Result<Option<(TileBounds, bool)>, ExportError> {
+    let (cells, repeats) = plane.grid.walk(bytes).map_err(damaged)?;
+    Ok(cells.map(|[x0, y0, x1, y1]| {
+        // Cells grow south, the plane north.
+        let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
+        (TileBounds::new(min.x, min.y, max.x, max.y), repeats)
+    }))
+}
+
+/// [`shared_tile_members`] of the packed geometry `bytes`, and its gap box.
+/// PERF (#840): where every tile it reaches holds it whole, as nine in ten
+/// shapes are, the members share the file's own bytes, and nothing is
+/// unpacked, clipped or packed.
+pub(super) fn packed_tile_members(
+    bytes: &[u8],
+    finest: Finest<'_>,
+    zoom: u8,
+    (plane, opts): (FilePlane, &ExportOptions),
+    window: (u64, u64),
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(GapBox, TileMembers), ExportError> {
+    let Some((bbox, repeats)) = packed_box(bytes, plane)? else {
+        return Ok((GapBox::NONE, Vec::new()));
+    };
+    let gap = GapBox::of_box(&bbox);
+    let simplified = finest.is_some()
+        && match bytes[0] {
+            2 | 5 => finest_factor(true, opts) > 0.0,
+            3 | 6 => finest_factor(false, opts) > 0.0,
+            _ => false,
+        };
+    let mut whole =
+        (!repeats && !simplified).then(|| MemberGeom::of_packed(plane.grid, bytes, &bbox));
+    if let Some(geom) = &whole {
+        if let Some(keys) = tiles_if_whole(&bbox, zoom, opts, window) {
+            return Ok((gap, keys.into_iter().map(|k| (k, geom.clone())).collect()));
+        }
+    }
+    let members = shared_tile_members(
+        (&unpack_one(bytes, plane)?, &mut whole),
+        finest,
+        zoom,
+        (plane.grid, opts),
+        window,
+        diagnostics,
+    );
+    Ok((gap, members))
 }
 
 /// Each row's box, over every vertex as a covering's is.
@@ -474,14 +525,7 @@ pub(super) fn packed_boxes(
     (0..packed.len())
         .into_par_iter()
         .with_min_len(256)
-        .map(|i| {
-            let cells = plane.grid.span(packed.value(i)).map_err(damaged)?;
-            Ok(cells.map(|[x0, y0, x1, y1]| {
-                // Cells grow south, the plane north.
-                let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
-                TileBounds::new(min.x, min.y, max.x, max.y)
-            }))
-        })
+        .map(|i| Ok(packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox)))
         .collect()
 }
 
