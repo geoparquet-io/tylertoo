@@ -203,9 +203,9 @@ pub struct CoalesceInput<'a> {
     /// Caller-owned feature identifier (typically the source row index).
     pub index: usize,
     /// The feature's geometry. Only single lines participate in chaining: a
-    /// `LineString`, or a `MultiLineString` with one part of two or more
-    /// vertices. Everything else passes through as unmerged singletons
-    /// (still gated and thinned as chains of one).
+    /// `LineString`, or a `MultiLineString` with one non-empty part.
+    /// Everything else passes through as unmerged singletons (still gated
+    /// and thinned as chains of one).
     pub geom: &'a Geometry<f64>,
     /// Cell-winner sort key (Q1 ranking), for priority inheritance.
     pub sort_key: Option<f64>,
@@ -597,17 +597,19 @@ fn assemble_walk<'c>(
     (out_members, out_coords)
 }
 
-/// The run a line chains by: a `LineString`'s, or that of the only part of a
-/// `MultiLineString` with two or more vertices (shorter parts draw nothing,
-/// so they neither block a join nor survive one). `None` is not chainable.
+/// The run a line chains by, of two or more vertices: a `LineString`'s, or
+/// that of the only non-empty part of a `MultiLineString`. It is every vertex
+/// the feature has, so a join drops nothing and the feature's bbox, which
+/// ranks it, is the run's. `None` is not chainable.
 fn chain_run(g: &Geometry<f64>) -> Option<&[geo::Coord<f64>]> {
     let parts = match g {
         Geometry::LineString(ls) => std::slice::from_ref(ls),
         Geometry::MultiLineString(mls) => &mls.0[..],
         _ => return None,
     };
-    let mut drawn = parts.iter().map(|p| &p.0[..]).filter(|c| c.len() >= 2);
-    drawn.next().filter(|_| drawn.next().is_none())
+    let mut runs = parts.iter().map(|p| &p.0[..]).filter(|c| !c.is_empty());
+    runs.next()
+        .filter(|c| c.len() >= 2 && runs.next().is_none())
 }
 
 /// Fewest lines [`ExactChains::new`] ranks in parallel.
@@ -1843,8 +1845,8 @@ mod tests {
     fn one_part_multilinestring_joins_as_its_line_does() {
         let a = mls(&[&[(0.0, 0.0), (100.0, 0.0)]]);
         let b = ls(&[(200.0, 0.0), (100.0, 0.0)]);
-        // Parts under two vertices draw nothing, so this is one line too.
-        let c = mls(&[&[], &[(200.0, 0.0), (300.0, 0.0)], &[(9.0, 9.0)]]);
+        // Empty parts hold nothing, so this is one line too.
+        let c = mls(&[&[], &[(200.0, 0.0), (300.0, 0.0)], &[]]);
         let out = run(&[input(0, &a), input(1, &b), input(2, &c)], TINY_GSD);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].count, 3);
@@ -1852,6 +1854,17 @@ mod tests {
             coords_of(&out[0].geom),
             [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
         );
+    }
+
+    /// A join would drop the stray vertex, yet rank the line by a bbox that
+    /// holds it.
+    #[test]
+    fn a_line_beside_a_one_vertex_part_passes_through() {
+        let a = mls(&[&[(0.0, 0.0), (1.0, 0.0)], &[(100.0, 100.0)]]);
+        let b = ls(&[(1.0, 0.0), (3.0, 0.0)]);
+        let out = run(&[input(0, &a), input(1, &b)], TINY_GSD);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!((&*out[0].geom, &*out[1].geom), (&a, &b));
     }
 
     /// Two lines from 0.0 to -0.0 join by bits and dedupe by value.

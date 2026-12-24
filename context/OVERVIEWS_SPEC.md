@@ -1167,9 +1167,9 @@ only to files that opt in (i.e. files whose footer carries a
 ### 13.1 Model (normative)
 
 Coalescing applies to **line features only** (LineString rows, and
-MultiLineString rows with exactly one part of two or more vertices,
-which chain as that part would; other MultiLineString rows pass
-through unmerged, and points and polygons are unaffected) and to
+MultiLineString rows whose only non-empty part has two or more
+vertices, which chain as that part would; other MultiLineString rows
+pass through unmerged, and points and polygons are unaffected) and to
 **`duplicating` mode only** (§13.5). Whether a producer enables it by
 default is an implementation choice (§13.6); the partitioning-mode
 behavior of a default-on producer is constrained by §13.5.
