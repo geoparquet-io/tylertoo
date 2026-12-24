@@ -239,26 +239,42 @@ fn bind_holes(shells: &mut [Vec<TileRing>], holes: Vec<TileRing>) {
     if holes.is_empty() {
         return;
     }
-    let boxes: Vec<_> = holes.iter().map(ring_box).collect();
-    // Holes by min x, so a shell considers only those starting in its x range.
-    let mut by_x: Vec<usize> = (0..holes.len()).collect();
-    by_x.sort_unstable_by_key(|&k| boxes[k].0);
-    let xs: Vec<i32> = by_x.iter().map(|&k| boxes[k].0).collect();
-    // Smallest shell first, the first of equal ones: the first shell found to
-    // contain a hole is its target, and the hole is not tried again.
+    // Smallest shell first, the first of equal ones.
     let mut order: Vec<(i64, usize)> = shells
         .iter()
         .enumerate()
         .map(|(i, s)| (ring_area2(&s[0]).abs(), i))
         .collect();
     order.sort_unstable();
-    let mut targets: Vec<Option<usize>> = vec![None; holes.len()];
-    for (_, i) in order {
-        let shell = &shells[i][0];
-        let shell_box = ring_box(shell);
+    let targets = first_containers(
+        &holes.iter().collect::<Vec<_>>(),
+        order.iter().map(|&(_, i)| &shells[i][0]),
+    );
+    for (hole, target) in holes.into_iter().zip(targets) {
+        if let Some(k) = target {
+            shells[order[k].1].push(hole);
+        }
+    }
+}
+
+/// For each of `rings`, the position of the first of `containers` it lies
+/// inside. None of the rings may cross a container.
+fn first_containers<'a>(
+    rings: &[&TileRing],
+    containers: impl Iterator<Item = &'a TileRing>,
+) -> Vec<Option<usize>> {
+    let boxes: Vec<_> = rings.iter().map(|r| ring_box(r)).collect();
+    // Rings by min x, so a container considers only those starting in its x
+    // range.
+    let mut by_x: Vec<usize> = (0..rings.len()).collect();
+    by_x.sort_unstable_by_key(|&k| boxes[k].0);
+    let xs: Vec<i32> = by_x.iter().map(|&k| boxes[k].0).collect();
+    let mut found: Vec<Option<usize>> = vec![None; rings.len()];
+    for (i, container) in containers.enumerate() {
+        let container_box = ring_box(container);
         let (lo, hi) = (
-            xs.partition_point(|&x| x < shell_box.0),
-            xs.partition_point(|&x| x <= shell_box.2),
+            xs.partition_point(|&x| x < container_box.0),
+            xs.partition_point(|&x| x <= container_box.2),
         );
         let candidates: Vec<usize> = by_x[lo..hi]
             .iter()
@@ -266,30 +282,29 @@ fn bind_holes(shells: &mut [Vec<TileRing>], holes: Vec<TileRing>) {
             .filter(|&k| {
                 #[cfg(test)]
                 BIND_TESTS.with(|c| c.set(c.get() + 1));
-                targets[k].is_none() && box_within(boxes[k], shell_box)
+                found[k].is_none() && box_within(boxes[k], container_box)
             })
             .collect();
-        // Share one edge scan across the candidate holes. The exact locator
-        // also retries boundary vertices and midpoints when necessary.
-        let rings: Vec<&TileRing> = candidates.iter().map(|&k| &holes[k]).collect();
-        for (k, location) in candidates.into_iter().zip(locate_rings(&rings, shell)) {
+        // Share one edge scan across the candidates. The exact locator also
+        // retries boundary vertices and midpoints when necessary.
+        let near: Vec<&TileRing> = candidates.iter().map(|&k| rings[k]).collect();
+        for (k, location) in candidates.into_iter().zip(locate_rings(&near, container)) {
             if location == Loc::Inside {
-                targets[k] = Some(i);
+                found[k] = Some(i);
             }
         }
     }
-    for (hole, target) in holes.into_iter().zip(targets) {
-        if let Some(i) = target {
-            shells[i].push(hole);
-        }
-    }
+    found
 }
 
 #[cfg(test)]
 thread_local! {
     /// [`check_polygons`] calls on this thread.
     pub(super) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Hole/shell pairs [`bind_holes`] considered on this thread.
+    /// Ring edges [`locate2`] and [`locate_points`] compared with a point on
+    /// this thread, and one per edge walked.
+    static LOCATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Ring/container pairs [`first_containers`] considered on this thread.
     static BIND_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -668,15 +683,28 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
     }
     let parts: Vec<&[TileRing]> = parts.iter().map(AsRef::as_ref).collect();
     let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p[0])).collect();
-    let in_fill = |inner: &[TileRing], outer: &[TileRing]| -> bool {
-        locate_ring(&inner[0], &outer[0]) == Loc::Inside
-            && !outer[1..]
-                .iter()
-                .any(|h| locate_ring(&inner[0], h) == Loc::Inside)
-    };
-    let nested = strip_box_pairs(&boxes, |i, j| {
-        (box_within(boxes[i], boxes[j]) && in_fill(parts[i], parts[j]))
-            || (box_within(boxes[j], boxes[i]) && in_fill(parts[j], parts[i]))
+    // Pairs of nested boxes, grouped by outer part, so each part's rings are
+    // walked once for all the parts in its box: a merged part can hold
+    // thousands of islands in thousands of lakes (NZ tile 11/2018/1250).
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    strip_box_pairs(&boxes, |i, j| {
+        for (inner, outer) in [(i, j), (j, i)] {
+            if box_within(boxes[inner], boxes[outer]) {
+                pairs.push((outer as u32, inner as u32));
+            }
+        }
+        false
+    });
+    pairs.sort_unstable();
+    let nested = pairs.chunk_by(|a, b| a.0 == b.0).any(|group| {
+        let outer = parts[group[0].0 as usize];
+        let inner: Vec<&TileRing> = group.iter().map(|&(_, i)| &parts[i as usize][0]).collect();
+        let inside: Vec<&TileRing> = inner
+            .iter()
+            .zip(locate_rings(&inner, &outer[0]))
+            .filter_map(|(&ring, at)| (at == Loc::Inside).then_some(ring))
+            .collect();
+        !inside.is_empty() && first_containers(&inside, outer[1..].iter()).contains(&None)
     });
     if nested {
         return Err(Defect::NestedShells);
@@ -760,6 +788,8 @@ fn locate2(p: (i64, i64), ring: &TileRing) -> Loc {
     let mut inside = false;
     // Compare edge y coordinates on their original grid. These bounds also
     // handle negative half-grid queries without doubling every endpoint.
+    #[cfg(test)]
+    LOCATE_STEPS.with(|c| c.set(c.get() + ring.len()));
     let floor_y = p.1.div_euclid(2);
     let ceil_y = floor_y + (p.1 & 1);
     for w in ring.windows(2) {
@@ -797,6 +827,8 @@ fn locate_points(points: &[(i64, i64)], ring: &TileRing) -> Vec<Loc> {
         let (ya, yb) = (2 * i64::from(w[0].1), 2 * i64::from(w[1].1));
         let lo = ys.partition_point(|&y| y < ya.min(yb));
         let hi = ys.partition_point(|&y| y <= ya.max(yb));
+        #[cfg(test)]
+        LOCATE_STEPS.with(|c| c.set(c.get() + 1 + hi - lo));
         for &i in &order[lo..hi] {
             let i = i as usize;
             match edge_step(points[i], w[0], w[1]) {
@@ -1271,6 +1303,114 @@ mod tests {
         );
         let lake = vec![square(0, 0, 20, 20), square(2, 2, 18, 18)];
         assert_eq!(check_polygons(&[lake, inner]), Ok(()));
+    }
+
+    /// NZ tile 11/2018/1250 merges into one part with thousands of holes and
+    /// an island in many of them: each island must not walk the whole shell
+    /// and every hole.
+    #[test]
+    fn nesting_work_follows_the_edges_not_islands_times_edges() {
+        const N: i32 = 40;
+        // A shell with a sawtooth top edge, so its ring is long too.
+        let mut shell = vec![(0, 0), (10 * N, 0)];
+        shell.extend((0..10 * N).rev().map(|x| (x, 10 * N + 1 + x % 2)));
+        let mut rings = vec![ring(&shell)];
+        let mut parts = Vec::new();
+        for (c, r) in (0..N).flat_map(|c| (0..N).map(move |r| (c, r))) {
+            let (x, y) = (10 * c, 10 * r);
+            rings.push(square(x + 1, y + 1, x + 9, y + 9));
+            parts.push(vec![square(x + 3, y + 3, x + 6, y + 6)]);
+        }
+        parts.push(rings);
+        let edges: usize = parts.iter().flatten().map(|r| r.len() - 1).sum();
+        LOCATE_STEPS.with(|c| c.set(0));
+        assert_eq!(shells_nested(&parts), Ok(()));
+        let steps = LOCATE_STEPS.with(|c| c.get());
+        assert!(steps < 16 * edges, "{steps} steps for {edges} edges");
+    }
+
+    /// [`shells_nested`] pair by pair, each island against its outer part's
+    /// shell and every hole: what the grouped test must answer.
+    fn shells_nested_by_pair(parts: &[Vec<TileRing>]) -> bool {
+        parts.iter().enumerate().any(|(i, inner)| {
+            parts.iter().enumerate().any(|(j, outer)| {
+                i != j
+                    && locate_ring(&inner[0], &outer[0]) == Loc::Inside
+                    && !outer[1..]
+                        .iter()
+                        .any(|h| locate_ring(&inner[0], h) == Loc::Inside)
+            })
+        })
+    }
+
+    /// The ring of quadtree cell `path` (quadrants from the root down), each
+    /// side moved in by `inset`: a square, or its corner-cut or diamond form.
+    fn cell_ring(path: &[u8], inset: i32, shape: u8, start: usize) -> TileRing {
+        let (mut x, mut y, mut w) = (-512, -512, 1024);
+        for q in path {
+            w /= 2;
+            x += w * i32::from(q & 1);
+            y += w * i32::from(q >> 1);
+        }
+        let (x0, y0, x1, y1) = (x + inset, y + inset, x + w - inset, y + w - inset);
+        let mut pts = match shape {
+            0 => vec![(x0 + 1, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0 + 1)],
+            1 => vec![
+                ((x0 + x1) / 2, y0),
+                (x1, (y0 + y1) / 2),
+                ((x0 + x1) / 2, y1),
+                (x0, (y0 + y1) / 2),
+            ],
+            _ => vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+        };
+        let n = pts.len();
+        pts.rotate_left(start % n);
+        ring(&pts)
+    }
+
+    #[test]
+    fn grouped_nesting_answers_as_the_pairwise_test() {
+        use proptest::prelude::*;
+
+        // A part is a quadtree cell with a hole in some of its quadrants. A
+        // deeper cell lies in the hole of its quadrant, or in the fill when
+        // there is none. The odd diamond touches or crosses; a crossing is
+        // the sweep's to report.
+        let part = (0u8..16, (0u8..16, 0u8..16), 0usize..5);
+        let cells = prop::collection::btree_map(prop::collection::vec(0u8..4, 0..5), part, 2..24)
+            .prop_map(|cells| {
+                let parts = cells
+                    .into_iter()
+                    .map(|(path, (lakes, (shell, lake), start))| {
+                        let d = 2 * path.len() as i32;
+                        let mut rings = vec![cell_ring(&path, d, shell, start)];
+                        for q in (0u8..4).filter(|q| lakes >> q & 1 == 1) {
+                            let path: Vec<u8> = path.iter().copied().chain([q]).collect();
+                            rings.push(cell_ring(&path, d + 1, lake, start));
+                        }
+                        rings
+                    });
+                parts.collect::<Vec<_>>()
+            });
+        let seen = std::cell::RefCell::new([0usize; 3]);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&cells, |parts| {
+                let found = check_polygons(&parts);
+                let k = match found {
+                    Ok(()) => 0,
+                    Err(Defect::NestedShells) => 1,
+                    Err(_) => 2,
+                };
+                seen.borrow_mut()[k] += 1;
+                if k < 2 {
+                    prop_assert_eq!(k == 1, shells_nested_by_pair(&parts));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let [valid, nested, _] = seen.into_inner();
+        assert!(valid > 20 && nested > 20, "valid {valid} nested {nested}");
     }
 
     #[test]
