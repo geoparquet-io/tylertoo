@@ -151,6 +151,7 @@ mod tile_trace;
 mod valve_counter;
 mod wkb;
 pub(crate) mod wkb_column;
+mod world;
 
 // The supported API (#437): the product entry points, their options,
 // reports and errors, and the field types needed to build, read and match
@@ -321,6 +322,9 @@ pub mod internal {
     }
     pub mod wkb {
         pub use crate::wkb::*;
+    }
+    pub mod world {
+        pub use crate::world::*;
     }
     #[cfg(feature = "fuzzing")]
     pub mod fuzz {
