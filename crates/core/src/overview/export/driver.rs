@@ -521,13 +521,14 @@ pub(crate) fn check_columns(
     {
         return Ok(Ok(()));
     }
+    // By the names the caller used: the convert may rename the column.
+    let options = without_category_counts(options, convert);
     let Some((overview, convert)) = predicted_overview(source, convert)? else {
         return Ok(Ok(()));
     };
     let (schema, Some(geom_idx)) = (overview.schema(), overview.geometry_index()) else {
         return Ok(Ok(()));
     };
-    let options = without_category_counts(options, &convert);
     let clustering = clustering_provenance(&convert);
     let resolve = |suppressed: HashSet<String>| {
         let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
@@ -578,20 +579,25 @@ pub(crate) fn check_category_order(
         return Ok(());
     };
     let reader = OverviewReader::open(overview)?;
+    let published = PublishedNames::from_reader(&reader);
     let Some(categories) = reader
         .meta()
         .generalization
         .as_ref()
         .and_then(|g| g.clustering.as_ref())
         .and_then(|c| c.categories.as_ref())
-        .filter(|c| is_category_count(&c.column, name))
+        .filter(|c| is_category_count(published.publish(&c.column), name))
     else {
         return Ok(());
     };
     let columns: Vec<String> = categories
         .values
         .iter()
-        .map(|value| categories.count_column(value))
+        .map(|value| {
+            published
+                .publish(&categories.count_column(value))
+                .to_string()
+        })
         .collect();
     if columns.contains(name) {
         return Ok(());

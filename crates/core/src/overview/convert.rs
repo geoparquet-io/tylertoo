@@ -7364,9 +7364,10 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
 /// `point_count`, etc. converts instead of being rejected (#288). Each
-/// colliding column is renamed by appending `_`, looping until the name is
-/// unique against both the existing columns and the reserved names. The
-/// reserved output column stays authoritative.
+/// colliding column is renamed by appending `_` (a `levels_*` one by
+/// prepending it), looping until the name is unique against both the existing
+/// columns and the reserved names ([`reserved_as`]). The reserved output
+/// column stays authoritative.
 ///
 /// The rename is metadata-only and **order-preserving** — type, nullability,
 /// and field metadata are kept, and columns are not reordered — so every

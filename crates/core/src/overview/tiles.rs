@@ -2899,38 +2899,44 @@ mod tests {
     /// out; a layer of `--layer-column`, with labels of its own, warns.
     #[test]
     fn an_order_by_a_label_the_data_lacks_is_refused_after_the_convert() {
-        let run = |name: &str, layer_column: Option<String>| {
+        let run = |column: &str, label: &str, layer_column: Option<String>| {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("in.parquet");
             let geoms = [0.5, 10.0, -30.0].map(|x| Some(Geometry::Point(Point::new(x, 0.5))));
             let kinds = arrow_array::StringArray::from(vec!["a", "b", "a"]);
-            let kind = arrow_schema::Field::new("kind", arrow_schema::DataType::Utf8, false);
+            let kind = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
             let extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
                 vec![(kind, std::sync::Arc::new(kinds))];
             crate::overview::testutil::write_input_columns(&input, &geoms, false, extra);
             let output = dir.path().join("out.pmtiles");
             let mut options = zoomed_options(0, 2);
             options.convert.cluster = true;
-            options.convert.cluster_categories = Some("kind".into());
-            options.export.feature_order = order_by(name);
+            options.convert.cluster_categories = Some(column.into());
+            options.export.feature_order = order_by(&format!("{column}:{label}"));
             options.layer_column = layer_column;
             let result = convert_to_pmtiles(&TilesInput::Path(input), &output, &options);
             (result, output.exists())
         };
-        run("kind:b", None).0.unwrap();
-        let (result, written) = run("kind:missing", None);
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
-            ),
-            "{err:?}"
-        );
-        assert!(err.to_string().contains("\"kind:b\""), "{err}");
-        assert!(!written);
-        // One layer per row, so two of the three have no `kind:b`.
-        run("kind:b", Some("name".into())).0.unwrap();
+        // The convert renames the last two, and the tiles restore them.
+        for column in ["kind", "level", "levels"] {
+            run(column, "b", None).0.unwrap();
+            let (result, written) = run(column, "missing", None);
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    TilesError::ExportColumns(ExportError::FeatureOrderColumn { .. })
+                ),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string().contains(&format!("\"{column}:b\"")),
+                "{err}"
+            );
+            assert!(!written);
+            // One layer per row, so two of the three have no `COL:b`.
+            run(column, "b", Some("name".into())).0.unwrap();
+        }
     }
 
     /// #949 review: with cells and no `--cluster`, only the cells hold the

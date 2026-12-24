@@ -352,8 +352,25 @@ impl PublishedNames {
             }
         }
         let descriptor = reader.resolved_schema();
+        let mut restored = descriptor.publication_names(&suppressed);
+        // `COL:value` counts follow their column's name.
+        let categories = (meta.generalization.as_ref())
+            .and_then(|g| g.clustering.as_ref())
+            .and_then(|c| c.categories.as_ref());
+        if let Some((c, source)) = categories.and_then(|c| Some((c, restored.get(&c.column)?))) {
+            let of_source = super::super::level::ClusterCategories {
+                column: source.clone(),
+                values: Vec::new(),
+            };
+            for value in &c.values {
+                let name = of_source.count_column(value);
+                if descriptor.schema().column_with_name(&name).is_none() {
+                    restored.insert(c.count_column(value), name);
+                }
+            }
+        }
         let names = Self {
-            restored: descriptor.publication_names(&suppressed),
+            restored,
             suppressed,
             covering: descriptor
                 .covering()
