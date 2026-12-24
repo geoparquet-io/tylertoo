@@ -738,15 +738,28 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
     // Pairs of nested boxes, grouped by outer part, so each part's rings are
     // walked once for all the parts in its box: a merged part can hold
     // thousands of islands in thousands of lakes (NZ tile 11/2018/1250).
+    // A deep stack holds pairs without bound, so they are tested whenever
+    // there are as many as vertices: less memory than the edges take, and a
+    // walk of every ring is about a step a pair.
+    let most: usize = parts.iter().flat_map(|p| p.iter()).map(Vec::len).sum();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    strip_box_pairs(&boxes, |i, j| {
+    let nested = strip_box_pairs(&boxes, |i, j| {
         for (inner, outer) in [(i, j), (j, i)] {
             if box_within(boxes[inner], boxes[outer]) {
                 pairs.push((outer as u32, inner as u32));
             }
         }
-        false
-    });
+        pairs.len() >= most && any_nested(&parts, &mut pairs)
+    }) || any_nested(&parts, &mut pairs);
+    if nested {
+        return Err(Defect::NestedShells);
+    }
+    Ok(())
+}
+
+/// Does the outer part's fill hold the inner part, for any of these (outer,
+/// inner) `pairs`? They are taken out.
+fn any_nested(parts: &[&[TileRing]], pairs: &mut Vec<(u32, u32)>) -> bool {
     pairs.sort_unstable();
     let nested = pairs.chunk_by(|a, b| a.0 == b.0).any(|group| {
         let outer = parts[group[0].0 as usize];
@@ -758,10 +771,8 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
             .collect();
         !inside.is_empty() && first_containers(&inside, outer[1..].iter()).contains(&None)
     });
-    if nested {
-        return Err(Defect::NestedShells);
-    }
-    Ok(())
+    pairs.clear();
+    nested
 }
 
 fn box_within(inner: (i32, i32, i32, i32), outer: (i32, i32, i32, i32)) -> bool {
@@ -1379,6 +1390,49 @@ mod tests {
         assert_eq!(shells_nested(&parts), Ok(()));
         let steps = LOCATE_STEPS.with(|c| c.get());
         assert!(steps < 16 * edges, "{steps} steps for {edges} edges");
+    }
+
+    /// A deep stack of shells pairs every part with all it holds: the check
+    /// stops long before it has seen them all.
+    #[test]
+    fn a_deep_stack_of_shells_is_found_before_all_its_pairs() {
+        const N: i32 = 400;
+        let parts: Vec<_> = (0..N)
+            .map(|i| vec![square(i, i, 2 * N - i, 2 * N - i)])
+            .collect();
+        let vertices: usize = parts.iter().flatten().map(Vec::len).sum();
+        let compared = &crate::box_pairs::SWEEP_CANDIDATES;
+        compared.with(|c| c.set(0));
+        assert_eq!(shells_nested(&parts), Err(Defect::NestedShells));
+        let pairs = compared.with(std::cell::Cell::get);
+        assert!(
+            pairs <= vertices as u64,
+            "{pairs} pairs, {vertices} vertices"
+        );
+    }
+
+    /// Frames, each in the hole of the one before, are valid however many
+    /// pairs they make; one without its hole nests all the frames in it,
+    /// wherever in the stack it is.
+    #[test]
+    fn a_deep_stack_of_frames_nests_only_in_a_filled_one() {
+        const N: usize = 60;
+        let frames: Vec<_> = (0..N as i32)
+            .map(|k| (2 * k, 4 * N as i32 - 2 * k))
+            .map(|(a, b)| vec![square(a, a, b, b), square(a + 1, a + 1, b - 1, b - 1)])
+            .collect();
+        let vertices: usize = frames.iter().flatten().map(Vec::len).sum();
+        let pairs = N * (N - 1) / 2;
+        assert!(pairs > 2 * vertices, "several batches");
+        LOCATE_STEPS.with(|c| c.set(0));
+        assert_eq!(shells_nested(&frames), Ok(()));
+        let steps = LOCATE_STEPS.with(std::cell::Cell::get);
+        assert!(steps < 6 * pairs, "{steps} steps for {pairs} pairs");
+        for k in 0..N {
+            let mut parts = frames.clone();
+            parts[k].truncate(1);
+            assert_eq!(shells_nested(&parts).is_err(), k + 1 < N, "frame {k}");
+        }
     }
 
     /// [`shells_nested`] pair by pair, each island against its outer part's
