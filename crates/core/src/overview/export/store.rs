@@ -1271,8 +1271,8 @@ pub(super) fn fill_member_store(
 }
 
 /// Decode one band batch and fan its members out: per including level, clip
-/// every feature (in parallel) at the level's zoom over the **full** key
-/// range, then route each member to its `(level, partition wave)` bucket
+/// every feature (in parallel) at the level's zoom over the level's planned
+/// keys, then route each member to its `(level, partition wave)` bucket
 /// before the next level is clipped, so one level's clipped batch is held at
 /// a time. A member the clip left whole shares the feature's decoded
 /// geometry with every other level's (#815). The legacy analogue is
@@ -1340,6 +1340,11 @@ pub(super) fn fanout_batch_members(
     let mut routed = t_route.elapsed();
     for &k in &targets {
         let plan = &plans[k];
+        // A tile range plans a slice of the level: clip into that alone.
+        let window = (
+            plan.partitions[0].key_lo,
+            plan.partitions[plan.partitions.len() - 1].key_hi,
+        );
         let finest = (k + 1 == plans.len()).then_some((plan.zoom, ctx.pins));
         let clipped: RowMembers = geoms
             .par_iter()
@@ -1354,7 +1359,7 @@ pub(super) fn fanout_batch_members(
                                 finest,
                                 plan.zoom,
                                 opts,
-                                (0, u64::MAX),
+                                window,
                                 diagnostics,
                             )
                         })
