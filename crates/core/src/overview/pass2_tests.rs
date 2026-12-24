@@ -454,12 +454,18 @@ fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
     }
 }
 
-/// A memory profile may not change a file's bytes.
+/// A memory profile may not change a file's bytes: not where the rows of all
+/// levels together end a row group either.
 #[test]
 fn every_memory_profile_writes_the_same_file() {
     let dir = tempfile::tempdir().unwrap();
     let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
-    write(&input, &fixture());
+    let geoms = fixture();
+    let text = "x".repeat(100_000);
+    let heavy: StringArray = geoms.iter().map(|_| Some(&text)).collect();
+    let heavy: ArrayRef = Arc::new(heavy);
+    let column = (Field::new("heavy", DataType::Utf8, false), heavy);
+    super::testutil::write_input_columns(&input, &geoms, true, vec![column]);
     for layout in [Layout::Working, Layout::Product] {
         let [auto, bounded, speed] = [
             MemoryProfile::Auto,
@@ -469,13 +475,17 @@ fn every_memory_profile_writes_the_same_file() {
         .map(|profile| {
             let options = ConvertOptions {
                 profile,
-                max_row_group_size: 64,
-                ..clustered(zooms(0, 6))
+                ..zooms(0, 6)
             };
             convert_to_overviews_strategy(&input, &out, &options, once(layout)).unwrap();
             std::fs::read(&out).unwrap()
         });
         assert!(auto == bounded && auto == speed, "{layout:?}");
+        let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+        let levels = LevelsReader::open(&out).unwrap().meta().levels.len();
+        let bands = if layout == Layout::Product { levels } else { 1 };
+        let groups = file.metadata().num_row_groups();
+        assert!(groups > bands, "{layout:?}: {groups} groups");
     }
 }
 
