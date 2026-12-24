@@ -1379,7 +1379,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         None,
         &convert_options,
-        Some(&overview_path),
+        Some((&overview_path, super::stream::Pass2Strategy::Pipelined)),
     )
     .ok()
     .and_then(|footprint| footprint.warning(CLI_REMEDIES));
@@ -2064,7 +2064,10 @@ pub(super) fn space_preflight(
         source,
         selection,
         &convert,
-        Some(&dir.join("overview.parquet")),
+        Some((
+            &dir.join("overview.parquet"),
+            super::stream::Pass2Strategy::Pipelined,
+        )),
     )
     .ok()?;
     if options.layer_column.is_some() {

@@ -265,10 +265,6 @@ pub(crate) enum Pass2Strategy {
     Pipelined,
     /// Each row once, with what it draws at every level
     /// ([`super::pass2`], #840), for tiles of `extent` units.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#840: export must read it first")
-    )]
     RowsOnce { layout: Layout, extent: u32 },
 }
 
@@ -2994,7 +2990,7 @@ fn preflight(
     source: &ConvertSource,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Pass2Strategy)>,
 ) -> Result<Preflight, ConvertError> {
     // Probe once for this conversion; every phase borrows the resulting budget.
     preflight_with_memory_limit(
@@ -3015,7 +3011,7 @@ fn preflight_with_memory_limit(
     memory_limit: Option<super::pipeline::MemoryLimit>,
     skip_memory_preflight: bool,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Pass2Strategy)>,
 ) -> Result<Preflight, ConvertError> {
     diagnostics.set_accounting_spill_dir(options.spill_dir.as_deref());
     diagnostics
@@ -3340,7 +3336,7 @@ fn run_front_half(
     options: &ConvertOptions,
     rss: &mut RssTracker,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Pass2Strategy)>,
 ) -> Result<FrontHalf, ConvertError> {
     // A numeric sort key and a categorical class ranking would both drive
     // `AssignFeature::sort_key` (Q1); refused before the input is opened.
@@ -3982,7 +3978,13 @@ pub(crate) fn run_stages(
         plan,
         #[cfg(test)]
         memory,
-    } = run_front_half(source, options, &mut rss, diagnostics, Some(output_path))?;
+    } = run_front_half(
+        source,
+        options,
+        &mut rss,
+        diagnostics,
+        Some((output_path, Pass2Strategy::Pipelined)),
+    )?;
     #[cfg(test)]
     let reader: &dyn BatchSource = memory.as_ref().map_or(source as &dyn BatchSource, |m| m);
     #[cfg(not(test))]
@@ -4379,7 +4381,7 @@ fn run_rows_once(
         config.options(),
         &mut rss,
         diagnostics,
-        Some(output_path),
+        Some((output_path, Pass2Strategy::RowsOnce { layout, extent })),
     )?;
     #[cfg(test)]
     let reader: &dyn BatchSource = memory.as_ref().map_or(source as &dyn BatchSource, |m| m);
@@ -4691,10 +4693,10 @@ const ROWS_CEILING: usize = super::writer::SAFE_ROW_GROUP_CEILING / 2;
 
 /// Where the row groups of a file of about `total` bytes end. The size grows
 /// where Parquet's row-group limit needs it (#507): the group that ends when
-/// [`GroupCap::bytes`] wait is the largest of `levels`.
-fn group_cap(rows: usize, total: u64, levels: usize) -> GroupCap {
+/// [`GroupCap::bytes`] wait is the largest of `bands`.
+fn group_cap(rows: usize, total: u64, bands: usize) -> GroupCap {
     let mut bytes = ROW_GROUP_BYTES;
-    while total / (bytes / levels.max(1) as u64) > ROWS_CEILING as u64 {
+    while total / (bytes / bands.max(1) as u64) > ROWS_CEILING as u64 {
         bytes = bytes.saturating_mul(2);
     }
     GroupCap { rows, bytes }
@@ -4733,10 +4735,15 @@ fn create_levels_writer(
             c.categories = facts.cluster_categories;
         }
     }
+    // The groups that fill side by side.
+    let bands = match layout {
+        Layout::Product => emitted.len(),
+        Layout::Working => 1,
+    };
     let row_group = group_cap(
         writer_opts.max_row_group_size,
         (features as u64).saturating_mul(price),
-        emitted.len(),
+        bands,
     );
     // The coarsest level's groups are the largest under `zoom-scaled`.
     let largest = match layout {
@@ -4750,7 +4757,7 @@ fn create_levels_writer(
     };
     let group_bytes = (largest as u64).saturating_mul(price).min(row_group.bytes);
     // Rows wait for their entry level's row group to fill.
-    let waiting = group_bytes.saturating_mul(emitted.len() as u64);
+    let waiting = group_bytes.saturating_mul(bands as u64);
     budget.reserve_up_to(MemoryPhase::Write, waiting.min(row_group.bytes));
     let encodes = budget.encode_concurrency(
         options.profile,
