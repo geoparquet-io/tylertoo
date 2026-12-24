@@ -621,8 +621,10 @@ pub struct OverviewArgs {
     #[arg(long, default_value_t = default_zooms(&ConvertOptions::default()).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
+    /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
+    /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
+    /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
+    /// the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(default_zooms(&ConvertOptions::default()).1))]
     pub max_zoom: MaxZoom,
 
@@ -686,8 +688,10 @@ pub struct TilesArgs {
     #[arg(long, default_value_t = default_zooms(&TilesOptions::default().convert).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
+    /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
+    /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
+    /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
+    /// the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(TILES_DEFAULT_MAX_ZOOM))]
     pub max_zoom: MaxZoom,
 

@@ -329,7 +329,7 @@ impl FeatureRow {
 /// `Some(255)` (reachable only through the public API) to 254, which every
 /// consumer already treats identically — both are `.min(finest)`-ed to the
 /// finest level, and both are "laddered" for the purpose of the grid bypass.
-const NO_ENTRY_LEVEL: u8 = u8::MAX;
+pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 
 /// The pass-1 feature table: the **column-major** store of what level
 /// assignment needs per input row (#543 item 2).

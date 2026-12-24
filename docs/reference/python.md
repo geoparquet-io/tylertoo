@@ -96,7 +96,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `output`: Overview file to write.
 * `mode`: `"duplicating"` makes each level a complete map; `"partitioning"` stores each feature once.
 * `min_zoom`: Coarsest zoom.
-* `max_zoom`: Finest zoom, `"auto"` to estimate it (at most 16), or `"auto:14"` to cap the estimate at z14.
+* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14.
 * `gsds`: Per-level GSDs in meters, coarse to fine, instead of zooms.
 * `gsd_base`: Pixels per tile edge when mapping zooms to GSDs. A larger base keeps more detail.
 

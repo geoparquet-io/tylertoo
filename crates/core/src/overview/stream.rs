@@ -39,6 +39,7 @@ use crate::input_set::{ConvertSource, RowGroupSelection};
 use super::accumulate::{level_accumulates, tiny_polygon_carriers, AccumulateLevel, CarrierRows};
 use super::assign::{
     apply_density_budget, assign_levels_bounded, AssignFeature, FeatureKind, FeatureTable,
+    NO_ENTRY_LEVEL,
 };
 use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner};
 use super::cluster::{ClusterEntry, ClusterTables};
@@ -1337,15 +1338,15 @@ fn polygon_area_f32(g: &Geometry<f64>) -> f32 {
     }
 }
 
-/// The accumulator's per-level settings: enabled on every planned level but
-/// the finest where the collapse mode and the level's representation draw
-/// placeholder squares.
+/// The accumulator's per-level settings: enabled on every planned level that
+/// thins ([`ConvertOptions::thinning_level`]) where the collapse mode and the
+/// level's representation draw placeholder squares.
 pub(super) fn accumulate_levels(
     options: &ConvertOptions,
     level_specs: &[(f64, Option<u8>)],
     level_reprs: &[Representation],
 ) -> Vec<AccumulateLevel> {
-    let finest_planned = level_specs.len().saturating_sub(1);
+    let base = options.thinning_level(level_specs);
     level_specs
         .iter()
         .enumerate()
@@ -1353,7 +1354,7 @@ pub(super) fn accumulate_levels(
             AccumulateLevel::new(
                 gsd,
                 zoom,
-                l != finest_planned
+                l < base
                     && accumulator_requested(options)
                     && level_accumulates(options.simplify.collapse, level_reprs[l]),
             )
@@ -2536,7 +2537,7 @@ fn coalesce_level_counts_in_waves(
             let (table, hint) = super::convert::build_level_coalesce_table_and_hint(
                 lines,
                 level,
-                finest,
+                options.thinning_level(level_specs),
                 gsd,
                 crs,
                 options,
@@ -2592,9 +2593,13 @@ fn resolve_winner_tables(
     // Zoom-band representation selector (#317 / #279): per-level
     // representations, parallel to the plan.
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
+    // Thinning sees the ladder down to its base level only, where every
+    // feature left over lands.
+    let base = options.thinning_level(&level_specs);
+    let thinned_gsds = &level_gsds[..level_gsds.len().min(base + 1)];
     let mut assignment = assign_levels_bounded(
         features,
-        &level_gsds,
+        thinned_gsds,
         &options.assign,
         crs,
         memory
@@ -2624,7 +2629,7 @@ fn resolve_winner_tables(
         assignment = apply_density_budget(
             &assignment,
             features,
-            &level_gsds,
+            thinned_gsds,
             &options.assign,
             &options.density,
             crs,
@@ -2647,8 +2652,16 @@ fn resolve_winner_tables(
 
     // The feature-parallel winner table (coarsest level per FEATURE, in
     // `features` order) feeds the cluster stage and the per-level counts.
-    let feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+    let mut feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
     drop(assignment);
+    // An entry-zoom ladder is authoritative past the base level too.
+    if base + 1 < level_gsds.len() {
+        for (level, &entry) in feat_min_levels.iter_mut().zip(features.entry_levels()) {
+            if entry != NO_ENTRY_LEVEL && usize::from(entry) > base {
+                *level = entry.min((level_gsds.len() - 1) as u8);
+            }
+        }
+    }
 
     // #384: tiny-polygon accumulator — per level, the carriers that stand in
     // for the sub-visible polygons the level dropped. Row-indexed like the
@@ -6997,8 +7010,8 @@ fn decide_assign_path(
     use super::assign_stream as sa;
     let level_specs = options.levels.resolve(options.gsd_base)?;
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
-    // The finest level never contests a cell or accumulates.
-    let finest = level_specs.len().saturating_sub(1);
+    // The level thinning counts from never contests a cell or accumulates.
+    let base = options.thinning_level(&level_specs);
     let declared = sa::declared_kinds(
         source
             .resolved_schemas()?
@@ -7015,13 +7028,13 @@ fn decide_assign_path(
         accumulate_columns: !acc_cols.is_empty(),
         shared_nodes: wants_pins(options),
         level_reprs: &level_reprs,
-        line_widths: level_specs[..finest]
+        line_widths: level_specs[..base]
             .iter()
             .map(|(g, _)| super::assign::gsd_to_coord_units(*g, crs) * options.assign.line_thinning)
             .collect(),
         patch_widths: accumulate_levels(options, &level_specs, &level_reprs)
             .iter()
-            .take(finest)
+            .take(base)
             .filter_map(|l| super::accumulate::LevelAccumulator::<u32>::new(l, crs).patch_width())
             .collect(),
         bounded_profile: options.profile == super::level::MemoryProfile::Bounded,

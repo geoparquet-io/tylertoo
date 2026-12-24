@@ -1659,11 +1659,11 @@ fn plan_only_with_max_zoom_auto_matches_the_coarse_jobs_plan() {
 
 /// A shard plan is bound against `auto`'s placeholder before the estimate
 /// runs, then its pivot is re-checked against the real pick: the uniform
-/// grid resolves to z0, below a pivot-3 plan, which is a clean error.
+/// grid resolves to z10, below a pivot-11 plan, which is a clean error.
 #[test]
 fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let shard_plan = cut_plan(dir.path(), "2", "3");
+    let shard_plan = cut_plan(dir.path(), "2", "11");
     let (ok, out) = run(&[
         "tiles",
         grid().to_str().unwrap(),
@@ -1678,7 +1678,7 @@ fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
         dir.path().join("coarse.plan").to_str().unwrap(),
     ]);
     assert!(!ok, "a pivot above the auto pick must be refused: {out}");
-    assert!(out.contains("chose z0") && out.contains("pivot"), "{out}");
+    assert!(out.contains("chose z10") && out.contains("pivot"), "{out}");
     assert!(!out.contains("panicked"), "{out}");
 }
 

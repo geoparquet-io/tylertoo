@@ -67,7 +67,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | <a id="option-files-from"></a>`--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | <a id="option-min-zoom"></a>`--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| <a id="option-max-zoom"></a>`--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`. Default: `14`. |
+| <a id="option-max-zoom"></a>`--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `14`. |
 | <a id="option-gsd"></a>`--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | <a id="option-band"></a>`--band <LO-HI:KIND>` | `bands` | Draw features or cells by zoom range. Repeat with LO-HI:KIND or Z:KIND (inclusive). Use geom, point or square for features; grid, h3, s2 or a5 for cells in the same layer. Requires contiguous feature bands. No overlaps. Excludes `--min-zoom`, `--max-zoom`, `--gsd` and `--representation`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
 | <a id="option-name"></a>`--name <TEXT>` | `name` | Human-readable name stored in the archive metadata. |
@@ -135,7 +135,7 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | `--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | `--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`. Default: `6`. |
+| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
