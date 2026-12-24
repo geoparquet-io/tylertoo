@@ -14886,6 +14886,65 @@ mod tests {
             .all(|&c| c == 1));
     }
 
+    /// One line wrapped in a `MultiLineString` joins, end to end, as the
+    /// plain line does; a true multi-part line beside it does not.
+    #[test]
+    fn coalesce_joins_one_part_multilinestrings() {
+        use geo::MultiLineString;
+        let mut plain = fragment_chain_geoms(6);
+        // Two parts, the first touching the chain's far end.
+        plain.push(Geometry::MultiLineString(MultiLineString::new(vec![
+            LineString::from(vec![(0.06, 0.0), (0.16, 0.0)]),
+            LineString::from(vec![(0.3, 0.3), (0.4, 0.3)]),
+        ])));
+        let wrap = |every: usize| -> Vec<Geometry<f64>> {
+            let one_part = |(i, g): (usize, &Geometry<f64>)| match g {
+                Geometry::LineString(l) if i % every == 0 => {
+                    Geometry::MultiLineString(MultiLineString::new(vec![l.clone()]))
+                }
+                g => g.clone(),
+            };
+            plain.iter().enumerate().map(one_part).collect()
+        };
+        let opts = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 4,
+                max_zoom: 10,
+            },
+            no_auto_rank: true,
+            ..Default::default()
+        };
+        let coarse = |geoms: &[Geometry<f64>], streaming: bool| {
+            let tin = tempfile::NamedTempFile::new().unwrap();
+            let tout = tempfile::NamedTempFile::new().unwrap();
+            write_input(tin.path(), geoms, false, None);
+            super::super::source::with_eager_input(!streaming, || {
+                convert_to_overviews(tin.path(), tout.path(), &opts).unwrap()
+            });
+            assert!(validate_file(tout.path()).unwrap().is_valid());
+            let reader = OverviewReader::open(tout.path()).unwrap();
+            let canonical = reader.num_levels() - 1;
+            for (id, _, _, geom) in read_level_rows(&reader, canonical) {
+                assert_eq!(geom, geoms[id as usize], "canonical stays verbatim");
+            }
+            (
+                read_level_rows(&reader, 0),
+                read_coalesced_counts(&reader, 0),
+            )
+        };
+        let want = coarse(&plain, true);
+        assert!(want.1.contains(&6), "the plain lines chain: {:?}", want.1);
+        for every in [1, 2] {
+            for streaming in [true, false] {
+                assert_eq!(
+                    coarse(&wrap(every), streaming),
+                    want,
+                    "every {every}th wrapped"
+                );
+            }
+        }
+    }
+
     #[test]
     fn coalesce_groups_by_auto_detected_class() {
         // Two touching motorway segments merge; the footway touching the
