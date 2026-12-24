@@ -201,6 +201,24 @@ impl LevelsMeta {
         Ok(())
     }
 
+    /// The bytes each level's own columns take, `(uncompressed, compressed)`.
+    pub(super) fn stored_bytes(&self, metadata: &ParquetMetaData) -> Vec<(i64, i64)> {
+        let mut bytes = vec![(0, 0); self.levels.len()];
+        for column in metadata.row_groups().iter().flat_map(|g| g.columns()) {
+            let [root, child] = column.column_path().parts() else {
+                continue;
+            };
+            if root != LEVELS_COLUMN && !root.starts_with(ATTRIBUTE_PREFIX) {
+                continue;
+            }
+            if let Some(k) = self.levels.iter().position(|l| l.child() == *child) {
+                bytes[k].0 += column.uncompressed_size();
+                bytes[k].1 += column.compressed_size();
+            }
+        }
+        bytes
+    }
+
     /// The grid every level's geometry is on.
     pub(super) fn grid(&self) -> Grid {
         Grid::from_exponent(self.grid_bits).expect("validated")

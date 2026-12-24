@@ -440,6 +440,65 @@ impl DiskFootprint {
         Ok(footprint)
     }
 
+    /// [`post_pass1`](Self::post_pass1) for a feature-once file (#840): one
+    /// read, no spill, and `rows` rows of `price` bytes in the file, however
+    /// many of the levels' `level_rows` they draw. The archive and the
+    /// export's members still grow with the level rows.
+    pub(super) fn rows_once(
+        source: &ConvertSource,
+        selection: Option<&RowGroupSelection>,
+        options: &ConvertOptions,
+        (overview, archive): (&Path, Option<&Path>),
+        (rows, level_rows): (usize, &[usize]),
+        price: u64,
+    ) -> Result<Self, ConvertError> {
+        let raw = RawSinkSize::from_source(source, selection, options)?;
+        let bytes = |rows: usize| (rows as u64).saturating_mul(price);
+        let stored = |rows| {
+            ((bytes(rows) as f64 * raw.intermediate_factor).ceil() as u64)
+                .saturating_add(raw.framing)
+        };
+        let mut footprint = Self {
+            post_pass1: true,
+            ..Self::default()
+        };
+        let scratch = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
+        // Two phases: the read that writes the file, then the export.
+        if let Some(window) = source.rolling_stage_window() {
+            let part_bytes = source.staging_plan(selection)?.part_bytes();
+            let staged = super::read::rolling_peak_bytes(&part_bytes, window);
+            footprint.add_phased(&scratch, "staged input", staged, vec![staged, 0]);
+        }
+        let file = stored(rows);
+        footprint.add_phased(
+            parent_dir(overview),
+            "intermediate overview",
+            file,
+            vec![file; 2],
+        );
+        if let Some(archive) = archive {
+            let drawn = level_rows
+                .iter()
+                .fold(0, |n: usize, &l| n.saturating_add(l));
+            let output = stored(drawn)
+                .div_ceil(OUTPUT_PER_INTERMEDIATE.1)
+                .saturating_mul(OUTPUT_PER_INTERMEDIATE.0);
+            footprint.add_phased(
+                parent_dir(archive),
+                "output archive",
+                output,
+                vec![0, output],
+            );
+            if matches!(options.profile, MemoryProfile::Bounded) {
+                let largest = level_rows.iter().copied().max().unwrap_or(0);
+                let members = bytes(largest).saturating_mul(MEMBER_SPILL_FACTOR);
+                footprint.add_phased(&scratch, "export member spill", members, vec![0, members]);
+            }
+        }
+        footprint.log_projection();
+        Ok(footprint)
+    }
+
     fn log_projection(&self) {
         let phase = if self.post_pass1 {
             "after pass 1"
@@ -612,6 +671,55 @@ mod tests {
         spill_dir: "--spill-dir",
         keep_overview: "--keep-overview",
     };
+
+    /// #840: the file holds a row once whatever it draws, so only the export's
+    /// parts grow with the levels.
+    #[test]
+    fn a_feature_once_file_is_priced_by_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.parquet");
+        super::super::testutil::write_input(
+            &input,
+            &[Some(geo::Geometry::Point(geo::Point::new(1., 2.)))],
+            false,
+            None,
+        );
+        let source = ConvertSource::resolve_path(&input).unwrap();
+        let options = ConvertOptions {
+            profile: MemoryProfile::Bounded,
+            ..Default::default()
+        };
+        let priced = |level_rows: &[usize], archive: Option<&Path>| {
+            let out = dir.path().join("out.parquet");
+            let disk = DiskFootprint::rows_once(
+                &source,
+                None,
+                &options,
+                (&out, archive),
+                (100_000, level_rows),
+                1_600,
+            )
+            .unwrap();
+            let of = |name| {
+                let found = disk.components.iter().find(|c| c.name == name);
+                found.map_or(0, |c| c.bytes)
+            };
+            (
+                of("intermediate overview"),
+                of("output archive"),
+                of("export member spill"),
+                of("pass-2 spill"),
+            )
+        };
+        let archive = dir.path().join("out.pmtiles");
+        let few = priced(&[10, 100_000], Some(&archive));
+        let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
+        assert_eq!(few.0, many.0);
+        assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
+        assert_eq!((few.2, few.3), (100_000 * 1_600 * MEMBER_SPILL_FACTOR, 0));
+        let (file, no_archive, no_members, _) = priced(&[10, 100_000], None);
+        assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
+    }
 
     #[test]
     fn convert_only_has_no_output_archive() {

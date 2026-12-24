@@ -39,6 +39,9 @@ pub mod level;
 pub(crate) mod levels;
 pub mod mask;
 mod memory;
+mod pass2;
+#[cfg(test)]
+mod pass2_tests;
 mod pipe;
 mod pipeline;
 mod plan_state;

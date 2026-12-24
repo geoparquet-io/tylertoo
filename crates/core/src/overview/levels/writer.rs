@@ -35,7 +35,7 @@ use crate::world::Grid;
 
 /// What the file is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::overview) enum Layout {
+pub(crate) enum Layout {
     /// Read back within the run: input order, no source geometry, and no row
     /// that draws nowhere.
     Working,
@@ -79,7 +79,7 @@ pub(in crate::overview) struct GroupCap {
 
 impl GroupCap {
     /// Rows waiting in the product's groups that are not yet full, in total.
-    fn waiting(self) -> u64 {
+    pub(in crate::overview) fn waiting(self) -> u64 {
         self.bytes.saturating_mul(4)
     }
 }

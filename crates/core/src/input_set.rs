@@ -47,6 +47,7 @@ use tylertoo_io::{KeyValue, ParquetMetaData};
 #[cfg(feature = "remote")]
 use crate::input::is_remote_scheme;
 use crate::input::{url_scheme, FetchStats, InputError, InputSource};
+use crate::overview::convert::BboxQuery;
 
 /// A resolved conversion input: one parquet file/object, or an ordered set
 /// of local parquet partitions read as one logical dataset.
@@ -1154,25 +1155,29 @@ impl ConvertSource {
 
     /// Per-part bbox row-group selection (#102): applies the single-file
     /// covering-statistics pruning to each part independently.
-    /// `bbox_m` is `[xmin, ymin, xmax, ymax]` in Web Mercator meters.
+    /// `b` is tested with its copies one world width away, as a shard reads.
     ///
     /// # Errors
     ///
     /// Returns an [`InputError`] if a part's footer cannot be read.
-    pub fn select_row_groups(&self, bbox_m: &[f64; 4]) -> Result<RowGroupSelection, InputError> {
-        self.select_row_groups_any(std::slice::from_ref(bbox_m))
+    pub fn select_row_groups(
+        &self,
+        b: &crate::tile::TileBounds,
+    ) -> Result<RowGroupSelection, InputError> {
+        let q = BboxQuery::new(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max]);
+        self.select_row_groups_any(&q)
     }
 
     /// [`Self::select_row_groups`] keeping a row group that intersects any
-    /// of `boxes`: a `--bbox` and its copies one world width away (#643).
+    /// box of `query`: a `--bbox` and its copies one world width away (#643).
     pub(crate) fn select_row_groups_any(
         &self,
-        boxes: &[[f64; 4]],
+        query: &BboxQuery,
     ) -> Result<RowGroupSelection, InputError> {
         let per_part = self
             .metas()?
             .iter()
-            .map(|m| m.resolved.select_row_groups(boxes))
+            .map(|m| m.resolved.select_row_groups(query.boxes()))
             .collect();
         Ok(RowGroupSelection(per_part))
     }
