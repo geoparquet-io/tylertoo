@@ -4023,7 +4023,8 @@ mod tests {
         }
         let checks = tile_polygon::CHECKS.with(|c| c.get());
         assert!(
-            checks <= pairs.len() + q.parts.len(),
+            // An overlap of two small rings is found without a whole check.
+            checks <= q.parts.len(),
             "{checks} checks for {} pairs of {} parts",
             pairs.len(),
             q.parts.len()
