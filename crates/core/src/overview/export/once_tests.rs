@@ -286,3 +286,29 @@ fn a_bad_feature_id_is_named_by_its_level_and_input_row() {
         }
     }
 }
+
+/// A product's row groups interleave: one from a coarse level may span the
+/// file, and must not have a sample read every group that starts before it.
+#[test]
+fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
+    let mut reach = 0;
+    let rows = [(0, 1000), (0, 90), (100, 190), (200, 290), (300, 390)];
+    let groups: Vec<file::GroupRows> = (rows.iter().enumerate())
+        .map(|(row_group, &(first, last))| {
+            reach = reach.max(last);
+            file::GroupRows {
+                row_group,
+                first,
+                last,
+                reach,
+            }
+        })
+        .collect();
+    let held = |span| -> Vec<usize> {
+        let held = scan::groups_in_span(&groups, span);
+        held.iter().map(|g| g.row_group).collect()
+    };
+    assert_eq!(held((210, 220)), [0, 3]);
+    assert_eq!(held((190, 200)), [0, 2, 3]);
+    assert_eq!(held((1001, 1002)), [0; 0]);
+}
