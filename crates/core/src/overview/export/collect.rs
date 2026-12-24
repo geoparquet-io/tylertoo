@@ -948,11 +948,7 @@ pub(super) fn finest_zoom_geometry<'g>(
         level_tolerance, simplify_line_vertices_only, simplify_polygon_vertices_only,
     };
     let line = matches!(geom, Geometry::LineString(_) | Geometry::MultiLineString(_));
-    let factor = match opts.max_zoom_simplify_factor {
-        Some(factor) => factor,
-        None if line => DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR,
-        None => 0.0,
-    };
+    let factor = finest_factor(line, opts);
     let Some((zoom, pins)) = finest.filter(|_| factor > 0.0) else {
         return std::borrow::Cow::Borrowed(geom);
     };
@@ -977,6 +973,15 @@ pub(super) fn finest_zoom_geometry<'g>(
         _ => return std::borrow::Cow::Borrowed(geom),
     };
     std::borrow::Cow::Owned(out)
+}
+
+/// The factor [`finest_zoom_geometry`] simplifies lines, or polygons, by.
+pub(super) fn finest_factor(line: bool, opts: &ExportOptions) -> f64 {
+    match opts.max_zoom_simplify_factor {
+        Some(factor) => factor,
+        None if line => DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR,
+        None => 0.0,
+    }
 }
 
 /// One feature's clipped pieces, one per tile key.
@@ -1011,6 +1016,13 @@ pub(super) struct ClippedGroup {
     pub(super) row_members: Vec<Vec<TileMembers>>,
 }
 
+/// `clip`, one row's, timed and traced.
+fn clip_row<T>(ctx: &LevelCtx<'_>, site: &crate::tile_trace::Site, clip: impl FnOnce() -> T) -> T {
+    // #876: a clip a tile's thread runs is foreign to the tile.
+    let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
+    site.body(|| crate::tile_trace::job(zoom, || ExportTimers::time(&ctx.timers.clip, clip)))
+}
+
 /// The order-free half of a group's collect: decode a group's
 /// geometries and clip every feature into its tiles, all in the pool.
 pub(super) fn clip_group(
@@ -1027,6 +1039,53 @@ pub(super) fn clip_group(
         .iter()
         .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
         .collect::<Result<_, _>>()?;
+    // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
+    // clips canonical geometry at an ancestor's zoom (#803).
+    let finest_zoom = (ctx.level_idx + 1 == ctx.reader.num_levels())
+        .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
+        .transpose()?;
+    // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
+    // range. #535: `clip` is timed per geometry inside the closure.
+    let keep = |mut members: TileMembers| {
+        if let Some(tiles) = ctx.tiles {
+            members.retain(|(key, _)| tiles.contains_key(key));
+        }
+        members
+    };
+    if ctx.plane.crs.is_none() {
+        let gaps = valve_merges(ctx.opts);
+        let clipped: Vec<(Vec<GapBox>, Vec<TileMembers>)> = batches
+            .par_iter()
+            .zip(&geom_idxs)
+            .map(|(b, &gi)| {
+                let packed = b.column(gi).as_binary::<i32>();
+                let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
+                    .into_par_iter()
+                    .map(|row| {
+                        clip_row(ctx, site, || {
+                            let (gap, members) = file::packed_tile_members(
+                                packed.value(row),
+                                finest_zoom,
+                                ctx.zoom,
+                                (ctx.plane, ctx.opts),
+                                (key_lo, key_hi),
+                                diagnostics,
+                            )?;
+                            Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
+                        })
+                    })
+                    .collect::<Result<_, ExportError>>()?;
+                Ok(rows.into_iter().unzip())
+            })
+            .collect::<Result<_, ExportError>>()?;
+        let (boxes, row_members) = clipped.into_iter().unzip();
+        return Ok(ClippedGroup {
+            batches,
+            geom_idxs,
+            boxes,
+            row_members,
+        });
+    }
     let geoms: Vec<Vec<Geometry<f64>>> = batches
         .par_iter()
         .zip(&geom_idxs)
@@ -1036,13 +1095,6 @@ pub(super) fn clip_group(
             })
         })
         .collect::<Result<_, _>>()?;
-    // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
-    // clips canonical geometry at an ancestor's zoom (#803).
-    let finest_zoom = (ctx.level_idx + 1 == ctx.reader.num_levels())
-        .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
-        .transpose()?;
-    // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
-    // range. #535: `clip` is timed per geometry inside the closure.
     let boxes = geoms
         .par_iter()
         .map(|geoms| site.body(|| GapBox::rows(ctx.opts, geoms)))
@@ -1053,25 +1105,15 @@ pub(super) fn clip_group(
             geoms
                 .into_par_iter()
                 .map(|g| {
-                    // #876: a clip a tile's thread runs is foreign to the tile.
-                    let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
-                    site.body(|| {
-                        crate::tile_trace::job(zoom, || {
-                            ExportTimers::time(&timers.clip, || {
-                                let mut members = shared_tile_members(
-                                    (&g, &mut None),
-                                    finest_zoom,
-                                    ctx.zoom,
-                                    (ctx.plane.grid, ctx.opts),
-                                    (key_lo, key_hi),
-                                    diagnostics,
-                                );
-                                if let Some(tiles) = ctx.tiles {
-                                    members.retain(|(key, _)| tiles.contains_key(key));
-                                }
-                                members
-                            })
-                        })
+                    clip_row(ctx, site, || {
+                        keep(shared_tile_members(
+                            (&g, &mut None),
+                            finest_zoom,
+                            ctx.zoom,
+                            (ctx.plane.grid, ctx.opts),
+                            (key_lo, key_hi),
+                            diagnostics,
+                        ))
                     })
                 })
                 .collect()
@@ -1748,6 +1790,31 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 #[inline]
 pub(super) fn member_ranges(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> BboxTileRanges {
     tile_ranges(&expand_bbox(bbox, buffer_at_zoom(zoom, opts)), zoom)
+}
+
+/// The keys within `window` of the tiles a feature in `bbox` is a member of,
+/// if each holds it whole and no world copy of it has any.
+pub(super) fn tiles_if_whole(
+    bbox: &TileBounds,
+    zoom: u8,
+    opts: &ExportOptions,
+    (key_lo, key_hi): (u64, u64),
+) -> Option<Vec<u64>> {
+    let buffer = buffer_at_zoom(zoom, opts);
+    if near_world_edge(bbox, buffer) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for tc in tiles_in_ranges(&member_ranges(bbox, zoom, opts), zoom) {
+        if !bbox_within_buffered(bbox, &tile_box(tc), buffer) {
+            return None;
+        }
+        let key = tile_key(tc.x, tc.y, zoom);
+        if (key_lo..=key_hi).contains(&key) {
+            keys.push(key);
+        }
+    }
+    Some(keys)
 }
 
 /// Direct-path cost budget, in `tiles_spanned × vertices` clip-vertex ops. At

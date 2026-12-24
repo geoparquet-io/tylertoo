@@ -218,15 +218,25 @@ impl Grid {
     ///
     /// As [`Self::unpack`].
     pub fn span(self, bytes: &[u8]) -> Result<Option<[i64; 4]>, GridError> {
+        self.walk(bytes).map(|(span, _)| span)
+    }
+
+    /// [`Self::span`], and whether a vertex repeats the one before it in its
+    /// line or ring, or a ring's last its first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::unpack`].
+    pub fn walk(self, bytes: &[u8]) -> Result<(Option<[i64; 4]>, bool), GridError> {
         let mut u = Unpacker {
             grid: self,
             rest: bytes,
             at: (0, 0),
         };
-        let mut span = None;
-        u.span(0, &mut span)?;
+        let mut walked = (None, false);
+        u.walk(0, &mut walked)?;
         if u.rest.is_empty() {
-            Ok(span)
+            Ok(walked)
         } else {
             Err(GridError::TrailingBytes(u.rest.len()))
         }
@@ -351,15 +361,31 @@ struct Unpacker<'a> {
 }
 
 impl Unpacker<'_> {
-    #[inline]
+    /// PERF: a step of a small geometry takes one to three bytes.
+    #[inline(always)]
     fn varint(&mut self) -> Result<u64, GridError> {
+        match *self.rest {
+            [a, ref rest @ ..] if a < 0x80 => {
+                self.rest = rest;
+                return Ok(u64::from(a));
+            }
+            [a, b, ref rest @ ..] if b < 0x80 => {
+                self.rest = rest;
+                return Ok(u64::from(a & 0x7f) | u64::from(b) << 7);
+            }
+            [a, b, c, ref rest @ ..] if c < 0x80 => {
+                self.rest = rest;
+                return Ok(u64::from(a & 0x7f) | u64::from(b & 0x7f) << 7 | u64::from(c) << 14);
+            }
+            _ => {}
+        }
         let (v, n) = decode_varint(self.rest).ok_or(GridError::Varint)?;
         self.rest = &self.rest[n..];
         Ok(v)
     }
 
     /// The next cell index on one axis, `at` being the last.
-    #[inline]
+    #[inline(always)]
     fn step(&mut self, at: i64) -> Result<i64, GridError> {
         let z = self.varint()?;
         let d = (z >> 1) as i64 ^ -((z & 1) as i64);
@@ -369,13 +395,13 @@ impl Unpacker<'_> {
             .ok_or(GridError::OutOfRange)
     }
 
-    #[inline]
+    #[inline(always)]
     fn coord(&mut self) -> Result<Coord<f64>, GridError> {
         self.next()?;
         Ok(self.grid.centre(self.at))
     }
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Result<(), GridError> {
         self.at = (self.step(self.at.0)?, self.step(self.at.1)?);
         Ok(())
@@ -391,21 +417,36 @@ impl Unpacker<'_> {
         Ok(n)
     }
 
-    /// [`Grid::span`] of the next geometry, added to `span`.
-    fn span(&mut self, depth: usize, span: &mut Option<[i64; 4]>) -> Result<(), GridError> {
-        let mut run = |u: &mut Self, n: u64| {
-            for _ in 0..n {
+    /// [`Grid::walk`] of the next geometry, added to `walked`.
+    fn walk(
+        &mut self,
+        depth: usize,
+        walked: &mut (Option<[i64; 4]>, bool),
+    ) -> Result<(), GridError> {
+        let mut run = |u: &mut Self, n: u64, ring: bool| {
+            if n == 0 {
+                return Ok(());
+            }
+            u.next()?;
+            let first = u.at;
+            let (x, y) = first;
+            let [mut x0, mut y0, mut x1, mut y1] = walked.0.unwrap_or([x, y, x, y]);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            for _ in 1..n {
+                let before = u.at;
                 u.next()?;
                 let (x, y) = u.at;
-                let [x0, y0, x1, y1] = span.unwrap_or([x, y, x, y]);
-                *span = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+                walked.1 |= u.at == before;
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
             }
+            walked.0 = Some([x0, y0, x1, y1]);
+            walked.1 |= ring && n > 1 && u.at == first;
             Ok(())
         };
-        let mut lines = |u: &mut Self, n: u64| {
+        let mut lines = |u: &mut Self, n: u64, ring: bool| {
             (0..n).try_for_each(|_| {
                 let n = u.vertices()?;
-                run(u, n)
+                run(u, n, ring)
             })
         };
         let rings = |u: &mut Self| match u.varint()? {
@@ -415,24 +456,24 @@ impl Unpacker<'_> {
         let (&kind, rest) = self.rest.split_first().ok_or(GridError::Varint)?;
         self.rest = rest;
         match kind {
-            0 => run(self, 1),
-            1 | 8 => run(self, 2),
-            2 | 4 => lines(self, 1),
+            0 => run(self, 1, false),
+            1 | 8 => run(self, 2, false),
+            2 | 4 => lines(self, 1, false),
             3 => {
                 let n = rings(self)?;
-                lines(self, n)
+                lines(self, n, true)
             }
             5 => {
                 let n = self.varint()?;
-                lines(self, n)
+                lines(self, n, false)
             }
             6 => (0..self.varint()?).try_for_each(|_| {
                 let n = rings(self)?;
-                lines(self, n)
+                lines(self, n, true)
             }),
             7 if depth > MAX_NESTING_DEPTH => Err(GridError::TooDeep),
-            7 => (0..self.varint()?).try_for_each(|_| self.span(depth + 1, span)),
-            9 => run(self, 3),
+            7 => (0..self.varint()?).try_for_each(|_| self.walk(depth + 1, walked)),
+            9 => run(self, 3, false),
             k => Err(GridError::Kind(k)),
         }
     }
@@ -664,6 +705,17 @@ mod tests {
             let (lng2, lat2) = to_lnglat(a);
             prop_assert!((lng - lng2).abs() < 1e-9);
             prop_assert!((lat.clamp(-MAX_LAT, MAX_LAT) - lat2).abs() < 1e-9);
+        }
+
+        /// The short varints read by hand are the ones [`decode_varint`] reads.
+        #[test]
+        fn a_varint_reads_as_an_archives_does(
+            bytes in prop::collection::vec(prop_oneof![any::<u8>(), 0x7e..0x82u8], 0..12),
+        ) {
+            let mut u = Unpacker { grid: Grid::for_tiles(14, 4096), rest: &bytes, at: (0, 0) };
+            let want = decode_varint(&bytes);
+            prop_assert_eq!(u.varint().ok(), want.map(|(v, _)| v));
+            prop_assert_eq!(u.rest.len(), bytes.len() - want.map_or(0, |(_, n)| n));
         }
 
         /// Any bytes give an error or a geometry, and never a panic.
