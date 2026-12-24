@@ -150,8 +150,9 @@ impl std::str::FromStr for Mode {
 /// written (levels are written coarse→fine). This profile decides how much
 /// memory every phase may hold: how that per-level output is buffered, and how
 /// wide the read-ahead, the compute window and the writer's encodes run
-/// (`MemoryBudget::fit`, #788). It changes **speed and peak memory only**;
-/// output bytes are identical across all profiles and thread counts.
+/// (`MemoryBudget::fit`, #788). It changes only speed and peak memory, except
+/// for large line inputs with default coalescing limits. Output bytes are
+/// identical across thread counts.
 ///
 /// `bounded` keeps main's footprint *for the same allocator*. The CLI and
 /// Python extension also disable mimalloc's purge delay under `bounded`

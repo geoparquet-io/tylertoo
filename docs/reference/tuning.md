@@ -173,8 +173,8 @@ render empty. Use [`--work-dir`](cli.md#option-work-dir) to place temporary band
 
 Start with [`--profile auto`](cli.md#option-profile), which sizes buffers to the machine and spills
 when needed. Choose `bounded` when memory is tight and disk is available.
-Choose `speed` when the working set fits in RAM. Profiles change memory
-behavior, not the intended output.
+Choose `speed` when the working set fits in RAM. Profiles change only speed
+and memory use, except for large line inputs with default coalescing limits.
 
 [`--memory-limit`](cli.md#option-memory-limit) replaces the detected available memory; it is not an extra
 limit layered over detection. Set it only to memory the run can use.

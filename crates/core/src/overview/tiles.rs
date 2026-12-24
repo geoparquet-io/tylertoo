@@ -272,6 +272,7 @@ impl TilesShard {
 /// The default enables `auto_max_zoom` with a z16 cap.
 /// To fix the zoom, replace `convert.levels`, or replace `convert` with
 /// `ConvertOptions::default().with_levels(...)`.
+/// To fix the zoom at 16, also set `convert.auto_max_zoom = false`.
 /// Setting `convert.levels` on the default fixes the zoom even if
 /// `auto_max_zoom` is still true; to cap auto at another zoom, replace
 /// `convert` with `ConvertOptions::default().with_levels(...).with_auto_max_zoom(true)`.
@@ -450,7 +451,8 @@ impl TilesOptions {
             || self.shard.is_some();
         match &mut convert.levels {
             LevelPlan::ZoomRange { max_zoom, .. }
-                if *max_zoom == super::auto_zoom::AUTO_MAX_ZOOM_CEILING =>
+                if convert.auto_max_zoom
+                    && *max_zoom == super::auto_zoom::AUTO_MAX_ZOOM_CEILING =>
             {
                 if fixed {
                     *max_zoom = TILES_FIXED_MAX_ZOOM;
@@ -4012,6 +4014,14 @@ mod tests {
             max_zoom: 8,
         };
         assert_eq!(zoom(&|o| o.convert.levels = levels.clone()), (false, 8));
+        // z16 by name, beside an entry zoom: `auto_max_zoom` off says so.
+        assert_eq!(
+            zoom(&|o| {
+                o.convert.auto_max_zoom = false;
+                o.convert.entry_zoom.clone_from(&entry);
+            }),
+            (false, 16)
+        );
         // Named, not defaulted: `auto` stands beside an entry zoom.
         let named = ConvertOptions {
             auto_max_zoom: true,

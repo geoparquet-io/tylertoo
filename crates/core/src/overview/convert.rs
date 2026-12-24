@@ -673,8 +673,8 @@ pub struct ConvertOptions {
     pub read_batch_size: usize,
     /// Memory/throughput profile for the streaming pass-2 engine (#213/#212).
     /// Default [`MemoryProfile::Auto`], resolved per mode + estimated output
-    /// size at convert entry. Changes speed and peak memory only — output is
-    /// byte-identical across profiles.
+    /// size at convert entry. Changes only speed and peak memory, except for
+    /// large line inputs with default coalescing limits.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
         long,

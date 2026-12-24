@@ -503,7 +503,8 @@ pub struct PyramidArgs {
     pub export: ExportArgs,
 
     /// Memory profile, as for tiles, for every GeoParquet band's convert
-    /// and export; changes memory use, not output bytes
+    /// and export; changes only speed and memory use, except for large line
+    /// inputs with default coalescing limits
     #[arg(
         long,
         default_value = ExportOptions::default().profile.as_str(),

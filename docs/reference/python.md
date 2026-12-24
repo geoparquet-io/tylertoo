@@ -375,7 +375,7 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `include_properties`: Keep only these properties in the tiles of GeoParquet bands. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles of GeoParquet bands. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property from the tiles of GeoParquet bands. `include_properties` overrides it.
-* `profile`: Memory profile, as for `convert()`, applied to every GeoParquet band's convert and export. Changes memory use, not output bytes.
+* `profile`: Memory profile, as for `convert()`, applied to every GeoParquet band's convert and export. Changes only speed and memory use, except for large line inputs with default coalescing limits.
 * `workers`: See `export_pmtiles()`.
 * `memory_limit`: See `export_pmtiles()`.
 * `tile_format`: See `export_pmtiles()`. Every band must have this format.

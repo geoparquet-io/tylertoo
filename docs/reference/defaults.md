@@ -126,4 +126,4 @@ Vancouver parcels at zoom 12. [Contains information licensed under the Open Gove
   14.4 s to 17.3 s) because merging features in those tiles takes more work.
   To undo, use [`--simplify-factor 1`](cli.md#option-simplify-factor).
 
-The discussion and the evidence are in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).
+The discussion is in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).

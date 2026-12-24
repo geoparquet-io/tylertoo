@@ -351,7 +351,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 
 | Option | Python | Description |
 | --- | --- | --- |
-| `--profile <PROFILE>` | `profile` | Memory profile, as for tiles, for every GeoParquet band's convert and export; changes memory use, not output bytes. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
+| `--profile <PROFILE>` | `profile` | Memory profile, as for tiles, for every GeoParquet band's convert and export; changes only speed and memory use, except for large line inputs with default coalescing limits. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
 | `--workers <N>` | `workers` | Worker threads, as for tiles. |
 | `--memory-limit <SIZE>` | `memory_limit` | Memory the run may use, such as `24G`, as for tiles. |
 
