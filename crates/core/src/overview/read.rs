@@ -57,6 +57,7 @@ pub(super) enum ReadPass {
 }
 
 /// Whether [`read_in_order`]'s consumer wants more batches.
+#[derive(Clone, Copy)]
 pub(super) enum ReadFlow {
     Continue,
     /// The consumer hung up (its own downstream is gone). Not an error: the

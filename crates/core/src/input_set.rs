@@ -415,12 +415,13 @@ impl RowGroupSelection {
 ///
 /// A run never straddles a part boundary, so parallel readers can be merged
 /// back into the exact order [`SourceStream`] would have produced: parts stay
-/// sequential, and within a part the runs are ascending and disjoint.
+/// sequential, and a part's runs keep the selection's order (ascending
+/// without one).
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSegment {
     /// Index into [`ConvertSource::parts`].
     pub(crate) part: usize,
-    /// The part's LOCAL row-group indices, ascending.
+    /// The part's LOCAL row-group indices, in the selection's order.
     pub(crate) row_groups: Vec<usize>,
     /// Rows the run holds, per the footer. Sizing only — the merge counts the
     /// rows it actually sees.
@@ -491,7 +492,6 @@ impl ConvertSource {
     /// children it keeps (#840: one level of an overview). `resolved` and
     /// [`Self::schema`] describe the restricted columns, whose roots keep
     /// their file positions.
-    #[cfg_attr(not(test), expect(dead_code, reason = "#840: the 0.3 reader is next"))]
     pub(crate) fn leaf_view(
         source: InputSource,
         resolved: crate::resolved_schema::ResolvedSchema,
@@ -1433,7 +1433,7 @@ impl ConvertSource {
     /// **at most** `target_rows` rows each (#494).
     ///
     /// Segments are emitted in exactly the order [`SourceStream`] would read
-    /// them — parts in order, row groups ascending within a part — and never
+    /// them — parts in order, a part's row groups in the selection's order — and never
     /// straddle a part boundary, which is what lets a set of parallel readers
     /// be merged back into a single in-order stream. A part with an empty
     /// selection yields no segments at all, matching the sequential reader,
@@ -1449,7 +1449,8 @@ impl ConvertSource {
     /// exactly the stream
     /// [`overview::plan_state::rebase_plan_for_shard`](crate::overview::plan_state)
     /// re-addresses the convert plan's row-indexed tables onto, in the same
-    /// part-then-ascending-row-group order. If either side's ordering ever
+    /// part-then-ascending-row-group order, which its ascending selection
+    /// gives. If either side's ordering ever
     /// changed, every shard would read the wrong winner byte — silently.
     ///
     /// **`target_rows` is a ceiling, not an average.** The caller sets it to

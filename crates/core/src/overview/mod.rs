@@ -32,6 +32,11 @@ mod junction;
 pub mod ladder;
 pub mod layer_column;
 pub mod level;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#840 S7 wires it into convert and export")
+)]
+pub(crate) mod levels;
 pub mod mask;
 mod memory;
 mod pipe;

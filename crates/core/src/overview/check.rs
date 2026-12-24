@@ -46,7 +46,7 @@ pub struct ValidationReport {
 }
 
 impl ValidationReport {
-    fn pass(&mut self, name: &str, message: impl Into<String>) {
+    pub(super) fn pass(&mut self, name: &str, message: impl Into<String>) {
         self.checks.push(CheckResult {
             name: name.to_string(),
             passed: true,
@@ -54,7 +54,7 @@ impl ValidationReport {
         });
     }
 
-    fn fail(&mut self, name: &str, message: impl Into<String>) {
+    pub(super) fn fail(&mut self, name: &str, message: impl Into<String>) {
         self.checks.push(CheckResult {
             name: name.to_string(),
             passed: false,
@@ -150,6 +150,16 @@ pub fn validate_file<P: AsRef<Path>>(path: P) -> Result<ValidationReport, CheckE
             return Ok(report);
         }
     };
+    if let Some(json) = super::levels::overviews_json(&metadata) {
+        if super::levels::is_feature_once(json) {
+            return Ok(super::levels::check::validate(
+                file,
+                &reader,
+                json,
+                &descriptor,
+            ));
+        }
+    }
     let mut report = validate_resolved_metadata(&metadata, &descriptor);
     let source = crate::input_set::ConvertSource::single_parsed(
         crate::input::InputSource::Local(path.to_path_buf()),
