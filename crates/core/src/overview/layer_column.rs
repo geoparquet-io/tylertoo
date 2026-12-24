@@ -965,7 +965,7 @@ mod tests {
                     min_zoom: 0,
                     max_zoom: 3,
                 },
-                ..TilesOptions::default().convert
+                ..crate::overview::convert::ConvertOptions::default()
             },
             layer_column: Some(column.to_string()),
             ..TilesOptions::default()

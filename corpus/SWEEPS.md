@@ -17,7 +17,7 @@ corpus with `corpus/fetch.sh` + `corpus/optimize.sh`, goldens with
 
 ---
 
-## Decision 1: `--line-thinning 1.0` (retuned from 2.0)
+## Decision 1 (superseded by 14): `--line-thinning 1.0` (retuned from 2.0)
 
 **Sweep:** `--line-thinning` ∈ {1, 2, 4} × `--simplify-factor` ∈
 {0.5, 1.0, 2.0} on `lines-portland-medium` (295,881 Overture road
@@ -50,7 +50,7 @@ Full tables: `context/archive/corpus/SWEEP_NOTES.md`.
 
 ## Decision 2 (superseded by 11): `--drop-rate 1.65` (Q2 density budget)
 
-Superseded by [Decision 11](#decision-11---drop-rate-25-for-the-points-only-budget).
+Superseded by [Decision 11](#decision-11-superseded-by-14---drop-rate-25-for-the-points-only-budget).
 
 **Sweep:** `--drop-rate` ∈ {off, 1.55, 1.60, 1.65, 1.80, 2.50} on
 `lines-portland-medium` (duplicating, lt=1, auto-rank, z0–14);
@@ -89,10 +89,10 @@ with clustering, absorbed points are summarized into `point_count`
 rather than discarded, so a sparser grid is pure win; `16 × GSD`
 (≈ one dot per ~16 display pixels, near supercluster's ~40 px default
 radius) gives the familiar graduated-cluster look. Without
-`--cluster` the default stays `4.0` (a coarse grid would *discard*
+`--cluster` the default is now `2.0` (Decision 14; a coarse grid would *discard*
 data). Pass `--point-thinning` explicitly to override in either mode.
 
-## Decision 4: coalescing junction hardness — `--coalesce-junction-angle 0` (junction continuation OFF)
+## Decision 4 (superseded by 14): coalescing junction hardness, `--coalesce-junction-angle 0` (junction continuation OFF)
 
 **Sweep:** Portland roads rendered with junction continuation at 0°
 vs 30° (`corpus/data/bench/q3/portland-roads-junction{00,30}.pmtiles`,
@@ -504,7 +504,7 @@ The fill stays opt-in. The Moldova over-draw (#762) and the overview's
 inability to tell a dense coverage from scattered sub-pixel polygons keep it
 so.
 
-## Decision 11: `--drop-rate 2.5` for the points-only budget
+## Decision 11 (superseded by 14): `--drop-rate 2.5` for the points-only budget
 
 **Measurement (2026-11-13):** main @ `95cbd607` against tippecanoe 2.79.0,
 changing only the drop rate from 1.65 to 2.5:
@@ -661,3 +661,8 @@ Measured and rejected:
 
 **Decision:** ship exact narrowing and libdeflate level 6 as the defaults;
 accept the higher peak RSS on very large inputs.
+
+## Decision 14: retune geometry defaults and choose max zoom from the data
+
+See [How the defaults were chosen](../docs/reference/defaults.md) for the choices, render review, and results.
+The discussion and evidence are in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).

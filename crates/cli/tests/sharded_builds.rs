@@ -1657,11 +1657,10 @@ fn plan_only_with_max_zoom_auto_matches_the_coarse_jobs_plan() {
     assert!(ok, "a data shard must accept the auto plan: {out}");
 }
 
-/// A shard plan is bound against `auto`'s placeholder before the estimate
-/// runs, then its pivot is re-checked against the real pick: the uniform
-/// grid resolves to z0, below a pivot-3 plan, which is a clean error.
+/// A capped `auto` can end below the plan's pivot, which is a clean error.
+/// Uncapped it cannot: it picks z10 or deeper, and a pivot is at most z10.
 #[test]
-fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
+fn a_capped_max_zoom_auto_below_the_shard_pivot_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let shard_plan = cut_plan(dir.path(), "2", "3");
     let (ok, out) = run(&[
@@ -1669,7 +1668,7 @@ fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
         grid().to_str().unwrap(),
         dir.path().join("coarse.pmtiles").to_str().unwrap(),
         "--max-zoom",
-        "auto",
+        "auto:2",
         "--shard",
         "coarse",
         "--shard-plan",
@@ -1678,7 +1677,7 @@ fn max_zoom_auto_rechecks_the_shard_pivot_after_resolving() {
         dir.path().join("coarse.plan").to_str().unwrap(),
     ]);
     assert!(!ok, "a pivot above the auto pick must be refused: {out}");
-    assert!(out.contains("chose z0") && out.contains("pivot"), "{out}");
+    assert!(out.contains("pivot"), "{out}");
     assert!(!out.contains("panicked"), "{out}");
 }
 

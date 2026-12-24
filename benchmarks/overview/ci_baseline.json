@@ -9,69 +9,69 @@
           "vertex_count": 2050
         },
         {
-          "feature_count": 1558,
+          "feature_count": 1566,
           "level": 1,
-          "vertex_count": 7763
+          "vertex_count": 7770
         },
         {
-          "feature_count": 4691,
+          "feature_count": 4742,
           "level": 2,
-          "vertex_count": 22924
+          "vertex_count": 23557
         },
         {
-          "feature_count": 10102,
+          "feature_count": 10203,
           "level": 3,
-          "vertex_count": 48690
+          "vertex_count": 53413
         },
         {
-          "feature_count": 14836,
+          "feature_count": 14907,
           "level": 4,
-          "vertex_count": 73408
+          "vertex_count": 89345
         },
         {
-          "feature_count": 16572,
+          "feature_count": 16605,
           "level": 5,
-          "vertex_count": 96021
+          "vertex_count": 127522
         },
         {
-          "feature_count": 17174,
+          "feature_count": 17179,
           "level": 6,
-          "vertex_count": 130283
+          "vertex_count": 176307
         },
         {
           "feature_count": 17393,
           "level": 7,
-          "vertex_count": 177640
+          "vertex_count": 238686
         },
         {
           "feature_count": 17461,
           "level": 8,
-          "vertex_count": 239622
+          "vertex_count": 322015
         },
         {
           "feature_count": 17465,
           "level": 9,
-          "vertex_count": 322538
+          "vertex_count": 432855
         },
         {
           "feature_count": 17465,
           "level": 10,
-          "vertex_count": 433210
+          "vertex_count": 573217
         },
         {
           "feature_count": 17465,
           "level": 11,
-          "vertex_count": 573452
+          "vertex_count": 729438
         },
         {
           "feature_count": 17465,
           "level": 12,
-          "vertex_count": 729498
+          "vertex_count": 877007
         },
         {
           "feature_count": 17465,
           "level": 13,
-          "vertex_count": 877009
+          "vertex_count": 1003273
         },
         {
           "feature_count": 17465,
@@ -79,13 +79,13 @@
           "vertex_count": 1749880
         }
       ],
-      "total_rows": 204987,
-      "total_vertices": 5483988
+      "total_rows": 205256,
+      "total_vertices": 6406335
     },
     "export": {
-      "archive_bytes": 120604957,
-      "decoded_features_total": 580960,
-      "total_tile_features": 580960,
+      "archive_bytes": 122352854,
+      "decoded_features_total": 580934,
+      "total_tile_features": 580934,
       "total_tiles": 152991,
       "zooms": [
         {
@@ -95,45 +95,45 @@
           "zoom": 0
         },
         {
-          "decoded_features": 1558,
+          "decoded_features": 1565,
           "tile_count": 1,
-          "tile_feature_count": 1558,
+          "tile_feature_count": 1565,
           "zoom": 1
         },
         {
-          "decoded_features": 4691,
+          "decoded_features": 4742,
           "tile_count": 1,
-          "tile_feature_count": 4691,
+          "tile_feature_count": 4742,
           "zoom": 2
         },
         {
-          "decoded_features": 12343,
+          "decoded_features": 12472,
           "tile_count": 2,
-          "tile_feature_count": 12343,
+          "tile_feature_count": 12472,
           "zoom": 3
         },
         {
-          "decoded_features": 15478,
+          "decoded_features": 15420,
           "tile_count": 4,
-          "tile_feature_count": 15478,
+          "tile_feature_count": 15420,
           "zoom": 4
         },
         {
-          "decoded_features": 14875,
+          "decoded_features": 14710,
           "tile_count": 4,
-          "tile_feature_count": 14875,
+          "tile_feature_count": 14710,
           "zoom": 5
         },
         {
-          "decoded_features": 18325,
+          "decoded_features": 18334,
           "tile_count": 6,
-          "tile_feature_count": 18325,
+          "tile_feature_count": 18334,
           "zoom": 6
         },
         {
-          "decoded_features": 19791,
+          "decoded_features": 19792,
           "tile_count": 16,
-          "tile_feature_count": 19791,
+          "tile_feature_count": 19792,
           "zoom": 7
         },
         {
@@ -143,33 +143,33 @@
           "zoom": 8
         },
         {
-          "decoded_features": 22210,
+          "decoded_features": 22212,
           "tile_count": 149,
-          "tile_feature_count": 22210,
+          "tile_feature_count": 22212,
           "zoom": 9
         },
         {
-          "decoded_features": 25838,
+          "decoded_features": 25839,
           "tile_count": 524,
-          "tile_feature_count": 25838,
+          "tile_feature_count": 25839,
           "zoom": 10
         },
         {
-          "decoded_features": 33685,
+          "decoded_features": 33684,
           "tile_count": 1942,
-          "tile_feature_count": 33685,
+          "tile_feature_count": 33684,
           "zoom": 11
         },
         {
-          "decoded_features": 52276,
+          "decoded_features": 52277,
           "tile_count": 7427,
-          "tile_feature_count": 52276,
+          "tile_feature_count": 52277,
           "zoom": 12
         },
         {
-          "decoded_features": 100144,
+          "decoded_features": 100141,
           "tile_count": 28908,
-          "tile_feature_count": 100144,
+          "tile_feature_count": 100141,
           "zoom": 13
         },
         {
@@ -186,117 +186,95 @@
       "input_features": 1000,
       "levels": [
         {
-          "feature_count": 2,
+          "feature_count": 7,
           "level": 0,
-          "vertex_count": 4
+          "vertex_count": 28
         },
         {
-          "feature_count": 20,
+          "feature_count": 19,
           "level": 1,
-          "vertex_count": 42
+          "vertex_count": 106
         },
         {
-          "feature_count": 86,
+          "feature_count": 56,
           "level": 2,
-          "vertex_count": 192
+          "vertex_count": 354
         },
         {
-          "feature_count": 204,
+          "feature_count": 116,
           "level": 3,
-          "vertex_count": 472
+          "vertex_count": 802
         },
         {
-          "feature_count": 383,
+          "feature_count": 212,
           "level": 4,
-          "vertex_count": 985
+          "vertex_count": 1510
         },
         {
-          "feature_count": 664,
+          "feature_count": 332,
           "level": 5,
-          "vertex_count": 1863
+          "vertex_count": 2514
         },
         {
-          "feature_count": 899,
+          "feature_count": 418,
           "level": 6,
-          "vertex_count": 2803
-        },
-        {
-          "feature_count": 969,
-          "level": 7,
-          "vertex_count": 3609
-        },
-        {
-          "feature_count": 979,
-          "level": 8,
-          "vertex_count": 4435
+          "vertex_count": 3560
         },
         {
           "feature_count": 1000,
-          "level": 9,
+          "level": 7,
           "vertex_count": 5433
         }
       ],
-      "total_rows": 5206,
-      "total_vertices": 19838
+      "total_rows": 2160,
+      "total_vertices": 14307
     },
     "export": {
-      "archive_bytes": 137226,
-      "decoded_features_total": 6059,
-      "total_tile_features": 6059,
-      "total_tiles": 74,
+      "archive_bytes": 99315,
+      "decoded_features_total": 2648,
+      "total_tile_features": 2648,
+      "total_tiles": 71,
       "zooms": [
         {
-          "decoded_features": 2,
+          "decoded_features": 7,
           "tile_count": 1,
-          "tile_feature_count": 2,
-          "zoom": 5
-        },
-        {
-          "decoded_features": 20,
-          "tile_count": 1,
-          "tile_feature_count": 20,
-          "zoom": 6
-        },
-        {
-          "decoded_features": 101,
-          "tile_count": 2,
-          "tile_feature_count": 101,
+          "tile_feature_count": 7,
           "zoom": 7
         },
         {
-          "decoded_features": 219,
+          "decoded_features": 22,
           "tile_count": 2,
-          "tile_feature_count": 219,
+          "tile_feature_count": 22,
           "zoom": 8
         },
         {
-          "decoded_features": 394,
+          "decoded_features": 60,
           "tile_count": 2,
-          "tile_feature_count": 394,
+          "tile_feature_count": 60,
           "zoom": 9
         },
         {
-          "decoded_features": 671,
+          "decoded_features": 119,
           "tile_count": 2,
-          "tile_feature_count": 671,
+          "tile_feature_count": 119,
           "zoom": 10
         },
         {
-          "decoded_features": 1125,
+          "decoded_features": 272,
           "tile_count": 5,
-          "tile_feature_count": 1125,
+          "tile_feature_count": 272,
           "zoom": 11
         },
         {
-          "decoded_features": 1132,
+          "decoded_features": 403,
           "tile_count": 7,
-          "tile_feature_count": 1132,
+          "tile_feature_count": 403,
           "zoom": 12
         },
         {
-          "decoded_features": 1151,
+          "decoded_features": 521,
           "tile_count": 15,
-          "tile_feature_count": 1151,
+          "tile_feature_count": 521,
           "zoom": 13
         },
         {
@@ -323,34 +301,34 @@
           "vertex_count": 15
         },
         {
-          "feature_count": 14,
+          "feature_count": 15,
           "level": 2,
-          "vertex_count": 70
+          "vertex_count": 74
         },
         {
-          "feature_count": 65,
+          "feature_count": 67,
           "level": 3,
-          "vertex_count": 324
+          "vertex_count": 330
         },
         {
-          "feature_count": 227,
+          "feature_count": 232,
           "level": 4,
-          "vertex_count": 1126
+          "vertex_count": 1152
         },
         {
-          "feature_count": 544,
+          "feature_count": 546,
           "level": 5,
-          "vertex_count": 2660
+          "vertex_count": 2868
         },
         {
           "feature_count": 794,
           "level": 6,
-          "vertex_count": 4021
+          "vertex_count": 4479
         },
         {
           "feature_count": 968,
           "level": 7,
-          "vertex_count": 5312
+          "vertex_count": 6030
         },
         {
           "feature_count": 1000,
@@ -358,13 +336,13 @@
           "vertex_count": 6945
         }
       ],
-      "total_rows": 3616,
-      "total_vertices": 20478
+      "total_rows": 3626,
+      "total_vertices": 21898
     },
     "export": {
-      "archive_bytes": 136827,
-      "decoded_features_total": 3800,
-      "total_tile_features": 3800,
+      "archive_bytes": 141900,
+      "decoded_features_total": 3811,
+      "total_tile_features": 3811,
       "total_tiles": 86,
       "zooms": [
         {
@@ -380,27 +358,27 @@
           "zoom": 7
         },
         {
-          "decoded_features": 14,
+          "decoded_features": 15,
           "tile_count": 1,
-          "tile_feature_count": 14,
+          "tile_feature_count": 15,
           "zoom": 8
         },
         {
-          "decoded_features": 89,
+          "decoded_features": 92,
           "tile_count": 2,
-          "tile_feature_count": 89,
+          "tile_feature_count": 92,
           "zoom": 9
         },
         {
-          "decoded_features": 240,
+          "decoded_features": 245,
           "tile_count": 2,
-          "tile_feature_count": 240,
+          "tile_feature_count": 245,
           "zoom": 10
         },
         {
-          "decoded_features": 545,
+          "decoded_features": 547,
           "tile_count": 2,
-          "tile_feature_count": 545,
+          "tile_feature_count": 547,
           "zoom": 11
         },
         {

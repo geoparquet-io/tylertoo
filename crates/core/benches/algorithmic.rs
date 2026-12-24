@@ -114,7 +114,7 @@ fn sawtooth_ring(n: usize) -> Geometry<f64> {
 fn bench_rdp(c: &mut Criterion) {
     let mut group = c.benchmark_group("rdp/sawtooth_ring");
     group.sample_size(10);
-    let opts = SimplifyOptions::default().with_factor(0.99);
+    let opts = SimplifyOptions::default().with_factor(Some(0.99));
     let diagnostics = Diagnostics::default();
     for n in sizes(&[1_000, 10_000]) {
         let geom = sawtooth_ring(n);

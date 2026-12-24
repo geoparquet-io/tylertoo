@@ -10240,7 +10240,7 @@ fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
     w.write(&batch).unwrap();
     w.close().unwrap();
 
-    let opts = crate::overview::convert::ConvertOptions::default().with_levels(
+    let opts = crate::overview::convert::ConvertOptions::pre_964().with_levels(
         crate::overview::convert::LevelPlan::ZoomRange {
             min_zoom: 1,
             max_zoom: 12,

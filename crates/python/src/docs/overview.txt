@@ -18,8 +18,12 @@ Args:
     mode: `"duplicating"` makes each level a complete map;
         `"partitioning"` stores each feature once.
     min_zoom: Coarsest zoom.
-    max_zoom: Finest zoom, `"auto"` to estimate it (at most {const:AUTO_MAX_ZOOM_CEILING}), or
-        `"auto:14"` to cap the estimate at z14.
+    max_zoom: Finest zoom, or `"auto"` to choose it from a sample of the
+        input. `"auto"` goes to z10 or deeper, up to
+        z{const:AUTO_MAX_ZOOM_CEILING}, so that coordinates and shapes are drawn
+        accurately. Deeper zooms can multiply the archive size; `"auto:14"`
+        caps the choice at z14. With `mode="partitioning"`, `"auto"` stops at
+        the zoom that separates features, which can be coarser than z10.
     gsds: Per-level GSDs in meters, coarse to fine, instead of
         zooms.
     gsd_base: Pixels per tile edge when mapping zooms to GSDs. A
@@ -39,16 +43,18 @@ Args:
         rank them last.
     no_auto_rank: Skip automatic ranking of Overture roads and
         places.
-    preset: `"tippecanoe"` starts from tippecanoe's drop rate, gamma
-        and simplification instead of tylertoo's; an option you pass
+    preset: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default),
+        and tippecanoe's simplification; an option you pass
         still applies. Not with `verbatim`. See
         [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
     verbatim: Turn off thinning, visibility gates, simplification,
         the density budget, and line coalescing, for pre-aggregated
         or pre-levelled input. Sets the defaults of the options
         below to off; an option you pass still applies.
-    simplify_factor: Simplification tolerance, in GSDs, or `None`
-        for {default:simplify_factor} (zero with `verbatim`).
+    simplify_factor: Simplification tolerance, in GSDs. With `None`,
+        polygons use {const:DEFAULT_POLYGON_SIMPLIFY_FACTOR}; lines and other
+        types use {const:DEFAULT_SIMPLIFY_FACTOR} (zero with `verbatim`).
+        An explicit factor applies to every type.
     collapse: Represent small polygons as points instead of the
         default placeholder squares.
     collapse_square: Represent small polygons as placeholder
@@ -101,7 +107,14 @@ Args:
     coalesce_junction_angle: Largest turn through a junction, in
         degrees. Set `0` to stop at every junction.
     coalesce_max_level_rows: Skip joining above this line count per
-        level to bound memory.
+        level, or the corresponding geometry limit at 512 bytes per line.
+        `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry.
+        Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected
+        memory or `memory_limit`; otherwise it is skipped with a warning.
+        `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the
+        memory check. A value sets the only limits, regardless of memory.
+        With `None`, free memory can affect results. Pass 1 decides once;
+        a saved plan carries the decision for shards and replays.
     include_properties: Keep only these property columns and skip
         reading the rest. Columns other options read, such as
         `sort_key`, must stay in the list. `[]` keeps none.

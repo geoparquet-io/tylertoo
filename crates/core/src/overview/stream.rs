@@ -39,11 +39,13 @@ use crate::input_set::{ConvertSource, RowGroupSelection};
 use super::accumulate::{level_accumulates, tiny_polygon_carriers, AccumulateLevel, CarrierRows};
 use super::assign::{
     apply_density_budget, assign_levels_bounded, AssignFeature, FeatureKind, FeatureTable,
+    NO_ENTRY_LEVEL,
 };
 use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner};
 use super::cluster::{ClusterEntry, ClusterTables};
 use super::coalesce::{
     chain_stage_resident_bytes, collected_line_bytes, CoalesceInput, ExactChains,
+    CHAIN_STAGE_TRANSIENT_FACTOR,
 };
 use super::config::ValidatedConfig;
 use super::convert::{
@@ -76,8 +78,8 @@ use super::read::{
 #[cfg(test)]
 use super::simplify::CollapseMode;
 use super::simplify::{
-    carrier_square, simplify_cascade_pinned, simplify_step_at, CascadeFold, CascadeStep, FoldStep,
-    Representation, Simplified, SimplifyOptions,
+    carrier_square, simplify_cascade_pinned, CascadeFold, CascadeStep, FoldStep, Representation,
+    Simplified, SimplifyOptions,
 };
 use super::source::BatchSource;
 #[cfg(test)]
@@ -1339,15 +1341,15 @@ fn polygon_area_f32(g: &Geometry<f64>) -> f32 {
     }
 }
 
-/// The accumulator's per-level settings: enabled on every planned level but
-/// the finest where the collapse mode and the level's representation draw
-/// placeholder squares.
+/// The accumulator's per-level settings: enabled on every planned level that
+/// thins ([`ConvertOptions::thinning_level`]) where the collapse mode and the
+/// level's representation draw placeholder squares.
 pub(super) fn accumulate_levels(
     options: &ConvertOptions,
     level_specs: &[(f64, Option<u8>)],
     level_reprs: &[Representation],
 ) -> Vec<AccumulateLevel> {
-    let finest_planned = level_specs.len().saturating_sub(1);
+    let base = options.thinning_level(level_specs);
     level_specs
         .iter()
         .enumerate()
@@ -1355,7 +1357,7 @@ pub(super) fn accumulate_levels(
             AccumulateLevel::new(
                 gsd,
                 zoom,
-                l != finest_planned
+                l < base
                     && accumulator_requested(options)
                     && level_accumulates(options.simplify.collapse, level_reprs[l]),
             )
@@ -1424,9 +1426,11 @@ fn accumulator_requested(options: &ConvertOptions) -> bool {
 /// Zoom-band representation selector (#317 / #279): steps carry each
 /// contributing level's representation so the fold pointifies / squarifies at
 /// the right band level (see `simplify_cascade`).
+/// With the cascade off, a chain is the level's own step. Levels from `base`
+/// ([`ConvertOptions::thinning_level`]) down lose vertices only.
 fn build_cascade_chains(
     emitted: &[EmitLevel],
-    finest: usize,
+    (base, finest): (usize, usize),
     duplicating: bool,
     options: &ConvertOptions,
 ) -> Vec<Vec<CascadeStep>> {
@@ -1436,16 +1440,18 @@ fn build_cascade_chains(
         .iter()
         .map(|e| {
             let verbatim = matches!(options.mode, Mode::Partitioning) || e.orig as usize == finest;
-            if !duplicating || verbatim || !options.simplify.cascade {
+            if !duplicating || verbatim {
                 return Vec::new();
             }
             let mut chain: Vec<CascadeStep> = emitted
                 .iter()
                 .filter(|f| (f.orig as usize) < finest && f.orig >= e.orig)
+                .filter(|f| options.simplify.cascade || f.orig == e.orig)
                 .map(|f| CascadeStep {
                     gsd_meters: f.gsd,
                     repr: repr_of(f.zoom),
                     zoom: f.zoom,
+                    keep_all: f.orig as usize >= base,
                 })
                 .collect();
             chain.reverse();
@@ -2184,10 +2190,11 @@ struct FooterFacts {
 /// the tables pass 1 built or the plan saved (#570, #546), and whether any
 /// planned level's chains merged (#379 / #541 review).
 ///
-/// A non-verbatim level without a table is an error, never a rebuild: no
-/// line scratch survives pass 1, and a replay never had one. Pass 1 keeps
-/// every level `kept` covers and a plan supplies every level, so only a
-/// damaged plan gets here.
+/// Levels from `finest`, the one thinning counts from, down have none: every
+/// line is its own row there. A coarser level without a table is an error,
+/// never a rebuild: no line scratch survives pass 1, and a replay never had
+/// one. Pass 1 keeps every level `kept` covers and a plan supplies every
+/// level, so only a damaged plan gets here.
 fn pass2_coalesce(
     prebuilt: Option<CoalesceBuild>,
     inputs: CoalescePlan<'_>,
@@ -2206,7 +2213,7 @@ fn pass2_coalesce(
         .iter()
         .map(|e| {
             let level = e.orig as usize;
-            if matches!(options.mode, Mode::Partitioning) || level == finest {
+            if matches!(options.mode, Mode::Partitioning) || level >= finest {
                 return Ok(None);
             }
             by_level
@@ -2453,7 +2460,7 @@ fn coalesce_level_counts(
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (Vec<usize>, CoalesceBuild) {
-    let finest = level_specs.len().saturating_sub(1);
+    let finest = options.thinning_level(level_specs);
     let line_bytes: u64 = scratch.geoms.iter().map(collected_line_bytes).sum();
     let budget = memory.allowance(options.profile);
     let wave = chain_stage_wave(level_specs.len(), scratch.rows.len(), line_bytes, budget);
@@ -2469,16 +2476,6 @@ fn coalesce_level_counts(
         diagnostics,
     )
 }
-
-/// Modelled transient of one level's chain stage, as a multiple of the
-/// line scratch's modelled bytes ([`collected_line_bytes`]): the joinable
-/// pieces and sorted endpoint incidences, the merged chain runs, and the
-/// simplified table. Measured on 1.5M 7-vertex lines (240 MiB modelled):
-/// ≈310 MiB per concurrently running level, about 1.3×; 2 leaves headroom
-/// for longer merged strokes. Since #851 one level holds about 0.8× on
-/// Overture segments. What every level shares (the scratch and the exact
-/// join, [`chain_stage_resident_bytes`]) comes off the budget first.
-const CHAIN_STAGE_TRANSIENT_FACTOR: u64 = 2;
 
 /// How many levels' chain stages [`coalesce_level_counts`] runs at once:
 /// what `budget` holds beyond the stage's resident bytes
@@ -2516,7 +2513,7 @@ fn coalesce_level_counts_in_waves(
     // Phase 1 of the chain stage, shared by every level (#817 A2); none
     // when the canonical level is the only one.
     let lines = (0..num_levels)
-        .any(|l| l != finest)
+        .any(|l| l < finest)
         .then(|| scratch.exact_chains(options));
     let wave = wave.max(1);
     log::info!(
@@ -2530,9 +2527,9 @@ fn coalesce_level_counts_in_waves(
     let mut per_level: Vec<(usize, Option<CoalesceTable>, bool)> = Vec::with_capacity(num_levels);
     for chunk in levels.chunks(wave) {
         per_level.par_extend(chunk.par_iter().map(|&level| {
-            if level == finest {
-                // The canonical level is verbatim: every collected line is its
-                // own row, and there is no chain table.
+            if level >= finest {
+                // Nothing is thinned here: every collected line is its own
+                // row, and there is no chain table.
                 return (scratch.rows.len(), None, false);
             }
             let gsd = level_specs[level].0;
@@ -2598,9 +2595,13 @@ fn resolve_winner_tables(
     // Zoom-band representation selector (#317 / #279): per-level
     // representations, parallel to the plan.
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
+    // Thinning sees the ladder down to its base level only, where every
+    // feature left over lands.
+    let base = options.thinning_level(&level_specs);
+    let thinned_gsds = &level_gsds[..level_gsds.len().min(base + 1)];
     let mut assignment = assign_levels_bounded(
         features,
-        &level_gsds,
+        thinned_gsds,
         &options.assign,
         crs,
         memory
@@ -2630,7 +2631,7 @@ fn resolve_winner_tables(
         assignment = apply_density_budget(
             &assignment,
             features,
-            &level_gsds,
+            thinned_gsds,
             &options.assign,
             &options.density,
             crs,
@@ -2653,8 +2654,16 @@ fn resolve_winner_tables(
 
     // The feature-parallel winner table (coarsest level per FEATURE, in
     // `features` order) feeds the cluster stage and the per-level counts.
-    let feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+    let mut feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
     drop(assignment);
+    // An entry-zoom ladder is authoritative past the base level too.
+    if base + 1 < level_gsds.len() {
+        for (level, &entry) in feat_min_levels.iter_mut().zip(features.entry_levels()) {
+            if entry != NO_ENTRY_LEVEL && usize::from(entry) > base {
+                *level = entry.min((level_gsds.len() - 1) as u8);
+            }
+        }
+    }
 
     // #384: tiny-polygon accumulator — per level, the carriers that stand in
     // for the sub-visible polygons the level dropped. Row-indexed like the
@@ -2717,7 +2726,8 @@ fn resolve_winner_tables(
     // reaches the same verdict (and logs the same numbers) as it did when
     // the whole buffer survived to be measured here.
     let (tally_lines, tally_bytes) = line_tally;
-    let coalesce_on = coalesce_effective(options, tally_lines, tally_bytes, diagnostics);
+    let coalesce_on =
+        coalesce_effective(options, ctx.budget, tally_lines, tally_bytes, diagnostics);
     let kinds: Option<Vec<FeatureKind>> = (options.coalesce_lines || options.save_plan.is_some())
         .then(|| {
             let mut k = vec![FeatureKind::Point; num_rows];
@@ -2877,7 +2887,13 @@ fn resolve_streamed_winner_tables(
     );
     rss.log_phase("assignment+budget (winner tables)");
     let (tally_lines, tally_bytes) = line_tally;
-    let coalesce_on = coalesce_effective(options, tally_lines, tally_bytes, ctx.diagnostics);
+    let coalesce_on = coalesce_effective(
+        options,
+        ctx.budget,
+        tally_lines,
+        tally_bytes,
+        ctx.diagnostics,
+    );
     let coalesce_scratch = coalesce_scratch.filter(|_| coalesce_on);
     let mut hist = vec![0usize; num_levels];
     for (row, &ml) in min_levels.iter().enumerate() {
@@ -3180,9 +3196,7 @@ fn preflight_with_memory_limit(
             memory_limit,
             skip_memory_preflight,
             bbox_query.is_some() || mask.is_some() || bound_filter.is_some(),
-            options
-                .coalesce_lines
-                .then_some(options.coalesce_max_level_rows),
+            options.coalesce_lines.then(|| options.coalesce_ceiling()),
             diagnostics,
         )?;
         (assign, report)
@@ -4085,6 +4099,7 @@ pub(crate) fn run_stages(
     )?;
     let emitted = &planned[..kept];
 
+    let base = options.thinning_level(&level_specs);
     // Only the levels that get written need a chain table (#541); built
     // before the writer because the footer records whether any chain merged.
     let (coalesce_tables, coalesce_merged) = pass2_coalesce(
@@ -4092,7 +4107,7 @@ pub(crate) fn run_stages(
         CoalescePlan {
             planned: &planned,
             kept,
-            finest,
+            finest: base,
             options,
         },
     )?;
@@ -4188,7 +4203,7 @@ pub(crate) fn run_stages(
     // Built over the WHOLE planned ladder: a coarse level's cascade chain is
     // the GSD sequence from the finest planned level down to it, and dropping
     // the unmaterialized steps would change the geometry it folds to.
-    let cascade_chains = build_cascade_chains(&planned, finest, duplicating, options);
+    let cascade_chains = build_cascade_chains(&planned, (base, finest), duplicating, options);
     let cascade_chains = &cascade_chains[..kept];
     let ctxs = build_level_ctxs(
         emitted,
@@ -5484,7 +5499,7 @@ fn scan_road_vocab(col: &dyn Array, found: &mut HashSet<&'static str>) {
 ///
 /// Bounded by BOTH limbs of [`ConvertOptions::coalesce_max_level_rows`] —
 /// the row count and the geometry bytes it implies
-/// ([`super::convert::coalesce_max_geom_bytes`]) — and, as of #449, bounded
+/// ([`super::convert::CoalesceGuard`]) — and, as of #449, bounded
 /// *while filling*: [`LineScratch`] releases the buffer the moment either
 /// limb is crossed, so an over-ceiling input never pays for a scratch the
 /// guard is about to discard.
@@ -6393,12 +6408,11 @@ struct LineScratch {
     lines: usize,
     /// Bytes those lines would retain (`collected_line_bytes`).
     bytes: u64,
-    max_rows: usize,
-    max_bytes: u64,
+    guard: super::convert::CoalesceGuard,
 }
 
 impl LineScratch {
-    fn new(options: &ConvertOptions) -> Self {
+    fn new(options: &ConvertOptions, budget: &MemoryBudget) -> Self {
         Self {
             mode: if options.coalesce_lines {
                 LineCollect::Collect
@@ -6410,14 +6424,13 @@ impl LineScratch {
             geoms: Vec::new(),
             lines: 0,
             bytes: 0,
-            max_rows: super::convert::coalesce_max_rows(options),
-            max_bytes: super::convert::coalesce_max_geom_bytes(options),
+            guard: super::convert::CoalesceGuard::new(options, budget),
         }
     }
 
     /// Has the input already exceeded either limb of the memory guard?
     fn tripped(&self) -> bool {
-        self.mode != LineCollect::Off && (self.lines > self.max_rows || self.bytes > self.max_bytes)
+        self.mode != LineCollect::Off && self.guard.trips(self.lines, self.bytes)
     }
 
     /// Merge one chunk's line results, rebasing its chunk-local indices, then
@@ -6455,12 +6468,11 @@ impl LineScratch {
         self.geoms = Vec::new();
         log::debug!(
             "[convert] coalescing memory guard tripped after {} candidate line(s) / {} \
-             of modelled geometry (ceiling {} line(s) / {}): pass 1 released the line \
+             of modelled geometry ({:?}): pass 1 released the line \
              scratch and is now only counting",
             self.lines,
             super::convert::human_bytes(self.bytes),
-            self.max_rows,
-            super::convert::human_bytes(self.max_bytes),
+            self.guard,
         );
     }
 
@@ -6578,7 +6590,7 @@ fn merge_pass1_chunks(
 /// polygons simplify (duplicating mode, `--simplify-factor` > 0).
 fn wants_pins(options: &ConvertOptions) -> bool {
     let s = &options.simplify;
-    s.shared_nodes && s.factor > 0.0 && options.mode == Mode::Duplicating
+    s.shared_nodes && s.factor_for(true) > 0.0 && options.mode == Mode::Duplicating
 }
 
 /// #802: [`super::junction::absorb`] beside the feature table, in the
@@ -6710,7 +6722,7 @@ fn run_pass1_with_chunk_rows(
     // make the two diverge). The scratch enforces the #449 memory ceiling as
     // it fills, so an over-ceiling input never pays for a buffer the guard
     // will discard.
-    let mut lines = LineScratch::new(options);
+    let mut lines = LineScratch::new(options, ctx.budget);
     let mut explicit_groups: Vec<u32> = Vec::new();
     let mut explicit_interner = GroupInterner::default();
 
@@ -7003,8 +7015,8 @@ fn decide_assign_path(
     use super::assign_stream as sa;
     let level_specs = options.levels.resolve(options.gsd_base)?;
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
-    // The finest level never contests a cell or accumulates.
-    let finest = level_specs.len().saturating_sub(1);
+    // The level thinning counts from never contests a cell or accumulates.
+    let base = options.thinning_level(&level_specs);
     let declared = sa::declared_kinds(
         source
             .resolved_schemas()?
@@ -7021,13 +7033,13 @@ fn decide_assign_path(
         accumulate_columns: !acc_cols.is_empty(),
         shared_nodes: wants_pins(options),
         level_reprs: &level_reprs,
-        line_widths: level_specs[..finest]
+        line_widths: level_specs[..base]
             .iter()
             .map(|(g, _)| super::assign::gsd_to_coord_units(*g, crs) * options.assign.line_thinning)
             .collect(),
         patch_widths: accumulate_levels(options, &level_specs, &level_reprs)
             .iter()
-            .take(finest)
+            .take(base)
             .filter_map(|l| super::accumulate::LevelAccumulator::<u32>::new(l, crs).patch_width())
             .collect(),
         bounded_profile: options.profile == super::level::MemoryProfile::Bounded,
@@ -7349,9 +7361,8 @@ pub(super) struct LevelStreamCtx<'a> {
     coalesce_table: Option<&'a CoalesceTable>,
     /// Cascading simplification (#218): fine→coarse step chain ending at
     /// this level (`[step_finest-1, …, step_this]`), fed to
-    /// [`simplify_cascade`]. Empty when cascading does not apply (cascade
-    /// off, partitioning, or verbatim level) — the level then simplifies
-    /// canonical geometry directly with `gsd_m` / `point_repr`.
+    /// [`simplify_cascade`]. Only this level's step with the cascade off;
+    /// empty at a verbatim level.
     cascade_chain: &'a [CascadeStep],
     /// Tiny-polygon accumulator carriers at this level (#384): sorted row
     /// indices of polygons that are NOT members (`min_level > orig_level`)
@@ -7697,23 +7708,12 @@ pub(super) fn process_level_batch(
                     // dropped area as one placeholder square.
                     carrier_square(g, ctx.gsd_m, ctx.zoom, ctx.crs)
                         .map_or(Simplified::Dropped, Simplified::Keep)
-                } else if !ctx.cascade_chain.is_empty() {
+                } else {
                     simplify_cascade_pinned(
                         g,
                         ctx.cascade_chain,
                         ctx.crs,
                         ctx.simplify,
-                        ctx.diagnostics,
-                        ctx.pins,
-                    )
-                } else {
-                    simplify_step_at(
-                        g,
-                        ctx.gsd_m,
-                        ctx.zoom,
-                        ctx.crs,
-                        ctx.simplify,
-                        ctx.repr,
                         ctx.diagnostics,
                         ctx.pins,
                     )
@@ -7964,17 +7964,17 @@ pub(super) fn process_batch_cascade(
             .is_some_and(|step| step.gsd_meters == c.gsd_m
                 && step.repr == c.repr
                 && step.zoom == c.zoom)));
-    // Coalesce-table presence is uniform across buffered levels (tables are
-    // built for every non-verbatim level or none); the superset selection
-    // below relies on it.
-    debug_assert!(ctxs
-        .iter()
-        .all(|c| c.coalesce_table.is_some() == finest.coalesce_table.is_some()));
+    // Coarser levels coalesce, the ones from the thinning base down do not
+    // ([`ConvertOptions::thinning_level`]). Where the finest level has a table
+    // every level does; the superset selection below relies on it.
+    debug_assert!(
+        finest.coalesce_table.is_none() || ctxs.iter().all(|c| c.coalesce_table.is_some())
+    );
 
     let n = batch.num_rows();
 
     // --- Select the cascade superset: members of the finest buffered level.
-    // Coalesced line rows never cascade — each level emits its own chain
+    // Coalesced line rows never cascade: a level emits its own chain
     // reps with merged, per-level-simplified geometry instead.
     let t_decode = Instant::now();
     let mut pos_of_row: Vec<u32> = vec![u32::MAX; n];
@@ -8585,10 +8585,7 @@ pub(super) mod tests {
                     estimated_bytes,
                     10 * super::super::convert::PASS1_BYTES_PER_ROW
                 );
-                assert_eq!(
-                    coalesce_max_level_rows,
-                    Some(options.coalesce_max_level_rows)
-                );
+                assert_eq!(coalesce_max_level_rows, Some(options.coalesce_ceiling()));
                 let msg = err.to_string();
                 for want in [
                     "rows ×",
@@ -8732,7 +8729,7 @@ pub(super) mod tests {
         };
         assert_eq!(pins(partitioning), 0);
         let mut unsimplified = pinned;
-        unsimplified.simplify.factor = 0.0;
+        unsimplified.simplify.factor = Some(0.0);
         assert_eq!(pins(unsimplified), 0);
     }
 
@@ -9059,7 +9056,7 @@ pub(super) mod tests {
         let under = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 9, // exactly the line count: fits
+                coalesce_max_level_rows: Some(9), // exactly the line count: fits
                 ..base.clone()
             },
             usize::MAX,
@@ -9073,7 +9070,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 8, // one line too many
+                coalesce_max_level_rows: Some(8), // one line too many
                 ..base.clone()
             },
             usize::MAX,
@@ -9123,7 +9120,7 @@ pub(super) mod tests {
         let under = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 9,
+                coalesce_max_level_rows: Some(9),
                 ..base.clone()
             },
             usize::MAX,
@@ -9142,7 +9139,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 8,
+                coalesce_max_level_rows: Some(8),
                 ..base.clone()
             },
             usize::MAX,
@@ -9180,7 +9177,7 @@ pub(super) mod tests {
             },
             sort_key: Some("rank".to_string()),
             read_batch_size: READ_BATCH_SIZE,
-            coalesce_max_level_rows: 8,
+            coalesce_max_level_rows: Some(8),
             ..Default::default()
         };
         assert!(
@@ -9239,7 +9236,7 @@ pub(super) mod tests {
         let fits = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 1000,
+                coalesce_max_level_rows: Some(1000),
                 ..base.clone()
             },
             usize::MAX,
@@ -9255,7 +9252,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 100,
+                coalesce_max_level_rows: Some(100),
                 ..base.clone()
             },
             usize::MAX,
@@ -9338,7 +9335,7 @@ pub(super) mod tests {
             run_pass1_for_test(
                 tin.path(),
                 &ConvertOptions {
-                    coalesce_max_level_rows: 1_000, // trips in the first batch
+                    coalesce_max_level_rows: Some(1_000), // trips in the first batch
                     ..base.clone()
                 },
                 PASS1_CHUNK_ROWS,
@@ -9351,7 +9348,7 @@ pub(super) mod tests {
             run_pass1_for_test(
                 tin.path(),
                 &ConvertOptions {
-                    coalesce_max_level_rows: usize::MAX,
+                    coalesce_max_level_rows: Some(usize::MAX),
                     ..base.clone()
                 },
                 PASS1_CHUNK_ROWS,
@@ -11388,7 +11385,7 @@ pub(super) mod tests {
         let options = ConvertOptions {
             mode: Mode::Duplicating,
             simplify: SimplifyOptions {
-                factor,
+                factor: Some(factor),
                 collapse: CollapseMode::Square,
                 ..SimplifyOptions::default()
             },
@@ -11790,7 +11787,7 @@ pub(super) mod tests {
         let mut options = ConvertOptions {
             levels: LevelPlan::Gsds(vec![2.0, 1.0, 0.5]),
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         };
         options.assign.line_visibility = 0.0;
         let line = |index: usize, bbox: [f64; 4]| AssignFeature {
@@ -11956,7 +11953,7 @@ pub(super) mod tests {
                 max_zoom: 12,
             },
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         };
         let square_band = ConvertOptions {
             representation: vec![super::super::convert::RepresentationBand::new(
@@ -12357,7 +12354,7 @@ pub(super) mod tests {
             let options = ConvertOptions {
                 zoom_ceiling: Some(6),
                 save_plan,
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             coalesce_level_counts(
                 MemoryBudget::with_available(None),

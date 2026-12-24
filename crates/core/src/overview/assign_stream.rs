@@ -743,8 +743,9 @@ pub(super) struct StreamAssigned {
 pub(super) struct StreamAssigner {
     allowed: KindSet,
     config: AssignConfig,
+    /// The level thinning counts from ([`ConvertOptions::thinning_level`]).
     finest: u8,
-    /// Per coarse level (all but the finest): GSD in coordinate units.
+    /// Per level coarser than that: GSD in coordinate units.
     gsd_units: Vec<f64>,
     reprs: Vec<Representation>,
     /// Per coarse level, [`GRID_SHARDS`] grids split by cell key: a cell's
@@ -790,7 +791,8 @@ impl StreamAssigner {
         (rows, spans): (usize, &[GroupSpan]),
     ) -> Self {
         let level_gsds: Vec<f64> = level_specs.iter().map(|(g, _)| *g).collect();
-        let finest = level_gsds.len().saturating_sub(1);
+        // Coarser levels thin; what is left lands here.
+        let finest = options.thinning_level(level_specs);
         let accs: Vec<LevelAccumulator> =
             super::stream::accumulate_levels(options, level_specs, level_reprs)
                 .iter()
@@ -1344,7 +1346,7 @@ mod tests {
     fn eligible() -> ConvertOptions {
         ConvertOptions {
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         }
     }
 

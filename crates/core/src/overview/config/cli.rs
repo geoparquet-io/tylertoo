@@ -2,7 +2,7 @@
 use super::ConfigError;
 use crate::overview::auto_zoom::MaxZoom;
 use crate::overview::properties::PropertySelection as ExportPropertyArgs;
-use crate::overview::tiles::{TilesError, TilesOptions, TILES_DEFAULT_MAX_ZOOM};
+use crate::overview::tiles::{TilesError, TilesOptions};
 use crate::TilesetMetadata as TilesetMetadataArgs;
 use clap::{Args, FromArgMatches, Parser};
 use std::path::PathBuf;
@@ -503,7 +503,8 @@ pub struct PyramidArgs {
     pub export: ExportArgs,
 
     /// Memory profile, as for tiles, for every GeoParquet band's convert
-    /// and export; changes memory use, not output bytes
+    /// and export; changes only speed and memory use, except for large line
+    /// inputs with default coalescing limits
     #[arg(
         long,
         default_value = ExportOptions::default().profile.as_str(),
@@ -621,8 +622,12 @@ pub struct OverviewArgs {
     #[arg(long, default_value_t = default_zooms(&ConvertOptions::default()).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
+    /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
+    /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
+    /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
+    /// the archive size; `auto:14` caps the choice at z14. With
+    /// `--mode partitioning`, `auto` stops at the zoom that separates features,
+    /// which can be coarser than z10. Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(default_zooms(&ConvertOptions::default()).1))]
     pub max_zoom: MaxZoom,
 
@@ -686,10 +691,9 @@ pub struct TilesArgs {
     #[arg(long, default_value_t = default_zooms(&TilesOptions::default().convert).0)]
     pub min_zoom: u8,
 
-    /// Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a
-    /// sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`.
-    #[arg(long, default_value_t = MaxZoom::Fixed(TILES_DEFAULT_MAX_ZOOM))]
-    pub max_zoom: MaxZoom,
+    /// `--max-zoom` (#444). Unset: `TilesOptions::settle_max_zoom` decides.
+    #[arg(long, help = format!("Maximum (finest) Web Mercator zoom. Defaults to `auto`, which samples the input and chooses z10 to z16. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--entry-zoom`, `--magnitude-ladder`, `--representation`, `--tile-range`, `--preset tippecanoe`, `--shard` or `--shard-plan`, defaults to {fixed}. With no signal (one location or only empty geometry), warns and uses {fixed}. Ignored with `--gsd`", fixed = crate::overview::tiles::TILES_FIXED_MAX_ZOOM))]
+    pub max_zoom: Option<MaxZoom>,
 
     /// Comma-separated ground sample distances (GSDs) in meters, each
     /// smaller than the last. Overrides `--min-zoom` and `--max-zoom`.
@@ -863,10 +867,11 @@ pub fn tiles_export_defaults(args: &TilesArgs) -> ExportOptions {
 pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
     use crate::overview::level::Mode;
 
+    let max_zoom = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
         args.min_zoom,
-        args.max_zoom,
+        max_zoom,
         args.tuning.options.bbox,
     )?;
     // Overviews for PMTiles are always duplicating (partitioning can't be
@@ -876,7 +881,8 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
         .build_convert_options(Mode::Duplicating, levels, bbox, false)
         .map_err(TilesError::Convert)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
-    convert.auto_max_zoom = args.max_zoom.is_auto();
+    convert.auto_max_zoom = max_zoom.is_auto();
+    convert.max_zoom_unset = args.max_zoom.is_none();
     let export = args.export.apply(tiles_export_defaults(args));
     let mut options = TilesOptions {
         export: ExportOptions {
@@ -888,6 +894,13 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
         convert,
         ..args.facade.options.clone()
     };
+    let syntax = &args.tuning.syntax;
+    options.settle_max_zoom(
+        syntax.preset.is_some()
+            || syntax.representation.is_some()
+            || args.shard.is_some()
+            || args.shard_plan.is_some(),
+    );
     super::apply_bands(&mut options, &args.band, &[])?;
     Ok(options)
 }
