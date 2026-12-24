@@ -9,7 +9,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use geo::{Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon};
+use geo::{
+    Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon, Validation,
+};
 use geoarrow::array::from_arrow_array;
 use proptest::prelude::*;
 
@@ -251,7 +253,26 @@ pub(super) fn clustered(options: ConvertOptions) -> ConvertOptions {
     }
 }
 
-/// Clumped points, chains of short lines, dust and large polygons, a
+/// A thin river whose z4 shape differs when z5 is not drawn first.
+fn river() -> Polygon<f64> {
+    let ring = vec![
+        (100.000, 10.027),
+        (100.040, 10.035),
+        (100.080, 10.069),
+        (100.120, 10.092),
+        (100.160, 10.098),
+        (100.164, 10.120),
+        (100.122, 10.114),
+        (100.090, 10.091),
+        (100.048, 10.057),
+        (100.008, 10.049),
+    ];
+    let river = Polygon::new(LineString::from(ring), vec![]);
+    assert!(river.is_valid(), "the source itself needs no repair");
+    river
+}
+
+/// Clumped points, chains of short lines, dust and large polygons, a river, a
 /// collection past the pole, an empty line and a null.
 pub(super) fn fixture() -> Vec<Option<Geometry<f64>>> {
     let mut geoms = Vec::new();
@@ -268,6 +289,7 @@ pub(super) fn fixture() -> Vec<Option<Geometry<f64>>> {
         geoms.push(square(20.0 + t * 0.011, 30.0, 0.005).into());
         geoms.push(square(-60.0 + t, 45.0, 0.02 * (1.0 + t)).into());
     }
+    geoms.push(river().into());
     geoms[7] = Geometry::LineString(LineString::new(vec![]));
     geoms.push(Geometry::GeometryCollection(GeometryCollection(vec![
         square(170.0, 88.0, 3.0).into(),
@@ -343,6 +365,127 @@ fn every_level_equals_the_per_level_engines() {
         println!("{name}");
         check(&input, &options, &mut seen);
         assert!(seen.levels > 4 && seen.rows > 200, "{name}: {seen:?}");
+    }
+}
+
+/// A source column whose name the format takes is kept under another one, and
+/// one that only looks like it keeps its own.
+#[test]
+fn a_source_column_with_a_name_the_format_takes_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    let geoms = fixture();
+    let column = |name: &str| {
+        (
+            Field::new(name, DataType::Float64, true),
+            Arc::new(Float64Array::from_iter_values(
+                (0..geoms.len()).map(|i| i as f64),
+            )) as ArrayRef,
+        )
+    };
+    let kinds: StringArray = (0..geoms.len()).map(|i| Some(["a", "b"][i % 2])).collect();
+    let mut columns: Vec<_> = [
+        "extent",
+        "Levels",
+        "levels_point_count",
+        "levels_EXTENT_",
+        "levels_kind:b",
+        "levels_above",
+    ]
+    .map(column)
+    .into();
+    columns.push((Field::new("kind", DataType::Utf8, true), Arc::new(kinds)));
+    super::testutil::write_input_columns(&input, &geoms, true, columns);
+    let options = ConvertOptions {
+        cluster: true,
+        sort_key: Some("extent".into()),
+        accumulate: vec![AccumulateSpec::new("extent", AccumulateOp::Sum)],
+        cluster_categories: Some("kind".into()),
+        ..zooms(0, 6)
+    };
+    let mut seen = Seen::default();
+    check(&input, &options, &mut seen);
+    assert!(seen.levels > 4 && seen.rows > 200, "{seen:?}");
+
+    convert_to_overviews_strategy(&input, &out, &options, once(Layout::Product)).unwrap();
+    let reader = LevelsReader::open(&out).unwrap();
+    let renamed = reader.meta().generalization.clone().unwrap();
+    let renamed: Vec<_> = renamed.renamed_columns.unwrap().into_iter().collect();
+    let pair = |new: &str, old: &str| (new.to_string(), old.to_string());
+    assert_eq!(
+        renamed,
+        [
+            pair("Levels_", "Levels"),
+            pair("_levels_EXTENT_", "levels_EXTENT_"),
+            pair("_levels_kind:b", "levels_kind:b"),
+            pair("_levels_point_count", "levels_point_count"),
+            pair("extent_", "extent"),
+        ]
+    );
+    assert!(reader.schema().field_with_name("levels_above").is_ok());
+}
+
+/// Under a zoom ceiling the file is sized by the rows it holds: a size that
+/// suits them is kept, though the whole input would not fit Parquet's row
+/// groups at it (#507).
+#[test]
+fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    // One point a z0 cell, and more in a few of them than groups may be.
+    let geoms: Vec<_> = (0..17_000)
+        .map(|i| {
+            let (cell, rest) = (f64::from(i % 20), f64::from(i / 20));
+            Some(Point::new(-90.0 + cell * 9.0 + rest * 1e-5, 0.0).into())
+        })
+        .collect();
+    write(&input, &geoms);
+    for (ceiling, fits) in [(None, false), (Some(0), true)] {
+        let options = ConvertOptions {
+            max_row_group_size: 1,
+            zoom_ceiling: ceiling,
+            ..zooms(0, 6)
+        };
+        convert_to_overviews_strategy(&input, &out, &options, once(Layout::Working)).unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+        let groups = file.metadata().row_groups();
+        let largest = groups.iter().map(|g| g.num_rows()).max().unwrap();
+        assert_eq!(largest == 1, fits, "{ceiling:?}: {largest} rows a group");
+    }
+}
+
+/// A memory profile may not change a file's bytes: not where the rows of all
+/// levels together end a row group either.
+#[test]
+fn every_memory_profile_writes_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    let geoms = fixture();
+    let text = "x".repeat(100_000);
+    let heavy: StringArray = geoms.iter().map(|_| Some(&text)).collect();
+    let heavy: ArrayRef = Arc::new(heavy);
+    let column = (Field::new("heavy", DataType::Utf8, false), heavy);
+    super::testutil::write_input_columns(&input, &geoms, true, vec![column]);
+    for layout in [Layout::Working, Layout::Product] {
+        let [auto, bounded, speed] = [
+            MemoryProfile::Auto,
+            MemoryProfile::Bounded,
+            MemoryProfile::Speed,
+        ]
+        .map(|profile| {
+            let options = ConvertOptions {
+                profile,
+                ..zooms(0, 6)
+            };
+            convert_to_overviews_strategy(&input, &out, &options, once(layout)).unwrap();
+            std::fs::read(&out).unwrap()
+        });
+        assert!(auto == bounded && auto == speed, "{layout:?}");
+        let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+        let levels = LevelsReader::open(&out).unwrap().meta().levels.len();
+        let bands = if layout == Layout::Product { levels } else { 1 };
+        let groups = file.metadata().num_row_groups();
+        assert!(groups > bands, "{layout:?}: {groups} groups");
     }
 }
 

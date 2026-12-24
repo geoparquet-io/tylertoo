@@ -9,7 +9,7 @@ use super::convert::{ConvertError, ConvertOptions};
 use super::level::{MemoryProfile, Mode};
 use super::memory::MemoryBudget;
 use super::pipeline::{spill_bytes_per_arrow_byte, spill_codec};
-use super::stream::select_row_groups_streaming;
+use super::stream::{select_row_groups_streaming, Pass2Strategy};
 use super::tiles::SpaceRemedies;
 
 const MARGIN_DENOM: u64 = 20;
@@ -130,6 +130,8 @@ struct Component {
 #[derive(Debug, Clone, Copy)]
 struct RawSinkSize {
     payload: u64,
+    /// The geometry column's own bytes.
+    geometry: u64,
     framing: u64,
     intermediate_factor: f64,
 }
@@ -196,6 +198,7 @@ impl RawSinkSize {
             .saturating_add(metadata.saturating_add(names).saturating_mul(2));
         Ok(Self {
             payload,
+            geometry: geometry.unwrap_or(0),
             framing: schema_bytes.saturating_add(batches.saturating_mul(4096)),
             intermediate_factor: intermediate_bytes_per_arrow_byte(compressed, uncompressed),
         })
@@ -219,11 +222,13 @@ fn intermediate_bytes_per_arrow_byte(compressed: u64, uncompressed: u64) -> f64 
 }
 
 impl DiskFootprint {
+    /// The footprint before anything is read, for an overview at a path that
+    /// the strategy writes.
     pub(super) fn conversion(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
-        overview: Option<&Path>,
+        overview: Option<(&Path, Pass2Strategy)>,
     ) -> Result<Self, ConvertError> {
         // The `tiles` facade sizes before the passes select (#817 R1): select
         // here as they will, or a `--bbox` is sized as the whole input.
@@ -261,7 +266,7 @@ impl DiskFootprint {
             None => part_bytes.iter().fold(0, |a: u64, &b| a.saturating_add(b)),
         };
         footprint.add(&scratch, "staged input", staged, false);
-        if let Some(output) = overview {
+        if let Some((output, strategy)) = overview {
             let levels = options.levels.resolve(options.gsd_base)?;
             let retained: Vec<_> = levels
                 .iter()
@@ -274,27 +279,34 @@ impl DiskFootprint {
             let canonical = retained.len() == levels.len();
             let buffered = retained.len().saturating_sub(usize::from(canonical));
             let raw = RawSinkSize::from_source(source, selection, options)?;
-            let copies = |n: usize| {
-                if matches!(options.mode, Mode::Partitioning) {
-                    usize::from(n > 0)
-                } else {
-                    n
-                }
-            };
-            if !matches!(options.profile, MemoryProfile::Speed) {
-                footprint.add(
-                    &scratch,
-                    "pass-2 spill",
+            // Each row once and nothing spilled (#840), with the geometry that
+            // each level draws, which is no larger packed than in the input.
+            // The cluster counts are not known yet.
+            let (spill, intermediate) = if matches!(strategy, Pass2Strategy::RowsOnce { .. }) {
+                let drawn = raw.geometry.saturating_mul(retained.len() as u64);
+                (0, raw.bytes(1, 1).saturating_add(drawn))
+            } else {
+                let copies = |n: usize| {
+                    if matches!(options.mode, Mode::Partitioning) {
+                        usize::from(n > 0)
+                    } else {
+                        n
+                    }
+                };
+                (
                     raw.bytes(copies(buffered), buffered),
-                    true,
-                );
+                    raw.bytes(copies(retained.len()), retained.len()),
+                )
+            };
+            if spill > 0 && !matches!(options.profile, MemoryProfile::Speed) {
+                footprint.add(&scratch, "pass-2 spill", spill, true);
             }
             // Raw bytes: an upper bound for either temp codec and a kept
             // ZSTD overview alike.
             footprint.add(
                 parent_dir(output),
                 "intermediate overview",
-                raw.bytes(copies(retained.len()), retained.len()),
+                intermediate,
                 true,
             );
         }
@@ -670,6 +682,51 @@ mod tests {
         spill_dir: "--spill-dir",
         keep_overview: "--keep-overview",
     };
+
+    /// #840: before the passes too, a feature-once file is priced without a
+    /// spill, above what it takes and below a copy of every row a level.
+    #[test]
+    fn a_feature_once_file_is_priced_before_the_passes() {
+        use super::super::levels::writer::Layout;
+        let dir = tempfile::tempdir().unwrap();
+        let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+        let lines: Vec<_> = (0..2_000)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 50) * 3.0 - 75.0, f64::from(i / 50));
+                let line = (0..60).map(|k| {
+                    let t = f64::from(k) * 0.05;
+                    (x + t, y + (t * 7.0 + f64::from(i)).sin() * 0.4)
+                });
+                Some(geo::Geometry::LineString(line.collect()))
+            })
+            .collect();
+        super::super::testutil::write_input(&input, &lines, false, None);
+        let options =
+            ConvertOptions::default().with_levels(super::super::convert::LevelPlan::ZoomRange {
+                min_zoom: 0,
+                max_zoom: 10,
+            });
+        let once = Pass2Strategy::RowsOnce {
+            layout: Layout::Product,
+            extent: 4096,
+        };
+        let priced = |strategy| {
+            let source = ConvertSource::resolve_path(&input).unwrap();
+            let disk = DiskFootprint::conversion(&source, None, &options, Some((&out, strategy)));
+            let disk = disk.unwrap();
+            let file = disk
+                .components
+                .iter()
+                .find(|c| c.name == "intermediate overview");
+            (disk.spill_bytes(), file.unwrap().bytes)
+        };
+        let ((spill, file), old) = (priced(once), priced(Pass2Strategy::Pipelined));
+        super::super::convert::convert_to_overviews_strategy(&input, &out, &options, once).unwrap();
+        let actual = std::fs::metadata(&out).unwrap().len();
+        assert_eq!(spill, 0);
+        assert!(old.0 > 0);
+        assert!(actual < file && file < old.1, "{actual} {file} {old:?}");
+    }
 
     /// #840: the file holds a row once whatever it draws, so only the export's
     /// parts grow with the levels.
@@ -1149,7 +1206,13 @@ mod tests {
         let options = ConvertOptions::default();
         let output = dir.path().join("out.parquet");
         crate::test_log::take_thread_lines();
-        let mut before = DiskFootprint::conversion(&source, None, &options, Some(&output)).unwrap();
+        let mut before = DiskFootprint::conversion(
+            &source,
+            None,
+            &options,
+            Some((&output, Pass2Strategy::Pipelined)),
+        )
+        .unwrap();
         assert!(before
             .warning_with(REMEDIES, |_| Some(("one".into(), 0)))
             .is_none());
@@ -1475,7 +1538,13 @@ mod tests {
             filter: Some("id < 100".into()),
             ..ConvertOptions::default()
         };
-        let before = DiskFootprint::conversion(&source, None, &options, Some(&output)).unwrap();
+        let before = DiskFootprint::conversion(
+            &source,
+            None,
+            &options,
+            Some((&output, Pass2Strategy::Pipelined)),
+        )
+        .unwrap();
         // 1,000 emitted rows over ten levels, rather than 10,000 input rows
         // copied to every level. The finest level streams without spilling.
         let rows = [100; 10];
@@ -1550,7 +1619,7 @@ mod tests {
             &source,
             None,
             &ConvertOptions::default(),
-            Some(&dir.path().join("out.parquet")),
+            Some((&dir.path().join("out.parquet"), Pass2Strategy::Pipelined)),
         )
         .unwrap();
         assert!(disk.spill_bytes() > 0);
@@ -1580,9 +1649,14 @@ mod tests {
                 bbox,
                 ..ConvertOptions::default()
             };
-            DiskFootprint::conversion(&source, None, &options, Some(&out))
-                .unwrap()
-                .spill_bytes()
+            DiskFootprint::conversion(
+                &source,
+                None,
+                &options,
+                Some((&out, Pass2Strategy::Pipelined)),
+            )
+            .unwrap()
+            .spill_bytes()
         };
         let whole = spill(None);
         let clipped = spill(Some([0.0, -1.0, 5.0, 1.0]));

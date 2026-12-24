@@ -2978,9 +2978,16 @@ mod spill_tests {
             spill_dir: Some(dir.to_path_buf()),
             ..Default::default()
         };
-        let before =
-            DiskFootprint::conversion(&source, None, &options, Some(&dir.join("output.parquet")))
-                .unwrap();
+        let before = DiskFootprint::conversion(
+            &source,
+            None,
+            &options,
+            Some((
+                &dir.join("output.parquet"),
+                super::super::stream::Pass2Strategy::Pipelined,
+            )),
+        )
+        .unwrap();
         let row_bytes = super::super::read::footer_price(
             &source,
             None,

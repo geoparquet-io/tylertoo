@@ -352,12 +352,29 @@ impl PublishedNames {
             }
         }
         let (properties, covering) = reader.property_columns();
+        let mut restored = crate::resolved_schema::publication_names(
+            reader.schema(),
+            reader.resolved_schema().renames(),
+            &suppressed,
+        );
+        // `COL:value` counts follow their column's name.
+        let categories = (meta.generalization.as_ref())
+            .and_then(|g| g.clustering.as_ref())
+            .and_then(|c| c.categories.as_ref());
+        if let Some((c, source)) = categories.and_then(|c| Some((c, restored.get(&c.column)?))) {
+            let of_source = super::super::level::ClusterCategories {
+                column: source.clone(),
+                values: Vec::new(),
+            };
+            for value in &c.values {
+                let name = of_source.count_column(value);
+                if reader.schema().column_with_name(&name).is_none() {
+                    restored.insert(c.count_column(value), name);
+                }
+            }
+        }
         let names = Self {
-            restored: crate::resolved_schema::publication_names(
-                reader.schema(),
-                reader.resolved_schema().renames(),
-                &suppressed,
-            ),
+            restored,
             suppressed,
             covering,
             geometry: reader.geometry_name().map(str::to_owned),

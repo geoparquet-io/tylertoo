@@ -538,18 +538,21 @@ impl ResolvedSchema {
 
     /// Validate output → source rename provenance against the physical fields.
     /// A source name denotes the column the producer reserved in this file;
-    /// the original input schema is not part of an overview footer.
+    /// the original input schema is not part of an overview footer. A name only
+    /// feature-once files reserve may be absent: the per-level layout has no
+    /// such column, nor a file whose rows never had the label it would name.
     pub(crate) fn validate_renames(&self) -> std::result::Result<(), String> {
         let mut problems = Vec::new();
         for (output, source) in self.renames() {
             if self.schema().column_with_name(output).is_none() {
                 problems.push(format!("output column {output:?} is absent"));
             }
-            if !self
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| f.name().eq_ignore_ascii_case(source))
+            if !crate::overview::levels::reserves(source)
+                && !self
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().eq_ignore_ascii_case(source))
             {
                 problems.push(format!("source column {source:?} is absent"));
             }
