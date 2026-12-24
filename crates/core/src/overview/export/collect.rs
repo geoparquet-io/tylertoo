@@ -162,51 +162,45 @@ pub(super) fn collect_into(
 ) -> Result<u64, ExportError> {
     debug_assert!(!wave.is_empty(), "wave must be non-empty");
 
-    // Row-group pruning is only valid when the file's coordinates (and thus its
-    // row-group bbox statistics) are lon/lat. For 3857 files the stats are in
-    // meters; skip pruning (correct, just unpruned). Prune to the *union* of the
+    // Row groups are pruned in the file's own units. Prune to the *union* of the
     // wave's partition regions (each side of the prime meridian on its own,
     // see [`PruneRegion`]), and of that union shifted ±360°: the export
     // draws a feature stored one world width away at its wrapped position
     // (#342, `wrap_shifts`), so its row group's stats sit there, not over the
     // wave's tiles.
-    let bboxes = match ctx.crs {
-        Crs::Epsg4326 => {
-            let mut region = wave[0].bbox;
-            for p in &wave[1..] {
-                region.expand(&p.bbox);
-            }
-            // #803: with variable depth the wave's tiles can be few and far
-            // apart (the rest stopped), so prune to each tile, not their union.
-            let regions: Vec<PruneRegion> = match ctx.tiles {
-                Some(tiles) => {
-                    let margin = 360.0 / 2f64.powi(i32::from(ctx.zoom));
-                    tiles
-                        .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
-                        .map(|(&key, _)| {
-                            let (x, y) = key_to_xy(key, ctx.zoom);
-                            let mut r = PruneRegion::of(TileCoord::new(x, y, ctx.zoom).bounds());
-                            r.grow(margin);
-                            r
-                        })
-                        .collect()
-                }
-                None => vec![region],
-            };
-            Some(
-                regions
-                    .iter()
-                    .flat_map(PruneRegion::rects)
-                    .flat_map(|b| {
-                        [0.0, -360.0, 360.0].map(|shift| {
-                            [b.lng_min + shift, b.lat_min, b.lng_max + shift, b.lat_max]
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
+    let mut region = wave[0].bbox;
+    for p in &wave[1..] {
+        region.expand(&p.bbox);
+    }
+    // #803: with variable depth the wave's tiles can be few and far
+    // apart (the rest stopped), so prune to each tile, not their union.
+    let regions: Vec<PruneRegion> = match ctx.tiles {
+        Some(tiles) => {
+            let margin = 360.0 / 2f64.powi(i32::from(ctx.zoom));
+            tiles
+                .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
+                .map(|(&key, _)| {
+                    let (x, y) = key_to_xy(key, ctx.zoom);
+                    let mut r = PruneRegion::of(TileCoord::new(x, y, ctx.zoom).bounds());
+                    r.grow(margin);
+                    r
+                })
+                .collect()
         }
-        Crs::Epsg3857 => None,
+        None => vec![region],
     };
+    let bboxes: Vec<[f64; 4]> = regions
+        .iter()
+        .flat_map(PruneRegion::rects)
+        .flat_map(|b| {
+            [0.0, -360.0, 360.0]
+                .map(|shift| [b.lng_min + shift, b.lat_min, b.lng_max + shift, b.lat_max])
+        })
+        .map(|b| match ctx.crs {
+            Crs::Epsg4326 => b,
+            Crs::Epsg3857 => Crs::Epsg4326.bbox_to_mercator(b),
+        })
+        .collect();
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
     // `clip_group` and `finish_group` charge their own `decode`/`clip`.
@@ -223,7 +217,7 @@ pub(super) fn collect_into(
     // where each one starts and which band it belongs to.
     let selected = ctx
         .reader
-        .selected_row_groups_any(ctx.level_idx, bboxes.as_deref())?;
+        .selected_row_groups_any(ctx.level_idx, Some(&bboxes))?;
     let mut rows = WaveRows {
         read: 0,
         gaps: RowGapCursor::new(ctx.reader.row_group_bands(&selected))
@@ -787,17 +781,22 @@ const COLLECT_GROUPS_HELD: usize = 2;
 /// The wave partition owning `key`. The wave's partitions are contiguous,
 /// disjoint, ascending `[key_lo, key_hi]` ranges, and every emitted key was
 /// scanned (so it lies in exactly one of them), giving an unambiguous home.
+/// A key the scan did not plan is an internal error (#870): routed to a
+/// neighbour, its tile would be written out of order, or twice.
 #[inline]
-pub(super) fn route_partition(wave: &[Partition], key: u64) -> usize {
+pub(super) fn route_partition(wave: &[Partition], key: u64) -> Result<usize, ExportError> {
     // Rightmost partition whose `key_lo <= key`.
     let idx = wave.partition_point(|p| p.key_lo <= key).saturating_sub(1);
-    debug_assert!(
-        key >= wave[idx].key_lo && key <= wave[idx].key_hi,
-        "member key {key:x} falls outside its wave partition [{:x}..{:x}]",
-        wave[idx].key_lo,
-        wave[idx].key_hi,
-    );
-    idx
+    if wave
+        .get(idx)
+        .is_some_and(|p| p.key_lo <= key && key <= p.key_hi)
+    {
+        Ok(idx)
+    } else {
+        Err(ExportError::Io(std::io::Error::other(format!(
+            "internal error: tile id {key} is in no partition the scan planned"
+        ))))
+    }
 }
 
 /// Rows per parallel chunk of a batch's per-row collect work (#740): one
@@ -985,7 +984,10 @@ pub(super) fn finest_zoom_geometry<'g>(
         return std::borrow::Cow::Borrowed(geom);
     };
     // Export geometry is lon/lat whatever the file's CRS (`decode_geometry_chunk`).
-    let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg4326, factor);
+    let tol = level_tolerance(
+        super::super::level::gsd(zoom) / super::super::level::METERS_PER_DEGREE,
+        factor,
+    );
     // Part by part and ring by ring, so nothing but vertices goes: a part or
     // ring under the tolerance keeps its own geometry, as a whole feature
     // does, since at the finest level it can still span tile units.
@@ -1352,7 +1354,7 @@ pub(super) fn collect_member_chunk(
         let props = attrs.props(i);
         let (gap, band) = input.row_gaps[row];
         for (key, geom) in std::mem::take(items) {
-            out.buckets[route_partition(input.wave, key)].push(Member {
+            out.buckets[route_partition(input.wave, key)?].push(Member {
                 key,
                 seq: source_row,
                 rank: attrs.rank(i, source_row),
@@ -1853,8 +1855,7 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 /// The scan (`size_bboxes`, which plans the partitions) and the emit
 /// (`feature_tile_members`, which fills them) must agree on this set exactly:
 /// the export requires every emitted key to land in a planned partition, and
-/// `route_partition` only `debug_assert!`s that, so a release build would
-/// silently write tiles out of key order instead of failing. Sharing one helper
+/// `route_partition` fails the run on one that does not. Sharing one helper
 /// makes them agree by construction rather than by matching edits.
 #[inline]
 pub(super) fn member_ranges(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> BboxTileRanges {

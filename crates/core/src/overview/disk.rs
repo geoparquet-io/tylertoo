@@ -233,20 +233,17 @@ impl DiskFootprint {
             source.resolved_schema()?.crs().and_then(|crs| {
                 // An unusable mask fails the preflight later; size without it.
                 let mask = options.mask.as_ref().and_then(|m| {
-                    super::mask::load_for_input(m, crs, &crate::diagnostics::Diagnostics::silent())
+                    super::mask::load_projected(m, crs, &crate::diagnostics::Diagnostics::silent())
                         .ok()
                 });
-                let bbox = options
-                    .bbox
-                    .map(|b| super::convert::BboxQuery::new(&b, crs));
-                let mask = super::mask::mask_query(mask.as_ref(), crs);
+                let bbox = options.bbox.map(|b| super::convert::BboxQuery::new(&b));
+                let mask = super::mask::mask_query(mask.as_ref());
                 select_row_groups_streaming(
                     source,
                     bbox.as_ref(),
                     mask.as_ref(),
                     None,
                     options.shard_read(),
-                    crs,
                 )
                 .ok()
                 .flatten()

@@ -23,7 +23,7 @@ use geo::Geometry;
 use geoarrow::array::from_arrow_array;
 use tylertoo_core::internal::batch_processor::extract_geometries_from_array;
 use tylertoo_core::internal::overview::simplify::{
-    simplify_cascade, CascadeStep, CollapseMode, Crs, SimplifyOptions,
+    simplify_cascade, CascadeStep, CollapseMode, SimplifyOptions,
 };
 use tylertoo_io::open_parquet;
 
@@ -132,7 +132,6 @@ fn bench_simplify_cascade(c: &mut Criterion) {
                     black_box(simplify_cascade(
                         black_box(geom),
                         black_box(&steps),
-                        Crs::Epsg4326,
                         black_box(opts),
                         &tylertoo_core::internal::diagnostics::Diagnostics::default(),
                     ))

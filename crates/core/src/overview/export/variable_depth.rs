@@ -1689,7 +1689,7 @@ mod tests {
         let scans = scan_all_levels(
             &reader,
             test_band(reader.source()),
-            Crs::Epsg4326,
+            Crs::Epsg3857,
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),

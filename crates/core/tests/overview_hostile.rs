@@ -239,8 +239,22 @@ fn partial_null_geometry_rows_skipped_with_aligned_attributes() {
             _ => unreachable!(),
         };
         let expected = Point::new(-60.0 + orig as f64 * 20.0, -30.0 + orig as f64 * 12.0);
-        assert_eq!(p, &expected, "id {id}");
+        assert_eq!(
+            p,
+            &mercator(&expected.into()).try_into().unwrap(),
+            "id {id}"
+        );
     }
+}
+
+/// A lon/lat geometry as the overview stores it: Web Mercator meters (#870).
+fn mercator(g: &Geometry<f64>) -> Geometry<f64> {
+    use geo::MapCoords;
+    const HALF: f64 = 20_037_508.342_789_244;
+    g.map_coords(|c| {
+        let y = c.y.to_radians().tan().asinh() / std::f64::consts::PI * HALF;
+        (c.x / 180.0 * HALF, y).into()
+    })
 }
 
 // ============================================================================
@@ -2651,10 +2665,8 @@ fn tiny_polygon_accumulator_preserves_dropped_area_at_coarse_levels() {
     write_input(tin.path(), &fields, true, None);
     let input_area: f64 = fields
         .iter()
-        .map(|g| match g {
-            Some(Geometry::Polygon(p)) => p.unsigned_area(),
-            _ => 0.0,
-        })
+        .flatten()
+        .map(|g| mercator(g).unsigned_area())
         .sum();
 
     // Drop (the default before #745): nothing survives at z2..z5.
@@ -2675,12 +2687,11 @@ fn tiny_polygon_accumulator_preserves_dropped_area_at_coarse_levels() {
     // A level whose placeholder is bigger than the whole block cannot
     // hold one; every other level must.
     for sk in &report.skipped_empty_levels {
-        let gsd_deg = sk.gsd / 111_320.0;
         assert!(
-            gsd_deg * gsd_deg > input_area,
+            sk.gsd * sk.gsd > input_area,
             "z{:?} skipped although {:.1} placeholders of area exist",
             sk.zoom,
-            input_area / (gsd_deg * gsd_deg)
+            input_area / (sk.gsd * sk.gsd)
         );
     }
     // At every coarse level the placeholder area is within one
@@ -2699,11 +2710,10 @@ fn tiny_polygon_accumulator_preserves_dropped_area_at_coarse_levels() {
                 _ => 0.0,
             })
             .sum();
-        let gsd_deg = l.gsd / 111_320.0;
-        let threshold = gsd_deg * gsd_deg; // factor 1.0
-        let cells = 4.0; // patches are 32×gsd; the block is ~3.8 km wide
+        let threshold = l.gsd * l.gsd; // factor 1.0
+        let cells = 4.0; // patches are 32×gsd; the block is ~3.8 km wide, 5.4 tall
         assert!(
-            area <= input_area + 1e-12 && area >= input_area - cells * threshold,
+            area <= input_area * (1.0 + 1e-9) && area >= input_area - cells * threshold,
             "z{}: placeholder area {area:e} vs input {input_area:e} \
              (threshold {threshold:e}, {} rows)",
             l.zoom.unwrap(),
@@ -2778,9 +2788,8 @@ fn small_factor_placeholders_reach_the_tiles() {
         let decoded = read_decoded_rows(dec.path());
 
         for (li, &z) in zooms.iter().enumerate().take(zooms.len() - 1) {
-            // One GSD at z, in degrees of longitude: four tile units at the
-            // default extent 4096.
-            let gsd_deg = 4.0 * 40_075_016.69 / f64::from(1u32 << z) / 4096.0 / 111_320.0;
+            // One GSD at z: four tile units at the default extent 4096.
+            let gsd = 4.0 * 40_075_016.69 / f64::from(1u32 << z) / 4096.0;
             let squares: Vec<i64> = read_level_ids_geoms(tov.path(), li)
                 .into_iter()
                 .filter(|(_, g)| {
@@ -2789,8 +2798,8 @@ fn small_factor_placeholders_reach_the_tiles() {
                     };
                     let r = geo::BoundingRect::bounding_rect(p).unwrap();
                     p.exterior().0.len() == 5
-                        && (r.width() - gsd_deg).abs() < gsd_deg * 1e-6
-                        && (r.height() - gsd_deg).abs() < gsd_deg * 1e-6
+                        && (r.width() - gsd).abs() < gsd * 1e-6
+                        && (r.height() - gsd).abs() < gsd * 1e-6
                 })
                 .map(|(id, _)| id)
                 .collect();
@@ -2864,10 +2873,6 @@ fn tiny_polygon_accumulator_is_inert_in_partitioning_mode() {
     let tin = tempfile::NamedTempFile::new().unwrap();
     let fields = field_block();
     write_input(tin.path(), &fields, true, None);
-    let field_area = match &fields[0] {
-        Some(Geometry::Polygon(p)) => p.unsigned_area(),
-        _ => unreachable!(),
-    };
 
     let tout = tempfile::NamedTempFile::new().unwrap();
     let o = opts()
@@ -2886,9 +2891,10 @@ fn tiny_polygon_accumulator_is_inert_in_partitioning_mode() {
                 Geometry::Polygon(p) => p.unsigned_area(),
                 _ => panic!("row {id} is not a polygon"),
             };
+            let field = mercator(fields[id as usize].as_ref().unwrap()).unsigned_area();
             assert!(
-                (area - field_area).abs() < field_area * 1e-6,
-                "row {id} has area {area:e}, not a verbatim field ({field_area:e})"
+                (area - field).abs() < field * 1e-6,
+                "row {id} has area {area:e}, not a verbatim field ({field:e})"
             );
         }
     }

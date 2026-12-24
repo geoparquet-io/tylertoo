@@ -1271,8 +1271,8 @@ pub(super) fn fill_member_store(
 }
 
 /// Decode one band batch and fan its members out: per including level, clip
-/// every feature (in parallel) at the level's zoom over the **full** key
-/// range, then route each member to its `(level, partition wave)` bucket
+/// every feature (in parallel) at the level's zoom over the level's planned
+/// keys, then route each member to its `(level, partition wave)` bucket
 /// before the next level is clipped, so one level's clipped batch is held at
 /// a time. A member the clip left whole shares the feature's decoded
 /// geometry with every other level's (#815). The legacy analogue is
@@ -1340,6 +1340,11 @@ pub(super) fn fanout_batch_members(
     let mut routed = t_route.elapsed();
     for &k in &targets {
         let plan = &plans[k];
+        // A tile range plans a slice of the level: clip into that alone.
+        let window = (
+            plan.partitions[0].key_lo,
+            plan.partitions[plan.partitions.len() - 1].key_hi,
+        );
         let finest = (k + 1 == plans.len()).then_some((plan.zoom, ctx.pins));
         let clipped: RowMembers = geoms
             .par_iter()
@@ -1354,7 +1359,7 @@ pub(super) fn fanout_batch_members(
                                 finest,
                                 plan.zoom,
                                 opts,
-                                (0, u64::MAX),
+                                window,
                                 diagnostics,
                             )
                         })
@@ -1371,7 +1376,7 @@ pub(super) fn fanout_batch_members(
             let id = ids[row];
             let (gap, band) = row_gaps[row];
             for (key, geom) in items {
-                let pidx = route_partition(&plan.partitions, key);
+                let pidx = route_partition(&plan.partitions, key)?;
                 store.push(
                     k,
                     plan.wave_of(pidx),
@@ -1425,7 +1430,7 @@ pub(super) fn encode_wave_from_store(
     })?;
     encode_buckets(
         ctx.gzip_cache,
-        (bucket_members(members, wave), None),
+        (bucket_members(members, wave)?, None),
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
         ctx.fills,
@@ -1440,16 +1445,19 @@ pub(super) fn encode_wave_from_store(
 /// Each bucket is sized to its members first: grown by pushes, the buckets
 /// held up to twice the wave's member structs beside the wave's own vector
 /// at the export's peak.
-pub(super) fn bucket_members(members: Vec<Member>, wave: &[Partition]) -> Vec<Vec<Member>> {
+pub(super) fn bucket_members(
+    members: Vec<Member>,
+    wave: &[Partition],
+) -> Result<Vec<Vec<Member>>, ExportError> {
     let mut counts = vec![0usize; wave.len()];
     for m in &members {
-        counts[route_partition(wave, m.key)] += 1;
+        counts[route_partition(wave, m.key)?] += 1;
     }
     let mut buckets: Vec<Vec<Member>> = counts.into_iter().map(Vec::with_capacity).collect();
     for m in members {
-        buckets[route_partition(wave, m.key)].push(m);
+        buckets[route_partition(wave, m.key)?].push(m);
     }
-    buckets
+    Ok(buckets)
 }
 
 /// Encode a wave's partition buckets in parallel. The tiles come back in

@@ -27,6 +27,7 @@ tylertoo reads outside data and the target that covers it.
 | `overview_file` † | `overview::reader::fuzz_overview_file` — a whole overview file through `OverviewReader::open`, every level's band, lookups, pruning and a full read, and `check::validate_file` | two small overview files from `tylertoo overview` |
 | `remote_footer` † | `input::fuzz_remote_footer` — a remote GeoParquet object through `RemoteSource` over an in-memory object store: the ranged footer fetch and its range checks (#430, #586), row-group staging, a full read. Needs `--features remote` | three small GeoParquet files, one of them an overview |
 | `shard_plan` | `fuzz::fuzz_shard_plan` → `ShardPlan::load` and every range query `tiles --shard` makes of a plan | a 4-shard plan from `tylertoo shard-plan` |
+| `world_geometry` | `world::fuzz_unpack` → `Grid::unpack` — a geometry packed on the world grid (#870), as an overview file stores one per level; the first byte picks the grid. Panics if what unpacks does not pack and unpack to itself | one of each geometry kind, a deep collection, and a false count |
 | `decompress` | `fuzz::fuzz_decompress` → `compression::decompress_capped` — every directory, metadata block and tile body of an input archive; the first byte picks the codec. Panics if the output passes the 1 MiB cap | a small JSON body under each codec |
 | `cli_args` | `fuzz::fuzz_cli_args` — the core parsers behind CLI and Python flags, and the public `covering::parse_bounds`: `parse_representation_spec`, `parse_entry_zoom`, `parse_class_rank`, `parse_accumulate` (the three moved into core by #439), `pyramid::Band::parse`, `TileRange::parse`, `ShardRole::parse`, `MaxZoom` and `FeatureOrder` `FromStr`, `input::url_scheme` | one valid value per parser, and #681's overflow input |
 
@@ -64,6 +65,7 @@ the command typed them) and are covered because it is cheap.
 | Parquet footer metadata (row-group stats, sizes, key-value metadata) | `check::validate_metadata`, `covering::extract_row_group_bounds_from_metadata` / `_tiered`, `input::selected_compressed_bytes`, `input_set::widest_byte_array_column` / `largest_byte_array_column`, `filter::BoundFilter::select_row_groups` | `parquet_footer` † (#690). The thrift decode itself is parquet-rs's, and #690 is in it |
 | The embedded `ARROW:schema` key-value (every Parquet open) | parquet-rs `get_arrow_schema_from_metadata` → arrow-ipc | Upstream code, but a panic there aborts every command (#683). Reached by `overview_file` † and `remote_footer` † |
 | Overview files as input (`export-pmtiles`, `validate`) | `overview::reader::OverviewReader::open` and its band reads, `check::validate_file` | `overview_file` † (#683); `footer_json` for the `geo:overviews` JSON alone, `parquet_footer` for the footer |
+| Packed world-grid geometry in overview files | `world::Grid::unpack` | `world_geometry` |
 | GeoParquet data pages and property columns | parquet-rs / arrow-rs page decoding | Upstream code, but a panic there aborts tylertoo (#687). `remote_footer` † and `overview_file` † read every page of their input. Every tylertoo reader of what the pages decode to has its own row |
 | Remote GeoParquet (`s3://`, `gs://`, `https://`) | `input::remote::RemoteSource` (`load_footer`, `get_bytes_range`, `stage_row_groups`) | `remote_footer` † (#683, #687) |
 | Saved `--plan` files | `overview::plan_state::ConvertPlan::load`, `into_winner_tables` → `wkb::wkb_to_geometry` | `plan_file` † (#684); `wkb` for the coalesce WKB alone. `stream::load_plan_state`'s fingerprint checks compare against real input files and are not fuzzed |
@@ -105,7 +107,7 @@ and from tylertoo's own output on them: `geo_metadata` is a file's `geo`
 key-value string; `parquet_footer` is the thrift footer (the `N` bytes before
 the trailing 4-byte length `N` and `PAR1`); `remote_footer` and
 `overview_file` are whole small files; `plan_file` is a
-v9 `tiles INPUT --save-plan FILE --plan-only` file without its first 16 bytes
+v10 `tiles INPUT --save-plan FILE --plan-only` file without its first 16 bytes
 (magic and checksum). Keep the length-prefixed JSON Lines loss partition and
 the following Arrow IPC bytes: the hook restores only the header through the
 production writer. Regenerate `seed-grid.arrow` from

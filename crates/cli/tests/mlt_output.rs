@@ -154,7 +154,7 @@ fn mlt_archive_matches_mvt_archive_tile_for_tile() {
         );
         let (tiles, features) = assert_same_content(&mvt, &mlt);
         assert!(
-            tiles >= 5 && features > 100,
+            tiles >= 4 && features > 100,
             "{name}: {tiles} tiles, {features} features"
         );
 

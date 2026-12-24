@@ -51,8 +51,8 @@
 
 use rayon::prelude::*;
 
-use super::assign::{gsd_to_coord_units, FeatureKind, FeatureTable};
-use super::level::{Crs, MemoryProfile};
+use super::assign::{FeatureKind, FeatureTable};
+use super::level::MemoryProfile;
 use super::simplify::{
     dither_u01, export_zoom, level_tolerance, placeholder_side, CollapseMode, Representation,
 };
@@ -182,7 +182,7 @@ pub fn level_accumulates(collapse: CollapseMode, repr: Representation) -> bool {
 ///
 /// `features`, `min_levels` and `areas` are parallel; `min_levels` must be
 /// cell-winner levels, before the density budget. `areas` holds each feature's
-/// unsigned area in CRS units² (anything for non-polygons).
+/// unsigned area in Web Mercator m² (anything for non-polygons).
 ///
 /// The threshold is `side²`, `side` being the level's `placeholder_side`:
 /// one GSD, floored at one tile unit at the level's export zoom (#407,
@@ -205,7 +205,6 @@ pub fn tiny_polygon_carriers(
     min_levels: &[u8],
     areas: &[f32],
     levels: &[AccumulateLevel],
-    crs: Crs,
     profile: MemoryProfile,
 ) -> Vec<Vec<usize>> {
     debug_assert_eq!(features.len(), min_levels.len());
@@ -214,7 +213,7 @@ pub fn tiny_polygon_carriers(
     // the levels run concurrently (#817). Each level holds its own
     // occupied-patch map; bounded holds one at a time.
     let run = |(li, level): (usize, &AccumulateLevel)| {
-        level_carriers(features, min_levels, areas, li, level, crs)
+        level_carriers(features, min_levels, areas, li, level)
     };
     let per_level: Vec<(Vec<usize>, Option<f64>)> = if profile == MemoryProfile::Bounded {
         levels.iter().enumerate().map(run).collect()
@@ -234,14 +233,13 @@ fn level_carriers(
     areas: &[f32],
     li: usize,
     level: &AccumulateLevel,
-    crs: Crs,
 ) -> (Vec<usize>, Option<f64>) {
     if !level.enabled {
         return (Vec::new(), None);
     }
     #[cfg(test)]
     super::testutil::rendezvous::arrive("accumulate level");
-    let mut acc = LevelAccumulator::<usize>::new(level, crs);
+    let mut acc = LevelAccumulator::<usize>::new(level);
     for (pos, (&ml, &area)) in min_levels.iter().zip(areas).enumerate() {
         if features.kind(pos) != FeatureKind::Polygon || usize::from(ml) <= li {
             continue; // not a polygon, or already present at this level
@@ -275,16 +273,16 @@ struct ActiveLevel<R> {
 }
 
 impl<R: Copy + Ord + Default> LevelAccumulator<R> {
-    pub(super) fn new(level: &AccumulateLevel, crs: Crs) -> Self {
+    pub(super) fn new(level: &AccumulateLevel) -> Self {
         if !level.enabled {
             return Self {
                 active: None,
                 floored_zoom: None,
             };
         }
-        let gsd_units = gsd_to_coord_units(level.gsd_meters, crs);
-        let side = placeholder_side(level.gsd_meters, level.zoom, crs);
-        let floored = side > level_tolerance(level.gsd_meters, crs, 1.0);
+        let gsd_units = level.gsd_meters;
+        let side = placeholder_side(level.gsd_meters, level.zoom);
+        let floored = side > level_tolerance(level.gsd_meters, 1.0);
         let floored_zoom = floored.then(|| export_zoom(level.gsd_meters, level.zoom));
         let threshold = side * side;
         let cell = ACCUMULATE_CELL_GSD * gsd_units;
@@ -514,7 +512,6 @@ mod tests {
                 &min_levels,
                 &areas,
                 &levels,
-                Crs::Epsg3857,
                 MemoryProfile::Auto,
             )
         });
@@ -539,7 +536,6 @@ mod tests {
                 &min_levels,
                 &areas,
                 &levels,
-                Crs::Epsg3857,
                 MemoryProfile::Bounded,
             )
         });
@@ -565,7 +561,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         assert_eq!(out[0], vec![6]);
@@ -584,7 +579,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         // 8 polygons accumulate (10 minus the member minus the point):
@@ -609,7 +603,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         assert!(out[0].is_empty(), "{:?}", out[0]);
@@ -620,7 +613,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         assert_eq!(out[0].len(), 2);
@@ -645,7 +637,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         assert_eq!(
@@ -676,7 +667,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         let expected: f64 = areas.iter().map(|&a| f64::from(a).min(t)).sum();
@@ -707,7 +697,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         assert!(
@@ -753,7 +742,7 @@ mod tests {
     fn floored_levels_dither_the_patch_residual() {
         use super::super::simplify::placeholder_side;
         let floored_lv = floored_level();
-        let side = placeholder_side(floored_lv[0].gsd_meters, floored_lv[0].zoom, Crs::Epsg3857);
+        let side = placeholder_side(floored_lv[0].gsd_meters, floored_lv[0].zoom);
         // One feature per patch at both levels (the coarser has 32 km
         // patches).
         let spacing = 40_000.0;
@@ -769,7 +758,6 @@ mod tests {
                 &min_levels,
                 &areas,
                 levels,
-                Crs::Epsg3857,
                 MemoryProfile::Auto,
             )
             .swap_remove(0)
@@ -794,23 +782,21 @@ mod tests {
             carrier_square, level_tolerance, placeholder_side, tile_unit_meters,
         };
         use geo::{BoundingRect, Geometry};
-        for crs in [Crs::Epsg3857, Crs::Epsg4326] {
-            for gsd_m in [0.3, 9.55, 1000.0, 39_135.76] {
-                let gsd = level_tolerance(gsd_m, crs, 1.0);
-                let unit = crs.meters_to_units(tile_unit_meters(gsd_m, None));
-                let side = placeholder_side(gsd_m, None, crs);
-                assert_eq!(side, gsd.max(unit), "{crs:?} {gsd_m}");
-                let poly = geo::Rect::new((0.0, 0.0), (side * 0.1, side * 0.1)).to_polygon();
-                let sq = carrier_square(&Geometry::Polygon(poly), gsd_m, None, crs)
-                    .and_then(|g| g.bounding_rect())
-                    .expect("a polygon has a carrier square");
-                assert!(
-                    (sq.width() - side).abs() <= 1e3 * f64::EPSILON * side,
-                    "{crs:?} {gsd_m}"
-                );
-            }
+        for gsd_m in [0.3, 9.55, 1000.0, 39_135.76] {
+            let gsd = level_tolerance(gsd_m, 1.0);
+            let unit = tile_unit_meters(gsd_m, None);
+            let side = placeholder_side(gsd_m, None);
+            assert_eq!(side, gsd.max(unit), "{gsd_m}");
+            let poly = geo::Rect::new((0.0, 0.0), (side * 0.1, side * 0.1)).to_polygon();
+            let sq = carrier_square(&Geometry::Polygon(poly), gsd_m, None)
+                .and_then(|g| g.bounding_rect())
+                .expect("a polygon has a carrier square");
+            assert!(
+                (sq.width() - side).abs() <= 1e3 * f64::EPSILON * side,
+                "{gsd_m}"
+            );
         }
-        assert_eq!(placeholder_side(0.0, None, Crs::Epsg3857), 0.0);
+        assert_eq!(placeholder_side(0.0, None), 0.0);
     }
 
     /// The recorded zoom, not the GSD, fixes the floor: at `--gsd-base 8192`
@@ -821,10 +807,10 @@ mod tests {
         use super::super::level::gsd_with_base;
         use super::super::simplify::placeholder_side;
         let g = gsd_with_base(7, 8192.0);
-        let side = placeholder_side(g, Some(7), Crs::Epsg3857);
+        let side = placeholder_side(g, Some(7));
         assert!((side - 2.0 * g).abs() < 1e-9, "{side} vs 2 × {g}");
         // Without the zoom the GSD alone implies z10, where one GSD is 4 units.
-        assert_eq!(placeholder_side(g, None, Crs::Epsg3857), g);
+        assert_eq!(placeholder_side(g, None), g);
     }
 
     #[test]
@@ -842,7 +828,6 @@ mod tests {
             &min_levels,
             &areas,
             &level(),
-            Crs::Epsg3857,
             MemoryProfile::Auto,
         );
         let cells = 4; // 128 km / 32 km patches

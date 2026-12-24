@@ -18,6 +18,7 @@ use geo::{
     CoordsIter, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
 };
 
+use crate::world::mercator_y_fraction;
 use crate::{
     box_pairs::{par_strip_box_pairs, strip_box_pairs},
     tile::TileBounds,
@@ -265,18 +266,6 @@ impl TileProjector {
         let (x, y) = self.project(lng, lat);
         (snap_tile_coord(x), snap_tile_coord(y))
     }
-}
-
-/// Web Mercator Y fraction of a latitude: 0.0 at the top of the Mercator
-/// world (+85.0511°), 0.5 at the equator, 1.0 at the bottom (−85.0511°).
-///
-/// Latitude is clamped to ±89.9° only to keep `tan` finite; callers passing
-/// buffered coordinates slightly outside the Mercator range still get
-/// monotonic (out-of-range) fractions rather than infinities.
-#[inline]
-pub(crate) fn mercator_y_fraction(lat: f64) -> f64 {
-    let lat = lat.clamp(-89.9, 89.9);
-    (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0
 }
 
 /// f64 (unrounded) core of [`geo_to_tile_coords`], shared with the
