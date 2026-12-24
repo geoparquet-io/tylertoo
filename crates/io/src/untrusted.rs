@@ -1437,10 +1437,19 @@ pub fn interleave_delivered(
         kept.push(part.slice(*first, *end - *first));
     }
     let picked: Vec<_> = picked.iter().map(|&(p, r)| (p, r - spans[p].0)).collect();
-    let columns = (0..schema.fields().len())
-        .map(|i| {
-            join_column(schema.field(i).data_type(), &kept, i, |parts| {
-                arrow_select::interleave::interleave(parts, &picked)
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let target = field.data_type();
+            join_column(target, &kept, i, |parts| {
+                let joined = arrow_select::interleave::interleave(parts, &picked)?;
+                // Views have no 32-bit offsets, but the cast back panics past them.
+                match array_overflow(joined.as_ref(), target, BYTE_ARRAY_BATCH_LIMIT) {
+                    Some(bytes) => Err(ArrowError::OffsetOverflowError(bytes as usize)),
+                    None => Ok(joined),
+                }
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -5075,5 +5084,31 @@ mod tests {
         let picked: Vec<_> = (0..65).flat_map(|r| [(0, r), (1, r)]).collect();
         let e = super::interleave_delivered(&parts[0].schema(), &parts, &picked).unwrap_err();
         assert!(matches!(e, ArrowError::DictionaryKeyOverflowError), "{e}");
+    }
+
+    /// A string beside a narrow dictionary comes back to 32-bit offsets, whose
+    /// overflow is an error the caller splits on, not a panic in the cast.
+    #[test]
+    fn interleave_delivered_reports_offsets_a_decoded_view_hid() {
+        use arrow_array::{Array as _, Int8Array, RecordBatch, StringArray, StructArray};
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        use std::sync::Arc;
+        let kind = arrow_array::Int8DictionaryArray::new(
+            Int8Array::from(vec![0]),
+            Arc::new(StringArray::from(vec!["a"])),
+        );
+        let note: arrow_array::ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(1 << 20)]));
+        let row = StructArray::from(vec![
+            (Arc::new(Field::new("note", DataType::Utf8, true)), note),
+            (
+                Arc::new(Field::new("kind", kind.data_type().clone(), true)),
+                Arc::new(kind) as _,
+            ),
+        ]);
+        let field = Field::new("row", row.data_type().clone(), true);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let part = RecordBatch::try_new(schema.clone(), vec![Arc::new(row)]).unwrap();
+        let e = super::interleave_delivered(&schema, &[part], &vec![(0, 0); 2048]).unwrap_err();
+        assert!(matches!(e, ArrowError::OffsetOverflowError(_)), "{e}");
     }
 }

@@ -173,6 +173,7 @@ impl core::marker::UnsafeUnpin for tylertoo_io::LargestByteArrayColumn
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_io::LargestByteArrayColumn
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_io::LargestByteArrayColumn
 pub struct tylertoo_io::OverviewWriteOptions
+pub tylertoo_io::OverviewWriteOptions::blob_leaves: alloc::vec::Vec<alloc::vec::Vec<alloc::string::String>>
 pub tylertoo_io::OverviewWriteOptions::compression: tylertoo_io::OverviewCompression
 pub tylertoo_io::OverviewWriteOptions::covering_columns: alloc::vec::Vec<alloc::string::String>
 pub tylertoo_io::OverviewWriteOptions::full_column_stats: bool
@@ -287,6 +288,7 @@ pub fn tylertoo_io::decode_footer(&[u8]) -> core::result::Result<parquet::file::
 pub fn tylertoo_io::decoded_batch_limit() -> u64
 pub fn tylertoo_io::decoded_input_bytes(&parquet::file::metadata::ParquetMetaData, core::option::Option<&[usize]>, impl core::ops::function::Fn(usize) -> bool) -> u64
 pub fn tylertoo_io::input_error<'a>(&'a (dyn core::error::Error + 'static)) -> core::option::Option<&'a tylertoo_io::Error>
+pub fn tylertoo_io::interleave_delivered(&arrow_schema::schema::SchemaRef, &[arrow_array::record_batch::RecordBatch], &[(usize, usize)]) -> core::result::Result<arrow_array::record_batch::RecordBatch, arrow_schema::error::ArrowError>
 pub fn tylertoo_io::largest_byte_array_column(&parquet::file::metadata::ParquetMetaData, core::option::Option<&[usize]>, impl core::ops::function::Fn(usize) -> bool) -> core::option::Option<tylertoo_io::LargestByteArrayColumn>
 pub fn tylertoo_io::load_reader_metadata<R: parquet::file::reader::ChunkReader>(&R) -> core::result::Result<tylertoo_io::ReaderMetadata, parquet::errors::ParquetError>
 pub fn tylertoo_io::open_ipc<R: alloc::io::read::Read + core::io::seek::Seek>(R) -> core::result::Result<tylertoo_io::UntrustedIpcReader<R>, arrow_schema::error::ArrowError>
