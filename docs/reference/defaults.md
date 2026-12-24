@@ -1,17 +1,19 @@
 # How the defaults were chosen
 
 We look at real map tiles first, then archive size, build time, and memory.
-The defaults suit typical data. They cannot fit every dataset, so you can
-change each one with a flag.
+The defaults suit typical data. They cannot fit every dataset.
+You can change each default with a flag.
 
 ## What changed
 
 GSD means ground sample distance: the ground size of one overview pixel at a zoom.
 Thinning, visibility, and simplify values are multiples of the GSD.
-These are the defaults of `tylertoo tiles` and Python `convert()`; `overview`
-keeps its max zoom of 6, and sharded builds, `--entry-zoom`,
-`--representation`, `--magnitude-ladder`, `--tile-range`, and
-`--preset tippecanoe` keep 14.
+These are the defaults of `tylertoo tiles` and Python `convert()`.
+The max zoom exceptions are:
+
+- `overview` keeps its max zoom of 6.
+- Sharded builds, `--entry-zoom`, `--representation`, `--magnitude-ladder`,
+  `--tile-range`, and `--preset tippecanoe` keep 14.
 
 | Type | Option | Old | New | Why |
 | --- | --- | --- | --- | --- |
