@@ -200,14 +200,14 @@ fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) {
     }
 }
 
-fn zooms(min_zoom: u8, max_zoom: u8) -> ConvertOptions {
+pub(super) fn zooms(min_zoom: u8, max_zoom: u8) -> ConvertOptions {
     ConvertOptions {
         levels: LevelPlan::ZoomRange { min_zoom, max_zoom },
         ..Default::default()
     }
 }
 
-fn square(x: f64, y: f64, half: f64) -> Polygon<f64> {
+pub(super) fn square(x: f64, y: f64, half: f64) -> Polygon<f64> {
     Polygon::new(
         LineString::from(vec![
             (x - half, y - half),
@@ -221,7 +221,7 @@ fn square(x: f64, y: f64, half: f64) -> Polygon<f64> {
 }
 
 /// `f64` and text columns, with nulls.
-fn write(path: &Path, geoms: &[Option<Geometry<f64>>]) {
+pub(super) fn write(path: &Path, geoms: &[Option<Geometry<f64>>]) {
     let of = |f: &dyn Fn(usize) -> Option<f64>| -> ArrayRef {
         Arc::new((0..geoms.len()).map(f).collect::<Float64Array>())
     };
@@ -242,7 +242,7 @@ fn write(path: &Path, geoms: &[Option<Geometry<f64>>]) {
     );
 }
 
-fn clustered(options: ConvertOptions) -> ConvertOptions {
+pub(super) fn clustered(options: ConvertOptions) -> ConvertOptions {
     ConvertOptions {
         cluster: true,
         accumulate: vec![AccumulateSpec::new("height", AccumulateOp::Sum)],
@@ -253,7 +253,7 @@ fn clustered(options: ConvertOptions) -> ConvertOptions {
 
 /// Clumped points, chains of short lines, dust and large polygons, a
 /// collection past the pole, an empty line and a null.
-fn fixture() -> Vec<Option<Geometry<f64>>> {
+pub(super) fn fixture() -> Vec<Option<Geometry<f64>>> {
     let mut geoms = Vec::new();
     for i in 0..120 {
         let t = f64::from(i);
@@ -483,7 +483,7 @@ fn a_shard_writes_the_levels_it_owns() {
 
 /// A geometry on a coarse lattice, so that lines share ends and polygons
 /// share cells.
-fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
+pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
     let at = || (-18i32..=18, -8i32..=8).prop_map(|(x, y)| (f64::from(x), f64::from(y)));
     let half = (-3.0f64..1.2).prop_map(|e| 10f64.powf(e));
     let one = prop_oneof![

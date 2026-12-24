@@ -1051,9 +1051,9 @@ thread_local! {
 const SAMPLE_MEMBERS: usize = 4096;
 const MIN_SAMPLE_MEMBERS: usize = valve_predict::PRICE_MEMBERS * 3 / 4;
 
-/// Per level and row group of it: each tile (its index) and its rows to
-/// sample there, as [`OverviewFile::rows_by_input`] names rows.
-type SampleRows = BTreeMap<(usize, usize), Vec<(usize, Vec<u64>)>>;
+/// By row group: the rows it may hold, and of each tile (its index) sampled
+/// there, the level and rows, as [`OverviewFile::rows_by_input`] names rows.
+type SampleRows = BTreeMap<usize, (file::GroupRows, Vec<((usize, usize), Vec<u64>)>)>;
 
 /// Add tile `i`'s `rows` of a level to `chosen`, under each row group that
 /// may hold them: one, unless a level's groups interleave.
@@ -1065,14 +1065,25 @@ fn choose(
 ) {
     for &row in rows {
         let reached = groups.partition_point(|g| g.first <= row);
-        for g in groups[..reached].iter().filter(|g| row <= g.last) {
-            let entry = chosen.entry((level, g.row_group)).or_default();
-            match entry.last_mut() {
-                Some((j, rows)) if *j == i => rows.push(row),
-                _ => entry.push((i, vec![row])),
+        let near = groups[..reached].iter().rev();
+        for g in near
+            .take_while(|g| row <= g.reach)
+            .filter(|g| row <= g.last)
+        {
+            let of_group = chosen.entry(g.row_group);
+            let (_, tiles) = of_group.or_insert_with(|| (*g, Vec::new()));
+            match tiles.last_mut() {
+                Some((at, rows)) if *at == (level, i) => rows.push(row),
+                _ => tiles.push(((level, i), vec![row])),
             }
         }
     }
+}
+
+fn groups_by_level(reader: &OverviewFile) -> Result<Vec<Vec<file::GroupRows>>, ExportError> {
+    (0..reader.num_levels())
+        .map(|level| Ok(reader.rows_of_groups(level)?))
+        .collect()
 }
 
 /// #768: the rows the scan kept to price each of `tiles` by
@@ -1082,17 +1093,12 @@ fn stored_sample_rows(
     p: &valve_predict::Scan,
     tiles: &[valve_predict::SampleAt],
 ) -> Result<SampleRows, ExportError> {
-    let mut groups: HashMap<u16, Vec<file::GroupRows>> = HashMap::new();
+    let groups = groups_by_level(reader)?;
     let mut chosen = SampleRows::new();
     for (i, t) in tiles.iter().enumerate() {
         for (band, row) in p.price_rows(t) {
-            let groups = match groups.entry(band) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(reader.rows_of_groups(usize::from(band))?)
-                }
-            };
-            choose(&mut chosen, (usize::from(band), groups), i, &[row]);
+            let band = usize::from(band);
+            choose(&mut chosen, (band, &groups[band]), i, &[row]);
         }
     }
     Ok(chosen)
@@ -1123,6 +1129,7 @@ fn valve_sample_rows(
     }
     .map(|i| vec![i]);
     let diagnostics = crate::diagnostics::Diagnostics::default();
+    let groups = groups_by_level(reader)?;
     // One tile's first `sample_members` member rows, in band order.
     let sample_tile = |t: &valve_predict::SampleAt| -> Result<Vec<u64>, ExportError> {
         let is_member = |b: &TileBounds| is_member_key(b, zooms[t.level], opts, t.key);
@@ -1137,11 +1144,12 @@ fn valve_sample_rows(
             return Ok(rows);
         }
         let mut rows = Vec::new();
-        let mut spanned = reader.rows_of_groups(usize::from(t.band))?;
-        spanned.retain(|g| g.first <= t.last && t.row <= g.last);
+        let groups = &groups[usize::from(t.band)];
+        let from = groups.partition_point(|g| g.reach < t.row);
+        let spanned = &groups[from..groups.partition_point(|g| g.first <= t.last).max(from)];
         reader.read_rows(
             usize::from(t.band),
-            &spanned,
+            spanned,
             projection.as_deref(),
             |batch, ids| {
                 let (from, to) = (
@@ -1194,7 +1202,7 @@ fn valve_sample_rows(
     let mut chosen = SampleRows::new();
     for (i, (t, rows)) in tiles.iter().zip(per_tile).enumerate() {
         let band = usize::from(t.band);
-        choose(&mut chosen, (band, &reader.rows_of_groups(band)?), i, &rows);
+        choose(&mut chosen, (band, &groups[band]), i, &rows);
     }
     Ok(chosen)
 }
@@ -1227,107 +1235,88 @@ fn valve_sample_bytes(
     let per_rg = chosen
         .into_par_iter()
         .map(
-            |((level, rg), wanted)| -> Result<Vec<(usize, Vec<Member>)>, ExportError> {
+            |(_, (group, wanted))| -> Result<Vec<(usize, Vec<Member>)>, ExportError> {
                 let mut members: Vec<Vec<Member>> = wanted.iter().map(|_| Vec::new()).collect();
-                let last = wanted
-                    .iter()
-                    .filter_map(|(_, r)| r.last())
-                    .max()
-                    .copied()
-                    .unwrap_or(0);
-                let mut groups = reader.rows_of_groups(level)?;
-                groups.retain(|g| g.row_group == rg);
-                reader.read_rows(level, &groups, None, |batch, ids| {
-                    // The chosen rows of the batch, and each one's place in it.
-                    let mut rows: Vec<(u64, u32)> = wanted
-                        .iter()
-                        .flat_map(|(_, r)| r)
-                        .filter_map(|&r| Some((r, ids.binary_search(&r).ok()? as u32)))
-                        .collect();
+                let mut by_level: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+                for ((level, _), rows) in &wanted {
+                    by_level.entry(*level).or_default().extend(rows);
+                }
+                for rows in by_level.values_mut() {
                     rows.sort_unstable();
                     rows.dedup();
-                    if !rows.is_empty() {
-                        let taken = arrow_select::take::take_record_batch(
-                            batch,
-                            &arrow_array::UInt32Array::from_iter_values(rows.iter().map(|r| r.1)),
-                        )?;
-                        let schema = taken.schema();
-                        let gi = batch_geometry_index(&taken, published.geometry.as_deref())?;
-                        let geoms = decode_batch_geometries(
-                            &taken,
-                            &schema,
-                            gi,
-                            plane,
-                            &timers,
-                            &diagnostics,
-                        )?;
-                        let mut attrs =
-                            AttrColumns::new(&schema, gi, published, feature_id).extract(&taken)?;
-                        // Built once per row: two tiles can sample the same row.
-                        let props: Vec<SharedProps> =
-                            (0..rows.len()).map(|k| attrs.props(k)).collect();
-                        let at = |r: &u64| rows.binary_search_by_key(r, |&(id, _)| id).ok();
-                        // #919: each row is clipped once a level, into the
-                        // tiles sampling it there alone; a tile takes its own
-                        // piece. A piece does not depend on the other tiles
-                        // clipped with it, so the samples are those of a clip
-                        // per tile, which clipped a large row whole per tile.
-                        let mut keys: HashMap<(usize, usize), Vec<u64>> = HashMap::new();
-                        for (i, wanted_rows) in &wanted {
-                            let t = tiles[*i];
-                            for k in wanted_rows.iter().filter_map(at) {
-                                keys.entry((k, t.level)).or_default().push(t.key);
-                            }
-                        }
-                        let mut pieces: HashMap<(usize, usize, u64), Geometry<f64>> = keys
-                            .into_par_iter()
-                            .flat_map_iter(|((k, level), mut keys)| {
-                                keys.sort_unstable();
-                                keys.dedup();
-                                #[cfg(test)]
-                                clipped.fetch_add(
-                                    geoms[k].coords_count(),
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                feature_tile_members_of(
-                                    &geoms[k],
-                                    zooms[level],
-                                    opts,
-                                    &keys,
-                                    &diagnostics,
-                                )
-                                .into_iter()
-                                .map(move |(key, g)| ((k, level, key), g))
-                            })
-                            .collect();
-                        for (w, (i, wanted_rows)) in wanted.iter().enumerate() {
-                            let t = tiles[*i];
-                            for k in wanted_rows.iter().filter_map(at) {
-                                let piece = pieces.remove(&(k, t.level, t.key));
-                                let props = &props[k];
-                                let id = attrs.id(k)?;
-                                // Without the column, the band's own order.
-                                let place = rows[k].0;
-                                members[w].extend(piece.map(|g| Member {
-                                    key: t.key,
-                                    seq: attrs.input_row(k, place),
-                                    rank: attrs.rank(k, place),
-                                    geom: g,
-                                    props: props.clone(),
-                                    id,
-                                    bbox: GapBox::NONE,
-                                    layer: 0,
-                                }));
-                            }
+                }
+                reader.read_wanted(&group, &by_level, |level, taken, rows| {
+                    let wanted = || {
+                        wanted
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, ((l, _), _))| *l == level)
+                    };
+                    let schema = taken.schema();
+                    let gi = batch_geometry_index(taken, published.geometry.as_deref())?;
+                    let geoms =
+                        decode_batch_geometries(taken, &schema, gi, plane, &timers, &diagnostics)?;
+                    let mut attrs =
+                        AttrColumns::new(&schema, gi, published, feature_id).extract(taken)?;
+                    // Built once per row: two tiles can sample the same row.
+                    let props: Vec<SharedProps> = (0..rows.len()).map(|k| attrs.props(k)).collect();
+                    let at = |r: &u64| rows.binary_search(r).ok();
+                    // #919: each row is clipped once a level, into the
+                    // tiles sampling it there alone; a tile takes its own
+                    // piece. A piece does not depend on the other tiles
+                    // clipped with it, so the samples are those of a clip
+                    // per tile, which clipped a large row whole per tile.
+                    let mut keys: HashMap<(usize, usize), Vec<u64>> = HashMap::new();
+                    for (_, ((_, i), wanted_rows)) in wanted() {
+                        let t = tiles[*i];
+                        for k in wanted_rows.iter().filter_map(at) {
+                            keys.entry((k, t.level)).or_default().push(t.key);
                         }
                     }
-                    Ok(if ids.last().is_some_and(|&id| id >= last) {
-                        ReadFlow::Stop
-                    } else {
-                        ReadFlow::Continue
-                    })
+                    let mut pieces: HashMap<(usize, usize, u64), Geometry<f64>> = keys
+                        .into_par_iter()
+                        .flat_map_iter(|((k, level), mut keys)| {
+                            keys.sort_unstable();
+                            keys.dedup();
+                            #[cfg(test)]
+                            clipped.fetch_add(
+                                geoms[k].coords_count(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            feature_tile_members_of(
+                                &geoms[k],
+                                zooms[level],
+                                opts,
+                                &keys,
+                                &diagnostics,
+                            )
+                            .into_iter()
+                            .map(move |(key, g)| ((k, level, key), g))
+                        })
+                        .collect();
+                    for (w, ((_, i), wanted_rows)) in wanted() {
+                        let t = tiles[*i];
+                        for k in wanted_rows.iter().filter_map(at) {
+                            let piece = pieces.remove(&(k, t.level, t.key));
+                            let props = &props[k];
+                            let id = attrs.id(k)?;
+                            // Without the column, the band's own order.
+                            let place = rows[k];
+                            members[w].extend(piece.map(|g| Member {
+                                key: t.key,
+                                seq: attrs.input_row(k, place),
+                                rank: attrs.rank(k, place),
+                                geom: g,
+                                props: props.clone(),
+                                id,
+                                bbox: GapBox::NONE,
+                                layer: 0,
+                            }));
+                        }
+                    }
+                    Ok(())
                 })?;
-                Ok(wanted.iter().map(|(i, _)| *i).zip(members).collect())
+                Ok(wanted.iter().map(|((_, i), _)| *i).zip(members).collect())
             },
         )
         .collect::<Result<Vec<_>, ExportError>>()?;
