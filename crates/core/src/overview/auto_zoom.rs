@@ -645,41 +645,17 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
     }
 }
 
-/// Feeds `gaps` the distances between consecutive vertices of each row in
-/// `rows`, in Web Mercator meters. Zero gaps are skipped.
-struct VertexGaps<'r> {
-    rows: &'r [usize],
-    crs: Crs,
-    gaps: &'r mut Thinned<f64>,
-}
-
-impl GeoArrowVisitor for VertexGaps<'_> {
-    type Output = ();
-
-    fn visit<'a, A>(self, accessor: &'a A) -> crate::Result<()>
-    where
-        A: GeoArrowArrayAccessor<'a>,
-        A::Item: ToGeoGeometry<f64>,
-    {
-        for &i in self.rows {
-            let item =
-                accessor
-                    .get(i)
-                    .map_err(|e| crate::GeoParquetReadError::InvalidGeometry {
-                        index: i,
-                        message: e.to_string(),
-                    })?;
-            if let Some(g) = item.and_then(|g| g.try_to_geometry()) {
-                each_segment(&g, &mut |l| {
-                    let mid_y = (l.start.y + l.end.y) * 0.5;
-                    let gap = mercator_delta_m(l.dx(), l.dy(), mid_y, self.crs);
-                    if gap.is_finite() && gap > 0.0 {
-                        self.gaps.push(gap);
-                    }
-                });
+/// Feeds `gaps` the distances between consecutive vertices of each geometry,
+/// in Web Mercator meters. Zero gaps are skipped.
+fn vertex_gaps(geometries: &[Option<geo::Geometry<f64>>], crs: Crs, gaps: &mut Thinned<f64>) {
+    for g in geometries.iter().flatten() {
+        each_segment(g, &mut |l| {
+            let mid_y = (l.start.y + l.end.y) * 0.5;
+            let gap = mercator_delta_m(l.dx(), l.dy(), mid_y, crs);
+            if gap.is_finite() && gap > 0.0 {
+                gaps.push(gap);
             }
-        }
-        Ok(())
+        });
     }
 }
 
@@ -987,15 +963,15 @@ fn estimate_under(
                 let mask = f.eval_mask(&batch, &proj);
                 picks.retain(|&i| mask[i] == Some(true));
             }
-            let decode_geometry = || {
-                from_arrow_array(batch.column(sample_pos).as_ref(), &geom_field).map_err(|e| {
+            let decode_geometry = |column: &ArrayRef| {
+                from_arrow_array(column.as_ref(), &geom_field).map_err(|e| {
                     crate::GeoParquetReadError::decode("auto max-zoom geometry decode", e)
                 })
             };
             let bboxes = match covering {
                 Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?,
                 None => visit_geoarrow_array(
-                    decode_geometry()?.as_ref(),
+                    decode_geometry(batch.column(sample_pos))?.as_ref(),
                     SampledBboxes {
                         rows: &picks,
                         mask: mask_index.as_ref(),
@@ -1016,14 +992,16 @@ fn estimate_under(
                 ));
             }
             if let Some(gaps) = gaps.as_deref_mut() {
-                visit_geoarrow_array(
-                    decode_geometry()?.as_ref(),
-                    VertexGaps {
-                        rows: &kept,
-                        crs,
-                        gaps,
-                    },
+                let kept =
+                    arrow_array::UInt32Array::from_iter_values(kept.iter().map(|&i| i as u32));
+                let column = arrow_select::take::take(batch.column(sample_pos), &kept, None)?;
+                let mut geometries = Vec::with_capacity(kept.len());
+                crate::batch_processor::extract_geometries_opt_from_array(
+                    decode_geometry(&column)?.as_ref(),
+                    &mut geometries,
+                    &crate::diagnostics::Diagnostics::default(),
                 )?;
+                vertex_gaps(&geometries, crs, gaps);
             }
             Ok(ReadFlow::Continue)
         };
