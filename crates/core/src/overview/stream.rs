@@ -1148,11 +1148,11 @@ fn source_renames(descriptor: &ResolvedSchema) -> Vec<(String, String)> {
         .collect()
 }
 
-/// [`build_writer_options`], parameterized on the safety ceiling (#507 test
-/// seam): production always calls it via `build_writer_options` with
-/// [`super::writer::SAFE_ROW_GROUP_CEILING`]; tests pass a tiny ceiling to
-/// exercise the auto-scale / unreachable-error paths without constructing
-/// tens of thousands of row groups.
+/// [`build_writer_options`] with the row groups the row cap may end (#507):
+/// the feature-once writer leaves half of Parquet's to its byte cap
+/// ([`ROWS_CEILING`]), and tests pass a tiny ceiling to exercise the
+/// auto-scale / unreachable-error paths without constructing tens of
+/// thousands of row groups.
 fn build_writer_options_with_ceiling(
     writer_levels: Vec<LevelSpec>,
     emitted_gsds: &[f64],
