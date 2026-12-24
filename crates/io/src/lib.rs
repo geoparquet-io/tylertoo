@@ -20,7 +20,7 @@ pub use ipc::{
 };
 pub use untrusted::{
     byte_array_limit, check_byte_array_ceiling, concat_delivered, concat_prefix_rows,
-    decode_footer, decoded_batch_limit, decoded_input_bytes, input_error,
+    decode_footer, decoded_batch_limit, decoded_input_bytes, input_error, interleave_delivered,
     largest_byte_array_column, load_reader_metadata, open_ipc, open_parquet,
     open_parquet_with_metadata, precheck_footer, read_batch_plan, read_parquet_metadata,
     reader_metadata, schema_without_metadata, ConcurrentChunkReader, LargestByteArrayColumn,

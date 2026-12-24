@@ -2257,6 +2257,7 @@ pub tylertoo_core::WriterError::LevelColumnExists
 pub tylertoo_core::WriterError::LevelOutOfOrder::expected: usize
 pub tylertoo_core::WriterError::LevelOutOfOrder::got: usize
 pub tylertoo_core::WriterError::NoGeometryColumn
+pub tylertoo_core::WriterError::Overview(alloc::string::String)
 pub tylertoo_core::WriterError::Validation(tylertoo_core::OverviewValidationError)
 impl core::convert::From<core::io::error::Error> for tylertoo_core::WriterError
 pub fn tylertoo_core::WriterError::from(core::io::error::Error) -> Self

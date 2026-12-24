@@ -1399,20 +1399,7 @@ pub fn concat_delivered(
         .fields()
         .iter()
         .enumerate()
-        .map(|(i, field)| {
-            let target = field.data_type();
-            let decoded = |part: &RecordBatch| match narrow_key(target) {
-                true => arrow_cast::cast(part.column(i), &wide_type(target)),
-                false => Ok(part.column(i).clone()),
-            };
-            let decoded = parts.iter().map(decoded).collect::<Result<Vec<_>, _>>()?;
-            let decoded: Vec<_> = decoded.iter().map(AsRef::as_ref).collect();
-            let joined = arrow_select::concat::concat(&decoded)?;
-            match narrow_key(target) {
-                true => arrow_cast::cast(&joined, target),
-                false => Ok(joined),
-            }
-        })
+        .map(|(i, field)| join_column(field.data_type(), parts, i, arrow_select::concat::concat))
         .collect::<Result<Vec<_>, _>>()?;
     let rows = parts.iter().map(RecordBatch::num_rows).sum();
     RecordBatch::try_new_with_options(
@@ -1420,6 +1407,70 @@ pub fn concat_delivered(
         columns,
         &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
     )
+}
+
+/// Row `picked[i].1` of `parts[picked[i].0]` as row `i` of one batch.
+///
+/// Columns with a dictionary of 8- or 16-bit keys go through their decoded
+/// views, as in [`concat_delivered`]: arrow's interleave panics past the key
+/// where it does not merge the dictionaries.
+///
+/// # Errors
+///
+/// [`ArrowError::DictionaryKeyOverflowError`] or
+/// [`ArrowError::OffsetOverflowError`] where the rows do not fit one batch:
+/// pick fewer. Any other error from arrow's interleave or cast.
+pub fn interleave_delivered(
+    schema: &SchemaRef,
+    parts: &[RecordBatch],
+    picked: &[(usize, usize)],
+) -> Result<RecordBatch, ArrowError> {
+    // Only the rows between the first and last picked are decoded.
+    let mut spans = vec![(usize::MAX, 0); parts.len()];
+    for &(part, row) in picked {
+        let (first, end) = &mut spans[part];
+        (*first, *end) = ((*first).min(row), (*end).max(row + 1));
+    }
+    let mut kept = Vec::with_capacity(parts.len());
+    for (part, (first, end)) in parts.iter().zip(&mut spans) {
+        *first = (*first).min(*end);
+        kept.push(part.slice(*first, *end - *first));
+    }
+    let picked: Vec<_> = picked.iter().map(|&(p, r)| (p, r - spans[p].0)).collect();
+    let columns = (0..schema.fields().len())
+        .map(|i| {
+            join_column(schema.field(i).data_type(), &kept, i, |parts| {
+                arrow_select::interleave::interleave(parts, &picked)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(picked.len())),
+    )
+}
+
+/// Column `i` of `parts` joined by `join`: in its decoded views, and cast back
+/// to `target`, where that has a narrow key.
+fn join_column(
+    target: &arrow_schema::DataType,
+    parts: &[RecordBatch],
+    i: usize,
+    join: impl Fn(&[&dyn arrow_array::Array]) -> Result<arrow_array::ArrayRef, ArrowError>,
+) -> Result<arrow_array::ArrayRef, ArrowError> {
+    let narrow = narrow_key(target);
+    let decoded = |part: &RecordBatch| match narrow {
+        true => arrow_cast::cast(part.column(i), &wide_type(target)),
+        false => Ok(part.column(i).clone()),
+    };
+    let decoded = parts.iter().map(decoded).collect::<Result<Vec<_>, _>>()?;
+    let decoded: Vec<_> = decoded.iter().map(AsRef::as_ref).collect();
+    let joined = join(&decoded)?;
+    match narrow {
+        true => arrow_cast::cast(&joined, target),
+        false => Ok(joined),
+    }
 }
 
 /// Whether `data_type` holds a dictionary with 8- or 16-bit keys.
@@ -4993,5 +5044,36 @@ mod tests {
             .expect("a block past the file end is refused")
             .to_string();
         assert!(err.contains("block"), "{err}");
+    }
+
+    /// Dictionaries arrow does not merge pass an Int8 key by their size alone;
+    /// their picked values pass it only when there are too many.
+    #[test]
+    fn interleave_delivered_joins_narrow_dictionaries_by_their_picked_values() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{
+            Array as _, DictionaryArray, FixedSizeBinaryArray, Int8Array, RecordBatch,
+        };
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        let part = |from: u16| {
+            let values = (from..from + 100).map(|v| v.to_le_bytes());
+            let values = FixedSizeBinaryArray::try_from_iter(values).unwrap();
+            let keys = Int8Array::from_iter_values(0..100);
+            let codes = DictionaryArray::new(keys, std::sync::Arc::new(values));
+            let field = Field::new("code", codes.data_type().clone(), true);
+            let schema = std::sync::Arc::new(Schema::new(vec![field]));
+            RecordBatch::try_new(schema, vec![std::sync::Arc::new(codes)]).unwrap()
+        };
+        let parts = [part(0), part(100), part(200)];
+        let picked: Vec<_> = (40..80).flat_map(|r| [(2, r), (0, r)]).collect();
+        let joined = super::interleave_delivered(&parts[0].schema(), &parts, &picked).unwrap();
+        let codes = arrow_cast::cast(joined.column(0), &DataType::FixedSizeBinary(2)).unwrap();
+        let codes = codes.as_fixed_size_binary();
+        for (i, (p, r)) in picked.into_iter().enumerate() {
+            assert_eq!(codes.value(i), ((p * 100 + r) as u16).to_le_bytes());
+        }
+        let picked: Vec<_> = (0..65).flat_map(|r| [(0, r), (1, r)]).collect();
+        let e = super::interleave_delivered(&parts[0].schema(), &parts, &picked).unwrap_err();
+        assert!(matches!(e, ArrowError::DictionaryKeyOverflowError), "{e}");
     }
 }

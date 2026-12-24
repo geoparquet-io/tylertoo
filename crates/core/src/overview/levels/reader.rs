@@ -586,8 +586,7 @@ fn gather(
     if source == last_source && last + 1 - first == picked.len() && sources.len() == 1 {
         return Ok(vec![sources[source].slice(first, picked.len())]);
     }
-    let all: Vec<&RecordBatch> = sources.iter().collect();
-    match arrow_select::interleave::interleave_record_batch(&all, picked) {
+    match tylertoo_io::interleave_delivered(&sources[0].schema(), sources, picked) {
         Ok(batch) => Ok(vec![batch]),
         Err(ArrowError::OffsetOverflowError(_) | ArrowError::DictionaryKeyOverflowError)
             if picked.len() > 1 =>
