@@ -268,6 +268,24 @@ pub(crate) enum Pass2Strategy {
     RowsOnce { layout: Layout, extent: u32 },
 }
 
+impl Pass2Strategy {
+    /// How a run writes its overview: once a row, for tiles of `extent`
+    /// units, and sorted for other readers if the file is `kept`.
+    pub(crate) fn of(options: &ConvertOptions, kept: bool, extent: u32) -> Self {
+        // Partitioning goes, with the engine it needs, once feature-once has
+        // replaced both (#840).
+        if options.mode == Mode::Partitioning {
+            return Self::Pipelined;
+        }
+        let layout = if kept {
+            Layout::Product
+        } else {
+            Layout::Working
+        };
+        Self::RowsOnce { layout, extent }
+    }
+}
+
 /// Streaming counterpart of [`super::convert::convert_to_overviews`], with an
 /// explicit pass-2 [`Pass2Strategy`] (production uses `Pipelined`; tests pin
 /// `Serial` to assert the pipelined engine is equivalent).
