@@ -4666,10 +4666,28 @@ fn stored_copy_outside_the_buffered_world_plans_no_tile() {
     .is_empty());
 }
 
+/// A key between, below or past the planned partitions is an error, in
+/// release too (#870), not a member of the nearest partition.
+#[test]
+fn an_unplanned_key_is_an_error() {
+    let part = |key_lo, key_hi| Partition {
+        key_lo,
+        key_hi,
+        bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 1.0, 1.0)),
+        members: 1,
+    };
+    let wave = [part(10, 19), part(30, 39)];
+    assert_eq!(route_partition(&wave, 10).unwrap(), 0);
+    assert_eq!(route_partition(&wave, 39).unwrap(), 1);
+    for key in [0, 9, 20, 29, 40, u64::MAX] {
+        assert!(route_partition(&wave, key).is_err(), "key {key}");
+    }
+    assert!(route_partition(&[], 0).is_err());
+}
+
 /// The scan pass plans the partitions and the emit pass fills them; the
 /// export requires every emitted key to land in a planned partition, and
-/// `route_partition` only `debug_assert!`s it, so in release a mismatch
-/// silently writes tiles out of key order. Both sides go through
+/// `route_partition` fails the run on a mismatch. Both sides go through
 /// `member_ranges`; this pins that they agree.
 #[test]
 fn scan_counts_cover_every_emitted_member_key() {
@@ -8900,7 +8918,7 @@ fn wave_buckets_hold_exactly_their_members() {
             ..point_member(0.0, 0.0, i)
         })
         .collect();
-    let buckets = bucket_members(members, &wave);
+    let buckets = bucket_members(members, &wave).unwrap();
     assert_eq!(
         buckets.iter().map(Vec::len).collect::<Vec<_>>(),
         [10, 10, 9]

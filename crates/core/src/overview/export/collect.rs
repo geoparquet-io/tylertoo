@@ -787,17 +787,22 @@ const COLLECT_GROUPS_HELD: usize = 2;
 /// The wave partition owning `key`. The wave's partitions are contiguous,
 /// disjoint, ascending `[key_lo, key_hi]` ranges, and every emitted key was
 /// scanned (so it lies in exactly one of them), giving an unambiguous home.
+/// A key the scan did not plan is an internal error (#870): routed to a
+/// neighbour, its tile would be written out of order, or twice.
 #[inline]
-pub(super) fn route_partition(wave: &[Partition], key: u64) -> usize {
+pub(super) fn route_partition(wave: &[Partition], key: u64) -> Result<usize, ExportError> {
     // Rightmost partition whose `key_lo <= key`.
     let idx = wave.partition_point(|p| p.key_lo <= key).saturating_sub(1);
-    debug_assert!(
-        key >= wave[idx].key_lo && key <= wave[idx].key_hi,
-        "member key {key:x} falls outside its wave partition [{:x}..{:x}]",
-        wave[idx].key_lo,
-        wave[idx].key_hi,
-    );
-    idx
+    if wave
+        .get(idx)
+        .is_some_and(|p| p.key_lo <= key && key <= p.key_hi)
+    {
+        Ok(idx)
+    } else {
+        Err(ExportError::Io(std::io::Error::other(format!(
+            "internal error: tile id {key} is in no partition the scan planned"
+        ))))
+    }
 }
 
 /// Rows per parallel chunk of a batch's per-row collect work (#740): one
@@ -1352,7 +1357,7 @@ pub(super) fn collect_member_chunk(
         let props = attrs.props(i);
         let (gap, band) = input.row_gaps[row];
         for (key, geom) in std::mem::take(items) {
-            out.buckets[route_partition(input.wave, key)].push(Member {
+            out.buckets[route_partition(input.wave, key)?].push(Member {
                 key,
                 seq: source_row,
                 rank: attrs.rank(i, source_row),
@@ -1853,8 +1858,7 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 /// The scan (`size_bboxes`, which plans the partitions) and the emit
 /// (`feature_tile_members`, which fills them) must agree on this set exactly:
 /// the export requires every emitted key to land in a planned partition, and
-/// `route_partition` only `debug_assert!`s that, so a release build would
-/// silently write tiles out of key order instead of failing. Sharing one helper
+/// `route_partition` fails the run on one that does not. Sharing one helper
 /// makes them agree by construction rather than by matching edits.
 #[inline]
 pub(super) fn member_ranges(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> BboxTileRanges {
