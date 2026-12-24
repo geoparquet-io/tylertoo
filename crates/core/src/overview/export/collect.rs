@@ -156,14 +156,18 @@ pub(super) fn fill_level_store(
 pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 
 /// How many of the coarsest `plans` to read at once, and the MiB their members
-/// are priced at: at least two, or none, and never the finest, whose rows are
-/// most of the file.
-pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice) -> (usize, usize) {
+/// are priced at, up to `limit` MiB: at least two, or none, and never the
+/// finest, whose rows are most of the file.
+pub(super) fn coarse_levels(
+    plans: &[LevelPlan],
+    member: MemberPrice,
+    limit: usize,
+) -> (usize, usize) {
     let members = |plan: &LevelPlan| plan.partitions.iter().map(|p| p.members).sum::<usize>();
     let (mut coarse, mut held) = (0, 0);
     for plan in &plans[..plans.len().saturating_sub(1)] {
         let with = held + member.held.saturating_mul(members(plan) as u64);
-        if with > (COARSE_MEMBERS_MIB << 20) as u64 {
+        if with > (limit as u64) << 20 {
             break;
         }
         (coarse, held) = (coarse + 1, with);

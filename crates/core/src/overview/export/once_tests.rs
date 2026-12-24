@@ -335,14 +335,10 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
         };
         members.iter().map(level).collect()
     };
-    let coarse = |members: &[usize]| coarse_levels(&plans(members), member);
+    let coarse = |members: &[usize]| coarse_levels(&plans(members), member, 100);
     assert_eq!(coarse(&[1, 2, 3, 4]), (3, 6));
-    assert_eq!(coarse(&[1, 2, COARSE_MEMBERS_MIB, 4]), (2, 3));
-    assert_eq!(
-        coarse(&[1, COARSE_MEMBERS_MIB, 3]),
-        (0, 0),
-        "one level saves nothing"
-    );
+    assert_eq!(coarse(&[1, 2, 100, 4]), (2, 3));
+    assert_eq!(coarse(&[1, 100, 3]), (0, 0), "one level saves nothing");
     assert_eq!(coarse(&[0, 0, 5]), (0, 0));
     assert_eq!(coarse(&[]), (0, 0));
 }

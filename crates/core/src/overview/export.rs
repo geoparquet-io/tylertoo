@@ -2589,10 +2589,15 @@ fn export_pmtiles_validated(
             && options.tile_range.is_none()
             && !options.variable_depth
     }) {
-        let (coarse, members_mib) = coarse_levels(&plans, member);
+        // `bounded` is granted nothing, so it takes the levels that fit the
+        // store's buffer: with more, a Moldova export without simplification
+        // peaked a quarter above main's.
+        let limit = match options.profile {
+            MemoryProfile::Bounded => store_ram >> 20,
+            MemoryProfile::Auto | MemoryProfile::Speed => COARSE_MEMBERS_MIB,
+        };
+        let (coarse, members_mib) = coarse_levels(&plans, member, limit);
         if coarse > 0 {
-            // `bounded` is granted nothing, and spills what outgrows the
-            // store's buffer.
             let grant = budget.fit(
                 options.profile,
                 MemoryPhase::ExportCollect,
