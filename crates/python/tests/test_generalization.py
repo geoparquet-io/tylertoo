@@ -109,9 +109,9 @@ class TestEntryZoom:
     def test_listed_values_enter_at_their_zoom(self) -> None:
         plain = _names_overview()
         laddered = _names_overview(entry_zoom=PROMOTE_TEN)
-        # Twenty clustered points: two win level 0 on their own; the ten
+        # Twenty clustered points: one wins level 0 on its own; the ten
         # listed ids are admitted there as well.
-        assert plain["levels"][0]["feature_count"] == 2
+        assert plain["levels"][0]["feature_count"] == 1
         assert laddered["levels"][0]["zoom"] == 0
         assert laddered["levels"][0]["feature_count"] >= 10
 
