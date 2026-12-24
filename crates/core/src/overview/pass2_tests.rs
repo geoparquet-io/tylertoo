@@ -589,6 +589,89 @@ fn the_product_declares_the_crs_of_its_coordinates() {
     }
 }
 
+/// The product declares every geometry its source declares, also one only the
+/// `geo` key tells of, and in its own CRS.
+#[test]
+fn the_product_declares_the_other_geometries() {
+    use geoarrow::datatypes::GeoArrowType;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let geoms: Vec<_> = (0..40)
+        .map(|i| square(f64::from(i), 1.0, 0.4).into())
+        .collect();
+    let centres = (0..40).map(|i| Geometry::Point(Point::new(f64::from(i) * 1e5, 1e5)));
+    let wkb = |g: Geometry<f64>| Some(crate::wkb::geometry_to_wkb(&g).unwrap());
+    let centres: ArrayRef = Arc::new(centres.map(wkb).collect::<BinaryArray>());
+    super::testutil::write_input_columns(
+        &path("written"),
+        &geoms.into_iter().map(Some).collect::<Vec<_>>(),
+        true,
+        vec![(
+            Field::new("centre", DataType::Binary, true),
+            centres.clone(),
+        )],
+    );
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path("written")).unwrap()).unwrap();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let bare = |f: &Arc<Field>| f.as_ref().clone().with_metadata(Default::default());
+    let fields: Vec<_> = batches[0].schema().fields().iter().map(bare).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let crs = serde_json::json!({"type": "ProjectedCRS", "name": "WGS 84 / Pseudo-Mercator",
+        "id": {"authority": "EPSG", "code": 3857}});
+    let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
+        "geometry": {"encoding": "WKB", "geometry_types": ["Polygon"]},
+        "centre": {"encoding": "WKB", "geometry_types": ["Point"], "crs": crs},
+    }});
+    let keys = vec![tylertoo_io::KeyValue::new("geo".into(), geo.to_string())];
+    let props = tylertoo_io::test_support::WriterProperties::builder()
+        .set_key_value_metadata(Some(keys))
+        .build();
+    let to = std::fs::File::create(path("in")).unwrap();
+    let mut writer =
+        tylertoo_io::test_support::ArrowWriter::try_new(to, schema.clone(), Some(props)).unwrap();
+    for b in batches {
+        let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
+        writer.write(&b).unwrap();
+    }
+    writer.close().unwrap();
+
+    convert_to_overviews_strategy(path("in"), path("out"), &zooms(2, 5), once(Layout::Product))
+        .unwrap();
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
+    let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+    assert_eq!(out.geometry_name(), Some("geometry"));
+    assert_eq!(out.geometry_columns(), ["centre", "geometry"]);
+    let keys = file.metadata().file_metadata().key_value_metadata();
+    let written = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(written.value.as_deref().unwrap()).unwrap();
+    assert_eq!(written["columns"]["centre"]["crs"], crs, "{written}");
+    assert_eq!(written["columns"]["centre"]["geometry_types"][0], "Point");
+    assert!(written["columns"]["geometry"]
+        .get("crs")
+        .is_none_or(|c| c.is_null()));
+    let field = file.schema().field_with_name("centre").unwrap();
+    assert!(GeoArrowType::from_extension_field(field).unwrap().is_some());
+    let read: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let mut stored: Vec<_> = read
+        .iter()
+        .flat_map(|b| {
+            let c = b.column_by_name("centre").unwrap().as_binary::<i32>();
+            (0..c.len())
+                .map(|i| c.value(i).to_vec())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut source: Vec<_> = centres
+        .as_binary::<i32>()
+        .iter()
+        .map(|v| v.unwrap().to_vec())
+        .collect();
+    stored.sort();
+    source.sort();
+    assert_eq!(stored, source, "its bytes pass through");
+}
+
 /// A shard replays the plan: its rows are a part of the input, its tables are
 /// trimmed to them, and its file lists only the levels from the pivot on.
 #[test]

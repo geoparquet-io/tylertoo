@@ -6528,21 +6528,18 @@ fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
     geo.get("columns")?.get(schema.field(index).name()).cloned()
 }
 
-/// The input's columns for a file that keeps its geometry as it is (#840).
-/// Often only the `geo` key, or the name, says that a column is the geometry;
-/// here the primary's field says so. It declares `crs`, the one its rows are
-/// delivered in: a part of another CRS is reprojected as it is read (#670).
+/// The input's columns for a file that keeps its geometries as they are
+/// (#840). Often only the `geo` key, or the name, says that a column is one;
+/// here each one's field says so. The primary declares `crs`, the one its rows
+/// are delivered in: a part of another CRS is reprojected as it is read
+/// (#670). Any other geometry is passed through and keeps its own.
 pub(super) fn source_geometry_schema(
     schema: &Schema,
     geom_idx: usize,
     crs: Crs,
 ) -> Result<Schema, ConvertError> {
     use crate::quality::{classify_crs_projjson, CrsKind};
-    use geoarrow::datatypes::{Crs as GeoCrs, Edges, GeoArrowType, Metadata};
 
-    let field = schema.field(geom_idx);
-    let typ = GeoArrowType::from_arrow_field(field)
-        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
     // GeoParquet takes a column without a CRS for OGC:CRS84.
     let (kind, canonical) = match crs {
         Crs::Epsg4326 => (CrsKind::Wgs84, None),
@@ -6551,7 +6548,39 @@ pub(super) fn source_geometry_schema(
     let projjson = declared_projjson(schema, geom_idx)
         .filter(|v| classify_crs_projjson(v) == kind)
         .or(canonical);
-    let spherical = geo_column(schema, geom_idx)
+    let fields = schema.fields().iter().enumerate().map(|(i, field)| {
+        if i == geom_idx {
+            return geometry_field(schema, i, projjson.clone());
+        }
+        // A field that says it is a geometry has said the rest too, and text
+        // is published as text whatever the key calls it.
+        if field.metadata().contains_key("ARROW:extension:name")
+            || field.data_type().is_string()
+            || geo_column(schema, i).is_none()
+        {
+            return Ok(field.clone());
+        }
+        // The key may name a column of no geometry type: then it is data.
+        Ok(geometry_field(schema, i, declared_projjson(schema, i)).unwrap_or(field.clone()))
+    });
+    Ok(Schema::new(
+        fields.collect::<Result<Vec<_>, ConvertError>>()?,
+    ))
+}
+
+/// The field `index`, marked as a geometry in the CRS `projjson`, with the
+/// edges it or the `geo` key declares.
+fn geometry_field(
+    schema: &Schema,
+    index: usize,
+    projjson: Option<serde_json::Value>,
+) -> Result<Arc<Field>, ConvertError> {
+    use geoarrow::datatypes::{Crs as GeoCrs, Edges, GeoArrowType, Metadata};
+
+    let field = schema.field(index);
+    let typ = GeoArrowType::from_arrow_field(field)
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    let spherical = geo_column(schema, index)
         .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
     let edges = typ
         .metadata()
@@ -6564,9 +6593,9 @@ pub(super) fn source_geometry_schema(
     let marked = typ
         .with_metadata(Arc::new(declared))
         .to_field(field.name(), field.is_nullable());
-    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
-    fields[geom_idx] = Arc::new(field.clone().with_metadata(marked.metadata().clone()));
-    Ok(Schema::new(fields))
+    Ok(Arc::new(
+        field.clone().with_metadata(marked.metadata().clone()),
+    ))
 }
 
 /// PROJJSON for EPSG:3857.
