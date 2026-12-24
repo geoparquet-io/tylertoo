@@ -70,7 +70,9 @@ use super::procmem::{
 use super::procstat::{cpu_times, read_proc_io, ProcIo};
 #[cfg(test)]
 use super::read::read_in_order;
-use super::read::{footer_price, grant_read_ahead, FooterPrice, ReadFlow, ReadPass, ReadTuning};
+use super::read::{
+    footer_price, grant_read_ahead, read_batch_price, FooterPrice, ReadFlow, ReadPass, ReadTuning,
+};
 #[cfg(test)]
 use super::simplify::CollapseMode;
 use super::simplify::{
@@ -1719,7 +1721,9 @@ fn grant_pass2_read(
     let read = grant_read_ahead(budget, read_tuning, channel);
     let price = budget.window_price(
         read_tuning.batch_size.max(1),
-        read_tuning.footer.map(|f| f.row_bytes),
+        read_tuning
+            .footer
+            .map(|_| read_batch_price(read_tuning).bytes),
         fanout,
         levels,
         read_tuning.avg_geom_bytes,
@@ -1789,7 +1793,9 @@ fn run_pass2_levels(
     // read-ahead against the memory budget.
     let mut read_tuning = ReadTuning {
         budget,
-        batch_size: options.read_batch_size.max(1),
+        // #938: no batch holds more rows than the read delivers, so none is
+        // priced at more. The batches themselves stay the same.
+        batch_size: options.read_batch_size.min(num_rows).max(1),
         workers: resolve_pass_read_workers(ReadPass::Build, options.read_workers),
         avg_geom_bytes: (num_rows > 0).then(|| geom_bytes / num_rows as u64),
         footer,
@@ -11056,6 +11062,34 @@ pub(super) mod tests {
             msg.contains("No space left on device"),
             "the sink's ENOSPC must be what surfaces, got: {msg}"
         );
+    }
+
+    /// #938: a window batch is the batch the reader delivers, so its input is
+    /// priced as the read-ahead's is: at most the reader's byte cap, or one
+    /// row where that is larger, never `read_batch_size` such rows.
+    #[test]
+    fn the_window_prices_a_batch_the_reader_can_deliver() {
+        let window_unit = |row_bytes: u64| {
+            let mut budget = MemoryBudget::with_available(Some(64 << 30));
+            let tuning = ReadTuning {
+                budget,
+                batch_size: 8192,
+                workers: 1,
+                avg_geom_bytes: None,
+                footer: Some(FooterPrice {
+                    row_bytes,
+                    group_rows: 1,
+                }),
+                profile: MemoryProfile::Auto,
+            };
+            grant_pass2_read(&mut budget, tuning, 2, 3.0, 4)
+                .window
+                .unit_bytes
+        };
+        let cap = tylertoo_io::decoded_batch_limit();
+        assert_eq!(window_unit(100), 8192 * 100 * 4, "below the cap: the rows");
+        assert_eq!(window_unit(51_020), cap * 4, "past it: the cap");
+        assert_eq!(window_unit(2 * cap), 2 * cap * 4, "one oversized row");
     }
 
     // ------------------------------------------------------------------------
