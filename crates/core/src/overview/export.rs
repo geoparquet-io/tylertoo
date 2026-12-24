@@ -2399,11 +2399,12 @@ fn export_pmtiles_validated(
     // An explicit wave sizes the cap from its width alone, as #311 does.
     // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
     // before the store's grant below, like every other plan decision.
+    let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
     let group_cap = level_group_member_cap(
         ceiling_wave,
         partition_target,
         member.filter(|_| auto_wave),
-        encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied())),
+        encoding,
         options.profile,
         auto_wave.then_some(&*budget),
     );
@@ -2515,6 +2516,7 @@ fn export_pmtiles_validated(
         forced: knobs.backing_override,
         ram_budget: store_ram,
         member,
+        encoding,
         profile: options.profile,
     });
     #[cfg(test)]

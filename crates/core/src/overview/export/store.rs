@@ -485,6 +485,9 @@ pub(super) struct LevelRead {
     pub(super) ram_budget: usize,
     /// What one member costs, when known.
     pub(super) member: Option<MemberPrice>,
+    /// Members in tiles that may encode at once, at any level: the levels
+    /// before this one may still encode while it fills ([`encoding_members`]).
+    pub(super) encoding: usize,
     /// The run's memory profile: `bounded` grants the wave only and
     /// spills the level, `speed` keeps the whole level in RAM, `auto` keeps
     /// what the budget affords.
@@ -500,7 +503,7 @@ pub(super) struct LevelRead {
 /// its last wave is written.
 pub(super) fn level_read_backing(
     read: LevelRead,
-    (plan, tile_counts): (&LevelPlan, &BTreeMap<u64, usize>),
+    plan: &LevelPlan,
     budget: &mut MemoryBudget,
     wave_floor: usize,
 ) -> (StoreBacking, Vec<Grant>) {
@@ -522,11 +525,10 @@ pub(super) fn level_read_backing(
     let wave_members = plan.waves().map(members).max().unwrap_or(0).max(wave_floor);
     // The wave the drain holds while it encodes, which the wave width was
     // sized to fit; the level's members share what is left.
-    let encoding = encoding_members(tile_counts.values().copied());
     let wave = budget.fit(
         read.profile,
         MemoryPhase::ExportCollect,
-        Price::new(member.mean(wave_members, encoding), PriceBasis::Footer),
+        Price::new(member.mean(wave_members, read.encoding), PriceBasis::Footer),
         wave_members,
         wave_members,
     );

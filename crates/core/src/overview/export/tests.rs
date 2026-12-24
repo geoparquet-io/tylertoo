@@ -770,9 +770,10 @@ fn a_member_cap_charges_the_encode_for_the_densest_tiles_only() {
         assert!(mean * cap(encoding) as u64 >= cost(cap(encoding)));
     }
     let cores = crate::overview::convert::run_cores().unwrap();
-    let counts = (0..cores + 5).map(|i| if i < 5 { 1 } else { 10 });
-    assert_eq!(encoding_members(counts), 10 * cores);
-    assert_eq!(encoding_members([3, 4]), if cores == 1 { 4 } else { 7 });
+    let open = cores + cores.div_ceil(4);
+    let counts = (0..open + 5).map(|i| if i < 5 { 1 } else { 10 });
+    assert_eq!(encoding_members(counts), 10 * open);
+    assert_eq!(encoding_members([3, 4]), 7);
 }
 
 /// #876: a wave is cut by the members actually in it, so one dense
@@ -12102,9 +12103,10 @@ fn a_forced_level_store_backing_is_used_as_is() {
         forced: Some(SinkBacking::Ram),
         ram_budget: 7,
         member: Some(MemberPrice::flat(100)),
+        encoding: 0,
         profile: MemoryProfile::Bounded,
     };
-    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {
@@ -12125,12 +12127,13 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
         forced: None,
         ram_budget: 7,
         member: Some(MemberPrice::flat(100)),
+        encoding: 0,
         profile: MemoryProfile::Auto,
     };
     // A 300 kB budget grants the 1,000-member wave and 666 of the
     // level's 2,000 members.
     let mut budget = MemoryBudget::with_available(Some(300_000));
-    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {
@@ -12142,6 +12145,28 @@ fn a_partly_granted_level_store_keeps_its_grant_resident() {
     assert_eq!(grants[1].bytes(), 66_600);
 }
 
+/// #870: the levels before a store's level may still encode while it fills,
+/// so its wave grant carries their tiles' encode, not only packed members.
+#[test]
+fn a_level_store_grant_covers_the_tiles_that_encode_while_it_fills() {
+    let plan = LevelPlan::cut(4, partitions_with_members(&[1000, 1000]), 1, usize::MAX);
+    let read = LevelRead {
+        forced: None,
+        ram_budget: 7,
+        member: Some(MemberPrice {
+            held: 100,
+            encode: 900,
+        }),
+        encoding: 5_000,
+        profile: MemoryProfile::Auto,
+    };
+    let mut budget = MemoryBudget::with_available(Some(1 << 30));
+    let (_, grants) = level_read_backing(read, &plan, &mut budget, 8_000);
+    assert_eq!(grants[0].units, 8_000);
+    assert!(grants[0].bytes() >= 8_000 * 100 + 5_000 * 900);
+    assert_eq!(grants[1].bytes(), 2_000 * 100, "the level waits packed");
+}
+
 /// A level whose member size is unknown has nothing to grant from: it
 /// spills whole and holds no grant.
 #[test]
@@ -12151,10 +12176,11 @@ fn a_level_of_unknown_member_size_spills_whole() {
         forced: None,
         ram_budget: 7,
         member: None,
+        encoding: 0,
         profile: MemoryProfile::Auto,
     };
     let mut budget = MemoryBudget::with_available(Some(300_000));
-    let (backing, grants) = level_read_backing(read, (&plan, &BTreeMap::new()), &mut budget, 0);
+    let (backing, grants) = level_read_backing(read, &plan, &mut budget, 0);
     assert!(matches!(
         backing,
         StoreBacking {

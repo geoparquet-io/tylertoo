@@ -339,13 +339,17 @@ impl MemberPrice {
 }
 
 /// The members of the tiles that may encode at once, from every tile's member
-/// count: at worst the densest tiles, one for each core.
+/// count: the densest tiles, one for each core and a quarter more. A worker
+/// that waits inside a tile's own parallel sections can start another tile.
+/// Measured (2026-12, 32 cores) the most tiles open at once were 33 on
+/// Moldova, 32 on Overture segments, 36 on Mato Grosso and 37 on NZ.
 pub(super) fn encoding_members(tile_counts: impl IntoIterator<Item = usize>) -> usize {
     let cores = crate::overview::convert::run_cores().unwrap_or(PARTITION_WAVE_MIN);
+    let open = cores + cores.div_ceil(4);
     let mut counts: Vec<usize> = tile_counts.into_iter().collect();
-    if counts.len() > cores {
-        counts.select_nth_unstable_by(cores, |a, b| b.cmp(a));
-        counts.truncate(cores);
+    if counts.len() > open {
+        counts.select_nth_unstable_by(open, |a, b| b.cmp(a));
+        counts.truncate(open);
     }
     counts.into_iter().fold(0, usize::saturating_add)
 }

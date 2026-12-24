@@ -734,8 +734,7 @@ pub(super) fn export_level(
     let (mut level_store, level_grants) = match level.level_read {
         Some(read) if store.is_none() && total_waves > 1 => {
             let t_fill = Instant::now();
-            let (backing, grants) =
-                level_read_backing(read, (plan, &level.scan.tile_counts), budget, 0);
+            let (backing, grants) = level_read_backing(read, plan, budget, 0);
             let filled = fill_level_store(&ctx, plan, backing, diagnostics)?;
             trace_fill(t_fill, level, false);
             (Some(filled), grants)
@@ -1027,12 +1026,7 @@ pub(super) fn export_level_group(
                 let mut fill = |floor: usize| -> Result<f64, (usize, ExportError)> {
                     let t_fill = Instant::now();
                     if let Some(read) = level.level_read {
-                        let (backing, g) = level_read_backing(
-                            read,
-                            (level.plan, &level.scan.tile_counts),
-                            budget,
-                            floor,
-                        );
+                        let (backing, g) = level_read_backing(read, level.plan, budget, floor);
                         #[cfg(test)]
                         if let Some(wave) = g.first() {
                             level

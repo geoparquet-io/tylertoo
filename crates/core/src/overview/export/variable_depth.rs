@@ -1000,15 +1000,20 @@ fn probe_wave(
     let mut tiles: Vec<(usize, Vec<PackedMember>)> =
         split_tiles(members).into_iter().enumerate().collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
-    let mut stops: Vec<(usize, Vec<Member>, TileMvt, Vec<_>)> = tiles
+    let mut stops: Vec<(usize, Vec<Member<()>>, TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
         .map(|(i, mut tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
             sort_tile_for_encode(&mut tile, &opts.feature_order);
             let tile = unpack_tile(tile)?;
-            Ok(probe_tile(ctx.gzip_cache, &tile, zoom, opts)?
-                .map(|(mvt, events)| (i, tile, mvt, events)))
+            Ok(
+                probe_tile(ctx.gzip_cache, &tile, zoom, opts)?.map(|(mvt, events)| {
+                    // The accounting below needs no geometry: free it here.
+                    let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
+                    (i, tile, mvt, events)
+                }),
+            )
         })
         .filter_map(Result::transpose)
         .collect::<Result<_, ExportError>>()?;
