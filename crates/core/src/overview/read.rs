@@ -630,7 +630,7 @@ where
 
 /// Held by each test that resets [`ROLLING_PEAK_SPILL`] and
 /// [`ROLLING_WINDOWS_READ`], which `cargo test` runs in one process.
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 pub(super) static ROLLING_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Test counters for `read_rolling`: the most spill bytes held across every
