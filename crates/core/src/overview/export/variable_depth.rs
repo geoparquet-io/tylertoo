@@ -24,16 +24,16 @@ use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::reader::OverviewReader;
 use super::super::writer::recv_in_pool;
 use super::{
-    account_sources, buffer_deg_at_zoom, build_mvt_within, collect_wave, encoded_tile,
-    export_level_groups, for_each_member_key, geometry_lnglat_bbox, group_schedule, key_to_xy,
-    near_world_edge, plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_fit,
-    tile_key, tiles_in_ranges, BandRead, CheckpointCtx, Crs, EncodedTile, ExportError,
-    ExportLevelCtx, ExportOptions, ExportProgress, ExportTimers, FillTally, GroupGate, LevelCtx,
-    LevelMemory, LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId,
-    StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
+    export_level_groups, for_each_member_key, group_schedule, key_to_xy, plan_level, plan_levels,
+    size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key, unpack_tile, BandRead,
+    CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions, ExportProgress,
+    ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
+    PackedMember, PartitionBudget, PublishedNames, ResolvedFeatureId, StreamingPmtilesWriter,
+    TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
-use crate::tile::{max_tile_index, BboxTileRanges, TileBounds, TileCoord, MAX_LATITUDE};
+use crate::tile::{TileBounds, TileCoord};
 
 /// The refusals that need no file: the export options alone.
 ///
@@ -393,23 +393,17 @@ fn member_runs(
     zooms: &[u8],
     opts: &ExportOptions,
 ) -> Vec<Vec<Vec<(u64, usize)>>> {
-    let widest = zooms
-        .iter()
-        .map(|&z| buffer_deg_at_zoom(z, opts))
-        .fold(0.0, f64::max);
     bboxes
         .par_chunks(RUN_ROWS)
         .map(|chunk| {
-            let rows: Vec<(TileBounds, RowY)> =
-                chunk.iter().map(|b| (*b, RowY::new(b, widest))).collect();
             zooms
                 .iter()
                 .map(|&zoom| {
                     let mut runs: Vec<(u64, usize)> = Vec::new();
-                    for (bbox, row) in &rows {
+                    for bbox in chunk {
                         // Rows in a buffer alternate between two tiles, so
                         // the last two runs both stay open.
-                        row_member_keys(bbox, row, zoom, opts, |key| {
+                        for_each_member_key(bbox, zoom, opts, |key| {
                             let open = runs.len().saturating_sub(2);
                             match runs[open..].iter_mut().rev().find(|(k, _)| *k == key) {
                                 Some((_, n)) => *n += 1,
@@ -422,79 +416,6 @@ fn member_runs(
                 .collect()
         })
         .collect()
-}
-
-/// Web Mercator's normalized row (0 north, 1 south) of `lat`, computed
-/// exactly as [`crate::tile::lng_lat_to_tile`] computes it before scaling.
-fn mercator_v(lat: f64) -> f64 {
-    let lat_rad = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE).to_radians();
-    (1.0 - lat_rad.tan().asinh() / std::f64::consts::PI) / 2.0
-}
-
-/// A row's Mercator rows at its own latitude edges, and a bound on how far
-/// any buffer up to `widest` degrees can move them: enough to place its
-/// buffered edges at most zooms without a `tan` per zoom.
-struct RowY {
-    top: f64,
-    bottom: f64,
-    /// Max `|dv/dlat|` per degree over the bbox grown by `widest`.
-    slope: f64,
-}
-
-impl RowY {
-    fn new(bbox: &TileBounds, widest: f64) -> Self {
-        let phi = (bbox.lat_min.abs().max(bbox.lat_max.abs()) + widest).min(MAX_LATITUDE);
-        Self {
-            top: mercator_v(bbox.lat_max),
-            bottom: mercator_v(bbox.lat_min),
-            // dv/dlat = 1 / (360 cos lat), growing with |lat|; 1.001 covers
-            // the rounding of `cos`.
-            slope: 1.001 / (360.0 * phi.to_radians().cos()),
-        }
-    }
-}
-
-/// [`for_each_member_key`] for one row at `zoom`, the same keys in the same
-/// order, with its buffered latitude edges placed from `row` when the
-/// buffer cannot move them across a tile row. The row index is monotone in
-/// the normalized row, so when both ends of the interval the edge can lie
-/// in floor to the same row, the exact edge does too; otherwise, and for
-/// any bbox near or across the antimeridian, it takes the exact path.
-#[inline]
-fn row_member_keys(
-    bbox: &TileBounds,
-    row: &RowY,
-    zoom: u8,
-    opts: &ExportOptions,
-    mut f: impl FnMut(u64),
-) {
-    let buffer = buffer_deg_at_zoom(zoom, opts);
-    if bbox.lng_min > bbox.lng_max || near_world_edge(bbox, buffer) {
-        return for_each_member_key(bbox, zoom, opts, f);
-    }
-    let n = 2_f64.powi(i32::from(zoom));
-    let max = max_tile_index(zoom);
-    let index = |v: f64| ((v * n).floor() as u32).min(max);
-    let one = |lo: f64, hi: f64| (index(lo) == index(hi)).then(|| index(lo));
-    // Float slack on the exact path's own rounding of the row.
-    const EPS: f64 = 1e-12;
-    let reach = buffer * row.slope + EPS;
-    let (Some(y0), Some(y1)) = (
-        one(row.top - reach, row.top + EPS),
-        one(row.bottom - EPS, row.bottom + reach),
-    ) else {
-        return for_each_member_key(bbox, zoom, opts, f);
-    };
-    // Off the world edge the buffered longitudes need no clamp.
-    let x = |lng: f64| ((((lng + 180.0) / 360.0) * n).floor() as u32).min(max);
-    let ranges = BboxTileRanges {
-        y: (y0, y1),
-        x: (x(bbox.lng_min - buffer), x(bbox.lng_max + buffer)),
-        x2: None,
-    };
-    for tc in tiles_in_ranges(&ranges, zoom) {
-        f(tile_key(tc.x, tc.y, zoom));
-    }
 }
 
 /// Adds [`member_runs`]' runs into per-zoom counts, one task per zoom.
@@ -637,7 +558,7 @@ impl VdScan {
         batch: &RecordBatch,
         bboxes: &[Option<TileBounds>],
         rows: &RowSource<'_>,
-        crs: Crs,
+        plane: FilePlane,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
         if j < self.first_probed {
@@ -654,7 +575,7 @@ impl VdScan {
             Some((
                 geoms
                     .iter()
-                    .map(|g| g.as_ref().and_then(|g| geometry_lnglat_bbox(g, crs)))
+                    .map(|g| g.as_ref().and_then(|g| plane.geometry_box(g)))
                     .collect(),
                 geoms
                     .iter()
@@ -829,7 +750,7 @@ impl VdScan {
 pub(super) struct Probe<'a> {
     pub(super) reader: &'a OverviewReader,
     pub(super) band: BandRead<'a>,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
     pub(super) options: &'a ExportOptions,
@@ -1025,7 +946,7 @@ impl ProbeLevel<'_> {
             reader: p.reader,
             band: p.band,
             level_idx: self.canonical,
-            crs: p.crs,
+            plane: p.plane,
             zoom: self.zoom,
             opts: &self.opts,
             gzip_cache: &self.gzip_cache,
@@ -1067,7 +988,7 @@ pub(super) struct Probed {
 /// Probe one wave's tiles from their canonical `members`, adding the ones
 /// that stop to `level`.
 fn probe_wave(
-    mut members: Vec<Member>,
+    mut members: Vec<PackedMember>,
     ctx: &LevelCtx<'_>,
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -1076,19 +997,19 @@ fn probe_wave(
     members.par_sort_unstable_by_key(|m| (m.key, m.seq));
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
-    let mut tiles: Vec<(usize, &mut [Member])> = members
+    let mut tiles: Vec<(usize, &mut [PackedMember])> = members
         .chunk_by_mut(|a, b| a.key == b.key)
         .enumerate()
         .collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
-    let mut stops: Vec<(usize, &[Member], TileMvt, Vec<_>)> = tiles
+    let mut stops: Vec<(usize, &[PackedMember], TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
         .map(|(i, tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
             sort_tile_for_encode(tile, &opts.feature_order);
-            let tile: &[Member] = tile;
-            Ok(probe_tile(ctx.gzip_cache, tile, zoom, opts)?
+            let tile: &[PackedMember] = tile;
+            Ok(probe_tile(ctx.gzip_cache, &unpack_tile(tile)?, zoom, opts)?
                 .map(|(mvt, events)| (i, tile, mvt, events)))
         })
         .filter_map(Result::transpose)
@@ -1127,8 +1048,8 @@ fn candidate_extent(zoom: u8, max_zoom: u8) -> Option<u32> {
 /// `opts.extent`, so nothing the tile draws is clamped.
 fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
     let (x, y) = key_to_xy(key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
-    let buf = buffer_deg_at_zoom(zoom, opts);
+    let tb = tile_box(TileCoord::new(x, y, zoom));
+    let buf = buffer_at_zoom(zoom, opts);
     let proj = crate::mvt::TileProjector::new(&tb, opts.extent);
     let limit = f64::from(crate::mvt::TILE_COORD_CLAMP);
     [
@@ -1136,8 +1057,8 @@ fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
         (tb.lng_max + buf, tb.lat_max + buf),
     ]
     .into_iter()
-    .all(|(lng, lat)| {
-        let (px, py) = proj.project(lng, lat);
+    .all(|(x, y)| {
+        let (px, py) = proj.project(x, y);
         px.is_finite() && py.is_finite() && px.round().abs() < limit && py.round().abs() < limit
     })
 }
@@ -1153,7 +1074,7 @@ fn probe_tile(
     opts: &ExportOptions,
 ) -> Result<Option<(TileMvt, Vec<crate::diagnostics::Diagnostic>)>, ExportError> {
     let (x, y) = key_to_xy(tile[0].key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
+    let tb = tile_box(TileCoord::new(x, y, zoom));
     let staged = crate::diagnostics::Diagnostics::silent();
     // The raw cap is checked as the tile is built, so a tile far over it
     // costs only the members that fill the cap, and is never compressed.
@@ -1398,6 +1319,7 @@ mod tests {
     /// `tile_keys` counts, world-edge copies and null rows included.
     #[test]
     fn member_runs_match_tile_keys() {
+        use super::super::plane::lonlat::boxed;
         use crate::tile::TileBounds;
         // Small boxes at every zoom, wide ones only where they span few tiles
         // (a 30° box spans ~10^6 tiles at z14).
@@ -1409,7 +1331,7 @@ mod tests {
                         let lng = -180.0 + (f * 0.3591) % 360.0;
                         let lat = -89.0 + (f * 0.1781) % 178.0;
                         let w = widths[i as usize % widths.len()];
-                        TileBounds::new(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
+                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
                     })
                 })
                 .collect();
@@ -1649,7 +1571,6 @@ mod tests {
     use super::super::super::cluster::{AccumulateOp, AccumulateSpec};
     use super::super::super::ladder::{EntryZoomKind, EntryZoomSpec};
     use super::super::tests::test_band;
-    use super::super::Crs;
     use super::super::{resolve_level_zooms, scan_all_levels, tile_key, ExportTimers};
     use super::{VdPlan, VdScan};
 
@@ -1689,7 +1610,7 @@ mod tests {
         let scans = scan_all_levels(
             &reader,
             test_band(reader.source()),
-            Crs::Epsg4326,
+            super::super::plane::FilePlane::new(super::super::Crs::Epsg3857, 14, &vd()),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),
@@ -1986,7 +1907,8 @@ mod tests {
     use prost::Message;
 
     use super::super::{
-        buffer_deg_at_zoom, export_pmtiles_with_partition_target, ExportReport, VariableDepthReport,
+        buffer_at_zoom, export_pmtiles_with_partition_target, plane::lonlat::plane, tile_box,
+        ExportReport, VariableDepthReport,
     };
     use super::{candidate_extent, within_clamp};
     use crate::archive_index::ArchiveIndex;
@@ -2066,13 +1988,14 @@ mod tests {
 
     /// The input points, and their `v`, inside tile `t`'s buffered bounds.
     fn canonical_under(t: (u8, u32, u32), input: &[(f64, f64, f64)]) -> (usize, f64) {
-        let tb = TileCoord::new(t.1, t.2, t.0).bounds();
-        let buf = buffer_deg_at_zoom(t.0, &ExportOptions::default());
+        let tb = tile_box(TileCoord::new(t.1, t.2, t.0));
+        let buf = buffer_at_zoom(t.0, &ExportOptions::default());
         let inside: Vec<f64> = input
             .iter()
-            .filter(|(x, y, _)| {
-                (tb.lng_min - buf..=tb.lng_max + buf).contains(x)
-                    && (tb.lat_min - buf..=tb.lat_max + buf).contains(y)
+            .filter(|&&(x, y, _)| {
+                let p = plane().place(geo::Coord { x, y });
+                (tb.lng_min - buf..=tb.lng_max + buf).contains(&p.x)
+                    && (tb.lat_min - buf..=tb.lat_max + buf).contains(&p.y)
             })
             .map(|&(.., v)| v)
             .collect();

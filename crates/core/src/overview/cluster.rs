@@ -55,7 +55,6 @@ use std::collections::{HashMap, HashSet};
 #[cfg(doc)]
 use super::assign::AssignFeature;
 use super::assign::{AssignConfig, FeatureKind, FeatureTable, SortDirection};
-use super::level::Crs;
 use rstar::primitives::GeomWithData;
 use rstar::RTree;
 
@@ -349,7 +348,7 @@ impl AggState {
 ///   (after [`assign_levels`](super::assign::assign_levels) and any
 ///   [`apply_density_budget`](super::assign::apply_density_budget)).
 /// - `level_gsds`: level GSDs in meters, coarse→fine, as used for assignment.
-/// - `config` / `crs`: the assignment configuration (point thinning factor
+/// - `config`: the assignment configuration (point thinning factor
 ///   drives the grid; sort direction drives the priority order).
 /// - `values`: per [`AccumulateSpec`], the per-feature source values
 ///   (parallel to `features`; `None` = null).
@@ -363,7 +362,6 @@ pub fn build_cluster_tables(
     min_levels: &[u8],
     level_gsds: &[f64],
     config: &AssignConfig,
-    crs: Crs,
     values: &[Vec<Option<f64>>],
     ops: &[AccumulateOp],
 ) -> ClusterTables {
@@ -372,7 +370,6 @@ pub fn build_cluster_tables(
         min_levels,
         level_gsds,
         config,
-        crs,
         ClusterSums {
             values,
             ops,
@@ -388,7 +385,6 @@ pub fn build_cluster_tables_summing(
     min_levels: &[u8],
     level_gsds: &[f64],
     config: &AssignConfig,
-    crs: Crs,
     sums: ClusterSums<'_>,
 ) -> ClusterTables {
     let ClusterSums {
@@ -438,7 +434,7 @@ pub fn build_cluster_tables_summing(
     // Non-canonical levels only: at the finest level every point is present,
     // every cluster is a singleton, and rows pass through verbatim.
     for level in 0..finest {
-        let cell_size = crs.meters_to_units(level_gsds[level]) * config.point_thinning;
+        let cell_size = level_gsds[level] * config.point_thinning;
         if cell_size <= 0.0 || cell_size.is_nan() {
             continue;
         }
@@ -948,18 +944,10 @@ mod tests {
         }
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         assert_eq!(tables.len(), 2);
 
         // Exactly two present rows at level 0, with counts {6, 4}.
@@ -986,7 +974,7 @@ mod tests {
         let feats: Vec<AssignFeature> = (0..4).map(|i| point(i, i as f64 * 100.0, 0.0)).collect();
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
         let vals = vec![vec![Some(10.0), Some(30.0), None, Some(20.0)]; 4];
@@ -996,15 +984,7 @@ mod tests {
             AccumulateOp::Min,
             AccumulateOp::Mean,
         ];
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &vals,
-            &ops,
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &vals, &ops);
 
         assert_eq!(tables[0].len(), 1, "one cluster at level 0");
         let entry = tables[0].values().next().unwrap();
@@ -1031,7 +1011,7 @@ mod tests {
         let feats: Vec<AssignFeature> = (0..3).map(|i| point(i, i as f64 * 100.0, 0.0)).collect();
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
         // Specs 0..3 read the source column {NaN, 1.0, +inf} as the extractor
@@ -1046,15 +1026,7 @@ mod tests {
             AccumulateOp::Mean,
             AccumulateOp::Mean,
         ];
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &vals,
-            &ops,
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &vals, &ops);
 
         assert_eq!(tables[0].len(), 1, "one cluster at level 0");
         let entry = tables[0].values().next().unwrap();
@@ -1080,7 +1052,7 @@ mod tests {
         let feats: Vec<AssignFeature> = (0..3).map(|i| point(i, i as f64 * 100.0, 0.0)).collect();
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
         let vals = vec![vec![None, None, None]];
         let tables = build_cluster_tables(
@@ -1088,7 +1060,6 @@ mod tests {
             &min_levels,
             &gsds,
             &cfg,
-            Crs::Epsg3857,
             &vals,
             &[AccumulateOp::Sum],
         );
@@ -1117,7 +1088,7 @@ mod tests {
         feats[0].sort_key = Some(1.0);
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
         let vals = vec![vec![Some(0.0), Some(0.0), Some(0.0), Some(8.0)]];
@@ -1126,7 +1097,6 @@ mod tests {
             &min_levels,
             &gsds,
             &cfg,
-            Crs::Epsg3857,
             &vals,
             &[AccumulateOp::Mean],
         );
@@ -1162,18 +1132,10 @@ mod tests {
         }
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
 
         // Level 0: one winner holding all 12.
         let l0_winners: Vec<usize> = (0..feats.len()).filter(|&i| min_levels[i] == 0).collect();
@@ -1215,15 +1177,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
 
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
 
         // Point 1 attaches to point 0 (1 cell away) not point 2 (3 cells).
         assert_eq!(tables[0].get(&0).map(|e| e.point_count), Some(2));
@@ -1256,18 +1210,10 @@ mod tests {
         feats[0].sort_key = Some(1.0);
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
 
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         // Only the two points cluster (into one 2-point cluster on feature 0).
         assert_eq!(tables[0].len(), 1);
         assert_eq!(tables[0].get(&0).map(|e| e.point_count), Some(2));
@@ -1287,19 +1233,11 @@ mod tests {
             sort_direction: SortDirection::Desc,
             ..Default::default()
         };
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
         assert_eq!(min_levels[3], 0, "sort-key holder wins the coarse cell");
 
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         assert_eq!(tables[0].get(&3).map(|e| e.point_count), Some(5));
     }
 
@@ -1307,7 +1245,7 @@ mod tests {
     fn empty_inputs_and_no_points_are_noops() {
         let gsds = [gsd(2), gsd(6)];
         let cfg = AssignConfig::default();
-        let t = build_cluster_tables(&table(&[]), &[], &gsds, &cfg, Crs::Epsg3857, &[], &[]);
+        let t = build_cluster_tables(&table(&[]), &[], &gsds, &cfg, &[], &[]);
         assert!(t.iter().all(|m| m.is_empty()));
 
         let poly = AssignFeature {
@@ -1317,7 +1255,7 @@ mod tests {
             sort_key: None,
             entry_level: None,
         };
-        let t = build_cluster_tables(&table(&[poly]), &[0], &gsds, &cfg, Crs::Epsg3857, &[], &[]);
+        let t = build_cluster_tables(&table(&[poly]), &[0], &gsds, &cfg, &[], &[]);
         assert!(t.iter().all(|m| m.is_empty()));
     }
 
@@ -1338,29 +1276,13 @@ mod tests {
 
         // Orphan absorbed by nearest survivor: invariant holds.
         let min_levels = vec![0u8, 1, 0];
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         verify_sum_invariant(&table(&feats), &min_levels, &tables).unwrap();
 
         // Zero survivors at level 0 (every point deferred): build silently
         // skips the level, the verifier MUST reject it (spec §12.1).
         let all_deferred = vec![1u8, 1, 1];
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &all_deferred,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &all_deferred, &gsds, &cfg, &[], &[]);
         let err = verify_sum_invariant(&table(&feats), &all_deferred, &tables).unwrap_err();
         assert!(
             err.contains("no surviving point row"),
@@ -1369,15 +1291,7 @@ mod tests {
 
         // Doctored table (a lost absorption): sum rule rejects.
         let min_levels = vec![0u8, 1, 0];
-        let mut tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let mut tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         tables[0].clear(); // drop the 2-point cluster entry → sum 2, not 3
         let err = verify_sum_invariant(&table(&feats), &min_levels, &tables).unwrap_err();
         assert!(err.contains("sum invariant"), "unexpected message: {err}");
@@ -1397,15 +1311,7 @@ mod tests {
         let cfg = AssignConfig::default();
         let feats = vec![poly];
         let min_levels = vec![0u8];
-        let tables = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         verify_sum_invariant(&table(&feats), &min_levels, &tables).unwrap();
     }
 
@@ -1446,7 +1352,6 @@ mod tests {
                 &min_levels,
                 &gsds,
                 &cfg,
-                Crs::Epsg3857,
                 std::slice::from_ref(&vals),
                 &[AccumulateOp::Sum],
             )
@@ -1475,15 +1380,7 @@ mod tests {
         };
         let feats = vec![point(4, 10.0, 10.0), point(4, 1010.0, 10.0)];
         let min_levels = [0u8, 0];
-        let t = build_cluster_tables(
-            &table(&feats),
-            &min_levels,
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let t = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         let err = verify_sum_invariant(&table(&feats), &min_levels, &t).unwrap_err();
         assert!(err.contains("share feature index 4"), "{err}");
     }
@@ -1500,29 +1397,13 @@ mod tests {
         let gsds = [1.0, 0.5];
         for (x_present, x_orphan) in [(-10.0, 1e300), (10.0, -1e300), (-1e300, 1e300)] {
             let feats = vec![point(0, x_present, 0.0), point(1, x_orphan, 0.0)];
-            let t = build_cluster_tables(
-                &table(&feats),
-                &[0, 1],
-                &gsds,
-                &cfg,
-                Crs::Epsg3857,
-                &[],
-                &[],
-            );
+            let t = build_cluster_tables(&table(&feats), &[0, 1], &gsds, &cfg, &[], &[]);
             assert_eq!(t[0].len(), 1, "x_present={x_present} x_orphan={x_orphan}");
             assert_eq!(t[0].get(&0).map(|e| e.point_count), Some(2));
         }
         // Saturated keys on both axes.
         let feats = vec![point(0, -5.0, -5.0), point(1, 1e300, -1e300)];
-        let t = build_cluster_tables(
-            &table(&feats),
-            &[0, 1],
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let t = build_cluster_tables(&table(&feats), &[0, 1], &gsds, &cfg, &[], &[]);
         assert_eq!(t[0].get(&0).map(|e| e.point_count), Some(2));
     }
 
@@ -1540,15 +1421,7 @@ mod tests {
         let d = 8_000.0;
         let feats = vec![point(0, 0.5, 0.5), point(1, d + 0.5, 0.5)];
         let t0 = std::time::Instant::now();
-        let t = build_cluster_tables(
-            &table(&feats),
-            &[0, 1],
-            &gsds,
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let t = build_cluster_tables(&table(&feats), &[0, 1], &gsds, &cfg, &[], &[]);
         let elapsed = t0.elapsed();
         assert_eq!(t[0].get(&0).map(|e| e.point_count), Some(2));
         assert!(
@@ -1574,15 +1447,7 @@ mod tests {
             point(11, 4.0, 0.5),   // cell (4, 0), ring 4
             point(12, 0.5, 0.5),   // orphan cell (0, 0)
         ];
-        let t = build_cluster_tables(
-            &table(&feats),
-            &[0, 0, 1],
-            &[1.0, 0.5],
-            &cfg,
-            Crs::Epsg3857,
-            &[],
-            &[],
-        );
+        let t = build_cluster_tables(&table(&feats), &[0, 0, 1], &[1.0, 0.5], &cfg, &[], &[]);
         assert_eq!(t[0].len(), 1, "{:?}", t[0]);
         assert_eq!(t[0].get(&11).map(|e| e.point_count), Some(2));
     }
@@ -1843,14 +1708,13 @@ mod tests {
         let feats: Vec<AssignFeature> = (0..4).map(|i| point(i, i as f64 * 100.0, 0.0)).collect();
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
-        let assignment = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
         let tables = build_cluster_tables_summing(
             &table(&feats),
             &min_levels,
             &gsds,
             &cfg,
-            Crs::Epsg3857,
             ClusterSums {
                 values: &[],
                 ops: &[],

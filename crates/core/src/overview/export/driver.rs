@@ -642,7 +642,7 @@ pub(super) struct ExportLevelCtx<'a> {
     pub(super) plan: &'a LevelPlan,
     pub(super) level_idx: usize,
     pub(super) num_levels: usize,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
     /// The resolved `--feature-id` column (#443), if any.
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
@@ -677,7 +677,7 @@ impl<'a> ExportLevelCtx<'a> {
             reader: self.reader,
             band: self.band,
             level_idx: self.level_idx,
-            crs: self.crs,
+            plane: self.plane,
             zoom: self.plan.zoom,
             opts: self.options,
             gzip_cache: self.gzip_cache,
@@ -1539,7 +1539,7 @@ pub(super) fn collect_unit(
     (w, wave): (usize, &[Partition]),
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Vec<Member>>, ExportError> {
+) -> Result<Vec<Vec<PackedMember>>, ExportError> {
     if wave.is_empty() {
         return Ok(Vec::new());
     }

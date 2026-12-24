@@ -1738,7 +1738,7 @@ mod tests {
         // reaches one. The gap must still prune, and a box past +180° that
         // lands on the west lobe must still select.
         let query = |bbox: [f64; 4]| {
-            let q = crate::overview::convert::BboxQuery::new(&bbox, Crs::Epsg4326);
+            let q = crate::overview::convert::BboxQuery::new(&bbox);
             crate::overview::convert::select_input_row_groups_any(&metadata, q.boxes())
         };
         assert!(

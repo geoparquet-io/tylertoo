@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use geo::{Geometry, MapCoordsInPlace};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Footer metadata key under which the overviews JSON object is stored.
@@ -39,34 +40,42 @@ pub const WEBMERC_CIRCUMFERENCE_M: f64 = 40_075_016.69;
 /// Assumed tile-band reference for the GSD derivation (§5.2, ~4x a 256px tile).
 pub const GSD_TILE_BASE: f64 = 1024.0;
 
-/// Equatorial meters-per-degree factor for geographic (degree) CRS inputs (§7.1).
-pub const METERS_PER_DEGREE: f64 = 111_320.0;
-
-/// Coordinate reference system of the overview file (spec Q3 / §7.1).
+/// The coordinates a file's geometry is stored in (spec Q3 / §7.1).
 ///
-/// v0.1 restricts overviews to these two CRSs. The variant governs how a
-/// meters-denominated GSD tolerance is expressed in the geometry's
-/// coordinate units.
+/// Convert computes in Web Mercator meters whatever the input stores (#870): each
+/// geometry goes through [`Crs::geometry_to_mercator`] as it is decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Crs {
-    /// Geographic lon/lat degrees. Meters are divided by
-    /// [`METERS_PER_DEGREE`] (equatorial approximation; high-latitude
-    /// datasets see GSD/scale skew, acceptable per §7.1).
+    /// Geographic lon/lat degrees.
     Epsg4326,
-    /// Web Mercator meters. Meters are used verbatim.
+    /// Web Mercator meters.
     Epsg3857,
 }
 
 impl Crs {
-    /// Convert a distance in meters into this CRS's coordinate units.
+    /// `(x, y)` in Web Mercator meters.
     #[inline]
-    #[doc(hidden)]
-    pub fn meters_to_units(self, meters: f64) -> f64 {
+    pub(crate) fn to_mercator(self, x: f64, y: f64) -> (f64, f64) {
         match self {
-            Crs::Epsg3857 => meters,
-            Crs::Epsg4326 => meters / METERS_PER_DEGREE,
+            Crs::Epsg3857 => (x, y),
+            Crs::Epsg4326 => crate::world::lnglat_to_metres(x, y),
         }
+    }
+
+    /// `[xmin, ymin, xmax, ymax]` in Web Mercator meters: exact, as each axis
+    /// is projected on its own and in order. `xmin > xmax` stays inverted.
+    pub(crate) fn bbox_to_mercator(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+        let ((x0, y0), (x1, y1)) = (self.to_mercator(x0, y0), self.to_mercator(x1, y1));
+        [x0, y0, x1, y1]
+    }
+
+    /// `g`, projected in place.
+    pub(crate) fn geometry_to_mercator(self, mut g: Geometry<f64>) -> Geometry<f64> {
+        if self != Crs::Epsg3857 {
+            g.map_coords_in_place(|c| self.to_mercator(c.x, c.y).into());
+        }
+        g
     }
 }
 

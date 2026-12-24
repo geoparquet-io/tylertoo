@@ -5,8 +5,8 @@
 use geo::{Coord, LineString, MultiLineString};
 use proptest::prelude::*;
 use tylertoo_core::internal::mvt::{
-    command_decode, command_encode, encode_linestring, encode_multi_linestring, geo_to_tile_coords,
-    zigzag_decode, zigzag_encode,
+    command_decode, command_encode, encode_linestring, encode_multi_linestring, zigzag_decode,
+    zigzag_encode,
 };
 use tylertoo_core::internal::pmtiles_writer::{
     decode_directory, decode_varint, encode_directory, encode_varint, tile_id, tile_id_to_zxy,
@@ -176,7 +176,10 @@ proptest! {
                 .collect::<Vec<_>>());
         let ml = MultiLineString::new(lines.iter().map(|l| to_ls(l)).collect());
         let expected: Vec<Vec<(i32, i32)>> = ml.0.iter()
-            .map(|l| l.0.iter().map(|c| geo_to_tile_coords(c.x, c.y, &b, extent)).collect())
+            .map(|l| l.0.iter().map(|c| (
+                ((c.x - b.lng_min) * (f64::from(extent) / (b.lng_max - b.lng_min))).round() as i32,
+                ((b.lat_max - c.y) * (f64::from(extent) / (b.lat_max - b.lat_min))).round() as i32,
+            )).collect())
             .collect();
         prop_assert_eq!(decode_lines(&encode_multi_linestring(&ml, &b, extent)), expected.clone());
         prop_assert_eq!(decode_lines(&encode_linestring(&ml.0[0], &b, extent)), vec![expected[0].clone()]);

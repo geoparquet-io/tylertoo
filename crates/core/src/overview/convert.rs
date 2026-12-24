@@ -63,7 +63,7 @@ use super::level::{
     gsd_with_base, zoom_for_gsd, AccumulatedColumn, ClusterCategories, ClusteringProvenance,
     CoalescingProvenance, Crs, DensityProvenance, EntryZoomProvenance, Generalization,
     GeneralizationLevel, MemoryProfile, Mode, RankingProvenance, RepresentationBandProvenance,
-    GSD_TILE_BASE, METERS_PER_DEGREE,
+    GSD_TILE_BASE,
 };
 use super::pipeline::{MemoryLimit, MemoryLimitSource};
 use super::properties::{PropertySelection, PropertySelectionError};
@@ -869,6 +869,8 @@ pub struct ConvertOptions {
     /// WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input,
     /// otherwise lon/lat EPSG:4326, including for reprojected input.
     /// Default `None` (no mask).
+    // TODO(docs): every mask and feature is now projected to Web Mercator, and
+    // the mask's edges are straight there, whatever CRS either is stored in.
     #[cfg_attr(feature = "cli", arg(value_parser = super::mask::parse_mask, long, value_name = "PATH", help_heading = "Filtering"))]
     #[cfg_attr(feature = "cli", arg(help = "Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857 input and vice versa, vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.", long_help = None))]
     pub mask: Option<super::mask::MaskSource>,
@@ -2141,6 +2143,7 @@ pub struct ConvertReport {
     /// aggregate `log::warn!`); see
     /// [`unprojectable_features`](Self::unprojectable_features) for the
     /// companion loss and the shared failure gate (#429).
+    // TODO(docs): for EPSG:3857 the y limit is latitude 89.9, not a multiple.
     pub out_of_range_features: usize,
     /// Features with valid lon/lat that nonetheless lie outside the Web
     /// Mercator tiling domain (`|lat| > 85.05°`) — an Arctic or Antarctic
@@ -3769,7 +3772,12 @@ mod sortedness_tests {
         let mut tally = BboxTally::default();
         for (i, &(x, y)) in cells.iter().enumerate() {
             let (x, y) = (x as f64, y as f64);
-            tally.observe(&[x, y, x + 1.0, y + 1.0], Crs::Epsg4326, i);
+            tally.observe(
+                &[x, y, x + 1.0, y + 1.0],
+                &[x, y, x + 1.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
         }
         tally
             .finish(cells.len(), Crs::Epsg4326, &|i| (None, i))
@@ -3807,7 +3815,7 @@ mod sortedness_tests {
         let mut tally = BboxTally::default();
         for (i, &(x, _)) in line.iter().enumerate() {
             let x = x as f64;
-            tally.observe(&[x, 0.0, x, 0.0], Crs::Epsg4326, i);
+            tally.observe(&[x, 0.0, x, 0.0], &[x, 0.0, x, 0.0], Crs::Epsg4326, i);
         }
         let t = tally
             .finish(line.len(), Crs::Epsg4326, &|i| (None, i))
@@ -3823,8 +3831,18 @@ mod sortedness_tests {
         for i in 0..2000 {
             let x = (i % 40) as f64;
             let y = (i / 40) as f64;
-            a.observe(&[x, y, x + 1.0, y + 1.0], Crs::Epsg4326, i);
-            b.observe(&[x + 100.0, y, x + 101.0, y + 1.0], Crs::Epsg4326, i);
+            a.observe(
+                &[x, y, x + 1.0, y + 1.0],
+                &[x, y, x + 1.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
+            b.observe(
+                &[x + 100.0, y, x + 101.0, y + 1.0],
+                &[x + 100.0, y, x + 101.0, y + 1.0],
+                Crs::Epsg4326,
+                i,
+            );
         }
         let mut merged = BboxTally::default();
         merged.merge(&a, 0);
@@ -4414,7 +4432,6 @@ pub(super) fn build_verified_cluster_tables(
     level_gsds: &[f64],
     acc_values: &[Vec<Option<f64>>],
     categories: Option<&[u32]>,
-    crs: Crs,
     options: &ConvertOptions,
 ) -> Result<ClusterTables, ConvertError> {
     let ops: Vec<_> = options.accumulate.iter().map(|s| s.op).collect();
@@ -4423,7 +4440,6 @@ pub(super) fn build_verified_cluster_tables(
         min_levels,
         level_gsds,
         &options.assign,
-        crs,
         ClusterSums {
             values: acc_values,
             ops: &ops,
@@ -4797,49 +4813,14 @@ pub fn fuzz_geo_metadata(geo_json: &str) -> Result<Crs, ConvertError> {
 
 use crate::tile::WEBMERC_HALF_M;
 
-/// Reproject one EPSG:4326 point (lon/lat degrees) to EPSG:3857 (meters) —
-/// the exact inverse of the export path's `webmerc_to_lnglat`. Latitude is
-/// clamped to [`crate::tile::MAX_LATITUDE`], the edge of the square
-/// world extent (the projection itself diverges at the poles).
-#[inline]
-pub(crate) fn lnglat_to_webmerc(lng: f64, lat: f64) -> (f64, f64) {
-    use crate::tile::MAX_LATITUDE;
-    use std::f64::consts::{FRAC_PI_4, PI};
-    let x = lng / 180.0 * WEBMERC_HALF_M;
-    let lat = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE);
-    let y = (FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln() / PI * WEBMERC_HALF_M;
-    (x, y)
-}
+/// One world width in Web Mercator meters.
+pub(crate) const WORLD_WIDTH_M: f64 = 2.0 * WEBMERC_HALF_M;
 
-/// Express a `[xmin, ymin, xmax, ymax]` EPSG:4326 bbox in the input file's
-/// coordinate units ([`ConvertOptions::bbox`] is always lon/lat degrees; a
-/// 3857 input stores meters).
-pub(super) fn bbox_to_crs_units(bbox: &[f64; 4], crs: Crs) -> [f64; 4] {
-    match crs {
-        Crs::Epsg4326 => *bbox,
-        Crs::Epsg3857 => {
-            let (xmin, ymin) = lnglat_to_webmerc(bbox[0], bbox[1]);
-            let (xmax, ymax) = lnglat_to_webmerc(bbox[2], bbox[3]);
-            [xmin, ymin, xmax, ymax]
-        }
-    }
-}
-
-/// One world width in `crs` units.
-pub(crate) fn world_width(crs: Crs) -> f64 {
-    match crs {
-        Crs::Epsg4326 => 360.0,
-        // `lnglat_to_webmerc` is linear in x, so one world is exact.
-        Crs::Epsg3857 => 2.0 * WEBMERC_HALF_M,
-    }
-}
-
-/// A [`ConvertOptions::bbox`] query in the input's CRS units, with its copies
+/// A [`ConvertOptions::bbox`] query in Web Mercator meters, with its copies
 /// shifted one world width west and east (#643).
 ///
 /// Export draws a feature within ±540° at its wrapped position (#342), so a
-/// feature matches when it, or its copy shifted ±360° (±2 × `WEBMERC_HALF_M`
-/// for EPSG:3857), intersects the bbox. Shifting the query box instead of
+/// feature matches when it, or its copy shifted ±360°, intersects the bbox. Shifting the query box instead of
 /// each feature is the same test. Export's wave read builds the same three
 /// boxes (`collect_wave`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4849,21 +4830,20 @@ pub(crate) struct BboxQuery {
 }
 
 impl BboxQuery {
-    /// Build the query from a lon/lat-degree bbox for an input in `crs`.
-    pub(crate) fn new(bbox_deg: &[f64; 4], crs: Crs) -> Self {
-        Self::in_crs_units(bbox_to_crs_units(bbox_deg, crs), crs)
+    /// Build the query from a lon/lat-degree bbox.
+    pub(crate) fn new(bbox_deg: &[f64; 4]) -> Self {
+        Self::in_mercator(Crs::Epsg4326.bbox_to_mercator(*bbox_deg))
     }
 
-    /// Build the query from a bbox already in `crs` units (`--mask`, #826).
-    pub(crate) fn in_crs_units(base: [f64; 4], crs: Crs) -> Self {
-        let world = world_width(crs);
+    /// Build the query from a bbox already in meters (`--mask`, #826).
+    pub(crate) fn in_mercator(base: [f64; 4]) -> Self {
         let shift = |dx: f64| [base[0] + dx, base[1], base[2] + dx, base[3]];
         Self {
-            boxes: [base, shift(-world), shift(world)],
+            boxes: [base, shift(-WORLD_WIDTH_M), shift(WORLD_WIDTH_M)],
         }
     }
 
-    /// The three boxes to test, in CRS units.
+    /// The three boxes to test, in meters.
     pub(crate) fn boxes(&self) -> &[[f64; 4]; 3] {
         &self.boxes
     }
@@ -4883,7 +4863,7 @@ pub(super) fn bboxes_intersect(a: &[f64; 4], b: &[f64; 4]) -> bool {
 }
 
 /// Row groups of the input whose bbox statistics intersect any of `boxes`
-/// (`[xmin, ymin, xmax, ymax]` in the file's CRS units). A [`BboxQuery`]
+/// (`[xmin, ymin, xmax, ymax]` in Web Mercator meters). A [`BboxQuery`]
 /// passes its bbox and the bbox shifted one world width each way (#643).
 ///
 /// `boxes[0]` is the box as given; the rest are its wrapped copies. A row
@@ -4901,9 +4881,8 @@ pub(super) fn bboxes_intersect(a: &[f64; 4], b: &[f64; 4]) -> bool {
 /// conservatively KEPT (graceful degradation — the exact per-feature bbox
 /// filter downstream guarantees correctness either way).
 ///
-/// The session CRS is re-derived from `metadata` itself
-/// (footer-metadata-only, no I/O — the same detection that already
-/// produced `boxes` via [`bbox_to_crs_units`]) so tier 2 can refuse to
+/// The file's CRS is re-derived from `metadata` itself
+/// (footer-metadata-only, no I/O) so its statistics can be projected and tier 2 can refuse to
 /// prune when the geometry column's declared CRS doesn't agree with it
 /// (never guess). An undetectable CRS here (shouldn't happen — the pipeline
 /// already errored out earlier if so) just skips tier 2, same as any other
@@ -4924,13 +4903,17 @@ pub(crate) fn select_input_row_groups_any(
         .unwrap_or_else(|_| (0..metadata.num_row_groups()).collect())
 }
 
-/// [`select_input_row_groups_any`] for a single box.
+/// [`select_input_row_groups_any`] for a single box in the file's units.
 #[cfg(test)]
 pub(crate) fn select_input_row_groups(
     metadata: &tylertoo_io::ParquetMetaData,
     bbox_units: &[f64; 4],
 ) -> Vec<usize> {
-    select_input_row_groups_any(metadata, std::slice::from_ref(bbox_units))
+    let crs = crate::resolved_schema::ResolvedSchema::from_metadata(metadata)
+        .ok()
+        .and_then(|s| s.crs())
+        .unwrap_or(Crs::Epsg4326);
+    select_input_row_groups_any(metadata, &[crs.bbox_to_mercator(*bbox_units)])
 }
 
 /// A [`RowOrder::ratio`] above this reads as input in no spatial order
@@ -5005,7 +4988,7 @@ pub(super) fn geometry_bbox(g: &Geometry<f64>) -> [f64; 4] {
 /// min/max bbox inflates to ~360° (see `context/ANTIMERIDIAN.md`, #188).
 /// Detection only — geometry is never mutated.
 pub(super) fn bbox_antimeridian_suspect(bbox: &[f64; 4], crs: Crs) -> bool {
-    bbox[2] - bbox[0] > crs.meters_to_units(180.0 * METERS_PER_DEGREE)
+    bbox[2] - bbox[0] > crs_coordinate_range(crs).max_x
 }
 
 /// The coordinate range a [`Crs`] admits, plus the words a message needs for
@@ -5014,13 +4997,18 @@ pub(super) fn bbox_antimeridian_suspect(bbox: &[f64; 4], crs: Crs) -> bool {
 pub(crate) struct CrsRange {
     /// Largest legal `|x|` (longitude degrees, or Web Mercator meters).
     pub max_x: f64,
-    /// Largest legal `|y|` (latitude degrees, or Web Mercator meters).
+    /// Largest legal `|y|` (latitude degrees, or Web Mercator meters: what
+    /// 89.9° latitude projects to, so polar data past the square world is
+    /// unprojectable, as in lon/lat, not out of range).
     pub max_y: f64,
     /// The CRS as the file's own metadata declares it.
     pub label: &'static str,
     /// The legal range, spelled out for a user-facing message.
     pub text: &'static str,
 }
+
+/// [`crate::world::lnglat_to_metres`] of 89.9° latitude, rounded up.
+pub(crate) const MERCATOR_MAX_Y_M: f64 = 44_927_335.43;
 
 /// The coordinate range `crs` admits (#429).
 pub(crate) fn crs_coordinate_range(crs: Crs) -> CrsRange {
@@ -5033,9 +5021,9 @@ pub(crate) fn crs_coordinate_range(crs: Crs) -> CrsRange {
         },
         Crs::Epsg3857 => CrsRange {
             max_x: WEBMERC_HALF_M,
-            max_y: WEBMERC_HALF_M,
+            max_y: MERCATOR_MAX_Y_M,
             label: "EPSG:3857",
-            text: "±20037508.34 m",
+            text: "±20037508.34 m in x, ±44927335.43 m (89.9° latitude) in y",
         },
     }
 }
@@ -5114,15 +5102,12 @@ fn wrapped_coordinate(bbox: &[f64; 4], crs: Crs) -> (&'static str, f64) {
 /// the count never overstates: a feature in that 0.001° sliver is clamped to
 /// the world's top edge, not counted as lost.
 ///
-/// A 3857 input is already expressed in the tiling domain's own units, so
-/// anything inside the world extent projects by construction and the range
-/// check above covers the rest.
 pub(super) fn bbox_unprojectable(bbox: &[f64; 4], crs: Crs) -> bool {
-    use crate::tile::MAX_LATITUDE;
-    match crs {
-        Crs::Epsg3857 => false,
-        Crs::Epsg4326 => bbox[1] > MAX_LATITUDE || bbox[3] < -MAX_LATITUDE,
-    }
+    let edge = match crs {
+        Crs::Epsg3857 => WEBMERC_HALF_M,
+        Crs::Epsg4326 => crate::tile::MAX_LATITUDE,
+    };
+    bbox[1] > edge || bbox[3] < -edge
 }
 
 /// Largest `|coordinate|` in a bbox. Distinguishes a stray 0–360°-convention
@@ -5354,7 +5339,7 @@ fn all_lost_message(
     }
     if unprojectable > 0 {
         causes.push(format!(
-            "{unprojectable} have valid lon/lat but lie outside the Web Mercator tiling \
+            "{unprojectable} have valid coordinates but lie outside the Web Mercator tiling \
              domain (|lat| > 85.05°)"
         ));
     }
@@ -5473,8 +5458,10 @@ impl BboxTally {
     /// Fold one kept feature's bbox in. Called **while the bbox is in hand**,
     /// during the scan (#543): the pass-1 feature table no longer retains
     /// bboxes, so there is nothing to make a second pass over afterwards.
-    pub(super) fn observe(&mut self, bbox: &[f64; 4], crs: Crs, index: usize) {
-        self.order.observe(bbox);
+    /// `bbox` is in the input's own units, which the ranges and exemplars
+    /// speak; `mercator` is the same box as convert uses it.
+    pub(super) fn observe(&mut self, bbox: &[f64; 4], mercator: &[f64; 4], crs: Crs, index: usize) {
+        self.order.observe(mercator);
         if bbox_antimeridian_suspect(bbox, crs) {
             self.antimeridian_suspect += 1;
         }
@@ -6482,26 +6469,22 @@ fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
 /// its numbers are in: the writer regenerates the file-level `geo` JSON from
 /// the schema it is handed, so a geometry field built with
 /// `Default::default()` metadata produces an overview with no `crs` key —
-/// which GeoParquet *defines* to mean OGC:CRS84 (#519). For an EPSG:3857
-/// input that is a silent lie: the export reads metres as degrees, every
-/// feature falls outside the lon/lat world, and a *successful, empty* archive
-/// comes out. Carrying the declaration through is what makes the export's
-/// 3857 reprojection reachable at all.
+/// which GeoParquet *defines* to mean OGC:CRS84 (#519). The overview stores
+/// EPSG:3857 whatever the input's CRS (#870), so that is a silent lie: the
+/// export reads metres as degrees, every feature falls outside the lon/lat
+/// world, and a *successful, empty* archive comes out.
 ///
-/// The result is always PROJJSON or nothing, because
+/// The result is always PROJJSON, because
 /// `geoparquet`'s `DefaultCrsTransform` **silently drops** any other CRS
 /// representation on write (it does no conversion). So:
 ///
-/// 1. an input `crs` that is already PROJJSON is carried verbatim — from the
+/// 1. an input `crs` that is already EPSG:3857 PROJJSON is carried verbatim —
+///    from the
 ///    geometry field's own geoarrow extension metadata (a natively
 ///    GeoArrow-typed input) or, far more commonly, from the file-level `geo`
 ///    JSON's `columns[<name>].crs` (a WKB GeoParquet input, whose Arrow
 ///    geometry field is a plain binary field);
-/// 2. anything else — an `"EPSG:3857"` string, an explicit `null`, an absent
-///    key, a CRS the field never carried — is re-expressed from `crs`, the
-///    CRS this conversion actually ran in. EPSG:3857 gets canonical PROJJSON;
-///    EPSG:4326 gets nothing, because an absent `crs` key already *means*
-///    OGC:CRS84 and inventing a declaration adds no information.
+/// 2. anything else gets canonical EPSG:3857 PROJJSON.
 ///
 /// `edges` is deliberately NOT carried: every generalization step (simplify,
 /// clip, coalesce, cluster) is planar, so the geometry this writes has planar
@@ -6509,7 +6492,6 @@ fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
 pub(super) fn geometry_field_metadata(
     schema: &Schema,
     geom_idx: usize,
-    crs: Crs,
 ) -> Arc<geoarrow::datatypes::Metadata> {
     use geoarrow::datatypes::{Crs as GeoCrs, Metadata};
 
@@ -6533,38 +6515,27 @@ pub(super) fn geometry_field_metadata(
         }
     };
 
-    // A declaration of the CRS the input was reprojected from (#670) is dropped.
     let projjson = declared_projjson()
         .filter(|v| {
-            crate::quality::classify_crs_projjson(v)
-                == match crs {
-                    Crs::Epsg4326 => crate::quality::CrsKind::Wgs84,
-                    Crs::Epsg3857 => crate::quality::CrsKind::WebMercator,
-                }
+            crate::quality::classify_crs_projjson(v) == crate::quality::CrsKind::WebMercator
         })
-        .or_else(|| canonical_projjson(crs));
-    let geo_crs = projjson.map(GeoCrs::from_projjson).unwrap_or_default();
-    Arc::new(Metadata::new(geo_crs, None))
+        .unwrap_or_else(web_mercator_projjson);
+    Arc::new(Metadata::new(GeoCrs::from_projjson(projjson), None))
 }
 
-/// Canonical PROJJSON for a [`Crs`], or `None` where a declaration adds
-/// nothing (EPSG:4326: an absent GeoParquet `crs` key already means
-/// OGC:CRS84).
+/// PROJJSON for EPSG:3857.
 ///
 /// Identification only — authority, code and name — not a full datum /
 /// conversion / axis definition. That is what every consumer needs to know
 /// which CRS this is, and it is what round-trips through
 /// [`crate::quality::classify_crs_projjson`].
-fn canonical_projjson(crs: Crs) -> Option<serde_json::Value> {
-    match crs {
-        Crs::Epsg4326 => None,
-        Crs::Epsg3857 => Some(serde_json::json!({
-            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
-            "type": "ProjectedCRS",
-            "name": "WGS 84 / Pseudo-Mercator",
-            "id": { "authority": "EPSG", "code": 3857 }
-        })),
-    }
+fn web_mercator_projjson() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+        "type": "ProjectedCRS",
+        "name": "WGS 84 / Pseudo-Mercator",
+        "id": { "authority": "EPSG", "code": 3857 }
+    })
 }
 
 /// A mixed-`Geometry` GeoArrow field carrying the geoarrow extension metadata
@@ -7564,7 +7535,6 @@ pub(super) fn coalesce_level_chains<'e>(
     level: usize,
     finest: usize,
     gsd_m: f64,
-    crs: Crs,
     options: &ConvertOptions,
 ) -> Vec<super::coalesce::CoalescedLine<'e>> {
     // #745: the chain budget thins lines, so it follows the budget's line
@@ -7585,7 +7555,6 @@ pub(super) fn coalesce_level_chains<'e>(
     coalesce_level_lines_with(
         lines,
         gsd_m,
-        crs,
         &options.assign,
         &CoalesceParams {
             snap_gsd_factor: options.coalesce_snap,
@@ -7614,14 +7583,13 @@ pub(super) fn build_level_coalesce_table_and_hint(
     level: usize,
     finest: usize,
     gsd_m: f64,
-    crs: Crs,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (CoalesceTable, usize) {
     use rayon::prelude::*;
 
     let t_chains = Instant::now();
-    let chains = coalesce_level_chains(lines, level, finest, gsd_m, crs, options);
+    let chains = coalesce_level_chains(lines, level, finest, gsd_m, options);
     let chain_secs = t_chains.elapsed().as_secs_f64();
     let hint = chains.len();
     let t_simplify = Instant::now();
@@ -7641,7 +7609,7 @@ pub(super) fn build_level_coalesce_table_and_hint(
     let table: CoalesceTable = chains
         .into_par_iter()
         .filter_map(|chain| {
-            match simplify_for_level(&chain.geom, gsd_m, crs, &options.simplify, diagnostics) {
+            match simplify_for_level(&chain.geom, gsd_m, &options.simplify, diagnostics) {
                 Simplified::Keep(g) => Some((
                     chain.rep,
                     (ChainGeometry::new(Some(Box::new(g))), chain.count),
@@ -7888,7 +7856,6 @@ fn entry_zoom_provenance(
 /// Build informative generalization provenance (§3.5) from the emitted gsds.
 pub(super) fn build_generalization(
     gsds: &[f64],
-    _crs: Crs,
     options: &ConvertOptions,
     ranking: RankingProvenance,
     renames: &[(String, String)],
@@ -8300,7 +8267,7 @@ mod tests {
         }
         let mut tally = BboxTally::default();
         for f in &features {
-            tally.observe(&f.bbox, Crs::Epsg4326, f.index);
+            tally.observe(&f.bbox, &f.bbox, Crs::Epsg4326, f.index);
         }
         let tallies = tally
             .finish(features.len(), Crs::Epsg4326, &|i| (None, i))
@@ -8333,7 +8300,7 @@ mod tests {
         features.push(point_feature(6, 600.0, 10.0)); // lost, not wrapped
         let mut tally = BboxTally::default();
         for f in &features {
-            tally.observe(&f.bbox, Crs::Epsg4326, f.index);
+            tally.observe(&f.bbox, &f.bbox, Crs::Epsg4326, f.index);
         }
         let t = tally
             .clone()
@@ -8352,7 +8319,12 @@ mod tests {
 
         // Merged chunks keep file order and the cap.
         let mut first = BboxTally::default();
-        first.observe(&[-181.5, 0.0, -181.5, 0.0], Crs::Epsg4326, 0);
+        first.observe(
+            &[-181.5, 0.0, -181.5, 0.0],
+            &[-181.5, 0.0, -181.5, 0.0],
+            Crs::Epsg4326,
+            0,
+        );
         let mut merged = BboxTally::default();
         merged.merge(&first, 0);
         merged.merge(&tally, 10);
@@ -10715,6 +10687,11 @@ mod tests {
 
     // --- tests --------------------------------------------------------------
 
+    /// A lon/lat geometry as the overview stores it.
+    fn mercator(g: &Geometry<f64>) -> Geometry<f64> {
+        Crs::Epsg4326.geometry_to_mercator(g.clone())
+    }
+
     #[test]
     fn duplicating_canonical_matches_input() {
         let geoms = synthetic_geometries();
@@ -10751,7 +10728,11 @@ mod tests {
             assert_eq!(*id, i as i64);
             assert_eq!(name, &format!("f{i}"));
             assert_eq!(*rank, (geoms.len() - i) as f64);
-            assert_eq!(geom, &geoms[i], "canonical geometry must be verbatim");
+            assert_eq!(
+                geom,
+                &mercator(&geoms[i]),
+                "canonical geometry must be verbatim"
+            );
         }
 
         // Report canonical level feature count matches input.
@@ -11664,7 +11645,7 @@ mod tests {
         let canonical = read_level_rows(&reader, report.levels.len() - 1);
         assert_eq!(canonical.len(), geoms.len());
         for (i, (_, _, _, g)) in canonical.iter().enumerate() {
-            assert_eq!(g, &geoms[i]);
+            assert_eq!(g, &mercator(&geoms[i]));
         }
 
         // Point-band levels have full coverage: the visibility gate is
@@ -11783,17 +11764,17 @@ mod tests {
 
         // At the band's levels, at least one emitted geometry is an exact
         // GSD-sized placeholder square (5-coordinate ring, side = level
-        // tolerance in degrees).
+        // tolerance).
         let z4_rows = read_level_rows(&reader, 0);
-        let tol_deg = report.levels[0].gsd / METERS_PER_DEGREE;
+        let tol = report.levels[0].gsd;
         let squares = z4_rows
             .iter()
             .filter(|(_, _, _, g)| match g {
                 Geometry::Polygon(p) => {
                     let r = geo::BoundingRect::bounding_rect(p).unwrap();
                     p.exterior().0.len() == 5
-                        && (r.width() - tol_deg).abs() < 1e-9
-                        && (r.height() - tol_deg).abs() < 1e-9
+                        && (r.width() - tol).abs() < 1e-6
+                        && (r.height() - tol).abs() < 1e-6
                 }
                 _ => false,
             })
@@ -12177,7 +12158,11 @@ mod tests {
         // Partitioning: geometry verbatim at every level.
         for level in 0..reader.num_levels() {
             for (id, _, _, geom) in read_level_rows(&reader, level) {
-                assert_eq!(geom, geoms[id as usize], "partitioning geometry verbatim");
+                assert_eq!(
+                    geom,
+                    mercator(&geoms[id as usize]),
+                    "partitioning geometry verbatim"
+                );
             }
         }
     }
@@ -12441,7 +12426,7 @@ mod tests {
         let lonlat = [(40.0, 5.0), (40.5, 5.25), (41.0, 5.5), (41.5, 5.75)];
         let metres: Vec<(f64, f64)> = lonlat
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -12578,7 +12563,7 @@ mod tests {
         // A string CRS cannot survive the writer, so it is re-expressed as
         // canonical PROJJSON for the CRS the conversion ran in.
         let s = schema_with_crs(Some(serde_json::json!("EPSG:3857")));
-        let md = geometry_field_metadata(&s, 1, Crs::Epsg3857);
+        let md = geometry_field_metadata(&s, 1);
         let v = projjson_of(&md).expect("a 3857 overview must declare its CRS as PROJJSON");
         assert_eq!(
             crate::quality::classify_crs_projjson(&v),
@@ -12593,25 +12578,27 @@ mod tests {
             "scope": "Web mapping and visualisation."
         });
         let s = schema_with_crs(Some(rich.clone()));
-        assert_eq!(
-            projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg3857)),
-            Some(rich)
-        );
+        assert_eq!(projjson_of(&geometry_field_metadata(&s, 1)), Some(rich));
 
         // null / absent, 3857 session ⇒ still declared.
         for declared in [Some(serde_json::Value::Null), None] {
             let s = schema_with_crs(declared);
             assert!(
-                projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg3857)).is_some(),
+                projjson_of(&geometry_field_metadata(&s, 1)).is_some(),
                 "a 3857 conversion must never emit an undeclared overview"
             );
-            // …and a 4326 session declares nothing, because an absent `crs`
-            // key already means OGC:CRS84.
-            assert_eq!(
-                projjson_of(&geometry_field_metadata(&s, 1, Crs::Epsg4326)),
-                None
-            );
         }
+        // A lon/lat input's own declaration does not describe the overview.
+        let s = schema_with_crs(Some(serde_json::json!({
+            "type": "GeographicCRS",
+            "name": "WGS 84",
+            "id": { "authority": "OGC", "code": "CRS84" }
+        })));
+        let v = projjson_of(&geometry_field_metadata(&s, 1)).unwrap();
+        assert_eq!(
+            crate::quality::classify_crs_projjson(&v),
+            crate::quality::CrsKind::WebMercator
+        );
     }
 
     /// #519: the "geo" key lookup must be case-INSENSITIVE, like both footer
@@ -14859,7 +14846,8 @@ mod tests {
         assert_eq!(rows.len(), geoms.len());
         for (id, _, _, geom) in &rows {
             assert_eq!(
-                geom, &geoms[*id as usize],
+                geom,
+                &mercator(&geoms[*id as usize]),
                 "canonical geometry verbatim (never coalesced)"
             );
         }
@@ -16098,7 +16086,7 @@ mod tests {
     fn bbox_wrap_applies_to_pseudo_mercator() {
         let metres: Vec<(f64, f64)> = [(200.0, 10.0), (300.0, 10.0)]
             .iter()
-            .map(|&(lon, lat)| lnglat_to_webmerc(lon, lat))
+            .map(|&(lon, lat)| crate::world::lnglat_to_metres(lon, lat))
             .collect();
         let projjson = serde_json::json!({
             "type": "ProjectedCRS",
@@ -16135,31 +16123,32 @@ mod tests {
 
     #[test]
     fn bbox_query_tests_the_box_and_its_world_width_copies() {
-        let q = BboxQuery::new(&[-165.0, 15.0, -155.0, 25.0], Crs::Epsg4326);
+        let q = BboxQuery::in_mercator([-165.0, 15.0, -155.0, 25.0]);
         assert_eq!(
             q.boxes(),
             &[
                 [-165.0, 15.0, -155.0, 25.0],
-                [-525.0, 15.0, -515.0, 25.0],
-                [195.0, 15.0, 205.0, 25.0],
+                [-165.0 - WORLD_WIDTH_M, 15.0, -155.0 - WORLD_WIDTH_M, 25.0],
+                [-165.0 + WORLD_WIDTH_M, 15.0, -155.0 + WORLD_WIDTH_M, 25.0],
             ]
         );
-        assert!(q.intersects(&[-160.0, 20.0, -160.0, 20.0]), "as stored");
-        assert!(q.intersects(&[200.0, 20.0, 200.0, 20.0]), "one wrap east");
-        assert!(q.intersects(&[-520.0, 20.0, -520.0, 20.0]), "one wrap west");
+        let at = |x: f64| q.intersects(&[x, 20.0, x, 20.0]);
+        assert!(at(-160.0), "as stored");
+        assert!(at(-160.0 + WORLD_WIDTH_M), "one wrap east");
+        assert!(at(-160.0 - WORLD_WIDTH_M), "one wrap west");
         assert!(!q.intersects(&[-160.0, 30.0, -160.0, 30.0]), "latitude");
         assert!(!q.intersects(&[0.0, 20.0, 0.0, 20.0]), "elsewhere");
 
-        let q = BboxQuery::new(&[-161.0, 9.0, -159.0, 11.0], Crs::Epsg3857);
+        let q = BboxQuery::new(&[-161.0, 9.0, -159.0, 11.0]);
         let [base, west, east] = *q.boxes();
         let world = 2.0 * WEBMERC_HALF_M;
         assert_eq!(
             base,
-            bbox_to_crs_units(&[-161.0, 9.0, -159.0, 11.0], Crs::Epsg3857)
+            Crs::Epsg4326.bbox_to_mercator([-161.0, 9.0, -159.0, 11.0])
         );
         assert_eq!(west, [base[0] - world, base[1], base[2] - world, base[3]]);
         assert_eq!(east, [base[0] + world, base[1], base[2] + world, base[3]]);
-        let (x, y) = lnglat_to_webmerc(200.0, 10.0);
+        let (x, y) = crate::world::lnglat_to_metres(200.0, 10.0);
         assert!(q.intersects(&[x, y, x, y]));
     }
 

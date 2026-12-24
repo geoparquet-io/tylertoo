@@ -48,7 +48,7 @@ use geo::{Geometry, LineString, MultiLineString, Point};
 use proptest::prelude::*;
 
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels, AssignConfig, AssignFeature, Assignment, BudgetKinds, Crs,
+    apply_density_budget, assign_levels, AssignConfig, AssignFeature, Assignment, BudgetKinds,
     DensityBudgetConfig, FeatureKind, FeatureTable, SortDirection, MIN_DENSITY_LEVEL_FEATURES,
 };
 use tylertoo_core::internal::overview::cluster::{
@@ -172,10 +172,6 @@ fn level_gsds() -> impl Strategy<Value = Vec<f64>> {
     (0u32..12, 1usize..6).prop_map(|(z0, n)| (0..n).map(|i| gsd(z0 + i as u32)).collect())
 }
 
-fn crs() -> impl Strategy<Value = Crs> {
-    prop_oneof![Just(Crs::Epsg3857), Just(Crs::Epsg4326)]
-}
-
 /// Any subset of the geometry kinds the budget thins (#745), the empty one
 /// included.
 fn budget_kinds() -> impl Strategy<Value = BudgetKinds> {
@@ -238,9 +234,8 @@ proptest! {
         feats in features(48),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
     ) {
-        let out = assign_levels(&table(&feats), &gsds, &config, crs);
+        let out = assign_levels(&table(&feats), &gsds, &config);
         let num_levels = gsds.len() as u8;
 
         prop_assert_eq!(out.num_levels, num_levels);
@@ -285,13 +280,12 @@ proptest! {
             }),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
     ) {
-        let a = assign_levels(&table(&feats), &gsds, &config, crs);
-        let b = assign_levels(&table(&feats), &gsds, &config, crs);
+        let a = assign_levels(&table(&feats), &gsds, &config);
+        let b = assign_levels(&table(&feats), &gsds, &config);
         prop_assert_eq!(a.assignments.clone(), b.assignments.clone(), "same input must reproduce byte-identically");
 
-        let c = assign_levels(&table(&shuffled), &gsds, &config, crs);
+        let c = assign_levels(&table(&shuffled), &gsds, &config);
         prop_assert_eq!(
             min_level_map(&a),
             min_level_map(&c),
@@ -307,14 +301,13 @@ proptest! {
         feats in features(48),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
         bump in 0.0..16.0f64,
     ) {
         let stricter = config
             .with_line_visibility(config.line_visibility + bump)
             .with_polygon_visibility(config.polygon_visibility + bump);
-        let base = assign_levels(&table(&feats), &gsds, &config, crs);
-        let gated = assign_levels(&table(&feats), &gsds, &stricter, crs);
+        let base = assign_levels(&table(&feats), &gsds, &config);
+        let gated = assign_levels(&table(&feats), &gsds, &stricter);
         prop_assert!(
             gated.duplicating_at_level(0).len() <= base.duplicating_at_level(0).len(),
             "a stricter visibility gate must never yield MORE coarsest-level rows"
@@ -343,11 +336,10 @@ proptest! {
         gsds in level_gsds(),
         config in assign_config(),
         budget in budget_config(),
-        crs in crs(),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
-        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget);
+        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget);
         prop_assert_eq!(out.assignments.clone(), out2.assignments.clone(), "budget must be deterministic");
 
         prop_assert_eq!(out.assignments.len(), feats.len());
@@ -412,16 +404,15 @@ proptest! {
         factor in 1.01..2.0f64,
         gamma in 1.0..3.0f64,
         kinds in budget_kinds(),
-        crs in crs(),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
         let mk = |drop_rate: f64| DensityBudgetConfig::default()
             .with_enabled(true)
             .with_drop_rate(drop_rate)
             .with_gamma(gamma)
             .with_kinds(kinds);
-        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), crs);
-        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), crs);
+        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate));
+        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor));
         for level in 0..gsds.len() as u8 {
             prop_assert!(
                 strict.duplicating_at_level(level).len() <= loose.duplicating_at_level(level).len(),
@@ -461,12 +452,11 @@ proptest! {
         gsds in level_gsds(),
         config in assign_config(),
         budget in budget_config(),
-        crs in crs(),
         ops in prop::collection::vec(accumulate_op(), 0..3),
         seed_values in prop::collection::vec(prop::option::of(-1e6..1e6f64), 0..(3 * 48)),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget);
         let min_levels: Vec<u8> = out.assignments.iter().map(|a| a.min_level).collect();
 
         // Per-spec value columns, parallel to features (cycled from the pool).
@@ -478,7 +468,7 @@ proptest! {
             })
             .collect();
 
-        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &config, crs, &values, &ops);
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &config, &values, &ops);
         prop_assert_eq!(tables.len(), gsds.len());
 
         // The §12.1 invariant must hold — a failure here is a producer bug.
@@ -569,7 +559,6 @@ proptest! {
         degenerate_gsd in any::<bool>(),
         config in assign_config(),
         params in coalesce_params(),
-        crs in crs(),
     ) {
         let gsd_m = if degenerate_gsd { 0.0 } else { gsd(zoom) };
         let params = if degenerate_gsd {
@@ -589,8 +578,8 @@ proptest! {
             })
             .collect();
 
-        let out = coalesce_level_lines(&inputs, gsd_m, crs, &config, &params);
-        let out2 = coalesce_level_lines(&inputs, gsd_m, crs, &config, &params);
+        let out = coalesce_level_lines(&inputs, gsd_m, &config, &params);
+        let out2 = coalesce_level_lines(&inputs, gsd_m, &config, &params);
         prop_assert_eq!(&out, &out2, "coalescing must be deterministic");
 
         let n = inputs.len() as i64;

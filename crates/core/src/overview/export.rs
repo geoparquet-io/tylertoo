@@ -117,7 +117,7 @@ use arrow_array::{
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, Schema};
 use crossbeam_channel::{Receiver, Sender};
-use geo::{BoundingRect, CoordsIter, Geometry, MapCoords};
+use geo::{BoundingRect, CoordsIter, Geometry, MapCoords, MapCoordsInPlace};
 use geoarrow::array::from_arrow_array;
 use geoarrow_array::GeoArrowArray;
 #[cfg(test)]
@@ -163,7 +163,7 @@ use crate::{
     input_set::{ConvertSource, RowGroupSelection},
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
-    tile::{tile_ranges_for_bbox, BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
+    tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
     vector_tile::tile::GeomType,
     TilesetMetadata,
 };
@@ -179,6 +179,7 @@ mod coverage_fill;
 mod driver;
 mod encode;
 mod plan;
+mod plane;
 mod scan;
 mod store;
 mod valve;
@@ -186,8 +187,9 @@ pub(crate) mod variable_depth;
 pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
-pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
-use self::{collect::*, columns::*, driver::*, encode::*, plan::*, scan::*, store::*, valve::*};
+use self::{
+    collect::*, columns::*, driver::*, encode::*, plan::*, plane::*, scan::*, store::*, valve::*,
+};
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
     encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
@@ -197,7 +199,7 @@ pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::zoom_for_level,
     plan::PARTITION_WAVE_AUTO, plan::PARTITION_WAVE_MIN,
 };
-use coalesce_valve::RowGapCursor;
+use coalesce_valve::GapBox;
 struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
@@ -211,8 +213,6 @@ struct PartitionBudget {
     fit_limit: Option<MemoryLimit>,
 }
 
-#[cfg(test)]
-use coalesce_valve::GAP_NONE;
 mod feature_id;
 use feature_id::{
     feature_id_values, resolve_feature_id, validate_feature_id_column, ResolvedFeatureId,
@@ -1757,6 +1757,7 @@ pub fn predicted_valve_floors(
     let reader = OverviewReader::open(overview)?;
     let crs = crs_from_descriptor(reader.resolved_schema(), overview, &diagnostics)?;
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
+    let plane = FilePlane::new(crs, zooms[zooms.len() - 1], options);
     let mut budget = export_budget();
     let band = BandRead {
         source: reader.source(),
@@ -1766,7 +1767,7 @@ pub fn predicted_valve_floors(
     let cols = resolve_export_columns((&reader, band), options, &zooms)?;
     let (_, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
         &mut budget,
@@ -2137,6 +2138,7 @@ fn export_pmtiles_validated(
     // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
     // silently (pre-#506) and what it does now if left unrejected.
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
+    let plane = FilePlane::new(crs, level_zooms[num_levels - 1], options);
     // #498: the zooms this export will actually emit, which is what #380's
     // declared-minimum rules must be measured against. A data shard starts at
     // the pivot however coarse the overview file is (the coarser levels belong
@@ -2295,7 +2297,7 @@ fn export_pmtiles_validated(
     // full build does.
     let (mut scans, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&published, feature_id.as_ref()),
         (options, &level_zooms),
         budget,
@@ -2319,7 +2321,7 @@ fn export_pmtiles_validated(
                 profile: options.profile,
             },
         ),
-        crs,
+        plane,
         options,
         budget,
         diagnostics,
@@ -2467,7 +2469,7 @@ fn export_pmtiles_validated(
                     budget: *budget,
                     profile: options.profile,
                 },
-                crs,
+                plane,
                 plans: &plans,
                 opts: options,
                 published: &published,
@@ -2549,7 +2551,7 @@ fn export_pmtiles_validated(
         plan: &unplanned.1,
         level_idx: 0,
         num_levels,
-        crs,
+        plane,
         published: &published,
         feature_id: feature_id.as_ref(),
         options,
@@ -2611,7 +2613,7 @@ fn export_pmtiles_validated(
                     probe: variable_depth::Probe {
                         reader: &reader,
                         band: template.band,
-                        crs,
+                        plane,
                         published: &published,
                         feature_id: feature_id.as_ref(),
                         options,

@@ -18,6 +18,7 @@
     reason = "#779: trusted fixture construction"
 )] // #779: test code; reads and writes its own trusted fixtures
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,6 +31,13 @@ use geoarrow_array::GeoArrowArray;
 use geoparquet::writer::{
     GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptionsBuilder,
 };
+use tylertoo_core::internal::archive_index::ArchiveIndex;
+use tylertoo_core::internal::compression::{self, Compression};
+use tylertoo_core::internal::diagnostics::Diagnostic;
+use tylertoo_core::internal::overview::convert::{
+    convert_to_overviews, ConvertOptions, ConvertReport, LevelPlan,
+};
+use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions};
 use tylertoo_io::test_support::ArrowWriter;
 
 /// Half the Web Mercator world extent, in metres.
@@ -41,9 +49,9 @@ const LAT: f64 = 50.0;
 
 /// lon/lat degrees -> EPSG:3857 metres (the inverse of what export must do).
 fn lnglat_to_webmerc(lng: f64, lat: f64) -> (f64, f64) {
-    use std::f64::consts::{FRAC_PI_4, PI};
     let x = lng / 180.0 * WEBMERC_HALF_M;
-    let y = (FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln() / PI * WEBMERC_HALF_M;
+    let lat = lat.clamp(-89.9, 89.9);
+    let y = lat.to_radians().tan().asinh() / std::f64::consts::PI * WEBMERC_HALF_M;
     (x, y)
 }
 
@@ -76,8 +84,17 @@ fn write_pseudo_mercator_input(path: &Path, geoms: &[Geometry<f64>]) {
         "name": "WGS 84 / Pseudo-Mercator",
         "id": { "authority": "EPSG", "code": 3857 }
     });
-    let md =
-        geoarrow::datatypes::Metadata::new(geoarrow::datatypes::Crs::from_projjson(projjson), None);
+    write_input(
+        path,
+        geoms,
+        geoarrow::datatypes::Crs::from_projjson(projjson),
+    );
+}
+
+/// Write `geoms` to a GeoParquet file that declares `crs`; the default is
+/// GeoParquet's own, lon/lat.
+fn write_input(path: &Path, geoms: &[Geometry<f64>], crs: geoarrow::datatypes::Crs) {
+    let md = geoarrow::datatypes::Metadata::new(crs, None);
     let typ = GeometryType::new(Arc::new(md));
     let mut b = GeometryBuilder::new(typ).with_prefer_multi(false);
     b.extend_from_iter(geoms.iter().map(Some));
@@ -135,10 +152,6 @@ fn overview_declared_crs(path: &Path) -> Option<String> {
 #[test]
 fn webmercator_input_round_trips_through_convert_and_export() {
     use tylertoo_core::internal::decode::{decode_pmtiles, DecodeOptions};
-    use tylertoo_core::internal::overview::convert::{
-        convert_to_overviews, ConvertOptions, LevelPlan,
-    };
-    use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions};
     use tylertoo_core::internal::pmtiles_writer::Header;
 
     let geoms: Vec<Geometry<f64>> = (0..8)
@@ -243,4 +256,193 @@ fn decoded_bounds(path: &Path) -> (f64, f64, f64, f64) {
         }
     }
     (x0, y0, x1, y1)
+}
+
+/// `write_input`'s 3857 twin of lon/lat `geoms`, projected as convert does.
+fn write_mercator_twin(path: &Path, geoms: &[Geometry<f64>]) {
+    use geo::MapCoords;
+    let twin: Vec<_> = geoms
+        .iter()
+        .map(|g| g.map_coords(|c| lnglat_to_webmerc(c.x, c.y).into()))
+        .collect();
+    write_pseudo_mercator_input(path, &twin);
+}
+
+/// Convert `input` to `dir/ov.parquet`, and that to `dir/out.pmtiles`.
+fn tile(dir: &Path, input: &Path, zooms: (u8, u8)) -> ConvertReport {
+    let options = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
+        min_zoom: zooms.0,
+        max_zoom: zooms.1,
+    });
+    let report = convert_to_overviews(input, dir.join("ov.parquet"), &options).unwrap();
+    export_pmtiles(
+        dir.join("ov.parquet"),
+        dir.join("out.pmtiles"),
+        &ExportOptions::default(),
+    )
+    .unwrap();
+    report
+}
+
+fn tiles_of(path: &Path) -> BTreeMap<(u8, u32, u32), Vec<u8>> {
+    let index = ArchiveIndex::open(path).unwrap();
+    index
+        .tiles()
+        .map(|tile| {
+            let tile = tile.unwrap();
+            let bytes = index.read_range(tile.range).unwrap();
+            ((tile.z, tile.x, tile.y), bytes)
+        })
+        .collect()
+}
+
+/// The `id` property of every feature in a stored tile.
+fn tile_ids(tile: &[u8]) -> Vec<i64> {
+    use prost::Message;
+    let raw = compression::decompress(tile, Compression::Gzip).unwrap();
+    let tile = tylertoo_core::internal::vector_tile::Tile::decode(raw.as_slice()).unwrap();
+    let mut ids = Vec::new();
+    for layer in &tile.layers {
+        let key = layer.keys.iter().position(|k| k == "id").unwrap() as u32;
+        for f in &layer.features {
+            let tag = f
+                .tags
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|t| t[0] == key)
+                .unwrap();
+            let v = &layer.values[tag[1] as usize];
+            ids.push(
+                v.int_value
+                    .or(v.sint_value)
+                    .unwrap_or_else(|| v.uint_value.unwrap() as i64),
+            );
+        }
+    }
+    ids
+}
+
+/// Convert's sizes are Web Mercator meters whatever the input stores (#870):
+/// at 62N a lon/lat grid is 2.1 times too tall, so a lon/lat file and its
+/// EPSG:3857 twin made different coarse tiles.
+#[test]
+fn a_lonlat_file_and_its_mercator_twin_make_the_same_tiles() {
+    // Small squares for the placeholder dither and the grids, and a road per
+    // row in two halves for the coalescer.
+    let mut geoms = Vec::new();
+    for i in 0..40 {
+        for j in 0..40 {
+            let (x, y) = (24.0 + f64::from(i) * 0.02, 61.5 + f64::from(j) * 0.013);
+            geoms.push(Geometry::Polygon(
+                geo::Rect::new((x, y), (x + 0.009, y + 0.006)).to_polygon(),
+            ));
+        }
+        let y = 61.4 + f64::from(i) * 0.017;
+        for half in [0.0, 0.5] {
+            let road: Vec<(f64, f64)> = (0..=25)
+                .map(|k| {
+                    let k = f64::from(k);
+                    (
+                        23.5 + half + k * 0.02,
+                        y + (k * 0.7 + half * 17.5).sin() * 0.004,
+                    )
+                })
+                .collect();
+            geoms.push(Geometry::LineString(road.into()));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    for d in [&a, &b] {
+        std::fs::create_dir(d).unwrap();
+    }
+    write_input(&a.join("in.parquet"), &geoms, Default::default());
+    write_mercator_twin(&b.join("in.parquet"), &geoms);
+    let left = tile(&a, &a.join("in.parquet"), (4, 11));
+    let right = tile(&b, &b.join("in.parquet"), (4, 11));
+    let counts = |r: &ConvertReport| r.levels.iter().map(|l| l.feature_count).collect::<Vec<_>>();
+    assert_eq!(counts(&left), counts(&right));
+    let (left, right) = (
+        tiles_of(&a.join("out.pmtiles")),
+        tiles_of(&b.join("out.pmtiles")),
+    );
+    assert!(left.len() > 100, "{}", left.len());
+    for (k, tile) in &left {
+        assert!(right.get(k) == Some(tile), "tile {k:?} differs");
+    }
+    assert_eq!(left.len(), right.len());
+
+    // What the lon/lat input's overview stores is what it says it stores.
+    let declared = overview_declared_crs(&a.join("ov.parquet")).expect("a declared CRS");
+    assert!(declared.contains("3857"), "{declared}");
+}
+
+/// Data past 85.05N and across the date line is kept, and told apart from
+/// data that cannot be tiled, the same way in both CRSs (#870).
+#[test]
+fn polar_and_date_line_features_survive_in_both_crss() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        Geometry::Polygon(geo::Rect::new((x0, y0), (x1, y1)).to_polygon())
+    };
+    // Only the first lies wholly past the edge of the square world.
+    let geoms = [
+        rect(10.0, 86.0, 40.0, 88.0),
+        Geometry::Polygon(Polygon::new(
+            LineString::from(vec![
+                (60.0, 80.0),
+                (100.0, 80.0),
+                (80.0, 88.0),
+                (60.0, 80.0),
+            ]),
+            vec![],
+        )),
+        rect(120.0, 80.0, 150.0, 90.0),
+        rect(170.0, 10.0, 190.0, 20.0),
+        rect(-190.0, -20.0, -170.0, -10.0),
+        rect(175.0, 30.0, 180.0, 40.0),
+        rect(-180.0, 30.0, -175.0, 40.0),
+        rect(340.0, 50.0, 350.0, 60.0),
+        rect(-180.0, -5.0, 180.0, 5.0),
+        rect(-10.0, 80.0, 10.0, 85.051_128_779_806_6),
+    ];
+    let mut reports = Vec::new();
+    for mercator in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        if mercator {
+            write_mercator_twin(&input, &geoms);
+        } else {
+            write_input(&input, &geoms, Default::default());
+        }
+        let report = tile(dir.path(), &input, (0, 4));
+        let losses: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d,
+                    Diagnostic::OutOfRange { .. } | Diagnostic::Unprojectable { .. }
+                )
+            })
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(losses.len(), 1, "mercator={mercator}: {losses:?}");
+        assert!(
+            losses[0].starts_with('1'),
+            "mercator={mercator}: {losses:?}"
+        );
+
+        let mut ids: Vec<i64> = Vec::new();
+        for ((z, ..), tile) in tiles_of(&dir.path().join("out.pmtiles")) {
+            if z == 4 {
+                ids.extend(tile_ids(&tile));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids, (1..10).collect::<Vec<i64>>(), "mercator={mercator}");
+        reports.push(tiles_of(&dir.path().join("out.pmtiles")));
+    }
+    assert!(reports[0] == reports[1], "the twins' tiles differ");
 }

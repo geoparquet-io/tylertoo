@@ -14,8 +14,8 @@
 //! chosen zoom is the finest whose standard 256 px tile pixel is no larger
 //! than `resolvable / 2` ("one zoom beyond what is strictly necessary",
 //! tippecanoe's own phrase), clamped to `[min_zoom, AUTO_MAX_ZOOM_CEILING]`.
-//! Distances are Web Mercator meters (EPSG:4326 latitude deltas are scaled by
-//! `1 / cos(latitude)`), the same space tile pixels are measured in.
+//! Distances are Web Mercator meters, the same space tile pixels are
+//! measured in.
 //!
 //! With neither signal (a single location, or only empty geometries) the
 //! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does.
@@ -65,7 +65,6 @@ use geoarrow_array::GeoArrowArrayAccessor;
 use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
 use crate::diagnostics::{CoveringWarning, Diagnostic, Diagnostics};
 use crate::input_set::{ConvertSource, ReadPlan};
-use crate::tile::MAX_LATITUDE;
 
 use super::convert::{prepare_staging, validate_options, ConvertError, ConvertOptions, LevelPlan};
 use super::filter::{parse_filter, BoundFilter};
@@ -320,25 +319,6 @@ pub(crate) fn percentile(values: &mut [f64], p: f64) -> f64 {
     *values.select_nth_unstable_by(idx, f64::total_cmp).1
 }
 
-/// Length in Web Mercator meters of a `(dx, dy)` delta in the file's native
-/// CRS units, taken at latitude `lat_deg` (ignored for EPSG:3857, whose
-/// units already are Web Mercator meters). For EPSG:4326 a degree of
-/// longitude is a fixed `circumference / 360` Mercator meters, while a degree
-/// of latitude stretches by `1 / cos(latitude)` — the local Mercator scale.
-pub(crate) fn mercator_delta_m(dx: f64, dy: f64, lat_deg: f64, crs: Crs) -> f64 {
-    match crs {
-        Crs::Epsg3857 => dx.hypot(dy),
-        Crs::Epsg4326 => {
-            let per_deg = WEBMERC_CIRCUMFERENCE_M / 360.0;
-            let cos = lat_deg
-                .clamp(-MAX_LATITUDE, MAX_LATITUDE)
-                .to_radians()
-                .cos();
-            (dx * per_deg).hypot(dy * per_deg / cos)
-        }
-    }
-}
-
 /// Spread `x`'s low 32 bits so each occupies every other bit of a `u64` —
 /// the bit-interleave building block of a 2D Morton (Z-order) code.
 pub(crate) fn spread_bits(x: u32) -> u64 {
@@ -351,18 +331,13 @@ pub(crate) fn spread_bits(x: u32) -> u64 {
     x
 }
 
-/// Morton (Z-order) code of `(cx, cy)`, quantized against `crs`'s fixed
-/// global coordinate range (not the data's), so the code is a pure function
-/// of one point.
-pub(crate) fn morton_key(cx: f64, cy: f64, crs: Crs) -> u64 {
-    let half = WEBMERC_CIRCUMFERENCE_M / 2.0;
-    let (lo_x, hi_x, lo_y, hi_y) = match crs {
-        Crs::Epsg4326 => (-180.0, 180.0, -90.0, 90.0),
-        Crs::Epsg3857 => (-half, half, -half, half),
-    };
-    let qx = (((cx - lo_x) / (hi_x - lo_x)).clamp(0.0, 1.0) * u32::MAX as f64) as u32;
-    let qy = (((cy - lo_y) / (hi_y - lo_y)).clamp(0.0, 1.0) * u32::MAX as f64) as u32;
-    spread_bits(qx) | (spread_bits(qy) << 1)
+/// Morton (Z-order) code of the Web Mercator point `(cx, cy)`, quantized
+/// against the world square (not the data's extent), so the code is a pure
+/// function of one point.
+pub(crate) fn morton_key(cx: f64, cy: f64) -> u64 {
+    let q =
+        |v: f64| ((v / WEBMERC_CIRCUMFERENCE_M + 0.5).clamp(0.0, 1.0) * f64::from(u32::MAX)) as u32;
+    spread_bits(q(cx)) | (spread_bits(q(cy)) << 1)
 }
 
 /// Core estimator (pure — no I/O), given sampled bbox diagonals and
@@ -521,11 +496,13 @@ impl BboxAcc {
     }
 }
 
-/// The bbox of each row in `rows` (batch-local indices), read through the
-/// typed GeoArrow scalar without converting it to a `geo::Geometry`. `None`
+/// The Web Mercator bbox of each row in `rows` (batch-local indices), read
+/// through the typed GeoArrow scalar without converting it to a `geo::Geometry`. `None`
 /// for a null, empty or non-finite geometry.
 pub(super) struct SampledBboxes<'r> {
     pub(super) rows: &'r [usize],
+    /// What the batch's geometry is stored in.
+    pub(super) crs: Crs,
     /// `--mask` (#826): a row that misses it reads `None`, as conversion
     /// drops it.
     pub(super) mask: Option<&'r super::mask::MaskIndex>,
@@ -554,12 +531,13 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
                     // skipped here too.
                     Some(m) => {
                         let (_, bbox) = super::convert::scan_feature_traits(&g)?;
-                        m.keep(&g, &bbox).map(|_| bbox)
+                        let bbox = self.crs.bbox_to_mercator(bbox);
+                        m.keep(&g, self.crs, &bbox).map(|_| bbox)
                     }
                     None => {
                         let mut acc = BboxAcc::new();
                         acc.add_geometry(&g);
-                        acc.finish()
+                        acc.finish().map(|b| self.crs.bbox_to_mercator(b))
                     }
                 }))
             })
@@ -762,11 +740,11 @@ fn estimate_under(
         .transpose()?;
     // `--mask` (#826) prunes as the conversion does, then tests each sample.
     let mask = mask
-        .map(|m| super::mask::load_for_input(m, crs, &crate::diagnostics::Diagnostics::silent()))
+        .map(|m| super::mask::load_projected(m, crs, &crate::diagnostics::Diagnostics::silent()))
         .transpose()?;
-    let bbox_query = bbox.map(|b| super::convert::BboxQuery::new(b, crs));
-    let mask_query = super::mask::mask_query(mask.as_ref(), crs);
-    let mask_index = mask.as_ref().map(|m| super::mask::MaskIndex::new(m, crs));
+    let bbox_query = bbox.map(super::convert::BboxQuery::new);
+    let mask_query = super::mask::mask_query(mask.as_ref());
+    let mask_index = mask.as_ref().map(super::mask::MaskIndex::new);
 
     // The conversion's footer-statistics pruning (#102 bbox, #315 filter).
     let selection = super::stream::select_row_groups_streaming(
@@ -775,7 +753,6 @@ fn estimate_under(
         mask_query.as_ref(),
         bound_filter.as_ref(),
         None,
-        crs,
     )?;
     let rows_read = source.selected_row_count(selection.as_ref())?.max(0) as u64;
     if rows_read == 0 {
@@ -850,7 +827,10 @@ fn estimate_under(
                 picks.retain(|&i| mask[i] == Some(true));
             }
             let bboxes = match covering {
-                Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?,
+                Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?
+                    .into_iter()
+                    .map(|b| b.map(|b| crs.bbox_to_mercator(b)))
+                    .collect(),
                 None => {
                     let garr = from_arrow_array(batch.column(sample_pos).as_ref(), &geom_field)
                         .map_err(|e| {
@@ -860,6 +840,7 @@ fn estimate_under(
                         garr.as_ref(),
                         SampledBboxes {
                             rows: &picks,
+                            crs,
                             mask: mask_index.as_ref(),
                         },
                     )?
@@ -870,10 +851,7 @@ fn estimate_under(
                     continue;
                 }
                 let (cx, cy) = ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5);
-                signals.push(
-                    mercator_delta_m(bb[2] - bb[0], bb[3] - bb[1], cy, crs),
-                    (cx, cy),
-                );
+                signals.push((bb[2] - bb[0]).hypot(bb[3] - bb[1]), (cx, cy));
             }
             Ok(ReadFlow::Continue)
         };
@@ -926,13 +904,10 @@ fn estimate_under(
         };
 
         let sampled_count = centers.len();
-        centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy, crs));
+        centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy));
         let gaps_m: Vec<f64> = centers
             .windows(2)
-            .map(|w| {
-                let mid_y = (w[0].1 + w[1].1) * 0.5;
-                mercator_delta_m(w[1].0 - w[0].0, w[1].1 - w[0].1, mid_y, crs)
-            })
+            .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
             .collect();
 
         let mut evidence = choose_auto_max_zoom(
@@ -2398,23 +2373,8 @@ mod tests {
 
     #[test]
     fn morton_key_is_translation_monotonic_in_each_axis() {
-        let crs = Crs::Epsg4326;
-        assert!(morton_key(-10.0, 0.0, crs) < morton_key(10.0, 0.0, crs));
-        assert!(morton_key(0.0, -10.0, crs) < morton_key(0.0, 10.0, crs));
-    }
-
-    #[test]
-    fn mercator_delta_is_latitude_aware() {
-        let per_deg = WEBMERC_CIRCUMFERENCE_M / 360.0;
-        // A degree of longitude is the same Mercator distance at any latitude.
-        assert!((mercator_delta_m(1.0, 0.0, 60.0, Crs::Epsg4326) - per_deg).abs() < 1e-6);
-        // A degree of latitude at 60 degrees stretches by 1/cos(60) = 2.
-        let m = mercator_delta_m(0.0, 1.0, 60.0, Crs::Epsg4326);
-        assert!((m - 2.0 * per_deg).abs() < 1e-6, "{m}");
-        // At the equator, 1:1.
-        assert!((mercator_delta_m(0.0, 1.0, 0.0, Crs::Epsg4326) - per_deg).abs() < 1e-6);
-        // EPSG:3857 units are already Mercator meters.
-        assert!((mercator_delta_m(3.0, 4.0, 70.0, Crs::Epsg3857) - 5.0).abs() < 1e-9);
+        assert!(morton_key(-10.0, 0.0) < morton_key(10.0, 0.0));
+        assert!(morton_key(0.0, -10.0) < morton_key(0.0, 10.0));
     }
 
     /// `resolvable = 2 * pixel(z)` chooses exactly `z`.

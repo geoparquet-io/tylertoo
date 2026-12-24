@@ -548,22 +548,6 @@ impl OverviewReader {
         )
     }
 
-    /// `(band, rows)` for each of `row_groups`, in the order given: the level
-    /// band each row group belongs to (§3.3) and its row count. The export's
-    /// size valve (#745) walks this alongside a read of the same row groups
-    /// to tell which band each row came from and where each row group starts.
-    pub(crate) fn row_group_bands(&self, row_groups: &[usize]) -> Vec<(u16, u64)> {
-        let ends: Vec<i64> = self.meta.levels.iter().map(|l| l.row_group_end).collect();
-        row_groups
-            .iter()
-            .map(|&rg| {
-                let band = ends.partition_point(|&end| end < rg as i64);
-                let rows = self.metadata.row_group(rg).num_rows().max(0) as u64;
-                (u16::try_from(band).unwrap_or(u16::MAX), rows)
-            })
-            .collect()
-    }
-
     /// `level_idx`'s own row-group band, `start..=end`.
     pub(crate) fn band(&self, level_idx: usize) -> Result<Vec<usize>, ReaderError> {
         let (start, end) = self.level_band(level_idx)?;

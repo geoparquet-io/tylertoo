@@ -48,13 +48,6 @@ fn mercator_y(lat: f64) -> f64 {
     lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() / PI
 }
 
-/// Mercator y as a fraction from the world's north edge (0) to its south
-/// edge (1).
-#[inline]
-pub fn mercator_y_fraction(lat: f64) -> f64 {
-    (1.0 - mercator_y(lat)) / 2.0
-}
-
 /// A lon/lat position in world units.
 #[inline]
 pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {
@@ -163,6 +156,11 @@ impl Grid {
         (index(c.x), index(-c.y))
     }
 
+    /// Half a cell, in world units: how far a snap moves a position at most.
+    pub fn half_cell(self) -> f64 {
+        0.5 / self.scale()
+    }
+
     /// The centre of a cell, in world units: exact.
     #[inline]
     pub fn centre(self, (x, y): (i64, i64)) -> Coord<f64> {
@@ -181,7 +179,7 @@ impl Grid {
 
     /// Append `g`, in world units, to `buf`. Any geometry that is already on
     /// cell centres comes back from [`Self::unpack`] bit for bit, except a
-    /// ring of one vertex, which comes back empty.
+    /// ring of one vertex, which comes back closed by itself.
     pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
         Packer {
             grid: self,
@@ -266,7 +264,7 @@ impl Packer<'_> {
         self.count(1 + p.interiors().len());
         for r in std::iter::once(p.exterior()).chain(p.interiors()) {
             // `geo` closes every ring, so the last vertex repeats the first.
-            let open = &r.0[..r.0.len().saturating_sub(1)];
+            let open = &r.0[..r.0.len() - usize::from(r.0.len() > 1)];
             self.count(open.len());
             self.coords(open);
         }
@@ -452,6 +450,20 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_ring_of_one_vertex_keeps_it() {
+        let grid = Grid::for_tiles(14, 4096);
+        let at = grid.snap(from_lnglat(1.0, 2.0));
+        let one = Polygon::new(LineString(vec![at]), vec![]);
+        assert_eq!(one.exterior().0.len(), 1);
+        let mut buf = Vec::new();
+        grid.pack(&mut buf, &one.into());
+        let Ok(Geometry::Polygon(back)) = grid.unpack(&buf) else {
+            panic!("no polygon");
+        };
+        assert_eq!(back.exterior().0, [at, at]);
+    }
+
     fn round_trip(grid: Grid, g: &Geometry<f64>) -> Geometry<f64> {
         let mut buf = Vec::new();
         grid.pack(&mut buf, g);
@@ -484,7 +496,7 @@ mod tests {
 
     fn leaf() -> impl Strategy<Value = Geometry<f64>> {
         let coords = |n| prop::collection::vec(position(), n);
-        // Closed by `geo`, so no ring has the one vertex that is not kept.
+        // Closed by `geo`, so no ring has one vertex, which comes back twice.
         let ring = || coords(0..6).prop_filter("one vertex", |c| c.len() != 1);
         let poly = move || {
             (ring(), prop::collection::vec(ring(), 0..3)).prop_map(|(e, i)| {

@@ -17,6 +17,12 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
+/// Test-support: a member as the stores hold it.
+#[cfg(test)]
+pub(super) fn packed(m: Member) -> PackedMember {
+    m.with_geom(MemberGeom::pack(plane::lonlat::plane().grid, &m.geom))
+}
+
 #[cfg(test)]
 pub(super) fn encode_level_tiles(
     features: &[Feature],
@@ -24,7 +30,6 @@ pub(super) fn encode_level_tiles(
     opts: &ExportOptions,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, features.len() as u64)]);
     for (fi, f) in features.iter().enumerate() {
         let seq = fi as u64;
         let id = match &opts.feature_id {
@@ -43,10 +48,9 @@ pub(super) fn encode_level_tiles(
                 .map(|(n, v)| (Arc::from(n.as_str()), v.clone()))
                 .collect(),
         );
-        // #745: the slice stands in for one row group of one band.
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let placed = plane::lonlat::placed(&f.geom);
         for (key, geom) in feature_tile_members(
-            &f.geom,
+            &placed,
             zoom,
             opts,
             0,
@@ -57,11 +61,11 @@ pub(super) fn encode_level_tiles(
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: GapBox::of(&placed),
+                layer: 0,
             });
         }
     }
@@ -102,19 +106,18 @@ pub(super) fn find_property_value<'a>(
     props.iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
-/// Test-support: read every feature (geometry + carried properties) of a level
-/// band into memory.
+/// Test-support: read every feature (geometry in lon/lat + carried
+/// properties) of a level band into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
     reader: &OverviewReader,
     level_idx: usize,
-    crs: Crs,
 ) -> Result<Vec<Feature>, ExportError> {
     let batch_reader = reader.read_level(level_idx, None)?;
     let mut out = Vec::new();
     for batch in batch_reader {
         let batch = batch.map_err(|e| read_error(e.into()))?;
-        decode_batch(&batch, geometry_name(reader), crs, &mut out)?;
+        decode_batch(&batch, geometry_name(reader), &mut out)?;
     }
     Ok(out)
 }
@@ -126,7 +129,6 @@ pub(super) fn read_level_features(
 pub(super) fn decode_batch(
     batch: &RecordBatch,
     geometry: Option<&str>,
-    crs: Crs,
     out: &mut Vec<Feature>,
 ) -> Result<(), ExportError> {
     let schema = batch.schema();
@@ -153,10 +155,7 @@ pub(super) fn decode_batch(
     }
 
     for row in 0..batch.num_rows() {
-        let mut geom = geoms[row].clone();
-        if matches!(crs, Crs::Epsg3857) {
-            geom = reproject_3857_to_4326(&geom);
-        }
+        let geom = geoms[row].clone();
         let mut props = Vec::with_capacity(extracted.len());
         for (name, col) in &extracted {
             if let Some(v) = &col[row] {
@@ -690,7 +689,7 @@ pub(super) fn skipped_property_columns(
 
 /// The overview's `input_row` column (#768): the convert's own, by its
 /// marker and type. A user column of that name is a property.
-fn input_row_column(schema: &Schema) -> Option<usize> {
+pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
     (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
@@ -915,7 +914,14 @@ impl BatchAttributes<'_> {
     /// written before the `input_row` column, its overview row `seq`'s
     /// (the same, unsharded, for points no convert thinned).
     pub(super) fn rank(&self, row: usize, seq: u64) -> u64 {
-        point_rank(self.input_rows.as_ref().map_or(seq, |r| r.value(row)))
+        point_rank(self.input_row(row, seq))
+    }
+
+    /// Row `row`'s input row, or its overview row `seq` in an overview
+    /// without the column: the order of a tile's members, and the row its
+    /// losses are counted under.
+    pub(super) fn input_row(&self, row: usize, seq: u64) -> u64 {
+        self.input_rows.as_ref().map_or(seq, |r| r.value(row))
     }
 
     /// Row `row`'s `--feature-id`, if one is set.
@@ -1624,15 +1630,6 @@ pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
         - std::f64::consts::FRAC_PI_2)
         .to_degrees();
     (lng, lat)
-}
-
-/// Reproject a geometry from EPSG:3857 (meters) to EPSG:4326 (lon/lat degrees)
-/// so the geographic tile grid math applies.
-pub(super) fn reproject_3857_to_4326(g: &Geometry<f64>) -> Geometry<f64> {
-    g.map_coords(|c| {
-        let (lng, lat) = webmerc_to_lnglat(c.x, c.y);
-        geo::coord! { x: lng, y: lat }
-    })
 }
 
 #[cfg(test)]

@@ -23,21 +23,19 @@
 //! level GSD:
 //!
 //! ```text
-//! tolerance_world = to_world_units(factor * gsd_meters)
+//! tolerance = factor * gsd_meters
 //! ```
 //!
-//! - `gsd_meters` is the level's GSD in meters (spec §5.2 GSD table; always
-//!   meters regardless of file CRS).
+//! - `gsd_meters` is the level's GSD in Web Mercator meters (spec §5.2 GSD
+//!   table), the units of the geometry.
 //! - `factor` is a multiplier (default [`DEFAULT_SIMPLIFY_FACTOR`] = `1.0`):
 //!   one GSD is the smallest ground distance independently meaningful at a
 //!   level, so sub-GSD vertex wobble is exactly the detail an overview should
 //!   shed. `factor = 1.0` matches that "collapse anything finer than one
 //!   ground sample" intent; callers may set it lower to preserve more detail
 //!   or higher to thin harder.
-//! - CRS conversion (spec Q3, §7.1): for **EPSG:3857** world units are meters
-//!   so the tolerance is used verbatim; for **EPSG:4326** coordinates are
-//!   degrees, so meters are divided by [`METERS_PER_DEGREE`] (`111_320`, the
-//!   equatorial degree length).
+//! - Convert decodes every input to Web Mercator meters (#870), so the
+//!   tolerance is in the geometry's units as it stands.
 //!
 //! # Visibility gate
 //!
@@ -64,7 +62,6 @@ use geo::{
 
 use super::junction::JunctionNodes;
 use super::level::{zoom_for_gsd, WEBMERC_CIRCUMFERENCE_M};
-pub use super::level::{Crs, METERS_PER_DEGREE};
 use crate::mvt::{DEFAULT_EXTENT, MIN_SURVIVING_SQUARE_SIDE};
 
 /// Default simplification factor: `tolerance = factor * gsd`.
@@ -217,26 +214,25 @@ pub enum Simplified {
     Dropped,
 }
 
-/// The world-space RDP tolerance for a level, in the geometry's coordinate
-/// units.
+/// The world-space RDP tolerance for a level, in Web Mercator meters.
 ///
 /// Returns `0.0` for the canonical/identity case (`gsd_meters <= 0` or
 /// `factor <= 0`), which callers and [`simplify_for_level`] treat as "no
 /// simplification".
-pub fn world_tolerance(gsd_meters: f64, crs: Crs, opts: &SimplifyOptions) -> f64 {
-    level_tolerance(gsd_meters, crs, opts.factor)
+pub fn world_tolerance(gsd_meters: f64, opts: &SimplifyOptions) -> f64 {
+    level_tolerance(gsd_meters, opts.factor)
 }
 
-/// `factor × gsd`, in the geometry's coordinate units: the one tolerance
+/// `factor × gsd`, in the unit `gsd_meters` is in: the one tolerance
 /// formula behind [`world_tolerance`] and [`placeholder_side`] (#407).
 ///
 /// `0.0` when `factor × gsd_meters <= 0` (the canonical/identity case).
-pub(crate) fn level_tolerance(gsd_meters: f64, crs: Crs, factor: f64) -> f64 {
-    let meters = factor * gsd_meters;
-    if meters <= 0.0 {
+pub(crate) fn level_tolerance(gsd_meters: f64, factor: f64) -> f64 {
+    let tolerance = factor * gsd_meters;
+    if tolerance <= 0.0 {
         return 0.0;
     }
-    crs.meters_to_units(meters)
+    tolerance
 }
 
 /// The Web Mercator zoom the exporter renders a level at: the level's
@@ -285,12 +281,12 @@ pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// `tiny_polygon_size` in tile units (clip.cpp, `reduce_tiny_poly`); ours is
 /// a fixed one GSD with this one-unit floor. Both ignore the simplification
 /// setting.
-pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>, crs: Crs) -> f64 {
-    let gsd = level_tolerance(gsd_meters, crs, 1.0);
+pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>) -> f64 {
+    let gsd = level_tolerance(gsd_meters, 1.0);
     if gsd <= 0.0 {
         return 0.0;
     }
-    let floor = crs.meters_to_units(MIN_SURVIVING_SQUARE_SIDE * tile_unit_meters(gsd_meters, zoom));
+    let floor = MIN_SURVIVING_SQUARE_SIDE * tile_unit_meters(gsd_meters, zoom);
     gsd.max(floor)
 }
 
@@ -316,22 +312,10 @@ pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>, crs: Crs) -> f
 pub fn simplify_for_level(
     geom: &Geometry<f64>,
     gsd_meters: f64,
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_for_level_checked(
-        geom,
-        gsd_meters,
-        None,
-        crs,
-        opts,
-        diagnostics,
-        geom,
-        None,
-        None,
-    )
-    .0
+    simplify_for_level_checked(geom, gsd_meters, None, opts, diagnostics, geom, None, None).0
 }
 
 /// Like [`simplify_for_level`], but also reports whether the returned
@@ -361,18 +345,17 @@ pub(super) fn simplify_for_level_checked(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
     source: &Geometry<f64>,
     mut part_sources: Option<&mut Vec<usize>>,
     pins: Option<&JunctionNodes>,
 ) -> (Simplified, bool) {
-    let tol = world_tolerance(gsd_meters, crs, opts);
+    let tol = world_tolerance(gsd_meters, opts);
     // The placeholder side only matters to the square disposition; skip the
     // zoom arithmetic otherwise.
     let side = if opts.collapse.is_square() {
-        placeholder_side(gsd_meters, zoom, crs)
+        placeholder_side(gsd_meters, zoom)
     } else {
         tol
     };
@@ -694,26 +677,20 @@ fn polygonal_representative_point(geom: &Geometry<f64>) -> Option<Simplified> {
 pub fn simplify_step(
     geom: &Geometry<f64>,
     gsd_meters: f64,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_step_at(geom, gsd_meters, None, crs, opts, repr, diagnostics, None)
+    simplify_step_at(geom, gsd_meters, None, opts, repr, diagnostics, None)
 }
 
 /// [`simplify_step`] for a level whose recorded zoom is known: the engines'
 /// entry point, so the placeholder square is floored at the tile unit of
 /// the zoom the level is exported at (#407).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#802: the junction pins ride with the level parameters"
-)]
 pub(crate) fn simplify_step_at(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -723,7 +700,6 @@ pub(crate) fn simplify_step_at(
         geom,
         gsd_meters,
         zoom,
-        crs,
         opts,
         repr,
         diagnostics,
@@ -752,7 +728,6 @@ pub(super) fn simplify_step_checked(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
     opts: &SimplifyOptions,
     repr: Representation,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -765,7 +740,6 @@ pub(super) fn simplify_step_checked(
             geom,
             gsd_meters,
             zoom,
-            crs,
             opts,
             diagnostics,
             source,
@@ -780,7 +754,6 @@ pub(super) fn simplify_step_checked(
                 geom,
                 gsd_meters,
                 zoom,
-                crs,
                 opts,
                 diagnostics,
                 source,
@@ -800,7 +773,6 @@ pub(super) fn simplify_step_checked(
                 geom,
                 gsd_meters,
                 zoom,
-                crs,
                 &opts,
                 diagnostics,
                 source,
@@ -819,7 +791,7 @@ pub(super) fn simplify_step_checked(
 /// `steps_fine_to_coarse` lists every non-canonical level from the finest
 /// (first) down to the target level (last), each with its GSD and
 /// representation ([`CascadeStep`]). The fold is a pure function of
-/// `(geom, chain, crs, opts)` — independent of engine, batch boundaries, and
+/// `(geom, chain, opts)` — independent of engine, batch boundaries, and
 /// neighboring features — so every conversion path (in-memory, serial
 /// streaming, pipelined) computes identical results for identical inputs.
 ///
@@ -857,18 +829,16 @@ pub(super) fn simplify_step_checked(
 pub fn simplify_cascade(
     geom: &Geometry<f64>,
     steps_fine_to_coarse: &[CascadeStep],
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Simplified {
-    simplify_cascade_pinned(geom, steps_fine_to_coarse, crs, opts, diagnostics, None)
+    simplify_cascade_pinned(geom, steps_fine_to_coarse, opts, diagnostics, None)
 }
 
 /// [`simplify_cascade`] that keeps the dataset's junction pins (#802).
 pub(crate) fn simplify_cascade_pinned(
     geom: &Geometry<f64>,
     steps_fine_to_coarse: &[CascadeStep],
-    crs: Crs,
     opts: &SimplifyOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
     pins: Option<&JunctionNodes>,
@@ -880,7 +850,7 @@ pub(crate) fn simplify_cascade_pinned(
     let mut fold = CascadeFold::new(pins);
     let mut last = FoldStep::Dropped;
     for step in steps_fine_to_coarse {
-        last = fold.step(&canonical, step, crs, opts, diagnostics);
+        last = fold.step(&canonical, step, opts, diagnostics);
     }
     // Release every other handle first, so the common case (the result is a
     // fresh step output, uniquely owned) unwraps without a copy.
@@ -955,7 +925,6 @@ impl<'p> CascadeFold<'p> {
         &mut self,
         canonical: &Arc<Geometry<f64>>,
         step: &CascadeStep,
-        crs: Crs,
         opts: &SimplifyOptions,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> FoldStep {
@@ -979,7 +948,6 @@ impl<'p> CascadeFold<'p> {
             base.as_ref(),
             step.gsd_meters,
             step.zoom,
-            crs,
             opts,
             step.repr,
             diagnostics,
@@ -1897,7 +1865,6 @@ pub(super) fn carrier_square(
     geom: &Geometry<f64>,
     gsd_meters: f64,
     zoom: Option<u8>,
-    crs: Crs,
 ) -> Option<Geometry<f64>> {
     let anchor = match geom {
         Geometry::Polygon(p) => polygon_anchor(p),
@@ -1910,7 +1877,7 @@ pub(super) fn carrier_square(
     }?;
     Some(Geometry::Polygon(placeholder_square(
         anchor,
-        placeholder_side(gsd_meters, zoom, crs),
+        placeholder_side(gsd_meters, zoom),
     )))
 }
 
@@ -2038,29 +2005,15 @@ mod tests {
         )
     }
 
-    // ---- tolerance / CRS conversion ---------------------------------------
-
-    #[test]
-    fn test_tolerance_crs_conversion() {
-        let opts = SimplifyOptions::default();
-        // 3857: meters verbatim.
-        assert_eq!(world_tolerance(1000.0, Crs::Epsg3857, &opts), 1000.0);
-        // 4326: meters / 111320.
-        let deg = world_tolerance(1000.0, Crs::Epsg4326, &opts);
-        assert!((deg - 1000.0 / METERS_PER_DEGREE).abs() < 1e-12);
-        // The two differ by the degree factor.
-        assert!(deg < 1.0 && deg > 0.0);
-    }
-
     #[test]
     fn test_tolerance_zero_is_canonical() {
         let opts = SimplifyOptions::default();
-        assert_eq!(world_tolerance(0.0, Crs::Epsg3857, &opts), 0.0);
+        assert_eq!(world_tolerance(0.0, &opts), 0.0);
         let zero_factor = SimplifyOptions {
             factor: 0.0,
             ..opts
         };
-        assert_eq!(world_tolerance(500.0, Crs::Epsg3857, &zero_factor), 0.0);
+        assert_eq!(world_tolerance(500.0, &zero_factor), 0.0);
     }
 
     // ---- #407: placeholder side floored at one tile unit -------------------
@@ -2102,7 +2055,6 @@ mod tests {
                 &poly,
                 1000.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Geometry,
                 &crate::diagnostics::Diagnostics::default(),
@@ -2127,13 +2079,12 @@ mod tests {
         // The same GSD recorded at z2 (a `--gsd-base` near 10,000): one unit
         // there is ~2,446 m, wider than the GSD, so that is the side.
         let poly = Geometry::Polygon(square(0.0, 0.0, 25.0));
-        let side = placeholder_side(1000.0, Some(2), Crs::Epsg3857);
+        let side = placeholder_side(1000.0, Some(2));
         assert!((side - WEBMERC_CIRCUMFERENCE_M / 4.0 / 4096.0).abs() < 1e-9);
         if let Simplified::Keep(g) = simplify_step_at(
             &poly,
             1000.0,
             Some(2),
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -2156,7 +2107,6 @@ mod tests {
                 line_len(&simplify_for_level(
                     &line,
                     *g,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 ))
@@ -2176,51 +2126,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_4326_and_3857_scale_comparably() {
-        // Same geometric shape expressed at equator: a 3857 line in meters and
-        // a 4326 line in the equivalent degrees should simplify to the same
-        // vertex count for the same GSD, because tolerance is CRS-converted.
-        let n = 120;
-        let wobble_m = 40.0;
-        let line_m = Geometry::LineString(LineString::new(
-            (0..n)
-                .map(|i| Coord {
-                    x: i as f64 * 200.0,
-                    y: (i as f64 * 0.6).sin() * wobble_m,
-                })
-                .collect(),
-        ));
-        let line_deg = Geometry::LineString(LineString::new(
-            (0..n)
-                .map(|i| Coord {
-                    x: i as f64 * 200.0 / METERS_PER_DEGREE,
-                    y: (i as f64 * 0.6).sin() * wobble_m / METERS_PER_DEGREE,
-                })
-                .collect(),
-        ));
-        let opts = SimplifyOptions::default();
-        let gsd = 100.0;
-        let c_m = line_len(&simplify_for_level(
-            &line_m,
-            gsd,
-            Crs::Epsg3857,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-        let c_deg = line_len(&simplify_for_level(
-            &line_deg,
-            gsd,
-            Crs::Epsg4326,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-        assert_eq!(
-            c_m, c_deg,
-            "CRS-converted tolerance should simplify identical shapes equally: {c_m} vs {c_deg}"
-        );
-    }
-
     // ---- points pass through ----------------------------------------------
 
     #[test]
@@ -2231,7 +2136,6 @@ mod tests {
             simplify_for_level(
                 &p,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2245,7 +2149,6 @@ mod tests {
             simplify_for_level(
                 &mp,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2263,7 +2166,6 @@ mod tests {
         match simplify_for_level(
             &line,
             0.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2274,7 +2176,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             0.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2297,7 +2198,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 1000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2308,7 +2208,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2324,7 +2223,6 @@ mod tests {
             simplify_for_level(
                 &degen,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2339,7 +2237,6 @@ mod tests {
             simplify_for_level(
                 &dup,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2355,7 +2252,6 @@ mod tests {
             simplify_for_level(
                 &empty,
                 1.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2382,7 +2278,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             500.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2429,7 +2324,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2452,7 +2346,6 @@ mod tests {
             simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &drop_opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2467,7 +2360,6 @@ mod tests {
         match simplify_for_level(
             &poly,
             5000.0,
-            Crs::Epsg3857,
             &collapse_opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2496,7 +2388,6 @@ mod tests {
             simplify_for_level(
                 &Geometry::Polygon(sliver),
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2557,7 +2448,6 @@ mod tests {
         match simplify_for_level(
             &Geometry::Polygon(poly),
             4.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2594,13 +2484,7 @@ mod tests {
         let opts = SimplifyOptions::default();
         let fallbacks_before =
             diagnostics.count(&crate::diagnostics::Diagnostic::FullResolutionFallback { count: 0 });
-        match simplify_for_level(
-            &Geometry::Polygon(poly),
-            4.0,
-            Crs::Epsg3857,
-            &opts,
-            &diagnostics,
-        ) {
+        match simplify_for_level(&Geometry::Polygon(poly), 4.0, &opts, &diagnostics) {
             Simplified::Keep(g) => {
                 assert!(g.is_valid(), "repaired output must be valid, got {g:?}");
                 let out_len: usize = match &g {
@@ -2642,7 +2526,6 @@ mod tests {
             simplify_cascade(
                 &g,
                 &[],
-                Crs::Epsg3857,
                 &SimplifyOptions::default(),
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2658,14 +2541,12 @@ mod tests {
             simplify_cascade(
                 &g,
                 &geom_steps(&[100.0]),
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
             simplify_for_level(
                 &g,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2683,7 +2564,6 @@ mod tests {
         match simplify_cascade(
             &g,
             &geom_steps(&[25.0, 50.0, 100.0]),
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -2713,7 +2593,6 @@ mod tests {
             simplify_cascade(
                 &tiny,
                 &geom_steps(&[1000.0, 5000.0]),
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2733,7 +2612,6 @@ mod tests {
         match simplify_step(
             &poly,
             100.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -2749,7 +2627,6 @@ mod tests {
             simplify_step(
                 &poly,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Geometry,
                 &crate::diagnostics::Diagnostics::default()
@@ -2757,7 +2634,6 @@ mod tests {
             simplify_for_level(
                 &poly,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2774,7 +2650,6 @@ mod tests {
         match simplify_step(
             &mp,
             100.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -2798,7 +2673,6 @@ mod tests {
             simplify_for_level(
                 &tiny,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2808,7 +2682,6 @@ mod tests {
             simplify_step(
                 &tiny,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2827,7 +2700,6 @@ mod tests {
             simplify_step(
                 &line,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2835,7 +2707,6 @@ mod tests {
             simplify_for_level(
                 &line,
                 100.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -2846,7 +2717,6 @@ mod tests {
             simplify_step(
                 &p,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 Representation::Point,
                 &crate::diagnostics::Diagnostics::default()
@@ -2871,14 +2741,12 @@ mod tests {
         let at_boundary = simplify_cascade(
             &poly,
             &steps[..3],
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
         let at_coarser = simplify_cascade(
             &poly,
             &steps,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
@@ -2908,7 +2776,6 @@ mod tests {
             simplify_cascade(
                 &poly,
                 &steps[..1],
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -2919,7 +2786,6 @@ mod tests {
             match simplify_cascade(
                 &poly,
                 chain,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -2951,7 +2817,6 @@ mod tests {
                 simplify_cascade(
                     &poly,
                     &steps[..1],
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default()
                 ),
@@ -2961,7 +2826,6 @@ mod tests {
             match simplify_cascade(
                 &poly,
                 &steps,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -2999,7 +2863,6 @@ mod tests {
             match simplify_for_level(
                 &poly,
                 tol,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -3034,14 +2897,12 @@ mod tests {
             let a = simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             );
             let b = simplify_for_level(
                 &poly,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             );
@@ -3071,7 +2932,6 @@ mod tests {
             if let Simplified::Keep(Geometry::Polygon(sq)) = simplify_for_level(
                 &Geometry::Polygon(poly),
                 tol,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
             ) {
@@ -3098,14 +2958,12 @@ mod tests {
             simplify_for_level(
                 &big,
                 1000.0,
-                Crs::Epsg3857,
                 &square_opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
             simplify_for_level(
                 &big,
                 1000.0,
-                Crs::Epsg3857,
                 &drop_opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -3127,13 +2985,7 @@ mod tests {
             .map(|i| square(i as f64 * 40_000.0, i as f64 * 23_000.0, 2000.0))
             .collect();
         let mp = Geometry::MultiPolygon(MultiPolygon::new(parts));
-        match simplify_for_level(
-            &mp,
-            tol,
-            Crs::Epsg3857,
-            &opts,
-            &crate::diagnostics::Diagnostics::default(),
-        ) {
+        match simplify_for_level(&mp, tol, &opts, &crate::diagnostics::Diagnostics::default()) {
             Simplified::Keep(Geometry::MultiPolygon(out)) => {
                 assert!(out.0.len() > 1, "several parts should dither through");
                 assert!(out.0.len() < 40, "some parts should dither out");
@@ -3158,7 +3010,6 @@ mod tests {
         let direct = simplify_step(
             &poly,
             5000.0,
-            Crs::Epsg3857,
             &opts,
             Representation::Square,
             &crate::diagnostics::Diagnostics::default(),
@@ -3169,7 +3020,6 @@ mod tests {
             simplify_cascade(
                 &poly,
                 &steps,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             )
@@ -3180,7 +3030,6 @@ mod tests {
         let coarser = simplify_cascade(
             &poly,
             &chain,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         );
@@ -3201,7 +3050,6 @@ mod tests {
         match simplify_for_level(
             &mp,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -3224,7 +3072,6 @@ mod tests {
             simplify_for_level(
                 &mp,
                 5000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -3241,7 +3088,6 @@ mod tests {
         match simplify_for_level(
             &mls,
             1000.0,
-            Crs::Epsg3857,
             &opts,
             &crate::diagnostics::Diagnostics::default(),
         ) {
@@ -3263,7 +3109,6 @@ mod tests {
             simplify_for_level(
                 &mls,
                 1000.0,
-                Crs::Epsg3857,
                 &opts,
                 &crate::diagnostics::Diagnostics::default()
             ),
@@ -3397,7 +3242,6 @@ mod tests {
             &poly,
             10.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3422,7 +3266,6 @@ mod tests {
             &line,
             500.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3444,7 +3287,6 @@ mod tests {
             &line,
             0.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Geometry,
             &crate::diagnostics::Diagnostics::default(),
@@ -3469,7 +3311,6 @@ mod tests {
             &poly,
             100.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -3488,7 +3329,6 @@ mod tests {
             &point_geom,
             200.0,
             None,
-            Crs::Epsg3857,
             &opts,
             Representation::Point,
             &crate::diagnostics::Diagnostics::default(),
@@ -3966,14 +3806,12 @@ mod rdp_tests {
                 let l = simplify_for_level(
                     &line,
                     gsd,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 );
                 let p = simplify_for_level(
                     &poly,
                     gsd,
-                    Crs::Epsg3857,
                     &opts,
                     &crate::diagnostics::Diagnostics::default(),
                 );
@@ -4029,17 +3867,12 @@ mod source_area_regression {
                 part_sources: vec![1, 1],
             };
             for side in [8.0, 16.0] {
-                let actual = match fold.step(
-                    &source,
-                    &CascadeStep::geom(side),
-                    Crs::Epsg3857,
-                    &opts,
-                    &diagnostics,
-                ) {
+                let actual = match fold.step(&source, &CascadeStep::geom(side), &opts, &diagnostics)
+                {
                     FoldStep::Keep { geom, .. } => Simplified::Keep((*geom).clone()),
                     FoldStep::Dropped => Simplified::Dropped,
                 };
-                let direct = simplify_for_level(&source, side, Crs::Epsg3857, &opts, &diagnostics);
+                let direct = simplify_for_level(&source, side, &opts, &diagnostics);
                 kept += usize::from(matches!(direct, Simplified::Keep(_)));
                 assert_eq!(actual, direct, "anchor {anchor:?}, side {side}");
             }
@@ -4056,7 +3889,7 @@ mod source_area_regression {
             placeholder_square(Point::new(100.0, 0.0), 20.0),
         ]));
         let source = Geometry::MultiPolygon(MultiPolygon::new(Vec::new()));
-        let expected = simplify_for_level(&working, 1.0, Crs::Epsg3857, &opts, &diagnostics);
+        let expected = simplify_for_level(&working, 1.0, &opts, &diagnostics);
         for (mut indices, expected_indices) in [
             (vec![], vec![0, 1]),
             (vec![1], vec![0, 1]),
@@ -4066,7 +3899,6 @@ mod source_area_regression {
                 &working,
                 1.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
                 &source,
@@ -4095,7 +3927,7 @@ mod source_area_regression {
         };
         let diagnostics = crate::diagnostics::Diagnostics::default();
         let profiler = dhat::Profiler::builder().testing().build();
-        let result = simplify_for_level(&source, 1.0, Crs::Epsg3857, &opts, &diagnostics);
+        let result = simplify_for_level(&source, 1.0, &opts, &diagnostics);
         let bytes = dhat::HeapStats::get().total_bytes;
         drop(profiler);
         assert_eq!(result, Simplified::Dropped);
@@ -4123,55 +3955,35 @@ mod source_area_regression {
                 placeholder_square(Point::new(i as f64 * 100.0, 0.0), 0.1),
                 placeholder_square(Point::new(i as f64 * 100.0, 20.0), 2.0),
             ]));
-            let Simplified::Keep(working) =
-                simplify_cascade(&source, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+            let Simplified::Keep(working) = simplify_cascade(&source, &[fine], &opts, &diagnostics)
             else {
                 panic!("large part must survive")
             };
             // A live point band keeps the point of the surviving part.
-            let direct = simplify_cascade(
-                &working,
-                &[point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
-            let cascaded = simplify_cascade(
-                &source,
-                &[fine, point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
+            let direct = simplify_cascade(&working, &[point, coarse], &opts, &diagnostics);
+            let cascaded = simplify_cascade(&source, &[fine, point, coarse], &opts, &diagnostics);
             assert_eq!(cascaded, direct);
 
             // After the entire working geometry dies, the point band revives
             // from canonical, including the part lost at the fine step.
             let canonical = Arc::new(source.clone());
             let mut fold = CascadeFold::new(None);
-            fold.step(&canonical, &fine, Crs::Epsg3857, &opts, &diagnostics);
+            fold.step(&canonical, &fine, &opts, &diagnostics);
             assert_eq!(fold.part_sources, vec![1]);
             assert!(matches!(
-                fold.step(&canonical, &drop_all, Crs::Epsg3857, &opts, &diagnostics),
+                fold.step(&canonical, &drop_all, &opts, &diagnostics),
                 FoldStep::Dropped
             ));
-            fold.step(&canonical, &point, Crs::Epsg3857, &opts, &diagnostics);
+            fold.step(&canonical, &point, &opts, &diagnostics);
             assert_eq!(
                 fold.part_sources,
                 vec![0, 1],
                 "revival resets canonical provenance"
             );
-            let direct = simplify_cascade(
-                &source,
-                &[point, coarse],
-                Crs::Epsg3857,
-                &opts,
-                &diagnostics,
-            );
+            let direct = simplify_cascade(&source, &[point, coarse], &opts, &diagnostics);
             let cascaded = simplify_cascade(
                 &source,
                 &[fine, drop_all, point, coarse],
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
             );
@@ -4199,7 +4011,7 @@ mod source_area_regression {
                     placeholder_square(Point::new(i as f64 * 100.0, 20.0), 2.0),
                 ]));
                 let Simplified::Keep(Geometry::MultiPolygon(out)) =
-                    simplify_cascade(&source, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+                    simplify_cascade(&source, &[fine], &opts, &diagnostics)
                 else {
                     panic!("large part must survive");
                 };
@@ -4207,10 +4019,8 @@ mod source_area_regression {
                     continue;
                 }
                 checked += 1;
-                let direct =
-                    simplify_cascade(&source, &[coarse], Crs::Epsg3857, &opts, &diagnostics);
-                let cascaded =
-                    simplify_cascade(&source, &[fine, coarse], Crs::Epsg3857, &opts, &diagnostics);
+                let direct = simplify_cascade(&source, &[coarse], &opts, &diagnostics);
+                let cascaded = simplify_cascade(&source, &[fine, coarse], &opts, &diagnostics);
                 assert_eq!(cascaded, direct, "{repr:?}, source {source:?}");
             }
             assert!(
@@ -4251,15 +4061,13 @@ mod source_area_regression {
             for i in 0..2000 {
                 let anchor = Point::new(i as f64 * 10.0, 0.0);
                 let geom = Geometry::Polygon(placeholder_square(anchor, 1.0));
-                let Simplified::Keep(_) =
-                    simplify_cascade(&geom, &[fine], Crs::Epsg3857, &opts, &diagnostics)
+                let Simplified::Keep(_) = simplify_cascade(&geom, &[fine], &opts, &diagnostics)
                 else {
                     continue;
                 };
                 checked += 1;
-                let cascaded =
-                    simplify_cascade(&geom, &[fine, coarse], Crs::Epsg3857, &opts, &diagnostics);
-                let direct = simplify_cascade(&geom, &[coarse], Crs::Epsg3857, &opts, &diagnostics);
+                let cascaded = simplify_cascade(&geom, &[fine, coarse], &opts, &diagnostics);
+                let direct = simplify_cascade(&geom, &[coarse], &opts, &diagnostics);
                 assert_eq!(
                     cascaded, direct,
                     "{repr:?}: cascade must dither on the original area, anchor {anchor:?}"
@@ -4292,14 +4100,13 @@ mod source_area_regression {
                 &working,
                 8.0,
                 None,
-                Crs::Epsg3857,
                 &opts,
                 &diagnostics,
                 &source,
                 None,
                 None,
             );
-            let direct = simplify_for_level(&source, 8.0, Crs::Epsg3857, &opts, &diagnostics);
+            let direct = simplify_for_level(&source, 8.0, &opts, &diagnostics);
             kept += usize::from(matches!(direct, Simplified::Keep(_)));
             assert_eq!(cascaded, direct, "anchor {anchor:?}");
         }

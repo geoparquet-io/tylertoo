@@ -10,7 +10,7 @@ which otherwise gets a random temp path.
 $ tylertoo overture-names.parquet names.pmtiles --max-zoom 6 --keep-overview names-ov.parquet
   intermediate overview: names-ov.parquet ([..], retained)
 ✓ Converted overture-names.parquet → names.pmtiles
-  8 tiles across z0..z6 in [..]s
+  7 tiles across z0..z6 in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -21,14 +21,14 @@ The same conversion in two steps: build the overview file, check it, export it.
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
 ✓ Overview overture-names.parquet → ov.parquet  (Duplicating mode)
-  20 input features → 41 rows across 7 levels in [..]s
+  20 input features → 43 rows across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           1  [..]
-    1      19567.88           2           2  [..]
+    1      19567.88           1           1  [..]
     2       9783.94           3           3  [..]
-    3       4891.97           3           3  [..]
+    3       4891.97           4           4  [..]
     4       2445.98           5           5  [..]
-    5       1222.99           7           7  [..]
+    5       1222.99           9           9  [..]
     6        611.50          20          20  [..]
 
 ```
@@ -58,14 +58,14 @@ $ tylertoo export-pmtiles ov.parquet out.pmtiles
 Exporting ov.parquet → out.pmtiles
   mode=duplicating zooms z0..z6
   z0  (level 0):       1 tiles,         1 features
-  z1  (level 1):       1 tiles,         2 features
+  z1  (level 1):       1 tiles,         1 features
   z2  (level 2):       1 tiles,         3 features
-  z3  (level 3):       2 tiles,         4 features
+  z3  (level 3):       1 tiles,         4 features
   z4  (level 4):       1 tiles,         5 features
-  z5  (level 5):       1 tiles,         7 features
+  z5  (level 5):       1 tiles,         9 features
   z6  (level 6):       1 tiles,        20 features
 
-✓ 8 tiles, 42 features, 0 oversized tiles in [..]s
+✓ 7 tiles, 43 features, 0 oversized tiles in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -74,23 +74,22 @@ Exporting ov.parquet → out.pmtiles
 $ tylertoo stats out.pmtiles
 z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
-1      1    187   187  187  187  187
-2      1    213   213  213  213  213
-3      2    368   184  155  213  213
-4      1    259   259  259  259  259
-5      1    307   307  307  307  307
+1      1    155   155  155  155  155
+2      1    214   214  214  214  214
+3      1    235   235  235  235  235
+4      1    258   258  258  258  258
+5      1    345   345  345  345  345
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    307
-4   2   6    259
-2   0   1    213
-3   1   3    213
-1   0   0    187
+5   5  12    345
+4   2   6    258
+3   1   3    235
+2   0   1    214
 0   0   0    155
-3   1   2    155
+1   0   0    155
 
 ```
 
@@ -113,12 +112,12 @@ Merging 1 archive(s) → merged.pmtiles
   z0           1 tiles
   z1           1 tiles
   z2           1 tiles
-  z3           2 tiles
+  z3           1 tiles
   z4           1 tiles
   z5           1 tiles
   z6           1 tiles
 
-✓ 8 tiles (8 unique) from 1 archive(s), z0..z6 in [..]s
+✓ 7 tiles (7 unique) from 1 archive(s), z0..z6 in [..]s
 
 ```
 
@@ -131,22 +130,21 @@ $ tylertoo -q merge quiet.pmtiles out.pmtiles
 $ tylertoo stats -q quiet.pmtiles
 z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
-1      1    187   187  187  187  187
-2      1    213   213  213  213  213
-3      2    368   184  155  213  213
-4      1    259   259  259  259  259
-5      1    307   307  307  307  307
+1      1    155   155  155  155  155
+2      1    214   214  214  214  214
+3      1    235   235  235  235  235
+4      1    258   258  258  258  258
+5      1    345   345  345  345  345
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    307
-4   2   6    259
-2   0   1    213
-3   1   3    213
-1   0   0    187
+5   5  12    345
+4   2   6    258
+3   1   3    235
+2   0   1    214
 0   0   0    155
-3   1   2    155
+1   0   0    155
 
 ```

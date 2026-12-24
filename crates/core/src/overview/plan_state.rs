@@ -121,8 +121,8 @@ pub(super) const PLAN_META_KEY: &str = "tylertoo:convert_plan";
 /// a length-prefixed JSONL partition before IPC, outside resident metadata.
 /// v7 adds the `--cluster-categories` labels and per-entry counts (#827).
 /// v8 replaces the coalesce line scratch with the chain tables built from it
-/// (#546).
-pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
+/// (#546). v10 holds positions in Web Mercator meters for every input (#870).
+pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
 
 /// The first bytes of every plan artifact, ahead of the Arrow IPC payload.
 ///
@@ -131,7 +131,7 @@ pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
 /// not a plan" and "this plan is damaged" *before* handing a single byte to
 /// an Arrow decoder — a byte-flip sweep over a real 10.5 KB artifact panicked
 /// inside arrow's buffer/IPC decoders at 11 of 203 positions (#512).
-pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x09";
+pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x0a";
 
 /// The format-independent part of [`PLAN_MAGIC`]: everything but the trailing
 /// version byte.
@@ -3246,6 +3246,8 @@ mod tests {
         }
         totals.insert("diagnostics".into(), serde_json::json!([]));
         totals.insert("source_losses".into(), serde_json::json!([]));
+        // A null reads as an absent field: room for a longer version.
+        meta.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let mut updated = serde_json::to_string(&meta).unwrap();
         assert!(updated.len() <= original.len());
         updated.extend(std::iter::repeat_n(' ', original.len() - updated.len()));
