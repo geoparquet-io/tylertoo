@@ -1366,10 +1366,11 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // Read once by the export below and removed, so its codec is the
     // caller's choice; a kept overview is a deliverable and keeps ZSTD.
     let mut convert_options = convert_options;
-    let keep = options.keep_overview.is_some();
-    if !keep {
+    if options.keep_overview.is_none() {
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
+
+    let strategy = intermediate_strategy(&convert_options, options);
 
     // Shared disk-footprint preflight: warn about staging on each destination
     // volume; log spill and intermediate projections at info level. Logged here
@@ -1380,7 +1381,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         None,
         &convert_options,
-        Some((&overview_path, super::stream::Pass2Strategy::Pipelined)),
+        Some((&overview_path, strategy)),
     )
     .ok()
     .and_then(|footprint| footprint.warning(CLI_REMEDIES));
@@ -1392,7 +1393,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         &overview_path,
         &convert_options,
-        super::stream::Pass2Strategy::of(&convert_options, keep, options.export.extent),
+        strategy,
         &diagnostics,
         Some(output),
     ) {
@@ -2048,6 +2049,18 @@ fn selected_convert(options: &TilesOptions) -> Cow<'_, ConvertOptions> {
     convert
 }
 
+/// How the intermediate is written: sorted for other readers if it is kept.
+fn intermediate_strategy(
+    convert: &ConvertOptions,
+    options: &TilesOptions,
+) -> super::stream::Pass2Strategy {
+    super::stream::Pass2Strategy::of(
+        convert,
+        options.keep_overview.is_some(),
+        options.export.extent,
+    )
+}
+
 /// [`intermediate_space_preflight`] on an open source, reading `selection`.
 /// A `--layer-column` run (#821) also stages its split copy of the input
 /// there and retains all layer overviews through the join. The whole input's
@@ -2067,7 +2080,7 @@ pub(super) fn space_preflight(
         &convert,
         Some((
             &dir.join("overview.parquet"),
-            super::stream::Pass2Strategy::Pipelined,
+            intermediate_strategy(&convert, options),
         )),
     )
     .ok()?;
@@ -3036,6 +3049,12 @@ mod tests {
         assert!(matches!(err, TilesError::Convert(_)), "{err:?}");
     }
 
+    /// Whether the file at `path` holds the source's geometry column.
+    fn has_geometry(path: &Path) -> bool {
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+        file.schema().column_with_name("geometry").is_some()
+    }
+
     /// The facade's happy path: a PMTiles archive, a combined report whose
     /// JSON is exactly `{"convert", "export"}`, the #380 declared minimum,
     /// and a temp intermediate that is gone afterwards.
@@ -3050,6 +3069,7 @@ mod tests {
         impl TilesObserver for Saw {
             fn overview_written(&mut self, i: &IntermediateOverview, c: &ConvertReport) {
                 assert!(c.input_features > 0);
+                assert!(!has_geometry(&i.path), "for the export alone");
                 self.0 = Some(i.clone());
             }
         }
@@ -3146,6 +3166,7 @@ mod tests {
         assert!(report.intermediate.retained);
         assert_eq!(report.intermediate.path, kept);
         assert!(kept.exists(), "retained intermediate must survive");
+        assert!(has_geometry(&kept), "other readers need the source column");
     }
 
     /// The temp intermediate is read once by the export and removed, so it is

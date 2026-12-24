@@ -1146,10 +1146,16 @@ fn valve_sample_rows(
         let mut rows = Vec::new();
         let groups = &groups[usize::from(t.band)];
         let from = groups.partition_point(|g| g.reach < t.row);
-        let spanned = &groups[from..groups.partition_point(|g| g.first <= t.last).max(from)];
+        let to = groups.partition_point(|g| g.first <= t.last).max(from);
+        // Groups interleave in a product, where `reach` alone passes most.
+        let spanned: Vec<_> = groups[from..to]
+            .iter()
+            .filter(|g| t.row <= g.last)
+            .copied()
+            .collect();
         reader.read_rows(
             usize::from(t.band),
-            spanned,
+            &spanned,
             projection.as_deref(),
             |batch, ids| {
                 let (from, to) = (
