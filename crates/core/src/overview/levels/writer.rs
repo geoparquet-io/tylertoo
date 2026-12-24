@@ -71,16 +71,15 @@ pub(in crate::overview) struct LevelsWriterOptions {
     pub row_group: GroupCap,
 }
 
-/// A row group ends at whichever comes first. Both are counted from the rows
-/// alone, so the file does not depend on how they were batched.
+/// Where a row group ends. Both are counted from the rows alone, so the file
+/// does not depend on how they were batched, nor on the memory profile.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::overview) struct GroupCap {
+    /// Rows in one group.
     pub rows: usize,
-    /// Bytes of geometry, text and binary values, plus 8 a column.
+    /// Bytes waiting in all groups that are not yet full: the largest of them
+    /// then ends. Of geometry, text and binary values, plus 8 a column.
     pub bytes: u64,
-    /// Bytes waiting in the product's groups that are not yet full, in total:
-    /// the largest of them then ends.
-    pub waiting: u64,
 }
 
 /// Rows with everything they draw, in input order.
@@ -342,9 +341,9 @@ impl LevelsWriter {
             p.rows += 1;
             p.bytes += weights[row];
             waiting += weights[row];
-            let full = if p.rows >= caps[band] || p.bytes >= cap.bytes {
+            let full = if p.rows >= caps[band] {
                 Some(band)
-            } else if waiting >= cap.waiting {
+            } else if waiting >= cap.bytes {
                 (0..self.pending.len()).max_by_key(|&b| (self.pending[b].bytes, b))
             } else {
                 None

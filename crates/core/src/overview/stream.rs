@@ -4690,31 +4690,14 @@ fn row_levels<'a>(
 const ROWS_CEILING: usize = super::writer::SAFE_ROW_GROUP_CEILING / 2;
 
 /// Where the row groups of a file of about `total` bytes end. The size grows
-/// where Parquet's row-group limit needs it (#507): a group closes at the
-/// latest when [`GroupCap::waiting`] bytes wait over all `levels`, and then
-/// it is the largest of them. `bounded` lets one group's worth wait, so that
-/// the product, whose levels fill apart, holds what a single group would.
-fn group_cap(
-    rows: usize,
-    total: u64,
-    levels: usize,
-    profile: super::level::MemoryProfile,
-) -> GroupCap {
-    let waiting = match profile {
-        super::level::MemoryProfile::Bounded => 1,
-        super::level::MemoryProfile::Auto | super::level::MemoryProfile::Speed => 4,
-    };
-    let at = |bytes: u64| GroupCap {
-        rows,
-        bytes,
-        waiting: bytes.saturating_mul(waiting),
-    };
-    let smallest = |bytes| (at(bytes).waiting / levels.max(1) as u64).min(bytes);
+/// where Parquet's row-group limit needs it (#507): the group that ends when
+/// [`GroupCap::bytes`] wait is the largest of `levels`.
+fn group_cap(rows: usize, total: u64, levels: usize) -> GroupCap {
     let mut bytes = ROW_GROUP_BYTES;
-    while total / smallest(bytes) > ROWS_CEILING as u64 {
+    while total / (bytes / levels.max(1) as u64) > ROWS_CEILING as u64 {
         bytes = bytes.saturating_mul(2);
     }
-    at(bytes)
+    GroupCap { rows, bytes }
 }
 
 /// Open the feature-once file and grant its writer its memory. Returns the
@@ -4754,7 +4737,6 @@ fn create_levels_writer(
         writer_opts.max_row_group_size,
         (features as u64).saturating_mul(price),
         emitted.len(),
-        options.profile,
     );
     // The coarsest level's groups are the largest under `zoom-scaled`.
     let largest = match layout {
@@ -4768,12 +4750,8 @@ fn create_levels_writer(
     };
     let group_bytes = (largest as u64).saturating_mul(price).min(row_group.bytes);
     // Rows wait for their entry level's row group to fill.
-    budget.reserve_up_to(
-        MemoryPhase::Write,
-        row_group
-            .waiting
-            .min(group_bytes.saturating_mul(emitted.len() as u64)),
-    );
+    let waiting = group_bytes.saturating_mul(emitted.len() as u64);
+    budget.reserve_up_to(MemoryPhase::Write, waiting.min(row_group.bytes));
     let encodes = budget.encode_concurrency(
         options.profile,
         rayon::current_num_threads(),
@@ -8731,18 +8709,16 @@ pub(super) mod tests {
     #[test]
     fn row_groups_grow_with_the_file() {
         const TIB: u64 = 1 << 40;
-        for (profile, waits) in [(MemoryProfile::Auto, 4), (MemoryProfile::Bounded, 1)] {
-            for levels in [1, 4, 15, 31] {
-                let small = group_cap(9, TIB / 64, levels, profile);
-                assert_eq!(small.bytes, ROW_GROUP_BYTES);
-                assert_eq!(small.waiting, waits * ROW_GROUP_BYTES);
-                for total in [TIB, 20 * TIB] {
-                    let cap = group_cap(9, total, levels, profile);
-                    let smallest = cap.bytes.min(cap.waiting / levels as u64);
-                    let limit = ROWS_CEILING as u64;
-                    assert!(total / smallest <= limit, "{levels} levels, {total} bytes");
-                    assert!(cap.bytes < 2 * ROW_GROUP_BYTES.max(total * levels as u64 / limit));
-                }
+        for levels in [1, 4, 15, 31] {
+            assert_eq!(group_cap(9, TIB / 64, levels).bytes, ROW_GROUP_BYTES);
+            for total in [TIB, 20 * TIB] {
+                let bytes = group_cap(9, total, levels).bytes;
+                let (levels, limit) = (levels as u64, ROWS_CEILING as u64);
+                assert!(
+                    total / (bytes / levels) <= limit,
+                    "{levels} levels, {total}"
+                );
+                assert!(bytes < 3 * ROW_GROUP_BYTES.max(total * levels / limit));
             }
         }
     }
