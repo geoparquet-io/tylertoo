@@ -404,18 +404,19 @@ impl ExportProfile {
 /// seconds with its true overview-file row, not after the coarser levels
 /// export.
 pub(super) fn resolve_export_columns(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     options: &ExportOptions,
     level_zooms: &[u8],
 ) -> Result<ResolvedColumns, ExportError> {
-    let geom_idx =
-        reader
-            .resolved_schema()
-            .geometry_index()
-            .ok_or_else(|| ExportError::NoGeometryColumn {
-                path: Some(reader.path().display().to_string()),
-            })?;
-    if let Some(by_name) = reader.resolved_schema().geometry_name_disagreement() {
+    let geom_idx = reader
+        .geometry_index()
+        .ok_or_else(|| ExportError::NoGeometryColumn {
+            path: Some(reader.path().display().to_string()),
+        })?;
+    let by_name = matches!(reader, OverviewFile::Bands(_))
+        .then(|| reader.resolved_schema().geometry_name_disagreement())
+        .flatten();
+    if let Some(by_name) = by_name {
         log::warn!(target: LOG_TARGET,
             "[export] tiling geometry column {:?}, the file's `primary_column`, not {:?}, \
              which its name suggests; an overview converted before #675 may declare the \
@@ -578,7 +579,7 @@ pub(crate) fn check_category_order(
     let FeatureOrder::Column { name, .. } = order else {
         return Ok(());
     };
-    let reader = OverviewReader::open(overview)?;
+    let reader = OverviewFile::open(overview)?;
     let renames = reader.resolved_schema().renames();
     let Some(categories) = reader
         .meta()
@@ -643,7 +644,7 @@ pub(super) struct ResolvedColumns {
 /// Everything one level's pass-2 render reads besides the writer and the
 /// member store.
 pub(super) struct ExportLevelCtx<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     /// This level's scan-pass result (feature count, bounds, tile counts).
@@ -652,7 +653,7 @@ pub(super) struct ExportLevelCtx<'a> {
     pub(super) plan: &'a LevelPlan,
     pub(super) level_idx: usize,
     pub(super) num_levels: usize,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
     /// The resolved `--feature-id` column (#443), if any.
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
@@ -668,9 +669,9 @@ pub(super) struct ExportLevelCtx<'a> {
     /// member store is filled: once, into a one-level [`MemberStore`]
     /// (#740), or, `None`, once per wave.
     pub(super) level_read: Option<LevelRead>,
-    /// Resident bytes of one member, the price a level group's cap is sized
-    /// at ([`queued_members`]), when known.
-    pub(super) member_bytes: Option<u64>,
+    /// What one member costs, the price a level group's cap is sized at, when
+    /// known.
+    pub(super) member: Option<MemberPrice>,
     /// #802: the finest level's junction pins ([`finest_level_pins`]).
     pub(super) pins: Option<&'a JunctionNodes>,
     /// #768: the valve floors, with `--valve-scope smooth|zoom`.
@@ -687,7 +688,7 @@ impl<'a> ExportLevelCtx<'a> {
             reader: self.reader,
             band: self.band,
             level_idx: self.level_idx,
-            crs: self.crs,
+            plane: self.plane,
             zoom: self.plan.zoom,
             opts: self.options,
             gzip_cache: self.gzip_cache,
@@ -1010,7 +1011,7 @@ pub(super) fn export_level_group(
         error: None,
     });
     let in_flight = InFlight {
-        queue: QueueCharge::new(gate.overlap, levels[0].member_bytes),
+        queue: QueueCharge::new(gate.overlap, levels[0].member.map(|m| m.held)),
         ..InFlight::new(if levels.iter().any(|level| level_waves(level.plan) > 1) {
             gate.cap
         } else {
@@ -1370,8 +1371,8 @@ pub(super) enum QueueCharge {
     Off,
     /// The partition's members: the member price is unknown.
     Members,
-    /// The tiles' bytes at this many bytes a member, the price the cap was
-    /// sized at.
+    /// The tiles' bytes at this many bytes a member, what the cap holds a
+    /// waiting member at.
     Bytes(u64),
 }
 
@@ -1549,7 +1550,7 @@ pub(super) fn collect_unit(
     (w, wave): (usize, &[Partition]),
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Vec<Member>>, ExportError> {
+) -> Result<Vec<Vec<PackedMember>>, ExportError> {
     if wave.is_empty() {
         return Ok(Vec::new());
     }

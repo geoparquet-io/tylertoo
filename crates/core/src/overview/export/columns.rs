@@ -17,6 +17,13 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
+/// Test-support: a member as the stores hold it.
+#[cfg(test)]
+pub(super) fn packed(m: Member) -> PackedMember {
+    let geom = MemberGeom::pack(plane::lonlat::plane().grid, &m.geom);
+    m.with_geom(geom)
+}
+
 #[cfg(test)]
 pub(super) fn encode_level_tiles(
     features: &[Feature],
@@ -24,7 +31,6 @@ pub(super) fn encode_level_tiles(
     opts: &ExportOptions,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, features.len() as u64)]);
     for (fi, f) in features.iter().enumerate() {
         let seq = fi as u64;
         let id = match &opts.feature_id {
@@ -43,10 +49,9 @@ pub(super) fn encode_level_tiles(
                 .map(|(n, v)| (Arc::from(n.as_str()), v.clone()))
                 .collect(),
         );
-        // #745: the slice stands in for one row group of one band.
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let placed = plane::lonlat::placed(&f.geom);
         for (key, geom) in feature_tile_members(
-            &f.geom,
+            &placed,
             zoom,
             opts,
             0,
@@ -57,11 +62,11 @@ pub(super) fn encode_level_tiles(
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: GapBox::of(&placed),
+                layer: 0,
             });
         }
     }
@@ -102,19 +107,18 @@ pub(super) fn find_property_value<'a>(
     props.iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
-/// Test-support: read every feature (geometry + carried properties) of a level
-/// band into memory.
+/// Test-support: read every feature (geometry in lon/lat + carried
+/// properties) of a level band into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     level_idx: usize,
-    crs: Crs,
 ) -> Result<Vec<Feature>, ExportError> {
-    let batch_reader = reader.read_level(level_idx, None)?;
+    let batch_reader = reader.bands().read_level(level_idx, None)?;
     let mut out = Vec::new();
     for batch in batch_reader {
         let batch = batch.map_err(|e| read_error(e.into()))?;
-        decode_batch(&batch, geometry_name(reader), crs, &mut out)?;
+        decode_batch(&batch, geometry_name(reader), &mut out)?;
     }
     Ok(out)
 }
@@ -126,7 +130,6 @@ pub(super) fn read_level_features(
 pub(super) fn decode_batch(
     batch: &RecordBatch,
     geometry: Option<&str>,
-    crs: Crs,
     out: &mut Vec<Feature>,
 ) -> Result<(), ExportError> {
     let schema = batch.schema();
@@ -153,10 +156,7 @@ pub(super) fn decode_batch(
     }
 
     for row in 0..batch.num_rows() {
-        let mut geom = geoms[row].clone();
-        if matches!(crs, Crs::Epsg3857) {
-            geom = reproject_3857_to_4326(&geom);
-        }
+        let geom = geoms[row].clone();
         let mut props = Vec::with_capacity(extracted.len());
         for (name, col) in &extracted {
             if let Some(v) = &col[row] {
@@ -200,8 +200,8 @@ pub(super) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Op
 }
 
 /// The name of the overview file's geometry column ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-pub(super) fn geometry_name(reader: &OverviewReader) -> Option<&str> {
-    reader.resolved_schema().geometry_name()
+pub(super) fn geometry_name(reader: &OverviewFile) -> Option<&str> {
+    reader.geometry_name()
 }
 
 /// The index of the geometry column `geometry` ([`geometry_name`]) in a batch
@@ -318,7 +318,7 @@ impl PublishedNames {
     /// counter that never left 1 (#379), then the rename mapping from the
     /// footer — in that order, so a withheld counter's name counts as free.
     /// `point_count` is deliberately not considered (see the type doc).
-    pub(super) fn from_reader(reader: &OverviewReader) -> Self {
+    pub(super) fn from_reader(reader: &OverviewFile) -> Self {
         let meta = reader.meta();
         let mut suppressed = HashSet::new();
         let coalescing = meta
@@ -340,7 +340,7 @@ impl PublishedNames {
             // before the flag existed fall back to the statistic.
             let never_merged = match c.merged {
                 Some(merged) => !merged,
-                None => reader.int_column_max(column) == Some(1),
+                None => reader.is_one_everywhere(column),
             };
             if never_merged {
                 log::info!(target: LOG_TARGET,
@@ -351,8 +351,12 @@ impl PublishedNames {
                 suppressed.insert(column.to_string());
             }
         }
-        let descriptor = reader.resolved_schema();
-        let mut restored = descriptor.publication_names(&suppressed);
+        let (properties, covering) = reader.property_columns();
+        let mut restored = crate::resolved_schema::publication_names(
+            reader.schema(),
+            reader.resolved_schema().renames(),
+            &suppressed,
+        );
         // `COL:value` counts follow their column's name.
         let categories = (meta.generalization.as_ref())
             .and_then(|g| g.clustering.as_ref())
@@ -364,7 +368,7 @@ impl PublishedNames {
             };
             for value in &c.values {
                 let name = of_source.count_column(value);
-                if descriptor.schema().column_with_name(&name).is_none() {
+                if reader.schema().column_with_name(&name).is_none() {
                     restored.insert(c.count_column(value), name);
                 }
             }
@@ -372,11 +376,9 @@ impl PublishedNames {
         let names = Self {
             restored,
             suppressed,
-            covering: descriptor
-                .covering()
-                .and_then(|c| c.xmin_path.first().cloned()),
-            geometry: descriptor.geometry_name().map(str::to_owned),
-            properties: Some(descriptor.properties().iter().copied().collect()),
+            covering,
+            geometry: reader.geometry_name().map(str::to_owned),
+            properties: Some(properties),
             canonical: None,
             stringified: HashSet::new(),
             wide_columns: Arc::default(),
@@ -707,7 +709,7 @@ pub(super) fn skipped_property_columns(
 
 /// The overview's `input_row` column (#768): the convert's own, by its
 /// marker and type. A user column of that name is a property.
-fn input_row_column(schema: &Schema) -> Option<usize> {
+pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
     (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
@@ -932,7 +934,14 @@ impl BatchAttributes<'_> {
     /// written before the `input_row` column, its overview row `seq`'s
     /// (the same, unsharded, for points no convert thinned).
     pub(super) fn rank(&self, row: usize, seq: u64) -> u64 {
-        point_rank(self.input_rows.as_ref().map_or(seq, |r| r.value(row)))
+        point_rank(self.input_row(row, seq))
+    }
+
+    /// Row `row`'s input row, or its overview row `seq` in an overview
+    /// without the column: the order of a tile's members, and the row its
+    /// losses are counted under.
+    pub(super) fn input_row(&self, row: usize, seq: u64) -> u64 {
+        self.input_rows.as_ref().map_or(seq, |r| r.value(row))
     }
 
     /// Row `row`'s `--feature-id`, if one is set.
@@ -1641,15 +1650,6 @@ pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
         - std::f64::consts::FRAC_PI_2)
         .to_degrees();
     (lng, lat)
-}
-
-/// Reproject a geometry from EPSG:3857 (meters) to EPSG:4326 (lon/lat degrees)
-/// so the geographic tile grid math applies.
-pub(super) fn reproject_3857_to_4326(g: &Geometry<f64>) -> Geometry<f64> {
-    g.map_coords(|c| {
-        let (lng, lat) = webmerc_to_lnglat(c.x, c.y);
-        geo::coord! { x: lng, y: lat }
-    })
 }
 
 #[cfg(test)]

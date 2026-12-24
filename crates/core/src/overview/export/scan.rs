@@ -34,9 +34,9 @@ use valve_predict::FLUSH_ROWS;
     reason = "#768: the valve predictor rides along like variable depth"
 )]
 pub(super) fn scan_all_levels(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     band: BandRead<'_>,
-    crs: Crs,
+    plane: FilePlane,
     opts: &ExportOptions,
     timers: &ExportTimers,
     mut vd: Option<&mut variable_depth::VdScan>,
@@ -52,11 +52,12 @@ pub(super) fn scan_all_levels(
         );
         scans
     };
-    let source = ScanBboxSource::for_reader(reader);
-    if matches!(source, ScanBboxSource::Covering { .. }) {
+    let mut source = reader.bbox_source();
+    loop {
+        let held = predict.as_deref().is_some_and(|p| p.holds_bands());
         if let Some(scans) = scan_all_levels_from(
             (reader, band),
-            crs,
+            plane,
             opts,
             timers,
             &source,
@@ -64,12 +65,24 @@ pub(super) fn scan_all_levels(
             predict.as_deref_mut(),
             diagnostics,
         )? {
-            return Ok(done(scans, "bbox covering"));
+            let from = match source {
+                ScanBboxSource::Covering { .. } => "bbox covering",
+                ScanBboxSource::Geometry => crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN,
+                ScanBboxSource::Packed => "levels",
+            };
+            return Ok(done(scans, from));
         }
-        log::info!(target: LOG_TARGET,
-            "[export] the bbox covering has an empty or non-finite row; \
-             rescanning from the geometry"
-        );
+        if predict.as_deref().is_some_and(|p| p.holds_bands()) != held {
+            log::info!(target: LOG_TARGET,
+                "[export] a level's rows are not in input order; rescanning it sorted"
+            );
+        } else {
+            log::info!(target: LOG_TARGET,
+                "[export] the bbox covering has an empty or non-finite row; \
+                 rescanning from the geometry"
+            );
+            source = ScanBboxSource::Geometry;
+        }
         if let Some(vd) = vd.as_deref_mut() {
             vd.reset();
         }
@@ -77,18 +90,6 @@ pub(super) fn scan_all_levels(
             p.reset();
         }
     }
-    let scans = scan_all_levels_from(
-        (reader, band),
-        crs,
-        opts,
-        timers,
-        &ScanBboxSource::Geometry,
-        vd,
-        predict,
-        diagnostics,
-    )?
-    .expect("a geometry scan never abandons its pass");
-    Ok(done(scans, crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN))
 }
 
 /// Where [`scan_all_levels`] gets each feature's bbox (#730).
@@ -109,6 +110,9 @@ pub(super) enum ScanBboxSource {
     Covering { column: String, names: [String; 4] },
     /// Decode the geometry column ([`decode_batch_bboxes`]).
     Geometry,
+    /// Walk the packed geometry of a feature-once file (#840), over every
+    /// vertex, as a covering's box is.
+    Packed,
 }
 
 impl ScanBboxSource {
@@ -126,16 +130,16 @@ impl ScanBboxSource {
     }
 }
 
-/// [`scan_all_levels`] from one bbox source. `Ok(None)` only from
-/// [`ScanBboxSource::Covering`], when a covering row has no exact bbox
-/// ([`covering_batch_bboxes`]) and the pass is abandoned.
+/// [`scan_all_levels`] from one bbox source. `Ok(None)` when the pass is
+/// abandoned: a covering row has no exact bbox ([`covering_batch_bboxes`]),
+/// or a band is out of input order ([`valve_predict::Scan::batch`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "#768: the valve predictor rides along like variable depth"
 )]
 pub(super) fn scan_all_levels_from(
-    (reader, band): (&OverviewReader, BandRead<'_>),
-    crs: Crs,
+    (reader, band): (&OverviewFile, BandRead<'_>),
+    plane: FilePlane,
     opts: &ExportOptions,
     timers: &ExportTimers,
     source: &ScanBboxSource,
@@ -178,19 +182,22 @@ pub(super) fn scan_all_levels_from(
     let geometry = geometry_name(reader);
     let root = match source {
         ScanBboxSource::Covering { column, .. } => reader.schema().index_of(column).ok(),
-        ScanBboxSource::Geometry => reader.resolved_schema().geometry_index(),
+        ScanBboxSource::Geometry | ScanBboxSource::Packed => reader.geometry_index(),
     };
     // #803: rule A′ also reads the cluster and release columns, and a mixed
     // band's geometry for its rows' kinds.
     let roots: Option<Vec<usize>> = root
         .map(|r| -> Result<Vec<usize>, ExportError> {
             let mut roots = vec![r];
+            if predict.is_some() {
+                roots.extend(input_row_column(reader.schema()));
+            }
             if let Some(vd) = vd.as_deref() {
                 for name in vd.columns() {
                     roots.push(variable_depth::column_index(reader.schema(), name)?);
                 }
                 if vd.needs_geometry() {
-                    roots.extend(reader.resolved_schema().geometry_index());
+                    roots.extend(reader.geometry_index());
                 }
             }
             roots.sort_unstable();
@@ -282,22 +289,20 @@ pub(super) fn scan_all_levels_from(
                 pending.clear();
             };
             for (j, batch) in rx.iter() {
-                // Read + (for 3857) reproject each feature's bbox once per
-                // band; sizing the same bbox into every target level below is
-                // bit-identical to reprojecting it once per level, since
-                // reprojection is a pure fn.
+                // Each feature's bbox is read and placed once per band.
                 // A geometry batch with a null row: its rows row-aligned too.
                 let mut aligned: Option<Bboxes> = None;
                 let bboxes = ExportTimers::time(&timers.scan_decode, || match source {
                     ScanBboxSource::Covering { column, names } => {
-                        covering_batch_bboxes(&batch, column, names, crs)
+                        covering_batch_bboxes(&batch, column, names, plane)
                     }
                     ScanBboxSource::Geometry => {
                         let (sized, rows) =
-                            decode_batch_bboxes(&batch, geometry, crs, diagnostics)?;
+                            decode_batch_bboxes(&batch, geometry, plane, diagnostics)?;
                         aligned = rows;
                         Ok(Some(sized))
                     }
+                    ScanBboxSource::Packed => packed_batch_boxes(&batch, geometry, plane).map(Some),
                 })?;
                 let Some(bboxes) = bboxes else {
                     // Dropping the receiver stops the producer cleanly.
@@ -305,30 +310,14 @@ pub(super) fn scan_all_levels_from(
                     return Ok(());
                 };
                 if let Some(vd) = vd.as_deref_mut() {
-                    let geometries = || -> Result<Vec<Option<Geometry<f64>>>, ExportError> {
-                        let geom_idx = batch_geometry_index(&batch, geometry)?;
-                        let field = batch.schema().field(geom_idx).clone();
-                        let garr = from_arrow_array(batch.column(geom_idx).as_ref(), &field)
-                            .map_err(|e| {
-                                crate::GeoParquetReadError::decode("geometry decode", e)
-                            })?;
-                        let mut out = Vec::with_capacity(batch.num_rows());
-                        // Quiet: without variable depth the scan counts these
-                        // rows' decode warnings only in its own bbox decode.
-                        crate::batch_processor::extract_geometries_opt_from_array(
-                            garr.as_ref(),
-                            &mut out,
-                            &crate::diagnostics::Diagnostics::silent(),
-                        )?;
-                        Ok(out)
-                    };
+                    let geometries = || row_geometries(&batch, geometry, plane);
                     let aligned = || -> Result<Vec<Option<TileBounds>>, ExportError> {
                         match source {
                             // Row-aligned, `None` for a null row. Every row passed
                             // `covering_batch_bboxes`' checks, so one that does not
                             // is an error.
                             ScanBboxSource::Covering { column, names } => {
-                                covering_rows(&batch, column, names, crs)?
+                                covering_rows(&batch, column, names, plane)?
                                     .collect::<Option<_>>()
                                     .ok_or_else(|| {
                                         crate::GeoParquetReadError::decode(
@@ -338,9 +327,10 @@ pub(super) fn scan_all_levels_from(
                                         .into()
                                     })
                             }
+                            ScanBboxSource::Packed => packed_batch_boxes(&batch, geometry, plane),
                             ScanBboxSource::Geometry => Ok(geometries()?
                                 .iter()
-                                .map(|g| g.as_ref().and_then(|g| geometry_lnglat_bbox(g, crs)))
+                                .map(|g| g.as_ref().and_then(|g| plane.geometry_box(g)))
                                 .collect()),
                         }
                     };
@@ -353,7 +343,7 @@ pub(super) fn scan_all_levels_from(
                                 bboxes: &aligned,
                                 geometries: &geometries,
                             },
-                            crs,
+                            plane,
                             opts,
                         )
                     })?;
@@ -367,14 +357,20 @@ pub(super) fn scan_all_levels_from(
                         ScanBboxSource::Covering { column, names }
                             if bboxes.len() != batch.num_rows() =>
                         {
-                            kept = covering_rows(&batch, column, names, crs)?
+                            kept = covering_rows(&batch, column, names, plane)?
                                 .map(Option::flatten)
                                 .collect::<Vec<_>>();
                             &kept[..]
                         }
                         _ => aligned.as_deref().unwrap_or(&bboxes),
                     };
-                    p.batch(j, rows, j..=last, zooms_ref, opts);
+                    let input = input_row_column(&batch.schema())
+                        .map(|i| batch.column(i).as_primitive::<UInt64Type>().values());
+                    let input = input.map(|v| &v[..]);
+                    if !p.batch(j, rows, input, j..=last, zooms_ref, opts) {
+                        *abandoned_ref = true;
+                        return Ok(());
+                    }
                     shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
                 }
                 if j != pending_band {
@@ -399,7 +395,44 @@ pub(super) fn scan_all_levels_from(
     }
     #[cfg(test)]
     BAND_READ_WORKERS.with(|w| w.set(readers));
+    for scan in &mut scans {
+        scan.bounds = scan.bounds.as_ref().map(|b| plane.lnglat_bounds(b));
+    }
     Ok((!abandoned).then_some(scans))
+}
+
+fn packed_batch_boxes(
+    batch: &RecordBatch,
+    geometry: Option<&str>,
+    plane: FilePlane,
+) -> Result<Vec<Option<TileBounds>>, ExportError> {
+    let geometry = batch_geometry_index(batch, geometry)?;
+    file::packed_boxes(batch.column(geometry).as_ref(), plane)
+}
+
+/// Each row of a batch's geometry, `None` for a null one, as the file has it.
+fn row_geometries(
+    batch: &RecordBatch,
+    geometry: Option<&str>,
+    plane: FilePlane,
+) -> Result<Vec<Option<Geometry<f64>>>, ExportError> {
+    let geom_idx = batch_geometry_index(batch, geometry)?;
+    if plane.crs.is_none() {
+        let rows = file::unpack(batch.column(geom_idx).as_ref(), 0..batch.num_rows(), plane)?;
+        return Ok(rows.into_iter().map(Some).collect());
+    }
+    let field = batch.schema().field(geom_idx).clone();
+    let garr = from_arrow_array(batch.column(geom_idx).as_ref(), &field)
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    let mut out = Vec::with_capacity(batch.num_rows());
+    // Quiet: without variable depth the scan counts these rows' decode
+    // warnings only in its own bbox decode.
+    crate::batch_processor::extract_geometries_opt_from_array(
+        garr.as_ref(),
+        &mut out,
+        &crate::diagnostics::Diagnostics::silent(),
+    )?;
+    Ok(out)
 }
 
 /// Read-ahead per reader of [`send_bands`], in batches: the scan's
@@ -433,9 +466,9 @@ pub(super) fn covering_batch_bboxes(
     batch: &RecordBatch,
     column: &str,
     names: &[String; 4],
-    crs: Crs,
+    plane: FilePlane,
 ) -> Result<Option<Vec<Option<TileBounds>>>, ExportError> {
-    Ok(covering_rows(batch, column, names, crs)?
+    Ok(covering_rows(batch, column, names, plane)?
         .filter(|row| !matches!(row, Some(None)))
         .collect())
 }
@@ -446,7 +479,7 @@ pub(super) fn covering_rows<'a>(
     batch: &'a RecordBatch,
     column: &str,
     names: &[String; 4],
-    crs: Crs,
+    plane: FilePlane,
 ) -> Result<impl Iterator<Item = Option<Option<TileBounds>>> + 'a, ExportError> {
     let not_covering = || {
         crate::Error::from(crate::GeoParquetReadError::CoveringNotF64Struct {
@@ -485,14 +518,11 @@ pub(super) fn covering_rows<'a>(
             && x1.is_finite()
             && y0.is_finite()
             && y1.is_finite())
-        .then(|| Some(lnglat_bbox(x0, y0, x1, y1, crs)))
+        .then(|| Some(plane.place_box(x0, y0, x1, y1)))
     }))
 }
 
-/// A bbox in the file's CRS as lon/lat [`TileBounds`]: the two corners go
-/// through [`webmerc_to_lnglat`] for an EPSG:3857 file. Reprojection is
-/// monotone per axis, so this is bit-identical to the bbox of the
-/// reprojected geometry. Both scan sources go through here.
+/// A bbox in the file's CRS as lon/lat [`TileBounds`], for the shard plan.
 pub(crate) fn lnglat_bbox(x0: f64, y0: f64, x1: f64, y1: f64, crs: Crs) -> TileBounds {
     if matches!(crs, Crs::Epsg3857) {
         let (lng_min, lat_min) = webmerc_to_lnglat(x0, y0);
@@ -503,24 +533,12 @@ pub(crate) fn lnglat_bbox(x0: f64, y0: f64, x1: f64, y1: f64, crs: Crs) -> TileB
     }
 }
 
-/// A geometry's bounding box as lon/lat [`TileBounds`] (see
-/// [`lnglat_bbox`]); `None` when it has none (empty).
-pub(in crate::overview) fn geometry_lnglat_bbox(
-    geom: &Geometry<f64>,
-    crs: Crs,
-) -> Option<TileBounds> {
-    geom.bounding_rect()
-        .map(|r| lnglat_bbox(r.min().x, r.min().y, r.max().x, r.max().y, crs))
-}
-
 /// Per-row bboxes, `None` for a row without one.
 type Bboxes = Vec<Option<TileBounds>>;
 
 /// Decode one record batch's geometries into per-feature bounding boxes,
-/// already reprojected to lon/lat (EPSG:4326) when the file is EPSG:3857 —
-/// element `i` is `None` when feature `i` has no bounding rectangle
-/// (empty/degenerate). Reprojecting the two bbox corners is monotone per axis,
-/// hence bit-identical to the bbox of the reprojected geometry.
+/// placed on the export's plane ([`FilePlane::place_box`]); element `i` is
+/// `None` when feature `i` has no bounding rectangle (empty/degenerate).
 ///
 /// With them, when a null geometry (which they drop) makes the two differ,
 /// the same rows row-aligned, `None` for a null row (#768: the valve
@@ -528,7 +546,7 @@ type Bboxes = Vec<Option<TileBounds>>;
 pub(super) fn decode_batch_bboxes(
     batch: &RecordBatch,
     geometry: Option<&str>,
-    crs: Crs,
+    plane: FilePlane,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(Bboxes, Option<Bboxes>), ExportError> {
     let schema = batch.schema();
@@ -545,7 +563,7 @@ pub(super) fn decode_batch_bboxes(
     )?;
     let rows: Bboxes = geoms
         .par_iter()
-        .map(|geom| geom.as_ref().and_then(|g| geometry_lnglat_bbox(g, crs)))
+        .map(|geom| geom.as_ref().and_then(|g| plane.geometry_box(g)))
         .collect();
     if geoms.iter().all(Option::is_some) {
         return Ok((rows, None));
@@ -568,7 +586,7 @@ pub(super) fn for_each_member_key(
     opts: &ExportOptions,
     mut f: impl FnMut(u64),
 ) {
-    let buffer = buffer_deg_at_zoom(zoom, opts);
+    let buffer = buffer_at_zoom(zoom, opts);
     if !near_world_edge(bbox, buffer) {
         let ranges = member_ranges(bbox, zoom, opts);
         for tc in tiles_in_ranges(&ranges, zoom) {
@@ -595,7 +613,7 @@ pub(super) fn for_each_member_key(
 pub(super) fn is_member_key(bbox: &TileBounds, zoom: u8, opts: &ExportOptions, key: u64) -> bool {
     let (x, y) = key_to_xy(key, zoom);
     let tc = TileCoord::new(x, y, zoom);
-    let buffer = buffer_deg_at_zoom(zoom, opts);
+    let buffer = buffer_at_zoom(zoom, opts);
     if !near_world_edge(bbox, buffer) {
         return ranges_contain(&member_ranges(bbox, zoom, opts), tc);
     }
@@ -612,7 +630,7 @@ pub(super) fn member_tiles_bound(bbox: &TileBounds, zoom: u8, opts: &ExportOptio
         let width = |(lo, hi): (u32, u32)| u64::from(hi - lo) + 1;
         (width(r.x) + r.x2.map_or(0, width)) * width(r.y)
     };
-    let buffer = buffer_deg_at_zoom(zoom, opts);
+    let buffer = buffer_at_zoom(zoom, opts);
     if !near_world_edge(bbox, buffer) {
         return tiles(bbox);
     }
@@ -700,9 +718,9 @@ pub(super) fn size_bboxes(
         )
 }
 
-/// The parts of a feature with `bbox` that lie inside the ±180° longitude
-/// domain once wrapped (#342): its in-domain part as stored, plus each ±360°
-/// copy that overlaps the domain with positive width. A bbox already inside
+/// The parts of a feature with `bbox` that lie inside the world once wrapped
+/// (#342): its in-domain part as stored, plus each copy a world away that
+/// overlaps the domain with positive width. A bbox already inside
 /// the domain comes back unchanged. These are what the archive advertises, so
 /// a cell stored as `x: 178 … 181` reports `[178, 180]` and `[-180, -179]`,
 /// never lng 181.
@@ -710,7 +728,12 @@ pub(super) fn wrapped_extents(bbox: &TileBounds) -> impl Iterator<Item = TileBou
     wrap_shifts(bbox, 0.0).map(move |shift| {
         let lo = bbox.lng_min + shift;
         let hi = bbox.lng_max + shift;
-        TileBounds::new(lo.max(-180.0), bbox.lat_min, hi.min(180.0), bbox.lat_max)
+        TileBounds::new(
+            lo.max(-HALF_WORLD),
+            bbox.lat_min,
+            hi.min(HALF_WORLD),
+            bbox.lat_max,
+        )
     })
 }
 
@@ -730,13 +753,13 @@ pub(super) fn ranges_contain(ranges: &BboxTileRanges, tc: TileCoord) -> bool {
 /// same `LevelScan`.
 #[cfg(test)]
 pub(super) fn scan_level(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     level_idx: usize,
-    crs: Crs,
+    plane: FilePlane,
     zoom: u8,
     opts: &ExportOptions,
 ) -> Result<LevelScan, ExportError> {
-    let batch_reader = reader.read_level(level_idx, None)?;
+    let batch_reader = reader.bands().read_level(level_idx, None)?;
     let mut scan = LevelScan {
         feature_count: 0,
         bounds: None,
@@ -746,7 +769,7 @@ pub(super) fn scan_level(
         let (bboxes, _) = decode_batch_bboxes(
             &batch.map_err(|e| read_error(e.into()))?,
             geometry_name(reader),
-            crs,
+            plane,
             &crate::diagnostics::Diagnostics::default(),
         )?;
         scan.feature_count += bboxes.len();
@@ -761,6 +784,7 @@ pub(super) fn scan_level(
             *scan.tile_counts.entry(k).or_insert(0) += v;
         }
     }
+    scan.bounds = scan.bounds.as_ref().map(|b| plane.lnglat_bounds(b));
     Ok(scan)
 }
 
@@ -784,7 +808,7 @@ pub(super) fn plan_partitions(
     let mut cur: Option<Partition> = None;
     for (&key, &count) in tile_counts {
         let (x, y) = key_to_xy(key, zoom);
-        let tb = TileCoord::new(x, y, zoom).bounds();
+        let tb = tile_box(TileCoord::new(x, y, zoom));
         match cur.as_mut() {
             Some(p) => {
                 p.key_hi = key;
@@ -807,7 +831,7 @@ pub(super) fn plan_partitions(
     out.extend(cur);
     // One-tile margin on the pruning bbox: generously covers any rounding in
     // row-group bbox statistics; over-inclusion only reads an extra row group.
-    let margin = 360.0 / 2f64.powi(zoom as i32);
+    let margin = tile_width(zoom);
     for p in &mut out {
         p.bbox.grow(margin);
     }
@@ -820,8 +844,8 @@ pub(super) fn plan_partitions(
 /// are priced and returned once they are built; the scan's tile counts,
 /// which the predictor holds, are copied out after.
 pub(super) fn scan_with_floors(
-    reader: &OverviewReader,
-    crs: Crs,
+    reader: &OverviewFile,
+    plane: FilePlane,
     cols: (&PublishedNames, Option<&ResolvedFeatureId>),
     (options, level_zooms): (&ExportOptions, &[u8]),
     budget: &mut MemoryBudget,
@@ -830,18 +854,19 @@ pub(super) fn scan_with_floors(
 ) -> Result<(Vec<LevelScan>, valve_predict::ValveFloors), ExportError> {
     let mut predict = valve_predicts(options).then(|| {
         let mut p = valve_predict::Scan::new(reader.num_levels());
+        p.name_rows(reader.rows_by_input());
         p.set_room(budget.room(options.profile));
         p
     });
     let band = BandRead {
-        source: reader.source(),
+        file: reader,
         budget: *budget,
         profile: options.profile,
     };
     let mut scans = scan_all_levels(
         reader,
         band,
-        crs,
+        plane,
         options,
         timers,
         vd,
@@ -859,7 +884,7 @@ pub(super) fn scan_with_floors(
     let floors = if p.is_shed() {
         Ok(valve_predict::ValveFloors::default())
     } else {
-        predict_floors(reader, cols, crs, (options, level_zooms), &p, budget).map(|f| {
+        predict_floors(reader, cols, plane, (options, level_zooms), &p, budget).map(|f| {
             f.unwrap_or_else(|| {
                 warn_floors_shed(false, options, diagnostics);
                 valve_predict::ValveFloors::default()
@@ -921,9 +946,9 @@ pub(super) fn shed_over_budget(
 /// real encodes of samples of its own members, and the floors they put on
 /// the tiles ([`valve_predict::Scan::floors`]).
 fn predict_floors(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     cols: (&PublishedNames, Option<&ResolvedFeatureId>),
-    crs: Crs,
+    plane: FilePlane,
     (options, level_zooms): (&ExportOptions, &[u8]),
     p: &valve_predict::Scan,
     budget: &MemoryBudget,
@@ -956,7 +981,7 @@ fn predict_floors(
                 let b = valve_sample_bytes(
                     reader,
                     cols,
-                    crs,
+                    plane,
                     (options, level_zooms),
                     tiles,
                     rows(tiles)?,
@@ -980,10 +1005,11 @@ fn predict_floors(
         valve_sample_rows(
             reader,
             cols.0,
-            crs,
+            plane,
             (options, level_zooms),
             tiles,
             SAMPLE_MEMBERS,
+            p,
         )
     })?);
     let need = p.predict(level_zooms, &bytes, options);
@@ -1025,41 +1051,48 @@ thread_local! {
 const SAMPLE_MEMBERS: usize = 4096;
 const MIN_SAMPLE_MEMBERS: usize = valve_predict::PRICE_MEMBERS * 3 / 4;
 
-/// Per row group: each tile (its index) and its rows to sample there.
-type SampleRows = BTreeMap<usize, Vec<(usize, Vec<u32>)>>;
+/// Per level and row group of it: each tile (its index) and its rows to
+/// sample there, as [`OverviewFile::rows_by_input`] names rows.
+type SampleRows = BTreeMap<(usize, usize), Vec<(usize, Vec<u64>)>>;
+
+/// Add tile `i`'s `rows` of a level to `chosen`, under each row group that
+/// may hold them: one, unless a level's groups interleave.
+fn choose(
+    chosen: &mut SampleRows,
+    (level, groups): (usize, &[file::GroupRows]),
+    i: usize,
+    rows: &[u64],
+) {
+    for &row in rows {
+        let reached = groups.partition_point(|g| g.first <= row);
+        for g in groups[..reached].iter().filter(|g| row <= g.last) {
+            let entry = chosen.entry((level, g.row_group)).or_default();
+            match entry.last_mut() {
+                Some((j, rows)) if *j == i => rows.push(row),
+                _ => entry.push((i, vec![row])),
+            }
+        }
+    }
+}
 
 /// #768: the rows the scan kept to price each of `tiles` by
 /// ([`valve_predict::Scan::price_rows`]), per row group.
 fn stored_sample_rows(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     p: &valve_predict::Scan,
     tiles: &[valve_predict::SampleAt],
 ) -> Result<SampleRows, ExportError> {
-    // Each band's row groups and the band row each starts at.
-    let mut starts: HashMap<u16, Vec<(usize, u64)>> = HashMap::new();
+    let mut groups: HashMap<u16, Vec<file::GroupRows>> = HashMap::new();
     let mut chosen = SampleRows::new();
     for (i, t) in tiles.iter().enumerate() {
         for (band, row) in p.price_rows(t) {
-            let groups = match starts.entry(band) {
+            let groups = match groups.entry(band) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let mut at = 0u64;
-                    let rows_of = |rg| reader.parquet_metadata().row_group(rg).num_rows().max(0);
-                    let groups = reader.band(usize::from(band))?.into_iter().map(|rg| {
-                        let start = at;
-                        at += rows_of(rg) as u64;
-                        (rg, start)
-                    });
-                    e.insert(groups.collect())
+                    e.insert(reader.rows_of_groups(usize::from(band))?)
                 }
             };
-            let (rg, start) = groups[groups.partition_point(|&(_, s)| s <= row) - 1];
-            let entry = chosen.entry(rg).or_default();
-            let offset = (row - start) as u32;
-            match entry.last_mut() {
-                Some((j, rows)) if *j == i => rows.push(offset),
-                _ => entry.push((i, vec![offset])),
-            }
+            choose(&mut chosen, (usize::from(band), groups), i, &[row]);
         }
     }
     Ok(chosen)
@@ -1067,127 +1100,103 @@ fn stored_sample_rows(
 
 /// #768: the rows [`valve_sample_bytes`] samples, per row group: each
 /// tile's first `sample_members` member rows in its span, read from the
-/// bbox covering alone (the geometry when there is none).
+/// boxes' source alone ([`OverviewFile::bbox_source`]).
 ///
 /// PERF: tiles in parallel, each walking its span's row groups in order and
 /// stopping at its sample. Walking every row group of every span in
 /// parallel read and scanned a coarse tile's whole band for a sample its
 /// first row group already held (France points: 6 of 15 s of CPU).
 fn valve_sample_rows(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     published: &PublishedNames,
-    crs: Crs,
+    plane: FilePlane,
     (opts, zooms): (&ExportOptions, &[u8]),
     tiles: &[valve_predict::SampleAt],
     sample_members: usize,
+    p: &valve_predict::Scan,
 ) -> Result<SampleRows, ExportError> {
-    let rows_of = |rg: usize| reader.parquet_metadata().row_group(rg).num_rows().max(0) as u64;
-    let source = ScanBboxSource::for_reader(reader);
+    let source = reader.bbox_source();
+    let geometry = published.geometry.as_deref();
     let projection: Option<Vec<usize>> = match &source {
-        ScanBboxSource::Covering { .. } => reader
-            .resolved_schema()
-            .f64_covering()
-            .map(|(idx, _)| vec![idx]),
-        ScanBboxSource::Geometry => reader.resolved_schema().geometry_index().map(|i| vec![i]),
-    };
+        ScanBboxSource::Covering { column, .. } => reader.schema().index_of(column).ok(),
+        ScanBboxSource::Geometry | ScanBboxSource::Packed => reader.geometry_index(),
+    }
+    .map(|i| vec![i]);
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    // One tile's first `sample_members` member rows, per row group of its
-    // span, in band order.
-    let sample_tile = |t: &valve_predict::SampleAt| -> Result<Vec<(usize, Vec<u32>)>, ExportError> {
-        let mut found: Vec<(usize, Vec<u32>)> = Vec::new();
-        let mut left = sample_members;
-        let mut start = 0u64;
-        for rg in reader.band(usize::from(t.band))? {
-            let n = rows_of(rg);
-            // The span inside this row group, rows from its start.
-            let (lo, hi) = (t.row.max(start), t.last.min((start + n).saturating_sub(1)));
-            start += n;
-            if n == 0 || lo > hi {
-                if start > t.last {
-                    break;
-                }
-                continue;
-            }
-            let (lo, hi) = (lo - (start - n), hi - (start - n));
-            let mut rows = Vec::new();
-            let mut base = 0u64;
-            for batch in read_row_group(reader, rg, projection.as_deref())? {
-                let batch = batch.map_err(|e| read_error(e.into()))?;
-                let m = batch.num_rows() as u64;
-                if lo < base + m && hi >= base {
-                    let bboxes: Vec<Option<TileBounds>> = match &source {
-                        // A malformed covering row (the scan then fell back
-                        // to geometry) is sampled as no member.
-                        ScanBboxSource::Covering { column, names } => {
-                            covering_rows(&batch, column, names, crs)?
-                                .map(Option::flatten)
-                                .collect()
-                        }
-                        ScanBboxSource::Geometry => {
-                            let (sized, rows) = decode_batch_bboxes(
-                                &batch,
-                                published.geometry.as_deref(),
-                                crs,
-                                &diagnostics,
-                            )?;
-                            rows.unwrap_or(sized)
-                        }
-                    };
-                    for row in lo.max(base) - base..=hi.min(base + m - 1) - base {
-                        let Some(Some(b)) = bboxes.get(row as usize) else {
-                            continue;
-                        };
-                        if is_member_key(b, zooms[t.level], opts, t.key) {
-                            rows.push((base + row) as u32);
-                            if rows.len() == left {
-                                break;
-                            }
-                        }
-                    }
-                }
-                base += m;
-                if base > hi || rows.len() == left {
-                    break;
-                }
-            }
-            left -= rows.len();
-            if !rows.is_empty() {
-                found.push((rg, rows));
-            }
-            if left == 0 || start > t.last {
-                break;
-            }
+    // One tile's first `sample_members` member rows, in band order.
+    let sample_tile = |t: &valve_predict::SampleAt| -> Result<Vec<u64>, ExportError> {
+        let is_member = |b: &TileBounds| is_member_key(b, zooms[t.level], opts, t.key);
+        if let Some(span) = p.sorted_span(t) {
+            let mut rows: Vec<u64> = span
+                .iter()
+                .filter(|(_, b)| b.as_ref().is_some_and(is_member))
+                .take(sample_members)
+                .map(|&(row, _)| u64::from(row))
+                .collect();
+            rows.sort_unstable();
+            return Ok(rows);
         }
-        Ok(found)
+        let mut rows = Vec::new();
+        let mut spanned = reader.rows_of_groups(usize::from(t.band))?;
+        spanned.retain(|g| g.first <= t.last && t.row <= g.last);
+        reader.read_rows(
+            usize::from(t.band),
+            &spanned,
+            projection.as_deref(),
+            |batch, ids| {
+                let (from, to) = (
+                    ids.partition_point(|&id| id < t.row),
+                    ids.partition_point(|&id| id <= t.last),
+                );
+                let past = ids.last().is_some_and(|&id| id >= t.last);
+                if from == to {
+                    return Ok(if past {
+                        ReadFlow::Stop
+                    } else {
+                        ReadFlow::Continue
+                    });
+                }
+                let bboxes: Vec<Option<TileBounds>> = match &source {
+                    // A malformed covering row (the scan then fell back
+                    // to geometry) is sampled as no member.
+                    ScanBboxSource::Covering { column, names } => {
+                        covering_rows(batch, column, names, plane)?
+                            .map(Option::flatten)
+                            .collect()
+                    }
+                    ScanBboxSource::Geometry => {
+                        let (sized, rows) =
+                            decode_batch_bboxes(batch, geometry, plane, &diagnostics)?;
+                        rows.unwrap_or(sized)
+                    }
+                    ScanBboxSource::Packed => packed_batch_boxes(batch, geometry, plane)?,
+                };
+                let left = sample_members - rows.len();
+                rows.extend(
+                    (from..to)
+                        .filter(|&k| bboxes[k].as_ref().is_some_and(is_member))
+                        .map(|k| ids[k])
+                        .take(left),
+                );
+                Ok(if past || rows.len() == sample_members {
+                    ReadFlow::Stop
+                } else {
+                    ReadFlow::Continue
+                })
+            },
+        )?;
+        Ok(rows)
     };
     let per_tile = tiles
         .par_iter()
         .map(sample_tile)
         .collect::<Result<Vec<_>, ExportError>>()?;
     let mut chosen = SampleRows::new();
-    for (i, groups) in per_tile.into_iter().enumerate() {
-        for (rg, rows) in groups {
-            chosen.entry(rg).or_default().push((i, rows));
-        }
+    for (i, (t, rows)) in tiles.iter().zip(per_tile).enumerate() {
+        let band = usize::from(t.band);
+        choose(&mut chosen, (band, &reader.rows_of_groups(band)?), i, &rows);
     }
     Ok(chosen)
-}
-
-/// One row group of the overview, as batches, with `projection`.
-fn read_row_group<'a>(
-    reader: &'a OverviewReader,
-    rg: usize,
-    projection: Option<&[usize]>,
-) -> Result<crate::input_set::SourceStream<'a>, ExportError> {
-    let selection = RowGroupSelection::from_parts(vec![vec![rg]]);
-    reader
-        .source()
-        .open_stream(&crate::input_set::ReadPlan {
-            batch_size: tylertoo_io::DEFAULT_BATCH_ROWS,
-            projection,
-            row_groups: Some(&selection),
-        })
-        .map_err(|e| read_error(e.into()))
 }
 
 /// #768: the raw and gzipped MVT bytes one member of each of `tiles`
@@ -1199,9 +1208,9 @@ fn read_row_group<'a>(
 /// row positions, so a shard samples what the full build does. Row groups
 /// read in parallel, each once, decoding only the chosen rows.
 fn valve_sample_bytes(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     (published, feature_id): (&PublishedNames, Option<&ResolvedFeatureId>),
-    crs: Crs,
+    plane: FilePlane,
     (opts, zooms): (&ExportOptions, &[u8]),
     tiles: &[valve_predict::SampleAt],
     chosen: SampleRows,
@@ -1218,31 +1227,29 @@ fn valve_sample_bytes(
     let per_rg = chosen
         .into_par_iter()
         .map(
-            |(rg, wanted)| -> Result<Vec<(usize, Vec<Member>)>, ExportError> {
-                let band = reader.row_group_bands(&[rg])[0].0;
+            |((level, rg), wanted)| -> Result<Vec<(usize, Vec<Member>)>, ExportError> {
                 let mut members: Vec<Vec<Member>> = wanted.iter().map(|_| Vec::new()).collect();
-                let mut base = 0u64;
                 let last = wanted
                     .iter()
                     .filter_map(|(_, r)| r.last())
                     .max()
                     .copied()
                     .unwrap_or(0);
-                for batch in read_row_group(reader, rg, None)? {
-                    let batch = batch.map_err(|e| read_error(e.into()))?;
-                    let n = batch.num_rows() as u64;
-                    let in_batch = |r: &&u32| u64::from(**r) >= base && u64::from(**r) < base + n;
-                    let mut rows: Vec<u32> = wanted
+                let mut groups = reader.rows_of_groups(level)?;
+                groups.retain(|g| g.row_group == rg);
+                reader.read_rows(level, &groups, None, |batch, ids| {
+                    // The chosen rows of the batch, and each one's place in it.
+                    let mut rows: Vec<(u64, u32)> = wanted
                         .iter()
-                        .flat_map(|(_, r)| r.iter().filter(in_batch))
-                        .map(|&r| (u64::from(r) - base) as u32)
+                        .flat_map(|(_, r)| r)
+                        .filter_map(|&r| Some((r, ids.binary_search(&r).ok()? as u32)))
                         .collect();
                     rows.sort_unstable();
                     rows.dedup();
                     if !rows.is_empty() {
                         let taken = arrow_select::take::take_record_batch(
-                            &batch,
-                            &arrow_array::UInt32Array::from(rows.clone()),
+                            batch,
+                            &arrow_array::UInt32Array::from_iter_values(rows.iter().map(|r| r.1)),
                         )?;
                         let schema = taken.schema();
                         let gi = batch_geometry_index(&taken, published.geometry.as_deref())?;
@@ -1250,7 +1257,7 @@ fn valve_sample_bytes(
                             &taken,
                             &schema,
                             gi,
-                            crs,
+                            plane,
                             &timers,
                             &diagnostics,
                         )?;
@@ -1259,10 +1266,7 @@ fn valve_sample_bytes(
                         // Built once per row: two tiles can sample the same row.
                         let props: Vec<SharedProps> =
                             (0..rows.len()).map(|k| attrs.props(k)).collect();
-                        let at = |r: &u32| {
-                            let at = (u64::from(*r) - base) as u32;
-                            rows.binary_search(&at).expect("taken above")
-                        };
+                        let at = |r: &u64| rows.binary_search_by_key(r, |&(id, _)| id).ok();
                         // #919: each row is clipped once a level, into the
                         // tiles sampling it there alone; a tile takes its own
                         // piece. A piece does not depend on the other tiles
@@ -1270,9 +1274,9 @@ fn valve_sample_bytes(
                         // per tile, which clipped a large row whole per tile.
                         let mut keys: HashMap<(usize, usize), Vec<u64>> = HashMap::new();
                         for (i, wanted_rows) in &wanted {
-                            for r in wanted_rows.iter().filter(in_batch) {
-                                let t = tiles[*i];
-                                keys.entry((at(r), t.level)).or_default().push(t.key);
+                            let t = tiles[*i];
+                            for k in wanted_rows.iter().filter_map(at) {
+                                keys.entry((k, t.level)).or_default().push(t.key);
                             }
                         }
                         let mut pieces: HashMap<(usize, usize, u64), Geometry<f64>> = keys
@@ -1298,29 +1302,31 @@ fn valve_sample_bytes(
                             .collect();
                         for (w, (i, wanted_rows)) in wanted.iter().enumerate() {
                             let t = tiles[*i];
-                            for r in wanted_rows.iter().filter(in_batch) {
-                                let k = at(r);
+                            for k in wanted_rows.iter().filter_map(at) {
                                 let piece = pieces.remove(&(k, t.level, t.key));
                                 let props = &props[k];
                                 let id = attrs.id(k)?;
+                                // Without the column, the band's own order.
+                                let place = rows[k].0;
                                 members[w].extend(piece.map(|g| Member {
                                     key: t.key,
-                                    seq: u64::from(*r),
-                                    rank: attrs.rank(k, u64::from(*r)),
-                                    geom: g.into(),
+                                    seq: attrs.input_row(k, place),
+                                    rank: attrs.rank(k, place),
+                                    geom: g,
                                     props: props.clone(),
                                     id,
-                                    gap: coalesce_valve::GAP_NONE,
-                                    band,
+                                    bbox: GapBox::NONE,
+                                    layer: 0,
                                 }));
                             }
                         }
                     }
-                    base += n;
-                    if base > u64::from(last) {
-                        break;
-                    }
-                }
+                    Ok(if ids.last().is_some_and(|&id| id >= last) {
+                        ReadFlow::Stop
+                    } else {
+                        ReadFlow::Continue
+                    })
+                })?;
                 Ok(wanted.iter().map(|(i, _)| *i).zip(members).collect())
             },
         )
@@ -1340,12 +1346,8 @@ fn valve_sample_bytes(
                 return Ok(None);
             }
             let (x, y) = key_to_xy(t.key, zooms[t.level]);
-            let tb = TileCoord::new(x, y, zooms[t.level]).bounds();
-            // `--feature-order` ties go by the tile's own file order: a
-            // row's place in its row group moves with a shard's row groups.
-            for (k, m) in sample.iter_mut().enumerate() {
-                m.seq = k as u64;
-            }
+            let tb = tile_box(TileCoord::new(x, y, zooms[t.level]));
+            sample.sort_unstable_by_key(|m| m.seq);
             sort_tile_for_encode(&mut sample, &opts.feature_order);
             let mut mvt = build_tile_layers(&cache, &[], &sample, &tb, opts, &[], &diagnostics);
             let n = sample.len() as f64;

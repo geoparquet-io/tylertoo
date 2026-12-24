@@ -1053,6 +1053,14 @@ where
                     Ok(SegMsg::End) => break,
                     Ok(SegMsg::Batch(batch, read_dur)) => {
                         pending_read += read_dur;
+                        // Few of these are full, so joining them would copy
+                        // them all on this one thread.
+                        if source.view_rows().is_some() {
+                            match deliver(batch, &mut row_offset, &mut pending_read, on_batch)? {
+                                ReadFlow::Stop => return Ok(()),
+                                ReadFlow::Continue => continue,
+                            }
+                        }
                         regroup.push(batch);
                         while regroup.rows >= batch_size
                             || regroup.bounded_rows(batch_size) < regroup.rows
@@ -2424,7 +2432,10 @@ mod read_tests {
             InputSource::Local(file.path().to_path_buf()),
             crate::resolved_schema::ResolvedSchema::resolve(&one).unwrap(),
             footer.clone(),
-            vec![0, 2],
+            crate::input_set::LeafView {
+                leaves: vec![0, 2],
+                rows: None,
+            },
         );
         assert_eq!(view.schema().unwrap().fields(), one.fields());
 

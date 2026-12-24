@@ -11,12 +11,12 @@
 //!
 //! The export scan ([`super::scan_all_levels`]) already visits every row's
 //! bbox and every tile it lands in. With `smooth` it also follows each
-//! tile's own members in file order ([`Scan`]): a member count and whether
+//! tile's own members in input order ([`Scan`]): a member count and whether
 //! every member is a point, and once a tile holds 1,023 members the band
 //! holding most of them from there on and, under `merge`, from its 1,024th
 //! member on, a half-octave histogram of each line or polygon member's gap
-//! to the tile's previous member in its band (the merge valve's gap measure,
-//! [`super::coalesce_valve::gap_to_world_box`]). A tile below that holds only its
+//! to the tile's previous member (the merge valve's gap measure,
+//! [`super::coalesce_valve::tile_gaps`]). A tile below that holds only its
 //! count, as the scan's tile counts do; the rest is checked against the scan's memory budget
 //! after every batch, and dropped with a warning when it is over
 //! (`--valve-scope tile` from there on).
@@ -52,7 +52,7 @@
 //! stays the backstop that holds the cap.
 //!
 //! Sharding: everything a tile's need depends on comes from its own
-//! members, in file order, never from row positions or other tiles, and a
+//! members, in input order, never from row positions or other tiles, and a
 //! shard holds every row of the tiles in its range and of their neighbours
 //! out to [`MAX_RINGS`]. So a shard computes the floors the full build
 //! does for every tile it owns, whatever row groups it pruned. The scan
@@ -62,10 +62,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 
-use geo::Rect;
 use rayon::prelude::*;
 
-use super::coalesce_valve::{gap_to_world_box, world_box, world_xy, GAP_NONE};
+use super::coalesce_valve::{box_centre, gap_to_box, GAP_NONE};
 use super::{
     for_each_member_key, key_to_xy, member_tiles_bound, ExportOptions, SizeValve, ValveScope,
 };
@@ -113,16 +112,16 @@ pub(crate) type MemberBytes = (f64, f64);
 /// The scan state of a tile from its member [`DENSE_FROM`] on; before that a
 /// tile holds only its member count ([`Part::counts`]), so the predictor
 /// costs a sparse tile what the scan's tile count does. Everything in it
-/// depends only on the tile's own members, in file order, so a shard that
+/// depends only on the tile's own members, in input order, so a shard that
 /// holds all of a tile's rows (any tile in its range) computes what a
 /// monolithic build does, whatever rows around them it pruned.
 struct Dense {
     /// Under merge, from the member that reaches [`HIST_MIN_MEMBERS`] on:
-    /// each line or polygon member's gap to the tile's previous member in
-    /// its band. `None` until the first such gap: a point tile has none.
+    /// each line or polygon member's gap to the tile's previous member.
+    /// `None` until the first such gap: a point tile has none.
     hist: Option<Hist>,
-    /// The previous member's band and bbox centre (world units).
-    prev: Option<(u16, (f64, f64))>,
+    /// The previous member's bbox centre (world units).
+    prev: Option<(f64, f64)>,
     /// The band being counted: `(band, members, first and last member's
     /// band rows)`.
     run: Run,
@@ -219,17 +218,30 @@ pub(crate) struct Scan {
     /// Rows waiting for [`Self::flush`], and the levels they fan to.
     pending: Vec<Option<TileBounds>>,
     pending_levels: RangeInclusive<usize>,
+    /// The last row's input row.
+    last_input: u64,
+    /// A band was found out of input order: hold each whole, with its
+    /// input rows, and size it sorted.
+    hold: bool,
+    pending_input: Vec<u64>,
+    /// Rows go by their input row, not by their place in the band
+    /// ([`Self::name_rows`]): those of the pending rows.
+    by_input: bool,
+    pending_names: Vec<u64>,
+    /// Each sorted band. A row's place in its band, wherever the state
+    /// keeps one, is then its place here.
+    order: HashMap<u16, InputOrder>,
     /// Time spent sizing rows ([`Self::flush`]): the predictor's share of
     /// the scan, for the log.
     pub(crate) spent: std::time::Duration,
 }
 
-/// A row as [`Scan::flush`] sizes it: its bbox, its corners ([`world_box`])
-/// and centre in world units, whether it is a point, and its band row.
-/// PERF: projected once a row, not once a row and level (France points:
-/// four Web Mercator projections per membership were most of the scan's
-/// predictor time).
-type SizedRow = (TileBounds, [f64; 4], (f64, f64), bool, u64);
+/// A band's rows in input order, each by its band row.
+type InputOrder = Vec<(u32, Option<TileBounds>)>;
+
+/// A row as [`Scan::flush`] sizes it: its bbox, whether it is a point, and
+/// its place in its band (in input order: [`Scan::order`]).
+type SizedRow = (TileBounds, bool, u64);
 
 /// Rows one [`Scan::flush`] sizes: what one pass over the levels holds.
 /// PERF: large, so each flush's fork-join over a level's maps has work
@@ -279,6 +291,9 @@ fn fan_windows(rows: &[SizedRow], zoom: u8, opts: &ExportOptions) -> Vec<Range<u
     out.push(start..rows.len());
     out
 }
+
+/// Bytes a row of an [`InputOrder`] holds.
+const ORDER_BYTES: usize = std::mem::size_of::<(u32, Option<TileBounds>)>();
 
 /// Resident bytes a dense tile's price rows and a gap histogram hold.
 const PRICE_ROWS_BYTES: u64 = (PRICE_MEMBERS * std::mem::size_of::<u64>()) as u64;
@@ -506,6 +521,12 @@ impl Scan {
             band_rows: 0,
             pending: Vec::new(),
             pending_levels: 0..=0,
+            last_input: 0,
+            hold: false,
+            pending_input: Vec::new(),
+            by_input: false,
+            pending_names: Vec::new(),
+            order: HashMap::new(),
             spent: std::time::Duration::ZERO,
         }
     }
@@ -514,16 +535,23 @@ impl Scan {
     /// too: charged to the export's budget. O(maps): checked against the
     /// scan's budget after every batch.
     pub(crate) fn resident_bytes(&self) -> u64 {
-        let dense = std::mem::size_of::<(u64, Dense)>() as u64 + 1;
-        self.levels
+        let tile = std::mem::size_of::<(u64, Dense)>() as u64 + 1;
+        let ordered: usize = self.order.values().map(Vec::capacity).sum();
+        // A held band: its boxes, input rows and, while it sorts, its order.
+        let held =
+            std::mem::size_of::<Option<TileBounds>>() + std::mem::size_of::<u64>() + ORDER_BYTES;
+        let order = ordered * ORDER_BYTES + self.pending_input.capacity() * held;
+        let dense: u64 = self
+            .levels
             .iter()
             .flatten()
             .map(|p| {
-                p.dense.capacity() as u64 * dense
+                p.dense.capacity() as u64 * tile
                     + p.dense.len() as u64 * PRICE_ROWS_BYTES
                     + p.hists as u64 * HIST_BYTES
             })
-            .sum()
+            .sum();
+        order as u64 + dense
     }
 
     /// The bytes the scan's budget leaves the predictor, set before each
@@ -542,6 +570,7 @@ impl Scan {
     /// export goes on as under `--valve-scope tile`.
     pub(crate) fn shed(&mut self) {
         self.shed = true;
+        self.order = HashMap::new();
         for p in self.levels.iter_mut().flatten() {
             p.dense = HashMap::new();
             p.hists = 0;
@@ -576,72 +605,123 @@ impl Scan {
     /// Forget everything: the scan restarts from the geometry.
     /// A shed scan stays shed: the rescan reads the same rows.
     pub(crate) fn reset(&mut self) {
-        let (shed, room) = (self.shed, self.room);
+        let kept = (self.shed, self.room, self.hold, self.by_input);
         *self = Self::new(self.levels.len());
-        (self.shed, self.room) = (shed, room);
+        (self.shed, self.room, self.hold, self.by_input) = kept;
+    }
+
+    /// Name rows by their input rows, in a file that holds a band's rows in
+    /// that order but not next to each other
+    /// ([`super::file::OverviewFile::rows_by_input`]).
+    pub(crate) fn name_rows(&mut self, by_input: bool) {
+        self.by_input = by_input;
+    }
+
+    /// Whether bands are held whole and sorted ([`Self::batch`]).
+    pub(crate) fn holds_bands(&self) -> bool {
+        self.hold
     }
 
     /// One batch of band `j`'s rows, row-aligned (`None`: no bbox), fanned
-    /// to `levels`.
+    /// to `levels`. `input` holds their input rows, when the file has them.
+    ///
+    /// Returns `false` for a band out of input order: its members before
+    /// this batch are sized already, so scan again after [`Self::reset`],
+    /// which then holds and sorts each band. No convert writes such a file;
+    /// one regrouped by hand still exports to the same tiles.
     pub(crate) fn batch(
         &mut self,
         j: usize,
         rows: &[Option<TileBounds>],
+        input: Option<&[u64]>,
         levels: RangeInclusive<usize>,
         zooms: &[u8],
         opts: &ExportOptions,
-    ) {
+    ) -> bool {
         if self.band != Some(j) {
             self.flush(zooms, opts);
             self.band = Some(j);
             self.band_rows = 0;
+            self.last_input = 0;
             self.pending_levels = levels;
         }
-        let mut rows = rows;
-        while !rows.is_empty() {
-            let take = rows.len().min(FLUSH_ROWS - self.pending.len());
-            self.pending.extend_from_slice(&rows[..take]);
-            rows = &rows[take..];
-            if self.pending.len() == FLUSH_ROWS {
+        if self.hold && !self.shed {
+            self.pending.extend_from_slice(rows);
+            self.pending_input
+                .extend_from_slice(input.unwrap_or_default());
+            return true;
+        }
+        if let Some(input) = input.filter(|i| !i.is_empty() && !self.shed) {
+            if self.last_input > input[0] || !input.is_sorted() {
+                self.hold = true;
+                return false;
+            }
+            self.last_input = input[input.len() - 1];
+        }
+        for (i, chunk) in rows.chunks(FLUSH_ROWS).enumerate() {
+            if self.pending.len() + chunk.len() > FLUSH_ROWS {
                 self.flush(zooms, opts);
             }
+            self.pending.extend_from_slice(chunk);
+            if let Some(input) = input.filter(|_| self.by_input) {
+                let names = &input[i * FLUSH_ROWS..][..chunk.len()];
+                self.pending_names.extend_from_slice(names);
+            }
         }
+        true
     }
 
-    /// Size the pending rows into every level they fan to: the levels in
-    /// the pool, each level's rows in file order, so a tile's state follows
+    /// Size the pending rows, in input order.
+    pub(crate) fn flush(&mut self, zooms: &[u8], opts: &ExportOptions) {
+        let input = std::mem::take(&mut self.pending_input);
+        let mut rows = std::mem::take(&mut self.pending);
+        if !self.shed && !input.is_sorted() {
+            let mut order: InputOrder = (0..).zip(rows.iter().copied()).collect();
+            order.par_sort_by_key(|r| input[r.0 as usize]);
+            rows = order.iter().map(|r| r.1).collect();
+            self.order.insert(self.band_index(), order);
+        }
+        for run in rows.chunks(FLUSH_ROWS) {
+            self.size(run, zooms, opts);
+        }
+        rows.clear();
+        self.pending = rows;
+        self.pending_names.clear();
+    }
+
+    /// The open band.
+    fn band_index(&self) -> u16 {
+        u16::try_from(self.band.expect("a band is open")).unwrap_or(u16::MAX)
+    }
+
+    /// Size `rows` into every level they fan to: the levels in
+    /// the pool, each level's rows in input order, so a tile's state follows
     /// its own members one by one.
     #[expect(
         clippy::disallowed_types,
         reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"
     )]
-    pub(crate) fn flush(&mut self, zooms: &[u8], opts: &ExportOptions) {
-        if self.pending.is_empty() {
-            return;
-        }
+    fn size(&mut self, pending: &[Option<TileBounds>], zooms: &[u8], opts: &ExportOptions) {
         let t = std::time::Instant::now();
-        let band = u16::try_from(self.band.expect("a band is open")).unwrap_or(u16::MAX);
-        let first = self.band_rows;
-        // Each row's bbox, its centre, and whether it is a point (a point's
-        // gap never counts: points never merge). Computed once for every
-        // level. Under drop only a point tile has a need, and no gap counts.
+        let band = self.band_index();
+        let (first, names) = (self.band_rows, &self.pending_names);
+        // Each row's bbox, and whether it is a point (a point's gap never
+        // counts: points never merge). Under drop only a point tile has a
+        // need, and no gap counts.
         let drop = opts.size_valve == SizeValve::Drop;
-        let rows: Vec<SizedRow> = self
-            .pending
+        let rows: Vec<SizedRow> = pending
             .par_iter()
             .enumerate()
             .with_min_len(2048)
             .filter_map(|(i, r)| {
-                let row = first + i as u64;
+                let row = names.get(i).copied().unwrap_or(first + i as u64);
                 let b = (*r)?;
-                let rect = Rect::new((b.lng_min, b.lat_min), (b.lng_max, b.lat_max));
-                let c = rect.center();
                 let point = b.lng_min == b.lng_max && b.lat_min == b.lat_max;
-                Some((b, world_box(&rect), world_xy(c.x, c.y), point, row))
+                Some((b, point, row))
             })
             .collect();
         // Per level, a window of rows at a time: per run of rows, each map's
-        // (key, row) members in file order; then each map follows its members
+        // (key, row) members in input order; then each map follows its members
         // in that order. A tile's state depends only on its members' order,
         // not on where runs or windows break.
         let range = self.pending_levels.clone();
@@ -669,7 +749,7 @@ impl Scan {
                         .enumerate()
                         .map(|(c, run)| {
                             let mut out: Fanned = std::array::from_fn(|_| Vec::new());
-                            for (i, (b, _, _, point, _)) in run.iter().enumerate() {
+                            for (i, (b, point, _)) in run.iter().enumerate() {
                                 let i = (start + c * FAN_ROWS + i) as u32;
                                 for_each_member_key(b, zoom, opts, |key| {
                                     let runs = &mut out[part(key)];
@@ -712,7 +792,7 @@ impl Scan {
                             });
                             for (n, i) in (before + 1 + u64::from(skip)..).zip(first + skip..=last)
                             {
-                                let (_, corners, centre, point, row) = &rows[i as usize];
+                                let (b, point, row) = &rows[i as usize];
                                 if t.run.0 != band || t.run.1 == 0 {
                                     if t.run.1 > t.best.1 {
                                         t.best = t.run;
@@ -728,12 +808,10 @@ impl Scan {
                                     continue;
                                 }
                                 let gap = match t.prev {
-                                    Some((b, p)) if b == band && !*point => {
-                                        gap_to_world_box(p, corners)
-                                    }
+                                    Some(p) if !*point => gap_to_box(p, b),
                                     _ => GAP_NONE,
                                 };
-                                t.prev = Some((band, *centre));
+                                t.prev = Some(box_centre(b));
                                 if n >= HIST_MIN_MEMBERS && gap != GAP_NONE {
                                     let hist = t.hist.get_or_insert_with(|| {
                                         charge(HIST_BYTES);
@@ -748,8 +826,7 @@ impl Scan {
                 }
             });
         self.over |= over.into_inner();
-        self.band_rows += self.pending.len() as u64;
-        self.pending.clear();
+        self.band_rows += pending.len() as u64;
         self.spent += t.elapsed();
     }
 
@@ -762,12 +839,25 @@ impl Scan {
 
     /// The rows `at` (one of [`Self::priced`]) is first priced by, as
     /// `(band, band row)`, in file order.
-    pub(crate) fn price_rows(&self, at: &SampleAt) -> impl Iterator<Item = (u16, u64)> + '_ {
-        self.levels[at.level][part(at.key)]
-            .dense
-            .get(&at.key)
+    pub(crate) fn price_rows(&self, at: &SampleAt) -> Vec<(u16, u64)> {
+        let dense = self.levels[at.level][part(at.key)].dense.get(&at.key);
+        let mut rows: Vec<_> = dense
             .into_iter()
             .flat_map(|t| t.price_rows.iter().map(|&r| unpack_row(r)))
+            .map(|(band, r)| match self.order.get(&band) {
+                Some(order) => (band, u64::from(order[r as usize].0)),
+                None => (band, r),
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows `at` spans in its band, as `(band row, bbox)` in input
+    /// order, when the band's file order is another.
+    pub(crate) fn sorted_span(&self, at: &SampleAt) -> Option<&[(u32, Option<TileBounds>)]> {
+        let order = self.order.get(&at.band)?;
+        Some(&order[at.row as usize..=at.last as usize])
     }
 
     /// The tiles worth a larger sample: estimated under `CANDIDATE_FIT` at
@@ -972,6 +1062,7 @@ pub(crate) fn predict_drop_need(count: u64, bytes: MemberBytes, caps: Caps) -> O
 /// Points 1e-6..9.7e-5 degrees apart along rows 0.1 degrees wide, from
 /// lon/lat 10: inside z10 tile (540, 483).
 pub(crate) fn dense_points(n: u32) -> Vec<Option<TileBounds>> {
+    use super::plane::lonlat::boxed;
     let (mut x, mut y) = (0.0, 0.0);
     (0..n)
         .map(|i| {
@@ -979,14 +1070,16 @@ pub(crate) fn dense_points(n: u32) -> Vec<Option<TileBounds>> {
             if x > 0.1 {
                 (x, y) = (0.0, y + 1e-4);
             }
-            Some(TileBounds::new(10.0 + x, 10.0 + y, 10.0 + x, 10.0 + y))
+            Some(boxed(10.0 + x, 10.0 + y, 10.0 + x, 10.0 + y))
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::plane::lonlat::boxed;
     use super::*;
+    use proptest::strategy::Strategy;
 
     #[test]
     fn bucket_and_quantile_round_trip() {
@@ -1028,12 +1121,12 @@ mod tests {
     fn inside(i: u32) -> TileBounds {
         let x = 10.0 + f64::from(i % 300) * 1e-4;
         let y = 10.0 + f64::from(i / 300) * 1e-5;
-        TileBounds::new(x, y, x + 1e-5, y + 1e-5)
+        boxed(x, y, x + 1e-5, y + 1e-5)
     }
 
     fn far(i: u32) -> TileBounds {
         let x = -60.0 + f64::from(i % 50) * 1e-3;
-        TileBounds::new(x, -30.0, x + 1e-4, -29.9999)
+        boxed(x, -30.0, x + 1e-4, -29.9999)
     }
 
     /// One scan of `bands`, each a band's rows, at z10.
@@ -1043,11 +1136,66 @@ mod tests {
         for (j, rows) in bands.iter().enumerate() {
             // Uneven batches, as a reader makes them.
             for chunk in rows.chunks(7_000) {
-                scan.batch(j, chunk, 0..=0, &zooms, &opts);
+                scan.batch(j, chunk, None, 0..=0, &zooms, &opts);
             }
         }
         scan.flush(&zooms, &opts);
         scan
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        /// #870: a band's rows in any order predict what they do in input
+        /// order, from the same sampled rows.
+        #[test]
+        fn a_shuffled_band_predicts_the_same(
+            (squares, order) in proptest::collection::vec((0.0f64..0.05, 0.0f64..0.05, 0u64..3), 1100..2600)
+                .prop_flat_map(|s| {
+                    let order: Vec<usize> = (0..s.len()).collect();
+                    (proptest::strategy::Just(s), proptest::strategy::Just(order).prop_shuffle())
+                }),
+            batch in 1usize..900,
+        ) {
+            let (zooms, opts) = ([10u8], ExportOptions::default());
+            let mut input = 0;
+            let rows: Vec<(u64, Option<TileBounds>)> = squares
+                .iter()
+                .map(|&(x, y, skip)| {
+                    input += 1 + skip;
+                    (input, Some(boxed(10.0 + x, 10.0 + y, 10.001 + x, 10.001 + y)))
+                })
+                .collect();
+            let shuffled: Vec<_> = order.iter().map(|&i| rows[i]).collect();
+            let predicted = |rows: &[(u64, Option<TileBounds>)]| {
+                let mut scan = Scan::new(1);
+                while !rows.chunks(batch).all(|c| {
+                    let (input, boxes): (Vec<_>, Vec<_>) = c.iter().copied().unzip();
+                    scan.batch(0, &boxes, Some(&input), 0..=0, &zooms, &opts)
+                }) {
+                    scan.reset();
+                }
+                scan.flush(&zooms, &opts);
+                let at = scan.priced();
+                let bytes = at.iter().map(|s| ((0, s.key), (1000.0, 1000.0))).collect();
+                let samples: Vec<Vec<u64>> = at
+                    .iter()
+                    .map(|s| {
+                        let mut of: Vec<_> = scan
+                            .price_rows(s)
+                            .into_iter()
+                            .map(|(_, r)| rows[r as usize].0)
+                            .collect();
+                        of.sort_unstable();
+                        of
+                    })
+                    .collect();
+                let needs = scan.predict(&zooms, &bytes, &opts);
+                (samples, needs, scan.into_tile_counts())
+            };
+            let want = predicted(&rows);
+            proptest::prop_assert!(!want.1.merge.is_empty(), "nothing to predict");
+            proptest::prop_assert_eq!(want, predicted(&shuffled));
+        }
     }
 
     fn key_of(b: TileBounds) -> u64 {
@@ -1134,6 +1282,7 @@ mod tests {
                 // The sampled rows, by identity.
                 rows[s[0].row as usize].0,
                 scan.price_rows(&s[0])
+                    .into_iter()
                     .map(|(_, r)| rows[r as usize].0)
                     .collect::<Vec<_>>(),
                 scan.predict(&[10], &bytes, &opts),
@@ -1168,7 +1317,7 @@ mod tests {
                 .unwrap();
             pool.install(|| {
                 let mut scan = Scan::new(1);
-                scan.batch(0, &rows, 0..=0, &zooms, opts);
+                scan.batch(0, &rows, None, 0..=0, &zooms, opts);
                 scan.flush(&zooms, opts);
                 (scan.priced().len(), scan.predict(&zooms, &bytes, opts))
             })
@@ -1204,7 +1353,7 @@ mod tests {
         let bytes = HashMap::from([((0, key), (100.0, 20.0))]);
         let predict = |opts: &ExportOptions| {
             let mut scan = Scan::new(1);
-            scan.batch(0, &rows, 0..=0, &zooms, opts);
+            scan.batch(0, &rows, None, 0..=0, &zooms, opts);
             scan.flush(&zooms, opts);
             scan.predict(&zooms, &bytes, opts)
         };
@@ -1360,9 +1509,9 @@ mod tests {
             .map(|i| {
                 let x = f64::from(i % 7);
                 Some(if i % 2 == 0 {
-                    TileBounds::new(-30.0 + x, -20.0, 30.0 + x, 20.0)
+                    boxed(-30.0 + x, -20.0, 30.0 + x, 20.0)
                 } else {
-                    TileBounds::new(x, 1.0, x + 1e-4, 1.0001)
+                    boxed(x, 1.0, x + 1e-4, 1.0001)
                 })
             })
             .collect();
@@ -1376,11 +1525,11 @@ mod tests {
             "{members}: the flush must cut windows"
         );
         let mut whole = Scan::new(1);
-        whole.batch(0, &rows, 0..=0, &zooms, &opts);
+        whole.batch(0, &rows, None, 0..=0, &zooms, &opts);
         whole.flush(&zooms, &opts);
         let mut by_row = Scan::new(1);
         for row in rows.chunks(1) {
-            by_row.batch(0, row, 0..=0, &zooms, &opts);
+            by_row.batch(0, row, None, 0..=0, &zooms, &opts);
             by_row.flush(&zooms, &opts);
         }
         assert!(!whole.priced().is_empty());
@@ -1389,16 +1538,15 @@ mod tests {
     }
 
     /// The bound a flush windows by never undercounts the members a row
-    /// fans to: inside the world, across the antimeridian, past 180°.
+    /// fans to: inside the world, past 180°.
     #[test]
     fn member_tiles_bound_covers_every_member() {
         let opts = ExportOptions::default();
         for b in [
-            TileBounds::new(10.0, 10.0, 10.0, 10.0),
-            TileBounds::new(-30.0, -20.0, 30.0, 20.0),
-            TileBounds::new(170.0, -5.0, -170.0, 5.0),
-            TileBounds::new(179.9, 0.0, 200.0, 1.0),
-            TileBounds::new(-180.0, -85.0, 180.0, 85.0),
+            boxed(10.0, 10.0, 10.0, 10.0),
+            boxed(-30.0, -20.0, 30.0, 20.0),
+            boxed(179.9, 0.0, 200.0, 1.0),
+            boxed(-180.0, -85.0, 180.0, 85.0),
         ] {
             for zoom in [0u8, 3, 6, 9] {
                 let mut n = 0u64;
@@ -1430,11 +1578,11 @@ mod tests {
     #[test]
     fn a_flush_stops_adding_dense_state_at_its_room() {
         let (zooms, opts) = ([6u8], ExportOptions::default());
-        let rows = vec![Some(TileBounds::new(-179.0, -80.0, 179.0, 80.0)); 1_100];
+        let rows = vec![Some(boxed(-179.0, -80.0, 179.0, 80.0)); 1_100];
         let held = |room: u64| {
             let mut scan = Scan::new(1);
             scan.set_room(room);
-            scan.batch(0, &rows, 0..=0, &zooms, &opts);
+            scan.batch(0, &rows, None, 0..=0, &zooms, &opts);
             scan.flush(&zooms, &opts);
             (scan.outgrew(), scan.resident_bytes())
         };

@@ -10,7 +10,7 @@ which otherwise gets a random temp path.
 $ tylertoo overture-names.parquet names.pmtiles --max-zoom 6 --keep-overview names-ov.parquet
   intermediate overview: names-ov.parquet ([..], retained)
 ✓ Converted overture-names.parquet → names.pmtiles
-  8 tiles across z0..z6 in [..]s
+  7 tiles across z0..z6 in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -60,12 +60,12 @@ Exporting ov.parquet → out.pmtiles
   z0  (level 0):       1 tiles,         1 features
   z1  (level 1):       1 tiles,         1 features
   z2  (level 2):       1 tiles,         3 features
-  z3  (level 3):       2 tiles,         6 features
+  z3  (level 3):       1 tiles,         4 features
   z4  (level 4):       1 tiles,         5 features
   z5  (level 5):       1 tiles,         9 features
   z6  (level 6):       1 tiles,        20 features
 
-✓ 8 tiles, 45 features, 0 oversized tiles in [..]s
+✓ 7 tiles, 43 features, 0 oversized tiles in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -76,19 +76,18 @@ z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
 1      1    155   155  155  155  155
 2      1    214   214  214  214  214
-3      2    419   209  184  235  235
+3      1    235   235  235  235  235
 4      1    258   258  258  258  258
 5      1    345   345  345  345  345
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
 5   5  12    345
 4   2   6    258
 3   1   3    235
 2   0   1    214
-3   1   2    184
 0   0   0    155
 1   0   0    155
 
@@ -113,12 +112,12 @@ Merging 1 archive(s) → merged.pmtiles
   z0           1 tiles
   z1           1 tiles
   z2           1 tiles
-  z3           2 tiles
+  z3           1 tiles
   z4           1 tiles
   z5           1 tiles
   z6           1 tiles
 
-✓ 8 tiles (8 unique) from 1 archive(s), z0..z6 in [..]s
+✓ 7 tiles (7 unique) from 1 archive(s), z0..z6 in [..]s
 
 ```
 
@@ -133,19 +132,18 @@ z  tiles  total  mean  p50  p99  max
 0      1    155   155  155  155  155
 1      1    155   155  155  155  155
 2      1    214   214  214  214  214
-3      2    419   209  184  235  235
+3      1    235   235  235  235  235
 4      1    258   258  258  258  258
 5      1    345   345  345  345  345
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
 5   5  12    345
 4   2   6    258
 3   1   3    235
 2   0   1    214
-3   1   2    184
 0   0   0    155
 1   0   0    155
 

@@ -48,13 +48,6 @@ fn mercator_y(lat: f64) -> f64 {
     lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() / PI
 }
 
-/// Mercator y as a fraction from the world's north edge (0) to its south
-/// edge (1).
-#[inline]
-pub fn mercator_y_fraction(lat: f64) -> f64 {
-    (1.0 - mercator_y(lat)) / 2.0
-}
-
 /// A lon/lat position in world units.
 #[inline]
 pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {
@@ -155,12 +148,19 @@ impl Grid {
     /// NaN to the world's centre.
     #[inline]
     pub fn cell(self, c: Coord<f64>) -> (i64, i64) {
-        let limit = CELL_LIMIT as f64;
-        let index = |v: f64| {
-            let edge = i64::from(v == HALF_WORLD);
-            (v * self.scale()).floor().clamp(-limit, limit) as i64 + self.half() - edge
-        };
-        (index(c.x), index(-c.y))
+        (self.index(c.x), self.index(-c.y))
+    }
+
+    /// Runs for every vertex decoded and packed. The cast saturates.
+    #[inline(always)]
+    fn index(self, v: f64) -> i64 {
+        let edge = i64::from(v == HALF_WORLD);
+        ((v * self.scale()).floor() as i64).clamp(-CELL_LIMIT, CELL_LIMIT) + self.half() - edge
+    }
+
+    /// Half a cell, in world units: how far a snap moves a position at most.
+    pub fn half_cell(self) -> f64 {
+        0.5 / self.scale()
     }
 
     /// The centre of a cell, in world units: exact.
@@ -181,7 +181,7 @@ impl Grid {
 
     /// Append `g`, in world units, to `buf`. Any geometry that is already on
     /// cell centres comes back from [`Self::unpack`] bit for bit, except a
-    /// ring of one vertex, which comes back empty.
+    /// ring of one vertex, which comes back closed by itself.
     pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
         Packer {
             grid: self,
@@ -205,6 +205,28 @@ impl Grid {
         let g = u.geometry(0)?;
         if u.rest.is_empty() {
             Ok(g)
+        } else {
+            Err(GridError::TrailingBytes(u.rest.len()))
+        }
+    }
+
+    /// The cells the vertices of the geometry `bytes` holds span, `[xmin,
+    /// ymin, xmax, ymax]` inclusive; `None` when it has none. It builds
+    /// nothing, and fails where [`Self::unpack`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::unpack`].
+    pub fn span(self, bytes: &[u8]) -> Result<Option<[i64; 4]>, GridError> {
+        let mut u = Unpacker {
+            grid: self,
+            rest: bytes,
+            at: (0, 0),
+        };
+        let mut span = None;
+        u.span(0, &mut span)?;
+        if u.rest.is_empty() {
+            Ok(span)
         } else {
             Err(GridError::TrailingBytes(u.rest.len()))
         }
@@ -266,7 +288,7 @@ impl Packer<'_> {
         self.count(1 + p.interiors().len());
         for r in std::iter::once(p.exterior()).chain(p.interiors()) {
             // `geo` closes every ring, so the last vertex repeats the first.
-            let open = &r.0[..r.0.len().saturating_sub(1)];
+            let open = &r.0[..r.0.len() - usize::from(r.0.len() > 1)];
             self.count(open.len());
             self.coords(open);
         }
@@ -349,18 +371,75 @@ impl Unpacker<'_> {
 
     #[inline]
     fn coord(&mut self) -> Result<Coord<f64>, GridError> {
-        self.at = (self.step(self.at.0)?, self.step(self.at.1)?);
+        self.next()?;
         Ok(self.grid.centre(self.at))
     }
 
-    /// `n` vertices, `closed` by the first one if they are a ring. A vertex
-    /// takes two bytes or more, so the count is checked against the bytes
-    /// left before it sizes anything.
-    fn coords(&mut self, closed: bool) -> Result<Vec<Coord<f64>>, GridError> {
+    #[inline]
+    fn next(&mut self) -> Result<(), GridError> {
+        self.at = (self.step(self.at.0)?, self.step(self.at.1)?);
+        Ok(())
+    }
+
+    /// A count of vertices. One takes two bytes or more, so the count is
+    /// checked against the bytes left before it sizes anything.
+    fn vertices(&mut self) -> Result<u64, GridError> {
         let n = self.varint()?;
         if n > self.rest.len() as u64 / 2 {
             return Err(GridError::Count(n));
         }
+        Ok(n)
+    }
+
+    /// [`Grid::span`] of the next geometry, added to `span`.
+    fn span(&mut self, depth: usize, span: &mut Option<[i64; 4]>) -> Result<(), GridError> {
+        let mut run = |u: &mut Self, n: u64| {
+            for _ in 0..n {
+                u.next()?;
+                let (x, y) = u.at;
+                let [x0, y0, x1, y1] = span.unwrap_or([x, y, x, y]);
+                *span = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+            }
+            Ok(())
+        };
+        let mut lines = |u: &mut Self, n: u64| {
+            (0..n).try_for_each(|_| {
+                let n = u.vertices()?;
+                run(u, n)
+            })
+        };
+        let rings = |u: &mut Self| match u.varint()? {
+            0 => Err(GridError::Count(0)),
+            n => Ok(n),
+        };
+        let (&kind, rest) = self.rest.split_first().ok_or(GridError::Varint)?;
+        self.rest = rest;
+        match kind {
+            0 => run(self, 1),
+            1 | 8 => run(self, 2),
+            2 | 4 => lines(self, 1),
+            3 => {
+                let n = rings(self)?;
+                lines(self, n)
+            }
+            5 => {
+                let n = self.varint()?;
+                lines(self, n)
+            }
+            6 => (0..self.varint()?).try_for_each(|_| {
+                let n = rings(self)?;
+                lines(self, n)
+            }),
+            7 if depth > MAX_NESTING_DEPTH => Err(GridError::TooDeep),
+            7 => (0..self.varint()?).try_for_each(|_| self.span(depth + 1, span)),
+            9 => run(self, 3),
+            k => Err(GridError::Kind(k)),
+        }
+    }
+
+    /// Vertices, `closed` by the first one if they are a ring.
+    fn coords(&mut self, closed: bool) -> Result<Vec<Coord<f64>>, GridError> {
+        let n = self.vertices()?;
         let mut out = Vec::with_capacity(n as usize + usize::from(closed));
         for _ in 0..n {
             out.push(self.coord()?);
@@ -438,7 +517,9 @@ impl Unpacker<'_> {
 pub fn fuzz_unpack(bytes: &[u8]) -> Result<(), GridError> {
     let (&e, bytes) = bytes.split_first().ok_or(GridError::Varint)?;
     let grid = Grid::for_tiles(e % 32, 4096);
-    let g = grid.unpack(bytes)?;
+    let g = grid.unpack(bytes);
+    assert_eq!(grid.span(bytes).err(), g.as_ref().err().cloned());
+    let g = g?;
     let mut again = Vec::new();
     grid.pack(&mut again, &g);
     assert_eq!(grid.unpack(&again).as_ref(), Ok(&g));
@@ -447,10 +528,24 @@ pub fn fuzz_unpack(bytes: &[u8]) -> Result<(), GridError> {
 
 #[cfg(test)]
 mod tests {
-    use geo::{coord, line_string, point, polygon, GeometryCollection, MapCoords};
+    use geo::{coord, line_string, point, polygon, CoordsIter, GeometryCollection, MapCoords};
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn a_ring_of_one_vertex_keeps_it() {
+        let grid = Grid::for_tiles(14, 4096);
+        let at = grid.snap(from_lnglat(1.0, 2.0));
+        let one = Polygon::new(LineString(vec![at]), vec![]);
+        assert_eq!(one.exterior().0.len(), 1);
+        let mut buf = Vec::new();
+        grid.pack(&mut buf, &one.into());
+        let Ok(Geometry::Polygon(back)) = grid.unpack(&buf) else {
+            panic!("no polygon");
+        };
+        assert_eq!(back.exterior().0, [at, at]);
+    }
 
     fn round_trip(grid: Grid, g: &Geometry<f64>) -> Geometry<f64> {
         let mut buf = Vec::new();
@@ -484,7 +579,7 @@ mod tests {
 
     fn leaf() -> impl Strategy<Value = Geometry<f64>> {
         let coords = |n| prop::collection::vec(position(), n);
-        // Closed by `geo`, so no ring has the one vertex that is not kept.
+        // Closed by `geo`, so no ring has one vertex, which comes back twice.
         let ring = || coords(0..6).prop_filter("one vertex", |c| c.len() != 1);
         let poly = move || {
             (ring(), prop::collection::vec(ring(), 0..3)).prop_map(|(e, i)| {
@@ -520,7 +615,14 @@ mod tests {
         #[test]
         fn a_packed_geometry_comes_back_snapped(grid in grid(), g in geometry()) {
             let snapped = g.map_coords(|c| grid.snap(c));
-            prop_assert_eq!(round_trip(grid, &g), snapped);
+            prop_assert_eq!(round_trip(grid, &g), snapped.clone());
+            let span = snapped.coords_iter().map(|c| grid.cell(c)).fold(None, |s, (x, y)| {
+                let [x0, y0, x1, y1] = s.unwrap_or([x, y, x, y]);
+                Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)])
+            });
+            let mut bytes = Vec::new();
+            grid.pack(&mut bytes, &g);
+            prop_assert_eq!(grid.span(&bytes), Ok(span));
         }
 
         /// A centre is inside its own cell, up to just under half a cell away.

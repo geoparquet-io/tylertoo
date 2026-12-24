@@ -117,7 +117,7 @@ use arrow_array::{
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, Schema};
 use crossbeam_channel::{Receiver, Sender};
-use geo::{BoundingRect, CoordsIter, Geometry, MapCoords};
+use geo::{BoundingRect, CoordsIter, Geometry, MapCoords, MapCoordsInPlace};
 use geoarrow::array::from_arrow_array;
 use geoarrow_array::GeoArrowArray;
 #[cfg(test)]
@@ -160,10 +160,10 @@ use crate::{
     compression::{Compression, TileGzipCache},
     dedup::TileHasher,
     input::InputError,
-    input_set::{ConvertSource, RowGroupSelection},
+    input_set::RowGroupSelection,
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
-    tile::{tile_ranges_for_bbox, BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
+    tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
     vector_tile::tile::GeomType,
     TilesetMetadata,
 };
@@ -178,7 +178,9 @@ mod columns;
 mod coverage_fill;
 mod driver;
 mod encode;
+mod file;
 mod plan;
+mod plane;
 mod scan;
 mod store;
 mod valve;
@@ -186,8 +188,10 @@ pub(crate) mod variable_depth;
 pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
-pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
-use self::{collect::*, columns::*, driver::*, encode::*, plan::*, scan::*, store::*, valve::*};
+use self::{
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
+    store::*, valve::*,
+};
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
     encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
@@ -197,12 +201,12 @@ pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::zoom_for_level,
     plan::PARTITION_WAVE_AUTO, plan::PARTITION_WAVE_MIN,
 };
-use coalesce_valve::RowGapCursor;
+use coalesce_valve::GapBox;
 struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
     auto_wave: bool,
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
     /// The historical member price for the hard refusal, without valve workspace.
     fit_member_bytes: Option<u64>,
     /// The run's profile: the per-level #311 guard sizes under it.
@@ -211,8 +215,6 @@ struct PartitionBudget {
     fit_limit: Option<MemoryLimit>,
 }
 
-#[cfg(test)]
-use coalesce_valve::GAP_NONE;
 mod feature_id;
 use feature_id::{
     feature_id_values, resolve_feature_id, validate_feature_id_column, ResolvedFeatureId,
@@ -1754,19 +1756,19 @@ pub fn predicted_valve_floors(
     // The export it predicts validates and applies these first.
     options.validate()?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let reader = OverviewReader::open(overview)?;
-    let crs = crs_from_descriptor(reader.resolved_schema(), overview, &diagnostics)?;
+    let reader = OverviewFile::open(overview)?;
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
+    let plane = reader.plane(zooms[zooms.len() - 1], options, &diagnostics)?;
     let mut budget = export_budget();
     let band = BandRead {
-        source: reader.source(),
+        file: &reader,
         budget,
         profile: options.profile,
     };
     let cols = resolve_export_columns((&reader, band), options, &zooms)?;
     let (_, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
         &mut budget,
@@ -2117,13 +2119,11 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let reader = OverviewReader::open(input_path)?;
+    let reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
         variable_depth::check_file(&meta, reader.mode())?;
     }
-    let crs = crs_from_descriptor(reader.resolved_schema(), input_path, diagnostics)?;
-
     let num_levels = reader.num_levels();
     // #371: every level's zoom is resolved (and ceiling-checked) before any
     // scan runs — a level whose GSD implies a zoom past `MAX_ZOOM` fails here
@@ -2137,6 +2137,7 @@ fn export_pmtiles_validated(
     // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
     // silently (pre-#506) and what it does now if left unrejected.
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
+    let plane = reader.plane(level_zooms[num_levels - 1], options, diagnostics)?;
     // #498: the zooms this export will actually emit, which is what #380's
     // declared-minimum rules must be measured against. A data shard starts at
     // the pivot however coarse the overview file is (the coarser levels belong
@@ -2211,7 +2212,7 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
@@ -2220,7 +2221,7 @@ fn export_pmtiles_validated(
         &level_zooms,
     )?;
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
-    let member_bytes = fit_member_bytes.map(|bytes| export_member_resident_bytes(bytes, options));
+    let member = export_member_price(&reader, &published, mean_member_bytes, options);
 
     // Writer: field metadata + layer name are derived from the first level's
     // schema (property columns, level/covering excluded).
@@ -2263,7 +2264,7 @@ fn export_pmtiles_validated(
     }
     writer.set_fields(field_metadata(
         reader.schema(),
-        reader.resolved_schema().geometry_index(),
+        reader.geometry_index(),
         &published,
     ));
 
@@ -2295,7 +2296,7 @@ fn export_pmtiles_validated(
     // full build does.
     let (mut scans, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&published, feature_id.as_ref()),
         (options, &level_zooms),
         budget,
@@ -2314,12 +2315,12 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
         ),
-        crs,
+        plane,
         options,
         budget,
         diagnostics,
@@ -2359,7 +2360,7 @@ fn export_pmtiles_validated(
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         fit_member_bytes,
         profile: options.profile,
         budget: *budget,
@@ -2397,10 +2398,12 @@ fn export_pmtiles_validated(
     // An explicit wave sizes the cap from its width alone, as #311 does.
     // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
     // before the store's grant below, like every other plan decision.
+    let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
     let group_cap = level_group_member_cap(
         ceiling_wave,
         partition_target,
-        member_bytes.filter(|_| auto_wave),
+        member.filter(|_| auto_wave),
+        encoding,
         options.profile,
         auto_wave.then_some(&*budget),
     );
@@ -2463,11 +2466,11 @@ fn export_pmtiles_validated(
                 // is not charged to the budget; charge a `grant_read_ahead`
                 // if a profile shows the fill's peak RSS growing.
                 band: BandRead {
-                    source: reader.source(),
+                    file: &reader,
                     budget: *budget,
                     profile: options.profile,
                 },
-                crs,
+                plane,
                 plans: &plans,
                 opts: options,
                 published: &published,
@@ -2511,7 +2514,8 @@ fn export_pmtiles_validated(
     let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
-        member_bytes,
+        member,
+        encoding,
         profile: options.profile,
     });
     #[cfg(test)]
@@ -2537,7 +2541,7 @@ fn export_pmtiles_validated(
     let template = ExportLevelCtx {
         reader: &reader,
         band: BandRead {
-            source: reader.source(),
+            file: &reader,
             // shortcut: the read-ahead is sized from the budget as the levels
             // start and is not charged to it (the old one-thread pipe was not
             // either); charge a `grant_read_ahead` per band read if a profile
@@ -2549,7 +2553,7 @@ fn export_pmtiles_validated(
         plan: &unplanned.1,
         level_idx: 0,
         num_levels,
-        crs,
+        plane,
         published: &published,
         feature_id: feature_id.as_ref(),
         options,
@@ -2558,7 +2562,7 @@ fn export_pmtiles_validated(
         fills: None,
         terminals: &[],
         level_read,
-        member_bytes,
+        member,
         pins: pins.as_ref(),
         floors: Some(&floors),
         #[cfg(test)]
@@ -2611,7 +2615,7 @@ fn export_pmtiles_validated(
                     probe: variable_depth::Probe {
                         reader: &reader,
                         band: template.band,
-                        crs,
+                        plane,
                         published: &published,
                         feature_id: feature_id.as_ref(),
                         options,
@@ -2844,20 +2848,34 @@ impl ExportReport {
 /// One member's estimated resident size (#665): [`member_resident_bytes`]
 /// over the finest level's mean stored row size and the properties every
 /// member carries. The [`check_levels_fit`] refusal uses this price; wave,
-/// group and store fits add merge-valve workspace through
-/// [`export_member_resident_bytes`]. Neither affects output bytes.
-/// Pulled out of `export_pmtiles_run` to keep it
-/// under clippy's function-length ceiling.
+/// group and store fits use [`export_member_price`]. Neither affects output
+/// bytes.
 fn export_member_bytes(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     published: &PublishedNames,
     mean_stored_bytes: Option<u64>,
 ) -> Option<u64> {
-    let properties = reader
-        .resolved_schema()
-        .geometry_index()
-        .map_or(0, |g| property_columns(reader.schema(), g, published).len());
+    let properties = published_properties(reader, published);
     mean_stored_bytes.map(|mean| member_resident_bytes(mean, properties))
+}
+
+/// What the planner takes a member to cost; `None`, as for a file of empty
+/// rows, when the footer does not tell.
+fn export_member_price(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+    mean_stored_bytes: Option<u64>,
+    options: &ExportOptions,
+) -> Option<MemberPrice> {
+    let properties = published_properties(reader, published);
+    mean_stored_bytes.map(|mean| MemberPrice::new(mean, properties, options))
+}
+
+/// How many properties every member carries.
+fn published_properties(reader: &OverviewFile, published: &PublishedNames) -> usize {
+    reader
+        .geometry_index()
+        .map_or(0, |g| property_columns(reader.schema(), g, published).len())
 }
 
 #[cfg(test)]

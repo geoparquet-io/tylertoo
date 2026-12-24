@@ -590,6 +590,9 @@ impl LevelsWriter {
                 expected: self.drawn.len(),
             });
         }
+        for (level, &drawn) in self.meta.levels.iter_mut().zip(&self.drawn) {
+            level.features = drawn;
+        }
         let mut put = |key: &str, value: String| {
             self.writer
                 .append_key_value_metadata(KeyValue::new(key.to_string(), value));

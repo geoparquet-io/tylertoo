@@ -14,7 +14,7 @@ fn valve_encode_peak_live_bytes_matches_price() {
     valve_encode_ledger(
         "squares",
         square_members(100_000, true),
-        (5_960_687_766_429_934_319, Some(9_520_880_044_975_794_392)),
+        (14_815_927_911_049_792_667, Some(6_434_140_669_707_662_032)),
     );
 }
 
@@ -24,7 +24,7 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
     valve_encode_ledger(
         "vertex-heavy",
         vertex_heavy_members(100_000),
-        (14_617_291_466_410_147_389, Some(1_039_302_976_210_442_976)),
+        (363_951_026_236_773_233, Some(6_045_468_877_876_651_176)),
     );
 }
 
@@ -51,7 +51,7 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
             &[],
             &mut FillTally::default(),
@@ -103,17 +103,11 @@ fn vertex_heavy_members(rows: usize) -> Vec<Member> {
                 let radius = 10.0 + 2.0 * (7.0 * angle + i as f64 * 0.01).sin();
                 let x = x + radius * angle.cos();
                 let y = y + radius * angle.sin();
-                (
-                    x / 4096.0 * 360.0 - 180.0,
-                    (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                        .sinh()
-                        .atan()
-                        .to_degrees(),
-                )
+                unproject(x, y)
             })
             .collect();
         ring.push(ring[0]);
-        m.geom = Geometry::Polygon(Polygon::new(LineString::from(ring), Vec::new())).into();
+        m.geom = Geometry::Polygon(Polygon::new(LineString::from(ring), Vec::new()));
     }
     members
 }
@@ -150,8 +144,16 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
         bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 0.0, 0.0)),
         members: 100_000,
     }];
+    let price = |bytes| Some(MemberPrice::flat(bytes));
     let cap = |bytes, budget: &MemoryBudget| {
-        level_group_member_cap(8, 100_000, Some(bytes), MemoryProfile::Auto, Some(budget))
+        level_group_member_cap(
+            8,
+            100_000,
+            price(bytes),
+            0,
+            MemoryProfile::Auto,
+            Some(budget),
+        )
     };
     // The widest wave a level of eight such partitions cuts into at
     // ceiling 8 (#876).
@@ -164,7 +166,7 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
                 members: partitions[0].members,
             })
             .collect();
-        let cap = memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, budget);
+        let cap = memory_safe_wave_members(price(bytes), 0, MemoryProfile::Auto, budget);
         LevelPlan::cut(0, eight, 8, cap).widest_wave()
     };
     let tight = MemoryBudget::with_available(Some(1024 * 1024 * 1024));
@@ -197,7 +199,7 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
                 partition_target: 100_000,
                 ceiling_wave: 8,
                 auto_wave: true,
-                member_bytes: Some(merged),
+                member: Some(MemberPrice::flat(merged)),
                 fit_member_bytes: Some(base),
                 profile: MemoryProfile::Auto,
                 budget,
@@ -209,7 +211,14 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
         )
     };
     let plans = plan(base * 100_000).expect("the pre-valve refusal price must still fit");
-    let cap = |bytes| memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, &budget);
+    let cap = |bytes| {
+        memory_safe_wave_members(
+            Some(MemberPrice::flat(bytes)),
+            0,
+            MemoryProfile::Auto,
+            &budget,
+        )
+    };
     assert_eq!(
         plans[0].wave_starts,
         cut_waves(&plans[0].partitions, 8, cap(merged)).0
@@ -230,8 +239,9 @@ fn byte_fingerprints(mvt: &TileMvt) -> (u64, Option<u64>) {
 fn valve_coalescing_defers_polygon_clones_until_plain_geometry_is_needed() {
     let members = square_members(3, true);
     let ordered: Vec<_> = members.iter().collect();
+    let gaps = coalesce_valve::tile_gaps(&ordered);
     let (merged, counts) =
-        valve_counter::measure(|| coalesce_valve::coalesce_members(&ordered, u64::MAX));
+        valve_counter::measure(|| coalesce_valve::coalesce_members(&ordered, &gaps, u64::MAX));
     assert_eq!(merged.len(), 1);
     assert_eq!(
         counts.polygon_clones, 0,
@@ -252,6 +262,11 @@ fn dense_members(rows: usize) -> Vec<Member> {
     square_members(rows, false)
 }
 
+/// A z0 tile-unit position on the export's plane.
+fn unproject(x: f64, y: f64) -> (f64, f64) {
+    ((x / 4096.0 - 0.5) * WORLD, (0.5 - y / 4096.0) * WORLD)
+}
+
 fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
     let side = (rows as f64).sqrt().ceil() as usize;
     let step = if overlapping {
@@ -265,15 +280,6 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         (seed >> 11) as f64 / ((1u64 << 53) as f64)
-    };
-    let unproject = |x: f64, y: f64| {
-        (
-            x / 4096.0 * 360.0 - 180.0,
-            (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                .sinh()
-                .atan()
-                .to_degrees(),
-        )
     };
     let geoms: Vec<Geometry<f64>> = (0..rows)
         .map(|i| {
@@ -304,18 +310,17 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
             ))
         })
         .collect();
-    let gaps = RowGapCursor::new(vec![(0, rows as u64)]).batch(&geoms);
     let parcel_key: Arc<str> = Arc::from("parcel");
     let class_key: Arc<str> = Arc::from("class");
     geoms
         .into_iter()
-        .zip(gaps)
         .enumerate()
-        .map(|(i, (geom, (gap, band)))| Member {
+        .map(|(i, geom)| Member {
             key: tile_key(0, 0, 0),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: geom.into(),
+            bbox: GapBox::of(&geom),
+            geom,
             props: SharedProps::new(vec![
                 (Arc::clone(&parcel_key), PropertyValue::UInt(i as u64)),
                 (
@@ -324,8 +329,7 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
                 ),
             ]),
             id: Some(i as u64),
-            gap,
-            band,
+            layer: 0,
         })
         .collect()
 }
@@ -343,7 +347,7 @@ fn check_work(rows: usize) {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
             &[],
             &mut FillTally::default(),
@@ -423,7 +427,7 @@ fn valve_work_overlapping_parts_is_bounded() {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &ExportOptions {
                 tile_size_limit: Some(rows * 2),
                 compressed_tile_size_limit: Some(rows / 2),
@@ -487,7 +491,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
                     m.props = SharedProps::new(props);
                 }
                 if drop_only {
-                    m.gap = GAP_NONE;
+                    m.bbox = GapBox::NONE;
                 }
             }
             members.reverse();
@@ -498,7 +502,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
                 feature_order: order,
                 ..Default::default()
             };
-            let bounds = TileCoord::new(0, 0, 0).bounds();
+            let bounds = tile_box(TileCoord::new(0, 0, 0));
             let diagnostics = crate::diagnostics::Diagnostics::default();
             let cache = test_gzip_cache();
             let (mvt, c) = valve_counter::measure(|| {
@@ -519,7 +523,8 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             if !matches!(opts.feature_order, FeatureOrder::Input) {
                 ordered.sort_unstable_by_key(|m| m.seq);
             }
-            let merged = coalesce_valve::coalesce_members(&ordered, mvt.valve.mingap);
+            let gaps = coalesce_valve::tile_gaps(&ordered);
+            let merged = coalesce_valve::coalesce_members(&ordered, &gaps, mvt.valve.mingap);
             let mut feats: Vec<_> = merged.iter().collect();
             // Reference: the original two stable sorts, followed by plain
             // encoding, independent of the valve's ranks and geometry cache.

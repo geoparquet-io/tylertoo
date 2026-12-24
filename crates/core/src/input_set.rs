@@ -74,9 +74,44 @@ pub struct SingleSource {
     meta: std::sync::OnceLock<PartMeta>,
     /// Root columns every read is restricted to (#386); `None` = all.
     projection: std::sync::OnceLock<Vec<usize>>,
-    /// The file leaves every read is restricted to, within the roots it
-    /// asks for ([`ConvertSource::leaf_view`]); `None` = all.
-    leaves: Option<Vec<usize>>,
+    /// What every read is restricted to ([`ConvertSource::leaf_view`]).
+    view: Option<Box<LeafView>>,
+}
+
+/// Part of a Parquet file.
+#[derive(Debug, Default)]
+pub(crate) struct LeafView {
+    /// The leaves read, of the roots a read asks for.
+    pub leaves: Vec<usize>,
+    pub rows: Option<ViewRows>,
+}
+
+/// The rows of a file a [`LeafView`] reads, in batches of any size.
+#[derive(Debug)]
+pub(crate) struct ViewRows {
+    /// Per row group, the rows decoded; `None` = all.
+    pub decoded: Arc<Vec<Option<tylertoo_io::RowSelection>>>,
+    /// Of those, a read that has this struct column delivers the rows whose
+    /// first child, a binary one, holds any bytes.
+    pub filled: String,
+}
+
+impl ViewRows {
+    fn keep(&self, batch: RecordBatch) -> Result<RecordBatch, arrow_schema::ArrowError> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::Array;
+        let Some(column) = batch.column_by_name(&self.filled) else {
+            return Ok(batch);
+        };
+        let bytes = column.as_struct().column(0).as_binary::<i32>();
+        let filled: arrow_array::BooleanArray = (0..bytes.len())
+            .map(|i| Some(bytes.is_valid(i) && bytes.value_length(i) > 0))
+            .collect();
+        if filled.true_count() == batch.num_rows() {
+            return Ok(batch);
+        }
+        arrow_select::filter::filter_record_batch(&batch, &filled)
+    }
 }
 
 impl SingleSource {
@@ -89,7 +124,7 @@ impl SingleSource {
             source,
             meta: std::sync::OnceLock::new(),
             projection: std::sync::OnceLock::new(),
-            leaves: None,
+            view: None,
         }
     }
 
@@ -457,8 +492,9 @@ pub struct SourceStream<'a> {
     /// Each part's resolved schema, which reprojects its batches (#670).
     resolved: Vec<Arc<crate::resolved_schema::ResolvedSchema>>,
     projection: Option<Vec<usize>>,
-    /// [`SingleSource::leaves`].
+    /// [`LeafView::leaves`].
     leaves: Option<&'a [usize]>,
+    rows: Option<&'a ViewRows>,
     row_groups: Option<Vec<Vec<usize>>>,
     batch_size: usize,
     /// Threads each local part's batches decode on
@@ -488,20 +524,21 @@ impl ConvertSource {
         ConvertSource::Single(single)
     }
 
-    /// [`Self::single_parsed`] over a local file, restricted to its Parquet
-    /// leaves `leaves`: a struct column reads, prices and shows only the
-    /// children it keeps (#840: one level of an overview). `resolved` and
+    /// [`Self::single_parsed`] over a local file, restricted to `view`: a
+    /// struct column reads, prices and shows only the children it keeps
+    /// (#840: one level of an overview). Sizes and row counts stay those of
+    /// whole row groups. `resolved` and
     /// [`Self::schema`] describe the restricted columns, whose roots keep
     /// their file positions.
     pub(crate) fn leaf_view(
         source: InputSource,
         resolved: crate::resolved_schema::ResolvedSchema,
         footer: ReaderMetadata,
-        leaves: Vec<usize>,
+        view: LeafView,
     ) -> Self {
         debug_assert!(!source.is_remote(), "staging plans whole roots");
         let mut single = SingleSource::new(source);
-        single.leaves = Some(leaves);
+        single.view = Some(Box::new(view));
         let mut meta = PartMeta::new(resolved, footer);
         meta.schema = Arc::new(meta.resolved.schema().clone());
         single.meta.get_or_init(|| meta);
@@ -518,11 +555,20 @@ impl ConvertSource {
         leaf_mask(reader, roots, self.leaves())
     }
 
-    fn leaves(&self) -> Option<&[usize]> {
+    fn view(&self) -> Option<&LeafView> {
         match self {
-            ConvertSource::Single(s) => s.leaves.as_deref(),
+            ConvertSource::Single(s) => s.view.as_deref(),
             ConvertSource::Multi(_) => None,
         }
+    }
+
+    fn leaves(&self) -> Option<&[usize]> {
+        self.view().map(|v| v.leaves.as_slice())
+    }
+
+    /// The rows a read delivers, when not all of them.
+    pub(crate) fn view_rows(&self) -> Option<&ViewRows> {
+        self.view()?.rows.as_ref()
     }
 
     /// Resolve a CLI-style input string:
@@ -1422,6 +1468,7 @@ impl ConvertSource {
             resolved,
             projection,
             leaves: self.leaves(),
+            rows: self.view_rows(),
             row_groups: plan.row_groups.map(|s| s.0.clone()),
             batch_size: plan.batch_size.max(1),
             decode_threads: 1,
@@ -1993,6 +2040,9 @@ impl SourceStream<'_> {
         if let Some(mask) = leaf_mask(meta, self.projection.as_deref(), self.leaves) {
             builder = builder.with_projection(mask);
         }
+        if let Some(rows) = self.rows {
+            builder = builder.with_selected_rows(rows.decoded.clone());
+        }
         if let Some(sel) = &self.row_groups {
             builder = builder.with_row_groups(sel[i].clone());
         }
@@ -2014,11 +2064,20 @@ impl Iterator for SourceStream<'_> {
             if let Some(reader) = &mut self.current {
                 match reader.next() {
                     Some(Ok(batch)) => {
+                        let batch = match self.rows.map(|rows| rows.keep(batch.clone())) {
+                            None => batch,
+                            Some(Ok(kept)) if kept.num_rows() == 0 => continue,
+                            Some(Ok(kept)) => kept,
+                            Some(Err(e)) => {
+                                self.done = true;
+                                return Some(Err(InputError::Arrow(e)));
+                            }
+                        };
                         return Some(
                             self.resolved[self.part_idx]
                                 .in_working_crs(batch)
                                 .map_err(InputError::Arrow),
-                        )
+                        );
                     }
                     Some(Err(e)) => {
                         self.done = true;

@@ -31,6 +31,8 @@ pub use writer::{
     batch_writer, overview_writer, BatchWriter, OverviewCompression, OverviewWriteOptions,
 };
 
+/// The rows of a row group to decode, when a reader wants some of them.
+pub use parquet::arrow::arrow_reader::RowSelection;
 /// Parallel overview encoding maps Arrow arrays to Parquet leaves with this function.
 pub use parquet::arrow::arrow_writer::compute_leaves;
 /// Encoded column chunks cross from parallel encode tasks to the ordered writer.

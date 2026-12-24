@@ -36,7 +36,7 @@ use arrow_array::types::{
     Decimal128Type, Decimal256Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
     UInt32Type, UInt64Type, UInt8Type,
 };
-use arrow_array::Array;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Schema};
 use tylertoo_io::Statistics;
 
@@ -44,11 +44,10 @@ use tylertoo_io::Statistics;
 use crate::mvt::PropertyValue;
 
 use super::super::level::ClusteringProvenance;
-use super::super::reader::OverviewReader;
 use super::super::writer::LEVEL_COLUMN;
 use super::{
-    is_supported_scalar, read_overview, BandRead, ExportError, ExportOptions, PublishedNames,
-    ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
+    file::OverviewFile, input_row_column, is_supported_scalar, read_overview, BandRead,
+    ExportError, ExportOptions, PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
 };
 
 /// Why a `--feature-id` column cannot be used at all (#443); carried by
@@ -353,13 +352,18 @@ struct Span {
 /// do not already prove validity (a zero null count, plus a non-negative
 /// minimum for a signed column). The first bad value fails with its
 /// overview-file row index (0-based, the file's own row order -- not the
-/// source file's, which the convert reordered) and the level that owns it.
+/// source file's, which the convert reordered), or in a feature-once file
+/// (#840) its input row, and the level that owns it.
 pub(super) fn validate_feature_id_column(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     fid: &ResolvedFeatureId,
     level_zooms: &[u8],
 ) -> Result<(), ExportError> {
-    let md = reader.parquet_metadata();
+    let bands = match reader {
+        OverviewFile::Bands(bands) => bands,
+        OverviewFile::Once(_) => return validate_level_by_level((reader, band), fid, level_zooms),
+    };
+    let md = bands.parquet_metadata();
     let descr = md.file_metadata().schema_descr();
     let leaf = (0..descr.num_columns()).find(|&i| descr.get_column_root_idx(i) == fid.idx);
     let unsigned = matches!(
@@ -395,20 +399,13 @@ pub(super) fn validate_feature_id_column(
     let (mut span, mut in_span) = (0usize, 0u64);
     read_overview(
         band,
-        spans.iter().map(|s| s.rg).collect(),
+        0,
+        &spans.iter().map(|s| s.rg).collect::<Vec<_>>(),
         Some(&[fid.idx]),
         ReadPass::Scan,
         BAND_READ_AHEAD_BATCHES,
         |batch, _| {
-            let values = feature_id_values(batch.column(0)).ok_or_else(|| {
-                column_error(
-                    &fid.name,
-                    FeatureIdColumnProblem::NotInteger {
-                        data_type: format!("{:?}", batch.column(0).data_type()),
-                    },
-                )
-            })?;
-            for value in values {
+            for value in integer_ids(&batch, fid)? {
                 // Batches may straddle row groups; step to the span holding this row.
                 while in_span == spans[span].rows {
                     span += 1;
@@ -429,6 +426,60 @@ pub(super) fn validate_feature_id_column(
             Ok(ReadFlow::Continue)
         },
     )
+}
+
+/// The ids in the first column of `batch`.
+fn integer_ids(
+    batch: &RecordBatch,
+    fid: &ResolvedFeatureId,
+) -> Result<Vec<Result<u64, InvalidFeatureIdReason>>, ExportError> {
+    let column = batch.column(0);
+    feature_id_values(column).ok_or_else(|| {
+        let data_type = format!("{:?}", column.data_type());
+        column_error(&fid.name, FeatureIdColumnProblem::NotInteger { data_type })
+    })
+}
+
+/// [`validate_feature_id_column`] of a feature-once file, whose row groups
+/// can hold rows of several levels, and rows that draw at none.
+///
+/// shortcut: reads the column of every level, about twice its rows, even
+/// where statistics prove it valid; prove the plain columns from their row
+/// groups if a profile shows this read.
+fn validate_level_by_level(
+    (reader, band): (&OverviewFile, BandRead<'_>),
+    fid: &ResolvedFeatureId,
+    level_zooms: &[u8],
+) -> Result<(), ExportError> {
+    for (level, &zoom) in level_zooms.iter().enumerate() {
+        read_overview(
+            band,
+            level,
+            &reader.row_groups(level, None)?,
+            Some(&[fid.idx]),
+            ReadPass::Scan,
+            BAND_READ_AHEAD_BATCHES,
+            |batch, _| {
+                let ids = integer_ids(&batch, fid)?;
+                let bad = ids
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, id)| Some((i, id.err()?)));
+                let Some((i, reason)) = bad else {
+                    return Ok(ReadFlow::Continue);
+                };
+                let rows = input_row_column(&batch.schema()).expect("always read");
+                Err(ExportError::InvalidFeatureId {
+                    column: fid.name.clone(),
+                    level,
+                    zoom,
+                    row: batch.column(rows).as_primitive::<UInt64Type>().value(i),
+                    reason,
+                })
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether a row group's column statistics alone prove every value is a
