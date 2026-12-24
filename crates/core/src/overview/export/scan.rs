@@ -1082,6 +1082,18 @@ fn choose(
     }
 }
 
+/// Of a level's groups, those that may hold a row from `first` to `last`.
+pub(super) fn groups_in_span(
+    groups: &[file::GroupRows],
+    (first, last): (u64, u64),
+) -> Vec<file::GroupRows> {
+    let from = groups.partition_point(|g| g.reach < first);
+    let to = groups.partition_point(|g| g.first <= last).max(from);
+    // Groups interleave in a product, where `reach` alone passes most.
+    let near = groups[from..to].iter();
+    near.filter(|g| first <= g.last).copied().collect()
+}
+
 fn groups_by_level(reader: &OverviewFile) -> Result<Vec<Vec<file::GroupRows>>, ExportError> {
     (0..reader.num_levels())
         .map(|level| Ok(reader.rows_of_groups(level)?))
@@ -1147,11 +1159,9 @@ fn valve_sample_rows(
         }
         let mut rows = Vec::new();
         let groups = &groups[usize::from(t.band)];
-        let from = groups.partition_point(|g| g.reach < t.row);
-        let spanned = &groups[from..groups.partition_point(|g| g.first <= t.last).max(from)];
         reader.read_rows(
             usize::from(t.band),
-            spanned,
+            &groups_in_span(groups, (t.row, t.last)),
             projection.as_deref(),
             |batch, ids| {
                 let (from, to) = (

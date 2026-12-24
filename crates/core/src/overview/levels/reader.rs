@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
-use arrow_array::{Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt32Array};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use rayon::prelude::*;
@@ -80,9 +81,9 @@ impl LevelsReader {
             .map(|level| {
                 let rows = ordered.then(|| ViewRows {
                     decoded: Arc::new(selections.iter_mut().map(|g| g[level].take()).collect()),
-                    filled: LEVELS_COLUMN.into(),
+                    filled: Some(LEVELS_COLUMN.into()),
                 });
-                view(path, &footer, &metadata, level, rows)
+                view(path, &footer, &metadata, level..level + 1, rows)
             })
             .collect::<crate::Result<_>>()
             .map_err(|e| wrong(e.to_string()))?;
@@ -395,6 +396,46 @@ impl LevelsReader {
         Ok(())
     }
 
+    /// Whether one read of the file gives any level's rows in input order.
+    pub(in crate::overview) fn is_ordered(&self) -> bool {
+        self.ordered
+    }
+
+    /// The file with the children of the first `levels` levels alone, and the
+    /// rows that draw at any of them. Only of a file that
+    /// [`Self::is_ordered`].
+    pub(in crate::overview) fn coarse_source(
+        &self,
+        levels: usize,
+    ) -> Result<ConvertSource, ConvertError> {
+        let rows = self.views[levels - 1].view_rows().map(|rows| ViewRows {
+            decoded: Arc::clone(&rows.decoded),
+            filled: None,
+        });
+        view(&self.path, &self.footer, &self.metadata, 0..levels, rows)
+            .map_err(|e| unordered(&e.to_string()))
+    }
+
+    /// The rows of `batch`, every column of [`Self::coarse_source`], that draw at `level`, as
+    /// [`Self::read_level`] gives them with every column.
+    pub(in crate::overview) fn drawn_at(
+        &self,
+        batch: &RecordBatch,
+        level: usize,
+    ) -> Result<RecordBatch, ArrowError> {
+        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
+        let read = self.file_columns(&every);
+        let at: Vec<usize> = (self.roots.iter())
+            .map(|root| read.binary_search(root).expect("read"))
+            .collect();
+        let batch = self.at_level(batch, &self.schema, (&read, &at), level)?;
+        let packed = batch.column(at.len() - 1).as_binary::<i32>();
+        let drawn: BooleanArray = (0..packed.len())
+            .map(|i| Some(packed.is_valid(i) && packed.value_length(i) > 0))
+            .collect();
+        arrow_select::filter::filter_record_batch(&batch, &drawn)
+    }
+
     /// Every level's selection, statistics and rows, as the export asks for
     /// them. Returns the rows read ([`super::super::reader::fuzz_overview_file`]).
     #[cfg(feature = "fuzzing")]
@@ -516,13 +557,13 @@ fn in_order(groups: &[Option<Group>]) -> bool {
     groups.windows(2).all(|w| w[0].rows.1 < w[1].rows.0)
 }
 
-/// The file restricted to level `level`'s child of every per-level column, and
-/// to `rows`.
+/// The file restricted to the children of `levels` of every per-level column,
+/// and to `rows`.
 fn view(
     path: &Path,
     footer: &Footer,
     metadata: &ReaderMetadata,
-    level: usize,
+    levels: Range<usize>,
     rows: Option<ViewRows>,
 ) -> crate::Result<ConvertSource> {
     let per_level =
@@ -530,11 +571,12 @@ fn view(
     let descr = metadata.metadata().file_metadata().schema_descr();
     // A child can span several leaves (an attribute of a nested type), so
     // leaves are told apart by the child's name.
-    let child = footer.meta.levels[level].child();
+    let kept = footer.meta.levels[levels.clone()].iter();
+    let kept: Vec<String> = kept.map(FileLevel::child).collect();
     let leaves = (0..descr.num_columns())
         .filter(|&leaf| {
             !per_level(descr.get_column_root_idx(leaf))
-                || descr.column(leaf).path().parts().get(1) == Some(&child)
+                || (descr.column(leaf).path().parts().get(1)).is_some_and(|c| kept.contains(c))
         })
         .collect();
     let fields: Vec<Arc<Field>> = metadata
@@ -546,7 +588,7 @@ fn view(
             DataType::Struct(children) if per_level(root) => Arc::new(
                 (**field)
                     .clone()
-                    .with_data_type(DataType::Struct([children[level].clone()].into())),
+                    .with_data_type(DataType::Struct(children[levels.clone()].into())),
             ),
             _ => field.clone(),
         })

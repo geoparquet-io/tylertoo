@@ -321,3 +321,59 @@ fn variable_depth_stops_the_same_tiles() {
         "only mixed kinds prove nothing"
     );
 }
+
+/// A product's row groups interleave: one from a coarse level may span the
+/// file, and must not have a sample read every group that starts before it.
+#[test]
+fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
+    let mut reach = 0;
+    let rows = [(0, 1000), (0, 90), (100, 190), (200, 290), (300, 390)];
+    let groups: Vec<file::GroupRows> = (rows.iter().enumerate())
+        .map(|(row_group, &(first, last))| {
+            reach = reach.max(last);
+            file::GroupRows {
+                row_group,
+                first,
+                last,
+                reach,
+            }
+        })
+        .collect();
+    let held = |span| -> Vec<usize> {
+        let held = scan::groups_in_span(&groups, span);
+        held.iter().map(|g| g.row_group).collect()
+    };
+    assert_eq!(held((210, 220)), [0, 3]);
+    assert_eq!(held((190, 200)), [0, 2, 3]);
+    assert_eq!(held((1001, 1002)), [0; 0]);
+}
+
+/// The coarse levels read at once are those that fit, and are granted what
+/// they are priced at, not the most they may take.
+#[test]
+fn coarse_levels_stop_at_the_limit_and_the_finest() {
+    let member = MemberPrice {
+        held: 1 << 20,
+        encode: 0,
+    };
+    let plans = |members: &[usize]| -> Vec<LevelPlan> {
+        let level = |&members: &usize| LevelPlan {
+            zoom: 0,
+            partitions: vec![Partition {
+                key_lo: 0,
+                key_hi: 0,
+                bbox: PruneRegion::of(TileBounds::empty()),
+                members,
+            }],
+            wave_starts: Vec::new(),
+            narrowed: false,
+        };
+        members.iter().map(level).collect()
+    };
+    let coarse = |members: &[usize]| coarse_levels(&plans(members), member, 100);
+    assert_eq!(coarse(&[1, 2, 3, 4]), (3, 6));
+    assert_eq!(coarse(&[1, 2, 100, 4]), (2, 3));
+    assert_eq!(coarse(&[1, 100, 3]), (0, 0), "one level saves nothing");
+    assert_eq!(coarse(&[0, 0, 5]), (0, 0));
+    assert_eq!(coarse(&[]), (0, 0));
+}

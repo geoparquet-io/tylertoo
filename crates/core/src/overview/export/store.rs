@@ -934,6 +934,11 @@ impl MemberStore {
         })
     }
 
+    /// Whether the store was filled for `level`.
+    pub(super) fn holds(&self, level: usize) -> bool {
+        level < self.buckets.len()
+    }
+
     /// The fill's in-RAM ceiling: the buffer plus the resident grant.
     pub(super) fn ram_budget(&self) -> usize {
         self.buffer.saturating_add(self.resident)

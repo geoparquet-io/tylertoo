@@ -346,6 +346,52 @@ impl OverviewFile {
         }
     }
 
+    /// Whether [`Self::read_coarse`] saves reads: every level's read decodes
+    /// most of such a file.
+    pub(super) fn shares_reads(&self) -> bool {
+        matches!(self, Self::Once(f) if f.reader.is_ordered())
+    }
+
+    /// Read once, in input order, the rows of the first `levels` levels, each
+    /// of which [`Self::drawn_at`] picks its own from. `tuning` is asked for
+    /// how to read at a price.
+    pub(super) fn read_coarse(
+        &self,
+        levels: usize,
+        tuning: impl FnOnce(Option<FooterPrice>) -> ReadTuning,
+        ahead: usize,
+        mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
+    ) -> Result<(), ConvertError> {
+        let Self::Once(f) = self else {
+            unreachable!("a level-banded file shares no reads");
+        };
+        let last = f.levels[levels - 1];
+        let source = f.reader.coarse_source(last + 1)?;
+        let groups = RowGroupSelection::from_parts(vec![f.reader.row_groups(last, None)]);
+        let every: Vec<usize> = (0..self.schema().fields().len()).collect();
+        let columns = f.reader.file_columns(&every);
+        let price = footer_price(&source, Some(&groups), columns.iter().copied())?;
+        read_in_order_capped(
+            &source,
+            Some(&groups),
+            Some(&columns),
+            (tuning(price), Some(ahead)),
+            |batch, _, read| on_batch(batch, read),
+        )
+    }
+
+    /// The rows of a [`Self::read_coarse`] batch that draw at `level`.
+    pub(super) fn drawn_at(
+        &self,
+        batch: &RecordBatch,
+        level: usize,
+    ) -> Result<RecordBatch, arrow_schema::ArrowError> {
+        match self {
+            Self::Bands(_) => unreachable!("a level-banded file shares no reads"),
+            Self::Once(f) => f.reader.drawn_at(batch, f.levels[level]),
+        }
+    }
+
     /// Whether a row goes by its input row, or, in a level-banded file, by
     /// its place in its band.
     pub(super) fn rows_by_input(&self) -> bool {

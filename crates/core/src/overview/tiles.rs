@@ -1373,11 +1373,11 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // Read once by the export below and removed, so its codec is the
     // caller's choice; a kept overview is a deliverable and keeps ZSTD.
     let mut convert_options = convert_options;
-    let keep = options.keep_overview.is_some();
-    let strategy = super::stream::Pass2Strategy::of(&convert_options, keep, options.export.extent);
-    if !keep {
+    if options.keep_overview.is_none() {
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
+
+    let strategy = intermediate_strategy(&convert_options, options);
 
     // Shared disk-footprint preflight: warn about staging on each destination
     // volume; log spill and intermediate projections at info level. Logged here
@@ -2056,6 +2056,18 @@ fn selected_convert(options: &TilesOptions) -> Cow<'_, ConvertOptions> {
     convert
 }
 
+/// How the intermediate is written: sorted for other readers if it is kept.
+fn intermediate_strategy(
+    convert: &ConvertOptions,
+    options: &TilesOptions,
+) -> super::stream::Pass2Strategy {
+    super::stream::Pass2Strategy::of(
+        convert,
+        options.keep_overview.is_some(),
+        options.export.extent,
+    )
+}
+
 /// [`intermediate_space_preflight`] on an open source, reading `selection`.
 /// A `--layer-column` run (#821) also stages its split copy of the input
 /// there and retains all layer overviews through the join. The whole input's
@@ -2075,11 +2087,7 @@ pub(super) fn space_preflight(
         &convert,
         Some((
             &dir.join("overview.parquet"),
-            super::stream::Pass2Strategy::of(
-                &convert,
-                options.keep_overview.is_some(),
-                options.export.extent,
-            ),
+            intermediate_strategy(&convert, options),
         )),
     )
     .ok()?;
@@ -3048,9 +3056,10 @@ mod tests {
         assert!(matches!(err, TilesError::Convert(_)), "{err:?}");
     }
 
-    fn has_geometry(overview: &Path) -> bool {
-        let file = tylertoo_io::open_parquet(std::fs::File::open(overview).unwrap()).unwrap();
-        file.schema().index_of("geometry").is_ok()
+    /// Whether the file at `path` holds the source's geometry column.
+    fn has_geometry(path: &Path) -> bool {
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+        file.schema().column_with_name("geometry").is_some()
     }
 
     /// The facade's happy path: a PMTiles archive, a combined report whose
@@ -3067,8 +3076,8 @@ mod tests {
         impl TilesObserver for Saw {
             fn overview_written(&mut self, i: &IntermediateOverview, c: &ConvertReport) {
                 assert!(c.input_features > 0);
+                assert!(!has_geometry(&i.path), "for the export alone");
                 self.0 = Some(i.clone());
-                assert!(!has_geometry(&i.path), "nothing here reads the source's");
             }
         }
         let mut saw = Saw(None);

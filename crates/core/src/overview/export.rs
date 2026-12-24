@@ -2511,7 +2511,7 @@ fn export_pmtiles_validated(
     // budget's: in RAM when the level fits, otherwise spilling what the
     // grant does not cover ([`level_read_backing`]). The forced legacy read
     // keeps the per-wave reads (the tests' oracle).
-    let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
+    let level_read = (!single_read && !knobs.force_legacy_pass2).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
         member,
@@ -2579,6 +2579,47 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
+    // The coarse levels of a file in input order share one read. Not with a
+    // tile range, whose reads skip most row groups, nor with variable depth,
+    // which plans its finer levels as it goes.
+    let mut coarse_grant = None;
+    if let Some(member) = member.filter(|_| {
+        level_read.is_some()
+            && reader.shares_reads()
+            && options.tile_range.is_none()
+            && !options.variable_depth
+    }) {
+        // `bounded` is granted nothing, so it takes the levels that fit the
+        // store's buffer: with more, a Moldova export without simplification
+        // peaked a quarter above main's.
+        let limit = match options.profile {
+            MemoryProfile::Bounded => store_ram >> 20,
+            MemoryProfile::Auto | MemoryProfile::Speed => COARSE_MEMBERS_MIB,
+        };
+        let (coarse, members_mib) = coarse_levels(&plans, member, limit);
+        if coarse > 0 {
+            let grant = budget.fit(
+                options.profile,
+                MemoryPhase::ExportCollect,
+                Price::model(1 << 20),
+                members_mib,
+                0,
+            );
+            let backing = StoreBacking {
+                backing: SinkBacking::Spill,
+                ram_budget: store_ram,
+                resident: usize::try_from(grant.bytes()).unwrap_or(usize::MAX),
+            };
+            coarse_grant = Some(grant);
+            store = Some(fill_coarse_levels(
+                &levels[..coarse],
+                &plans[..coarse],
+                backing,
+                &progress.profile.timers,
+                diagnostics,
+            )?);
+        }
+    }
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),
@@ -2637,6 +2678,9 @@ fn export_pmtiles_validated(
 
     budget.release(store_grant);
     budget.release(gzip_grant);
+    if let Some(grant) = coarse_grant {
+        budget.release(grant);
+    }
     progress.profile.walls.levels = t_levels.elapsed().as_secs_f64();
     progress.enter_phase("finalize");
 

@@ -352,7 +352,45 @@ pub(crate) fn polygons_invalid<P: AsRef<[TileRing]>>(parts: &[P]) -> bool {
 /// share an edge stretch or cross at a shared point, or one lies in the
 /// other's fill. Only the edges inside the other part's box are swept (#908).
 pub(crate) fn parts_cross(a: &[TileRing], b: &[TileRing]) -> bool {
+    if let ([a], [b]) = (a, b) {
+        if let Some(cross) = small_rings_cross(a, b) {
+            return cross;
+        }
+    }
     check(&[a, b], Mode::Between).is_err()
+}
+
+/// [`parts_cross`] of two parts of one ring each, or `None` when it takes
+/// the whole check to tell: a ring reaches the other's box with too many
+/// edges, or the two only touch, or one's box holds the other's.
+/// PERF (#870): most neighbours in a coverage share an edge, which one
+/// look at a few edges finds.
+fn small_rings_cross(a: &TileRing, b: &TileRing) -> Option<bool> {
+    let (box_a, box_b) = (ring_box(a), ring_box(b));
+    let near = |ring: &TileRing, other| {
+        let mut edges = [((0, 0), (0, 0)); PAIRWISE_EDGES];
+        let mut n = 0;
+        for w in ring.windows(2) {
+            if boxes_meet(edge_box(w[0], w[1]), other) {
+                *edges.get_mut(n)? = (w[0], w[1]);
+                n += 1;
+            }
+        }
+        Some((edges, n))
+    };
+    let ((near_a, na), (near_b, nb)) = (near(a, box_b)?, near(b, box_a)?);
+    let mut touch = false;
+    for &s in &near_a[..na] {
+        for &t in &near_b[..nb] {
+            if boxes_meet(edge_box(s.0, s.1), edge_box(t.0, t.1)) {
+                if segments_cross_or_overlap(s, t) {
+                    return Some(true);
+                }
+                touch |= touch_point(s, t).is_some();
+            }
+        }
+    }
+    (!touch && !box_within(box_a, box_b) && !box_within(box_b, box_a)).then_some(false)
 }
 
 /// What [`check`] looks for.
@@ -546,6 +584,10 @@ fn separates(a: [(i64, i64); 2], b: [(i64, i64); 2]) -> bool {
     all[0].1 == all[2].1
 }
 
+/// Most edges of a ring [`check_lone_ring`] compares pair by pair: under
+/// this, a sweep's sort and allocations cost more than the pairs it skips.
+const PAIRWISE_EDGES: usize = 24;
+
 /// [`check_polygons`] for a feature that is one ring: it has area, does not
 /// fold back, and no two of its non-adjacent edges meet.
 fn check_lone_ring(ring: &TileRing) -> Result<(), Defect> {
@@ -556,11 +598,20 @@ fn check_lone_ring(ring: &TileRing) -> Result<(), Defect> {
         return Err(Defect::RingSelfTouch);
     }
     let n = ring.len() - 1;
-    let boxes: Vec<_> = ring.windows(2).map(|w| edge_box(w[0], w[1])).collect();
-    let touches = strip_box_pairs(&boxes, |i, j| {
+    let meet = |i: usize, j: usize| {
         let adjacent = (i + 1) % n == j || (j + 1) % n == i;
         !adjacent && segments_meet((ring[i], ring[i + 1]), (ring[j], ring[j + 1]))
-    });
+    };
+    let touches = if n <= PAIRWISE_EDGES {
+        let mut boxes = [(0, 0, 0, 0); PAIRWISE_EDGES];
+        for (b, w) in boxes.iter_mut().zip(ring.windows(2)) {
+            *b = edge_box(w[0], w[1]);
+        }
+        (0..n).any(|i| (i + 2..n).any(|j| boxes_meet(boxes[i], boxes[j]) && meet(i, j)))
+    } else {
+        let boxes: Vec<_> = ring.windows(2).map(|w| edge_box(w[0], w[1])).collect();
+        strip_box_pairs(&boxes, meet)
+    };
     if touches {
         Err(Defect::RingSelfTouch)
     } else {
@@ -572,9 +623,9 @@ fn check_lone_ring(ring: &TileRing) -> Result<(), Defect> {
 /// some vertex (a 180° fold, including at `ring[0]`)? The plane sweep cannot
 /// see this: adjacent edges are allowed to share their common vertex.
 fn folds_back(ring: &TileRing) -> bool {
-    let n = ring.len() - 1;
-    (0..n).any(|i| {
-        let (p, v, q) = (ring[(i + n - 1) % n], ring[i], ring[i + 1]);
+    let mut p = ring[ring.len() - 2];
+    ring.windows(2).any(|w| {
+        let (v, q) = (w[0], w[1]);
         let (dx0, dy0) = (
             i64::from(v.0) - i64::from(p.0),
             i64::from(v.1) - i64::from(p.1),
@@ -583,6 +634,7 @@ fn folds_back(ring: &TileRing) -> bool {
             i64::from(q.0) - i64::from(v.0),
             i64::from(q.1) - i64::from(v.1),
         );
+        p = v;
         // A zero-length edge (a repeated vertex) is a self-touch too.
         (dx0 == 0 && dy0 == 0) || (dx0 * dy1 - dy0 * dx1 == 0 && dx0 * dx1 + dy0 * dy1 < 0)
     })
@@ -686,15 +738,28 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
     // Pairs of nested boxes, grouped by outer part, so each part's rings are
     // walked once for all the parts in its box: a merged part can hold
     // thousands of islands in thousands of lakes (NZ tile 11/2018/1250).
+    // A deep stack holds pairs without bound, so they are tested whenever
+    // there are as many as vertices: less memory than the edges take, and a
+    // walk of every ring is about a step a pair.
+    let most: usize = parts.iter().flat_map(|p| p.iter()).map(Vec::len).sum();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    strip_box_pairs(&boxes, |i, j| {
+    let nested = strip_box_pairs(&boxes, |i, j| {
         for (inner, outer) in [(i, j), (j, i)] {
             if box_within(boxes[inner], boxes[outer]) {
                 pairs.push((outer as u32, inner as u32));
             }
         }
-        false
-    });
+        pairs.len() >= most && any_nested(&parts, &mut pairs)
+    }) || any_nested(&parts, &mut pairs);
+    if nested {
+        return Err(Defect::NestedShells);
+    }
+    Ok(())
+}
+
+/// Does the outer part's fill hold the inner part, for any of these (outer,
+/// inner) `pairs`? They are taken out.
+fn any_nested(parts: &[&[TileRing]], pairs: &mut Vec<(u32, u32)>) -> bool {
     pairs.sort_unstable();
     let nested = pairs.chunk_by(|a, b| a.0 == b.0).any(|group| {
         let outer = parts[group[0].0 as usize];
@@ -706,10 +771,8 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
             .collect();
         !inside.is_empty() && first_containers(&inside, outer[1..].iter()).contains(&None)
     });
-    if nested {
-        return Err(Defect::NestedShells);
-    }
-    Ok(())
+    pairs.clear();
+    nested
 }
 
 fn box_within(inner: (i32, i32, i32, i32), outer: (i32, i32, i32, i32)) -> bool {
@@ -1329,6 +1392,49 @@ mod tests {
         assert!(steps < 16 * edges, "{steps} steps for {edges} edges");
     }
 
+    /// A deep stack of shells pairs every part with all it holds: the check
+    /// stops long before it has seen them all.
+    #[test]
+    fn a_deep_stack_of_shells_is_found_before_all_its_pairs() {
+        const N: i32 = 400;
+        let parts: Vec<_> = (0..N)
+            .map(|i| vec![square(i, i, 2 * N - i, 2 * N - i)])
+            .collect();
+        let vertices: usize = parts.iter().flatten().map(Vec::len).sum();
+        let compared = &crate::box_pairs::SWEEP_CANDIDATES;
+        compared.with(|c| c.set(0));
+        assert_eq!(shells_nested(&parts), Err(Defect::NestedShells));
+        let pairs = compared.with(std::cell::Cell::get);
+        assert!(
+            pairs <= vertices as u64,
+            "{pairs} pairs, {vertices} vertices"
+        );
+    }
+
+    /// Frames, each in the hole of the one before, are valid however many
+    /// pairs they make; one without its hole nests all the frames in it,
+    /// wherever in the stack it is.
+    #[test]
+    fn a_deep_stack_of_frames_nests_only_in_a_filled_one() {
+        const N: usize = 60;
+        let frames: Vec<_> = (0..N as i32)
+            .map(|k| (2 * k, 4 * N as i32 - 2 * k))
+            .map(|(a, b)| vec![square(a, a, b, b), square(a + 1, a + 1, b - 1, b - 1)])
+            .collect();
+        let vertices: usize = frames.iter().flatten().map(Vec::len).sum();
+        let pairs = N * (N - 1) / 2;
+        assert!(pairs > 2 * vertices, "several batches");
+        LOCATE_STEPS.with(|c| c.set(0));
+        assert_eq!(shells_nested(&frames), Ok(()));
+        let steps = LOCATE_STEPS.with(std::cell::Cell::get);
+        assert!(steps < 6 * pairs, "{steps} steps for {pairs} pairs");
+        for k in 0..N {
+            let mut parts = frames.clone();
+            parts[k].truncate(1);
+            assert_eq!(shells_nested(&parts).is_err(), k + 1 < N, "frame {k}");
+        }
+    }
+
     /// [`shells_nested`] pair by pair, each island against its outer part's
     /// shell and every hole: what the grouped test must answer.
     fn shells_nested_by_pair(parts: &[Vec<TileRing>]) -> bool {
@@ -1411,6 +1517,85 @@ mod tests {
             .unwrap();
         let [valid, nested, _] = seen.into_inner();
         assert!(valid > 20 && nested > 20, "valid {valid} nested {nested}");
+    }
+
+    /// A few vertices on a small grid, so that edges cross, overlap, touch
+    /// and miss each other, on either side of [`PAIRWISE_EDGES`].
+    fn small_ring() -> impl proptest::strategy::Strategy<Value = TileRing> {
+        use proptest::prelude::*;
+        // Around a centre by angle, which leaves most rings simple.
+        let star = (3usize..30, (0i32..24, 0i32..24)).prop_flat_map(|(n, (cx, cy))| {
+            prop::collection::vec(2i32..12, n).prop_map(move |radii| {
+                let at = |(k, &r): (usize, &i32)| {
+                    let a = std::f64::consts::TAU * k as f64 / n as f64;
+                    let along = |c: i32, d: f64| c + (f64::from(r) * d).round() as i32;
+                    (along(cx, a.cos()), along(cy, a.sin()))
+                };
+                let mut points: Vec<_> = radii.iter().enumerate().map(at).collect();
+                points.dedup();
+                ring(&points)
+            })
+        });
+        let any = prop::collection::vec((0i32..24, 0i32..24), 3..30).prop_map(|p| ring(&p));
+        let box_ = ((0i32..20, 0i32..20), (1i32..9, 1i32..9))
+            .prop_map(|((x, y), (w, h))| square(x, y, x + w, y + h));
+        prop_oneof![3 => star, 2 => any, 2 => box_]
+    }
+
+    #[test]
+    fn a_small_ring_checks_as_every_pair_of_its_edges_says() {
+        let seen = std::cell::RefCell::new([0usize; 2]);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&small_ring(), |r| {
+                let n = r.len() - 1;
+                let edge = |i: usize| (r[i], r[i + 1]);
+                let apart = |i: usize, j: usize| i != j && (i + 1) % n != j && (j + 1) % n != i;
+                let meet =
+                    (0..n).any(|i| (0..n).any(|j| apart(i, j) && segments_meet(edge(i), edge(j))));
+                let bad = r.len() < 4 || ring_area2(&r) == 0 || folds_back(&r) || meet;
+                seen.borrow_mut()[usize::from(bad)] += 1;
+                proptest::prop_assert_eq!(check_lone_ring(&r).is_err(), bad);
+                Ok(())
+            })
+            .unwrap();
+        let [good, bad] = seen.into_inner();
+        assert!(good > 40 && bad > 40, "good {good} bad {bad}");
+    }
+
+    #[test]
+    fn small_parts_cross_as_the_whole_check_says() {
+        let seen = std::cell::RefCell::new([0usize; 3]);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&(small_ring(), small_ring()), |(a, b)| {
+                proptest::prop_assume!(check_lone_ring(&a).is_ok() && check_lone_ring(&b).is_ok());
+                let whole = check_polygons(&[vec![a.clone()], vec![b.clone()]]).is_err();
+                let small = small_rings_cross(&a, &b);
+                seen.borrow_mut()[small.map_or(2, usize::from)] += 1;
+                proptest::prop_assert_eq!(small.unwrap_or(whole), whole);
+                proptest::prop_assert_eq!(parts_cross(&[a], &[b]), whole);
+                Ok(())
+            })
+            .unwrap();
+        let [no, yes, unsure] = seen.into_inner();
+        assert!(no > 20 && yes > 20 && unsure > 5, "{no} {yes} {unsure}");
+    }
+
+    /// Two parcels: beside each other along an edge, corner to corner, one
+    /// in the other, and a unit apart.
+    #[test]
+    fn parcels_cross_when_they_share_an_edge() {
+        let a = [square(0, 0, 4, 4)];
+        for (b, cross) in [
+            (square(4, 1, 8, 3), true),
+            (square(4, 4, 8, 8), false),
+            (square(1, 1, 3, 3), true),
+            (square(5, 0, 8, 4), false),
+        ] {
+            let b = [b];
+            assert_eq!(parts_cross(&a, &b), cross, "{b:?}");
+        }
     }
 
     #[test]
