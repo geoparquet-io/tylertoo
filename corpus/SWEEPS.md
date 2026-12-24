@@ -17,7 +17,7 @@ corpus with `corpus/fetch.sh` + `corpus/optimize.sh`, goldens with
 
 ---
 
-## Decision 1: `--line-thinning 1.0` (retuned from 2.0)
+## Decision 1 (superseded by 14): `--line-thinning 1.0` (retuned from 2.0)
 
 **Sweep:** `--line-thinning` ∈ {1, 2, 4} × `--simplify-factor` ∈
 {0.5, 1.0, 2.0} on `lines-portland-medium` (295,881 Overture road
@@ -50,7 +50,7 @@ Full tables: `context/archive/corpus/SWEEP_NOTES.md`.
 
 ## Decision 2 (superseded by 11): `--drop-rate 1.65` (Q2 density budget)
 
-Superseded by [Decision 11](#decision-11---drop-rate-25-for-the-points-only-budget).
+Superseded by [Decision 11](#decision-11-superseded-by-14---drop-rate-25-for-the-points-only-budget).
 
 **Sweep:** `--drop-rate` ∈ {off, 1.55, 1.60, 1.65, 1.80, 2.50} on
 `lines-portland-medium` (duplicating, lt=1, auto-rank, z0–14);
@@ -89,10 +89,10 @@ with clustering, absorbed points are summarized into `point_count`
 rather than discarded, so a sparser grid is pure win; `16 × GSD`
 (≈ one dot per ~16 display pixels, near supercluster's ~40 px default
 radius) gives the familiar graduated-cluster look. Without
-`--cluster` the default stays `4.0` (a coarse grid would *discard*
+`--cluster` the default is now `2.0` (Decision 14; a coarse grid would *discard*
 data). Pass `--point-thinning` explicitly to override in either mode.
 
-## Decision 4: coalescing junction hardness — `--coalesce-junction-angle 0` (junction continuation OFF)
+## Decision 4 (superseded by 14): coalescing junction hardness, `--coalesce-junction-angle 0` (junction continuation OFF)
 
 **Sweep:** Portland roads rendered with junction continuation at 0°
 vs 30° (`corpus/data/bench/q3/portland-roads-junction{00,30}.pmtiles`,
@@ -504,7 +504,7 @@ The fill stays opt-in. The Moldova over-draw (#762) and the overview's
 inability to tell a dense coverage from scattered sub-pixel polygons keep it
 so.
 
-## Decision 11: `--drop-rate 2.5` for the points-only budget
+## Decision 11 (superseded by 14): `--drop-rate 2.5` for the points-only budget
 
 **Measurement (2026-11-13):** main @ `95cbd607` against tippecanoe 2.79.0,
 changing only the drop rate from 1.65 to 2.5:
@@ -661,3 +661,28 @@ Measured and rejected:
 
 **Decision:** ship exact narrowing and libdeflate level 6 as the defaults;
 accept the higher peak RSS on very large inputs.
+
+## Decision 14: retune geometry defaults and choose max zoom from the data
+
+**Decision (2026-12-24, #964):**
+
+| Option | Old | New | Reason |
+|---|---|---|---|
+| `point_thinning` | 4 | 2 | Coarse and middle zooms had too few points. |
+| `drop_rate` | 2.5 | 1.75 | Coarse and middle zooms had too few points. |
+| `drop_gamma` | 1.5 | 1 | A proportional cut matches tippecanoe's gamma behavior. |
+| `coalesce_max_level_rows` | 2,000,000 | 10,000,000 | Maintainer render review of Dutch roads, watercourses, contours and pipelines favors long connected lines over fragments. |
+| `coalesce_junction_angle` | 0 | 60 | Continue connected lines through junctions. |
+| `coalesce_snap` | 1 | 0 | Join only exactly equal endpoints. |
+| `line_visibility` | 2 | 12 | Short lines wait until their bounding-box diagonal reaches 12 GSDs. |
+| `line_thinning` | 1 | 0 (off) | Keep connected lines. |
+| Polygon `simplify_factor` | 1 | 0.5 | Outlines at one GSD were visibly rough; 0.5 on lines leaves holes in dense Massachusetts contours at z8, so lines and other types keep 1. |
+| `tiles` / `convert()` max zoom | 14 | `auto` | Fixed 14 is too deep for coarse data and too shallow for detailed data. |
+
+Explicit options still win; line and polygon dropping stay off, `--cluster`
+keeps point thinning 16, and `--preset tippecanoe` explicitly sets drop rate
+2.5 (different from the default) and gamma 1 (the same as the default).
+With explicit GSD levels, max zoom is unused; representation bands, the
+tippecanoe preset and sharded builds keep 14, `auto` without a signal warns
+and uses 14 in `tiles` / `convert()`, `overview` keeps 6, and Rust option
+defaults keep fixed zooms of 6 / 14.

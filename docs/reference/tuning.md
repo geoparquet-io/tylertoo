@@ -8,6 +8,9 @@ Check the result in your map style as well as the build report.
 
 A ground sample distance (GSD) sets the scale for each level. Choose a zoom
 range with [`--min-zoom`](cli.md#option-min-zoom) and [`--max-zoom`](cli.md#option-max-zoom), or supply distances with [`--gsd`](cli.md#option-gsd).
+For `tiles` and Python `convert()`, max zoom defaults to `auto`, which chooses
+it from your data. Some options use a fixed zoom instead; see
+[`--max-zoom`](cli.md#option-max-zoom) in the CLI reference.
 With zoom-based levels, increasing [`--gsd-base`](cli.md#option-gsd-base) keeps more detail.
 
 The build selects input rows, chooses features for each level, simplifies
@@ -38,7 +41,8 @@ For compatibility choices, see the [tippecanoe guide](../guides/tippecanoe.md).
 ## More or fewer features at coarse zooms
 
 [`--point-thinning`](cli.md#option-point-thinning), [`--line-thinning`](cli.md#option-line-thinning), and [`--polygon-thinning`](cli.md#option-polygon-thinning) control the
-selection grid for each geometry type. Larger cells keep fewer winners.
+selection grid for each geometry type. Line thinning is off by default.
+Larger cells keep fewer winners.
 Polygon thinning can remove a nested polygon whose center shares another
 polygon's cell. If every administrative area must remain, avoid thinning
 polygons to reduce tile bytes.
@@ -70,7 +74,9 @@ still drop them unless `--sort-key` ranks on the same column.
 
 ## Geometry detail
 
-Lower [`--simplify-factor`](cli.md#option-simplify-factor) if coarse outlines lose detail. Higher values
+Lower [`--simplify-factor`](cli.md#option-simplify-factor) if coarse outlines lose detail.
+Without a factor, polygons keep more detail than lines.
+A factor you pass applies to every type. Higher values
 remove more vertices. [`--no-cascade`](cli.md#option-no-cascade) simplifies each level from the source
 rather than the next finer level, at the cost of more work.
 
@@ -129,8 +135,10 @@ for category counts. The representative keeps its location and other
 attributes. Lines and polygons are not point clusters.
 
 Line coalescing joins touching lines of the same class. [`--coalesce-snap`](cli.md#option-coalesce-snap)
-controls endpoint snapping. [`--coalesce-junction-angle`](cli.md#option-coalesce-junction-angle) permits continuation
-through junctions. If unrelated roads join, reduce snapping or junction
+controls endpoint snapping; by default, only exactly equal endpoints join.
+[`--coalesce-junction-angle`](cli.md#option-coalesce-junction-angle) lets chains
+continue through a junction when the turn is small enough.
+If unrelated roads join, reduce junction
 continuation, or use [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines).
 
 [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) bounds the candidates held for chaining. Long

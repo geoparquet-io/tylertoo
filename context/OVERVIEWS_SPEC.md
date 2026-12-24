@@ -353,7 +353,7 @@ Provenance := {
                                // applied
   "density_drop": DensityDrop, // OPTIONAL: per-level feature budget
   "line_thinning": number,     // OPTIONAL: line cell-winner grid, ×
-                               // GSD, when not the default 1.0
+                               // GSD; absent at 1.0 (the historical default)
   "clustering":   Clustering,  // OPTIONAL: point clustering (§12.4)
   "coalescing":   Coalescing,  // OPTIONAL: line coalescing (§13.4)
   "renamed_columns": { string: string, ... }
@@ -456,6 +456,8 @@ unaffected because the canonical level is never simplified. Producer-side defaul
 are an implementation concern, not fixed by this spec (for tylertoo
 they are documented in `docs/reference/tuning.md`, with the code
 constants as the source of truth).
+When no simplify factor is set, tylertoo records the line tolerance in
+`levels[].simplify_tolerance_m`, an upper bound because polygons use half.
 
 Writers conforming to v0.2.0 MUST serialize `ranks` as a JSON object
 map as shown above (not an array of pairs). (Implementation note,
@@ -1295,10 +1297,10 @@ no `coalescing` provenance) rather than fail; it SHOULD reject an
 ### 13.6 Implementation note (informative)
 
 tylertoo enables coalescing by default (opt-out via
-`--no-coalesce-lines`) with junction continuation off (strict
-degree-2 chaining, per maintainer render review) and a snap tolerance
-of `1.0` GSD. To bound memory, levels whose candidate line count
-exceeds a ceiling skip coalescing while still emitting the
+`--no-coalesce-lines`) with junction continuation up to 60 degrees from
+straight and a snap tolerance of `0` (only exactly equal endpoints join).
+To bound memory, levels whose candidate line count or modeled geometry bytes
+exceed a ceiling skip coalescing while still emitting the
 `coalesced_count` column (all `1`) and the provenance block, keeping
 the schema stable — such a file is conformant, since §13.2 permits
 all-`1` values, and the ceiling itself is recorded as

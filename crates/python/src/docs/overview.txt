@@ -43,16 +43,18 @@ Args:
         rank them last.
     no_auto_rank: Skip automatic ranking of Overture roads and
         places.
-    preset: `"tippecanoe"` starts from tippecanoe's drop rate, gamma
-        and simplification instead of tylertoo's; an option you pass
+    preset: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default),
+        and tippecanoe's simplification; an option you pass
         still applies. Not with `verbatim`. See
         [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
     verbatim: Turn off thinning, visibility gates, simplification,
         the density budget, and line coalescing, for pre-aggregated
         or pre-levelled input. Sets the defaults of the options
         below to off; an option you pass still applies.
-    simplify_factor: Simplification tolerance, in GSDs, or `None`
-        for {default:simplify_factor} (zero with `verbatim`).
+    simplify_factor: Simplification tolerance, in GSDs. With `None`,
+        polygons use {const:DEFAULT_POLYGON_SIMPLIFY_FACTOR}; lines and other
+        types use {const:DEFAULT_SIMPLIFY_FACTOR} (zero with `verbatim`).
+        An explicit factor applies to every type.
     collapse: Represent small polygons as points instead of the
         default placeholder squares.
     collapse_square: Represent small polygons as placeholder

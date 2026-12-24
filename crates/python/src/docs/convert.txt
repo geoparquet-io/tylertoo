@@ -15,7 +15,11 @@ Args:
         `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
     output: PMTiles archive to write.
     min_zoom: See `overview()`.
-    max_zoom: See `overview()`.
+    max_zoom: Finest zoom. Defaults to `"auto"`; see `overview()` for
+        how it chooses a zoom. With `representation` or `preset="tippecanoe"`,
+        defaults to {const:TILES_FIXED_MAX_ZOOM}. Ignored with `gsds`.
+        With no signal (one location or only empty geometry), warns and
+        uses {const:TILES_FIXED_MAX_ZOOM}.
     layer_name: MVT layer name, or `None` for the input's file stem.
     tile_size_limit: See `export_pmtiles()`. `"auto"` is no limit
         with `verbatim`.

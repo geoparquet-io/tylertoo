@@ -51,8 +51,8 @@ overview(
     polygon_thinning: float | None = None,
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
-    drop_rate: float = 2.5,
-    drop_gamma: float = 1.5,
+    drop_rate: float = 1.75,
+    drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
     drop_polygons: bool = False,
@@ -60,9 +60,9 @@ overview(
     accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
     cluster_categories: str | None = None,
     coalesce_lines: bool | None = None,
-    coalesce_snap: float = 1.0,
-    coalesce_junction_angle: float = 0.0,
-    coalesce_max_level_rows: int = 2_000_000,
+    coalesce_snap: float = 0.0,
+    coalesce_junction_angle: float = 60.0,
+    coalesce_max_level_rows: int = 10_000_000,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
@@ -111,22 +111,22 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `class_ranks`: Finite priority per class; higher values win.
 * `class_rank_unknown`: Priority of unlisted classes, or `None` to rank them last.
 * `no_auto_rank`: Skip automatic ranking of Overture roads and places.
-* `preset`: `"tippecanoe"` starts from tippecanoe's drop rate, gamma and simplification instead of tylertoo's; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
+* `preset`: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default), and tippecanoe's simplification; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
 
 #### Geometry and thinning
 
 * `verbatim`: Turn off thinning, visibility gates, simplification, the density budget, and line coalescing, for pre-aggregated or pre-levelled input. Sets the defaults of the options below to off; an option you pass still applies.
-* `simplify_factor`: Simplification tolerance, in GSDs, or `None` for 1.0 (zero with `verbatim`).
+* `simplify_factor`: Simplification tolerance, in GSDs. With `None`, polygons use 0.5; lines and other types use 1 (zero with `verbatim`). An explicit factor applies to every type.
 * `collapse`: Represent small polygons as points instead of the default placeholder squares.
 * `collapse_square`: Represent small polygons as placeholder squares. Squares are the default except with an entry-zoom ladder, which uses points unless you set this option.
 * `no_collapse`: Drop small polygons instead of using placeholders. This was the default before #745. Output is smaller, but polygon coverages have holes at coarse zooms.
 * `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically in duplicating mode with `simplify_factor` above 0. Defaults to `False`.
 * `representation`: Geometry kind per zoom band, such as `"0-7:point,8-14:geom"`.
 * `cascade`: Speed up simplification by deriving each level from the next finer one.
-* `point_thinning`: Point grid cell size in GSDs, or `None` for 4.0 (16 with `cluster`, zero with `verbatim`).
-* `line_thinning`: Line grid cell size in GSDs, or `None` for 1.0 (zero with `verbatim`).
+* `point_thinning`: Point grid cell size in GSDs, or `None` for 2.0 (16 with `cluster`, zero with `verbatim`).
+* `line_thinning`: Line grid cell size in GSDs, or `None` for 0.0 (zero with `verbatim`).
 * `polygon_thinning`: Polygon grid cell size in GSDs, or `None` for 0.0 (off).
-* `line_visibility`: Smallest line bounding-box diagonal kept, in GSDs, or `None` for 2.0 (zero with `verbatim`).
+* `line_visibility`: Smallest line bounding-box diagonal kept, in GSDs, or `None` for 12.0 (zero with `verbatim`).
 * `polygon_visibility`: Smallest polygon bounding-box diagonal kept, in GSDs, or `None` for 2.0 (zero with `verbatim`).
 * `drop_rate`: Ratio between feature budgets of adjacent levels.
 * `drop_gamma`: How strongly the budget spares sparse areas.
@@ -575,7 +575,7 @@ convert(
     input: str,
     output: str,
     min_zoom: int = 0,
-    max_zoom: int | str = 14,
+    max_zoom: int | str = "auto",
     layer_name: str | None = None,
     tile_size_limit: int | Literal['auto'] | None = "auto",
     simple_clip_fastpath: bool = True,
@@ -632,8 +632,8 @@ convert(
     polygon_thinning: float | None = None,
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
-    drop_rate: float = 2.5,
-    drop_gamma: float = 1.5,
+    drop_rate: float = 1.75,
+    drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
     drop_polygons: bool = False,
@@ -641,9 +641,9 @@ convert(
     accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
     cluster_categories: str | None = None,
     coalesce_lines: bool | None = None,
-    coalesce_snap: float = 1.0,
-    coalesce_junction_angle: float = 0.0,
-    coalesce_max_level_rows: int = 2_000_000,
+    coalesce_snap: float = 0.0,
+    coalesce_junction_angle: float = 60.0,
+    coalesce_max_level_rows: int = 10_000_000,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -671,7 +671,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `input`: See `overview()`. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: PMTiles archive to write.
 * `min_zoom`: See `overview()`.
-* `max_zoom`: See `overview()`.
+* `max_zoom`: Finest zoom. Defaults to `"auto"`; see `overview()` for how it chooses a zoom. With `representation` or `preset="tippecanoe"`, defaults to 14. Ignored with `gsds`. With no signal (one location or only empty geometry), warns and uses 14.
 * `layer_name`: MVT layer name, or `None` for the input's file stem.
 * `tile_size_limit`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
