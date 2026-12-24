@@ -1732,13 +1732,12 @@ impl ConvertPlan {
         //
         // The other sections were audited for the same hole and are already
         // closed: `carriers` is bounded by `meta.num_levels` in
-        // `rebuild_carriers` and its row values are only ever `binary_search`ed
-        // (`CarrierRows::contains`); the coalesce sections are length-matched against each
-        // other in `rebuild_coalesce` and their row values key a `HashMap`; the
-        // cluster sections are length-matched in `rebuild_cluster_tables` and
-        // are likewise `HashMap`-keyed by row. Polygon `areas` never reach the
-        // artifact — they are consumed into `carriers` before the plan is
-        // built. `min_levels` and `kinds` are the only two indexed by raw row.
+        // `rebuild_carriers`; the coalesce sections are length-matched against
+        // each other in `rebuild_chains`; the rows both name are checked
+        // below; the cluster sections are length-matched in
+        // `rebuild_cluster_tables` and only key a `HashMap` by row. Polygon
+        // `areas` never reach the artifact — they are consumed into `carriers`
+        // before the plan is built.
         if let Some(kinds) = &kinds {
             if kinds.len() != min_levels.len() {
                 return Err(plan_err(
@@ -1769,6 +1768,22 @@ impl ConvertPlan {
         } else {
             None
         };
+        // #870: pass 2 indexes the row tables by these rows (`RowLevels::entries`).
+        let chain_reps = chains.iter().flat_map(|c| &c.entries).map(|c| c.rep);
+        let named = carriers
+            .iter()
+            .flat_map(super::accumulate::CarrierRows::iter)
+            .chain(chain_reps);
+        if let Some(row) = named.max().filter(|&row| row >= min_levels.len()) {
+            return Err(plan_err(
+                path,
+                &format!(
+                    "does not match itself: a carrier or chain is input row {row}, but section \
+                     \"min_levels\" holds {} row(s) — re-create the plan with --save-plan.",
+                    min_levels.len(),
+                ),
+            ));
+        }
         let junctions = u64_section(&batch, "junctions", path)?
             .map(|keys| {
                 JunctionNodes::from_sorted(keys)
@@ -3682,6 +3697,32 @@ mod tests {
             meta["totals"]["n_rows"] = serde_json::json!(n - 1);
         }
         forge(path, &serde_json::to_string(&meta).unwrap(), columns);
+    }
+
+    /// #870: carrier rows and chain representatives index the row tables, so
+    /// one past them is refused at load, not a panic in pass 2.
+    #[test]
+    fn load_refuses_a_carrier_or_chain_past_the_last_row() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let rows = tiny_plan().min_levels.len();
+        let load = |edit: &dyn Fn(&mut ConvertPlan)| {
+            let mut plan = tiny_plan();
+            edit(&mut plan);
+            plan.save(f.path()).unwrap();
+            ConvertPlan::load(f.path())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        load(&|_| ()).unwrap();
+        for edit in [
+            (&|p: &mut ConvertPlan| p.carriers[0] = vec![0, rows].into()) as &dyn Fn(&mut _),
+            &|p: &mut ConvertPlan| {
+                p.chains.as_mut().unwrap().entries.last_mut().unwrap().rep = rows
+            },
+        ] {
+            let err = load(edit).unwrap_err();
+            assert!(err.contains(&format!("input row {rows}")), "{err}");
+        }
     }
 
     /// The review's first forge probe, end to end: a checksum-VALID plan
