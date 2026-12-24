@@ -162,6 +162,7 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         zstd_level: 3,
         full_column_stats: false,
         primary_column: Some("geometry".into()),
+        unknown_crs: Vec::new(),
         source_is_subset: false,
         encode_concurrency: 2,
         row_group_size_policy: RowGroupSizePolicy::Constant,

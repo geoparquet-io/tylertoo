@@ -599,9 +599,21 @@ fn the_product_declares_the_other_geometries() {
     let geoms: Vec<_> = (0..40)
         .map(|i| square(f64::from(i), 1.0, 0.4).into())
         .collect();
-    let centres = (0..40).map(|i| Geometry::Point(Point::new(f64::from(i) * 1e5, 1e5)));
-    let wkb = |g: Geometry<f64>| Some(crate::wkb::geometry_to_wkb(&g).unwrap());
-    let centres: ArrayRef = Arc::new(centres.map(wkb).collect::<BinaryArray>());
+    // Whole row groups of nulls, then points of which some have a height.
+    let centre = |i: u32| {
+        let (kind, z) = if i >= 36 { (1001u32, 7f64) } else { (1, 0.0) };
+        let mut wkb = vec![1];
+        wkb.extend(kind.to_le_bytes());
+        wkb.extend((f64::from(i) * 1e5).to_le_bytes());
+        wkb.extend(1e5f64.to_le_bytes());
+        wkb.extend(if kind == 1 {
+            vec![]
+        } else {
+            z.to_le_bytes().to_vec()
+        });
+        (i >= 20).then_some(wkb)
+    };
+    let centres: ArrayRef = Arc::new((0..40).map(centre).collect::<BinaryArray>());
     super::testutil::write_input_columns(
         &path("written"),
         &geoms.into_iter().map(Some).collect::<Vec<_>>(),
@@ -618,58 +630,76 @@ fn the_product_declares_the_other_geometries() {
     let schema = Arc::new(Schema::new(fields));
     let crs = serde_json::json!({"type": "ProjectedCRS", "name": "WGS 84 / Pseudo-Mercator",
         "id": {"authority": "EPSG", "code": 3857}});
-    let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
-        "geometry": {"encoding": "WKB", "geometry_types": ["Polygon"]},
-        "centre": {"encoding": "WKB", "geometry_types": ["Point"], "crs": crs},
-    }});
-    let keys = vec![tylertoo_io::KeyValue::new("geo".into(), geo.to_string())];
-    let props = tylertoo_io::test_support::WriterProperties::builder()
-        .set_key_value_metadata(Some(keys))
-        .build();
-    let to = std::fs::File::create(path("in")).unwrap();
-    let mut writer =
-        tylertoo_io::test_support::ArrowWriter::try_new(to, schema.clone(), Some(props)).unwrap();
-    for b in batches {
-        let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
-        writer.write(&b).unwrap();
-    }
-    writer.close().unwrap();
+    let options = ConvertOptions {
+        max_row_group_size: 5,
+        ..zooms(2, 5)
+    };
+    for declared in [crs, serde_json::Value::Null] {
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
+            "geometry": {"encoding": "WKB", "geometry_types": ["Polygon"]},
+            "centre": {"encoding": "WKB", "geometry_types": ["Point"], "crs": declared},
+        }});
+        let keys = vec![tylertoo_io::KeyValue::new("geo".into(), geo.to_string())];
+        let props = tylertoo_io::test_support::WriterProperties::builder()
+            .set_key_value_metadata(Some(keys))
+            .build();
+        let to = std::fs::File::create(path("in")).unwrap();
+        let mut writer =
+            tylertoo_io::test_support::ArrowWriter::try_new(to, schema.clone(), Some(props))
+                .unwrap();
+        for b in &batches {
+            let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
+            writer.write(&b).unwrap();
+        }
+        writer.close().unwrap();
 
-    convert_to_overviews_strategy(path("in"), path("out"), &zooms(2, 5), once(Layout::Product))
-        .unwrap();
-    let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
-    let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
-    assert_eq!(out.geometry_name(), Some("geometry"));
-    assert_eq!(out.geometry_columns(), ["centre", "geometry"]);
-    let keys = file.metadata().file_metadata().key_value_metadata();
-    let written = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
-    let written: serde_json::Value =
-        serde_json::from_str(written.value.as_deref().unwrap()).unwrap();
-    assert_eq!(written["columns"]["centre"]["crs"], crs, "{written}");
-    assert_eq!(written["columns"]["centre"]["geometry_types"][0], "Point");
-    assert!(written["columns"]["geometry"]
-        .get("crs")
-        .is_none_or(|c| c.is_null()));
-    let field = file.schema().field_with_name("centre").unwrap();
-    assert!(GeoArrowType::from_extension_field(field).unwrap().is_some());
-    let read: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
-    let mut stored: Vec<_> = read
-        .iter()
-        .flat_map(|b| {
-            let c = b.column_by_name("centre").unwrap().as_binary::<i32>();
-            (0..c.len())
-                .map(|i| c.value(i).to_vec())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let mut source: Vec<_> = centres
-        .as_binary::<i32>()
-        .iter()
-        .map(|v| v.unwrap().to_vec())
-        .collect();
-    stored.sort();
-    source.sort();
-    assert_eq!(stored, source, "its bytes pass through");
+        convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
+            .unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
+        let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+        assert_eq!(out.geometry_name(), Some("geometry"));
+        assert_eq!(out.geometry_columns(), ["centre", "geometry"]);
+        let keys = file.metadata().file_metadata().key_value_metadata();
+        let written = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(written.value.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            written["columns"]["centre"].get("crs"),
+            Some(&declared),
+            "{written}"
+        );
+        assert_eq!(
+            written["columns"]["centre"]["bbox"],
+            serde_json::json!([2e6, 1e5, 3.9e6, 1e5])
+        );
+        assert_eq!(
+            written["columns"]["centre"]["geometry_types"],
+            serde_json::json!(["Point", "Point Z"])
+        );
+        assert!(written["columns"]["geometry"]
+            .get("crs")
+            .is_none_or(|c| c.is_null()));
+        let field = file.schema().field_with_name("centre").unwrap();
+        assert!(GeoArrowType::from_extension_field(field).unwrap().is_some());
+        let read: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+        let mut stored: Vec<_> = read
+            .iter()
+            .flat_map(|b| {
+                let c = b.column_by_name("centre").unwrap().as_binary::<i32>();
+                (0..c.len())
+                    .map(|i| c.is_valid(i).then(|| c.value(i).to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut source: Vec<_> = centres
+            .as_binary::<i32>()
+            .iter()
+            .map(|v| v.map(<[u8]>::to_vec))
+            .collect();
+        stored.sort();
+        source.sort();
+        assert_eq!(stored, source, "its bytes pass through");
+    }
 }
 
 /// A shard replays the plan: its rows are a part of the input, its tables are

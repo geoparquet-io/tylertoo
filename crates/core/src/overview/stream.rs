@@ -4806,6 +4806,10 @@ fn create_levels_writer(
             zstd_level: writer_opts.zstd_level,
             full_column_stats: writer_opts.full_column_stats,
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
+            unknown_crs: super::convert::unknown_crs_columns(
+                preflight.descriptor.schema(),
+                preflight.geom_idx,
+            ),
             source_is_subset: writer_opts.source_is_subset,
             encode_concurrency: encodes.units,
             row_group_size_policy: writer_opts.row_group_size_policy,

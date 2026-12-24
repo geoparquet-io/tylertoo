@@ -6568,6 +6568,18 @@ pub(super) fn source_geometry_schema(
     ))
 }
 
+/// The geometries besides the primary whose `geo` entry says, with a null,
+/// that their CRS is not known.
+pub(super) fn unknown_crs_columns(schema: &Schema, geom_idx: usize) -> Vec<String> {
+    (0..schema.fields().len())
+        .filter(|&i| i != geom_idx && declared_projjson(schema, i).is_none())
+        .filter(|&i| {
+            geo_column(schema, i).is_some_and(|c| c.get("crs").is_some_and(|crs| crs.is_null()))
+        })
+        .map(|i| schema.field(i).name().clone())
+        .collect()
+}
+
 /// The field `index`, marked as a geometry in the CRS `projjson`, with the
 /// edges it or the `geo` key declares.
 fn geometry_field(
