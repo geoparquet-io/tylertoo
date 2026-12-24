@@ -1037,7 +1037,7 @@ pub(crate) fn predict_need(
 /// its members, or `None` when it is predicted to fit.
 pub(crate) fn predict_drop_need(count: u64, bytes: MemberBytes, caps: Caps) -> Option<u64> {
     let fit = fit(count, bytes, caps);
-    (fit < PREDICT_BELOW_FIT).then(|| (KEEP_ALL as f64 / (DROP_KEEP * fit)) as u64)
+    (fit < PREDICT_BELOW_FIT).then_some((KEEP_ALL as f64 / (DROP_KEEP * fit)) as u64)
 }
 
 #[cfg(test)]

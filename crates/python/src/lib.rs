@@ -863,6 +863,10 @@ mod config_parity {
         let defaults = cli::TilesArgs::parse_from(["tiles", "in", "out"]);
         let cli_defaults = cli::tiles_options(&defaults).unwrap();
         let python = tiles_config(native_keywords(json!({}))).unwrap();
+        // Serialization skips the flag (#964).
+        for options in [&cli_defaults, &python, &TilesOptions::default()] {
+            assert!(options.convert.auto_max_zoom);
+        }
         let core = {
             let mut options = TilesOptions::default();
             options.convert = options
@@ -1077,8 +1081,12 @@ mod config_parity {
         ))
         .unwrap();
         let mut core = TilesOptions::default();
+        core.convert.levels = LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 14,
+        };
         core.convert = Preset::convert(tippecanoe, core.convert);
-        core.convert.simplify.factor = 0.5;
+        core.convert.simplify.factor = Some(0.5);
         core.export = Preset::export(tippecanoe, core.export);
         core.export.tile_buffer = 3;
         same(

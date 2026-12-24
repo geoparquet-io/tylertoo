@@ -124,7 +124,7 @@ struct ReadShape {
 /// column — pricing a row at `2 × avg_geom` alone under-charged wide schemas
 /// by 17-232×, which is how a bounded run at DEFAULTS once modelled 21 MiB of
 /// read-ahead and held +370 MiB.
-fn read_batch_price(tuning: ReadTuning) -> Price {
+pub(super) fn read_batch_price(tuning: ReadTuning) -> Price {
     let batch_size = tuning.batch_size.max(1) as u64;
     let limit = tylertoo_io::decoded_batch_limit();
     match tuning.footer {
@@ -1300,7 +1300,7 @@ mod read_tests {
         let priced = footer.with_generated_int64_columns(101);
         assert_eq!(priced.row_bytes, 100 + 101 * 8 + 13);
         let budget = super::super::memory::MemoryBudget::with_available(None);
-        let window = budget.window_price(8192, Some(priced.row_bytes), 1.0, 13, None);
+        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, 13, None);
         assert_eq!(window.bytes, 8192 * 2 * 921);
     }
     use tylertoo_io::test_support::ArrowWriter;

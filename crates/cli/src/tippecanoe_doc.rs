@@ -417,7 +417,7 @@ mod tests {
             .split("<!-- --8<-- [start:preset] -->")
             .nth(1)
             .unwrap();
-        assert!(!preset.contains("| `--drop-rate` |"));
+        assert!(!preset.contains("| `--drop-gamma` |"));
         assert!(!preset.contains("| `--tile-buffer` |"));
         let tag = include_str!("../../../benchmarks/e2e/setup_tippecanoe.sh")
             .lines()
@@ -430,6 +430,7 @@ mod tests {
     #[test]
     fn tippecanoe_preset_numbers_round_trip() {
         let output = render();
+        let (_, output) = output.split_once("[start:preset]").unwrap();
         let defaults = [
             keywords::defaults(ConvertOptions::default()),
             keywords::defaults(ExportOptions::default()),

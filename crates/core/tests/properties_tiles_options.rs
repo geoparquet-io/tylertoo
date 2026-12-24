@@ -20,7 +20,7 @@ fn apply(o: &mut TilesOptions, knob: usize, v: f64) {
     match knob {
         0 => o.convert.read_batch_size = v as usize,
         1 => o.convert.gsd_base = v,
-        2 => o.convert.simplify.factor = v,
+        2 => o.convert.simplify.factor = Some(v),
         3 => o.convert.density.gamma = v,
         _ => o.export.extent = v as u32,
     }

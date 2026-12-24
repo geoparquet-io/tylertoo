@@ -58,13 +58,13 @@ fn validation_returns_an_immutable_configuration() {
 fn non_finite_generalization_values_are_configuration_errors() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut options = ConvertOptions::default();
-        options.simplify.factor = value;
+        options.simplify.factor = Some(value);
         assert!(options
             .validate()
             .unwrap_err()
             .to_string()
             .contains("simplify-factor"));
-        options.simplify.factor = 1.0;
+        options.simplify.factor = Some(1.0);
         options.density.gamma = value;
         assert!(options
             .validate()
@@ -183,6 +183,8 @@ fn command_defaults_have_no_internal_engine_keys() {
 fn tiles_keywords_match_core_defaults() {
     use tylertoo_core::internal::overview::{config::keywords, tiles::TilesOptions};
     let options = keywords::tiles(Default::default()).unwrap();
+    // Serialization skips the flag (#964).
+    assert!(options.convert.auto_max_zoom && TilesOptions::default().convert.auto_max_zoom);
     options.validate().unwrap();
     let expected = TilesOptions::default()
         .convert

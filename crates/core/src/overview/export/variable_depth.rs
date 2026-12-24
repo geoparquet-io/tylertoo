@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use super::super::config::ConfigError;
 use super::super::convert::ConvertOptions;
 use super::super::ladder::EntryZoomLadder;
-use super::super::level::{Mode, OverviewsMeta};
+use super::super::level::{Mode, OverviewsMeta, UNRECORDED_LINE_THINNING};
 use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::reader::OverviewReader;
 use super::super::writer::recv_in_pool;
@@ -73,15 +73,14 @@ pub(crate) fn check_options(options: &ExportOptions) -> Result<(), ConfigError> 
 ///
 /// [`ConfigError::VariableDepthConflict`] naming the first conflict.
 pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(), ConfigError> {
-    let defaults = super::super::assign::AssignConfig::default();
     let conflict = if sharded {
         Some("--shard (a sharded build)")
     } else if convert.mode == Mode::Partitioning {
         Some("--mode partitioning")
     } else if convert.assign.polygon_thinning > 0.0 {
         Some("--polygon-thinning above 0")
-    } else if convert.assign.line_thinning != defaults.line_thinning {
-        Some("a non-default --line-thinning")
+    } else if convert.assign.line_thinning > UNRECORDED_LINE_THINNING {
+        Some("--line-thinning above 1")
     } else if convert.density.enabled && convert.density.kinds.lines {
         Some("--drop-lines")
     } else if convert.density.enabled && convert.density.kinds.polygons {
@@ -116,8 +115,11 @@ pub(crate) fn check_file(meta: &OverviewsMeta, mode: Mode) -> Result<(), ConfigE
         ))
     } else if g.is_some_and(|g| g.levels.iter().any(|l| l.thinning_factor > 0.0)) {
         Some("an overview built with --polygon-thinning above 0".to_string())
-    } else if g.is_some_and(|g| g.line_thinning.is_some()) {
-        Some("an overview built with a non-default --line-thinning".to_string())
+    } else if g
+        .and_then(|g| g.line_thinning)
+        .is_some_and(|t| t > UNRECORDED_LINE_THINNING)
+    {
+        Some("an overview built with --line-thinning above 1".to_string())
     } else if density.is_some_and(|d| d.drop_lines) {
         Some("an overview built with --drop-lines".to_string())
     } else if density.is_some_and(|d| d.drop_polygons) {
@@ -1497,6 +1499,28 @@ mod tests {
         let ov = overview(dir.path(), 64, ConvertOptions::default());
         let meta = OverviewReader::open(&ov).unwrap().meta().clone();
         super::check_file(&meta, Mode::Duplicating).expect("a default overview is accepted");
+
+        // #964: 1 was the default, so files do not record it; any other
+        // value is recorded, and only one that drops more lines is refused.
+        for (factor, recorded, accepted) in [
+            (0.0, Some(0.0), true),
+            (1.0, None, true),
+            (2.0, Some(2.0), false),
+        ] {
+            let mut convert = ConvertOptions::default();
+            convert.assign.line_thinning = factor;
+            assert_eq!(super::check_convert(&convert, false).is_ok(), accepted);
+            let ov = overview(dir.path(), 64, convert);
+            let meta = OverviewReader::open(&ov).unwrap().meta().clone();
+            assert_eq!(
+                meta.generalization.as_ref().unwrap().line_thinning,
+                recorded
+            );
+            assert_eq!(
+                super::check_file(&meta, Mode::Duplicating).is_ok(),
+                accepted
+            );
+        }
 
         let mut thinned = meta.clone();
         thinned.generalization.as_mut().unwrap().levels[0].thinning_factor = 1.0;

@@ -353,7 +353,7 @@ Provenance := {
                                // applied
   "density_drop": DensityDrop, // OPTIONAL: per-level feature budget
   "line_thinning": number,     // OPTIONAL: line cell-winner grid, ×
-                               // GSD, when not the default 1.0
+                               // GSD; absent at 1.0 (the historical default)
   "clustering":   Clustering,  // OPTIONAL: point clustering (§12.4)
   "coalescing":   Coalescing,  // OPTIONAL: line coalescing (§13.4)
   "renamed_columns": { string: string, ... }
@@ -456,6 +456,8 @@ unaffected because the canonical level is never simplified. Producer-side defaul
 are an implementation concern, not fixed by this spec (for tylertoo
 they are documented in `docs/reference/tuning.md`, with the code
 constants as the source of truth).
+When no simplify factor is set, tylertoo records the line tolerance in
+`levels[].simplify_tolerance_m`, an upper bound because polygons use half.
 
 Writers conforming to v0.2.0 MUST serialize `ranks` as a JSON object
 map as shown above (not an array of pairs). (Implementation note,
@@ -1166,12 +1168,13 @@ only to files that opt in (i.e. files whose footer carries a
 
 ### 13.1 Model (normative)
 
-Coalescing applies to **line features only** (LineString rows; points
-and polygons are unaffected, and MultiLineString rows pass through
-unmerged) and to **`duplicating` mode only** (§13.5). Whether a
-producer enables it by default is an implementation choice (§13.6);
-the partitioning-mode behavior of a default-on producer is
-constrained by §13.5.
+Coalescing applies to **line features only** (LineString rows, and
+MultiLineString rows whose only non-empty part has two or more
+vertices, which chain as that part would; other MultiLineString rows
+pass through unmerged, and points and polygons are unaffected) and to
+**`duplicating` mode only** (§13.5). Whether a producer enables it by
+default is an implementation choice (§13.6); the partitioning-mode
+behavior of a default-on producer is constrained by §13.5.
 
 At each non-canonical level, BEFORE the visibility gate and
 cell-winner thinning run, the generalization engine chains touching
@@ -1275,6 +1278,9 @@ band's values are exactly `1`.
 (Implementation note, informative: tylertoo emits all four
 parameter members as of PR #190.)
 
+With no limit set, tylertoo records its default ceiling in `max_level_rows`,
+but memory limits or the bounded profile can stop joining below it.
+
 ### 13.5 Partitioning mode is excluded (normative)
 
 Coalescing MUST NOT be applied to `partitioning`-mode files. Rationale:
@@ -1294,10 +1300,14 @@ no `coalescing` provenance) rather than fail; it SHOULD reject an
 ### 13.6 Implementation note (informative)
 
 tylertoo enables coalescing by default (opt-out via
-`--no-coalesce-lines`) with junction continuation off (strict
-degree-2 chaining, per maintainer render review) and a snap tolerance
-of `1.0` GSD. To bound memory, levels whose candidate line count
-exceeds a ceiling skip coalescing while still emitting the
+`--no-coalesce-lines`) with junction continuation up to 60 degrees from
+straight and a snap tolerance of `0` (only exactly equal endpoints join).
+To bound memory, levels whose candidate line count or modeled geometry bytes
+exceed a ceiling skip coalescing. With no limit set, the default guard also
+skips joining above its lower threshold if the join would exceed the run's
+memory allowance. A user-set limit or `--profile speed` skips that memory
+check. Pass 1 decides once; a saved plan carries the decision for shards
+and replays. Skipped joins still emit the
 `coalesced_count` column (all `1`) and the provenance block, keeping
 the schema stable — such a file is conformant, since §13.2 permits
 all-`1` values, and the ceiling itself is recorded as

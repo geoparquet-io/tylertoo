@@ -3,11 +3,15 @@
 Use this page to choose what to change. The [CLI reference](cli.md) and
 [Python reference](python.md) own the accepted values, limits, and defaults.
 Check the result in your map style as well as the build report.
+For the reasons behind the settings, see [How the defaults were chosen](defaults.md).
 
 ## How a level is built
 
 A ground sample distance (GSD) sets the scale for each level. Choose a zoom
 range with [`--min-zoom`](cli.md#option-min-zoom) and [`--max-zoom`](cli.md#option-max-zoom), or supply distances with [`--gsd`](cli.md#option-gsd).
+For `tiles` and `convert()`, max zoom defaults to `auto`, which chooses
+it from your data. Some options use a fixed zoom instead; see
+[`--max-zoom`](cli.md#option-max-zoom) in the CLI reference.
 With zoom-based levels, increasing [`--gsd-base`](cli.md#option-gsd-base) keeps more detail.
 
 The build selects input rows, chooses features for each level, simplifies
@@ -38,7 +42,8 @@ For compatibility choices, see the [tippecanoe guide](../guides/tippecanoe.md).
 ## More or fewer features at coarse zooms
 
 [`--point-thinning`](cli.md#option-point-thinning), [`--line-thinning`](cli.md#option-line-thinning), and [`--polygon-thinning`](cli.md#option-polygon-thinning) control the
-selection grid for each geometry type. Larger cells keep fewer winners.
+selection grid for each geometry type. Line thinning is off by default.
+Larger cells keep fewer winners.
 Polygon thinning can remove a nested polygon whose center shares another
 polygon's cell. If every administrative area must remain, avoid thinning
 polygons to reduce tile bytes.
@@ -70,7 +75,9 @@ still drop them unless `--sort-key` ranks on the same column.
 
 ## Geometry detail
 
-Lower [`--simplify-factor`](cli.md#option-simplify-factor) if coarse outlines lose detail. Higher values
+Lower [`--simplify-factor`](cli.md#option-simplify-factor) if coarse outlines lose detail.
+Without a factor, polygons keep more detail than lines.
+A factor you pass applies to every type. Higher values
 remove more vertices. [`--no-cascade`](cli.md#option-no-cascade) simplifies each level from the source
 rather than the next finer level, at the cost of more work.
 
@@ -129,13 +136,20 @@ for category counts. The representative keeps its location and other
 attributes. Lines and polygons are not point clusters.
 
 Line coalescing joins touching lines of the same class. [`--coalesce-snap`](cli.md#option-coalesce-snap)
-controls endpoint snapping. [`--coalesce-junction-angle`](cli.md#option-coalesce-junction-angle) permits continuation
-through junctions. If unrelated roads join, reduce snapping or junction
+controls endpoint snapping; by default, only exactly equal endpoints join.
+[`--coalesce-junction-angle`](cli.md#option-coalesce-junction-angle) lets chains
+continue through a junction when the turn is small enough.
+If unrelated roads join, reduce junction
 continuation, or use [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines).
 
 [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) bounds the candidates held for chaining. Long
 lines can reach its geometry-size guard before its row-count guard.
-Raising it trades memory for more coalescing.
+When unset, the limit also depends on the run's memory allowance. If joining
+would not fit, the build skips it and warns with the flag to set. A value
+sets the only limits, regardless of memory. `--profile bounded` uses a lower
+ceiling; `--profile speed` skips the memory check. Free memory can affect
+the result. The first pass decides once, and a saved
+[`--plan`](cli.md#option-plan) carries the decision for shards and replays.
 
 Clustering and coalescing reserve output columns. Input columns with those
 names are renamed; see the option help before relying on a property name.
@@ -159,8 +173,8 @@ render empty. Use [`--work-dir`](cli.md#option-work-dir) to place temporary band
 
 Start with [`--profile auto`](cli.md#option-profile), which sizes buffers to the machine and spills
 when needed. Choose `bounded` when memory is tight and disk is available.
-Choose `speed` when the working set fits in RAM. Profiles change memory
-behavior, not the intended output.
+Choose `speed` when the working set fits in RAM. Profiles change only speed
+and memory use, except for large line inputs with default coalescing limits.
 
 [`--memory-limit`](cli.md#option-memory-limit) replaces the detected available memory; it is not an extra
 limit layered over detection. Set it only to memory the run can use.
@@ -184,7 +198,9 @@ Read the estimate in the preflight message. Reduce the selected input with a
 region or filter, use a larger machine, or reuse a compatible [`--plan`](cli.md#option-plan) to
 skip the first scan. A saved plan avoids the feature table, not export memory.
 Wide property schemas add to the working set; exclude properties you do not need.
-If line chaining is the problem, lower [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
+The default line guard skips joining when its memory check fails. If line
+chaining still uses too much memory, lower
+[`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
 [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines). To size a run, use `true_peak_mib` from the
 `TYLERTOO_PROFILE_JSON` record rather than the process high-water RSS.
 

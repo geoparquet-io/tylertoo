@@ -2773,7 +2773,7 @@ fn small_factor_placeholders_reach_the_tiles() {
             })
             .with_simplify(
                 SimplifyOptions::default()
-                    .with_factor(factor)
+                    .with_factor(Some(factor))
                     .with_collapse(CollapseMode::Square),
             );
         let tov = tempfile::NamedTempFile::new().unwrap();
