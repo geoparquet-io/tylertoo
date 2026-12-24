@@ -17293,4 +17293,95 @@ mod tests {
         let reader = OverviewReader::open(tout.path()).unwrap();
         assert_eq!(reader.num_levels(), 1);
     }
+
+    /// #870: a lon/lat file and its EPSG:3857 twin are one input to convert.
+    mod mercator_twin_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Kind, centre in degrees, and half width and height in meters.
+        type Shape = (u8, f64, f64, f64, f64);
+
+        fn geometry(&(kind, lng, lat, w, h): &Shape) -> Geometry<f64> {
+            let deg = |m: f64| m / super::super::super::level::METERS_PER_DEGREE;
+            let (w, h) = (deg(w), deg(h));
+            let r = geo::Rect::new((lng - w, lat - h), (lng + w, lat + h));
+            match kind {
+                0 => Geometry::Point(geo::Point::new(lng, lat)),
+                1 => Geometry::LineString(vec![r.min(), r.center(), r.max()].into()),
+                _ => Geometry::Polygon(r.to_polygon()),
+            }
+        }
+
+        /// Each row's coarsest level, from a lon/lat file or its twin.
+        fn min_levels(
+            geoms: &[Geometry<f64>],
+            crs: Option<geoarrow::datatypes::Metadata>,
+        ) -> std::collections::BTreeMap<i64, usize> {
+            let (tin, tout) = (
+                tempfile::NamedTempFile::new().unwrap(),
+                tempfile::NamedTempFile::new().unwrap(),
+            );
+            write_input(tin.path(), geoms, false, crs);
+            let options = ConvertOptions {
+                levels: LevelPlan::ZoomRange {
+                    min_zoom: 0,
+                    max_zoom: 5,
+                },
+                ..Default::default()
+            };
+            convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+            min_level_by_id(&OverviewReader::open(tout.path()).unwrap())
+                .into_iter()
+                .collect()
+        }
+
+        fn check(shapes: &[Shape]) {
+            let degrees: Vec<_> = shapes.iter().map(geometry).collect();
+            let metres: Vec<_> = degrees
+                .iter()
+                .map(|g| Crs::Epsg4326.geometry_to_mercator(g.clone()))
+                .collect();
+            let md = geoarrow::datatypes::Metadata::new(
+                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
+                    "type": "ProjectedCRS",
+                    "name": "WGS 84 / Pseudo-Mercator",
+                    "id": { "authority": "EPSG", "code": 3857 }
+                })),
+                None,
+            );
+            assert_eq!(
+                min_levels(&degrees, None),
+                min_levels(&metres, Some(md)),
+                "{shapes:?}"
+            );
+        }
+
+        /// A strip that is 6 km tall on the ground at 62 N and 13 km in
+        /// Mercator, so its level shows which one was measured.
+        #[test]
+        fn a_high_latitude_strip_gets_its_twins_level() {
+            check(&[(2, 25.0, 62.0, 200.0, 3_000.0), (0, 0.0, 0.0, 0.0, 0.0)]);
+        }
+
+        proptest! {
+            // Two converts a case, so few cases of many shapes.
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn twins_get_the_same_levels(
+                shapes in proptest::collection::vec(
+                    (
+                        0u8..3,
+                        -170.0f64..170.0,
+                        -84.0f64..84.0,
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                    ),
+                    1..100,
+                ),
+            ) {
+                check(&shapes);
+            }
+        }
+    }
 }

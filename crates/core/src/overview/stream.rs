@@ -1286,13 +1286,13 @@ pub(super) fn select_row_groups_streaming(
     shard: Option<crate::shard::ShardRead>,
 ) -> Result<Option<RowGroupSelection>, ConvertError> {
     let bbox_selection: Option<RowGroupSelection> = match bbox_query {
-        Some(q) => Some(source.select_row_groups_any(q.boxes())?),
+        Some(q) => Some(source.select_row_groups_any(q)?),
         None => None,
     };
     // `--mask` (#826): its own query, so `--bbox` and the mask each keep
     // their wrapped copies (#643).
     let mask_selection: Option<RowGroupSelection> = match mask_query {
-        Some(q) => Some(source.select_row_groups_any(q.boxes())?),
+        Some(q) => Some(source.select_row_groups_any(q)?),
         None => None,
     };
     // The shard's read bounds stop at ±180, but export draws a feature one
@@ -1300,7 +1300,7 @@ pub(super) fn select_row_groups_streaming(
     // at lng 200 belongs to the shard covering -160: test the wrapped copies
     // too, as `--bbox` does (#643).
     let shard_selection: Option<RowGroupSelection> = match shard {
-        Some(read) => Some(source.select_row_groups_any(shard_read_query(&read).boxes())?),
+        Some(read) => Some(source.select_row_groups_any(&shard_read_query(&read))?),
         None => None,
     };
     let spatial = [bbox_selection, mask_selection, shard_selection]

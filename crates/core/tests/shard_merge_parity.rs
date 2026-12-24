@@ -395,9 +395,7 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
     let total_groups = source.num_row_groups_total().expect("row group count");
     let pruned = (0..shards).any(|i| {
         let b = shard_plan.range(i).expect("range").read_bounds();
-        let sel = source
-            .select_row_groups(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max])
-            .expect("prune");
+        let sel = source.select_row_groups(&b).expect("prune");
         sel.total_selected() < total_groups
     });
     assert_eq!(
