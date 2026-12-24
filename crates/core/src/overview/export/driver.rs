@@ -1547,7 +1547,7 @@ pub(super) fn collect_unit(
         Some(s) => {
             let store_level = if own { 0 } else { level.level_idx };
             let members = ExportTimers::time(&timers.spill_read, || s.take_wave(store_level, w))?;
-            Ok(bucket_members(members, wave))
+            bucket_members(members, wave)
         }
         None => Ok(collect_wave(&level.level_ctx(timers), wave, diagnostics)?.buckets),
     }

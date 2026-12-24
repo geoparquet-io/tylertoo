@@ -1,0 +1,682 @@
+//! The Web Mercator world grid (#870): the one owner of the projection onto
+//! it, the snap, and the packed form of a geometry on it.
+//!
+//! **World units.** Geometry is worked on in `f64` with the world `2^32`
+//! units wide, tippecanoe's world, centred on lon/lat (0, 0), `x` growing east
+//! and `y` growing **north**, so a box or a ring keeps the orientation it has
+//! in lon/lat. Tile corners of every zoom up to 32 are integers here.
+//!
+//! **Grid.** A [`Grid`] cuts the world into `2^exponent` cells per axis. A
+//! cell's index counts from the north-west corner, `y` growing **south**, as
+//! tile coordinates do. A position is snapped by floor and read back at its
+//! cell's centre, which has three uses: a power-of-two tile unit's rounding
+//! boundaries lie on cell edges, so rounding the centre equals rounding the
+//! position itself; no centre ever ties; and a clip engine may move a centre
+//! by just under half a cell and still leave it in its cell.
+//!
+//! DIVERGENCE FROM TIPPECANOE: tippecanoe rounds to its 2^32 world, then
+//! rounds again to tile units (`projection.cpp`, `lonlat2tile`). Rounding
+//! twice moves a vertex that lies near a half tile unit by one unit.
+//! TODO(docs): record it in `context/ARCHITECTURE.md`.
+//!
+//! **Pack.** A kind byte, then counts as varints and coordinates as zigzag
+//! varints of each cell index less the one before it, across parts and rings.
+//! A ring leaves out its closing vertex. Unpacking trusts nothing.
+
+use std::f64::consts::PI;
+
+use geo::{Coord, Geometry, LineString, Polygon};
+
+use crate::pmtiles_writer::{decode_varint, encode_varint};
+use crate::tile::WEBMERC_HALF_M;
+use crate::wkb_column::MAX_NESTING_DEPTH;
+
+/// Width of the world in world units.
+pub const WORLD: f64 = 4_294_967_296.0;
+/// The world's east and north edge.
+pub const HALF_WORLD: f64 = WORLD / 2.0;
+
+/// Latitude is clamped here, only to keep the projection finite. Data between
+/// the world's edge (85.05) and this lies outside the world square, where the
+/// clip cuts it, as tippecanoe's does; clamping at 85.05 would flatten it onto
+/// the edge.
+const MAX_LAT: f64 = 89.9;
+
+/// Mercator y of a latitude in half worlds: 1 at the world's north edge.
+#[inline]
+fn mercator_y(lat: f64) -> f64 {
+    lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() / PI
+}
+
+/// Mercator y as a fraction from the world's north edge (0) to its south
+/// edge (1).
+#[inline]
+pub fn mercator_y_fraction(lat: f64) -> f64 {
+    (1.0 - mercator_y(lat)) / 2.0
+}
+
+/// A lon/lat position in world units.
+#[inline]
+pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {
+    Coord {
+        x: lng / 360.0 * WORLD,
+        y: mercator_y(lat) * HALF_WORLD,
+    }
+}
+
+/// An EPSG:3857 position in world units, `y` held to what [`from_lnglat`]
+/// can give.
+#[inline]
+pub fn from_metres(x: f64, y: f64) -> Coord<f64> {
+    let max = mercator_y(MAX_LAT) * HALF_WORLD;
+    Coord {
+        x: x / WEBMERC_HALF_M * HALF_WORLD,
+        y: (y / WEBMERC_HALF_M * HALF_WORLD).clamp(-max, max),
+    }
+}
+
+/// A lon/lat position in EPSG:3857 metres.
+#[inline]
+pub fn lnglat_to_metres(lng: f64, lat: f64) -> (f64, f64) {
+    (
+        lng / 180.0 * WEBMERC_HALF_M,
+        mercator_y(lat) * WEBMERC_HALF_M,
+    )
+}
+
+/// A position in world units as lon/lat.
+#[inline]
+pub fn to_lnglat(c: Coord<f64>) -> (f64, f64) {
+    corner_to_lnglat(c.x + HALF_WORLD, HALF_WORLD - c.y)
+}
+
+/// [`to_lnglat`] of a position counted from the world's north-west corner,
+/// `y` growing south: tippecanoe's `tile2lonlat`.
+#[inline]
+pub(crate) fn corner_to_lnglat(x: f64, y: f64) -> (f64, f64) {
+    let n = PI - 2.0 * PI * y / WORLD;
+    (x / WORLD * 360.0 - 180.0, n.sinh().atan().to_degrees())
+}
+
+/// The finest grid: 16 worlds of its cells still have exact centres in `f64`.
+const MAX_EXPONENT: u8 = 48;
+/// The coarsest: tippecanoe's world.
+const MIN_EXPONENT: u8 = 32;
+/// Farthest cell from the world's centre, on every grid.
+const CELL_LIMIT: i64 = 1 << 51;
+
+/// A grid of `2^exponent` cells per world axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    exponent: u8,
+}
+
+impl Grid {
+    /// The grid for tiles down to `zoom` at `extent` units a tile: two cells
+    /// or more per tile unit, so every unit's rounding boundary is a cell
+    /// edge. `zoom` is the last zoom *planned*, whatever part of the pyramid
+    /// this run writes, so that a shard snaps as the whole build does.
+    pub fn for_tiles(zoom: u8, extent: u32) -> Self {
+        let units = u64::from(extent.max(1)).next_power_of_two();
+        let unit = u32::from(zoom) + units.ilog2() + 1;
+        let max = u32::from(MAX_EXPONENT);
+        Self {
+            exponent: unit.clamp(u32::from(MIN_EXPONENT), max) as u8,
+        }
+    }
+
+    /// The grid a file names. `None` outside what [`Self::for_tiles`] gives.
+    pub fn from_exponent(exponent: u8) -> Option<Self> {
+        (MIN_EXPONENT..=MAX_EXPONENT)
+            .contains(&exponent)
+            .then_some(Self { exponent })
+    }
+
+    /// `log2` of the cells per world axis.
+    pub fn exponent(self) -> u8 {
+        self.exponent
+    }
+
+    /// Cells per world unit: a power of two, so scaling by it is exact.
+    #[inline]
+    fn scale(self) -> f64 {
+        (1u64 << (self.exponent - MIN_EXPONENT)) as f64
+    }
+
+    /// Index of the world's centre on both axes.
+    #[inline]
+    fn half(self) -> i64 {
+        1 << (self.exponent - 1)
+    }
+
+    /// The cell holding a position. The world's east and south edges belong
+    /// to its last cells, so a feature that ends on the date line does not
+    /// cross it. Total: a position past [`CELL_LIMIT`] goes to the limit, a
+    /// NaN to the world's centre.
+    #[inline]
+    pub fn cell(self, c: Coord<f64>) -> (i64, i64) {
+        let limit = CELL_LIMIT as f64;
+        let index = |v: f64| {
+            let edge = i64::from(v == HALF_WORLD);
+            (v * self.scale()).floor().clamp(-limit, limit) as i64 + self.half() - edge
+        };
+        (index(c.x), index(-c.y))
+    }
+
+    /// The centre of a cell, in world units: exact.
+    #[inline]
+    pub fn centre(self, (x, y): (i64, i64)) -> Coord<f64> {
+        let at = |i: i64| ((i - self.half()) as f64 + 0.5) / self.scale();
+        Coord {
+            x: at(x),
+            y: -at(y),
+        }
+    }
+
+    /// A position moved to its cell's centre.
+    #[inline]
+    pub fn snap(self, c: Coord<f64>) -> Coord<f64> {
+        self.centre(self.cell(c))
+    }
+
+    /// Append `g`, in world units, to `buf`. Any geometry that is already on
+    /// cell centres comes back from [`Self::unpack`] bit for bit, except a
+    /// ring of one vertex, which comes back empty.
+    pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
+        Packer {
+            grid: self,
+            buf,
+            at: (0, 0),
+        }
+        .geometry(g);
+    }
+
+    /// The geometry `bytes` holds, whole.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GridError`], including bytes left over.
+    pub fn unpack(self, bytes: &[u8]) -> Result<Geometry<f64>, GridError> {
+        let mut u = Unpacker {
+            grid: self,
+            rest: bytes,
+            at: (0, 0),
+        };
+        let g = u.geometry(0)?;
+        if u.rest.is_empty() {
+            Ok(g)
+        } else {
+            Err(GridError::TrailingBytes(u.rest.len()))
+        }
+    }
+}
+
+/// Why bytes are no packed geometry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GridError {
+    /// The bytes end inside a value, or a varint does not fit 64 bits.
+    #[error("packed geometry is cut short or holds an invalid varint")]
+    Varint,
+    /// An unknown geometry kind.
+    #[error("packed geometry has unknown kind {0}")]
+    Kind(u8),
+    /// A count of vertices the bytes left cannot hold, or a polygon with no
+    /// exterior.
+    #[error("packed geometry has an impossible count {0}")]
+    Count(u64),
+    /// A coordinate off the grid.
+    #[error("packed geometry has a coordinate off the grid")]
+    OutOfRange,
+    /// Collections nested past the reader's own cap.
+    #[error("packed geometry nests collections too deep")]
+    TooDeep,
+    /// Bytes after the geometry.
+    #[error("packed geometry has {0} trailing bytes")]
+    TrailingBytes(usize),
+}
+
+struct Packer<'a> {
+    grid: Grid,
+    buf: &'a mut Vec<u8>,
+    at: (i64, i64),
+}
+
+impl Packer<'_> {
+    fn count(&mut self, n: usize) {
+        encode_varint(n as u64, self.buf);
+    }
+
+    fn coords<'c>(&mut self, coords: impl IntoIterator<Item = &'c Coord<f64>>) {
+        let zigzag = |d: i64| ((d << 1) ^ (d >> 63)) as u64;
+        for c in coords {
+            let (x, y) = self.grid.cell(*c);
+            encode_varint(zigzag(x - self.at.0), self.buf);
+            encode_varint(zigzag(y - self.at.1), self.buf);
+            self.at = (x, y);
+        }
+    }
+
+    fn line(&mut self, l: &LineString<f64>) {
+        self.count(l.0.len());
+        self.coords(&l.0);
+    }
+
+    fn polygon(&mut self, p: &Polygon<f64>) {
+        self.count(1 + p.interiors().len());
+        for r in std::iter::once(p.exterior()).chain(p.interiors()) {
+            // `geo` closes every ring, so the last vertex repeats the first.
+            let open = &r.0[..r.0.len().saturating_sub(1)];
+            self.count(open.len());
+            self.coords(open);
+        }
+    }
+
+    fn geometry(&mut self, g: &Geometry<f64>) {
+        match g {
+            Geometry::Point(p) => {
+                self.buf.push(0);
+                self.coords([&p.0]);
+            }
+            Geometry::Line(l) => {
+                self.buf.push(1);
+                self.coords([&l.start, &l.end]);
+            }
+            Geometry::LineString(l) => {
+                self.buf.push(2);
+                self.line(l);
+            }
+            Geometry::Polygon(p) => {
+                self.buf.push(3);
+                self.polygon(p);
+            }
+            Geometry::MultiPoint(m) => {
+                self.buf.push(4);
+                self.count(m.0.len());
+                self.coords(m.0.iter().map(|p| &p.0));
+            }
+            Geometry::MultiLineString(m) => {
+                self.buf.push(5);
+                self.count(m.0.len());
+                m.0.iter().for_each(|l| self.line(l));
+            }
+            Geometry::MultiPolygon(m) => {
+                self.buf.push(6);
+                self.count(m.0.len());
+                m.0.iter().for_each(|p| self.polygon(p));
+            }
+            Geometry::GeometryCollection(m) => {
+                self.buf.push(7);
+                self.count(m.0.len());
+                m.0.iter().for_each(|g| self.geometry(g));
+            }
+            Geometry::Rect(r) => {
+                self.buf.push(8);
+                self.coords([&r.min(), &r.max()]);
+            }
+            Geometry::Triangle(t) => {
+                self.buf.push(9);
+                self.coords([&t.v1(), &t.v2(), &t.v3()]);
+            }
+        }
+    }
+}
+
+struct Unpacker<'a> {
+    grid: Grid,
+    rest: &'a [u8],
+    at: (i64, i64),
+}
+
+impl Unpacker<'_> {
+    #[inline]
+    fn varint(&mut self) -> Result<u64, GridError> {
+        let (v, n) = decode_varint(self.rest).ok_or(GridError::Varint)?;
+        self.rest = &self.rest[n..];
+        Ok(v)
+    }
+
+    /// The next cell index on one axis, `at` being the last.
+    #[inline]
+    fn step(&mut self, at: i64) -> Result<i64, GridError> {
+        let z = self.varint()?;
+        let d = (z >> 1) as i64 ^ -((z & 1) as i64);
+        let half = self.grid.half();
+        at.checked_add(d)
+            .filter(|i| (half - CELL_LIMIT..=half + CELL_LIMIT).contains(i))
+            .ok_or(GridError::OutOfRange)
+    }
+
+    #[inline]
+    fn coord(&mut self) -> Result<Coord<f64>, GridError> {
+        self.at = (self.step(self.at.0)?, self.step(self.at.1)?);
+        Ok(self.grid.centre(self.at))
+    }
+
+    /// `n` vertices, `closed` by the first one if they are a ring. A vertex
+    /// takes two bytes or more, so the count is checked against the bytes
+    /// left before it sizes anything.
+    fn coords(&mut self, closed: bool) -> Result<Vec<Coord<f64>>, GridError> {
+        let n = self.varint()?;
+        if n > self.rest.len() as u64 / 2 {
+            return Err(GridError::Count(n));
+        }
+        let mut out = Vec::with_capacity(n as usize + usize::from(closed));
+        for _ in 0..n {
+            out.push(self.coord()?);
+        }
+        if closed {
+            out.extend(out.first().copied());
+        }
+        Ok(out)
+    }
+
+    /// `n` members read by `one`, each of a byte or more. The vector grows as
+    /// they are read, so a false count reserves nothing.
+    fn many<T>(
+        &mut self,
+        mut one: impl FnMut(&mut Self) -> Result<T, GridError>,
+    ) -> Result<Vec<T>, GridError> {
+        let n = self.varint()?;
+        (0..n).map(|_| one(self)).collect()
+    }
+
+    fn polygon(&mut self) -> Result<Polygon<f64>, GridError> {
+        let rings = self.varint()?;
+        if rings == 0 {
+            return Err(GridError::Count(0));
+        }
+        let exterior = LineString(self.coords(true)?);
+        let interiors = (1..rings)
+            .map(|_| self.coords(true).map(LineString))
+            .collect::<Result<_, _>>()?;
+        Ok(Polygon::new(exterior, interiors))
+    }
+
+    fn geometry(&mut self, depth: usize) -> Result<Geometry<f64>, GridError> {
+        let (&kind, rest) = self.rest.split_first().ok_or(GridError::Varint)?;
+        self.rest = rest;
+        Ok(match kind {
+            0 => Geometry::Point(self.coord()?.into()),
+            1 => Geometry::Line(geo::Line::new(self.coord()?, self.coord()?)),
+            2 => Geometry::LineString(LineString(self.coords(false)?)),
+            3 => Geometry::Polygon(self.polygon()?),
+            4 => Geometry::MultiPoint(self.coords(false)?.into_iter().map(geo::Point).collect()),
+            5 => Geometry::MultiLineString(geo::MultiLineString(
+                self.many(|u| u.coords(false).map(LineString))?,
+            )),
+            6 => Geometry::MultiPolygon(geo::MultiPolygon(self.many(Self::polygon)?)),
+            7 => {
+                // One more than the reader takes: the export wraps a date-line
+                // feature's two copies in a collection of their own.
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(GridError::TooDeep);
+                }
+                Geometry::GeometryCollection(geo::GeometryCollection(
+                    self.many(|u| u.geometry(depth + 1))?,
+                ))
+            }
+            8 => Geometry::Rect(geo::Rect::new(self.coord()?, self.coord()?)),
+            9 => Geometry::Triangle(geo::Triangle::new(
+                self.coord()?,
+                self.coord()?,
+                self.coord()?,
+            )),
+            k => return Err(GridError::Kind(k)),
+        })
+    }
+}
+
+/// Fuzz hook: `bytes` as a packed geometry, the first byte picking the grid.
+/// What unpacks must pack and unpack to itself.
+///
+/// # Errors
+///
+/// Any [`GridError`].
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_unpack(bytes: &[u8]) -> Result<(), GridError> {
+    let (&e, bytes) = bytes.split_first().ok_or(GridError::Varint)?;
+    let grid = Grid::for_tiles(e % 32, 4096);
+    let g = grid.unpack(bytes)?;
+    let mut again = Vec::new();
+    grid.pack(&mut again, &g);
+    assert_eq!(grid.unpack(&again).as_ref(), Ok(&g));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use geo::{coord, line_string, point, polygon, GeometryCollection, MapCoords};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn round_trip(grid: Grid, g: &Geometry<f64>) -> Geometry<f64> {
+        let mut buf = Vec::new();
+        grid.pack(&mut buf, g);
+        for cut in 0..buf.len() {
+            assert!(grid.unpack(&buf[..cut]).is_err(), "cut at {cut}");
+        }
+        buf.push(0);
+        assert_eq!(grid.unpack(&buf), Err(GridError::TrailingBytes(1)));
+        buf.pop();
+        grid.unpack(&buf).unwrap()
+    }
+
+    /// Positions the export meets: date-line copies a world to either side,
+    /// both poles, and the world's own corners.
+    fn position() -> impl Strategy<Value = Coord<f64>> {
+        let lng = prop_oneof![
+            8 => -540.0..540.0f64,
+            1 => prop::sample::select(vec![-540.0, -180.0, 0.0, 180.0, 540.0]),
+        ];
+        let lat = prop_oneof![
+            8 => -90.0..=90.0f64,
+            1 => prop::sample::select(vec![-90.0, -89.9, 0.0, crate::tile::MAX_LATITUDE, 90.0]),
+        ];
+        (lng, lat).prop_map(|(x, y)| from_lnglat(x, y))
+    }
+
+    fn grid() -> impl Strategy<Value = Grid> {
+        (0..=30u8, 9..=16u32).prop_map(|(z, e)| Grid::for_tiles(z, 1 << e))
+    }
+
+    fn leaf() -> impl Strategy<Value = Geometry<f64>> {
+        let coords = |n| prop::collection::vec(position(), n);
+        // Closed by `geo`, so no ring has the one vertex that is not kept.
+        let ring = || coords(0..6).prop_filter("one vertex", |c| c.len() != 1);
+        let poly = move || {
+            (ring(), prop::collection::vec(ring(), 0..3)).prop_map(|(e, i)| {
+                Polygon::new(LineString(e), i.into_iter().map(LineString).collect())
+            })
+        };
+        let line = move || coords(0..6).prop_map(LineString);
+        prop_oneof![
+            position().prop_map(|c| Geometry::Point(c.into())),
+            (position(), position()).prop_map(|(a, b)| Geometry::Line(geo::Line::new(a, b))),
+            line().prop_map(Geometry::LineString),
+            poly().prop_map(Geometry::Polygon),
+            coords(0..6).prop_map(|c| Geometry::MultiPoint(c.into_iter().collect())),
+            prop::collection::vec(line(), 0..4)
+                .prop_map(|l| Geometry::MultiLineString(geo::MultiLineString(l))),
+            prop::collection::vec(poly(), 0..4)
+                .prop_map(|p| Geometry::MultiPolygon(geo::MultiPolygon(p))),
+            (position(), position()).prop_map(|(a, b)| Geometry::Rect(geo::Rect::new(a, b))),
+            (position(), position(), position())
+                .prop_map(|(a, b, c)| Geometry::Triangle(geo::Triangle::new(a, b, c))),
+        ]
+    }
+
+    fn geometry() -> impl Strategy<Value = Geometry<f64>> {
+        leaf().prop_recursive(3, 12, 4, |g| {
+            prop::collection::vec(g, 0..4)
+                .prop_map(|v| Geometry::GeometryCollection(GeometryCollection(v)))
+        })
+    }
+
+    proptest! {
+        /// Every kind of geometry comes back snapped, and only snapped.
+        #[test]
+        fn a_packed_geometry_comes_back_snapped(grid in grid(), g in geometry()) {
+            let snapped = g.map_coords(|c| grid.snap(c));
+            prop_assert_eq!(round_trip(grid, &g), snapped);
+        }
+
+        /// A centre is inside its own cell, up to just under half a cell away.
+        #[test]
+        fn a_snapped_position_stays_in_its_cell(
+            grid in grid(), c in position(), dx in -0.49..0.49f64, dy in -0.49..0.49f64,
+        ) {
+            let s = grid.snap(c);
+            prop_assert_eq!(grid.cell(s), grid.cell(c));
+            prop_assert_eq!(grid.snap(s), s);
+            let moved = coord! { x: s.x + dx / grid.scale(), y: s.y + dy / grid.scale() };
+            prop_assert_eq!(grid.cell(moved), grid.cell(c));
+        }
+
+        /// Snap, then round to tile units: the same unit as rounding once, at
+        /// every zoom of the pyramid the grid was cut for.
+        #[test]
+        fn a_snap_never_changes_the_tile_unit(
+            zoom in 0..=30u8, up in 0..=30u8, bits in 9..=12u32, c in position(),
+        ) {
+            let grid = Grid::for_tiles(zoom, 1 << bits);
+            let z = zoom.saturating_sub(up);
+            let units = 2f64.powi(i32::from(z) + bits as i32) / WORLD;
+            let unit = |c: Coord<f64>| {
+                // Half-up on the south-growing axis, as on x.
+                ((c.x * units + 0.5).floor(), (-c.y * units + 0.5).floor())
+            };
+            prop_assert_eq!(unit(grid.snap(c)), unit(c));
+        }
+
+        /// Data that reached the export as metres lands where the same data
+        /// in lon/lat does, to a thousandth of a world unit (9 micrometres).
+        #[test]
+        fn metres_and_lnglat_agree(lng in -540.0..540.0f64, lat in -90.0..=90.0f64) {
+            let a = from_lnglat(lng, lat);
+            let (x, y) = lnglat_to_metres(lng, lat);
+            let b = from_metres(x, y);
+            prop_assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{:?} {:?}", a, b);
+            let (lng2, lat2) = to_lnglat(a);
+            prop_assert!((lng - lng2).abs() < 1e-9);
+            prop_assert!((lat.clamp(-MAX_LAT, MAX_LAT) - lat2).abs() < 1e-9);
+        }
+
+        /// Any bytes give an error or a geometry, and never a panic.
+        #[test]
+        fn hostile_bytes_do_not_panic(
+            grid in grid(), kind in 0..12u8, rest in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut bytes = vec![kind];
+            bytes.extend(rest);
+            if let Ok(g) = grid.unpack(&bytes) {
+                let mut again = Vec::new();
+                grid.pack(&mut again, &g);
+                prop_assert_eq!(grid.unpack(&again), Ok(g));
+            }
+        }
+    }
+
+    #[test]
+    fn the_grid_is_two_cells_a_tile_unit_and_no_coarser_than_tippecanoes() {
+        for (zoom, extent, exponent) in [
+            (0, 4096, 32),
+            (19, 4096, 32),
+            (20, 4096, 33),
+            (30, 4096, 43),
+            (19, 8192, 33),
+            (19, 5000, 33),
+            (30, u32::MAX, 48),
+            (0, 0, 32),
+        ] {
+            let grid = Grid::for_tiles(zoom, extent);
+            assert_eq!(grid.exponent(), exponent, "z{zoom} at {extent}");
+            assert_eq!(Grid::from_exponent(exponent), Some(grid));
+        }
+        assert_eq!(Grid::from_exponent(31), None);
+        assert_eq!(Grid::from_exponent(49), None);
+    }
+
+    /// Index 0 is the north-west corner; the far edge is in the last cell,
+    /// and what lies past it keeps its own.
+    #[test]
+    fn cells_count_from_the_north_west_corner() {
+        let grid = Grid::for_tiles(14, 4096);
+        let n = 1i64 << 32;
+        assert_eq!(grid.cell(from_lnglat(-180.0, 0.0)), (0, n / 2));
+        assert_eq!(grid.cell(from_lnglat(180.0, 0.0)), (n - 1, n / 2));
+        assert_eq!(
+            grid.cell(coord! { x: HALF_WORLD + 0.1, y: -HALF_WORLD }),
+            (n, n - 1)
+        );
+        assert_eq!(grid.cell(from_lnglat(360.0, 0.0)).0, n + n / 2);
+        let north = grid.cell(from_lnglat(0.0, 90.0)).1;
+        let south = grid.cell(from_lnglat(0.0, -90.0)).1;
+        assert!(north < -n / 2 && south > n + n / 2, "{north} {south}");
+        assert_eq!(grid.centre((0, 0)).y, HALF_WORLD - 0.5);
+    }
+
+    #[test]
+    fn a_position_that_is_no_number_or_too_far_still_has_a_cell() {
+        let grid = Grid::for_tiles(30, 4096);
+        let far = grid.half() + CELL_LIMIT;
+        for (c, cell) in [
+            (
+                coord! { x: f64::NAN, y: f64::INFINITY },
+                (grid.half(), grid.half() - CELL_LIMIT),
+            ),
+            (coord! { x: 1e300, y: -1e300 }, (far, far)),
+        ] {
+            assert_eq!(grid.cell(c), cell);
+            round_trip(grid, &Geometry::Point(c.into()));
+        }
+    }
+
+    #[test]
+    fn false_counts_ranges_and_nesting_are_refused() {
+        let grid = Grid::for_tiles(14, 4096);
+        let huge = |head: &[u8]| {
+            let mut b = head.to_vec();
+            encode_varint(u64::MAX, &mut b);
+            grid.unpack(&b)
+        };
+        assert_eq!(huge(&[2]), Err(GridError::Count(u64::MAX)));
+        assert_eq!(huge(&[4]), Err(GridError::Count(u64::MAX)));
+        assert_eq!(huge(&[7]), Err(GridError::Varint));
+        assert_eq!(huge(&[0]), Err(GridError::OutOfRange));
+        assert_eq!(grid.unpack(&[3, 0]), Err(GridError::Count(0)));
+        assert_eq!(grid.unpack(&[]), Err(GridError::Varint));
+        assert_eq!(grid.unpack(&[10]), Err(GridError::Kind(10)));
+
+        let nest = |n: usize| {
+            let point = Geometry::Point(point! { x: 1.0, y: 1.0 });
+            let g = (0..n).fold(point, |g, _| {
+                Geometry::GeometryCollection(GeometryCollection(vec![g]))
+            });
+            let mut b = Vec::new();
+            grid.pack(&mut b, &g);
+            grid.unpack(&b)
+        };
+        assert!(nest(MAX_NESTING_DEPTH + 1).is_ok());
+        assert_eq!(nest(MAX_NESTING_DEPTH + 2), Err(GridError::TooDeep));
+    }
+
+    /// The bytes themselves, which a file will hold.
+    #[test]
+    fn the_packed_bytes_are_pinned() {
+        let grid = Grid::for_tiles(14, 4096);
+        let nw = |x: f64, y: f64| coord! { x: x - HALF_WORLD, y: HALF_WORLD - y };
+        let pack = |g: Geometry<f64>| {
+            let mut b = Vec::new();
+            grid.pack(&mut b, &g);
+            b
+        };
+        let square = polygon![nw(1.0, 1.0), nw(3.0, 1.0), nw(3.0, 100.0), nw(1.0, 1.0)];
+        // kind, rings, vertices, (1,1), (+2,0), (0,+99)
+        assert_eq!(pack(square.into()), [3, 1, 3, 2, 2, 4, 0, 0, 0xc6, 1]);
+        let line = line_string![nw(-1.0, 0.0), nw(0.0, 0.0)];
+        assert_eq!(pack(line.into()), [2, 2, 1, 0, 2, 0]);
+    }
+}
