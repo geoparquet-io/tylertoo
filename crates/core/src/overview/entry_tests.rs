@@ -59,10 +59,9 @@ struct Tables {
 fn tables(input: &Path, options: &ConvertOptions) -> Tables {
     let source = ConvertSource::single(crate::input::InputSource::from_path(input).unwrap());
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let options =
-        super::super::convert::normalize_convert_options(&source, options, None, &diagnostics)
-            .unwrap()
-            .unwrap_or_else(|| options.clone());
+    let options = super::super::convert::normalize_convert_options(&source, options, &diagnostics)
+        .unwrap()
+        .unwrap_or_else(|| options.clone());
     let front = run_front_half(
         &source,
         &options,
