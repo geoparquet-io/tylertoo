@@ -172,11 +172,12 @@ run_one() {
     FROM read_parquet('$out') LIMIT 1;")
   [[ "$wkb" == *[A-Z]* ]] && wkb=PASS || wkb=FAIL
 
-  # input aggregates
+  # input aggregates; convert clamps latitudes to 89.9 (`world::lnglat_to_metres`)
   local in_cnt in_np in_env in_idh
   read -r in_cnt in_np in_env in_idh < <(dq \
     "SELECT count(*)||' '||coalesce(sum(ST_NPoints($gc)),0)||' '|| \
-     round(coalesce(sum(ST_XMin($gc)+ST_YMin($gc)+ST_XMax($gc)+ST_YMax($gc)),0)::DOUBLE,2)||' '|| \
+     round(coalesce(sum(ST_XMin($gc)+greatest(-89.9,ST_YMin($gc)) \
+       +ST_XMax($gc)+least(89.9,ST_YMax($gc))),0)::DOUBLE,2)||' '|| \
      coalesce(bit_xor(hash($idc)),0) FROM read_parquet('$f');")
 
   # Convert stores EPSG:3857 (#870): sum the output's envelopes as lon/lat.
