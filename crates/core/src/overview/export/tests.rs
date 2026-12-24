@@ -311,6 +311,8 @@ fn equivalence_fixture(path: &Path) {
 /// z4 move their cut at the buffer's edge by one unit in y (4/6/7: 2240 ->
 /// 2239, 4/5/7: 2333 -> 2332, 4/4/7: 2385 -> 2384). No vertex of the data
 /// moved, and the tile set and byte count are the same.
+/// The header's bounds then grew by half a grid cell a side, to hold the
+/// unsnapped data; every byte after the header is as before.
 #[test]
 fn export_archive_matches_pre_refactor_reference() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -342,7 +344,7 @@ fn export_archive_matches_pre_refactor_reference() {
         // RE-BLESSED: gzip moved from zlib-rs to libdeflate (level 6).
         // The compressed bytes changed; the tiles under them did not
         // (the same tree with zlib-rs still hashes caf04e1922c86b7b).
-        "68fc7046bc753197",
+        "acc594045c7350e7",
         "archive bytes diverged from the pre-refactor reference"
     );
 

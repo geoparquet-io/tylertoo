@@ -156,6 +156,11 @@ impl Grid {
         (index(c.x), index(-c.y))
     }
 
+    /// Half a cell, in world units: how far a snap moves a position at most.
+    pub fn half_cell(self) -> f64 {
+        0.5 / self.scale()
+    }
+
     /// The centre of a cell, in world units: exact.
     #[inline]
     pub fn centre(self, (x, y): (i64, i64)) -> Coord<f64> {

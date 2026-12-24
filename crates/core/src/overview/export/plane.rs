@@ -36,6 +36,33 @@ impl FilePlane {
         })
     }
 
+    /// Place every vertex. Consecutive ones that share a cell become one: the
+    /// clip sends a ring with a repeated vertex to its slow engine. A line or
+    /// ring too short without its repeats keeps them.
+    pub(super) fn place_geometry(self, g: &mut Geometry<f64>) {
+        let line = |l: &mut geo::LineString<f64>, min: usize| {
+            l.0.iter_mut().for_each(|c| *c = self.place(*c));
+            let distinct = 1 + l.0.windows(2).filter(|w| w[0] != w[1]).count();
+            if (min..l.0.len()).contains(&distinct) {
+                l.0.dedup();
+            }
+        };
+        let polygon = |p: &mut geo::Polygon<f64>| {
+            p.exterior_mut(|r| line(r, 4));
+            p.interiors_mut(|rings| rings.iter_mut().for_each(|r| line(r, 4)));
+        };
+        match g {
+            Geometry::LineString(l) => line(l, 2),
+            Geometry::MultiLineString(m) => m.0.iter_mut().for_each(|l| line(l, 2)),
+            Geometry::Polygon(p) => polygon(p),
+            Geometry::MultiPolygon(m) => m.0.iter_mut().for_each(polygon),
+            Geometry::GeometryCollection(c) => {
+                c.0.iter_mut().for_each(|g| self.place_geometry(g));
+            }
+            _ => g.map_coords_in_place(|c| self.place(c)),
+        }
+    }
+
     /// A box in the file's CRS. [`Self::place`] is monotone on each axis, so
     /// this equals the box of the placed geometry bit for bit.
     pub(super) fn place_box(self, x0: f64, y0: f64, x1: f64, y1: f64) -> TileBounds {
@@ -48,6 +75,18 @@ impl FilePlane {
     pub(super) fn geometry_box(self, geom: &Geometry<f64>) -> Option<TileBounds> {
         geom.bounding_rect()
             .map(|r| self.place_box(r.min().x, r.min().y, r.max().x, r.max().y))
+    }
+
+    /// A box of snapped positions in lon/lat, holding what they were before
+    /// the snap, as an archive's header states it.
+    pub(super) fn lnglat_bounds(self, b: &TileBounds) -> TileBounds {
+        let half = self.grid.half_cell();
+        lnglat_box(&TileBounds::new(
+            (b.lng_min - half).max(-HALF_WORLD),
+            b.lat_min - half,
+            (b.lng_max + half).min(HALF_WORLD),
+            b.lat_max + half,
+        ))
     }
 
     /// A box of the plane in the file's CRS, `[xmin, ymin, xmax, ymax]`, to
@@ -97,7 +136,7 @@ pub(super) fn tile_ranges(bbox: &TileBounds, zoom: u8) -> BboxTileRanges {
     }
 }
 
-/// A box of the plane in lon/lat, as an archive's header states it.
+/// A box of the plane in lon/lat.
 pub(super) fn lnglat_box(b: &TileBounds) -> TileBounds {
     let (lng_min, lat_min) = world::to_lnglat(geo::Coord {
         x: b.lng_min,
@@ -130,5 +169,36 @@ pub(super) mod lonlat {
 
     pub(in super::super) fn boxed(x0: f64, y0: f64, x1: f64, y1: f64) -> TileBounds {
         plane().place_box(x0, y0, x1, y1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clip sends a ring with a repeated vertex to its slow engine.
+    #[test]
+    fn vertices_the_snap_joins_become_one() {
+        let ring = |c: &[(f64, f64)]| geo::Polygon::new(geo::LineString::from(c.to_vec()), vec![]);
+        // A cell's centre, so a nanodegree either way stays in the cell.
+        let (x, y) = world::to_lnglat(lonlat::plane().place(geo::Coord { x: 1.0, y: 2.0 }));
+        let d = 1e-9;
+        let mut g = Geometry::Polygon(ring(&[(0.0, 0.0), (x, y), (x + d, y - d), (0.0, 3.0)]));
+        lonlat::plane().place_geometry(&mut g);
+        assert_eq!(geo::CoordsIter::coords_count(&g), 4);
+        // Without its repeats this one is no ring; it keeps them.
+        let mut g = Geometry::Polygon(ring(&[(x, y), (x + d, y), (x + d, y + d)]));
+        lonlat::plane().place_geometry(&mut g);
+        assert_eq!(geo::CoordsIter::coords_count(&g), 4);
+    }
+
+    #[test]
+    fn advertised_bounds_hold_the_unsnapped_box() {
+        let p = lonlat::plane();
+        let world = p.lnglat_bounds(&lonlat::boxed(-180.0, -60.0, 180.0, 60.0));
+        assert_eq!((world.lng_min, world.lng_max), (-180.0, 180.0));
+        let b = p.lnglat_bounds(&lonlat::boxed(10.1, 20.2, 30.3, 40.4));
+        assert!(b.lng_min <= 10.1 && b.lat_min <= 20.2 && b.lng_max >= 30.3 && b.lat_max >= 40.4);
+        assert!((b.lng_min - 10.1).abs() < 1e-7 && (b.lat_max - 40.4).abs() < 1e-7);
     }
 }

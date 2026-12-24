@@ -866,7 +866,7 @@ pub(super) fn decode_geometry_chunk(
             let mut g = row.unwrap_or_else(|| {
                 Geometry::GeometryCollection(geo::GeometryCollection::default())
             });
-            g.map_coords_in_place(|c| plane.place(c));
+            plane.place_geometry(&mut g);
             g
         })
         .collect())

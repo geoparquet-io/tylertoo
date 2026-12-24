@@ -381,7 +381,7 @@ pub(super) fn scan_all_levels_from(
     #[cfg(test)]
     BAND_READ_WORKERS.with(|w| w.set(readers));
     for scan in &mut scans {
-        scan.bounds = scan.bounds.as_ref().map(lnglat_box);
+        scan.bounds = scan.bounds.as_ref().map(|b| plane.lnglat_bounds(b));
     }
     Ok((!abandoned).then_some(scans))
 }
@@ -755,7 +755,7 @@ pub(super) fn scan_level(
             *scan.tile_counts.entry(k).or_insert(0) += v;
         }
     }
-    scan.bounds = scan.bounds.as_ref().map(lnglat_box);
+    scan.bounds = scan.bounds.as_ref().map(|b| plane.lnglat_bounds(b));
     Ok(scan)
 }
 
