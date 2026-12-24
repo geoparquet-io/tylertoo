@@ -7,6 +7,7 @@ use arrow_array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use proptest::prelude::*;
 
 use super::super::memory::MemoryBudget;
 use super::super::read::{ReadFlow, ReadTuning};
@@ -968,4 +969,241 @@ fn renames_are_read_from_the_footer() {
         .with_metadata([(OVERVIEWS_KEY.to_string(), json)].into());
     let resolved = crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap();
     assert_eq!(resolved.renames()["extent_"], "extent");
+}
+
+/// What a row has at a level.
+#[derive(Clone, Copy, Debug)]
+enum Has {
+    Null,
+    Nothing,
+    /// A line from here, this many cells long each way.
+    Line(i64, i64, i64),
+}
+
+impl Has {
+    fn draws(self) -> bool {
+        matches!(self, Self::Line(..))
+    }
+
+    /// The cells it covers.
+    fn cells(self) -> Option<[i64; 4]> {
+        match self {
+            Self::Line(x, y, long) => Some([x, y, x + long, y + long]),
+            _ => None,
+        }
+    }
+
+    fn blob(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Null => None,
+            Self::Nothing => Some(vec![]),
+            Self::Line(x, y, long) => {
+                let ends = vec![grid().centre((x, y)), grid().centre((x + long, y + long))];
+                let mut bytes = Vec::new();
+                grid().pack(&mut bytes, &geo::LineString::new(ends).into());
+                Some(bytes)
+            }
+        }
+    }
+}
+
+/// A file to write and a way to read it. `rows` holds each row's distance from
+/// the input row before it and what it has at each level.
+#[derive(Clone, Debug)]
+struct Case {
+    layout: Layout,
+    levels: usize,
+    rows: Vec<(u64, Vec<Has>)>,
+    /// Rows per written batch, over and over.
+    steps: Vec<usize>,
+    cap: (usize, u64),
+    workers: usize,
+    batch_rows: usize,
+    cells: Option<[i64; 4]>,
+}
+
+/// Coordinates lie on a line 100 cells long, so that boxes and rows meet.
+const NEAR: i64 = 1 << 20;
+
+fn any_case() -> impl Strategy<Value = Case> {
+    let at = || NEAR..NEAR + 100;
+    let has = prop_oneof![
+        1 => Just(Has::Null),
+        1 => Just(Has::Nothing),
+        3 => (at(), at(), 0..8i64).prop_map(|(x, y, long)| Has::Line(x, y, long)),
+    ];
+    let cells = (at(), at(), 0..40i64, 0..40i64).prop_map(|(x, y, w, h)| [x, y, x + w, y + h]);
+    (1..5usize).prop_flat_map(move |levels| {
+        let row = (1..5u64, prop::collection::vec(has.clone(), levels));
+        (
+            prop::sample::select(vec![Layout::Working, Layout::Product]),
+            Just(levels),
+            prop::collection::vec(row, 0..120),
+            prop::collection::vec(1..40usize, 1..5),
+            (1..30usize, prop::sample::select(vec![500, 5_000, 1 << 20])),
+            1..5usize,
+            1..40usize,
+            prop::option::of(cells.clone()),
+        )
+            .prop_map(
+                |(layout, levels, rows, steps, cap, workers, batch_rows, cells)| Case {
+                    layout,
+                    levels,
+                    rows,
+                    steps,
+                    cap,
+                    workers,
+                    batch_rows,
+                    cells,
+                },
+            )
+    })
+}
+
+/// Write the case's rows, then hold every level read back against a filter of
+/// those rows in memory.
+fn check_case(case: &Case) {
+    let levels: Vec<FileLevel> = (0..case.levels as u8)
+        .map(|i| FileLevel {
+            index: 2 * i,
+            gsd: 1000.0 / f64::from(1u32 << i),
+            zoom: Some(i),
+        })
+        .collect();
+    let mut input_row = 0;
+    let rows: Vec<(u64, &[Has])> = case
+        .rows
+        .iter()
+        .map(|(gap, has)| {
+            input_row += gap;
+            (input_row, has.as_slice())
+        })
+        .collect();
+    let hull = |has: &[Has]| {
+        let join = |a: [i64; 4], b: [i64; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        has.iter().filter_map(|h| h.cells()).reduce(join)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let options = LevelsWriterOptions {
+        levels: levels.clone(),
+        attributes: vec![Field::new("population", DataType::Int64, true)],
+        row_group: GroupCap {
+            rows: case.cap.0,
+            bytes: case.cap.1,
+        },
+        ..options(case.layout)
+    };
+    let mut w = LevelsWriter::create(&path, &source_schema(), options).unwrap();
+    let mut start = 0;
+    for step in case.steps.iter().cycle() {
+        if start == rows.len() {
+            break;
+        }
+        let range = start..(start + step).min(rows.len());
+        start = range.end;
+        let these = &rows[range.clone()];
+        w.write(LevelsBatch {
+            input_rows: these.iter().map(|r| r.0).collect(),
+            geometry: (0..case.levels)
+                .map(|l| these.iter().map(|r| r.1[l].blob()).collect())
+                .collect(),
+            attributes: vec![(0..case.levels)
+                .map(|l| {
+                    let values = these.iter().map(|r| r.0 as i64 * 10 + l as i64);
+                    Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
+                })
+                .collect()],
+            extents: these.iter().map(|r| hull(r.1)).collect(),
+            ..batch(range)
+        })
+        .unwrap();
+    }
+    let drawn: Vec<u64> = (0..case.levels)
+        .map(|l| rows.iter().filter(|r| r.1[l].draws()).count() as u64)
+        .collect();
+    let written = w.finish();
+    if drawn.iter().all(|&n| n == 0) {
+        assert!(matches!(written, Err(WriterError::AllLevelsEmpty { .. })));
+        return;
+    }
+    let written = written.unwrap();
+    assert_eq!(written.drawn, drawn);
+    let stored = rows
+        .iter()
+        .filter(|r| case.layout == Layout::Product || hull(r.1).is_some());
+    assert_eq!(written.rows, stored.count() as u64);
+    if case.layout == Layout::Product {
+        assert_eq!(failures(&path), []);
+    }
+
+    let reader = LevelsReader::open(&path).unwrap();
+    for level in 0..case.levels {
+        let boxes = case.cells.map(|b| [b]);
+        let groups = reader.row_groups(level, boxes.as_ref().map(|b| b.as_slice()));
+        let mut got = Vec::new();
+        reader
+            .read_level(
+                level,
+                &groups,
+                &[0, 2, 3],
+                (tuning(case.workers, case.batch_rows), None),
+                |b, _| {
+                    assert!((1..=case.batch_rows).contains(&b.num_rows()));
+                    let kind = arrow_cast::cast(b.column(2), &DataType::Utf8).unwrap();
+                    for r in 0..b.num_rows() {
+                        got.push((
+                            b.column(3).as_primitive::<UInt64Type>().value(r),
+                            b.column(4).as_binary::<i32>().value(r).to_vec(),
+                            b.column(0).as_primitive::<Int64Type>().value(r),
+                            b.column(1).as_primitive::<Int64Type>().value(r),
+                            kind.as_string::<i32>().value(r).to_string(),
+                        ));
+                    }
+                    Ok(ReadFlow::Continue)
+                },
+            )
+            .unwrap();
+        let kept: std::collections::HashSet<u64> = got.iter().map(|r| r.0).collect();
+        let want: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.1[level].draws())
+            // Pruning drops whole groups: a row outside the box may come too,
+            // one that touches it must.
+            .filter(|(_, r)| match case.cells {
+                None => true,
+                Some(b) => {
+                    let e = hull(r.1).unwrap();
+                    let touches = b[0] <= e[2] && e[0] <= b[2] && b[1] <= e[3] && e[1] <= b[3];
+                    touches || kept.contains(&r.0)
+                }
+            })
+            .map(|(i, r)| {
+                let kind = ["a", "b", "c", "d", "e"][i / 7 % 5].to_string();
+                let population = r.0 as i64 * 10 + level as i64;
+                (r.0, r.1[level].blob().unwrap(), i as i64, population, kind)
+            })
+            .collect();
+        assert_eq!(got, want, "level {level}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// #840: whatever is written, in whatever batches and row groups, a level
+    /// reads back as the rows that draw there, in input order.
+    #[test]
+    fn a_level_reads_back_as_a_filter_of_the_rows(case in any_case()) {
+        check_case(&case);
+    }
 }
