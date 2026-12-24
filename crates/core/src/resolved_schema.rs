@@ -576,7 +576,8 @@ impl ResolvedSchema {
         geometry_name_disagreement(self.schema(), self.geometry_index()?)
     }
 
-    /// Select groups conservatively, keeping groups without usable statistics.
+    /// Select the groups that reach any of `boxes` (Web Mercator meters),
+    /// keeping groups without usable statistics.
     pub(crate) fn select_row_groups(&self, boxes: &[[f64; 4]]) -> Vec<usize> {
         let filters: Vec<crate::tile::TileBounds> = boxes
             .iter()
@@ -587,10 +588,8 @@ impl ResolvedSchema {
                 lat_max: b[3],
             })
             .collect();
-        self.bounds
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| match b {
+        (0..self.bounds.len())
+            .filter(|&i| match self.mercator_bounds(i) {
                 None => true,
                 Some(b) => {
                     let tested = if b.xmin > b.xmax {
@@ -601,8 +600,22 @@ impl ResolvedSchema {
                     tested.iter().any(|f| b.intersects(f))
                 }
             })
-            .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Row group `rg`'s [`Self::bounds`], in Web Mercator meters.
+    pub(crate) fn mercator_bounds(&self, rg: usize) -> Option<RowGroupBounds> {
+        let b = self.bounds.get(rg)?.as_ref()?;
+        let [xmin, ymin, xmax, ymax] = self
+            .crs()?
+            .bbox_to_mercator([b.xmin, b.ymin, b.xmax, b.ymax]);
+        Some(RowGroupBounds {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            ..b.clone()
+        })
     }
 
     fn read_bounds(&self, md: &ParquetMetaData) -> Vec<Option<RowGroupBounds>> {

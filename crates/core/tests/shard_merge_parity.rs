@@ -1446,7 +1446,7 @@ fn write_line_chains(path: &Path) {
 fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
     use tylertoo_core::internal::overview::reader::OverviewReader;
 
-    const PIVOT: u8 = 7;
+    const PIVOT: u8 = 6;
     let dir = tempfile::tempdir().expect("tempdir");
     let dir = dir.path();
     let input = dir.join("chains.parquet");

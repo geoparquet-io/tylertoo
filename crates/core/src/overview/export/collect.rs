@@ -960,9 +960,8 @@ pub(super) fn finest_zoom_geometry<'g>(
         return std::borrow::Cow::Borrowed(geom);
     };
     // Metres to world units, whatever the file's CRS.
-    let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg3857, factor)
-        / crate::tile::WEBMERC_HALF_M
-        * HALF_WORLD;
+    let gsd = super::super::level::gsd(zoom) / crate::tile::WEBMERC_HALF_M * HALF_WORLD;
+    let tol = level_tolerance(gsd, factor);
     // Part by part and ring by ring, so nothing but vertices goes: a part or
     // ring under the tolerance keeps its own geometry, as a whole feature
     // does, since at the finest level it can still span tile units.

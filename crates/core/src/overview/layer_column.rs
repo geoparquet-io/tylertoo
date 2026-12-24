@@ -272,6 +272,8 @@ struct Staged {
 
 /// What decides, before the split, which input rows reach a layer.
 pub(crate) struct Gates {
+    /// What the input's geometry is stored in.
+    crs: super::level::Crs,
     pub(super) filter: Option<super::filter::BoundFilter>,
     pub(super) bbox: Option<super::convert::BboxQuery>,
     /// `--mask` (#826), tested per row as conversion tests it.
@@ -298,29 +300,27 @@ impl Gates {
             &source.display_name(),
             &crate::diagnostics::Diagnostics::silent(),
         )?;
-        let bbox = options
-            .bbox
-            .map(|b| super::convert::BboxQuery::new(&b, crs));
+        let bbox = options.bbox.map(|b| super::convert::BboxQuery::new(&b));
         let mask = options
             .mask
             .as_ref()
             .map(|m| {
-                super::mask::load_for_input(m, crs, &crate::diagnostics::Diagnostics::silent())
+                super::mask::load_projected(m, crs, &crate::diagnostics::Diagnostics::silent())
             })
             .transpose()?;
-        let mask_query = super::mask::mask_query(mask.as_ref(), crs);
+        let mask_query = super::mask::mask_query(mask.as_ref());
         let row_groups = super::stream::select_row_groups_streaming(
             source,
             bbox.as_ref(),
             mask_query.as_ref(),
             filter.as_ref(),
             None,
-            crs,
         )?;
         Ok(Self {
+            crs,
             filter,
             bbox,
-            mask: mask.map(|m| super::mask::MaskIndex::new(&m, crs)),
+            mask: mask.map(|m| super::mask::MaskIndex::new(&m)),
             row_groups,
         })
     }
@@ -440,7 +440,8 @@ fn split(
             .map_err(|e| stage_err(column, &e))?;
         let keep = filter.map(|f| f.eval_mask(&batch, &|i| i));
         let outside = match geom {
-            Some(g) => outside_gates(&batch, g, bbox, mask).map_err(|e| stage_err(column, &e))?,
+            Some(g) => outside_gates(&batch, (g, gates.crs), bbox, mask)
+                .map_err(|e| stage_err(column, &e))?,
             None => Vec::new(),
         };
         let values = arrow_cast::cast(batch.column(idx), &DataType::Utf8)
@@ -544,12 +545,12 @@ fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, 
     Ok(idx)
 }
 
-/// Per row of `batch`, whether its geometry (column `geom`) is one convert
+/// Per row of `batch`, whether its geometry (column `geom`, in `crs`) is one convert
 /// drops as outside `--bbox` (its envelope misses `bbox`) or `--mask` (it
 /// misses `mask`). A null or empty geometry is left for convert to count.
 pub(super) fn outside_gates(
     batch: &RecordBatch,
-    geom: usize,
+    (geom, crs): (usize, super::level::Crs),
     bbox: Option<&super::convert::BboxQuery>,
     mask: Option<&super::mask::MaskIndex>,
 ) -> crate::Result<Vec<bool>> {
@@ -560,7 +561,11 @@ pub(super) fn outside_gates(
     let envelopes = |mask| {
         crate::batch_processor::visit_geoarrow_array(
             array.as_ref(),
-            super::auto_zoom::SampledBboxes { rows: &rows, mask },
+            super::auto_zoom::SampledBboxes {
+                rows: &rows,
+                crs,
+                mask,
+            },
         )
     };
     let all = envelopes(None)?;

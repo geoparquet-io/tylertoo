@@ -74,7 +74,6 @@ fn run(p: &Polygon<f64>, opts: &SimplifyOptions, pins: Option<&JunctionNodes>) -
     simplify_cascade_pinned(
         &Geometry::Polygon(p.clone()),
         &[5.0, 10.0, 20.0, 40.0].map(CascadeStep::geom),
-        Crs::Epsg3857,
         opts,
         &crate::diagnostics::Diagnostics::default(),
         pins,
@@ -214,7 +213,7 @@ fn invalid_candidate_keeps_the_shared_border() {
         let opts = SimplifyOptions::default().with_cascade(cascade);
         // Without pins the left's candidate goes invalid and is repaired or
         // retried, which is what this test guards against.
-        let tol = world_tolerance(40.0, Crs::Epsg3857, &opts);
+        let tol = world_tolerance(40.0, &opts);
         let candidate = rdp_polygon(&left, tol, Some(&pins));
         invalid |= !polygon_is_valid(&candidate);
         assert_eq!(

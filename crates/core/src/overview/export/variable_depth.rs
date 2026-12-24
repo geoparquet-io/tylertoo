@@ -1610,7 +1610,7 @@ mod tests {
         let scans = scan_all_levels(
             &reader,
             test_band(reader.source()),
-            super::super::plane::lonlat::plane(),
+            super::super::plane::FilePlane::new(super::super::Crs::Epsg3857, 14, &vd()),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),

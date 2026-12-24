@@ -904,7 +904,7 @@ fn aggregate(
             });
             let outside = match (bbox, mask) {
                 (None, None) => Vec::new(),
-                _ => super::layer_column::outside_gates(&batch, geom_i, bbox, mask)?,
+                _ => super::layer_column::outside_gates(&batch, (geom_i, crs), bbox, mask)?,
             };
             let gated = |row: usize| {
                 keep.as_ref().is_some_and(|k| k[row] != Some(true))

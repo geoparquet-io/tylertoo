@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
-    DensityBudgetConfig, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, DensityBudgetConfig,
+    FeatureKind, FeatureTable,
 };
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).
@@ -104,11 +104,10 @@ fn bench_assign(c: &mut Criterion) {
                     black_box(feats),
                     black_box(&gsds),
                     black_box(&config),
-                    Crs::Epsg3857,
                     grid_budget,
                     &[],
                 );
-                let out = apply_density_budget(&cw, feats, &gsds, &config, &density, Crs::Epsg3857);
+                let out = apply_density_budget(&cw, feats, &gsds, &config, &density);
                 black_box(out.assignments.len())
             });
         });

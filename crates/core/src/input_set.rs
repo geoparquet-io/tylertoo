@@ -1063,16 +1063,13 @@ impl ConvertSource {
 
     /// Per-part bbox row-group selection (#102): applies the single-file
     /// covering-statistics pruning to each part independently.
-    /// `bbox_units` is `[xmin, ymin, xmax, ymax]` in the file CRS units.
+    /// `bbox_m` is `[xmin, ymin, xmax, ymax]` in Web Mercator meters.
     ///
     /// # Errors
     ///
     /// Returns an [`InputError`] if a part's footer cannot be read.
-    pub fn select_row_groups(
-        &self,
-        bbox_units: &[f64; 4],
-    ) -> Result<RowGroupSelection, InputError> {
-        self.select_row_groups_any(std::slice::from_ref(bbox_units))
+    pub fn select_row_groups(&self, bbox_m: &[f64; 4]) -> Result<RowGroupSelection, InputError> {
+        self.select_row_groups_any(std::slice::from_ref(bbox_m))
     }
 
     /// [`Self::select_row_groups`] keeping a row group that intersects any
