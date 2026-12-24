@@ -888,9 +888,10 @@ fn resolve_tiles_job(
     };
     validate(options)?;
     // The options' zoom range: `--band` sets it in place of the flags.
+    let asked = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (min_zoom, max_zoom) = match options.convert.levels {
         tylertoo_core::LevelPlan::ZoomRange { min_zoom, max_zoom } => (min_zoom, max_zoom),
-        _ => (args.min_zoom, args.max_zoom().plan_zoom()),
+        _ => (args.min_zoom, asked.plan_zoom()),
     };
     let shard = resolve_shard_job(args.shard.as_deref(), args.shard_plan.as_deref(), max_zoom)?;
     if let Some(job) = &shard {
@@ -922,7 +923,7 @@ fn resolve_tiles_job(
             );
         } else {
             let finest = if options.convert.auto_max_zoom {
-                args.max_zoom()
+                asked
             } else {
                 MaxZoom::Fixed(max_zoom)
             };
@@ -3983,8 +3984,8 @@ mod tests {
             Some(MaxZoom::Fixed(9))
         );
         assert_eq!(
-            parse_tiles(&["--max-zoom", "AUTO"]).max_zoom(),
-            MaxZoom::Auto
+            parse_tiles(&["--max-zoom", "AUTO"]).max_zoom,
+            Some(MaxZoom::Auto)
         );
         assert_eq!(parse_tiles(&[]).max_zoom, None);
     }
@@ -4016,7 +4017,9 @@ mod tests {
         use tylertoo_core::internal::overview::convert::LevelPlan;
         for (flags, auto) in [
             (&[][..], true),
-            (&["--tile-range", "1365..1366"], true),
+            (&["--tile-range", "1365..1366"], false),
+            (&["--entry-zoom", "v:0=4,1=12"], false),
+            (&["--magnitude-ladder", "v"], false),
             (&["--gsd", "1000,500"], false),
             (&["--representation", "0-13:point"], false),
             (&["--preset", "tippecanoe"], false),
@@ -4070,7 +4073,13 @@ mod tests {
 
         // --gsd on `tiles` reaches the same absolute-GSD ladder as `overview`.
         let a = parse_tiles(&["--gsd", "800,400,200"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom().plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![800.0, 400.0, 200.0]),
             other => panic!("expected Gsds, got {other:?}"),
         }
@@ -4100,13 +4109,25 @@ mod tests {
             Some(MaxZoom::Fixed(33)),
             "the CLI must not silently clamp"
         );
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom().plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::ZoomRange { max_zoom, .. } => assert_eq!(max_zoom, 33),
             other => panic!("expected ZoomRange, got {other:?}"),
         }
 
         let a = parse_tiles(&["--gsd", "0.000005"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom().plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![0.000_005]),
             other => panic!("expected Gsds, got {other:?}"),
         }

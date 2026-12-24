@@ -462,16 +462,11 @@ pub fn tiles(
         .transpose()
         .map_err(|e| error("preset", e))?
         .flatten();
-    let given = |key| values.get(key).is_some_and(|v: &Value| !v.is_null());
-    let default_zoom = crate::overview::tiles::unset_max_zoom(
-        given("gsds"),
-        given("representation"),
-        preset,
-        false,
-    );
-    if default_zoom.is_auto() && !values.contains_key("max_zoom") {
+    let unset = !values.contains_key("max_zoom");
+    if unset {
         values.insert("max_zoom".into(), "auto".into());
     }
+    let fixed = preset.is_some() || zoom_options.contains(&"representation");
     let convert = convert(
         group(&mut values, command_defaults("overview")),
         base.convert,
@@ -513,6 +508,8 @@ pub fn tiles(
     let mut options: TilesOptions =
         serde_json::from_value(Value::Object(values)).map_err(|e| error("convert", e))?;
     options.convert.auto_max_zoom = auto_max_zoom;
+    options.convert.max_zoom_unset = unset;
+    options.settle_max_zoom(fixed);
     options.export.shared_nodes = options.convert.simplify.shared_nodes;
     super::apply_bands(&mut options, &bands, &zoom_options)?;
     Ok(options)
@@ -741,6 +738,9 @@ mod auto_max_zoom_tests {
             (serde_json::json!({"min_zoom": 15}), true),
             (serde_json::json!({"gsds": [1000.0, 500.0]}), false),
             (serde_json::json!({"representation": "0-13:point"}), false),
+            (serde_json::json!({"entry_zoom": "v:0=4,1=12"}), false),
+            (serde_json::json!({"magnitude_ladder": "v"}), false),
+            (serde_json::json!({"tile_range": "1365..1366"}), false),
             (serde_json::json!({"preset": "tippecanoe"}), false),
             (serde_json::json!({"bands": ["0-9:geom"]}), false),
         ] {

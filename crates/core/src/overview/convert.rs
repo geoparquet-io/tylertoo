@@ -52,9 +52,9 @@ use super::cluster::{
     ClusterTables, POINT_COUNT_COLUMN,
 };
 use super::coalesce::{
-    coalesce_level_lines_with, CoalesceParams, ExactChains, COALESCED_COUNT_COLUMN,
-    COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS, DEFAULT_JUNCTION_ANGLE_DEG,
-    DEFAULT_SNAP_GSD_FACTOR,
+    coalesce_level_lines_with, CoalesceParams, ExactChains, BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+    COALESCED_COUNT_COLUMN, COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+    DEFAULT_JUNCTION_ANGLE_DEG, DEFAULT_SNAP_GSD_FACTOR,
 };
 use super::ladder::{
     build_ladder, dense_rank_span, entry_levels, EntryZoomKind, EntryZoomLadder, EntryZoomSpec,
@@ -533,6 +533,11 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip = false))]
     pub auto_max_zoom: bool,
+    /// The caller named no max zoom, so `auto` gives way where it does not
+    /// serve (#964): `TilesOptions::settle_max_zoom`, the only reader.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) max_zoom_unset: bool,
     /// The zoom thinning counts from when it is coarser than the plan's
     /// `max_zoom`: the assignment, the density budget and coalescing treat it
     /// as their finest level. From it down, every level keeps every feature as
@@ -808,29 +813,29 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = "Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly", long_help = None))]
     pub coalesce_snap: f64,
-    /// Per-level candidate ceiling for coalescing (default
-    /// [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]): chaining holds the level's
-    /// candidate line geometries in memory at once, so inputs over this
-    /// ceiling skip coalescing (with a log) instead of breaking the
-    /// streaming pipeline's memory bound.
+    /// Optional per-level candidate limit for line coalescing.
     ///
-    /// Two limbs, since a row count does not bound memory (#449): the
-    /// candidate line count, and the geometry those lines retain — this
-    /// value × 512 B of modelled per-line footprint, i.e. 5.12 GB (≈4.77
-    /// GiB modelled, with higher resident memory) at the default ceiling.
-    /// The byte limb binds first on lines averaging more than ~28 vertices (unsplit
-    /// OSM ways, rivers, boundaries, contours); raise this value to coalesce
-    /// such inputs anyway, at a proportional memory cost. Exceeding either skips coalescing. Both are pure
-    /// functions of the input, so the verdict is identical across engines,
-    /// machines and read-batch sizes.
-    #[cfg_attr(feature = "cli", arg(
-        long,
-        value_name = "ROWS",
-        default_value_t = ConvertOptions::default().coalesce_max_level_rows,
-        help_heading = "Line coalescing"
-    ))]
-    #[cfg_attr(feature = "cli", arg(help = "Skip coalescing above this candidate-line count to bound memory. Long lines reach a corresponding geometry-size limit first", long_help = None))]
-    pub coalesce_max_level_rows: usize,
+    /// Unset by default: join up to [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`]
+    /// (10,000,000) candidate lines or 5.12 GB of modelled line geometry,
+    /// whichever comes first. The byte limit uses 512 bytes per line, so
+    /// long lines can reach it before the count limit.
+    /// Above 2,000,000 lines or 1.024 GB of modelled geometry, the join must
+    /// also fit the run's memory allowance: 60% of detected memory or
+    /// `--memory-limit`. Otherwise, skip joining and warn with
+    /// `--coalesce-max-level-rows` as the remedy. `--profile bounded` stops
+    /// at 2,000,000 lines; `--profile speed` skips the memory check.
+    ///
+    /// With no value set, results can depend on the machine's free memory.
+    /// Pass 1 decides once; a saved `--plan` carries that decision for shards
+    /// and replays. A value set by the user is the only limit, regardless of
+    /// memory: it sets both the line count and the modelled geometry limit
+    /// at that count times 512 bytes.
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, value_name = "ROWS", help_heading = "Line coalescing")
+    )]
+    #[cfg_attr(feature = "cli", arg(help = "Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check", long_help = None))]
+    pub coalesce_max_level_rows: Option<usize>,
     /// Junction continuation threshold for coalescing, in degrees (default
     /// [`DEFAULT_JUNCTION_ANGLE_DEG`] = `60`, per maintainer render review).
     /// When `> 0`: at junction nodes (degree >= 3), compatible incident
@@ -1121,7 +1126,7 @@ with_setters!(ConvertOptions {
     with_cluster_categories => cluster_categories: Option<String>,
     with_coalesce_lines => coalesce_lines: bool,
     with_coalesce_snap => coalesce_snap: f64,
-    with_coalesce_max_level_rows => coalesce_max_level_rows: usize,
+    with_coalesce_max_level_rows => coalesce_max_level_rows: Option<usize>,
     with_coalesce_junction_angle => coalesce_junction_angle: f64,
     with_bbox => bbox: Option<[f64; 4]>,
     with_mask => mask: Option<super::mask::MaskSource>,
@@ -1138,6 +1143,7 @@ with_setters!(ConvertOptions {
 } internal {
     overview_codec,
     shard_buffer_margin_only,
+    max_zoom_unset,
     thinning_base_zoom,
 });
 
@@ -1533,6 +1539,14 @@ impl ConvertOptions {
         self
     }
 
+    /// [`Self::coalesce_max_level_rows`], or its default for the profile.
+    pub(super) fn coalesce_ceiling(&self) -> usize {
+        self.coalesce_max_level_rows.unwrap_or(match self.profile {
+            MemoryProfile::Bounded => BOUNDED_COALESCE_MAX_LEVEL_ROWS,
+            MemoryProfile::Auto | MemoryProfile::Speed => DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+        })
+    }
+
     /// The level thinning counts from: [`Self::thinning_base_zoom`]'s, or
     /// the finest. The levels past it keep every feature.
     pub(super) fn thinning_level(&self, level_specs: &[(f64, Option<u8>)]) -> usize {
@@ -1766,7 +1780,7 @@ mod generalization_override_tests {
             (
                 o.coalesce_snap,
                 o.coalesce_junction_angle,
-                o.coalesce_max_level_rows
+                o.coalesce_ceiling()
             ),
             (0.0, 60.0, 10_000_000)
         );
@@ -1915,7 +1929,7 @@ impl ConvertOptions {
         o.simplify.factor = Some(1.0);
         o.coalesce_snap = 1.0;
         o.coalesce_junction_angle = 0.0;
-        o.coalesce_max_level_rows = 2_000_000;
+        o.coalesce_max_level_rows = Some(2_000_000);
         o
     }
 }
@@ -1929,6 +1943,7 @@ impl Default for ConvertOptions {
                 max_zoom: 6,
             },
             auto_max_zoom: false,
+            max_zoom_unset: false,
             thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,
@@ -1954,7 +1969,7 @@ impl Default for ConvertOptions {
             cluster_categories: None,
             coalesce_lines: true,
             coalesce_snap: DEFAULT_SNAP_GSD_FACTOR,
-            coalesce_max_level_rows: DEFAULT_COALESCE_MAX_LEVEL_ROWS,
+            coalesce_max_level_rows: None,
             coalesce_junction_angle: DEFAULT_JUNCTION_ANGLE_DEG,
             bbox: None,
             mask: None,
@@ -5754,11 +5769,14 @@ pub(super) fn warn_full_file_remote(
 ///
 /// **Line coalescing is not in this estimate** (nor in the ×
 /// [`PASS1_RECOMMENDED_FACTOR`] total): with coalescing on (the default), a
-/// line input inside the #449 ceiling additionally holds its line geometry
-/// in the pass-1 scratch — up to `coalesce_max_level_rows ×`
+/// line input within the coalescing limits also holds its line geometry
+/// in the pass-1 scratch, up to the resolved candidate limit times
 /// [`COALESCE_NOMINAL_BYTES_PER_LINE`] modelled (5.12 GB, ≈4.77 GiB at
-/// the defaults, with higher resident memory). The chain stage then peaks
-/// at a large multiple of that on top (#570). The preflight does not fold this in: the scratch
+/// the default ceiling, with higher resident memory). Above 2,000,000 lines
+/// or 1.024 GB modelled, the default guard also checks the chain-stage need
+/// against the run's memory allowance. A user-set limit or `--profile speed`
+/// skips that check. The chain stage can peak at a large multiple of the
+/// retained geometry (#570). The preflight does not include this: the scratch
 /// size depends on the line count and vertex counts, which the footers do
 /// not carry, and a row-count-derived upper bound would warn on every small
 /// line input. The preflight message prints the sizing calculation;
@@ -7737,29 +7755,60 @@ pub(super) fn build_level_coalesce_table_and_hint(
     (table, hint)
 }
 
-/// The retained-geometry limb of the coalescing memory guard (#449), in
-/// bytes: `coalesce_max_level_rows ×`
-/// [`COALESCE_NOMINAL_BYTES_PER_LINE`]. Saturating, so
-/// `coalesce_max_level_rows: usize::MAX` ("never guard") does not wrap into
-/// a ceiling of zero.
-pub(super) fn coalesce_max_geom_bytes(options: &ConvertOptions) -> u64 {
-    (options.coalesce_max_level_rows as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE)
+/// The coalescing memory guard (#449): what the candidate lines may reach
+/// before joining is skipped.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CoalesceGuard {
+    /// Lines: [`ConvertOptions::coalesce_ceiling`], never above what one
+    /// level's chaining can index ([`super::coalesce::MAX_CHAIN_LINES`]), so
+    /// `usize::MAX` ("never guard") skips coalescing on a larger input
+    /// instead of panicking in the join.
+    max_rows: usize,
+    /// The geometry those lines retain: the ceiling ×
+    /// [`COALESCE_NOMINAL_BYTES_PER_LINE`], saturating.
+    max_bytes: u64,
+    /// The memory the join must fit once the lines pass
+    /// [`BOUNDED_COALESCE_MAX_LEVEL_ROWS`]; `None` when the caller named the
+    /// ceiling (#964).
+    memory: Option<u64>,
 }
 
-/// The line-count limb of the coalescing memory guard:
-/// `coalesce_max_level_rows`, never above what one level's chaining can index
-/// ([`super::coalesce::MAX_CHAIN_LINES`]), so `usize::MAX` ("never guard")
-/// skips coalescing on a larger input instead of panicking in the join.
-pub(super) fn coalesce_max_rows(options: &ConvertOptions) -> usize {
-    options
-        .coalesce_max_level_rows
-        .min(super::coalesce::MAX_CHAIN_LINES)
+impl CoalesceGuard {
+    pub(super) fn new(options: &ConvertOptions, budget: &super::memory::MemoryBudget) -> Self {
+        let ceiling = options.coalesce_ceiling();
+        Self {
+            max_rows: ceiling.min(super::coalesce::MAX_CHAIN_LINES),
+            max_bytes: (ceiling as u64).saturating_mul(COALESCE_NOMINAL_BYTES_PER_LINE),
+            memory: options
+                .coalesce_max_level_rows
+                .is_none()
+                .then(|| budget.allowance(options.profile)),
+        }
+    }
+
+    /// The memory limb alone: `(needed, held)` when the join does not fit.
+    fn short_of_memory(&self, lines: usize, bytes: u64) -> Option<(u64, u64)> {
+        let floor = BOUNDED_COALESCE_MAX_LEVEL_ROWS;
+        let small = lines <= floor && bytes <= floor as u64 * COALESCE_NOMINAL_BYTES_PER_LINE;
+        let needed = super::coalesce::chain_stage_price(lines, bytes);
+        self.memory
+            .filter(|&held| !small && needed > held)
+            .map(|held| (needed, held))
+    }
+
+    /// Whether these totals skip coalescing. Every limb only grows with the
+    /// totals, so a scan may stop collecting at the first trip.
+    pub(super) fn trips(&self, lines: usize, bytes: u64) -> bool {
+        lines > self.max_rows
+            || bytes > self.max_bytes
+            || self.short_of_memory(lines, bytes).is_some()
+    }
 }
 
 /// Whether coalescing is effectively active for this conversion: enabled,
-/// and the candidate lines fit the memory guard — **both** limbs of it, the
-/// row count and the geometry bytes those rows retain
-/// ([`coalesce_max_geom_bytes`], #449). Logs when the guard trips (the file
+/// and the candidate lines fit the memory guard — **every** limb of it, the
+/// row count and the geometry bytes those rows retain, and the run's memory
+/// when the ceiling is the default ([`CoalesceGuard`], #449). Logs when the guard trips (the file
 /// still carries the `coalesced_count` column, all 1, and the coalescing
 /// provenance).
 ///
@@ -7770,6 +7819,7 @@ pub(super) fn coalesce_max_rows(options: &ConvertOptions) -> usize {
 /// identical between them and across read-batch sizes.
 pub(super) fn coalesce_effective(
     options: &ConvertOptions,
+    budget: &super::memory::MemoryBudget,
     num_lines: usize,
     line_bytes: u64,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -7777,17 +7827,27 @@ pub(super) fn coalesce_effective(
     if !options.coalesce_lines {
         return false;
     }
-    let max_bytes = coalesce_max_geom_bytes(options);
-    let max_rows = coalesce_max_rows(options);
-    let rows_over = num_lines > max_rows;
-    let bytes_over = line_bytes > max_bytes;
-    if rows_over || bytes_over {
-        diagnostics.warn(coalesce_skipped_message(
-            num_lines, line_bytes, max_rows, max_bytes,
-        ));
-        return false;
+    let guard = CoalesceGuard::new(options, budget);
+    if !guard.trips(num_lines, line_bytes) {
+        return true;
     }
-    true
+    let (max_rows, max_bytes) = (guard.max_rows, guard.max_bytes);
+    diagnostics.warn(if num_lines > max_rows || line_bytes > max_bytes {
+        coalesce_skipped_message(num_lines, line_bytes, max_rows, max_bytes)
+    } else {
+        let (needed, held) = guard
+            .short_of_memory(num_lines, line_bytes)
+            .unwrap_or_default();
+        format!(
+            "coalescing skipped: joining {num_lines} candidate line(s) needs about {} and this \
+             run may hold {}. Coarse levels keep the lines unjoined. To join them anyway, set \
+             --coalesce-max-level-rows {DEFAULT_COALESCE_MAX_LEVEL_ROWS}, or give the run more \
+             memory (--memory-limit). Output keeps the coalesced_count column (all 1).",
+            human_bytes(needed),
+            human_bytes(held),
+        )
+    });
+    false
 }
 
 /// The "coalescing skipped" warning (pure, so its wording is unit-testable):
@@ -8063,7 +8123,13 @@ pub(super) fn build_generalization(
                 // per-level candidate ceiling are REQUIRED provenance so the
                 // generalization is reproducible from the file alone.
                 junction_angle: Some(options.coalesce_junction_angle),
-                max_level_rows: Some(options.coalesce_max_level_rows as u64),
+                // The default, not the profile's share of it: the output of a
+                // line set that joins either way is the same under both.
+                max_level_rows: Some(
+                    options
+                        .coalesce_max_level_rows
+                        .unwrap_or(DEFAULT_COALESCE_MAX_LEVEL_ROWS) as u64,
+                ),
                 coalesced_count_column: COALESCED_COUNT_COLUMN.to_string(),
                 // Known only once the chain tables are built, which happens
                 // after the writer (and so this block) exists: pass 2 fills
@@ -15179,7 +15245,7 @@ mod tests {
             coalesce_lines: true,
             coalesce_snap: 1.5,
             coalesce_junction_angle: 30.0,
-            coalesce_max_level_rows: 123_456,
+            coalesce_max_level_rows: Some(123_456),
             ..Default::default()
         };
         convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
@@ -15238,7 +15304,7 @@ mod tests {
             },
             no_auto_rank: true,
             coalesce_lines: true,
-            coalesce_max_level_rows: 2, // < 6 lines → guard trips
+            coalesce_max_level_rows: Some(2), // < 6 lines → guard trips
             ..Default::default()
         };
         let report = convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
@@ -15293,7 +15359,7 @@ mod tests {
         // 6 rows fit a 1000-row ceiling and ~29 KiB fits its 500 KiB byte
         // limb: the fragments chain into one visible artery.
         let roomy = ConvertOptions {
-            coalesce_max_level_rows: 1000,
+            coalesce_max_level_rows: Some(1000),
             ..base.clone()
         };
         let t_roomy = tempfile::NamedTempFile::new().unwrap();
@@ -15308,7 +15374,7 @@ mod tests {
         // 6 rows still fit a 40-row ceiling — but ~29 KiB does not fit its
         // 40 × 512 = 20 KiB byte limb, so coalescing is skipped.
         let tight = ConvertOptions {
-            coalesce_max_level_rows: 40,
+            coalesce_max_level_rows: Some(40),
             ..base.clone()
         };
         let t_tight = tempfile::NamedTempFile::new().unwrap();
@@ -15333,14 +15399,53 @@ mod tests {
     fn coalesce_guard_caps_rows_at_what_chaining_can_index() {
         let options = ConvertOptions {
             coalesce_lines: true,
-            coalesce_max_level_rows: usize::MAX,
+            coalesce_max_level_rows: Some(usize::MAX),
             ..ConvertOptions::default()
         };
         let cap = super::super::coalesce::MAX_CHAIN_LINES;
         let diagnostics = crate::diagnostics::Diagnostics::default();
-        assert_eq!(coalesce_max_rows(&options), cap);
-        assert!(coalesce_effective(&options, cap, 0, &diagnostics));
-        assert!(!coalesce_effective(&options, cap + 1, 0, &diagnostics));
+        let budget = super::super::memory::MemoryBudget::with_available(Some(1));
+        assert!(coalesce_effective(&options, &budget, cap, 0, &diagnostics));
+        assert!(!coalesce_effective(
+            &options,
+            &budget,
+            cap + 1,
+            0,
+            &diagnostics
+        ));
+    }
+
+    /// #964: with no ceiling named, a join above the old 2M ceiling must fit
+    /// the run's memory, and `bounded` keeps that ceiling. A named one joins.
+    #[test]
+    fn an_unnamed_coalesce_ceiling_yields_to_memory() {
+        // The review's input: 9.5M lines of 8 vertices.
+        let (lines, bytes) = (9_500_000, 9_500_000 * (56 + 8 * 16));
+        let joins = |rows, profile, gib: u64, lines, bytes| {
+            let options = ConvertOptions {
+                coalesce_max_level_rows: rows,
+                profile,
+                ..ConvertOptions::default()
+            };
+            let budget = super::super::memory::MemoryBudget::with_available(Some(gib << 30));
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let joins = coalesce_effective(&options, &budget, lines, bytes, &diagnostics);
+            (joins, diagnostics.snapshot())
+        };
+        use MemoryProfile::{Auto, Bounded, Speed};
+        let (joined, warnings) = joins(None, Auto, 4, lines, bytes);
+        assert!(!joined);
+        let text = format!("{warnings:?}");
+        assert!(text.contains("--coalesce-max-level-rows"), "{text}");
+        assert!(joins(None, Auto, 30, lines, bytes).0);
+        assert!(joins(None, Speed, 4, lines, bytes).0);
+        assert!(!joins(None, Bounded, 100, lines, bytes).0);
+        assert!(joins(Some(10_000_000), Bounded, 4, lines, bytes).0);
+        // At the old ceiling the join never asks for memory, as before.
+        assert!(joins(None, Bounded, 1, 2_000_000, 1_024_000_000).0);
+        assert!(joins(None, Auto, 1, 2_000_000, 1_024_000_000).0);
+        // Both limbs of the default ceiling still hold.
+        assert!(!joins(None, Auto, 1000, 10_000_001, 0).0);
     }
 
     /// #569 review: the skip warning names the limb that tripped and prints

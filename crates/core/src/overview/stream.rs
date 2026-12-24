@@ -45,6 +45,7 @@ use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner}
 use super::cluster::{ClusterEntry, ClusterTables};
 use super::coalesce::{
     chain_stage_resident_bytes, collected_line_bytes, CoalesceInput, ExactChains,
+    CHAIN_STAGE_TRANSIENT_FACTOR,
 };
 use super::config::ValidatedConfig;
 use super::convert::{
@@ -2476,16 +2477,6 @@ fn coalesce_level_counts(
     )
 }
 
-/// Modelled transient of one level's chain stage, as a multiple of the
-/// line scratch's modelled bytes ([`collected_line_bytes`]): the joinable
-/// pieces and sorted endpoint incidences, the merged chain runs, and the
-/// simplified table. Measured on 1.5M 7-vertex lines (240 MiB modelled):
-/// ≈310 MiB per concurrently running level, about 1.3×; 2 leaves headroom
-/// for longer merged strokes. Since #851 one level holds about 0.8× on
-/// Overture segments. What every level shares (the scratch and the exact
-/// join, [`chain_stage_resident_bytes`]) comes off the budget first.
-const CHAIN_STAGE_TRANSIENT_FACTOR: u64 = 2;
-
 /// How many levels' chain stages [`coalesce_level_counts`] runs at once:
 /// what `budget` holds beyond the stage's resident bytes
 /// ([`chain_stage_resident_bytes`] of `lines` lines, `line_bytes` modelled),
@@ -2735,7 +2726,8 @@ fn resolve_winner_tables(
     // reaches the same verdict (and logs the same numbers) as it did when
     // the whole buffer survived to be measured here.
     let (tally_lines, tally_bytes) = line_tally;
-    let coalesce_on = coalesce_effective(options, tally_lines, tally_bytes, diagnostics);
+    let coalesce_on =
+        coalesce_effective(options, ctx.budget, tally_lines, tally_bytes, diagnostics);
     let kinds: Option<Vec<FeatureKind>> = (options.coalesce_lines || options.save_plan.is_some())
         .then(|| {
             let mut k = vec![FeatureKind::Point; num_rows];
@@ -2895,7 +2887,13 @@ fn resolve_streamed_winner_tables(
     );
     rss.log_phase("assignment+budget (winner tables)");
     let (tally_lines, tally_bytes) = line_tally;
-    let coalesce_on = coalesce_effective(options, tally_lines, tally_bytes, ctx.diagnostics);
+    let coalesce_on = coalesce_effective(
+        options,
+        ctx.budget,
+        tally_lines,
+        tally_bytes,
+        ctx.diagnostics,
+    );
     let coalesce_scratch = coalesce_scratch.filter(|_| coalesce_on);
     let mut hist = vec![0usize; num_levels];
     for (row, &ml) in min_levels.iter().enumerate() {
@@ -3198,9 +3196,7 @@ fn preflight_with_memory_limit(
             memory_limit,
             skip_memory_preflight,
             bbox_query.is_some() || mask.is_some() || bound_filter.is_some(),
-            options
-                .coalesce_lines
-                .then_some(options.coalesce_max_level_rows),
+            options.coalesce_lines.then(|| options.coalesce_ceiling()),
             diagnostics,
         )?;
         (assign, report)
@@ -5503,7 +5499,7 @@ fn scan_road_vocab(col: &dyn Array, found: &mut HashSet<&'static str>) {
 ///
 /// Bounded by BOTH limbs of [`ConvertOptions::coalesce_max_level_rows`] —
 /// the row count and the geometry bytes it implies
-/// ([`super::convert::coalesce_max_geom_bytes`]) — and, as of #449, bounded
+/// ([`super::convert::CoalesceGuard`]) — and, as of #449, bounded
 /// *while filling*: [`LineScratch`] releases the buffer the moment either
 /// limb is crossed, so an over-ceiling input never pays for a scratch the
 /// guard is about to discard.
@@ -6412,12 +6408,11 @@ struct LineScratch {
     lines: usize,
     /// Bytes those lines would retain (`collected_line_bytes`).
     bytes: u64,
-    max_rows: usize,
-    max_bytes: u64,
+    guard: super::convert::CoalesceGuard,
 }
 
 impl LineScratch {
-    fn new(options: &ConvertOptions) -> Self {
+    fn new(options: &ConvertOptions, budget: &MemoryBudget) -> Self {
         Self {
             mode: if options.coalesce_lines {
                 LineCollect::Collect
@@ -6429,14 +6424,13 @@ impl LineScratch {
             geoms: Vec::new(),
             lines: 0,
             bytes: 0,
-            max_rows: super::convert::coalesce_max_rows(options),
-            max_bytes: super::convert::coalesce_max_geom_bytes(options),
+            guard: super::convert::CoalesceGuard::new(options, budget),
         }
     }
 
     /// Has the input already exceeded either limb of the memory guard?
     fn tripped(&self) -> bool {
-        self.mode != LineCollect::Off && (self.lines > self.max_rows || self.bytes > self.max_bytes)
+        self.mode != LineCollect::Off && self.guard.trips(self.lines, self.bytes)
     }
 
     /// Merge one chunk's line results, rebasing its chunk-local indices, then
@@ -6474,12 +6468,11 @@ impl LineScratch {
         self.geoms = Vec::new();
         log::debug!(
             "[convert] coalescing memory guard tripped after {} candidate line(s) / {} \
-             of modelled geometry (ceiling {} line(s) / {}): pass 1 released the line \
+             of modelled geometry ({:?}): pass 1 released the line \
              scratch and is now only counting",
             self.lines,
             super::convert::human_bytes(self.bytes),
-            self.max_rows,
-            super::convert::human_bytes(self.max_bytes),
+            self.guard,
         );
     }
 
@@ -6729,7 +6722,7 @@ fn run_pass1_with_chunk_rows(
     // make the two diverge). The scratch enforces the #449 memory ceiling as
     // it fills, so an over-ceiling input never pays for a buffer the guard
     // will discard.
-    let mut lines = LineScratch::new(options);
+    let mut lines = LineScratch::new(options, ctx.budget);
     let mut explicit_groups: Vec<u32> = Vec::new();
     let mut explicit_interner = GroupInterner::default();
 
@@ -8592,10 +8585,7 @@ pub(super) mod tests {
                     estimated_bytes,
                     10 * super::super::convert::PASS1_BYTES_PER_ROW
                 );
-                assert_eq!(
-                    coalesce_max_level_rows,
-                    Some(options.coalesce_max_level_rows)
-                );
+                assert_eq!(coalesce_max_level_rows, Some(options.coalesce_ceiling()));
                 let msg = err.to_string();
                 for want in [
                     "rows ×",
@@ -9066,7 +9056,7 @@ pub(super) mod tests {
         let under = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 9, // exactly the line count: fits
+                coalesce_max_level_rows: Some(9), // exactly the line count: fits
                 ..base.clone()
             },
             usize::MAX,
@@ -9080,7 +9070,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 8, // one line too many
+                coalesce_max_level_rows: Some(8), // one line too many
                 ..base.clone()
             },
             usize::MAX,
@@ -9130,7 +9120,7 @@ pub(super) mod tests {
         let under = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 9,
+                coalesce_max_level_rows: Some(9),
                 ..base.clone()
             },
             usize::MAX,
@@ -9149,7 +9139,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 8,
+                coalesce_max_level_rows: Some(8),
                 ..base.clone()
             },
             usize::MAX,
@@ -9187,7 +9177,7 @@ pub(super) mod tests {
             },
             sort_key: Some("rank".to_string()),
             read_batch_size: READ_BATCH_SIZE,
-            coalesce_max_level_rows: 8,
+            coalesce_max_level_rows: Some(8),
             ..Default::default()
         };
         assert!(
@@ -9246,7 +9236,7 @@ pub(super) mod tests {
         let fits = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 1000,
+                coalesce_max_level_rows: Some(1000),
                 ..base.clone()
             },
             usize::MAX,
@@ -9262,7 +9252,7 @@ pub(super) mod tests {
         let over = run_pass1_for_test(
             tin.path(),
             &ConvertOptions {
-                coalesce_max_level_rows: 100,
+                coalesce_max_level_rows: Some(100),
                 ..base.clone()
             },
             usize::MAX,
@@ -9345,7 +9335,7 @@ pub(super) mod tests {
             run_pass1_for_test(
                 tin.path(),
                 &ConvertOptions {
-                    coalesce_max_level_rows: 1_000, // trips in the first batch
+                    coalesce_max_level_rows: Some(1_000), // trips in the first batch
                     ..base.clone()
                 },
                 PASS1_CHUNK_ROWS,
@@ -9358,7 +9348,7 @@ pub(super) mod tests {
             run_pass1_for_test(
                 tin.path(),
                 &ConvertOptions {
-                    coalesce_max_level_rows: usize::MAX,
+                    coalesce_max_level_rows: Some(usize::MAX),
                     ..base.clone()
                 },
                 PASS1_CHUNK_ROWS,

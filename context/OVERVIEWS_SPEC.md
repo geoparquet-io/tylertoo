@@ -1278,6 +1278,9 @@ band's values are exactly `1`.
 (Implementation note, informative: tylertoo emits all four
 parameter members as of PR #190.)
 
+With no limit set, tylertoo records its default ceiling in `max_level_rows`,
+but memory limits or the bounded profile can stop joining below it.
+
 ### 13.5 Partitioning mode is excluded (normative)
 
 Coalescing MUST NOT be applied to `partitioning`-mode files. Rationale:
@@ -1300,7 +1303,11 @@ tylertoo enables coalescing by default (opt-out via
 `--no-coalesce-lines`) with junction continuation up to 60 degrees from
 straight and a snap tolerance of `0` (only exactly equal endpoints join).
 To bound memory, levels whose candidate line count or modeled geometry bytes
-exceed a ceiling skip coalescing while still emitting the
+exceed a ceiling skip coalescing. With no limit set, the default guard also
+skips joining above its lower threshold if the join would exceed the run's
+memory allowance. A user-set limit or `--profile speed` skips that memory
+check. Pass 1 decides once; a saved plan carries the decision for shards
+and replays. Skipped joins still emit the
 `coalesced_count` column (all `1`) and the provenance block, keeping
 the schema stable — such a file is conformant, since §13.2 permits
 all-`1` values, and the ceiling itself is recorded as

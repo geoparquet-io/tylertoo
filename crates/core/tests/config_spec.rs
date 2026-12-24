@@ -182,9 +182,9 @@ fn command_defaults_have_no_internal_engine_keys() {
 #[test]
 fn tiles_keywords_match_core_defaults() {
     use tylertoo_core::internal::overview::{config::keywords, tiles::TilesOptions};
-    // Without `max_zoom` the keywords choose `auto` (#964).
-    let values = json!({"max_zoom": 14}).as_object().unwrap().clone();
-    let options = keywords::tiles(values).unwrap();
+    let options = keywords::tiles(Default::default()).unwrap();
+    // Serialization skips the flag (#964).
+    assert!(options.convert.auto_max_zoom && TilesOptions::default().convert.auto_max_zoom);
     options.validate().unwrap();
     let expected = TilesOptions::default()
         .convert

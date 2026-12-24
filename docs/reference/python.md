@@ -62,7 +62,7 @@ overview(
     coalesce_lines: bool | None = None,
     coalesce_snap: float = 0.0,
     coalesce_junction_angle: float = 60.0,
-    coalesce_max_level_rows: int = 10_000_000,
+    coalesce_max_level_rows: int | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
@@ -145,7 +145,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`). `True` is refused in partitioning mode.
 * `coalesce_snap`: Largest gap between joined line ends, in GSDs.
 * `coalesce_junction_angle`: Largest turn through a junction, in degrees. Set `0` to stop at every junction.
-* `coalesce_max_level_rows`: Skip joining above this line count per level to bound memory.
+* `coalesce_max_level_rows`: Skip joining above this line count per level, or the corresponding geometry limit at 512 bytes per line. `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry. Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected memory or `memory_limit`; otherwise it is skipped with a warning. `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. With `None`, free memory can affect results. Pass 1 decides once; a saved plan carries the decision for shards and replays.
 
 #### Properties
 
@@ -643,7 +643,7 @@ convert(
     coalesce_lines: bool | None = None,
     coalesce_snap: float = 0.0,
     coalesce_junction_angle: float = 60.0,
-    coalesce_max_level_rows: int = 10_000_000,
+    coalesce_max_level_rows: int | None = None,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -671,7 +671,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `input`: See `overview()`. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: PMTiles archive to write.
 * `min_zoom`: See `overview()`.
-* `max_zoom`: Finest zoom. Defaults to `"auto"`; see `overview()` for how it chooses a zoom. With `representation` or `preset="tippecanoe"`, defaults to 14. Ignored with `gsds`. With no signal (one location or only empty geometry), warns and uses 14.
+* `max_zoom`: Finest zoom. Defaults to `"auto"`; see `overview()` for how it chooses a zoom. With `entry_zoom`, `representation`, `magnitude_ladder`, `tile_range`, or `preset="tippecanoe"`, defaults to 14. Ignored with `gsds`. With no signal (one location or only empty geometry), warns and uses 14.
 * `layer_name`: MVT layer name, or `None` for the input's file stem.
 * `tile_size_limit`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
@@ -738,7 +738,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `coalesce_lines`: See `overview()`.
 * `coalesce_snap`: See `overview()`.
 * `coalesce_junction_angle`: See `overview()`.
-* `coalesce_max_level_rows`: See `overview()`.
+* `coalesce_max_level_rows`: `None` allows up to 10,000,000 candidate lines or less when memory is short; 2,000,000 with `profile="bounded"`. `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. See `overview()` for geometry limits and saved-plan behavior.
 * `row_group_size`: See `overview()`.
 * `row_group_size_policy`: See `overview()`.
 * `full_column_stats`: See `overview()`.

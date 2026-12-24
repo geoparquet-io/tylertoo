@@ -797,17 +797,6 @@ mod config_parity {
         })
     }
 
-    /// The core defaults under the frontends' `max_zoom`, `auto` (#964), whose
-    /// plan carries the auto ceiling.
-    fn default_tiles() -> TilesOptions {
-        let mut options = TilesOptions::default();
-        options.convert.levels = LevelPlan::ZoomRange {
-            min_zoom: 0,
-            max_zoom: 16,
-        };
-        options
-    }
-
     #[test]
     fn overview_cli_python_core_configs_are_equal() {
         let defaults = cli::OverviewArgs::parse_from(["overview", "in", "out"]);
@@ -874,8 +863,12 @@ mod config_parity {
         let defaults = cli::TilesArgs::parse_from(["tiles", "in", "out"]);
         let cli_defaults = cli::tiles_options(&defaults).unwrap();
         let python = tiles_config(native_keywords(json!({}))).unwrap();
+        // Serialization skips the flag (#964).
+        for options in [&cli_defaults, &python, &TilesOptions::default()] {
+            assert!(options.convert.auto_max_zoom);
+        }
         let core = {
-            let mut options = default_tiles();
+            let mut options = TilesOptions::default();
             options.convert = options
                 .convert
                 .with_generalization(&Default::default(), false)
@@ -910,7 +903,7 @@ mod config_parity {
         ]);
         let cli = cli::tiles_options(&args).unwrap();
         let python = tiles_config(native_keywords(json!({"verbatim": true, "point_thinning": 2.0, "extent": 8192, "max_compressed_tile_size": 1048576, "layer_name": "places", "mask": mask}))).unwrap();
-        let mut core = default_tiles();
+        let mut core = TilesOptions::default();
         core.convert = core.convert.verbatim();
         core.convert.assign.point_thinning = 2.0;
         core.export = core.export.verbatim();
@@ -936,7 +929,7 @@ mod config_parity {
         let args = cli::TilesArgs::parse_from(["tiles", "in", "out", "--layer-column", "crop"]);
         let cli = cli::tiles_options(&args).unwrap();
         let python = tiles_config(native_keywords(json!({"layer_column": "crop"}))).unwrap();
-        let core = default_tiles().with_layer_column(Some("crop".into()));
+        let core = TilesOptions::default().with_layer_column(Some("crop".into()));
         let core = serde_json::to_value(core.validate().unwrap().options()).unwrap();
         assert_eq!(
             serde_json::to_value(cli.validate().unwrap().options()).unwrap(),
@@ -1044,7 +1037,7 @@ mod config_parity {
         );
 
         let args = cli::TilesArgs::parse_from(["tiles", "in", "out", flag]);
-        let mut core = default_tiles();
+        let mut core = TilesOptions::default();
         core.convert.simplify.shared_nodes = true;
         core.export.shared_nodes = true;
         same(
@@ -1088,6 +1081,10 @@ mod config_parity {
         ))
         .unwrap();
         let mut core = TilesOptions::default();
+        core.convert.levels = LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 14,
+        };
         core.convert = Preset::convert(tippecanoe, core.convert);
         core.convert.simplify.factor = Some(0.5);
         core.export = Preset::export(tippecanoe, core.export);
@@ -1215,7 +1212,7 @@ mod config_parity {
         );
 
         let args = cli::TilesArgs::parse_from([&["tiles", "in", "out"][..], &flags].concat());
-        let mut core = default_tiles();
+        let mut core = TilesOptions::default();
         core.convert = core
             .convert
             .with_generalization(&Default::default(), false)

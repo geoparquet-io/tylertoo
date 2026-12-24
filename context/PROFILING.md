@@ -157,10 +157,16 @@ map remains at 1 B per input row, including skipped rows. Kinds add another
 Vector capacity and scan chunks can add transient memory above element sizes.
 
 **Line exception.** Coalescing collects geometry in pass 1 by default.
-Its guard allows at most 2 million lines and `2M × 512` = 1.024 GB modeled
-geometry. The guard prices each line at `56 + 16 × vertices` bytes. The chain
-stage needs further workspace and keeps per-level results; the collection
-guard does not cap that peak. See
+With no limit set, its guard allows at most 10,000,000 lines or 5.12 GB of
+modeled geometry at 512 bytes per line. Above 2,000,000 lines or 1.024 GB,
+the join must also fit 60% of detected memory or `--memory-limit`; otherwise,
+the build skips joining and warns with `--coalesce-max-level-rows` as the remedy.
+`--profile bounded` stops at 2,000,000 lines; `--profile speed` skips the
+memory check. A user-set limit sets both ceilings and skips the memory check.
+Free memory can affect the result. Pass 1 decides once, and a saved `--plan`
+carries the decision for shards and replays.
+The guard prices each line at `56 + 16 × vertices` bytes. The chain stage
+needs further workspace and keeps per-level results. See
 [chain-stage memory](../docs/OVERVIEW_TUNING.md#chain-stage-memory).
 `--no-coalesce-lines` removes that work but changes generalization.
 `--coalesce-max-level-rows` changes both guard limits and can change output.

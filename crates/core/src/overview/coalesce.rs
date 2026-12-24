@@ -91,13 +91,18 @@ pub const DEFAULT_SNAP_GSD_FACTOR: f64 = 0.0;
 /// See `corpus/SWEEPS.md`, Decision 14, for the maintainer render review.
 pub const DEFAULT_JUNCTION_ANGLE_DEG: f64 = 60.0;
 
-/// Default per-level candidate-row ceiling above which coalescing is skipped.
+/// Default upper limit on candidate lines per level when no value is set.
 ///
-/// This is a bounded-memory guard; see `docs/reference/tuning.md`. Chaining
-/// needs the level's line geometries in memory at once; levels larger than
-/// this are near-canonical, where segments are individually visible and
-/// coalescing matters least.
+/// Above 2,000,000 lines or 1.024 GB of modelled geometry, joining must also
+/// fit the run's memory allowance. `--profile bounded` stops at 2,000,000
+/// lines; `--profile speed` skips the memory check. A user-set limit replaces
+/// this ceiling and skips the memory check. See `docs/reference/tuning.md`.
 pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 10_000_000;
+
+/// The ceiling a run that names none never goes below, and all it gets under
+/// `--profile bounded` (#964). Above it the join must also fit the run's
+/// memory (`chain_stage_price`).
+pub const BOUNDED_COALESCE_MAX_LEVEL_ROWS: usize = 2_000_000;
 
 /// Nominal retained bytes per candidate line, used to read the
 /// [`DEFAULT_COALESCE_MAX_LEVEL_ROWS`] row ceiling as a **memory** ceiling
@@ -105,8 +110,8 @@ pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 10_000_000;
 ///
 /// A row count does not bound memory: 2M two-point road segments model at
 /// 168 MiB of retained geometry, 2M 500-vertex contour lines at ~15 GiB. The
-/// guard's whole purpose is the bound, so it trips on whichever comes
-/// first — `coalesce_max_level_rows` lines, or `coalesce_max_level_rows ×`
+/// count and geometry guards trip on whichever comes first:
+/// the resolved candidate limit, or that limit times
 /// this many bytes of *modelled* line geometry ([`collected_line_bytes`]:
 /// 56 B + 16 B per vertex). At the default ceiling that second limb is
 /// 10M × 512 B = 5.12 GB (≈4.77 GiB) modelled. Resident memory is higher:
@@ -122,7 +127,8 @@ pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 10_000_000;
 /// admin/coastline boundaries, contours, GPS tracks. Such inputs lose
 /// coalescing where the row-only guard used to allow it — the one intended
 /// output change of #449. To restore it, raise `--coalesce-max-level-rows`
-/// (it scales both limbs: 20,000,000 allows 20M lines / 10.24 GB modelled), at
+/// (it scales both limbs: 20,000,000 allows 20M lines / 10.24 GB modelled
+/// and skips the default memory check), at
 /// the cost of that much more resident geometry plus the chain-stage peak
 /// on top (`docs/reference/tuning.md`, "Line coalescing").
 ///
@@ -188,6 +194,23 @@ pub(crate) fn chain_stage_resident_bytes(lines: usize, modelled: u64) -> u64 {
     (lines as u64)
         .saturating_mul(LINE_SCRATCH_UNMODELLED_BYTES_PER_LINE + EXACT_JOIN_BYTES_PER_LINE)
         .saturating_add(modelled)
+}
+
+/// Modelled transient of one level's chain stage, as a multiple of the
+/// line scratch's modelled bytes ([`collected_line_bytes`]): the joinable
+/// pieces and sorted endpoint incidences, the merged chain runs, and the
+/// simplified table. Measured on 1.5M 7-vertex lines (240 MiB modelled):
+/// ≈310 MiB per concurrently running level, about 1.3×; 2 leaves headroom
+/// for longer merged strokes. Since #851 one level holds about 0.8× on
+/// Overture segments. What every level shares (the scratch and the exact
+/// join, [`chain_stage_resident_bytes`]) comes off the budget first.
+pub(crate) const CHAIN_STAGE_TRANSIENT_FACTOR: u64 = 2;
+
+/// The least the chain stage can run in: what every level shares, plus one
+/// level's transient.
+pub(crate) fn chain_stage_price(lines: usize, modelled: u64) -> u64 {
+    chain_stage_resident_bytes(lines, modelled)
+        .saturating_add(modelled.saturating_mul(CHAIN_STAGE_TRANSIENT_FACTOR))
 }
 
 /// One candidate line feature for a level's coalescing pass.

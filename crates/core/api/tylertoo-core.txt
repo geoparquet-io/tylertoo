@@ -2489,7 +2489,7 @@ pub tylertoo_core::ConvertOptions::cluster: bool
 pub tylertoo_core::ConvertOptions::cluster_categories: core::option::Option<alloc::string::String>
 pub tylertoo_core::ConvertOptions::coalesce_junction_angle: f64
 pub tylertoo_core::ConvertOptions::coalesce_lines: bool
-pub tylertoo_core::ConvertOptions::coalesce_max_level_rows: usize
+pub tylertoo_core::ConvertOptions::coalesce_max_level_rows: core::option::Option<usize>
 pub tylertoo_core::ConvertOptions::coalesce_snap: f64
 pub tylertoo_core::ConvertOptions::cogp_compat_key: bool
 pub tylertoo_core::ConvertOptions::density: tylertoo_core::DensityBudgetConfig
@@ -2535,7 +2535,7 @@ pub fn tylertoo_core::ConvertOptions::with_cluster(self, bool) -> Self
 pub fn tylertoo_core::ConvertOptions::with_cluster_categories(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_junction_angle(self, f64) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_lines(self, bool) -> Self
-pub fn tylertoo_core::ConvertOptions::with_coalesce_max_level_rows(self, usize) -> Self
+pub fn tylertoo_core::ConvertOptions::with_coalesce_max_level_rows(self, core::option::Option<usize>) -> Self
 pub fn tylertoo_core::ConvertOptions::with_coalesce_snap(self, f64) -> Self
 pub fn tylertoo_core::ConvertOptions::with_cogp_compat_key(self, bool) -> Self
 pub fn tylertoo_core::ConvertOptions::with_density(self, tylertoo_core::DensityBudgetConfig) -> Self

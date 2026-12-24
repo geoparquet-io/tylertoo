@@ -107,7 +107,14 @@ Args:
     coalesce_junction_angle: Largest turn through a junction, in
         degrees. Set `0` to stop at every junction.
     coalesce_max_level_rows: Skip joining above this line count per
-        level to bound memory.
+        level, or the corresponding geometry limit at 512 bytes per line.
+        `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry.
+        Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected
+        memory or `memory_limit`; otherwise it is skipped with a warning.
+        `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the
+        memory check. A value sets the only limits, regardless of memory.
+        With `None`, free memory can affect results. Pass 1 decides once;
+        a saved plan carries the decision for shards and replays.
     include_properties: Keep only these property columns and skip
         reading the rest. Columns other options read, such as
         `sort_key`, must stay in the list. `[]` keeps none.
