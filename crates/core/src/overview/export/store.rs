@@ -33,8 +33,8 @@ impl From<Geometry<f64>> for MemberGeom {
 }
 
 /// One tile member: a feature's clipped geometry destined for the tile with
-/// key `key`, the feature's band-order sequence number (stable within-tile
-/// ordering), the feature's MVT properties (shared across the feature's tile
+/// key `key`, the feature's row in the convert's input (the within-tile
+/// order), the feature's MVT properties (shared across the feature's tile
 /// copies), and its resolved `--feature-id` (#443), if any -- also shared
 /// across every tile/zoom copy of the feature, which is what makes the id
 /// stable across tile and zoom boundaries.
@@ -51,16 +51,13 @@ pub(super) struct Member {
     /// (every row of the file validated up front, #443); `None` when it is
     /// not, in which case the MVT id is omitted.
     pub(super) id: Option<u64>,
-    /// The feature's density gap (#745): how far it lies from the row before
-    /// it, in squared Web Mercator world units. The size valve merges the
-    /// densest members (smallest gap) first. [`GAP_NONE`] when the row has no
-    /// predecessor in its row group. Computed once per row on the unclipped
-    /// geometry, so every tile copy of a feature carries the same value. See
-    /// [`coalesce_valve`].
-    pub(super) gap: u64,
-    /// The level band the row was read from. In partitioning mode a tile
-    /// holds several bands, and the valve merges only within one.
-    pub(super) band: u16,
+    /// What the feature's gap in the tile is measured by (#745), on the
+    /// unclipped geometry: see [`coalesce_valve`].
+    pub(super) bbox: GapBox,
+    /// The layer the member draws in, by its place in
+    /// [`TileEncoding::layers`]; 0 in a layer's own export. The size valve
+    /// merges only within one.
+    pub(super) layer: u16,
 }
 
 /// One level's result from the scan pass ([`scan_all_levels`]).
@@ -624,7 +621,7 @@ pub(super) fn encode_geometry(buf: &mut Vec<u8>, g: &Geometry<f64>) {
     }
 }
 
-/// Serialize one member: key, seq, gap, band, feature id, properties,
+/// Serialize one member: key, seq, gap box, layer, feature id, properties,
 /// geometry.
 /// Property floats spill as bit patterns for the same exactness guarantee as
 /// coordinates.
@@ -632,8 +629,10 @@ pub(super) fn encode_member(buf: &mut Vec<u8>, m: &Member, names: &SpillNames) {
     put_u64(buf, m.key);
     put_u64(buf, m.seq);
     put_u64(buf, m.rank);
-    put_u64(buf, m.gap);
-    put_u32(buf, u32::from(m.band));
+    for v in m.bbox.words() {
+        put_u32(buf, v as u32);
+    }
+    put_u32(buf, u32::from(m.layer));
     match m.id {
         Some(id) => {
             buf.push(1);
@@ -808,8 +807,8 @@ impl SpillNames {
 }
 
 /// Smallest encoded member: its fixed header, before any property or geometry
-/// byte (key, seq, gap, band, id flag, schema id, row length).
-pub(super) const MEMBER_WIRE_MIN: usize = 37;
+/// byte (key, seq, gap box, layer, id flag, schema id, row length).
+pub(super) const MEMBER_WIRE_MIN: usize = 45;
 
 pub(super) fn decode_segment(buf: &[u8], names: &SpillNames) -> Result<Vec<Member>, ExportError> {
     let mut cur = SpillCursor::new(buf);
@@ -842,8 +841,8 @@ pub(super) fn decode_member(
     let key = cur.u64()?;
     let seq = cur.u64()?;
     let rank = cur.u64()?;
-    let gap = cur.u64()?;
-    let band = u16::try_from(cur.u32()?).map_err(|_| spill_corrupt())?;
+    let bbox = [cur.u32()?, cur.u32()?, cur.u32()?, cur.u32()?].map(|v| v as i32);
+    let layer = u16::try_from(cur.u32()?).map_err(|_| spill_corrupt())?;
     let id = match cur.u8()? {
         0 => None,
         1 => Some(cur.u64()?),
@@ -861,8 +860,8 @@ pub(super) fn decode_member(
         geom: geom.into(),
         props,
         id,
-        gap,
-        band,
+        bbox: GapBox::from_words(bbox),
+        layer,
     })
 }
 
@@ -1218,14 +1217,8 @@ pub(super) fn fill_member_store(
     )?;
     let t_fill = Instant::now();
     let mut seq = 0u64;
-    // #745: every band is read whole and in order, so the rows arrive in
-    // file order across every row group.
-    let all_row_groups: Vec<usize> = (0..reader.num_row_groups()).collect();
-    let mut gaps = RowGapCursor::new(reader.row_group_bands(&all_row_groups))
-        .measuring(valve_merges(ctx.opts));
     let store_ref = &mut store;
     let seq_ref = &mut seq;
-    let gaps_ref = &mut gaps;
     #[cfg(test)]
     let mut readers = 0;
     #[cfg(test)]
@@ -1247,11 +1240,10 @@ pub(super) fn fill_member_store(
         },
         // Consumer: batches arrive in band order (bands are contiguous
         // ascending row groups), so the running `seq` is the global file row
-        // index — the band-order sequence every level's within-tile ordering
-        // derives from.
+        // index.
         |rx: Receiver<(usize, RecordBatch)>| -> Result<(), ExportError> {
             for (band, batch) in rx.iter() {
-                fanout_batch_members(&batch, band, ctx, seq_ref, gaps_ref, store_ref, diagnostics)?;
+                fanout_batch_members(&batch, band, ctx, seq_ref, store_ref, diagnostics)?;
             }
             Ok(())
         },
@@ -1283,7 +1275,6 @@ pub(super) fn fanout_batch_members(
     band: usize,
     ctx: &FanoutCtx<'_>,
     seq: &mut u64,
-    gaps: &mut RowGapCursor,
     store: &mut MemberStore,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
@@ -1299,8 +1290,7 @@ pub(super) fn fanout_batch_members(
     let schema = batch.schema();
     let geom_idx = batch_geometry_index(batch, published.geometry.as_deref())?;
     let geoms = decode_batch_geometries(batch, &schema, geom_idx, plane, timers, diagnostics)?;
-    let row_gaps = ExportTimers::time(&timers.decode, || gaps.batch(&geoms));
-    debug_assert!(row_gaps.iter().all(|&(_, b)| usize::from(b) == band));
+    let boxes = ExportTimers::time(&timers.decode, || GapBox::rows(opts, &geoms));
     let geoms: Vec<Arc<Geometry<f64>>> = geoms.into_iter().map(Arc::new).collect();
 
     // Band `j` belongs to every level `k >= j`'s render set (partitioning
@@ -1329,7 +1319,7 @@ pub(super) fn fanout_batch_members(
         if let Some(id) = *id {
             for &k in &targets {
                 diagnostics.source_member_loss(
-                    *seq + row as u64,
+                    attrs.input_row(row, *seq + row as u64),
                     id,
                     plans[k].zoom,
                     crate::diagnostics::SourceLossCause::ClipDropped,
@@ -1374,7 +1364,6 @@ pub(super) fn fanout_batch_members(
             }
             let props = row_props[row].get_or_insert_with(|| attrs.props(row));
             let id = ids[row];
-            let (gap, band) = row_gaps[row];
             for (key, geom) in items {
                 let pidx = route_partition(&plan.partitions, key)?;
                 store.push(
@@ -1382,13 +1371,13 @@ pub(super) fn fanout_batch_members(
                     plan.wave_of(pidx),
                     Member {
                         key,
-                        seq: *seq + row as u64,
+                        seq: attrs.input_row(row, *seq + row as u64),
                         rank: attrs.rank(row, *seq + row as u64),
                         geom,
                         props: props.clone(),
                         id,
-                        gap,
-                        band,
+                        bbox: boxes[row],
+                        layer: 0,
                     },
                 )?;
             }

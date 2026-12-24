@@ -199,7 +199,7 @@ pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::zoom_for_level,
     plan::PARTITION_WAVE_AUTO, plan::PARTITION_WAVE_MIN,
 };
-use coalesce_valve::RowGapCursor;
+use coalesce_valve::GapBox;
 struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
@@ -213,8 +213,6 @@ struct PartitionBudget {
     fit_limit: Option<MemoryLimit>,
 }
 
-#[cfg(test)]
-use coalesce_valve::GAP_NONE;
 mod feature_id;
 use feature_id::{
     feature_id_values, resolve_feature_id, validate_feature_id_column, ResolvedFeatureId,

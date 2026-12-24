@@ -644,14 +644,14 @@ pub(super) trait TileFeature: Sync {
     fn source_row(&self) -> u64;
     /// The point-thinning rank ([`point_rank`]).
     fn rank(&self) -> u64;
-    fn band(&self) -> u16;
+    fn layer(&self) -> u16;
 }
 
 impl TileFeature for Member {
-    fn band(&self) -> u16 {
+    fn layer(&self) -> u16 {
         #[cfg(test)]
-        JOINT_BAND_READS.with(|n| n.set(n.get() + 1));
-        self.band
+        JOINT_LAYER_READS.with(|n| n.set(n.get() + 1));
+        self.layer
     }
     fn geometry(&self) -> &Geometry<f64> {
         &self.geom
@@ -672,12 +672,12 @@ impl TileFeature for Member {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static JOINT_BAND_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static JOINT_LAYER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TileFeature for coalesce_valve::Merged<'_> {
-    fn band(&self) -> u16 {
-        self.target.band
+    fn layer(&self) -> u16 {
+        self.target.layer
     }
     fn geometry(&self) -> &Geometry<f64> {
         self.geometry()
@@ -700,8 +700,8 @@ impl TileFeature for coalesce_valve::Merged<'_> {
 }
 
 impl<T: TileFeature + ?Sized> TileFeature for &T {
-    fn band(&self) -> u16 {
-        (**self).band()
+    fn layer(&self) -> u16 {
+        (**self).layer()
     }
     fn geometry(&self) -> &Geometry<f64> {
         (**self).geometry()
@@ -1020,18 +1020,15 @@ impl<'a> JoinedTileFitter<'a> {
                     work: &Mutex::new(ExportWorkTally::default()),
                 };
                 let collected = collect_wave(&ctx, wave, replay)?.buckets;
-                let mut bands = BTreeMap::new();
+                let layer = u16::try_from(layers.len()).map_err(|_| {
+                    ExportError::Io(std::io::Error::other("too many joint valve layers"))
+                })?;
+                layers.push((layer, source.options.layer_name.clone()));
                 let mut next_seq = seq_base;
                 for (bucket, mut members) in buckets.iter_mut().zip(collected) {
                     sort_members_for_encode(&mut members, &source.options.feature_order);
                     for m in &mut members {
-                        let next_band = u16::try_from(layers.len()).map_err(|_| {
-                            ExportError::Io(std::io::Error::other("too many joint valve bands"))
-                        })?;
-                        m.band = *bands.entry(m.band).or_insert_with(|| {
-                            layers.push((next_band, source.options.layer_name.clone()));
-                            next_band
-                        });
+                        m.layer = layer;
                         m.seq += seq_base;
                         next_seq = next_seq.max(m.seq + 1);
                     }
@@ -1039,9 +1036,9 @@ impl<'a> JoinedTileFitter<'a> {
                 }
                 seq_base = next_seq;
             }
-            // DIVERGENCE FROM TIPPECANOE: gaps and predecessors remain local to
-            // each overview row group, with concatenated layer sequences rather
-            // than one global spatial stream (tile.cpp:1176-1195, 2016-2050).
+            // DIVERGENCE FROM TIPPECANOE: gaps and predecessors stay within a
+            // layer, with concatenated layer sequences rather than one global
+            // spatial stream (tile.cpp:1176-1195, 2016-2050).
             let encoded = encode_buckets(
                 &cache,
                 (buckets, None),
@@ -1216,7 +1213,7 @@ pub(super) fn build_mvt<M: TileFeature>(
 }
 
 // One encoder for both valves. The ordinary export takes the original build
-// path; only a joint retry supplies a band-to-layer mapping.
+// path; only a joint retry supplies the layers.
 pub(super) fn build_tile_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
     layers: &[(u16, String)],
@@ -1250,11 +1247,11 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     let mut bytes = Vec::new();
     // Group in one member walk, preserving both the first occurrence of
     // each layer and the draw order within it. Rescanning all members for
-    // every layer, with a band-list search per member, was quadratic in
+    // every layer, with a layer-list search per member, was quadratic in
     // the number of layers on every valve pass.
     let mut grouped: Vec<(&String, Vec<&M>)> = Vec::new();
-    let mut bands = BTreeMap::new();
-    for (band, name) in layers {
+    let mut indices = BTreeMap::new();
+    for (layer, name) in layers {
         let index = grouped
             .iter()
             .position(|(n, _)| *n == name)
@@ -1262,10 +1259,10 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
                 grouped.push((name, Vec::new()));
                 grouped.len() - 1
             });
-        bands.insert(*band, index);
+        indices.insert(*layer, index);
     }
     for member in members {
-        if let Some(&index) = bands.get(&member.band()) {
+        if let Some(&index) = indices.get(&member.layer()) {
             grouped[index].1.push(member);
         }
     }
@@ -1491,8 +1488,8 @@ mod tests {
             geom: Geometry::Point(Point::new(seq as f64 * 0.001, 0.0)).into(),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         }
     }
 
@@ -1650,8 +1647,8 @@ mod tests {
             geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
             props: SharedProps::new(vec![("level".into(), PropertyValue::Double(level))]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         };
         // Tile 1's low value must not migrate ahead of tile 0's high value.
         let mut members = vec![mk(1, 0, 0.1), mk(0, 1, 0.9), mk(0, 2, 0.2)];
@@ -1683,8 +1680,8 @@ mod tests {
             geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
             props: SharedProps::new(vec![("n".into(), v)]),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         };
         let members = vec![
             mk(0, PropertyValue::Int(10)),
@@ -1761,8 +1758,8 @@ mod tests {
                     geom: Geometry::LineString(LineString::from(coords)).into(),
                     props: SharedProps::new(Vec::new()),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 }
             })
             .collect();
@@ -1928,8 +1925,8 @@ mod tests {
                         PropertyValue::Double(i as f64),
                     )]),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 }
             })
             .collect();

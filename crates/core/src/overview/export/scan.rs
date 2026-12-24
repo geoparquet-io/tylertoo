@@ -52,8 +52,9 @@ pub(super) fn scan_all_levels(
         );
         scans
     };
-    let source = ScanBboxSource::for_reader(reader);
-    if matches!(source, ScanBboxSource::Covering { .. }) {
+    let mut source = ScanBboxSource::for_reader(reader);
+    loop {
+        let held = predict.as_deref().is_some_and(|p| p.holds_bands());
         if let Some(scans) = scan_all_levels_from(
             (reader, band),
             plane,
@@ -64,12 +65,23 @@ pub(super) fn scan_all_levels(
             predict.as_deref_mut(),
             diagnostics,
         )? {
-            return Ok(done(scans, "bbox covering"));
+            let from = match source {
+                ScanBboxSource::Covering { .. } => "bbox covering",
+                ScanBboxSource::Geometry => crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN,
+            };
+            return Ok(done(scans, from));
         }
-        log::info!(target: LOG_TARGET,
-            "[export] the bbox covering has an empty or non-finite row; \
-             rescanning from the geometry"
-        );
+        if predict.as_deref().is_some_and(|p| p.holds_bands()) != held {
+            log::info!(target: LOG_TARGET,
+                "[export] a level's rows are not in input order; rescanning it sorted"
+            );
+        } else {
+            log::info!(target: LOG_TARGET,
+                "[export] the bbox covering has an empty or non-finite row; \
+                 rescanning from the geometry"
+            );
+            source = ScanBboxSource::Geometry;
+        }
         if let Some(vd) = vd.as_deref_mut() {
             vd.reset();
         }
@@ -77,18 +89,6 @@ pub(super) fn scan_all_levels(
             p.reset();
         }
     }
-    let scans = scan_all_levels_from(
-        (reader, band),
-        plane,
-        opts,
-        timers,
-        &ScanBboxSource::Geometry,
-        vd,
-        predict,
-        diagnostics,
-    )?
-    .expect("a geometry scan never abandons its pass");
-    Ok(done(scans, crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN))
 }
 
 /// Where [`scan_all_levels`] gets each feature's bbox (#730).
@@ -126,9 +126,9 @@ impl ScanBboxSource {
     }
 }
 
-/// [`scan_all_levels`] from one bbox source. `Ok(None)` only from
-/// [`ScanBboxSource::Covering`], when a covering row has no exact bbox
-/// ([`covering_batch_bboxes`]) and the pass is abandoned.
+/// [`scan_all_levels`] from one bbox source. `Ok(None)` when the pass is
+/// abandoned: a covering row has no exact bbox ([`covering_batch_bboxes`]),
+/// or a band is out of input order ([`valve_predict::Scan::batch`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "#768: the valve predictor rides along like variable depth"
@@ -185,6 +185,9 @@ pub(super) fn scan_all_levels_from(
     let roots: Option<Vec<usize>> = root
         .map(|r| -> Result<Vec<usize>, ExportError> {
             let mut roots = vec![r];
+            if predict.is_some() {
+                roots.extend(input_row_column(reader.schema()));
+            }
             if let Some(vd) = vd.as_deref() {
                 for name in vd.columns() {
                     roots.push(variable_depth::column_index(reader.schema(), name)?);
@@ -355,7 +358,13 @@ pub(super) fn scan_all_levels_from(
                         }
                         _ => aligned.as_deref().unwrap_or(&bboxes),
                     };
-                    p.batch(j, rows, j..=last, zooms_ref, opts);
+                    let input = input_row_column(&batch.schema())
+                        .map(|i| batch.column(i).as_primitive::<UInt64Type>().values());
+                    let input = input.map(|v| &v[..]);
+                    if !p.batch(j, rows, input, j..=last, zooms_ref, opts) {
+                        *abandoned_ref = true;
+                        return Ok(());
+                    }
                     shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
                 }
                 if j != pending_band {
@@ -979,6 +988,7 @@ fn predict_floors(
             (options, level_zooms),
             tiles,
             SAMPLE_MEMBERS,
+            p,
         )
     })?);
     let need = p.predict(level_zooms, &bytes, options);
@@ -1075,6 +1085,7 @@ fn valve_sample_rows(
     (opts, zooms): (&ExportOptions, &[u8]),
     tiles: &[valve_predict::SampleAt],
     sample_members: usize,
+    p: &valve_predict::Scan,
 ) -> Result<SampleRows, ExportError> {
     let rows_of = |rg: usize| reader.parquet_metadata().row_group(rg).num_rows().max(0) as u64;
     let source = ScanBboxSource::for_reader(reader);
@@ -1092,6 +1103,24 @@ fn valve_sample_rows(
         let mut found: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut left = sample_members;
         let mut start = 0u64;
+        if let Some(span) = p.sorted_span(t) {
+            let mut rows: Vec<u64> = span
+                .iter()
+                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zooms[t.level], opts, t.key)))
+                .take(sample_members)
+                .map(|&(row, _)| u64::from(row))
+                .collect();
+            rows.sort_unstable();
+            for rg in reader.band(usize::from(t.band))? {
+                let end = start + rows_of(rg);
+                let n = rows.partition_point(|&r| r < end);
+                if n > 0 {
+                    found.push((rg, rows.drain(..n).map(|r| (r - start) as u32).collect()));
+                }
+                start = end;
+            }
+            return Ok(found);
+        }
         for rg in reader.band(usize::from(t.band))? {
             let n = rows_of(rg);
             // The span inside this row group, rows from its start.
@@ -1214,7 +1243,6 @@ fn valve_sample_bytes(
         .into_par_iter()
         .map(
             |(rg, wanted)| -> Result<Vec<(usize, Vec<Member>)>, ExportError> {
-                let band = reader.row_group_bands(&[rg])[0].0;
                 let mut members: Vec<Vec<Member>> = wanted.iter().map(|_| Vec::new()).collect();
                 let mut base = 0u64;
                 let last = wanted
@@ -1298,15 +1326,17 @@ fn valve_sample_bytes(
                                 let piece = pieces.remove(&(k, t.level, t.key));
                                 let props = &props[k];
                                 let id = attrs.id(k)?;
+                                // Without the column, the file's own order.
+                                let place = ((rg as u64) << 32) | u64::from(*r);
                                 members[w].extend(piece.map(|g| Member {
                                     key: t.key,
-                                    seq: u64::from(*r),
+                                    seq: attrs.input_row(k, place),
                                     rank: attrs.rank(k, u64::from(*r)),
                                     geom: g.into(),
                                     props: props.clone(),
                                     id,
-                                    gap: coalesce_valve::GAP_NONE,
-                                    band,
+                                    bbox: GapBox::NONE,
+                                    layer: 0,
                                 }));
                             }
                         }
@@ -1336,11 +1366,7 @@ fn valve_sample_bytes(
             }
             let (x, y) = key_to_xy(t.key, zooms[t.level]);
             let tb = tile_box(TileCoord::new(x, y, zooms[t.level]));
-            // `--feature-order` ties go by the tile's own file order: a
-            // row's place in its row group moves with a shard's row groups.
-            for (k, m) in sample.iter_mut().enumerate() {
-                m.seq = k as u64;
-            }
+            sample.sort_unstable_by_key(|m| m.seq);
             sort_tile_for_encode(&mut sample, &opts.feature_order);
             let mut mvt = build_tile_layers(&cache, &[], &sample, &tb, opts, &[], &diagnostics);
             let n = sample.len() as f64;

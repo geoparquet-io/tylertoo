@@ -11,8 +11,8 @@ fn point_member(x: u32, seq: u64) -> Member {
         geom: placed(&Geometry::Point(Point::new(-90.0 + x as f64 * 180.0, 40.0))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     }
 }
 

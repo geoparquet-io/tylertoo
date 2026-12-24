@@ -36,7 +36,7 @@
     reason = "#779: trusted fixture construction"
 )] // #779: test code; reads and writes its own trusted fixtures
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tylertoo_core::internal::archive_index::ArchiveIndex;
@@ -358,14 +358,6 @@ fn plan_only_plan(input: &Path, dir: &Path, build: Build, full_plan: &Path) -> P
 
 /// The oracle.
 fn assert_sharded_build_matches_monolithic(input: &Path, build: Build) {
-    let differ = sharded_build_against_monolithic(input, build);
-    assert!(differ.is_empty(), "{}", differ[0].1);
-}
-
-/// [`assert_sharded_build_matches_monolithic`], returning the tiles whose
-/// bodies differ, each with its message, instead of failing on the first.
-/// Every other check still fails here.
-fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64), String)> {
     let Build {
         min_zoom,
         max_zoom: _,
@@ -571,7 +563,6 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
     // (3) the same tile ids, and byte-identical bodies. A seam bug that moved
     // geometry between two neighbouring tiles would survive (1) and (2) and
     // die here.
-    let mut differ = Vec::new();
     for (&z, tiles) in &want {
         let mine = &got[&z];
         let missing: Vec<u64> = tiles
@@ -595,29 +586,22 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
             extra.iter().take(5).collect::<Vec<_>>()
         );
         for (id, body) in tiles {
-            if &mine[id] != body {
-                differ.push((
-                    (z, *id),
-                    format!(
-                        "N={shards}: z{z} tile id {id} differs in {} vs {} bytes — a shard seam \
-                         moved geometry",
-                        mine[id].len(),
-                        body.len()
-                    ),
-                ));
-            }
+            assert!(
+                &mine[id] == body,
+                "N={shards}: z{z} tile id {id} differs in {} vs {} bytes — a shard seam moved \
+                 geometry",
+                mine[id].len(),
+                body.len()
+            );
         }
     }
 
     assert_archive_metadata_matches(&mono, &merged, shards);
     eprintln!("[oracle] {flavor:?} N={shards}: header, bounds and vector_layers all match");
-    differ
 }
 
 /// #768: every data shard predicts, over its own pruned overview file, the
-/// floor the monolithic build predicts for every tile it owns. Floors, not
-/// tile bodies: a pruning shard's tiles can differ without any floor
-/// (#854), and those tiles' floors must match too.
+/// floor the monolithic build predicts for every tile it owns.
 fn assert_shard_floors_match(overview: &Path, dir: &Path, plan: &ShardPlan, build: Build) {
     use tylertoo_core::internal::overview::export::predicted_valve_floors;
     let mono = predicted_valve_floors(
@@ -996,16 +980,14 @@ fn sharded_build_matches_monolithic_with_three_shards() {
 /// around its tiles, at other band rows), yet starts its tiles from the
 /// floors the monolithic build does.
 ///
-/// Byte parity is checked against `--valve-scope tile` rather than outright:
-/// a pruning shard's stored per-row gaps already differ at its overview's
-/// row-group starts (#854), so the same tiles differ without any floor. The
-/// floors must add no tile to that set.
+/// A tile's gaps come from its own members (#870), so the merged tiles are
+/// byte-identical too, though a shard's row groups start elsewhere (#854).
 #[test]
 fn sharded_build_matches_monolithic_with_merge_floors() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("squares.parquet");
     write_dense_squares(&input);
-    let build = |scope| Build {
+    let build = Build {
         min_zoom: 0,
         max_zoom: 8,
         pivot: 7,
@@ -1013,24 +995,10 @@ fn sharded_build_matches_monolithic_with_merge_floors() {
         expect_row_group_pruning: true,
         flavor: Flavor::Defaults,
         coarse_level_ceiling: false,
-        tile_cap: Some((48 * 1024, scope, SizeValve::Merge)),
+        tile_cap: Some((48 * 1024, ValveScope::Smooth, SizeValve::Merge)),
         feature_order: None,
     };
-    let ids = |differ: &[((u8, u64), String)]| -> BTreeSet<(u8, u64)> {
-        differ.iter().map(|(t, _)| *t).collect()
-    };
-    let without = ids(&sharded_build_against_monolithic(
-        &input,
-        build(ValveScope::Tile),
-    ));
-    let with = sharded_build_against_monolithic(&input, build(ValveScope::Smooth));
-    eprintln!(
-        "[oracle] #854: {} tile(s) differ without floors",
-        without.len()
-    );
-    if let Some((_, msg)) = with.iter().find(|(t, _)| !without.contains(t)) {
-        panic!("a merge floor differs between a shard and the monolithic build: {msg}");
-    }
+    assert_sharded_build_matches_monolithic(&input, build);
 }
 
 /// #768: under `--feature-order` a tile's members are sorted by a column,
@@ -1054,8 +1022,7 @@ fn sharded_build_matches_monolithic_with_merge_floors_and_a_feature_order() {
         tile_cap: Some((48 * 1024, ValveScope::Smooth, SizeValve::Merge)),
         feature_order: Some("weight"),
     };
-    // The floors must match outright; tile bodies may still differ by #854.
-    let _ = sharded_build_against_monolithic(&input, build);
+    assert_sharded_build_matches_monolithic(&input, build);
 }
 
 /// #768: under `--size-valve drop` every data shard predicts the point

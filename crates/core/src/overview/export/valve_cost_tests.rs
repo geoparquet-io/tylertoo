@@ -224,8 +224,9 @@ fn byte_fingerprints(mvt: &TileMvt) -> (u64, Option<u64>) {
 fn valve_coalescing_defers_polygon_clones_until_plain_geometry_is_needed() {
     let members = square_members(3, true);
     let ordered: Vec<_> = members.iter().collect();
+    let gaps = coalesce_valve::tile_gaps(&ordered);
     let (merged, counts) =
-        valve_counter::measure(|| coalesce_valve::coalesce_members(&ordered, u64::MAX));
+        valve_counter::measure(|| coalesce_valve::coalesce_members(&ordered, &gaps, u64::MAX));
     assert_eq!(merged.len(), 1);
     assert_eq!(
         counts.polygon_clones, 0,
@@ -294,17 +295,16 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
             ))
         })
         .collect();
-    let gaps = RowGapCursor::new(vec![(0, rows as u64)]).batch(&geoms);
     let parcel_key: Arc<str> = Arc::from("parcel");
     let class_key: Arc<str> = Arc::from("class");
     geoms
         .into_iter()
-        .zip(gaps)
         .enumerate()
-        .map(|(i, (geom, (gap, band)))| Member {
+        .map(|(i, geom)| Member {
             key: tile_key(0, 0, 0),
             seq: i as u64,
             rank: point_rank(i as u64),
+            bbox: GapBox::of(&geom),
             geom: geom.into(),
             props: SharedProps::new(vec![
                 (Arc::clone(&parcel_key), PropertyValue::UInt(i as u64)),
@@ -314,8 +314,7 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
                 ),
             ]),
             id: Some(i as u64),
-            gap,
-            band,
+            layer: 0,
         })
         .collect()
 }
@@ -477,7 +476,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
                     m.props = SharedProps::new(props);
                 }
                 if drop_only {
-                    m.gap = GAP_NONE;
+                    m.bbox = GapBox::NONE;
                 }
             }
             members.reverse();
@@ -509,7 +508,8 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             if !matches!(opts.feature_order, FeatureOrder::Input) {
                 ordered.sort_unstable_by_key(|m| m.seq);
             }
-            let merged = coalesce_valve::coalesce_members(&ordered, mvt.valve.mingap);
+            let gaps = coalesce_valve::tile_gaps(&ordered);
+            let merged = coalesce_valve::coalesce_members(&ordered, &gaps, mvt.valve.mingap);
             let mut feats: Vec<_> = merged.iter().collect();
             // Reference: the original two stable sorts, followed by plain
             // encoding, independent of the valve's ranks and geometry cache.

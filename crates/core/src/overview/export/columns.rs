@@ -24,7 +24,6 @@ pub(super) fn encode_level_tiles(
     opts: &ExportOptions,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, features.len() as u64)]);
     for (fi, f) in features.iter().enumerate() {
         let seq = fi as u64;
         let id = match &opts.feature_id {
@@ -43,9 +42,7 @@ pub(super) fn encode_level_tiles(
                 .map(|(n, v)| (Arc::from(n.as_str()), v.clone()))
                 .collect(),
         );
-        // #745: the slice stands in for one row group of one band.
         let placed = plane::lonlat::placed(&f.geom);
-        let (gap, band) = gaps.next_row(placed.bounding_rect());
         for (key, geom) in feature_tile_members(
             &placed,
             zoom,
@@ -61,8 +58,8 @@ pub(super) fn encode_level_tiles(
                 geom: geom.into(),
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: GapBox::of(&placed),
+                layer: 0,
             });
         }
     }
@@ -686,7 +683,7 @@ pub(super) fn skipped_property_columns(
 
 /// The overview's `input_row` column (#768): the convert's own, by its
 /// marker and type. A user column of that name is a property.
-fn input_row_column(schema: &Schema) -> Option<usize> {
+pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
     (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
@@ -911,7 +908,14 @@ impl BatchAttributes<'_> {
     /// written before the `input_row` column, its overview row `seq`'s
     /// (the same, unsharded, for points no convert thinned).
     pub(super) fn rank(&self, row: usize, seq: u64) -> u64 {
-        point_rank(self.input_rows.as_ref().map_or(seq, |r| r.value(row)))
+        point_rank(self.input_row(row, seq))
+    }
+
+    /// Row `row`'s input row, or its overview row `seq` in an overview
+    /// without the column: the order of a tile's members, and the row its
+    /// losses are counted under.
+    pub(super) fn input_row(&self, row: usize, seq: u64) -> u64 {
+        self.input_rows.as_ref().map_or(seq, |r| r.value(row))
     }
 
     /// Row `row`'s `--feature-id`, if one is set.

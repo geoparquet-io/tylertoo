@@ -2996,8 +2996,8 @@ fn parallel_encode_threshold_counts_vertices() {
         geom: placed(&geom).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let quarter = PARALLEL_ENCODE_MIN_COORDS / 4;
     let ring: Vec<(f64, f64)> = (0..=quarter)
@@ -3067,8 +3067,8 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
                 geom: placed(&geom).into(),
                 props: SharedProps::new(props),
                 id: None,
-                gap: GAP_NONE,
-                band: 0,
+                bbox: GapBox::NONE,
+                layer: 0,
             }
         })
         .collect();
@@ -3228,6 +3228,200 @@ fn rewrite_overview(src: &Path, dst: &Path, bad_row: Option<usize>, float32_cove
         writer.append_key_value_metadata(kv);
     }
     writer.close().unwrap();
+}
+
+/// The decompressed tiles of `zoom`, in an archive without leaf directories.
+fn archive_tiles(bytes: &[u8], zoom: u8) -> Vec<Vec<u8>> {
+    use crate::{
+        compression,
+        pmtiles_writer::{decode_directory, tile_id_to_zxy, Header},
+    };
+    let header = Header::from_bytes(bytes).unwrap();
+    let at = |offset: u64, len: u64| &bytes[offset as usize..(offset + len) as usize];
+    let root = compression::decompress_capped(
+        at(header.root_dir_offset, header.root_dir_length),
+        header.internal_compression,
+        compression::MAX_INTERNAL_BYTES,
+    )
+    .unwrap();
+    let entries = decode_directory(&root).unwrap();
+    assert!(entries.iter().all(|e| e.run_length > 0), "a leaf directory");
+    entries
+        .iter()
+        .filter(|e| tile_id_to_zxy(e.tile_id).unwrap().0 == zoom)
+        .map(|e| {
+            let body = at(header.tile_data_offset + e.offset, u64::from(e.length));
+            let cap = compression::MAX_TILE_BYTES;
+            compression::decompress_capped(body, header.tile_compression, cap).unwrap()
+        })
+        .collect()
+}
+
+/// A GeoParquet input of `geoms`, each with its row as `id`.
+fn write_wkb_input(path: &Path, geoms: &[Geometry<f64>], kind: &str) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("geometry", DataType::Binary, false),
+    ]));
+    let wkb: Vec<Vec<u8>> = geoms
+        .iter()
+        .map(|g| crate::wkb::geometry_to_wkb(g).unwrap())
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from((0..wkb.len() as i64).collect::<Vec<_>>())),
+            Arc::new(arrow_array::BinaryArray::from(
+                wkb.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let geo_meta = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": [kind]}}
+    });
+    let props = tylertoo_io::test_support::WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![tylertoo_io::KeyValue::new(
+            "geo".to_string(),
+            geo_meta.to_string(),
+        )]))
+        .build();
+    let mut w = tylertoo_io::test_support::ArrowWriter::try_new(
+        File::create(path).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+}
+
+/// `src`'s overview with the rows of each level in another order.
+fn permute_levels(src: &Path, dst: &Path) {
+    let reader = OverviewReader::open(src).unwrap();
+    let probe = tylertoo_io::open_parquet(File::open(src).unwrap()).unwrap();
+    let schema = probe.schema().clone();
+    let kvs = probe.metadata().file_metadata().key_value_metadata();
+    let kvs = kvs.cloned().unwrap_or_default();
+    let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(
+        File::create(dst).unwrap(),
+        schema.clone(),
+        None,
+    )
+    .unwrap();
+    for level in 0..reader.num_levels() {
+        let batches: Vec<RecordBatch> = tylertoo_io::open_parquet(File::open(src).unwrap())
+            .unwrap()
+            .with_row_groups(reader.band(level).unwrap())
+            .build()
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let rows = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        let mut order: Vec<u64> = (0..rows.num_rows() as u64).collect();
+        order.sort_by_key(|r| r.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rows =
+            arrow_select::take::take_record_batch(&rows, &arrow_array::UInt64Array::from(order))
+                .unwrap();
+        let mut at = 0;
+        for rg in reader.band(level).unwrap() {
+            let n = reader.parquet_metadata().row_group(rg).num_rows() as usize;
+            writer.write(&rows.slice(at, n)).unwrap();
+            writer.flush().unwrap();
+            at += n;
+        }
+    }
+    for kv in kvs.into_iter().filter(|kv| kv.key != "ARROW:schema") {
+        writer.append_key_value_metadata(kv);
+    }
+    writer.close().unwrap();
+}
+
+/// #870: a tile's gaps, its floor and price samples, and the rows its
+/// `--feature-id` losses are counted under follow the input's order, not the
+/// overview file's. So a file whose rows were regrouped exports to the same
+/// archive, and its losses name the same features.
+#[test]
+fn a_permuted_overview_exports_the_same_archive_and_losses() {
+    // Square `i` is input row `i`; its order is a run along x, in y steps.
+    const N: usize = 3000;
+    let squares: Vec<Geometry<f64>> = (0..N)
+        .map(|i| {
+            let (x, y) = ((i / 60) as f64 * 0.04, 0.2 + (i % 60) as f64 * 0.031);
+            let y = y + ((i * 7919) % 1000) as f64 * 0.000_02;
+            rect_polygon(x, y, x + 0.03, y + 0.03)
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let (input, ordered, permuted) = (
+        dir.path().join("in.parquet"),
+        dir.path().join("ordered.parquet"),
+        dir.path().join("permuted.parquet"),
+    );
+    write_wkb_input(&input, &squares, "Polygon");
+    for (mode, scope) in [
+        (Mode::Duplicating, ValveScope::Smooth),
+        (Mode::Duplicating, ValveScope::Tile),
+        (Mode::Partitioning, ValveScope::Smooth),
+    ] {
+        let mut convert = crate::overview::convert::ConvertOptions::default().with_levels(
+            crate::overview::convert::LevelPlan::ZoomRange {
+                min_zoom: 5,
+                max_zoom: 8,
+            },
+        );
+        convert.mode = mode;
+        crate::overview::convert::convert_to_overviews(&input, &ordered, &convert).unwrap();
+        permute_levels(&ordered, &permuted);
+        let opts = ExportOptions {
+            feature_id: Some("id".into()),
+            tile_size_limit: Some(12 * 1024),
+            valve_scope: scope,
+            ..Default::default()
+        };
+        let export = |overview: &Path| {
+            let out = dir.path().join("out.pmtiles");
+            let report = export_pmtiles(overview, &out, &opts).unwrap();
+            let losses: Vec<_> = report.source_losses.iter().map(Result::unwrap).collect();
+            (std::fs::read(&out).unwrap(), losses)
+        };
+        let (bytes, losses) = export(&ordered);
+        assert!(
+            losses
+                .iter()
+                .any(|l| l.cause == crate::diagnostics::SourceLossCause::Merged),
+            "the merge valve must fire"
+        );
+        assert!(
+            losses.iter().all(|l| Some(l.id) == l.feature_id),
+            "{scope:?}"
+        );
+        // Each input row of the finest zoom is drawn or lost, never both.
+        let finest = losses.iter().filter_map(|l| l.zoom).max().unwrap();
+        let mut rows: Vec<u64> = losses
+            .iter()
+            .filter(|l| l.zoom == Some(finest))
+            .map(|l| l.id)
+            .collect();
+        let lost = rows.len();
+        let drawn: std::collections::BTreeSet<u64> = archive_tiles(&bytes, finest)
+            .iter()
+            .flat_map(|t| decode_tile(t).layers.remove(0).features)
+            .map(|f| f.id.unwrap())
+            .collect();
+        rows.extend(&drawn);
+        rows.sort_unstable();
+        assert!(
+            lost > 0 && rows.iter().copied().eq(0..N as u64),
+            "{scope:?}: {lost} lost, {} drawn",
+            drawn.len()
+        );
+        let (permuted_bytes, permuted_losses) = export(&permuted);
+        assert_eq!(losses, permuted_losses, "{scope:?}");
+        assert!(bytes == permuted_bytes, "{scope:?}: the archives differ");
+    }
 }
 
 /// #362's shape at the #535 read/compute pipe in [`scan_all_levels`]: the
@@ -3827,7 +4021,14 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
     let zooms = [14u8];
     let opts = ExportOptions::default();
     let mut p = valve_predict::Scan::new(1);
-    p.batch(0, &valve_predict::dense_points(2_000), 0..=0, &zooms, &opts);
+    p.batch(
+        0,
+        &valve_predict::dense_points(2_000),
+        None,
+        0..=0,
+        &zooms,
+        &opts,
+    );
     // 200,000 points, one per z14 tile.
     let sparse: Vec<_> = (0..200_000u32)
         .map(|i| {
@@ -3838,7 +4039,7 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
             Some(boxed(x, y, x, y))
         })
         .collect();
-    p.batch(1, &sparse, 0..=0, &zooms, &opts);
+    p.batch(1, &sparse, None, 0..=0, &zooms, &opts);
     p.flush(&zooms, &opts);
     // Room for the dense tile's state, not for 200,000 counts.
     let budget = MemoryBudget::with_available(Some(4 << 20));
@@ -4136,8 +4337,8 @@ pub(super) fn tile_mvt(key: u64, geom: &Geometry<f64>, zoom: u8, opts: &ExportOp
         geom: geom.clone().into(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     build_mvt(
         &test_gzip_cache(),
@@ -5523,8 +5724,8 @@ fn member_codec_survives_truncation_and_byte_flips() {
             ("b".into(), PropertyValue::Bool(false)),
         ]),
         id: Some(7),
-        gap: GAP_NONE,
-        band: 2,
+        bbox: GapBox::NONE,
+        layer: 2,
     };
     let mut names = SpillNames::default();
     names.register(member.props.names());
@@ -6617,8 +6818,8 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
         geom: placed(&poly).into(),
         props: SharedProps::new(vec![]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let expected = build_mvt(
         &test_gzip_cache(),
@@ -6944,8 +7145,11 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
                 vec![("shared".into(), PropertyValue::String("x".repeat(20_000)))]
             }),
             id: None,
-            gap: if i == 1 { 1 } else { GAP_NONE },
-            band: 0,
+            bbox: match i {
+                0 | 1 => GapBox::of(&placed(&f.geom)),
+                _ => GapBox::NONE,
+            },
+            layer: 0,
         })
         .collect();
     let opts = ExportOptions {
@@ -7053,16 +7257,17 @@ fn valve_scope_tile_predicts_nothing_and_zoom_refuses_a_shard() {
 fn merge_valve_starts_from_the_tiles_floor() {
     let members: Vec<_> = disjoint_rings(400, 4)
         .into_iter()
+        .zip(GapBox::stepping(0..))
         .enumerate()
-        .map(|(i, f)| Member {
+        .map(|(i, (f, bbox))| Member {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
             geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: None,
-            gap: if i == 0 { GAP_NONE } else { i as u64 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
     let opts = ExportOptions {
@@ -7071,7 +7276,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
     };
     let floors = valve_predict::ValveFloors {
         merge: valve_predict::Floors {
-            tiles: HashMap::from([((10, 512, 511), 101)]),
+            tiles: HashMap::from([((10, 512, 511), 400 * 400 + 1)]),
             ..Default::default()
         },
         ..Default::default()
@@ -7099,7 +7304,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
     assert!(!alone.oversized);
     let floored = encode(Some(&floors));
     let v = floored.valve;
-    // Gaps 1..=100 sit under the floor of 101.
+    // The gaps of steps 1..=100 sit under the floor.
     assert_eq!((v.merged, v.passes), (100, 1), "{v:?}");
     assert_eq!(v.over_limit, 0, "{v:?}");
     // A neighbour's floor merged a tile that fits on its own: not an
@@ -7117,21 +7322,22 @@ fn merge_valve_starts_from_the_tiles_floor() {
 fn a_merge_floor_under_a_binding_cap_still_fits() {
     let members: Vec<_> = disjoint_rings(400, 4)
         .into_iter()
+        .zip(GapBox::stepping(0..))
         .enumerate()
-        .map(|(i, f)| Member {
+        .map(|(i, (f, bbox))| Member {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
             geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: None,
-            gap: if i == 0 { GAP_NONE } else { i as u64 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
     let floors = valve_predict::ValveFloors {
         merge: valve_predict::Floors {
-            tiles: HashMap::from([((10, 512, 511), 101)]),
+            tiles: HashMap::from([((10, 512, 511), 400 * 400 + 1)]),
             ..Default::default()
         },
         ..Default::default()
@@ -7201,11 +7407,10 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         })
         .collect();
     let dense = valve_predict::dense_points(70_000);
-    let members = |rows: &[Option<TileBounds>], band: u16| -> Vec<Member> {
+    let members = |rows: &[Option<TileBounds>]| -> Vec<Member> {
         rows.iter()
             .enumerate()
             .map(|(i, r)| Member {
-                band,
                 geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)).into(),
                 ..point_member(0.0, 0.0, i as u64)
             })
@@ -7232,7 +7437,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let on_pairs = members(&pairs, 1);
+    let on_pairs = members(&pairs);
     // The cap the pairs' tile is over by a third.
     let cap = encode(&on_pairs, &uncapped, None, b).data.len() * 3 / 4;
     let opts = ExportOptions {
@@ -7241,16 +7446,16 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     };
     assert_eq!(opts.valve_scope, ValveScope::Smooth);
     let mut scan = valve_predict::Scan::new(1);
-    scan.batch(0, &dense, 0..=0, &zooms, &opts);
-    scan.batch(1, &pairs, 0..=0, &zooms, &opts);
-    scan.batch(2, &sparse, 0..=0, &zooms, &opts);
+    scan.batch(0, &dense, None, 0..=0, &zooms, &opts);
+    scan.batch(1, &pairs, None, 0..=0, &zooms, &opts);
+    scan.batch(2, &sparse, None, 0..=0, &zooms, &opts);
     scan.flush(&zooms, &opts);
     // Every priced tile at its own encode's raw and gzipped bytes a
     // member, as `valve_sample_bytes` prices it.
     let cache = test_gzip_cache();
     let mut bytes: HashMap<(usize, u64), MemberBytes> = HashMap::new();
-    for (rows, band, (z, x, y)) in [(&dense, 0, a), (&pairs, 1, b), (&sparse, 2, west)] {
-        let m = members(rows, band);
+    for (rows, (z, x, y)) in [(&dense, a), (&pairs, b), (&sparse, west)] {
+        let m = members(rows);
         let mut mvt = encode(&m, &uncapped, None, (z, x, y));
         let n = m.len() as f64;
         let gz = mvt.data.gzipped(&cache).unwrap().len() as f64;
@@ -7296,7 +7501,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     assert!(thinned.oversized);
     // The sparse tile fits on its own, yet its floor thins it toward its
     // dense neighbour, before any encode, and it still fits the cap.
-    let on_sparse = members(&sparse, 2);
+    let on_sparse = members(&sparse);
     let west_mvt = encode(&on_sparse, &opts, Some(&floors), west);
     assert_eq!(
         west_mvt.valve.dropped,
@@ -7681,7 +7886,7 @@ fn drop_to_fit_first_cut_stays_byte_identical() {
     assert_eq!(tiles[0].data, first[0].data);
 }
 
-/// Distinct bands leave multiple merged features at the floor, so the
+/// Distinct layers leave multiple merged features at the floor, so the
 /// final backstop can shed whole merges. Fill uses the old grid.
 #[test]
 fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
@@ -7696,8 +7901,8 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: Some(i as u64),
-            gap: if i % 2 == 0 { GAP_NONE } else { 1 },
-            band: (i / 2) as u16,
+            bbox: GapBox::of(&placed(&f.geom)),
+            layer: (i / 2) as u16,
         })
         .collect();
     for extent in [4096, MIN_VALVE_EXTENT] {
@@ -7777,6 +7982,99 @@ fn valve_test_polygons(commands: &[u32]) -> geo::MultiPolygon<f64> {
         }
     }
     geo::MultiPolygon(out)
+}
+
+/// A random feature: its kind, position, size, and the input rows before it.
+type AnyFeature = (u8, f64, f64, f64, u64);
+
+fn any_features() -> impl proptest::strategy::Strategy<Value = Vec<AnyFeature>> {
+    let feature = (0u8..5, 0.0f64..0.6, 0.0f64..0.3, 0.0005f64..0.02, 0u64..3);
+    proptest::collection::vec(feature, 1..250)
+}
+
+/// The members of `features` in z10 tiles, by input row: squares, diagonals
+/// and points.
+fn members_of(features: &[AnyFeature]) -> Vec<Member> {
+    let opts = ExportOptions::default();
+    let mut seq = 0;
+    let mut members = Vec::new();
+    for &(kind, x, y, side, skip) in features {
+        seq += 1 + skip;
+        let geom = match kind {
+            0 => Geometry::Point(Point::new(x, y)),
+            1 => LineString::from(vec![(x, y), (x + side, y + side)]).into(),
+            _ => rect_polygon(x, y, x + side, y + side),
+        };
+        let bbox = GapBox::of(&placed(&geom));
+        let diagnostics = crate::diagnostics::Diagnostics::default();
+        for (key, geom) in feature_tile_members(&geom, 10, &opts, 0, u64::MAX, &diagnostics) {
+            members.push(Member {
+                key,
+                seq,
+                rank: point_rank(seq),
+                geom: geom.into(),
+                props: SharedProps::new(vec![("n".into(), PropertyValue::UInt(seq))]),
+                id: Some(seq),
+                bbox,
+                layer: 0,
+            });
+        }
+    }
+    members
+}
+
+/// The encoded tiles of `members` at z10, under a cap that merges.
+fn capped_tiles(members: Vec<Member>, cap: usize) -> Vec<(u64, Vec<u8>)> {
+    let opts = ExportOptions {
+        tile_size_limit: Some(cap),
+        ..Default::default()
+    };
+    let (timers, diagnostics) = Default::default();
+    encode_members(
+        &test_gzip_cache(),
+        members,
+        10,
+        &opts,
+        None,
+        &timers,
+        &diagnostics,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|t| (tile_key(t.x, t.y, 10), t.data))
+    .collect()
+}
+
+/// `features`' members, shuffled by `salt`, make the tiles they make in input
+/// order.
+fn assert_order_free(features: &[AnyFeature], salt: u64, cap: usize) {
+    let mut shuffled = members_of(features);
+    shuffled.sort_by_key(|m| (m.seq ^ m.key ^ salt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let want = capped_tiles(members_of(features), cap);
+    assert_eq!(want, capped_tiles(shuffled, cap));
+}
+
+/// The smallest case of [`shuffled_members_encode_the_same_tiles`]: two
+/// members that merge, swapped.
+#[test]
+fn two_swapped_members_encode_the_same_tile() {
+    let square = |x| (2, x, 0.1, 0.01, 0);
+    for salt in 0..8 {
+        assert_order_free(&[square(0.1), square(0.2)], salt, 60);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    /// #870: a tile's members in any order make the same tile.
+    #[test]
+    fn shuffled_members_encode_the_same_tiles(
+        features in any_features(),
+        salt in 0u64..,
+        cap in 400usize..6000,
+    ) {
+        assert_order_free(&features, salt, cap);
+    }
 }
 
 proptest::proptest! {
@@ -8264,9 +8562,8 @@ fn encode_members_for_test(
         ..Default::default()
     };
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, feats.len() as u64)]);
     for (i, f) in feats.iter().enumerate() {
-        let (gap, band) = gaps.next_row(placed(&f.geom).bounding_rect());
+        let bbox = GapBox::of(&placed(&f.geom));
         let props: SharedProps = SharedProps::new(
             f.props
                 .iter()
@@ -8288,8 +8585,8 @@ fn encode_members_for_test(
                 geom: geom.into(),
                 props: props.clone(),
                 id: None,
-                gap,
-                band,
+                bbox,
+                layer: 0,
             });
         }
     }
@@ -8759,8 +9056,8 @@ pub(super) fn point_member(x: f64, y: f64, seq: u64) -> Member {
         geom: placed(&Geometry::Point(Point::new(x, y))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     }
 }
 
@@ -8955,7 +9252,7 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
 fn joined_layer_encoder_groups_members_once() {
     let members: Vec<_> = (0..32)
         .map(|i| Member {
-            band: (i % 4) as u16,
+            layer: (i % 4) as u16,
             id: Some(i),
             ..point_member(i as f64, 0.0, i)
         })
@@ -8971,12 +9268,12 @@ fn joined_layer_encoder_groups_members_once() {
     let opts = ExportOptions::default();
     let bounds = tile_box(TileCoord::new(0, 0, 0));
     let diagnostics = crate::diagnostics::Diagnostics::silent();
-    JOINT_BAND_READS.with(|n| n.set(0));
+    JOINT_LAYER_READS.with(|n| n.set(0));
     let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &[], &diagnostics);
-    assert_eq!(JOINT_BAND_READS.with(std::cell::Cell::get), members.len());
+    assert_eq!(JOINT_LAYER_READS.with(std::cell::Cell::get), members.len());
     let mut expected = Vec::new();
-    for (band, name) in [(0, "a"), (1, "b")] {
-        let selected: Vec<_> = members.iter().filter(|m| m.band % 2 == band).collect();
+    for (layer, name) in [(0, "a"), (1, "b")] {
+        let selected: Vec<_> = members.iter().filter(|m| m.layer % 2 == layer).collect();
         let opts = ExportOptions {
             layer_name: name.into(),
             ..opts.clone()
@@ -9097,13 +9394,13 @@ fn member_spill_codec_roundtrip_is_exact() {
             geom: placed(&g).into(),
             props: SharedProps::new(props.clone()),
             id,
-            // #745: both the "no predecessor" sentinel and real values.
-            gap: if i % 3 == 0 {
-                GAP_NONE
+            // #745: both the "no box" sentinel and real values.
+            bbox: if i % 3 == 0 {
+                GapBox::NONE
             } else {
-                12_345 * i as u64
+                GapBox::from_words([-1, i32::MIN, i as i32, i32::MAX])
             },
-            band: i as u16,
+            layer: i as u16,
         };
         let mut buf = Vec::new();
         let mut names = SpillNames::default();
@@ -9114,7 +9411,7 @@ fn member_spill_codec_roundtrip_is_exact() {
         assert!(cur.is_empty(), "trailing bytes after decode (geometry {i})");
         assert_eq!(back.key, m.key);
         assert_eq!(back.seq, m.seq);
-        assert_eq!((back.gap, back.band), (m.gap, m.band));
+        assert_eq!((back.bbox, back.layer), (m.bbox, m.layer));
         assert_eq!(
             back.id, m.id,
             "feature id must survive the spill (geometry {i})"
@@ -9138,8 +9435,8 @@ fn member_spill_rejects_invalid_utf8() {
             PropertyValue::String("utf8-marker".into()),
         )]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let mut names = SpillNames::default();
     names.register(member.props.names());
@@ -9473,8 +9770,8 @@ fn member_store_ram_wave_reuses_its_allocation() {
                         geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
                         props: SharedProps::new(vec![]),
                         id: None,
-                        gap: GAP_NONE,
-                        band: 0,
+                        bbox: GapBox::NONE,
+                        layer: 0,
                     },
                 )
                 .unwrap();
@@ -9511,8 +9808,8 @@ fn member_store_spill_segments_roundtrip() {
         geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
         props: SharedProps::new(vec![("id".into(), PropertyValue::Int(seq as i64))]),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     store.push(0, 0, mk(0, 0)).unwrap();
     store.push(0, 1, mk(1, 1)).unwrap();
@@ -9554,8 +9851,8 @@ fn member_bytes_estimate_charges_handles_and_payloads() {
         .into(),
         props: SharedProps::new(props),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let base = std::mem::size_of::<Member>() + 2 * 16;
     assert_eq!(member_bytes_estimate(&m(vec![])), base);
@@ -9590,8 +9887,8 @@ fn member_store_spill_reload_shares_schema_tables() {
         geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
         props: SharedProps::new(props),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let full = |seq: u64| {
         mk(
@@ -9664,8 +9961,8 @@ fn member_store_buffer_is_priced_from_measured_members() {
         geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
-        gap: GAP_NONE,
-        band: 0,
+        bbox: GapBox::NONE,
+        layer: 0,
     };
     let per_member = member_bytes_estimate(&member(0));
     let n = 20 * SPILL_SEGMENT_MEMBERS;
@@ -9715,8 +10012,8 @@ fn member_store_parallel_segments_roundtrip_in_order() {
                     geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
                     props: SharedProps::new(vec![(name, PropertyValue::UInt(seq))]),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 },
             )
             .unwrap();
@@ -10301,7 +10598,6 @@ fn decoded_coalesced_counts(pmtiles: &Path) -> Vec<(u8, Option<i64>)> {
 /// chains keeps the counter with the merged count.
 #[test]
 fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
-    use tylertoo_io::test_support::ArrowWriter;
     let dir = tempfile::tempdir().unwrap();
     let (input, overview, out) = (
         dir.path().join("lines.parquet"),
@@ -10321,39 +10617,7 @@ fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
         let y = -60.0 + f64::from(l) * 35.0;
         geoms.push(line(&[(-120.0, y), (-60.0, y + 5.0), (0.0, y - 3.0)]));
     }
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("geometry", DataType::Binary, false),
-    ]));
-    let wkb: Vec<Vec<u8>> = geoms
-        .iter()
-        .map(|g| crate::wkb::geometry_to_wkb(g).unwrap())
-        .collect();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from((0..wkb.len() as i64).collect::<Vec<_>>())),
-            Arc::new(arrow_array::BinaryArray::from(
-                wkb.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap();
-    let geo_meta = serde_json::json!({
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["LineString"]}}
-    });
-    let props = tylertoo_io::test_support::WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![tylertoo_io::KeyValue::new(
-            "geo".to_string(),
-            geo_meta.to_string(),
-        )]))
-        .build();
-    let mut w =
-        ArrowWriter::try_new(std::fs::File::create(&input).unwrap(), schema, Some(props)).unwrap();
-    w.write(&batch).unwrap();
-    w.close().unwrap();
+    write_wkb_input(&input, &geoms, "LineString");
 
     let opts = crate::overview::convert::ConvertOptions::default().with_levels(
         crate::overview::convert::LevelPlan::ZoomRange {
@@ -11867,7 +12131,7 @@ fn a_chunk_collected_off_the_pool_is_counted() {
         wave: &[],
         batch: &batch,
         attrs: &attrs,
-        row_gaps: &[(0, 0); 3],
+        boxes: &[GapBox::NONE; 3],
         locator: &locator,
         first_read: 0,
     };
@@ -11907,8 +12171,8 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                     geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
                     props: SharedProps::new(Vec::new()),
                     id: None,
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 })
                 .collect();
             store.flush_bucket(0, 0).unwrap();
@@ -11941,8 +12205,8 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
             .into(),
             props: SharedProps::new(Vec::new()),
             id: None,
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         })
         .collect();
     assert!(encode_in_parallel(&members));

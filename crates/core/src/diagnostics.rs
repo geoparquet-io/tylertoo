@@ -608,8 +608,8 @@ impl fmt::Display for Diagnostic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SourceLoss {
-    /// Row index: selected input stream before assignment, or original overview file at export.
-    /// Convert reports restore this to the original input row index.
+    /// Row index in the convert's input. At export, the row in the overview
+    /// file when the file does not record its input rows.
     pub id: u64,
     /// Caller-provided MVT ID at export. It may repeat; `id` remains unique.
     #[serde(default)]

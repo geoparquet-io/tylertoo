@@ -409,7 +409,7 @@ pub(super) fn merge_to_fit(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
-    // The merge walks the file's spatial order; `--feature-order` sorted the
+    // The merge walks the input's spatial order; `--feature-order` sorted the
     // tile by a column instead.
     let mut ordered: Vec<&Member> = members.iter().collect();
     if !matches!(opts.feature_order, FeatureOrder::Input) {
@@ -474,7 +474,7 @@ pub(super) fn merge_to_fit(
         let cached = quantized.get_or_insert_with(|| {
             crate::tile_trace::stage(Stage::Quantize, || {
                 crate::mvt::QuantizedPolygons::new(
-                    ordered.iter().map(|m| (&*m.geom, u64::from(m.band))),
+                    ordered.iter().map(|m| (&*m.geom, u64::from(m.layer))),
                     tb,
                     opts.extent,
                 )
@@ -491,7 +491,9 @@ pub(super) fn merge_to_fit(
             })
         })
     };
-    let mut gaps: Option<Vec<u64>> = None;
+    // Most tiles fit at once, with nothing to merge and no gap to read.
+    let gaps = std::cell::LazyCell::new(|| coalesce_valve::tile_gaps(&ordered));
+    let mut mergeable: Option<Vec<u64>> = None;
     // #768: `--valve-scope smooth` starts the ladder at the tile's floor.
     let mut mingap = opts.floor.merge;
     let mut keep_fraction = 1.0_f64;
@@ -502,7 +504,7 @@ pub(super) fn merge_to_fit(
         passes += 1;
         let traced = trace_pass("merge", passes, mingap);
         let merged = crate::tile_trace::stage(Stage::Coalesce, || {
-            coalesce_valve::coalesce_members(&ordered, mingap)
+            coalesce_valve::coalesce_members(&ordered, if mingap > 0 { &gaps } else { &[] }, mingap)
         });
         let absorbed: usize = merged.iter().map(|m| m.absorbed).sum();
         let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
@@ -534,7 +536,7 @@ pub(super) fn merge_to_fit(
             }
             return fitted;
         }
-        let g = gaps.get_or_insert_with(|| coalesce_valve::mergeable_gaps(&ordered));
+        let g = mergeable.get_or_insert_with(|| coalesce_valve::mergeable_gaps(&ordered, &gaps));
         if passes == 1 && mingap > 0 {
             // #768: a tile that started from a floor already keeps only the
             // gaps at or above it; the ladder goes on from that share, or it
@@ -874,16 +876,17 @@ mod diagnostic_row_alignment {
             Geometry::Point(geo::Point::new(0., 0.)),
         ]
         .into_iter()
+        .zip(GapBox::stepping(std::iter::repeat(1)))
         .enumerate()
-        .map(|(row, geom)| Member {
+        .map(|(row, (geom, bbox))| Member {
             key: 0,
             seq: row as u64,
             rank: point_rank(row as u64),
             geom: geom.into(),
             props: SharedProps::new(vec![]),
             id: Some(100 + row as u64),
-            gap: if row == 0 { GAP_NONE } else { 1 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
         let mut opts = ExportOptions {
@@ -895,7 +898,8 @@ mod diagnostic_row_alignment {
         let cache = test_gzip_cache();
         let tb = tile_box(TileCoord::new(0, 0, 0));
         let ordered: Vec<_> = members.iter().collect();
-        let merged = coalesce_valve::coalesce_members(&ordered, 2);
+        let gaps = coalesce_valve::tile_gaps(&ordered);
+        let merged = coalesce_valve::coalesce_members(&ordered, &gaps, 17);
         // Exactly enough room for the merged lines and one unmerged point.
         let singles_limit = build_mvt(
             &cache,
@@ -1005,16 +1009,17 @@ mod diagnostic_row_alignment {
         ] {
             let members: Vec<_> = geoms
                 .into_iter()
+                .zip(GapBox::stepping(std::iter::repeat(1)))
                 .enumerate()
-                .map(|(row, geom)| Member {
+                .map(|(row, (geom, bbox))| Member {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
                     geom: geom.into(),
                     props: SharedProps::new(vec![]),
                     id: Some(100 + row as u64),
-                    gap: if row == 0 { GAP_NONE } else { 1 },
-                    band: 0,
+                    bbox,
+                    layer: 0,
                 })
                 .collect();
             let opts = ExportOptions {
@@ -1103,8 +1108,8 @@ mod diagnostic_row_alignment {
                     geom: geom.into(),
                     id: Some(7),
                     props: SharedProps::new(vec![]),
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 }
             })
             .collect();
@@ -1161,8 +1166,8 @@ mod diagnostic_row_alignment {
             geom: triangle.into(),
             props: SharedProps::new(vec![]),
             id: Some(7),
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         }];
         let fills = coverage_fill::tests::test_fill_map([(
             0,

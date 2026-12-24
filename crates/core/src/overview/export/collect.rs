@@ -54,7 +54,6 @@ pub(super) fn process_wave(
 /// The positions and row-group context of a spatially pruned wave read.
 pub(super) struct WaveRows {
     pub(super) read: u64,
-    pub(super) gaps: RowGapCursor,
     pub(super) locator: crate::input_set::StreamRowLocator,
 }
 
@@ -96,9 +95,8 @@ pub(super) fn collect_wave(
 /// one, so the store spills unless told otherwise.
 ///
 /// Byte-identical to the per-wave reads: a member's clipped geometry does
-/// not depend on the key window it was clipped in, `seq` is the same global
-/// source row, the gap is measured within the row group, and
-/// `encode_members` sorts by `(key, seq)`.
+/// not depend on the key window it was clipped in, `seq` is the same input
+/// row, and `encode_members` sorts by `(key, seq)`.
 pub(super) fn fill_level_store(
     ctx: &LevelCtx<'_>,
     plan: &LevelPlan,
@@ -199,22 +197,16 @@ pub(super) fn collect_into(
 
     // PERF (#535, #817): the read runs on reader threads ahead of the clip
     // ([`read_band`]), so the pool never waits for a read-then-clip loop.
-    // Output is unchanged: the batches arrive in read order, so `seq` — the
-    // band-order counter the within-tile ordering derives from — advances
-    // exactly as it did serially.
-    // #745: the same row groups the read below selects, so the cursor knows
-    // where each one starts and which band it belongs to.
+    // Output is unchanged: the batches arrive in read order.
     let selected = ctx
         .reader
         .selected_row_groups_any(ctx.level_idx, Some(&bboxes))?;
     let mut rows = WaveRows {
         read: 0,
-        gaps: RowGapCursor::new(ctx.reader.row_group_bands(&selected))
-            .measuring(valve_merges(ctx.opts)),
         locator: ctx.reader.row_locator(&selected),
     };
-    // PERF (#817): a group's ordered finish (the gap walk, member routing
-    // and the sink appends) runs alongside the next group's decode and clip,
+    // PERF (#817): a group's ordered finish (member routing and the
+    // sink appends) runs alongside the next group's decode and clip,
     // so the pool is not idle while this thread walks the rows.
     let mut group = CollectGroup::sized(ctx.band.profile, &ctx.band.budget);
     let mut clipped: Option<ClippedGroup> = None;
@@ -320,7 +312,6 @@ pub(super) fn collect_into(
             "clip_ns": tr.clip_ns,
             "clip_core_ns": tr.clip_core_ns,
             "serial_ns": tr.serial_ns,
-            "finish_gaps_ns": tr.finish.gaps_ns,
             "finish_chunks_ns": tr.finish.chunks_ns,
             "finish_chunks_core_ns": tr.finish.chunks_core_ns,
             "finish_append_ns": tr.finish.append_ns,
@@ -359,12 +350,10 @@ struct CollectTrace {
     finish: FinishTrace,
 }
 
-/// #876: where a traced [`finish_group`]'s wall went: the ordered gap
-/// walk, the parallel member chunks (wall, and their bodies' core time),
+/// #876: where a traced [`finish_group`]'s wall went: the parallel member chunks (wall, and their bodies' core time),
 /// and the ordered appends to the sink.
 #[derive(Default)]
 pub(super) struct FinishTrace {
-    gaps_ns: u64,
     chunks_ns: u64,
     chunks_core_ns: u64,
     append_ns: u64,
@@ -1019,9 +1008,9 @@ pub(super) type TileMembers = Vec<(u64, MemberGeom)>;
 pub(super) struct ClippedGroup {
     pub(super) batches: Vec<RecordBatch>,
     pub(super) geom_idxs: Vec<usize>,
-    /// The decoded geometries' projected bboxes, kept for the in-order gap
-    /// walk; the geometries themselves went to their members.
-    pub(super) boxes: Vec<Vec<Option<TileBounds>>>,
+    /// The decoded geometries' boxes; the geometries themselves went to
+    /// their members.
+    pub(super) boxes: Vec<Vec<GapBox>>,
     /// Per batch, per row: the row's `(key, clipped geometry)` members.
     pub(super) row_members: Vec<Vec<TileMembers>>,
 }
@@ -1058,10 +1047,9 @@ pub(super) fn clip_group(
         .transpose()?;
     // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
     // range. #535: `clip` is timed per geometry inside the closure.
-    let measure = valve_merges(ctx.opts);
     let boxes = geoms
         .par_iter()
-        .map(|geoms| site.body(|| RowGapCursor::boxes(measure, geoms)))
+        .map(|geoms| site.body(|| GapBox::rows(ctx.opts, geoms)))
         .collect();
     let row_members = geoms
         .into_par_iter()
@@ -1101,8 +1089,7 @@ pub(super) fn clip_group(
     })
 }
 
-/// The ordered half of a group's collect ([`clip_group`] is the other): walk the group's rows for
-/// their gaps, in read order, then materialize and route their members and
+/// The ordered half of a group's collect ([`clip_group`] is the other): materialize and route their members and
 /// append them to `sink` in row order. Returns what the group held; its
 /// members' bytes only under `auto`, the one profile that resizes by them.
 pub(super) fn finish_group(
@@ -1135,11 +1122,6 @@ pub(super) fn finish_group(
         work.collect_batches += batches.len() as u64;
         work.collect_groups += 1;
     }
-    let t = crate::tile_trace::mark();
-    let row_gaps: Vec<Vec<(u64, u16)>> = ExportTimers::time(&timers.decode, || {
-        boxes.iter().map(|b| rows.gaps.batch_boxes(b)).collect()
-    });
-    tr.gaps_ns += crate::tile_trace::since(t);
 
     // Property extraction and member routing, per chunk in the pool. #535:
     // `decode`, timed per chunk and around the merge below.
@@ -1155,15 +1137,15 @@ pub(super) fn finish_group(
     let chunk_inputs: Vec<ChunkInput<'_>> = batches
         .iter()
         .zip(&attrs)
-        .zip(&row_gaps)
-        .map(|((batch, attrs), row_gaps)| {
+        .zip(&boxes)
+        .map(|((batch, attrs), boxes)| {
             let input = ChunkInput {
                 #[cfg(test)]
                 work: ctx.work,
                 wave,
                 batch,
                 attrs,
-                row_gaps,
+                boxes,
                 locator: &rows.locator,
                 first_read,
             };
@@ -1289,15 +1271,14 @@ pub(super) struct ChunkInput<'a> {
     pub(super) wave: &'a [Partition],
     pub(super) batch: &'a RecordBatch,
     pub(super) attrs: &'a AttrColumns<'a>,
-    /// Every row's `(gap, band)`, from the wave's [`RowGapCursor`].
-    pub(super) row_gaps: &'a [(u64, u16)],
+    pub(super) boxes: &'a [GapBox],
     pub(super) locator: &'a crate::input_set::StreamRowLocator,
     /// The wave's read position at the batch's first row.
     pub(super) first_read: usize,
 }
 
 /// One chunk's members, bucketed per wave partition, and the
-/// `(source row, feature id)` of each of its rows that carries a
+/// `(input row, feature id)` of each of its rows that carries a
 /// `--feature-id`, in row order.
 pub(super) struct ChunkMembers {
     pub(super) buckets: Vec<Vec<Member>>,
@@ -1334,23 +1315,22 @@ pub(super) fn collect_member_chunk(
         )?;
         let id = attrs.id(i)?;
         if let Some(id) = id {
-            out.losses.push((source_row, id));
+            out.losses.push((attrs.input_row(i, source_row), id));
         }
         if items.is_empty() {
             continue;
         }
         let props = attrs.props(i);
-        let (gap, band) = input.row_gaps[row];
         for (key, geom) in std::mem::take(items) {
             out.buckets[route_partition(input.wave, key)?].push(Member {
                 key,
-                seq: source_row,
+                seq: attrs.input_row(i, source_row),
                 rank: attrs.rank(i, source_row),
                 geom,
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: input.boxes[row],
+                layer: 0,
             });
         }
     }
@@ -2256,7 +2236,8 @@ mod tests {
             (tb.lat_max - tb.lat_min) / 40.0,
         );
         let members: Vec<Member> = (0..400u64)
-            .map(|i| {
+            .zip(GapBox::stepping(std::iter::repeat(1)))
+            .map(|(i, bbox)| {
                 let (c, r) = ((i % 20) as f64, (i / 20) as f64);
                 let (x, y) = (tb.lng_min + 2.0 * c * dx, tb.lat_min + 2.0 * r * dy);
                 Member {
@@ -2273,8 +2254,8 @@ mod tests {
                     .into(),
                     props: SharedProps::new(vec![(Arc::from("n"), PropertyValue::UInt(i))]),
                     id: Some(i),
-                    gap: if i == 0 { GAP_NONE } else { 10 },
-                    band: 0,
+                    bbox,
+                    layer: 0,
                 }
             })
             .collect();
@@ -2510,8 +2491,8 @@ mod tests {
                 PropertyValue::String(name.to_string()),
             )]),
             id: Some(id),
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         };
         let members = [
             half(tb.lng_min, mid, "west", 7),
