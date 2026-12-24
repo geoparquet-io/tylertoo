@@ -4771,7 +4771,17 @@ fn create_levels_writer(
             emitted[0].zoom,
             emitted[emitted.len() - 1].zoom,
         ),
-        Layout::Working => row_group.rows,
+        Layout::Working => {
+            let policy = writer_opts.row_group_size_policy;
+            if policy != super::writer::RowGroupSizePolicy::default() {
+                log::info!(
+                    "--row-group-size-policy {} applies to a kept overview; this run's is \
+                     temporary",
+                    policy.as_str()
+                );
+            }
+            row_group.rows
+        }
     };
     let group_bytes = (largest as u64).saturating_mul(price).min(row_group.bytes);
     // Rows wait for their entry level's row group to fill.

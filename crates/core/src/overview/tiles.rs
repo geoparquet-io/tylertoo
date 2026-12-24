@@ -1367,6 +1367,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // caller's choice; a kept overview is a deliverable and keeps ZSTD.
     let mut convert_options = convert_options;
     let keep = options.keep_overview.is_some();
+    let strategy = super::stream::Pass2Strategy::of(&convert_options, keep, options.export.extent);
     if !keep {
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
@@ -1380,7 +1381,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         None,
         &convert_options,
-        Some((&overview_path, super::stream::Pass2Strategy::Pipelined)),
+        Some((&overview_path, strategy)),
     )
     .ok()
     .and_then(|footprint| footprint.warning(CLI_REMEDIES));
@@ -1392,7 +1393,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         &overview_path,
         &convert_options,
-        super::stream::Pass2Strategy::of(&convert_options, keep, options.export.extent),
+        strategy,
         &diagnostics,
         Some(output),
     ) {
@@ -2067,7 +2068,11 @@ pub(super) fn space_preflight(
         &convert,
         Some((
             &dir.join("overview.parquet"),
-            super::stream::Pass2Strategy::Pipelined,
+            super::stream::Pass2Strategy::of(
+                &convert,
+                options.keep_overview.is_some(),
+                options.export.extent,
+            ),
         )),
     )
     .ok()?;

@@ -4600,10 +4600,10 @@ pub(crate) fn convert_to_overviews_source_strategy(
 
 /// [`convert_to_overviews`] for a caller that exports the result to `archive`
 /// while the intermediate still exists (a pyramid band), so the disk preflight
-/// prices that archive.
+/// prices that archive, whose tiles have `extent` units.
 pub(crate) fn convert_to_overviews_for_archive(
     input: &Path,
-    output_path: &Path,
+    (output_path, extent): (&Path, u32),
     options: &ConvertOptions,
     archive: &Path,
 ) -> Result<ConvertReport, ConvertError> {
@@ -4612,7 +4612,7 @@ pub(crate) fn convert_to_overviews_for_archive(
         &ConvertSource::resolve_path(input)?,
         output_path,
         options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::Pass2Strategy::of(options, false, extent),
         &crate::diagnostics::Diagnostics::default(),
         Some(archive),
     )
