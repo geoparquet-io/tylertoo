@@ -521,15 +521,15 @@ pub(crate) fn check_columns(
     {
         return Ok(Ok(()));
     }
-    // By the names the caller used: the convert may rename the column.
-    let options = without_category_counts(options, convert);
-    let Some((overview, convert)) = predicted_overview(source, convert)? else {
+    let Some((overview, renamed)) = predicted_overview(source, convert)? else {
         return Ok(Ok(()));
     };
     let (schema, Some(geom_idx)) = (overview.schema(), overview.geometry_index()) else {
         return Ok(Ok(()));
     };
-    let clustering = clustering_provenance(&convert);
+    // The tiles restore a renamed column's name where it is free (#359).
+    let options = without_category_counts(options, &[convert, &renamed]);
+    let clustering = clustering_provenance(&renamed);
     let resolve = |suppressed: HashSet<String>| {
         let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
         names.geometry = overview.geometry_name().map(str::to_owned);
@@ -560,7 +560,7 @@ pub(crate) fn check_columns(
     // The export withholds the counter when no line merged (#379), which
     // frees its name for an input column that was moved aside from it.
     let counted = resolve(HashSet::new());
-    if counted.is_err() && convert.coalesce_lines {
+    if counted.is_err() && renamed.coalesce_lines {
         let withheld = HashSet::from([COALESCED_COUNT_COLUMN.to_string()]);
         return Ok(resolve(withheld).or(counted));
     }
@@ -599,7 +599,8 @@ pub(crate) fn check_category_order(
                 .to_string()
         })
         .collect();
-    if columns.contains(name) {
+    // An input column may be spelled `COL:value` too, if `COL` was renamed.
+    if columns.contains(name) || reader.schema().column_with_name(name).is_some() {
         return Ok(());
     }
     Err(ExportError::FeatureOrderColumn {
@@ -614,8 +615,8 @@ pub(crate) fn check_category_order(
 
 /// `options` without the `--cluster-categories` count columns it names:
 /// their labels are values of the data.
-fn without_category_counts(options: &ExportOptions, convert: &ConvertOptions) -> ExportOptions {
-    let count = |name: &str| writes_category_count(convert, name);
+fn without_category_counts(options: &ExportOptions, converts: &[&ConvertOptions]) -> ExportOptions {
+    let count = |name: &str| converts.iter().any(|c| writes_category_count(c, name));
     let mut options = options.clone();
     options.feature_id = options.feature_id.filter(|name| !count(name));
     options.string_properties.retain(|name| !count(name));

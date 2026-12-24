@@ -2905,8 +2905,14 @@ mod tests {
             let geoms = [0.5, 10.0, -30.0].map(|x| Some(Geometry::Point(Point::new(x, 0.5))));
             let kinds = arrow_array::StringArray::from(vec!["a", "b", "a"]);
             let kind = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
-            let extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
+            let mut extra: Vec<(_, std::sync::Arc<dyn arrow_array::Array>)> =
                 vec![(kind, std::sync::Arc::new(kinds))];
+            if column == "level" {
+                // Taken for a label's count only once the column is renamed.
+                let own =
+                    arrow_schema::Field::new("level:own", extra[0].0.data_type().clone(), false);
+                extra.push((own, extra[0].1.clone()));
+            }
             crate::overview::testutil::write_input_columns(&input, &geoms, false, extra);
             let output = dir.path().join("out.pmtiles");
             let mut options = zoomed_options(0, 2);
@@ -2917,6 +2923,7 @@ mod tests {
             let result = convert_to_pmtiles(&TilesInput::Path(input), &output, &options);
             (result, output.exists())
         };
+        run("level", "own", None).0.unwrap();
         // The convert renames the last two, and the tiles restore them.
         for column in ["kind", "level", "levels"] {
             run(column, "b", None).0.unwrap();
