@@ -666,10 +666,12 @@ mod tests {
             prop_assert_eq!(grid.span(&bytes), Ok(span));
         }
 
-        /// A centre is inside its own cell, up to just under half a cell away.
+        /// A centre is inside its own cell, up to just under half a cell away:
+        /// a world out, the finest cells are 16 steps of an `f64` wide, so an
+        /// offset over 7.5 of them rounds to the edge.
         #[test]
         fn a_snapped_position_stays_in_its_cell(
-            grid in grid(), c in position(), dx in -0.49..0.49f64, dy in -0.49..0.49f64,
+            grid in grid(), c in position(), dx in -0.46..0.46f64, dy in -0.46..0.46f64,
         ) {
             let s = grid.snap(c);
             prop_assert_eq!(grid.cell(s), grid.cell(c));
