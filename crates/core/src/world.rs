@@ -17,6 +17,7 @@
 //! DIVERGENCE FROM TIPPECANOE: tippecanoe rounds to its 2^32 world, then
 //! rounds again to tile units (`projection.cpp`, `lonlat2tile`). Rounding
 //! twice moves a vertex that lies near a half tile unit by one unit.
+//! TODO(docs): record it in `context/ARCHITECTURE.md`.
 //!
 //! **Pack.** A kind byte, then counts as varints and coordinates as zigzag
 //! varints of each cell index less the one before it, across parts and rings.
@@ -116,7 +117,8 @@ impl Grid {
     /// edge. `zoom` is the last zoom *planned*, whatever part of the pyramid
     /// this run writes, so that a shard snaps as the whole build does.
     pub fn for_tiles(zoom: u8, extent: u32) -> Self {
-        let unit = u32::from(zoom) + extent.max(1).next_power_of_two().ilog2() + 1;
+        let units = u64::from(extent.max(1)).next_power_of_two();
+        let unit = u32::from(zoom) + units.ilog2() + 1;
         let max = u32::from(MAX_EXPONENT);
         Self {
             exponent: unit.clamp(u32::from(MIN_EXPONENT), max) as u8,
@@ -147,12 +149,17 @@ impl Grid {
         1 << (self.exponent - 1)
     }
 
-    /// The cell holding a position. Total: a position past [`CELL_LIMIT`]
-    /// goes to the limit, a NaN to the world's centre.
+    /// The cell holding a position. The world's east and south edges belong
+    /// to its last cells, so a feature that ends on the date line does not
+    /// cross it. Total: a position past [`CELL_LIMIT`] goes to the limit, a
+    /// NaN to the world's centre.
     #[inline]
     pub fn cell(self, c: Coord<f64>) -> (i64, i64) {
         let limit = CELL_LIMIT as f64;
-        let index = |v: f64| (v * self.scale()).floor().clamp(-limit, limit) as i64 + self.half();
+        let index = |v: f64| {
+            let edge = i64::from(v == HALF_WORLD);
+            (v * self.scale()).floor().clamp(-limit, limit) as i64 + self.half() - edge
+        };
         (index(c.x), index(-c.y))
     }
 
@@ -581,7 +588,7 @@ mod tests {
             (30, 4096, 43),
             (19, 8192, 33),
             (19, 5000, 33),
-            (30, u32::MAX >> 1, 48),
+            (30, u32::MAX, 48),
             (0, 0, 32),
         ] {
             let grid = Grid::for_tiles(zoom, extent);
@@ -592,14 +599,18 @@ mod tests {
         assert_eq!(Grid::from_exponent(49), None);
     }
 
-    /// Index 0 is the north-west corner, `2^exponent` the far edge, and the
-    /// far edge and what lies past it keep their own cells.
+    /// Index 0 is the north-west corner; the far edge is in the last cell,
+    /// and what lies past it keeps its own.
     #[test]
     fn cells_count_from_the_north_west_corner() {
         let grid = Grid::for_tiles(14, 4096);
         let n = 1i64 << 32;
         assert_eq!(grid.cell(from_lnglat(-180.0, 0.0)), (0, n / 2));
-        assert_eq!(grid.cell(from_lnglat(180.0, 0.0)), (n, n / 2));
+        assert_eq!(grid.cell(from_lnglat(180.0, 0.0)), (n - 1, n / 2));
+        assert_eq!(
+            grid.cell(coord! { x: HALF_WORLD + 0.1, y: -HALF_WORLD }),
+            (n, n - 1)
+        );
         assert_eq!(grid.cell(from_lnglat(360.0, 0.0)).0, n + n / 2);
         let north = grid.cell(from_lnglat(0.0, 90.0)).1;
         let south = grid.cell(from_lnglat(0.0, -90.0)).1;
