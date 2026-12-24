@@ -2498,10 +2498,11 @@ pub(super) fn build_fill_map(
         |tx: &super::Sender<super::RecordBatch>| -> Result<(), super::ExportError> {
             // Only the geometry is needed: project the read to it, over the
             // level's whole render set (its prefix in partitioning mode).
-            let root = reader.resolved_schema().geometry_index();
+            let root = reader.geometry_index();
             super::read_overview(
                 level.band,
-                reader.selected_row_groups(level_idx, None)?,
+                level_idx,
+                &reader.row_groups(level_idx, None)?,
                 root.as_ref().map(std::slice::from_ref),
                 super::ReadPass::Build,
                 super::BAND_READ_AHEAD_BATCHES,

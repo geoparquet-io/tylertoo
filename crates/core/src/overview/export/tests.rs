@@ -121,12 +121,14 @@ fn write_mode_batches(
     max_row_group_size: usize,
     batches: impl ExactSizeIterator<Item = RecordBatch>,
 ) -> OverviewsMeta {
+    let mut batches = batches.peekable();
+    let schema = batches.peek().unwrap().schema();
     let specs = (0..batches.len())
         .map(|k| LevelSpec::new(gsd((2 + 2 * k) as u8), Some((2 + 2 * k) as u8)))
         .collect();
     let mut opts = OverviewWriterOptions::new(mode, specs);
     opts.max_row_group_size = max_row_group_size;
-    let mut writer = OverviewWriter::create(path, &Arc::new(source_schema()), opts).unwrap();
+    let mut writer = OverviewWriter::create(path, &schema, opts).unwrap();
     for (k, batch) in batches.enumerate() {
         assert_eq!(
             writer
@@ -2277,15 +2279,18 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
     let between = Geometry::Point(Point::new(140.0, -42.0));
     let rows = vec![chatham, mainland, between];
     let input = tempfile::NamedTempFile::new().unwrap();
-    write_mode_fixture(
+    // Pruned rows are known by the input row that convert stored.
+    let level = batch(&Arc::new(source_schema()), &[0, 1, 2], &rows);
+    let mut fields = level.schema().fields().to_vec();
+    fields.push(super::super::source::input_row_field());
+    let mut columns = level.columns().to_vec();
+    columns.push(Arc::new(arrow_array::UInt64Array::from(vec![0, 1, 2])));
+    let level = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    write_mode_batches(
         input.path(),
-        &[
-            (vec![0, 1, 2], rows.clone()),
-            (vec![0, 1, 2], rows.clone()),
-            (vec![0, 1, 2], rows),
-        ],
         Mode::Duplicating,
         1,
+        vec![level; 3].into_iter(),
     );
     // The fixture's levels are z2, z4 and z6.
     let (level, zoom) = (2, 6);
@@ -3591,9 +3596,9 @@ fn covering_corpus(scale: f64) -> Vec<Vec<Option<Geometry<f64>>>> {
 }
 
 /// An `auto` band read of `source` with no memory limit.
-pub(super) fn test_band(source: &ConvertSource) -> BandRead<'_> {
+pub(super) fn test_band(file: &OverviewFile) -> BandRead<'_> {
     BandRead {
-        source,
+        file,
         budget: MemoryBudget::with_available(None),
         profile: MemoryProfile::Auto,
     }
@@ -3616,15 +3621,14 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
         })
         .collect();
     write_fixture(input.path(), &[((0..40_000).collect(), points)]);
-    let reader = OverviewReader::open(input.path()).unwrap();
-    let source = reader.source();
+    let reader = OverviewFile::open(input.path()).unwrap();
     let scan = |profile| {
         let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get);
         let scans = scan_all_levels(
             &reader,
             BandRead {
                 profile,
-                ..test_band(source)
+                ..test_band(&reader)
             },
             plane(),
             &ExportOptions::default(),
@@ -3728,15 +3732,14 @@ fn floors_of_file(
     valve_predict::ValveFloors,
     Vec<crate::diagnostics::Diagnostic>,
 ) {
-    let reader = OverviewReader::open(path).unwrap();
+    let reader = OverviewFile::open(path).unwrap();
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels()).unwrap();
     let opts = ExportOptions {
         tile_size_limit: Some(20_000),
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let cols =
-        resolve_export_columns((&reader, test_band(reader.source())), &opts, &zooms).unwrap();
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let (scans, floors) = scan_with_floors(
         &reader,
@@ -4081,8 +4084,8 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
 
 /// Both sources' scans of one file, for every level: (covering, geometry).
 fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelScan>) {
-    let reader = OverviewReader::open(path).unwrap();
-    let source = ScanBboxSource::for_reader(&reader);
+    let reader = OverviewFile::open(path).unwrap();
+    let source = reader.bbox_source();
     assert!(
         matches!(source, ScanBboxSource::Covering { .. }),
         "the overview writer's f64 covering must be the scan's source: {source:?}"
@@ -4091,7 +4094,7 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     let opts = ExportOptions::default();
     let plane = FilePlane::new(crs, 14, &opts);
     let covering = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
+        (&reader, test_band(&reader)),
         plane,
         &opts,
         &timers,
@@ -4102,7 +4105,7 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     )
     .unwrap();
     let geometry = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
+        (&reader, test_band(&reader)),
         plane,
         &opts,
         &timers,
@@ -4116,7 +4119,7 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     // #768: with the predictor the scan takes its tile counts from it.
     let mut predict = valve_predict::Scan::new(reader.num_levels());
     let predicted = scan_all_levels_from(
-        (&reader, test_band(reader.source())),
+        (&reader, test_band(&reader)),
         plane,
         &opts,
         &timers,
@@ -4197,10 +4200,10 @@ fn empty_geometry_covering_row_falls_back_to_the_geometry() {
         covering, None,
         "an empty geometry's covering row must abandon the pass"
     );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let scans = scan_all_levels(
         &reader,
-        test_band(reader.source()),
+        test_band(&reader),
         plane(),
         &ExportOptions::default(),
         &ExportTimers::default(),
@@ -5264,7 +5267,7 @@ fn partitioning_prefix_semantics_via_reader() {
     );
     w.finish().unwrap();
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let l0 = read_level_features(&reader, 0).unwrap();
     let l1 = read_level_features(&reader, 1).unwrap();
     // Level 0 band = {feature 0}. Level 1 = prefix {0,1}.
@@ -5349,7 +5352,7 @@ fn fanout_scan_matches_per_level_prefix_scan_partitioning() {
         ],
     );
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     assert!(matches!(reader.mode(), Mode::Partitioning));
     let num_levels = reader.num_levels();
     assert_eq!(num_levels, 3);
@@ -5357,7 +5360,7 @@ fn fanout_scan_matches_per_level_prefix_scan_partitioning() {
     let opts = ExportOptions::default();
     let scans = scan_all_levels(
         &reader,
-        test_band(reader.source()),
+        test_band(&reader),
         plane(),
         &opts,
         &ExportTimers::default(),
@@ -5981,7 +5984,7 @@ fn temporal_properties_reach_a_decoded_tile() {
     );
     writer.finish().unwrap();
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     assert_eq!(tiles.len(), 1);
@@ -6222,7 +6225,7 @@ fn overture_shaped_nested_columns_export_as_json_strings() {
     assert_eq!(names, vec!["id", "names", "sources"]);
 
     // The tile values themselves: one JSON string per non-null row.
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     let strings: Vec<String> = tiles
@@ -6674,7 +6677,7 @@ fn export_feature_counts_and_level_absent_from_props() {
         ],
     );
 
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let feats = read_level_features(&reader, 0).unwrap();
     assert_eq!(feats.len(), 2);
 
@@ -6719,7 +6722,7 @@ fn clipped_features_within_tile_plus_buffer() {
         tmp.path(),
         &[(vec![0], vec![line.clone()]), (vec![0], vec![line.clone()])],
     );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let feats = read_level_features(&reader, 1).unwrap();
 
     let opts = ExportOptions::default();
@@ -8070,6 +8073,112 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
     }
 }
 
+/// A feature-once file's geometry near a tile corner at z13: its kind, the
+/// corner (the world's own, or one inside it), and per part its vertices, in
+/// half buffers from the corner.
+type PackedShape = (u8, bool, Vec<Vec<(i64, i64)>>);
+
+/// The members of `shape` at z13 from its bytes, and from the geometry
+/// unpacked, clipped and packed again.
+fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, finest: bool) {
+    let plane = FilePlane {
+        crs: None,
+        grid: Grid::for_tiles(14, 4096),
+    };
+    // A z13 tile is 2^19 cells wide; its 5 px buffer, 10240.
+    let corner = if *edge { 0 } else { 4099 << 19 };
+    let ring = |part: &[(i64, i64)]| -> LineString<f64> {
+        let cell = |d: i64| corner + d * 5120;
+        part.iter()
+            .map(|&(x, y)| plane.grid.centre((cell(x), cell(y))))
+            .collect()
+    };
+    let polygon = |part: &Vec<_>| geo::Polygon::new(ring(part), vec![]);
+    let geom: Geometry<f64> = match kind {
+        0 => Point(ring(&parts[0]).0[0]).into(),
+        1 => ring(&parts[0]).into(),
+        2 => geo::MultiLineString(parts.iter().map(|p| ring(p)).collect()).into(),
+        3 => polygon(&parts[0]).into(),
+        4 => geo::MultiPolygon(parts.iter().map(polygon).collect()).into(),
+        5 => geo::MultiPoint(ring(&parts[0]).points().collect()).into(),
+        _ => Geometry::GeometryCollection(geo::GeometryCollection(vec![
+            ring(&parts[0]).into(),
+            polygon(&parts[0]).into(),
+        ])),
+    };
+    let mut bytes = Vec::new();
+    plane.grid.pack(&mut bytes, &geom);
+    let opts = ExportOptions {
+        max_zoom_simplify_factor: factor,
+        ..Default::default()
+    };
+    let finest = finest.then_some((13, None));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let mut placed = plane.grid.unpack(&bytes).unwrap();
+    plane.place_geometry(&mut placed);
+    let shown = |members: TileMembers| -> BTreeMap<u64, String> {
+        let shown = |g: MemberGeom| match g {
+            MemberGeom::Point(p) => format!("{p:?}"),
+            MemberGeom::Packed(_, bytes) => format!("{bytes:?}"),
+        };
+        members.into_iter().map(|(k, g)| (k, shown(g))).collect()
+    };
+    let check = |window| {
+        let want = shared_tile_members(
+            (&placed, &mut None),
+            finest,
+            13,
+            (plane.grid, &opts),
+            window,
+            &diagnostics,
+        );
+        let (gap, got) =
+            file::packed_tile_members(&bytes, finest, 13, (plane, &opts), window, &diagnostics)
+                .unwrap();
+        assert_eq!(gap, GapBox::of(&placed));
+        let want = shown(want);
+        assert_eq!(shown(got), want);
+        want
+    };
+    for key in check((0, u64::MAX)).into_keys() {
+        check((key, key));
+    }
+}
+
+/// The smallest cases of [`a_packed_shape_passes_as_its_clip_would`]: whole
+/// in four tiles, a repeated vertex, a ring closed twice, cut, simplified at
+/// the finest zoom, and copied past the date line.
+#[test]
+fn packed_shapes_by_a_tile_corner_pass_as_their_clips_would() {
+    let whole = vec![(-1, -1), (1, -1), (1, 1)];
+    let repeat = vec![(-1, -1), (1, -1), (1, -1), (1, 1), (0, 1)];
+    let closed = vec![(-1, -1), (1, -1), (1, 1), (0, 1), (-1, -1), (-1, -1)];
+    let cut = vec![(-1, -1), (9, -1), (9, 9)];
+    let straight = vec![(-1, -1), (0, 0), (1, 1)];
+    for part in [whole, repeat, closed, cut, straight] {
+        for (kind, edge) in (0..7).flat_map(|k| [(k, false), (k, true)]) {
+            for (factor, finest) in [(None, false), (None, true), (Some(1.0), true)] {
+                assert_passing_free(&(kind, edge, vec![part.clone()]), factor, finest);
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// A member is the file's bytes only where the clip would have left them.
+    #[test]
+    fn a_packed_shape_passes_as_its_clip_would(
+        kind in 0u8..7,
+        edge in proptest::bool::weighted(0.2),
+        parts in proptest::strategy::Strategy::prop_flat_map(1i64..6, |r| proptest::collection::vec(
+            proptest::collection::vec((-r..=r, -r..=r), 2..7), 1..3)),
+        factor in proptest::option::of(proptest::sample::select(vec![0.0, 0.25, 10.0])),
+        finest in proptest::bool::ANY,
+    ) {
+        assert_passing_free(&(kind, edge, parts), factor, finest);
+    }
+}
+
 /// The smallest cases of [`packed_and_spilled_members_encode_the_same_tiles`]:
 /// each kind across the border of two tiles, its cuts off the grid.
 #[test]
@@ -8677,7 +8786,7 @@ fn oversized_valve_fires_with_tiny_limit() {
         tmp.path(),
         &[(ids.clone(), geoms.clone()), (ids.clone(), geoms.clone())],
     );
-    let reader = OverviewReader::open(tmp.path()).unwrap();
+    let reader = OverviewFile::open(tmp.path()).unwrap();
     let feats = read_level_features(&reader, 1).unwrap();
 
     // No limit (both caps off explicitly, since both are on by default):
@@ -9656,13 +9765,13 @@ fn fill_partitioning_fixture(
 /// Fill the single-read member store from the overview at `path` under
 /// `profile`, every level one wave.
 fn fill_store(path: &Path, profile: MemoryProfile) -> MemberStore {
-    let reader = OverviewReader::open(path).unwrap();
+    let reader = OverviewFile::open(path).unwrap();
     let meta = reader.meta().clone();
     let opts = ExportOptions::default();
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let scans = scan_all_levels(
         &reader,
-        test_band(reader.source()),
+        test_band(&reader),
         plane(),
         &opts,
         &ExportTimers::default(),
@@ -9686,7 +9795,7 @@ fn fill_store(path: &Path, profile: MemoryProfile) -> MemberStore {
         &FanoutCtx {
             band: BandRead {
                 profile,
-                ..test_band(reader.source())
+                ..test_band(&reader)
             },
             plane: plane(),
             plans: &plans,
@@ -10546,7 +10655,7 @@ fn coalesced_count_is_not_exported_when_it_is_1_everywhere() {
     assert_eq!(names, vec!["id"], "coalesced_count leaked into the tiles");
 
     // ... and the layer must not advertise it either.
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let fields = field_metadata(
         reader.schema(),
@@ -10599,7 +10708,7 @@ fn coalesced_count_explicit_include_overrides_suppression() {
     assert_eq!(names, vec!["coalesced_count"]);
 
     // ... and the layer advertises it.
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let geom_idx = reader.resolved_schema().geometry_index().unwrap();
     let published = PublishedNames::from_reader(&reader)
         .with_selection(
@@ -10733,7 +10842,7 @@ fn suppressed_counter_frees_its_name_for_a_renamed_source_column() {
         Some("coalesced_count_"),
     );
 
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let schema = reader.schema();
     let names: Vec<String> = property_columns(schema, geometry_index(schema).unwrap(), &published)
@@ -10774,7 +10883,7 @@ fn point_count_is_exported_even_when_it_is_1_everywhere() {
     let names = exported_property_names(tin.path());
     assert_eq!(names, vec!["id", "point_count"], "point_count must stay");
 
-    let reader = OverviewReader::open(tin.path()).unwrap();
+    let reader = OverviewFile::open(tin.path()).unwrap();
     let published = PublishedNames::from_reader(&reader);
     let fields = field_metadata(
         reader.schema(),
@@ -12222,15 +12331,13 @@ fn a_chunk_collected_off_the_pool_is_counted() {
     let published = PublishedNames::identity();
     let attrs = AttrColumns::new(&schema, 1, &published, None);
     let work = Mutex::new(ExportWorkTally::default());
-    let locator = crate::input_set::StreamRowLocator::new(&[vec![3]], None);
     let input = ChunkInput {
         work: &work,
         wave: &[],
         batch: &batch,
         attrs: &attrs,
         boxes: &[GapBox::NONE; 3],
-        locator: &locator,
-        first_read: 0,
+        place: 0,
     };
     let mut items: Vec<TileMembers> = (0..3).map(|_| Vec::new()).collect();
     assert!(rayon::current_thread_index().is_none());

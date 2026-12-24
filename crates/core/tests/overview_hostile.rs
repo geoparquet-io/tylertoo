@@ -1256,6 +1256,31 @@ fn a_source_input_row_column_is_published_and_the_converts_is_marked() {
     );
 }
 
+/// The names the feature-once format takes (#840) are renamed and published
+/// like `level`, though a per-level file has no such column of its own.
+#[test]
+fn a_source_column_named_like_a_feature_once_one_is_published() {
+    for name in ["extent", "Levels", "levels_coalesced_count"] {
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        let tov = tempfile::NamedTempFile::new().unwrap();
+        write_input(tin.path(), &spread_points(6), true, Some(name));
+        convert_to_overviews(tin.path(), tov.path(), &opts()).unwrap();
+        let report = validate_file(tov.path()).unwrap();
+        assert!(report.is_valid(), "{name}: {report:?}");
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        export_pmtiles(tov.path(), tout.path(), &ExportOptions::default()).unwrap();
+        let fields = archive_layer_fields(tout.path());
+        assert!(
+            fields.contains(&name.to_string()),
+            "{name} publishes under its own name: {fields:?}"
+        );
+        assert!(
+            fields.iter().filter(|f| f.contains(name)).count() == 1,
+            "{name}: {fields:?}"
+        );
+    }
+}
+
 /// The `vector_layers[].fields` keys of a PMTiles archive's JSON metadata.
 fn archive_layer_fields(path: &Path) -> Vec<String> {
     use std::io::Read;

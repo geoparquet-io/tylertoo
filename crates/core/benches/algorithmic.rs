@@ -23,7 +23,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use geo::{Coord, Geometry, LineString, Polygon};
+use geo::{Coord, Geometry, LineString, MapCoords, Polygon};
 use tylertoo_core::internal::diagnostics::Diagnostics;
 use tylertoo_core::internal::overview::assign::AssignConfig;
 use tylertoo_core::internal::overview::coalesce::{
@@ -146,7 +146,12 @@ fn bench_identity(c: &mut Criterion) {
         fixtures::missing("algorithmic/identity", &path.display().to_string());
         return;
     }
-    let geoms = real_geometries(path);
+    let geoms: Vec<_> = real_geometries(path)
+        .iter()
+        .map(|g| {
+            g.map_coords(|c| tylertoo_core::internal::world::lnglat_to_metres(c.x, c.y).into())
+        })
+        .collect();
     let steps: Vec<_> = (3..=14)
         .rev()
         .map(|z| {

@@ -107,7 +107,9 @@ pub(crate) fn is_input_row_column(field: &arrow_schema::Field) -> bool {
 /// never publishes: `level` (case-insensitively, as the collision renames
 /// match it) or the convert's `input_row` ([`is_input_row_column`]).
 pub(crate) fn is_unpublished_column(field: &arrow_schema::Field) -> bool {
-    field.name().eq_ignore_ascii_case(LEVEL_COLUMN) || is_input_row_column(field)
+    field.name().eq_ignore_ascii_case(LEVEL_COLUMN)
+        || is_input_row_column(field)
+        || super::levels::is_own_column(field)
 }
 
 /// Default ZSTD compression level (spec §4.5 recommends ZSTD).
@@ -346,6 +348,9 @@ pub enum WriterError {
          (matched case-insensitively; rename the source column first)"
     )]
     LevelColumnExists,
+    /// The levels, columns or rows given cannot make a feature-once overview.
+    #[error("{0}")]
+    Overview(String),
     /// The source schema has no geometry column (no geoarrow-extension field).
     #[error("source schema has no geometry column")]
     NoGeometryColumn,
@@ -531,7 +536,7 @@ type EncodeResult = Result<Vec<ArrowColumnChunk>, ParquetError>;
 /// geometry types), to be folded on the writer thread in submission order.
 /// The error is stringly-typed because `GeoArrowError` is produced inside the
 /// Rayon task.
-type WkbEncodeResult = Result<(RecordBatch, GeoParquetMetadata), String>;
+pub(super) type WkbEncodeResult = Result<(RecordBatch, GeoParquetMetadata), String>;
 
 /// Mutable per-level row-group assembly state threaded through the batch
 /// loop: the target rows per row group, the encode concurrency, the rows
@@ -650,6 +655,7 @@ impl<W: Write + Send> OverviewWriter<W> {
         let target_schema = encoder.target_schema();
 
         let io_options = tylertoo_io::OverviewWriteOptions {
+            blob_leaves: Vec::new(),
             compression: match options.codec {
                 OverviewCodec::Zstd => tylertoo_io::OverviewCompression::Zstd(options.zstd_level),
                 OverviewCodec::Lz4 => tylertoo_io::OverviewCompression::Lz4,
@@ -1311,7 +1317,7 @@ const WKB_TASK: &str = "parallel WKB encode task";
 /// `drain_encoded`/`drain_wkb_encoded`) rather than adding a new public enum
 /// variant, keeping this a private, defense-in-depth detail with no public
 /// API footprint.
-fn poisoned_writer_error() -> WriterError {
+pub(super) fn poisoned_writer_error() -> WriterError {
     WriterError::Parquet(ParquetError::General(
         "writer is poisoned by a previous encode-task failure; \
          no further writes are accepted"
@@ -1371,7 +1377,7 @@ pub(super) fn recv_in_pool<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
 /// shares nothing mutable with the writer thread — its only channel back is
 /// the result `Sender`, which carries this error. Any partially-built state is
 /// dropped with the task; nothing observes it afterwards.
-fn catch_encode_panic<T>(task: &str, body: impl FnOnce() -> T) -> Result<T, String> {
+pub(super) fn catch_encode_panic<T>(task: &str, body: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(AssertUnwindSafe(body)).map_err(|payload| {
         let detail = if let Some(msg) = payload.downcast_ref::<&'static str>() {
             (*msg).to_string()
@@ -1396,7 +1402,7 @@ fn catch_encode_panic<T>(task: &str, body: impl FnOnce() -> T) -> Result<T, Stri
 /// batch-by-batch, resetting the writer iterator per batch, matches how
 /// `ArrowRowGroupWriter` feeds the same writers internally, so the produced
 /// column chunks — and their row order — are identical to a serial encode.
-fn encode_row_group(
+pub(super) fn encode_row_group(
     mut writers: Vec<ArrowColumnWriter>,
     batches: Vec<RecordBatch>,
     target_schema: &Schema,
@@ -1420,7 +1426,7 @@ fn encode_row_group(
 /// The geoparquet encoder options every overview encoder shares: WKB encoding
 /// (GeoParquet 1.0/1.1-safe), bbox covering generation (§4.4), and the pinned
 /// [`OverviewWriterOptions::primary_column`].
-fn geoparquet_options(primary_column: Option<&str>) -> GeoParquetWriterOptions {
+pub(super) fn geoparquet_options(primary_column: Option<&str>) -> GeoParquetWriterOptions {
     let builder = GeoParquetWriterOptionsBuilder::default()
         .set_encoding(GeoParquetWriterEncoding::WKB)
         .set_generate_covering(true);
@@ -1435,7 +1441,7 @@ fn geoparquet_options(primary_column: Option<&str>) -> GeoParquetWriterOptions {
 /// encoder, returning the encoded rows plus the chunk's `geo` covering
 /// contribution for the writer thread to fold in submission order. Runs on
 /// the Rayon pool.
-fn wkb_encode_chunk(
+pub(super) fn wkb_encode_chunk(
     augmented_schema: &SchemaRef,
     primary_column: Option<&str>,
     chunk: &RecordBatch,
@@ -1462,7 +1468,7 @@ fn wkb_encode_chunk(
 /// builder). Row-group encoding maps columns to parquet leaves positionally
 /// against the writer's `target_schema`, so reorder by (unique) field name
 /// when the layouts differ.
-fn align_to_target_schema(
+pub(super) fn align_to_target_schema(
     encoded: RecordBatch,
     target: &SchemaRef,
 ) -> Result<RecordBatch, WriterError> {
@@ -1649,7 +1655,7 @@ pub(crate) fn covering_name_for(column_name: &str) -> String {
 /// (#202). `Constant` (and any level/file without zoom metadata) returns the
 /// base cap; `ZoomScaled` doubles it per zoom step below the finest level's
 /// zoom, saturating at `usize::MAX`.
-fn effective_rg_cap(
+pub(super) fn effective_rg_cap(
     base: usize,
     policy: RowGroupSizePolicy,
     level_zoom: Option<u8>,

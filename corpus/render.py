@@ -94,21 +94,33 @@ def covering_col_of(path, geomcol):
     return None
 
 
+def lonlat(path, geomcol, c):
+    """(n, 2) coordinates of `path` as lon/lat. Convert stores EPSG:3857 (#870)."""
+    geo = json.loads(pq.read_metadata(path).metadata[b"geo"])
+    crs = geo["columns"][geomcol].get("crs") or {}
+    if (crs.get("id") or {}).get("code") != 3857:
+        return c
+    half = 20037508.342789244
+    y = np.degrees(np.arctan(np.sinh(c[:, 1] / half * math.pi)))
+    return np.column_stack([c[:, 0] / half * 180.0, y])
+
+
 def extent_of(path, geomcol, cov):
     """Full dataset bbox from the covering struct column (cheap, numeric)."""
     if cov is None:
         # fall back: read geometry, expensive; only tiny datasets reach here
         t = pq.read_table(path, columns=[geomcol])
         g = shapely.from_wkb(t[geomcol].to_numpy(zero_copy_only=False))
-        xmin, ymin, xmax, ymax = shapely.total_bounds(g)
-        return xmin, ymin, xmax, ymax
+        corners = shapely.total_bounds(g).reshape(2, 2)
+        return tuple(lonlat(path, geomcol, corners).ravel())
     t = pq.read_table(path, columns=[cov])
     st = t[cov].combine_chunks()
     xmin = np.asarray(st.field("xmin")).min()
     ymin = np.asarray(st.field("ymin")).min()
     xmax = np.asarray(st.field("xmax")).max()
     ymax = np.asarray(st.field("ymax")).max()
-    return float(xmin), float(ymin), float(xmax), float(ymax)
+    corners = np.array([[xmin, ymin], [xmax, ymax]], dtype=float)
+    return tuple(lonlat(path, geomcol, corners).ravel())
 
 
 def read_level_geoms(path, geomcol, level):
@@ -118,7 +130,9 @@ def read_level_geoms(path, geomcol, level):
     if t.num_rows == 0:
         return np.array([], dtype=object)
     wkb = t[geomcol].to_numpy(zero_copy_only=False)
-    return shapely.from_wkb(wkb)
+    return shapely.transform(
+        shapely.from_wkb(wkb), lambda c: lonlat(path, geomcol, c)
+    )
 
 
 def make_axes(extent):

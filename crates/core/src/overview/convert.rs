@@ -3626,14 +3626,13 @@ pub fn write_convert_plan_sources(
         return Err(InvalidOption::CeilingInPlanOnly.into());
     }
     let inert_options: ConvertOptions;
-    let options: &ConvertOptions =
-        match normalize_convert_options(source, options, None, diagnostics)? {
-            Some(adjusted) => {
-                inert_options = adjusted;
-                &inert_options
-            }
-            None => options,
-        };
+    let options: &ConvertOptions = match normalize_convert_options(source, options, diagnostics)? {
+        Some(adjusted) => {
+            inert_options = adjusted;
+            &inert_options
+        }
+        None => options,
+    };
     // #517's rule, applied to the other run that writes no dump: the profile
     // covers pass 2 and the export, neither of which a plan-only run reaches.
     // Said up front rather than exiting 0 with an empty (or untouched) file.
@@ -4173,10 +4172,13 @@ pub(super) fn apply_property_selection(
             .into(),
         );
     }
-    if options.properties.is_identity() {
+    let schema = source.file_schema()?;
+    // A feature-once overview read as ordinary data: the columns its format
+    // added are no part of that data (#840).
+    let any_own = (schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    if options.properties.is_identity() && !any_own {
         return Ok(());
     }
-    let schema = source.file_schema()?;
     let geom_idx = source.resolved_schema()?.geometry_index().ok_or_else(|| {
         ConvertError::NoGeometryColumn {
             input: source.display_name(),
@@ -4643,10 +4645,9 @@ pub(super) fn rolling_window_bytes() -> u64 {
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
-fn normalize_convert_options(
+pub(super) fn normalize_convert_options(
     source: &ConvertSource,
     options: &ConvertOptions,
-    output: Option<&Path>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
@@ -4656,7 +4657,7 @@ fn normalize_convert_options(
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
-    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options, output)?;
+    let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
     let options = resolved.as_ref().unwrap_or(options);
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
@@ -4716,7 +4717,9 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
-    let adjusted = normalize_convert_options(source, options, Some(output_path), diagnostics)?;
+    // Before the normalization, which may open the input.
+    crate::atomic_output::check_writable(output_path)?;
+    let adjusted = normalize_convert_options(source, options, diagnostics)?;
     let options = adjusted.as_ref().unwrap_or(options);
     let validated = options.validate()?;
     convert_to_overviews_validated(
@@ -4738,7 +4741,6 @@ fn convert_to_overviews_validated(
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
-    crate::atomic_output::check_writable(output_path)?;
     super::stream::run_stages(source, output_path, config, strategy, diagnostics, archive)
 }
 
@@ -6586,32 +6588,78 @@ pub(super) fn geometry_field_metadata(
 ) -> Arc<geoarrow::datatypes::Metadata> {
     use geoarrow::datatypes::{Crs as GeoCrs, Metadata};
 
-    let field = schema.field(geom_idx);
-    let declared_projjson = || -> Option<serde_json::Value> {
-        if let Ok(md) = Metadata::try_from(field) {
-            if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
-                return Some(v.clone());
-            }
-        }
-        // Case-insensitive, like every other reader of this key (#519).
-        let geo_json = schema
-            .metadata()
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("geo"))
-            .map(|(_, v)| v)?;
-        let v: serde_json::Value = serde_json::from_str(geo_json).ok()?;
-        match v.get("columns")?.get(field.name())?.get("crs")? {
-            o @ serde_json::Value::Object(_) => Some(o.clone()),
-            _ => None,
-        }
-    };
-
-    let projjson = declared_projjson()
+    let projjson = declared_projjson(schema, geom_idx)
         .filter(|v| {
             crate::quality::classify_crs_projjson(v) == crate::quality::CrsKind::WebMercator
         })
         .unwrap_or_else(web_mercator_projjson);
     Arc::new(Metadata::new(GeoCrs::from_projjson(projjson), None))
+}
+
+/// The CRS the geometry column `index` declares, when it is PROJJSON: in its
+/// field's extension metadata, or else in the `geo` key.
+fn declared_projjson(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    if let Ok(md) = geoarrow::datatypes::Metadata::try_from(schema.field(index)) {
+        if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
+            return Some(v.clone());
+        }
+    }
+    match geo_column(schema, index)?.get("crs")? {
+        o @ serde_json::Value::Object(_) => Some(o.clone()),
+        _ => None,
+    }
+}
+
+/// What the `geo` key says of the column `index`.
+fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    // Case-insensitive, like every other reader of this key (#519).
+    let (_, json) = schema
+        .metadata()
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("geo"))?;
+    let geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    geo.get("columns")?.get(schema.field(index).name()).cloned()
+}
+
+/// The input's columns for a file that keeps its geometry as it is (#840).
+/// Often only the `geo` key, or the name, says that a column is the geometry;
+/// here the primary's field says so. It declares `crs`, the one its rows are
+/// delivered in: a part of another CRS is reprojected as it is read (#670).
+pub(super) fn source_geometry_schema(
+    schema: &Schema,
+    geom_idx: usize,
+    crs: Crs,
+) -> Result<Schema, ConvertError> {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+    use geoarrow::datatypes::{Crs as GeoCrs, Edges, GeoArrowType, Metadata};
+
+    let field = schema.field(geom_idx);
+    let typ = GeoArrowType::from_arrow_field(field)
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    // GeoParquet takes a column without a CRS for OGC:CRS84.
+    let (kind, canonical) = match crs {
+        Crs::Epsg4326 => (CrsKind::Wgs84, None),
+        Crs::Epsg3857 => (CrsKind::WebMercator, Some(web_mercator_projjson())),
+    };
+    let projjson = declared_projjson(schema, geom_idx)
+        .filter(|v| classify_crs_projjson(v) == kind)
+        .or(canonical);
+    let spherical = geo_column(schema, geom_idx)
+        .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
+    let edges = typ
+        .metadata()
+        .edges()
+        .or(spherical.then_some(Edges::Spherical));
+    let declared = Metadata::new(
+        projjson.map_or_else(GeoCrs::default, GeoCrs::from_projjson),
+        edges,
+    );
+    let marked = typ
+        .with_metadata(Arc::new(declared))
+        .to_field(field.name(), field.is_nullable());
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    fields[geom_idx] = Arc::new(field.clone().with_metadata(marked.metadata().clone()));
+    Ok(Schema::new(fields))
 }
 
 /// PROJJSON for EPSG:3857.
@@ -6739,7 +6787,7 @@ pub(super) fn build_geometry_column(
 
 /// `f` over `g` as the geometry column holds it: a nested collection
 /// flattened ([`flatten_nested_collections`]) for the call only.
-fn with_member<R>(g: &Geometry<f64>, f: impl FnOnce(&Geometry<f64>) -> R) -> R {
+pub(super) fn with_member<R>(g: &Geometry<f64>, f: impl FnOnce(&Geometry<f64>) -> R) -> R {
     match flatten_nested_collections(g) {
         Some(flat) => {
             #[cfg(test)]
@@ -7369,24 +7417,50 @@ pub(super) fn level_schemas(
     (source_schema, cluster_schema, out_schema)
 }
 
-fn reserved_output_columns(options: &ConvertOptions) -> Vec<&'static str> {
-    let mut names = vec![LEVEL_COLUMN, super::writer::INPUT_ROW_COLUMN];
-    if options.cluster {
-        names.push(POINT_COUNT_COLUMN);
+/// The name an output of `options` takes that a source column `name` would
+/// collide with, whatever its case. Beyond the per-level engines' columns
+/// these are the feature-once file's: `extent`, `levels`, and `levels_X` for
+/// each count or accumulated column `X`, which may itself gain a `_` here.
+fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
+    let counts = [
+        (options.cluster, POINT_COUNT_COLUMN),
+        (options.coalesce_lines, COALESCED_COUNT_COLUMN),
+    ];
+    let counts = || counts.into_iter().filter(|c| c.0).map(|c| c.1);
+    if let Some(name) = [
+        LEVEL_COLUMN,
+        super::writer::INPUT_ROW_COLUMN,
+        super::levels::EXTENT_COLUMN,
+        super::levels::LEVELS_COLUMN,
+    ]
+    .into_iter()
+    .chain(counts())
+    .find(|r| name.eq_ignore_ascii_case(r))
+    {
+        return Some(name);
     }
-    if options.coalesce_lines {
-        names.push(COALESCED_COUNT_COLUMN);
+    fn after<'n>(name: &'n str, prefix: &str) -> Option<&'n str> {
+        let (head, rest) = name.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(rest)
     }
-    names
+    let attribute = after(name, super::levels::ATTRIBUTE_PREFIX)?;
+    let of = |column: &str| after(attribute, column).map(|rest| rest.trim_start_matches('_'));
+    let taken = counts().any(|c| attribute.eq_ignore_ascii_case(c))
+        || options.cluster
+            && ((options.accumulate.iter()).any(|a| of(&a.column) == Some(""))
+                || (options.cluster_categories.as_deref())
+                    .is_some_and(|c| of(c).is_some_and(|rest| rest.starts_with(':'))));
+    taken.then_some("levels_*")
 }
 
 /// Rename any input column that collides (case-insensitively) with a reserved
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
 /// `point_count`, etc. converts instead of being rejected (#288). Each
-/// colliding column is renamed by appending `_`, looping until the name is
-/// unique against both the existing columns and the reserved names. The
-/// reserved output column stays authoritative.
+/// colliding column is renamed by appending `_` (a `levels_*` one by
+/// prepending it), looping until the name is unique against both the existing
+/// columns and the reserved names ([`reserved_as`]). The reserved output
+/// column stays authoritative.
 ///
 /// The rename is metadata-only and **order-preserving** — type, nullability,
 /// and field metadata are kept, and columns are not reordered — so every
@@ -7403,13 +7477,7 @@ pub(super) fn resolve_reserved_column_collisions(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (SchemaRef, Vec<(String, String)>) {
     let input_schema = descriptor.schema();
-    let reserved = reserved_output_columns(options);
-    let match_reserved = |name: &str| -> Option<&'static str> {
-        reserved
-            .iter()
-            .copied()
-            .find(|r| name.eq_ignore_ascii_case(r))
-    };
+    let match_reserved = |name: &str| reserved_as(options, name);
 
     let mut taken: HashSet<String> = input_schema
         .fields()
@@ -7427,8 +7495,13 @@ pub(super) fn resolve_reserved_column_collisions(
         };
         // Append `_` until the candidate collides with no existing column and
         // no reserved name. `_` can never introduce a `geom`/`geometry`
-        // substring, so geometry detection stays unaffected.
-        let mut candidate = format!("{name}_");
+        // substring, so geometry detection stays unaffected. A leading one
+        // takes a name out of `levels_*`, where the category labels, and so
+        // the names, are not known yet.
+        let mut candidate = match reserved_name {
+            "levels_*" => format!("_{name}"),
+            _ => format!("{name}_"),
+        };
         while taken.contains(&candidate.to_ascii_lowercase())
             || match_reserved(&candidate).is_some()
         {
@@ -17169,7 +17242,7 @@ mod tests {
             let entries: [(&str, Sample); 2] = [
                 ("convert", |s, o| {
                     let diagnostics = crate::diagnostics::Diagnostics::silent();
-                    super::super::normalize_convert_options(s, o, None, &diagnostics).unwrap();
+                    super::super::normalize_convert_options(s, o, &diagnostics).unwrap();
                 }),
                 ("tiles", |s, o| {
                     let options = std::borrow::Cow::Borrowed(o);
@@ -17536,5 +17609,100 @@ mod tests {
         );
         let reader = OverviewReader::open(tout.path()).unwrap();
         assert_eq!(reader.num_levels(), 1);
+    }
+
+    /// #870: a lon/lat file and its EPSG:3857 twin are one input to convert.
+    mod mercator_twin_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Kind, centre in degrees, and half width and height in meters.
+        type Shape = (u8, f64, f64, f64, f64);
+        type Row = (i64, String, f64, Geometry<f64>);
+
+        fn geometry(&(kind, lng, lat, w, h): &Shape) -> Geometry<f64> {
+            let deg = |m: f64| m / 111_320.0;
+            let (w, h) = (deg(w), deg(h));
+            let r = geo::Rect::new((lng - w, lat - h), (lng + w, lat + h));
+            match kind {
+                0 => Geometry::Point(geo::Point::new(lng, lat)),
+                1 => Geometry::LineString(vec![r.min(), r.center(), r.max()].into()),
+                _ => Geometry::Polygon(r.to_polygon()),
+            }
+        }
+
+        /// Every level's rows, from a lon/lat file or its twin. The coarsest
+        /// level alone would hide a wrong one: a polygon that is hidden at its
+        /// level still appears above it, as a placeholder square.
+        fn levels(
+            geoms: &[Geometry<f64>],
+            crs: Option<geoarrow::datatypes::Metadata>,
+        ) -> Vec<Vec<Row>> {
+            let (tin, tout) = (
+                tempfile::NamedTempFile::new().unwrap(),
+                tempfile::NamedTempFile::new().unwrap(),
+            );
+            write_input(tin.path(), geoms, false, crs);
+            let options = ConvertOptions {
+                levels: LevelPlan::ZoomRange {
+                    min_zoom: 0,
+                    max_zoom: 5,
+                },
+                ..Default::default()
+            };
+            convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+            let reader = OverviewReader::open(tout.path()).unwrap();
+            (0..reader.num_levels())
+                .map(|level| read_level_rows(&reader, level))
+                .collect()
+        }
+
+        fn check(shapes: &[Shape]) {
+            let degrees: Vec<_> = shapes.iter().map(geometry).collect();
+            let metres: Vec<_> = degrees
+                .iter()
+                .map(|g| Crs::Epsg4326.geometry_to_mercator(g.clone()))
+                .collect();
+            let md = geoarrow::datatypes::Metadata::new(
+                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
+                    "type": "ProjectedCRS",
+                    "name": "WGS 84 / Pseudo-Mercator",
+                    "id": { "authority": "EPSG", "code": 3857 }
+                })),
+                None,
+            );
+            assert_eq!(
+                levels(&degrees, None),
+                levels(&metres, Some(md)),
+                "{shapes:?}"
+            );
+        }
+
+        /// A strip that is 23 km tall on the ground at 62 N and 51 km in
+        /// Mercator, so its level shows which one was measured.
+        #[test]
+        fn a_high_latitude_strip_gets_its_twins_level() {
+            check(&[(2, 25.0, 62.8, 700.0, 11_600.0), (0, 0.0, 0.0, 0.0, 0.0)]);
+        }
+
+        proptest! {
+            // Two converts a case, so few cases of many shapes.
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn twins_get_the_same_levels(
+                shapes in proptest::collection::vec(
+                    (
+                        0u8..3,
+                        -170.0f64..170.0,
+                        -84.0f64..84.0,
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                        (1.0f64..5.5).prop_map(|e| 10f64.powf(e)),
+                    ),
+                    1..100,
+                ),
+            ) {
+                check(&shapes);
+            }
+        }
     }
 }

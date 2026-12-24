@@ -51,10 +51,11 @@ pub(super) fn process_wave(
     Ok(tiles)
 }
 
-/// The positions and row-group context of a spatially pruned wave read.
+/// Where a wave read is.
 pub(super) struct WaveRows {
     pub(super) read: u64,
-    pub(super) locator: crate::input_set::StreamRowLocator,
+    /// [`OverviewFile::first_row`] of the read.
+    pub(super) first: u64,
 }
 
 /// The read half of [`process_wave`]: the wave's members, bucketed per
@@ -183,10 +184,10 @@ pub(super) fn collect_into(
             .collect(),
         None => vec![region],
     };
-    let bboxes: Vec<[f64; 4]> = regions
+    let boxes: Vec<TileBounds> = regions
         .iter()
         .flat_map(PruneRegion::rects)
-        .flat_map(|b| [0.0, -WORLD, WORLD].map(|dx| ctx.plane.file_box(&shift_bbox(&b, dx))))
+        .flat_map(|b| [0.0, -WORLD, WORLD].map(|dx| shift_bbox(&b, dx)))
         .collect();
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
@@ -200,10 +201,10 @@ pub(super) fn collect_into(
     // Output is unchanged: the batches arrive in read order.
     let selected = ctx
         .reader
-        .selected_row_groups_any(ctx.level_idx, Some(&bboxes))?;
+        .row_groups(ctx.level_idx, Some((&boxes, ctx.plane)))?;
     let mut rows = WaveRows {
         read: 0,
-        locator: ctx.reader.row_locator(&selected),
+        first: ctx.reader.first_row(&selected),
     };
     // PERF (#817): a group's ordered finish (member routing and the
     // sink appends) runs alongside the next group's decode and clip,
@@ -277,7 +278,7 @@ pub(super) fn collect_into(
     let mut last = crate::tile_trace::mark();
     read_band(
         ctx.band,
-        &selected,
+        (ctx.level_idx, &selected),
         timers,
         #[cfg(test)]
         ctx.work,
@@ -531,12 +532,12 @@ impl CollectGroup {
     }
 }
 
-/// How the export reads a band: the overview file as a [`ConvertSource`],
-/// so every band read goes through the ordered multi-worker reader
-/// ([`read_in_order`]), and the budget and profile that size its read-ahead.
+/// How the export reads a band: the overview file, whose reads all go
+/// through the ordered multi-worker reader ([`read_in_order`]), and the
+/// budget and profile that size its read-ahead.
 #[derive(Clone, Copy)]
 pub(super) struct BandRead<'a> {
-    pub(super) source: &'a ConvertSource,
+    pub(super) file: &'a OverviewFile,
     pub(super) budget: MemoryBudget,
     pub(super) profile: MemoryProfile,
 }
@@ -552,7 +553,7 @@ pub(super) struct BandRead<'a> {
 /// pages as fast as the pool clips them.
 pub(super) fn read_band(
     band: BandRead<'_>,
-    selected: &[usize],
+    (level, selected): (usize, &[usize]),
     timers: &ExportTimers,
     #[cfg(test)] work: &Mutex<ExportWorkTally>,
     mut on_batch: impl FnMut(RecordBatch) -> Result<(), ExportError>,
@@ -575,7 +576,8 @@ pub(super) fn read_band(
         |tx: &Sender<RecordBatch>| -> Result<(), ExportError> {
             read_overview(
                 band,
-                selected.to_vec(),
+                level,
+                selected,
                 None,
                 ReadPass::Build,
                 ahead,
@@ -600,35 +602,30 @@ pub(super) fn read_band(
     )
 }
 
-/// Read the row groups `selected` of the overview in file order through
-/// the ordered reader ([`read_in_order_capped`]), projected to `roots`
+/// Read the row groups `selected` of `level` in input order
+/// ([`OverviewFile::read`]), projected to `roots`
 /// (`None`: every column), each reader at most `ahead` batches ahead, and
 /// hand each batch and its read time to `on_batch` on this thread. Every
 /// read of the overview file the export makes goes through here (#833).
 pub(super) fn read_overview(
     band: BandRead<'_>,
-    selected: Vec<usize>,
+    level: usize,
+    selected: &[usize],
     roots: Option<&[usize]>,
     pass: ReadPass,
     ahead: usize,
     mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ExportError>,
 ) -> Result<(), ExportError> {
-    let selection = RowGroupSelection::from_parts(vec![selected]);
-    let tuning = band_tuning(band, &selection, roots, pass)?;
+    let tuning = band_tuning(band, level, selected, roots, pass)?;
     let mut failed = None;
-    read_in_order_capped(
-        band.source,
-        Some(&selection),
-        roots,
-        (tuning, Some(ahead)),
-        |batch, _, read| {
+    band.file
+        .read(level, selected, roots, (tuning, ahead), |batch, read| {
             on_batch(batch, read).or_else(|e| {
                 failed = Some(e);
                 Ok(ReadFlow::Stop)
             })
-        },
-    )
-    .map_err(read_error)?;
+        })
+        .map_err(read_error)?;
     failed.map_or(Ok(()), Err)
 }
 
@@ -637,7 +634,7 @@ pub(super) fn read_overview(
 /// the scan's and the single-read fill's producer. Stops cleanly when the
 /// consumer hangs up.
 pub(super) fn send_bands(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     roots: Option<&[usize]>,
     pass: ReadPass,
     mut charge_read: impl FnMut(Duration),
@@ -648,7 +645,8 @@ pub(super) fn send_bands(
         let mut hung_up = false;
         read_overview(
             band,
-            reader.band(j)?,
+            j,
+            &reader.band(j)?,
             roots,
             pass,
             BAND_READ_AHEAD_BATCHES,
@@ -673,27 +671,19 @@ pub(super) fn send_bands(
     Ok(())
 }
 
-/// How [`read_in_order_capped`] reads `selection` of the overview for
-/// `pass`, over the `projection` columns (`None`: all of them).
+/// How [`read_overview`] reads `selected` of `level` for `pass`, over the
+/// `projection` columns (`None`: all of them).
 pub(super) fn band_tuning(
     band: BandRead<'_>,
-    selection: &RowGroupSelection,
+    level: usize,
+    selected: &[usize],
     projection: Option<&[usize]>,
     pass: ReadPass,
 ) -> Result<ReadTuning, ExportError> {
-    let footer = match projection {
-        Some(p) => footer_price(band.source, Some(selection), p.iter().copied()),
-        None => {
-            let columns = band
-                .source
-                .schema()
-                .map_err(|e| read_error(e.into()))?
-                .fields()
-                .len();
-            footer_price(band.source, Some(selection), 0..columns)
-        }
-    }
-    .map_err(read_error)?;
+    let footer = band
+        .file
+        .price(level, selected, projection)
+        .map_err(read_error)?;
     Ok(ReadTuning {
         budget: band.budget,
         batch_size: EXPORT_BATCH_SIZE,
@@ -805,8 +795,8 @@ pub(super) fn collect_chunks(
 }
 
 /// Decode a batch's geometry column to `geo::Geometry` (geoarrow, no WKB
-/// round trip), reprojecting EPSG:3857 input to lon/lat — shared by both
-/// pass-2 paths. #535: charged to `decode`, per chunk (core-seconds).
+/// round trip), in world units. Shared by both pass-2 paths. #535: charged to
+/// `decode`, per chunk (core-seconds).
 ///
 /// PERF (#740): the decode runs over row chunks in the pool. It used to be
 /// one serial pass on the wave's consumer thread, about 28% of that
@@ -821,14 +811,17 @@ pub(super) fn decode_batch_geometries(
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
-    let geom_field = schema.field(geom_idx).clone();
-    let garr: Arc<dyn GeoArrowArray> =
-        from_arrow_array(batch.column(geom_idx).as_ref(), &geom_field)
-            .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    let column = batch.column(geom_idx).as_ref();
+    let garr: Option<Arc<dyn GeoArrowArray>> = plane
+        .crs
+        .map(|_| from_arrow_array(column, schema.field(geom_idx)))
+        .transpose()
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
     let chunks: Vec<Vec<Geometry<f64>>> = collect_chunks(batch.num_rows())
         .map(|range| {
-            ExportTimers::time(&timers.decode, || {
-                decode_geometry_chunk(garr.as_ref(), range, plane, diagnostics)
+            ExportTimers::time(&timers.decode, || match &garr {
+                Some(garr) => decode_geometry_chunk(garr.as_ref(), range, plane, diagnostics),
+                None => file::unpack(column, range, plane),
             })
         })
         .collect::<Result<_, _>>()?;
@@ -875,30 +868,34 @@ pub(super) type Finest<'p> = Option<(u8, Option<&'p JunctionNodes>)>;
 ///
 /// [`Diagnostic::SharedBordersUnpinned`]: crate::diagnostics::Diagnostic::SharedBordersUnpinned
 pub(super) fn finest_level_pins(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     plane: FilePlane,
     opts: &ExportOptions,
     budget: &mut MemoryBudget,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<JunctionNodes>, ExportError> {
     let (Some(geometry), true) = (
-        reader.resolved_schema().geometry_index(),
+        reader.geometry_index(),
         opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0),
     ) else {
         return Ok(None);
     };
-    let selected = reader.row_groups_for_level(reader.num_levels() - 1)?;
+    let finest = reader.num_levels() - 1;
+    let selected = reader.row_groups(finest, None)?;
     let timers = ExportTimers::default();
     let (mut occ, mut fits) = (Vec::new(), true);
     read_overview(
         band,
-        selected,
+        finest,
+        &selected,
         Some(&[geometry]),
         ReadPass::Scan,
         BAND_READ_AHEAD_BATCHES,
         |batch, _| {
+            let schema = batch.schema();
+            let geometry = batch_geometry_index(&batch, geometry_name(reader))?;
             let geoms =
-                decode_batch_geometries(&batch, &batch.schema(), 0, plane, &timers, diagnostics)?;
+                decode_batch_geometries(&batch, &schema, geometry, plane, &timers, diagnostics)?;
             let mut chunks = junction::occurrences_of(&geoms);
             let fit = |bytes| budget.require(MemoryPhase::ExportCollect, bytes).is_ok();
             fits = junction::absorb(&mut occ, &mut chunks, fit, diagnostics);
@@ -949,11 +946,7 @@ pub(super) fn finest_zoom_geometry<'g>(
 ) -> std::borrow::Cow<'g, Geometry<f64>> {
     use super::super::simplify::{level_tolerance, simplify_vertices_only};
     let line = matches!(geom, Geometry::LineString(_) | Geometry::MultiLineString(_));
-    let factor = match opts.max_zoom_simplify_factor {
-        Some(factor) => factor,
-        None if line => DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR,
-        None => 0.0,
-    };
+    let factor = finest_factor(line, opts);
     let Some((zoom, pins)) = finest.filter(|_| factor > 0.0) else {
         return std::borrow::Cow::Borrowed(geom);
     };
@@ -962,6 +955,15 @@ pub(super) fn finest_zoom_geometry<'g>(
     let tol = level_tolerance(gsd, factor);
     simplify_vertices_only(geom, tol, pins, diagnostics)
         .map_or(std::borrow::Cow::Borrowed(geom), std::borrow::Cow::Owned)
+}
+
+/// The factor [`finest_zoom_geometry`] simplifies lines, or polygons, by.
+pub(super) fn finest_factor(line: bool, opts: &ExportOptions) -> f64 {
+    match opts.max_zoom_simplify_factor {
+        Some(factor) => factor,
+        None if line => DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR,
+        None => 0.0,
+    }
 }
 
 /// One feature's clipped pieces, one per tile key.
@@ -996,6 +998,13 @@ pub(super) struct ClippedGroup {
     pub(super) row_members: Vec<Vec<TileMembers>>,
 }
 
+/// `clip`, one row's, timed and traced.
+fn clip_row<T>(ctx: &LevelCtx<'_>, site: &crate::tile_trace::Site, clip: impl FnOnce() -> T) -> T {
+    // #876: a clip a tile's thread runs is foreign to the tile.
+    let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
+    site.body(|| crate::tile_trace::job(zoom, || ExportTimers::time(&ctx.timers.clip, clip)))
+}
+
 /// The order-free half of a group's collect: decode a group's
 /// geometries and clip every feature into its tiles, all in the pool.
 pub(super) fn clip_group(
@@ -1012,6 +1021,53 @@ pub(super) fn clip_group(
         .iter()
         .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
         .collect::<Result<_, _>>()?;
+    // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
+    // clips canonical geometry at an ancestor's zoom (#803).
+    let finest_zoom = (ctx.level_idx + 1 == ctx.reader.num_levels())
+        .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
+        .transpose()?;
+    // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
+    // range. #535: `clip` is timed per geometry inside the closure.
+    let keep = |mut members: TileMembers| {
+        if let Some(tiles) = ctx.tiles {
+            members.retain(|(key, _)| tiles.contains_key(key));
+        }
+        members
+    };
+    if ctx.plane.crs.is_none() {
+        let gaps = valve_merges(ctx.opts);
+        let clipped: Vec<(Vec<GapBox>, Vec<TileMembers>)> = batches
+            .par_iter()
+            .zip(&geom_idxs)
+            .map(|(b, &gi)| {
+                let packed = b.column(gi).as_binary::<i32>();
+                let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
+                    .into_par_iter()
+                    .map(|row| {
+                        clip_row(ctx, site, || {
+                            let (gap, members) = file::packed_tile_members(
+                                packed.value(row),
+                                finest_zoom,
+                                ctx.zoom,
+                                (ctx.plane, ctx.opts),
+                                (key_lo, key_hi),
+                                diagnostics,
+                            )?;
+                            Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
+                        })
+                    })
+                    .collect::<Result<_, ExportError>>()?;
+                Ok(rows.into_iter().unzip())
+            })
+            .collect::<Result<_, ExportError>>()?;
+        let (boxes, row_members) = clipped.into_iter().unzip();
+        return Ok(ClippedGroup {
+            batches,
+            geom_idxs,
+            boxes,
+            row_members,
+        });
+    }
     let geoms: Vec<Vec<Geometry<f64>>> = batches
         .par_iter()
         .zip(&geom_idxs)
@@ -1021,13 +1077,6 @@ pub(super) fn clip_group(
             })
         })
         .collect::<Result<_, _>>()?;
-    // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
-    // clips canonical geometry at an ancestor's zoom (#803).
-    let finest_zoom = (ctx.level_idx + 1 == ctx.reader.num_levels())
-        .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
-        .transpose()?;
-    // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
-    // range. #535: `clip` is timed per geometry inside the closure.
     let boxes = geoms
         .par_iter()
         .map(|geoms| site.body(|| GapBox::rows(ctx.opts, geoms)))
@@ -1038,25 +1087,15 @@ pub(super) fn clip_group(
             geoms
                 .into_par_iter()
                 .map(|g| {
-                    // #876: a clip a tile's thread runs is foreign to the tile.
-                    let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
-                    site.body(|| {
-                        crate::tile_trace::job(zoom, || {
-                            ExportTimers::time(&timers.clip, || {
-                                let mut members = shared_tile_members(
-                                    (&g, &mut None),
-                                    finest_zoom,
-                                    ctx.zoom,
-                                    (ctx.plane.grid, ctx.opts),
-                                    (key_lo, key_hi),
-                                    diagnostics,
-                                );
-                                if let Some(tiles) = ctx.tiles {
-                                    members.retain(|(key, _)| tiles.contains_key(key));
-                                }
-                                members
-                            })
-                        })
+                    clip_row(ctx, site, || {
+                        keep(shared_tile_members(
+                            (&g, &mut None),
+                            finest_zoom,
+                            ctx.zoom,
+                            (ctx.plane.grid, ctx.opts),
+                            (key_lo, key_hi),
+                            diagnostics,
+                        ))
                     })
                 })
                 .collect()
@@ -1106,7 +1145,7 @@ pub(super) fn finish_group(
 
     // Property extraction and member routing, per chunk in the pool. #535:
     // `decode`, timed per chunk and around the merge below.
-    let mut first_read = rows.read as usize;
+    let mut place = rows.first + rows.read;
     let attrs: Vec<AttrColumns<'_>> = batches
         .iter()
         .zip(&geom_idxs)
@@ -1127,10 +1166,9 @@ pub(super) fn finish_group(
                 batch,
                 attrs,
                 boxes,
-                locator: &rows.locator,
-                first_read,
+                place,
             };
-            first_read += batch.num_rows();
+            place += batch.num_rows() as u64;
             input
         })
         .collect();
@@ -1202,7 +1240,7 @@ pub(super) fn finish_group(
         }
     }
     tr.append_ns += crate::tile_trace::since(t);
-    rows.read = first_read as u64;
+    rows.read = place - rows.first;
     Ok(held)
 }
 
@@ -1257,9 +1295,8 @@ pub(super) struct ChunkInput<'a> {
     pub(super) batch: &'a RecordBatch,
     pub(super) attrs: &'a AttrColumns<'a>,
     pub(super) boxes: &'a [GapBox],
-    pub(super) locator: &'a crate::input_set::StreamRowLocator,
-    /// The wave's read position at the batch's first row.
-    pub(super) first_read: usize,
+    /// The batch's first row, as [`OverviewFile::first_row`] counts.
+    pub(super) place: u64,
 }
 
 /// One chunk's members, bucketed per wave partition, and the
@@ -1295,9 +1332,7 @@ pub(super) fn collect_member_chunk(
     };
     for (i, items) in items.iter_mut().enumerate() {
         let row = first + i;
-        let source_row = input.locator.global_row(input.first_read + row).ok_or(
-            crate::Error::GeoParquetRead(crate::GeoParquetReadError::RowDomainExceeded),
-        )?;
+        let source_row = input.place + row as u64;
         let id = attrs.id(i)?;
         if let Some(id) = id {
             out.losses.push((attrs.input_row(i, source_row), id));
@@ -1737,6 +1772,31 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 #[inline]
 pub(super) fn member_ranges(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> BboxTileRanges {
     tile_ranges(&expand_bbox(bbox, buffer_at_zoom(zoom, opts)), zoom)
+}
+
+/// The keys within `window` of the tiles a feature in `bbox` is a member of,
+/// if each holds it whole and no world copy of it has any.
+pub(super) fn tiles_if_whole(
+    bbox: &TileBounds,
+    zoom: u8,
+    opts: &ExportOptions,
+    (key_lo, key_hi): (u64, u64),
+) -> Option<Vec<u64>> {
+    let buffer = buffer_at_zoom(zoom, opts);
+    if near_world_edge(bbox, buffer) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for tc in tiles_in_ranges(&member_ranges(bbox, zoom, opts), zoom) {
+        if !bbox_within_buffered(bbox, &tile_box(tc), buffer) {
+            return None;
+        }
+        let key = tile_key(tc.x, tc.y, zoom);
+        if (key_lo..=key_hi).contains(&key) {
+            keys.push(key);
+        }
+    }
+    Some(keys)
 }
 
 /// Direct-path cost budget, in `tiles_spanned × vertices` clip-vertex ops. At

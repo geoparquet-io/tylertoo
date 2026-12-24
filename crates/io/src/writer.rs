@@ -38,6 +38,10 @@ pub struct OverviewWriteOptions {
     pub geometry_columns: Vec<String>,
     /// Generated bbox structs, whose children are spatial pruning indexes.
     pub covering_columns: Vec<String>,
+    /// Nested binary leaves, by path, that get neither a dictionary nor
+    /// statistics whatever `full_column_stats` says: an overview's per-level
+    /// geometries, unique values nobody compares.
+    pub blob_leaves: Vec<Vec<String>>,
 }
 
 /// A Parquet batch writer constructed from this crate's encoding policy.
@@ -158,6 +162,12 @@ fn overview_properties(
                 false,
             );
         }
+    }
+    for leaf in &options.blob_leaves {
+        let path = ColumnPath::from(leaf.clone());
+        builder = builder
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_statistics_enabled(path, EnabledStatistics::None);
     }
     if !options.full_column_stats {
         for field in source_schema.fields() {

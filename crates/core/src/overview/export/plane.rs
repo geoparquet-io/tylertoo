@@ -13,7 +13,8 @@ pub(super) use crate::world::{Grid, HALF_WORLD, WORLD};
 /// How a file's coordinates reach the plane: their CRS and the export's grid.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FilePlane {
-    pub(super) crs: Crs,
+    /// `None`: they are on the grid already (a feature-once file, #840).
+    pub(super) crs: Option<Crs>,
     pub(super) grid: Grid,
 }
 
@@ -22,7 +23,7 @@ impl FilePlane {
     /// pyramid this run writes, so a shard snaps as the whole build does.
     pub(super) fn new(crs: Crs, finest_zoom: u8, opts: &ExportOptions) -> Self {
         Self {
-            crs,
+            crs: Some(crs),
             grid: Grid::for_tiles(finest_zoom, opts.extent),
         }
     }
@@ -30,10 +31,11 @@ impl FilePlane {
     /// A file coordinate on the plane's grid.
     #[inline]
     pub(super) fn place(self, c: geo::Coord<f64>) -> geo::Coord<f64> {
-        self.grid.snap(match self.crs {
-            Crs::Epsg4326 => world::from_lnglat(c.x, c.y),
-            Crs::Epsg3857 => world::from_metres(c.x, c.y),
-        })
+        match self.crs {
+            None => c,
+            Some(Crs::Epsg4326) => self.grid.snap(world::from_lnglat(c.x, c.y)),
+            Some(Crs::Epsg3857) => self.grid.snap(world::from_metres(c.x, c.y)),
+        }
     }
 
     /// Place every vertex. Consecutive ones that share a cell become one: the
@@ -93,14 +95,24 @@ impl FilePlane {
     /// prune row groups by.
     pub(super) fn file_box(self, b: &TileBounds) -> [f64; 4] {
         let out = |x: f64, y: f64| match self.crs {
-            Crs::Epsg4326 => world::to_lnglat(geo::Coord { x, y }),
-            Crs::Epsg3857 => (
+            None => (x, y),
+            Some(Crs::Epsg4326) => world::to_lnglat(geo::Coord { x, y }),
+            Some(Crs::Epsg3857) => (
                 x / HALF_WORLD * WEBMERC_HALF_M,
                 y / HALF_WORLD * WEBMERC_HALF_M,
             ),
         };
         let (x0, y0) = out(b.lng_min, b.lat_min);
         let (x1, y1) = out(b.lng_max, b.lat_max);
+        [x0, y0, x1, y1]
+    }
+
+    /// The cells a box of the plane reaches, `[xmin, ymin, xmax, ymax]`
+    /// inclusive.
+    pub(super) fn cells(self, b: &TileBounds) -> [i64; 4] {
+        let cell = |x, y| self.grid.cell(geo::Coord { x, y });
+        let (x0, y0) = cell(b.lng_min, b.lat_max);
+        let (x1, y1) = cell(b.lng_max, b.lat_min);
         [x0, y0, x1, y1]
     }
 }

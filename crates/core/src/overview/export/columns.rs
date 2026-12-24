@@ -111,10 +111,10 @@ pub(super) fn find_property_value<'a>(
 /// properties) of a level band into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     level_idx: usize,
 ) -> Result<Vec<Feature>, ExportError> {
-    let batch_reader = reader.read_level(level_idx, None)?;
+    let batch_reader = reader.bands().read_level(level_idx, None)?;
     let mut out = Vec::new();
     for batch in batch_reader {
         let batch = batch.map_err(|e| read_error(e.into()))?;
@@ -200,8 +200,8 @@ pub(super) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Op
 }
 
 /// The name of the overview file's geometry column ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-pub(super) fn geometry_name(reader: &OverviewReader) -> Option<&str> {
-    reader.resolved_schema().geometry_name()
+pub(super) fn geometry_name(reader: &OverviewFile) -> Option<&str> {
+    reader.geometry_name()
 }
 
 /// The index of the geometry column `geometry` ([`geometry_name`]) in a batch
@@ -318,7 +318,7 @@ impl PublishedNames {
     /// counter that never left 1 (#379), then the rename mapping from the
     /// footer — in that order, so a withheld counter's name counts as free.
     /// `point_count` is deliberately not considered (see the type doc).
-    pub(super) fn from_reader(reader: &OverviewReader) -> Self {
+    pub(super) fn from_reader(reader: &OverviewFile) -> Self {
         let meta = reader.meta();
         let mut suppressed = HashSet::new();
         let coalescing = meta
@@ -340,7 +340,7 @@ impl PublishedNames {
             // before the flag existed fall back to the statistic.
             let never_merged = match c.merged {
                 Some(merged) => !merged,
-                None => reader.int_column_max(column) == Some(1),
+                None => reader.is_one_everywhere(column),
             };
             if never_merged {
                 log::info!(target: LOG_TARGET,
@@ -351,15 +351,34 @@ impl PublishedNames {
                 suppressed.insert(column.to_string());
             }
         }
-        let descriptor = reader.resolved_schema();
+        let (properties, covering) = reader.property_columns();
+        let mut restored = crate::resolved_schema::publication_names(
+            reader.schema(),
+            reader.resolved_schema().renames(),
+            &suppressed,
+        );
+        // `COL:value` counts follow their column's name.
+        let categories = (meta.generalization.as_ref())
+            .and_then(|g| g.clustering.as_ref())
+            .and_then(|c| c.categories.as_ref());
+        if let Some((c, source)) = categories.and_then(|c| Some((c, restored.get(&c.column)?))) {
+            let of_source = super::super::level::ClusterCategories {
+                column: source.clone(),
+                values: Vec::new(),
+            };
+            for value in &c.values {
+                let name = of_source.count_column(value);
+                if reader.schema().column_with_name(&name).is_none() {
+                    restored.insert(c.count_column(value), name);
+                }
+            }
+        }
         let names = Self {
-            restored: descriptor.publication_names(&suppressed),
+            restored,
             suppressed,
-            covering: descriptor
-                .covering()
-                .and_then(|c| c.xmin_path.first().cloned()),
-            geometry: descriptor.geometry_name().map(str::to_owned),
-            properties: Some(descriptor.properties().iter().copied().collect()),
+            covering,
+            geometry: reader.geometry_name().map(str::to_owned),
+            properties: Some(properties),
             canonical: None,
             stringified: HashSet::new(),
             wide_columns: Arc::default(),

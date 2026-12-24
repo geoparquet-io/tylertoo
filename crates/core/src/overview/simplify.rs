@@ -9,7 +9,7 @@
 //! meaningless for overview *levels*, which have no tile seams, no pixel
 //! extent, and no per-tile context.
 //!
-//! Overview simplification runs RDP **directly on the source-CRS geometry**
+//! Overview simplification runs RDP **directly on the Web Mercator geometry**
 //! with a world-space tolerance derived from the level's GSD (ground sample
 //! distance, meters). This module therefore *extracts and adapts* the
 //! algorithms from `crate::simplify` (the RDP call itself — originally
@@ -1049,7 +1049,7 @@ impl<'p> CascadeFold<'p> {
 // These adapt the algorithms from `crate::simplify` — the RDP call itself
 // (`rdp_coords`, output-identical to `geo`'s `Simplify` but iterative,
 // #575), the ring-closure/degenerate guards, and the multi
-// dispatch — but run directly on source-CRS coordinates with a world-space
+// dispatch — but run directly on Web Mercator coordinates with a world-space
 // tolerance instead of transforming into tile-local pixel space.
 // ============================================================================
 

@@ -224,6 +224,10 @@ pub(crate) struct Scan {
     /// input rows, and size it sorted.
     hold: bool,
     pending_input: Vec<u64>,
+    /// Rows go by their input row, not by their place in the band
+    /// ([`Self::name_rows`]): those of the pending rows.
+    by_input: bool,
+    pending_names: Vec<u64>,
     /// Each sorted band. A row's place in its band, wherever the state
     /// keeps one, is then its place here.
     order: HashMap<u16, InputOrder>,
@@ -520,6 +524,8 @@ impl Scan {
             last_input: 0,
             hold: false,
             pending_input: Vec::new(),
+            by_input: false,
+            pending_names: Vec::new(),
             order: HashMap::new(),
             spent: std::time::Duration::ZERO,
         }
@@ -599,9 +605,16 @@ impl Scan {
     /// Forget everything: the scan restarts from the geometry.
     /// A shed scan stays shed: the rescan reads the same rows.
     pub(crate) fn reset(&mut self) {
-        let (shed, room, hold) = (self.shed, self.room, self.hold);
+        let kept = (self.shed, self.room, self.hold, self.by_input);
         *self = Self::new(self.levels.len());
-        (self.shed, self.room, self.hold) = (shed, room, hold);
+        (self.shed, self.room, self.hold, self.by_input) = kept;
+    }
+
+    /// Name rows by their input rows, in a file that holds a band's rows in
+    /// that order but not next to each other
+    /// ([`super::file::OverviewFile::rows_by_input`]).
+    pub(crate) fn name_rows(&mut self, by_input: bool) {
+        self.by_input = by_input;
     }
 
     /// Whether bands are held whole and sorted ([`Self::batch`]).
@@ -645,11 +658,15 @@ impl Scan {
             }
             self.last_input = input[input.len() - 1];
         }
-        for rows in rows.chunks(FLUSH_ROWS) {
-            if self.pending.len() + rows.len() > FLUSH_ROWS {
+        for (i, chunk) in rows.chunks(FLUSH_ROWS).enumerate() {
+            if self.pending.len() + chunk.len() > FLUSH_ROWS {
                 self.flush(zooms, opts);
             }
-            self.pending.extend_from_slice(rows);
+            self.pending.extend_from_slice(chunk);
+            if let Some(input) = input.filter(|_| self.by_input) {
+                let names = &input[i * FLUSH_ROWS..][..chunk.len()];
+                self.pending_names.extend_from_slice(names);
+            }
         }
         true
     }
@@ -669,6 +686,7 @@ impl Scan {
         }
         rows.clear();
         self.pending = rows;
+        self.pending_names.clear();
     }
 
     /// The open band.
@@ -686,7 +704,7 @@ impl Scan {
     fn size(&mut self, pending: &[Option<TileBounds>], zooms: &[u8], opts: &ExportOptions) {
         let t = std::time::Instant::now();
         let band = self.band_index();
-        let first = self.band_rows;
+        let (first, names) = (self.band_rows, &self.pending_names);
         // Each row's bbox, and whether it is a point (a point's gap never
         // counts: points never merge). Under drop only a point tile has a
         // need, and no gap counts.
@@ -696,7 +714,7 @@ impl Scan {
             .enumerate()
             .with_min_len(2048)
             .filter_map(|(i, r)| {
-                let row = first + i as u64;
+                let row = names.get(i).copied().unwrap_or(first + i as u64);
                 let b = (*r)?;
                 let point = b.lng_min == b.lng_max && b.lat_min == b.lat_max;
                 Some((b, point, row))

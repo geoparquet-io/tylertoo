@@ -1,0 +1,387 @@
+//! Pass 2 of a conversion to a feature-once file (#840): one read of the
+//! input, in order. Each row is folded to every level it draws at, packed on
+//! the grid, and handed once to [`LevelsWriter`].
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow_array::builder::BinaryBuilder;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
+use arrow_schema::{Field, Schema, SchemaRef};
+use geo::{BoundingRect, Coord, Geometry, MapCoords};
+use rayon::prelude::*;
+
+use super::cluster::ClusterEntry;
+use super::coalesce::COALESCED_COUNT_COLUMN;
+use super::convert::{
+    apply_cluster_columns, coalesced_count_column, count_vertices, take_chain_geometry,
+    with_member, ConvertError,
+};
+use super::entry::{Draw, RowLevels};
+use super::junction::JunctionNodes;
+use super::level::Crs;
+use super::levels::writer::{LevelsBatch, LevelsWriter};
+use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
+use super::read::ReadFlow;
+use super::simplify::{
+    carrier_square, simplify_cascade_pinned, CascadeFold, CascadeStep, FoldStep, Simplified,
+    SimplifyOptions,
+};
+use super::stream::{decode_selected_geometries, Pass2Timers, StreamRead};
+use crate::diagnostics::Diagnostics;
+use crate::world::{from_metres, Grid};
+
+/// How one emitted level draws its rows.
+pub(super) struct RowLevel<'a> {
+    pub(super) gsd_m: f64,
+    pub(super) zoom: Option<u8>,
+    /// The canonical level: rows as they are.
+    pub(super) verbatim: bool,
+    /// The fine-to-coarse steps ending at this level (#218): its own alone
+    /// when each level simplifies the canonical geometry by itself.
+    pub(super) chain: &'a [CascadeStep],
+    /// `None` at the canonical level, and without clustering.
+    pub(super) clusters: Option<&'a HashMap<usize, ClusterEntry>>,
+}
+
+/// The columns clustering changes per level.
+pub(super) struct ClusterColumns<'a> {
+    /// The source schema, then `point_count` and the category counts.
+    pub(super) schema: Schema,
+    pub(super) accumulated: &'a [usize],
+    pub(super) category: Option<usize>,
+}
+
+/// What pass 2 needs to draw any row.
+pub(super) struct RowPass<'a> {
+    pub(super) diagnostics: &'a Diagnostics,
+    /// The source columns, under the names the file gives them.
+    pub(super) schema: SchemaRef,
+    pub(super) geom_idx: usize,
+    pub(super) crs: Crs,
+    pub(super) grid: Grid,
+    pub(super) simplify: &'a SimplifyOptions,
+    /// #802: the dataset's junction pins.
+    pub(super) pins: Option<&'a JunctionNodes>,
+    pub(super) rows: RowLevels<'a>,
+    /// Parallel to `rows.emitted`.
+    pub(super) levels: Vec<RowLevel<'a>>,
+    pub(super) clustering: Option<ClusterColumns<'a>>,
+    /// Whether lines were coalesced, and `coalesced_count` is written.
+    pub(super) coalesced: bool,
+}
+
+/// Where a geometry lies in [`Drawn::packed`], and its vertices.
+type Packed = (Range<usize>, usize);
+
+/// What one row draws.
+struct Drawn {
+    packed: Vec<u8>,
+    /// Per level; levels that draw the same geometry share it.
+    levels: Vec<Packed>,
+    /// The cells it spans, inclusive.
+    extent: Option<[i64; 4]>,
+    /// Cascade steps that changed nothing, and all of them.
+    steps: (u64, u64),
+}
+
+impl RowPass<'_> {
+    /// The level attributes of the file, in the order [`Self::attributes`]
+    /// gives their values.
+    pub(super) fn attribute_fields(&self) -> Vec<Field> {
+        let mut fields = Vec::new();
+        if let Some(c) = &self.clustering {
+            fields.extend(self.cluster_columns(c).map(|i| c.schema.field(i).clone()));
+        }
+        if self.coalesced {
+            fields.push(Field::new(
+                COALESCED_COUNT_COLUMN,
+                arrow_schema::DataType::Int32,
+                false,
+            ));
+        }
+        fields
+    }
+
+    /// The columns of `c.schema` that differ between levels.
+    fn cluster_columns<'c>(&self, c: &'c ClusterColumns<'_>) -> impl Iterator<Item = usize> + 'c {
+        let source = self.schema.fields().len();
+        (0..c.schema.fields().len()).filter(move |i| *i >= source || c.accumulated.contains(i))
+    }
+
+    /// Per attribute, its values at each level for `rows`, which are the
+    /// input's `globals`.
+    fn attributes(
+        &self,
+        rows: &RecordBatch,
+        globals: &[usize],
+    ) -> Result<Vec<Vec<ArrayRef>>, ConvertError> {
+        let mut attributes = Vec::new();
+        if let Some(c) = &self.clustering {
+            let per_level: Vec<RecordBatch> = self
+                .levels
+                .par_iter()
+                .map(|level| {
+                    apply_cluster_columns(
+                        rows.clone(),
+                        &c.schema,
+                        globals,
+                        level.clusters,
+                        (c.accumulated, c.category),
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            attributes.extend(
+                self.cluster_columns(c)
+                    .map(|i| per_level.iter().map(|b| b.column(i).clone()).collect()),
+            );
+        }
+        if self.coalesced {
+            attributes.push(
+                self.rows
+                    .chains
+                    .iter()
+                    .map(|chains| coalesced_count_column(globals, chains.as_ref()))
+                    .collect(),
+            );
+        }
+        Ok(attributes)
+    }
+
+    /// Input row `g` at every level. `canonical` is its geometry, which only
+    /// a row that draws nothing but chains can lack.
+    fn draw(&self, g: usize, canonical: Option<&Arc<Geometry<f64>>>) -> Drawn {
+        let own = || canonical.expect("a row that draws itself was decoded");
+        let mut out = Drawn {
+            packed: Vec::new(),
+            levels: vec![(0..0, 0); self.levels.len()],
+            extent: None,
+            steps: (0, 0),
+        };
+        let mut fold = CascadeFold::new(self.pins);
+        // Steps of the cascade taken so far.
+        let mut taken = 0;
+        let mut last: Option<(Arc<Geometry<f64>>, Packed)> = None;
+        for (j, level) in self.levels.iter().enumerate().rev() {
+            let simplified = |s: Simplified| match s {
+                Simplified::Keep(s) => Some(Arc::new(s)),
+                Simplified::Dropped => None,
+            };
+            let geom = match self.rows.draw(g, j) {
+                None => None,
+                Some(Draw::Chain) => self.rows.chains[j]
+                    .as_ref()
+                    .and_then(|chains| take_chain_geometry(chains, g))
+                    .map(Arc::new),
+                Some(Draw::Square) => carrier_square(own(), level.gsd_m, level.zoom).map(Arc::new),
+                Some(Draw::Fold) if level.verbatim => Some(Arc::clone(own())),
+                Some(Draw::Fold) if !self.simplify.cascade => simplified(simplify_cascade_pinned(
+                    own(),
+                    level.chain,
+                    self.simplify,
+                    self.diagnostics,
+                    self.pins,
+                )),
+                Some(Draw::Fold) => {
+                    // A level's chain extends the next finer one's, so each
+                    // step is taken once. The first may be long: a zoom
+                    // ceiling writes none of the levels finer than it (#541).
+                    let mut kept = None;
+                    for step in &level.chain[taken..] {
+                        kept = match fold.step(own(), step, self.simplify, self.diagnostics) {
+                            FoldStep::Keep { geom, shared } => {
+                                out.steps.0 += u64::from(shared);
+                                out.steps.1 += 1;
+                                Some(geom)
+                            }
+                            FoldStep::Dropped => None,
+                        };
+                    }
+                    taken = level.chain.len();
+                    kept
+                }
+            };
+            let Some(geom) = geom else { continue };
+            out.levels[j] = match &last {
+                Some((same, at)) if Arc::ptr_eq(same, &geom) => at.clone(),
+                _ => self.pack(&geom, &mut out),
+            };
+            last = Some((geom, out.levels[j].clone()));
+        }
+        out
+    }
+
+    /// Append `g` to a row's geometries.
+    fn pack(&self, g: &Geometry<f64>, out: &mut Drawn) -> Packed {
+        let start = out.packed.len();
+        // As the geometry column would hold it: export draws the same parts.
+        let vertices = with_member(g, |g| {
+            let world = g.map_coords(|c| from_metres(c.x, c.y));
+            // No box: no vertex, so there is nothing to draw.
+            let Some(r) = world.bounding_rect() else {
+                return 0;
+            };
+            let cell = |x, y| self.grid.cell(Coord { x, y });
+            let (x0, y0) = cell(r.min().x, r.max().y);
+            let (x1, y1) = cell(r.max().x, r.min().y);
+            out.extent = Some(match out.extent {
+                None => [x0, y0, x1, y1],
+                Some(e) => [e[0].min(x0), e[1].min(y0), e[2].max(x1), e[3].max(y1)],
+            });
+            self.grid.pack(&mut out.packed, &world);
+            count_vertices(g)
+        });
+        (start..out.packed.len(), vertices)
+    }
+
+    /// The rows of `batch` the file may hold, with what they draw, and the
+    /// vertices drawn at each level.
+    fn process(
+        &self,
+        batch: &RecordBatch,
+        row_offset: usize,
+        timers: &Pass2Timers,
+    ) -> Result<Option<(LevelsBatch, Vec<usize>)>, ConvertError> {
+        let t_decode = Instant::now();
+        // Rows that draw, those that draw their own geometry, and where each
+        // of the first is among the second.
+        let (mut kept, mut own, mut place) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..batch.num_rows() {
+            let mut draws = (0..self.levels.len())
+                .rev()
+                .filter_map(|j| self.rows.draw(row_offset + i, j))
+                .peekable();
+            if draws.peek().is_none() {
+                continue;
+            }
+            kept.push(i);
+            place.push(draws.any(|d| d != Draw::Chain).then(|| {
+                own.push(i);
+                own.len() - 1
+            }));
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        let geoms: Vec<Arc<Geometry<f64>>> =
+            decode_selected_geometries(batch, &own, (self.geom_idx, self.crs), self.diagnostics)?
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+        Pass2Timers::add(&timers.decode, t_decode);
+
+        let t_simplify = Instant::now();
+        let drawn: Vec<Drawn> = kept
+            .par_iter()
+            .zip(&place)
+            .map(|(&i, at)| self.draw(row_offset + i, at.map(|at| &geoms[at])))
+            .collect();
+        drop(geoms);
+        let (shared, steps) = drawn
+            .iter()
+            .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
+        timers.record_cascade_steps(shared, steps);
+        Pass2Timers::add(&timers.simplify, t_simplify);
+
+        let t_build = Instant::now();
+        // The input's columns, then the row numbers the read added.
+        let source = self.schema.fields().len();
+        let mut rows =
+            RecordBatch::try_new(self.schema.clone(), batch.columns()[..source].to_vec())?;
+        let numbers = batch.column(source).as_primitive::<UInt64Type>().values();
+        let input_rows: Vec<u64> = kept.iter().map(|&i| numbers[i]).collect();
+        if kept.len() < batch.num_rows() {
+            let take = UInt32Array::from_iter_values(kept.iter().map(|&i| i as u32));
+            rows = arrow_select::take::take_record_batch(&rows, &take)?;
+        }
+        let globals: Vec<usize> = kept.iter().map(|&i| row_offset + i).collect();
+        let attributes = self.attributes(&rows, &globals)?;
+        let geometry: Vec<BinaryArray> = (0..self.levels.len())
+            .into_par_iter()
+            .map(|j| {
+                let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
+                let mut b = BinaryBuilder::with_capacity(drawn.len(), bytes);
+                for d in &drawn {
+                    b.append_value(&d.packed[d.levels[j].0.clone()]);
+                }
+                b.finish()
+            })
+            .collect();
+        let vertices = (0..self.levels.len())
+            .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
+            .collect();
+        let out = LevelsBatch {
+            rows,
+            input_rows,
+            geometry,
+            attributes,
+            extents: drawn.iter().map(|d| d.extent).collect(),
+        };
+        Pass2Timers::add(&timers.build, t_build);
+        Ok(Some((out, vertices)))
+    }
+
+    /// Read the input once, in order, and write every row that draws.
+    /// Returns the vertices drawn at each level.
+    pub(super) fn run(
+        &self,
+        writer: &mut LevelsWriter,
+        read: StreamRead<'_>,
+        timers: &Pass2Timers,
+    ) -> Result<Vec<usize>, ConvertError> {
+        let (read_depth, _) = split_in_flight(read.in_flight);
+        let mut vertices = vec![0; self.levels.len()];
+        let mut last_progress = Instant::now();
+        scoped_pipe(
+            read_depth,
+            |tx| {
+                read.source.read_with_input_rows(
+                    read.row_groups,
+                    read.read_tuning,
+                    &mut |batch, offset, waited: Duration| {
+                        Pass2Timers::add_dur(&timers.read, waited);
+                        // Gone: the consumer failed, and its error is the one
+                        // reported.
+                        Ok(match tx.send((batch, offset)) {
+                            Ok(()) => ReadFlow::Continue,
+                            Err(_) => ReadFlow::Stop,
+                        })
+                    },
+                )
+            },
+            |rx| -> Result<(), ConvertError> {
+                let stats = for_each_window(
+                    &rx,
+                    read.window,
+                    |(batch, offset): &(RecordBatch, usize)| self.process(batch, *offset, timers),
+                    |(batch, offset), out| {
+                        if let Some((rows, drawn)) = out {
+                            for (total, n) in vertices.iter_mut().zip(drawn) {
+                                *total += n;
+                            }
+                            let t = Instant::now();
+                            writer.write(rows)?;
+                            Pass2Timers::add(&timers.writer_busy, t);
+                        }
+                        // Heartbeat (#242): a planet-scale read takes hours.
+                        if last_progress.elapsed().as_secs() >= 10 {
+                            last_progress = Instant::now();
+                            log::info!(
+                                "[convert] pass 2: {} input row(s) processed",
+                                offset + batch.num_rows()
+                            );
+                        }
+                        Ok(ReadFlow::Continue)
+                    },
+                )?;
+                timers.record_windows(stats);
+                Ok(())
+            },
+        )?;
+        Ok(vertices)
+    }
+}

@@ -19,6 +19,14 @@ impl MemberGeom {
         MemberGeom::Packed(grid, bytes.into())
     }
 
+    /// `bytes`, a valid packed geometry that spans `bbox`, as they are.
+    pub(super) fn of_packed(grid: Grid, bytes: &[u8], bbox: &TileBounds) -> Self {
+        if bytes[0] == 0 {
+            return MemberGeom::Point(geo::Point::new(bbox.lng_min, bbox.lat_min));
+        }
+        MemberGeom::Packed(grid, bytes.into())
+    }
+
     pub(super) fn unpack(&self) -> Result<Geometry<f64>, ExportError> {
         match self {
             MemberGeom::Point(p) => Ok(Geometry::Point(*p)),
@@ -261,7 +269,7 @@ pub(super) struct ExportWorkTally {
 }
 
 pub(super) struct LevelCtx<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     pub(super) level_idx: usize,
@@ -1143,7 +1151,7 @@ impl MemberStore {
 /// level whose render set includes the band — in partitioning mode, band `j`
 /// feeds levels `{j..N}`.
 pub(super) fn fill_member_store(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     ctx: &FanoutCtx<'_>,
     backing: StoreBacking,
     diagnostics: &crate::diagnostics::Diagnostics,

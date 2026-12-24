@@ -532,22 +532,6 @@ impl OverviewReader {
         &self.metadata
     }
 
-    /// Restore original overview row addresses after spatial pruning.
-    pub(crate) fn row_locator(&self, selected: &[usize]) -> crate::input_set::StreamRowLocator {
-        let counts = self
-            .metadata
-            .row_groups()
-            .iter()
-            .map(|group| group.num_rows())
-            .collect();
-        crate::input_set::StreamRowLocator::new(
-            &[counts],
-            Some(&crate::input_set::RowGroupSelection::from_parts(vec![
-                selected.to_vec(),
-            ])),
-        )
-    }
-
     /// `level_idx`'s own row-group band, `start..=end`.
     pub(crate) fn band(&self, level_idx: usize) -> Result<Vec<usize>, ReaderError> {
         let (start, end) = self.level_band(level_idx)?;
@@ -563,7 +547,8 @@ impl OverviewReader {
 /// bbox-pruned selection, the column-statistic queries, and one read of
 /// the band through the file's source (the export's read engine);
 /// then [`super::check::validate_file`]. The file goes through a
-/// temp file because both readers open a path. Returns the rows read. Only
+/// temp file because both readers open a path. A feature-once file (#840) is
+/// read level by level instead. Returns the rows read. Only
 /// the `fuzz/` crate calls this; the `fuzzing` feature is never on in a
 /// normal build.
 #[cfg(feature = "fuzzing")]
@@ -575,6 +560,9 @@ pub fn fuzz_overview_file(bytes: &[u8]) -> Result<usize, Box<dyn std::error::Err
     file.flush()?;
 
     let _ = super::check::validate_file(file.path());
+    if let Ok(reader) = super::levels::reader::LevelsReader::open(file.path()) {
+        return Ok(reader.fuzz_read()?);
+    }
     let reader = OverviewReader::open(file.path())?;
     let _ = reader.geo_metadata_json();
     let _ = reader.finest_level_mean_row_bytes();

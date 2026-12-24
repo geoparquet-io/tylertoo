@@ -840,7 +840,7 @@ pub(crate) struct JoinedTileFitter<'a> {
 
 pub(super) struct OpenedJointSource<'a> {
     pub(super) source: &'a JointSource,
-    pub(super) reader: OverviewReader,
+    pub(super) reader: OverviewFile,
     pub(super) columns: ResolvedColumns,
     pub(super) plane: FilePlane,
     pub(super) zooms: Vec<u8>,
@@ -909,16 +909,15 @@ impl<'a> JoinedTileFitter<'a> {
         let sources = sources
             .into_iter()
             .map(|source| {
-                let reader = OverviewReader::open(&source.path)?;
+                let reader = OverviewFile::open(&source.path)?;
                 let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
                 let band = BandRead {
-                    source: reader.source(),
+                    file: &reader,
                     budget: export_budget(),
                     profile: source.options.profile,
                 };
                 let columns = resolve_export_columns((&reader, band), &source.options, &zooms)?;
-                let crs = crs_from_descriptor(reader.resolved_schema(), &source.path, replay)?;
-                let plane = FilePlane::new(crs, zooms[zooms.len() - 1], &source.options);
+                let plane = reader.plane(zooms[zooms.len() - 1], &source.options, replay)?;
                 let pins = finest_level_pins(
                     (&reader, band),
                     plane,
@@ -1000,7 +999,7 @@ impl<'a> JoinedTileFitter<'a> {
                 let ctx = LevelCtx {
                     reader,
                     band: BandRead {
-                        source: reader.source(),
+                        file: reader,
                         budget: export_budget(),
                         profile: source.options.profile,
                     },

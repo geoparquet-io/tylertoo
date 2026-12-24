@@ -3270,7 +3270,7 @@ mod tests {
         let cfg = AssignConfig::default();
         let feats: Vec<AssignFeature> = (0..40)
             .map(|i| {
-                let mut f = poly(i, i as f64 * 0.5, 0.0, i as f64 * 0.5 + 0.2, 0.2);
+                let mut f = poly_deg(i, i as f64 * 0.5, 0.0, i as f64 * 0.5 + 0.2, 0.2);
                 if i % 3 == 0 {
                     // Spread across levels: `i % 3` inside this branch is
                     // always 0, so the original only ever exercised entry
@@ -4981,7 +4981,7 @@ mod tests {
         let mut feats: Vec<AssignFeature> = Vec::new();
         for i in 0..200 {
             let base = (i % 20) as f64 * 0.01;
-            feats.push(poly(
+            feats.push(poly_deg(
                 i,
                 base,
                 base,
@@ -5013,7 +5013,7 @@ mod tests {
         // A polygon far below the coarse level's visibility gate: normally
         // stuck at the finest level, but eligible at a point-band level
         // (where it is rendered as a dot).
-        let small = poly(0, 0.0, 0.0, 0.001, 0.001);
+        let small = poly_deg(0, 0.0, 0.0, 0.001, 0.001);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
 
@@ -5038,8 +5038,8 @@ mod tests {
     #[test]
     fn banded_empty_flags_match_plain_assign() {
         let feats = [
-            poly(0, 0.0, 0.0, 5.0, 5.0),
-            poly(1, 10.0, 10.0, 10.001, 10.001),
+            poly_deg(0, 0.0, 0.0, 5.0, 5.0),
+            poly_deg(1, 10.0, 10.0, 10.001, 10.001),
         ];
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
@@ -5060,8 +5060,8 @@ mod tests {
         // level: with the band, only ONE wins the cell (the other stays
         // finer) — proof the point grid (point_thinning factor) applies
         // rather than every polygon passing the bypassed gate.
-        let a = poly(0, 0.0, 0.0, 0.002, 0.002);
-        let b = poly(1, 0.003, 0.003, 0.004, 0.004);
+        let a = poly_deg(0, 0.0, 0.0, 0.002, 0.002);
+        let b = poly_deg(1, 0.003, 0.003, 0.004, 0.004);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
         let out = assign_levels_banded(
@@ -5086,8 +5086,8 @@ mod tests {
         // cells (1×gsd(2) ≈ 0.088 deg) but the SAME point-thinning cell
         // (4×gsd(2) ≈ 0.35 deg). A square band must admit BOTH — gate
         // bypassed, but thinning on the polygon grid, not the point grid.
-        let a = poly(0, 0.0, 0.0, 0.001, 0.001);
-        let b = poly(1, 0.15, 0.0, 0.151, 0.001);
+        let a = poly_deg(0, 0.0, 0.0, 0.001, 0.001);
+        let b = poly_deg(1, 0.15, 0.0, 0.151, 0.001);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
 
@@ -5132,11 +5132,8 @@ mod tests {
         // A sub-gate line stays gated at a point-band level: the band selects
         // the POLYGON representation only.
         let line = AssignFeature {
-            index: 0,
-            bbox: [0.0, 0.0, 0.001, 0.001],
             kind: FeatureKind::Line,
-            sort_key: None,
-            entry_level: None,
+            ..poly_deg(0, 0.0, 0.0, 0.001, 0.001)
         };
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();

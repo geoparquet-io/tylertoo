@@ -21,16 +21,16 @@ use super::super::convert::ConvertOptions;
 use super::super::ladder::EntryZoomLadder;
 use super::super::level::{Mode, OverviewsMeta, UNRECORDED_LINE_THINNING};
 use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
-use super::super::reader::OverviewReader;
 use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
-    export_level_groups, for_each_member_key, group_schedule, key_to_xy, plan_level, plan_levels,
-    size_bboxes, sort_tile_for_encode, split_tiles, tile_box, tile_fit, tile_key, unpack_tile,
-    BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
-    ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory,
-    LevelScan, Member, PackedMember, PartitionBudget, PublishedNames, ResolvedFeatureId,
-    StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
+    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, split_tiles, tile_box, tile_fit,
+    tile_key, unpack_tile, BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx,
+    ExportOptions, ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx,
+    LevelMemory, LevelScan, Member, PackedMember, PartitionBudget, PublishedNames,
+    ResolvedFeatureId, StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT,
+    DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
 use crate::tile::{TileBounds, TileCoord};
@@ -750,7 +750,7 @@ impl VdScan {
 /// What the probe reads with: the export's own inputs.
 #[derive(Clone, Copy)]
 pub(super) struct Probe<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     pub(super) band: BandRead<'a>,
     pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
@@ -1312,7 +1312,6 @@ mod tests {
     use super::super::super::config::ConfigError;
     use super::super::super::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
     use super::super::super::level::{EntryZoomProvenance, Mode};
-    use super::super::super::reader::OverviewReader;
     use super::super::super::testutil;
     use super::super::super::tiles::{TilesError, TilesOptions};
     use super::super::{export_pmtiles, ExportError, ExportOptions};
@@ -1497,7 +1496,7 @@ mod tests {
     fn footer_thinning_and_unlisted_rungs_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let ov = overview(dir.path(), 64, ConvertOptions::default());
-        let meta = OverviewReader::open(&ov).unwrap().meta().clone();
+        let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
         super::check_file(&meta, Mode::Duplicating).expect("a default overview is accepted");
 
         // #964: 1 was the default, so files do not record it; any other
@@ -1511,7 +1510,7 @@ mod tests {
             convert.assign.line_thinning = factor;
             assert_eq!(super::check_convert(&convert, false).is_ok(), accepted);
             let ov = overview(dir.path(), 64, convert);
-            let meta = OverviewReader::open(&ov).unwrap().meta().clone();
+            let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
             assert_eq!(
                 meta.generalization.as_ref().unwrap().line_thinning,
                 recorded
@@ -1627,13 +1626,13 @@ mod tests {
 
     /// Rule A′ for an overview, through the export's own scan.
     fn plan(ov: &Path) -> VdPlan {
-        let reader = OverviewReader::open(ov).unwrap();
+        let reader = super::OverviewFile::open(ov).unwrap();
         let meta = reader.meta().clone();
         let zooms = resolve_level_zooms(&meta, reader.num_levels()).unwrap();
         let mut scan = VdScan::new(&meta, reader.geo_metadata_json(), zooms).unwrap();
         let scans = scan_all_levels(
             &reader,
-            test_band(reader.source()),
+            test_band(&reader),
             super::super::plane::FilePlane::new(super::super::Crs::Epsg3857, 14, &vd()),
             &vd(),
             &ExportTimers::default(),
@@ -1765,7 +1764,7 @@ mod tests {
         geoms.push(square(9.0, 44.0, 3.0));
         let v = vec![1.0; geoms.len()];
         let ov = overview_v(dir.path(), &geoms, &v, 8, ConvertOptions::default());
-        let reader = OverviewReader::open(&ov).unwrap();
+        let reader = super::OverviewFile::open(&ov).unwrap();
         let first = reader.meta().levels.len();
         assert!(first > 1);
         let plan = plan(&ov);
@@ -1872,7 +1871,7 @@ mod tests {
         // Past the gate, so simplification collapses the small square.
         convert.assign.polygon_visibility = 0.0;
         let ov = overview_v(dir.path(), &geoms, &v, 4, convert);
-        let reader = OverviewReader::open(&ov).unwrap();
+        let reader = super::OverviewFile::open(&ov).unwrap();
         assert!(reader.meta().levels.len() > 1);
         let plan = plan(&ov);
         for z in 0..4 {
@@ -2209,7 +2208,7 @@ mod tests {
             vec![line, square(-70.2, -30.2, 0.1), pt(-70.05, -30.05)],
             8,
         );
-        let reader = OverviewReader::open(&ov).unwrap();
+        let reader = super::OverviewFile::open(&ov).unwrap();
         assert_eq!(
             super::file_kinds(reader.geo_metadata_json()),
             super::Kinds::Mixed

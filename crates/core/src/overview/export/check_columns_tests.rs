@@ -23,11 +23,13 @@ const ROWS: usize = 6;
 
 /// Extra input columns: every reserved name and its case and `_` variants, and
 /// one of each type an option treats differently.
-const COLUMNS: [&str; 16] = [
+const COLUMNS: [&str; 18] = [
     "level",
     "LEVEL",
     "level_",
     "input_row",
+    "extent",
+    "Levels",
     "point_count",
     "Point_Count",
     "point_count_",
@@ -45,7 +47,7 @@ const COLUMNS: [&str; 16] = [
 fn column(name: &str) -> (Field, Arc<dyn Array>) {
     let n = ROWS as i64;
     let array: Arc<dyn Array> = match name {
-        "kind" => Arc::new(StringArray::from(vec!["a", "b", "a", "b", "a", "a"])),
+        "kind" => return labels(name),
         "ratio" => Arc::new(Float64Array::from(vec![0.5; ROWS])),
         "blob" => Arc::new(BinaryArray::from(vec![b"x".as_ref(); ROWS])),
         "code" => Arc::new(DictionaryArray::new(
@@ -61,6 +63,14 @@ fn column(name: &str) -> (Field, Arc<dyn Array>) {
         _ => Arc::new(Int64Array::from_iter_values(0..n)),
     };
     (Field::new(name, array.data_type().clone(), false), array)
+}
+
+fn labels(name: &str) -> (Field, Arc<dyn Array>) {
+    let array = StringArray::from(vec!["a", "b", "a", "b", "a", "a"]);
+    (
+        Field::new(name, array.data_type().clone(), false),
+        Arc::new(array),
+    )
 }
 
 fn geometries(lines: bool, joined: bool) -> Vec<Option<Geometry<f64>>> {
@@ -89,10 +99,10 @@ fn names(schema: &Schema) -> Vec<String> {
 }
 
 /// The export's verdict on `options`, from the written file.
-fn exported(reader: &OverviewReader, options: &ExportOptions) -> Result<(), String> {
+fn exported(reader: &OverviewFile, options: &ExportOptions) -> Result<(), String> {
     options.check().map_err(|e| e.to_string())?;
     let band = BandRead {
-        source: reader.source(),
+        file: reader,
         budget: MemoryBudget::with_available(None),
         profile: options.profile,
     };
@@ -143,7 +153,7 @@ fn a_name_the_withheld_counter_frees_is_let_through() {
         })
     };
     convert_to_overviews(&input, &overview, &convert).unwrap();
-    let reader = OverviewReader::open(&overview).unwrap();
+    let reader = OverviewFile::open(&overview).unwrap();
     let options = ExportOptions {
         feature_id: Some("COALESCED_COUNT".into()),
         ..ExportOptions::default()
@@ -167,10 +177,14 @@ proptest! {
     fn early_check_agrees_with_the_export(
         extra in subsequence(COLUMNS.to_vec(), 0..=6),
         (lines, joined, covering) in any::<(bool, bool, bool)>(),
-        (cluster, categories, coalesce, partitioning) in any::<(bool, bool, bool, bool)>(),
+        (cluster, coalesce, partitioning) in any::<(bool, bool, bool)>(),
+        categories in proptest::option::of(0usize..6),
         kept in selection(),
         published in selection(),
     ) {
+        // Counted by a column of any name, a reserved one too.
+        let clustered = cluster && !partitioning;
+        let categories = categories.filter(|_| clustered).and_then(|i| extra.get(i).copied());
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
         let overview = dir.path().join("overview.parquet");
@@ -178,12 +192,14 @@ proptest! {
             &input,
             &geometries(lines, joined),
             covering,
-            extra.iter().map(|name| column(name)).collect(),
+            extra
+                .iter()
+                .map(|name| if categories == Some(*name) { labels(name) } else { column(name) })
+                .collect(),
         );
         let convert = ConvertOptions {
-            cluster: cluster && !partitioning,
-            cluster_categories: (cluster && !partitioning && categories && extra.contains(&"kind"))
-                .then(|| "kind".to_string()),
+            cluster: clustered,
+            cluster_categories: categories.map(String::from),
             coalesce_lines: coalesce,
             mode: if partitioning { Mode::Partitioning } else { Mode::Duplicating },
             properties: kept,
@@ -203,8 +219,9 @@ proptest! {
             let _ = check(&ExportOptions::default().with_string_properties(vec!["id".into()]));
             return Ok(());
         }
-        let reader = OverviewReader::open(&overview).unwrap();
-        for name in names(reader.schema()) {
+        let reader = OverviewFile::open(&overview).unwrap();
+        let labelled = ["", "_"].map(|end| format!("{}{end}:a", categories.unwrap_or("kind")));
+        for name in names(reader.schema()).into_iter().chain(labelled) {
             let base = || ExportOptions {
                 properties: published.clone(),
                 ..ExportOptions::default()
@@ -227,7 +244,7 @@ proptest! {
                     && (name.to_lowercase().starts_with("coalesced_count")
                         || published.include.iter().flatten().chain(&published.exclude)
                             .any(|n| n == "coalesced_count")))
-                    || name.starts_with("kind:");
+                    || name.contains(':');
                 if early.is_ok() && !of_the_data {
                     prop_assert!(late.is_ok(), "missed {name:?}: {late:?}\n{options:?}");
                 }

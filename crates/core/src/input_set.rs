@@ -47,6 +47,7 @@ use tylertoo_io::{KeyValue, ParquetMetaData};
 #[cfg(feature = "remote")]
 use crate::input::is_remote_scheme;
 use crate::input::{url_scheme, FetchStats, InputError, InputSource};
+use crate::overview::convert::BboxQuery;
 
 /// A resolved conversion input: one parquet file/object, or an ordered set
 /// of local parquet partitions read as one logical dataset.
@@ -73,6 +74,44 @@ pub struct SingleSource {
     meta: std::sync::OnceLock<PartMeta>,
     /// Root columns every read is restricted to (#386); `None` = all.
     projection: std::sync::OnceLock<Vec<usize>>,
+    /// What every read is restricted to ([`ConvertSource::leaf_view`]).
+    view: Option<Box<LeafView>>,
+}
+
+/// Part of a Parquet file.
+#[derive(Debug, Default)]
+pub(crate) struct LeafView {
+    /// The leaves read, of the roots a read asks for.
+    pub leaves: Vec<usize>,
+    pub rows: Option<ViewRows>,
+}
+
+/// The rows of a file a [`LeafView`] reads, in batches of any size.
+#[derive(Debug)]
+pub(crate) struct ViewRows {
+    /// Per row group, the rows decoded; `None` = all.
+    pub decoded: Arc<Vec<Option<tylertoo_io::RowSelection>>>,
+    /// Of those, a read that has this struct column delivers the rows whose
+    /// first child, a binary one, holds any bytes.
+    pub filled: String,
+}
+
+impl ViewRows {
+    fn keep(&self, batch: RecordBatch) -> Result<RecordBatch, arrow_schema::ArrowError> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::Array;
+        let Some(column) = batch.column_by_name(&self.filled) else {
+            return Ok(batch);
+        };
+        let bytes = column.as_struct().column(0).as_binary::<i32>();
+        let filled: arrow_array::BooleanArray = (0..bytes.len())
+            .map(|i| Some(bytes.is_valid(i) && bytes.value_length(i) > 0))
+            .collect();
+        if filled.true_count() == batch.num_rows() {
+            return Ok(batch);
+        }
+        arrow_select::filter::filter_record_batch(&batch, &filled)
+    }
 }
 
 impl SingleSource {
@@ -85,6 +124,7 @@ impl SingleSource {
             source,
             meta: std::sync::OnceLock::new(),
             projection: std::sync::OnceLock::new(),
+            view: None,
         }
     }
 
@@ -411,12 +451,13 @@ impl RowGroupSelection {
 ///
 /// A run never straddles a part boundary, so parallel readers can be merged
 /// back into the exact order [`SourceStream`] would have produced: parts stay
-/// sequential, and within a part the runs are ascending and disjoint.
+/// sequential, and a part's runs keep the selection's order (ascending
+/// without one).
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSegment {
     /// Index into [`ConvertSource::parts`].
     pub(crate) part: usize,
-    /// The part's LOCAL row-group indices, ascending.
+    /// The part's LOCAL row-group indices, in the selection's order.
     pub(crate) row_groups: Vec<usize>,
     /// Rows the run holds, per the footer. Sizing only — the merge counts the
     /// rows it actually sees.
@@ -451,6 +492,9 @@ pub struct SourceStream<'a> {
     /// Each part's resolved schema, which reprojects its batches (#670).
     resolved: Vec<Arc<crate::resolved_schema::ResolvedSchema>>,
     projection: Option<Vec<usize>>,
+    /// [`LeafView::leaves`].
+    leaves: Option<&'a [usize]>,
+    rows: Option<&'a ViewRows>,
     row_groups: Option<Vec<Vec<usize>>>,
     batch_size: usize,
     /// Threads each local part's batches decode on
@@ -478,6 +522,53 @@ impl ConvertSource {
         let single = SingleSource::new(source);
         single.meta.get_or_init(|| PartMeta::new(resolved, footer));
         ConvertSource::Single(single)
+    }
+
+    /// [`Self::single_parsed`] over a local file, restricted to `view`: a
+    /// struct column reads, prices and shows only the children it keeps
+    /// (#840: one level of an overview). Sizes and row counts stay those of
+    /// whole row groups. `resolved` and
+    /// [`Self::schema`] describe the restricted columns, whose roots keep
+    /// their file positions.
+    pub(crate) fn leaf_view(
+        source: InputSource,
+        resolved: crate::resolved_schema::ResolvedSchema,
+        footer: ReaderMetadata,
+        view: LeafView,
+    ) -> Self {
+        debug_assert!(!source.is_remote(), "staging plans whole roots");
+        let mut single = SingleSource::new(source);
+        single.view = Some(Box::new(view));
+        let mut meta = PartMeta::new(resolved, footer);
+        meta.schema = Arc::new(meta.resolved.schema().clone());
+        single.meta.get_or_init(|| meta);
+        ConvertSource::Single(single)
+    }
+
+    /// The leaves of `roots` (file columns; `None` = every one) that reads of
+    /// this source decode. `None` = every leaf of the file.
+    fn leaf_mask(
+        &self,
+        reader: &ReaderMetadata,
+        roots: Option<&[usize]>,
+    ) -> Option<tylertoo_io::ProjectionMask> {
+        leaf_mask(reader, roots, self.leaves())
+    }
+
+    fn view(&self) -> Option<&LeafView> {
+        match self {
+            ConvertSource::Single(s) => s.view.as_deref(),
+            ConvertSource::Multi(_) => None,
+        }
+    }
+
+    pub(crate) fn leaves(&self) -> Option<&[usize]> {
+        self.view().map(|v| v.leaves.as_slice())
+    }
+
+    /// The rows a read delivers, when not all of them.
+    pub(crate) fn view_rows(&self) -> Option<&ViewRows> {
+        self.view()?.rows.as_ref()
     }
 
     /// Resolve a CLI-style input string:
@@ -999,6 +1090,7 @@ impl ConvertSource {
             let descr = parquet.file_metadata().schema_descr();
             let leaves: Vec<usize> = (0..descr.num_columns())
                 .filter(|&leaf| descr.get_column_root_idx(leaf) == root)
+                .filter(|leaf| self.leaves().is_none_or(|l| l.contains(leaf)))
                 .collect();
             for rg in crate::input::selected_groups(&parquet, picked) {
                 for &leaf in &leaves {
@@ -1063,25 +1155,29 @@ impl ConvertSource {
 
     /// Per-part bbox row-group selection (#102): applies the single-file
     /// covering-statistics pruning to each part independently.
-    /// `bbox_m` is `[xmin, ymin, xmax, ymax]` in Web Mercator meters.
+    /// `b` is tested with its copies one world width away, as a shard reads.
     ///
     /// # Errors
     ///
     /// Returns an [`InputError`] if a part's footer cannot be read.
-    pub fn select_row_groups(&self, bbox_m: &[f64; 4]) -> Result<RowGroupSelection, InputError> {
-        self.select_row_groups_any(std::slice::from_ref(bbox_m))
+    pub fn select_row_groups(
+        &self,
+        b: &crate::tile::TileBounds,
+    ) -> Result<RowGroupSelection, InputError> {
+        let q = BboxQuery::new(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max]);
+        self.select_row_groups_any(&q)
     }
 
     /// [`Self::select_row_groups`] keeping a row group that intersects any
-    /// of `boxes`: a `--bbox` and its copies one world width away (#643).
+    /// box of `query`: a `--bbox` and its copies one world width away (#643).
     pub(crate) fn select_row_groups_any(
         &self,
-        boxes: &[[f64; 4]],
+        query: &BboxQuery,
     ) -> Result<RowGroupSelection, InputError> {
         let per_part = self
             .metas()?
             .iter()
-            .map(|m| m.resolved.select_row_groups(boxes))
+            .map(|m| m.resolved.select_row_groups(query.boxes()))
             .collect();
         Ok(RowGroupSelection(per_part))
     }
@@ -1172,12 +1268,7 @@ impl ConvertSource {
                 continue;
             }
             let reader = m.footer(&self.parts()[pi])?;
-            let mask = roots.as_deref().map(|roots| {
-                tylertoo_io::ProjectionMask::roots(
-                    reader.metadata().file_metadata().schema_descr(),
-                    roots.iter().copied(),
-                )
-            });
+            let mask = self.leaf_mask(&reader, roots.as_deref());
             rows = tylertoo_io::read_batch_plan(&reader, picked, mask.as_ref(), rows, limit);
         }
         Ok(rows)
@@ -1376,6 +1467,8 @@ impl ConvertSource {
             metas,
             resolved,
             projection,
+            leaves: self.leaves(),
+            rows: self.view_rows(),
             row_groups: plan.row_groups.map(|s| s.0.clone()),
             batch_size: plan.batch_size.max(1),
             decode_threads: 1,
@@ -1389,7 +1482,7 @@ impl ConvertSource {
     /// **at most** `target_rows` rows each (#494).
     ///
     /// Segments are emitted in exactly the order [`SourceStream`] would read
-    /// them — parts in order, row groups ascending within a part — and never
+    /// them — parts in order, a part's row groups in the selection's order — and never
     /// straddle a part boundary, which is what lets a set of parallel readers
     /// be merged back into a single in-order stream. A part with an empty
     /// selection yields no segments at all, matching the sequential reader,
@@ -1405,7 +1498,8 @@ impl ConvertSource {
     /// exactly the stream
     /// [`overview::plan_state::rebase_plan_for_shard`](crate::overview::plan_state)
     /// re-addresses the convert plan's row-indexed tables onto, in the same
-    /// part-then-ascending-row-group order. If either side's ordering ever
+    /// part-then-ascending-row-group order, which its ascending selection
+    /// gives. If either side's ordering ever
     /// changed, every shard would read the wrong winner byte — silently.
     ///
     /// **`target_rows` is a ceiling, not an average.** The caller sets it to
@@ -1900,6 +1994,24 @@ fn describe_metadata_diff(
     "maps differ".to_string()
 }
 
+/// The leaves of `roots` that are in `leaves` (`None`: no restriction).
+fn leaf_mask(
+    reader: &ReaderMetadata,
+    roots: Option<&[usize]>,
+    leaves: Option<&[usize]>,
+) -> Option<tylertoo_io::ProjectionMask> {
+    let descr = reader.metadata().file_metadata().schema_descr();
+    let mut mask = roots.map(|r| tylertoo_io::ProjectionMask::roots(descr, r.iter().copied()));
+    if let Some(leaves) = leaves {
+        let leaves = tylertoo_io::ProjectionMask::leaves(descr, leaves.iter().copied());
+        match &mut mask {
+            Some(mask) => mask.intersect(&leaves),
+            None => mask = Some(leaves),
+        }
+    }
+    mask
+}
+
 /// Partition 0's schema with nullability OR-ed across all parts
 /// (any-nullable ⇒ nullable); schema-level metadata from partition 0.
 fn union_schema(metas: &[PartMeta]) -> SchemaRef {
@@ -1925,8 +2037,11 @@ impl SourceStream<'_> {
             .as_ref()
             .expect("an opened part has a selection, so its footer");
         let mut builder = self.parts[i].open_with_metadata(meta)?;
-        if let Some(cols) = &self.projection {
-            builder = builder.with_projection_roots(cols.iter().copied());
+        if let Some(mask) = leaf_mask(meta, self.projection.as_deref(), self.leaves) {
+            builder = builder.with_projection(mask);
+        }
+        if let Some(rows) = self.rows {
+            builder = builder.with_selected_rows(rows.decoded.clone());
         }
         if let Some(sel) = &self.row_groups {
             builder = builder.with_row_groups(sel[i].clone());
@@ -1949,11 +2064,20 @@ impl Iterator for SourceStream<'_> {
             if let Some(reader) = &mut self.current {
                 match reader.next() {
                     Some(Ok(batch)) => {
+                        let batch = match self.rows.map(|rows| rows.keep(batch.clone())) {
+                            None => batch,
+                            Some(Ok(kept)) if kept.num_rows() == 0 => continue,
+                            Some(Ok(kept)) => kept,
+                            Some(Err(e)) => {
+                                self.done = true;
+                                return Some(Err(InputError::Arrow(e)));
+                            }
+                        };
                         return Some(
                             self.resolved[self.part_idx]
                                 .in_working_crs(batch)
                                 .map_err(InputError::Arrow),
-                        )
+                        );
                     }
                     Some(Err(e)) => {
                         self.done = true;

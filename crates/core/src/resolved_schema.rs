@@ -538,18 +538,21 @@ impl ResolvedSchema {
 
     /// Validate output → source rename provenance against the physical fields.
     /// A source name denotes the column the producer reserved in this file;
-    /// the original input schema is not part of an overview footer.
+    /// the original input schema is not part of an overview footer. A name only
+    /// feature-once files reserve may be absent: the per-level layout has no
+    /// such column, nor a file whose rows never had the label it would name.
     pub(crate) fn validate_renames(&self) -> std::result::Result<(), String> {
         let mut problems = Vec::new();
         for (output, source) in self.renames() {
             if self.schema().column_with_name(output).is_none() {
                 problems.push(format!("output column {output:?} is absent"));
             }
-            if !self
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| f.name().eq_ignore_ascii_case(source))
+            if !crate::overview::levels::reserves(source)
+                && !self
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().eq_ignore_ascii_case(source))
             {
                 problems.push(format!("source column {source:?} is absent"));
             }
@@ -562,14 +565,6 @@ impl ResolvedSchema {
         } else {
             Err(problems.join("; "))
         }
-    }
-
-    /// Restore data property names without colliding with published columns.
-    pub(crate) fn publication_names(
-        &self,
-        suppressed: &HashSet<String>,
-    ) -> HashMap<String, String> {
-        publication_names(self.schema(), self.renames(), suppressed)
     }
     /// Another annotated geometry field selected by the legacy name heuristic.
     pub(crate) fn geometry_name_disagreement(&self) -> Option<&str> {
@@ -705,6 +700,7 @@ fn property_indices(
         .filter(|(i, f)| {
             Some(*i) != geometry_index
                 && !geometry_columns.contains(f.name())
+                && !crate::overview::levels::is_own_column(f)
                 && (!schema
                     .metadata()
                     .contains_key(crate::overview::level::OVERVIEWS_KEY)
@@ -759,8 +755,9 @@ fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
     schema
         .metadata()
         .get(crate::overview::level::OVERVIEWS_KEY)
-        .and_then(|j| crate::overview::level::OverviewsMeta::from_json(j).ok())
-        .and_then(|m| m.generalization.and_then(|g| g.renamed_columns))
+        // The one field every version of the object keeps in the same place.
+        .and_then(|j| serde_json::from_str::<Value>(j).ok())
+        .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
         .unwrap_or_default()
 }
 
