@@ -75,13 +75,9 @@ pub(in crate::overview) struct GroupCap {
     pub rows: usize,
     /// Bytes of geometry, text and binary values, plus 8 a column.
     pub bytes: u64,
-}
-
-impl GroupCap {
-    /// Rows waiting in the product's groups that are not yet full, in total.
-    pub(in crate::overview) fn waiting(self) -> u64 {
-        self.bytes.saturating_mul(4)
-    }
+    /// Bytes waiting in the product's groups that are not yet full, in total:
+    /// the largest of them then ends.
+    pub waiting: u64,
 }
 
 /// Rows with everything they draw, in input order.
@@ -335,7 +331,7 @@ impl LevelsWriter {
             waiting += weights[row];
             let full = if p.rows >= cap.rows || p.bytes >= cap.bytes {
                 Some(band)
-            } else if waiting >= cap.waiting() {
+            } else if waiting >= cap.waiting {
                 (0..self.pending.len()).max_by_key(|&b| (self.pending[b].bytes, b))
             } else {
                 None

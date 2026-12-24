@@ -165,6 +165,7 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         row_group: GroupCap {
             rows: 100,
             bytes: 1 << 20,
+            waiting: 4 << 20,
         },
     }
 }
@@ -349,6 +350,7 @@ fn product_row_groups_are_pure_capped_and_independent_of_batches() {
     let bytes = GroupCap {
         rows: ROWS,
         bytes: 20_000,
+        waiting: 80_000,
     };
     let small = LevelsWriterOptions {
         row_group: bytes,
@@ -412,6 +414,7 @@ fn row_groups_are_selected_by_level_and_cells() {
         row_group: GroupCap {
             rows: 2,
             bytes: 1 << 20,
+            waiting: 4 << 20,
         },
         ..options(Layout::Working)
     };
@@ -1099,6 +1102,7 @@ fn check_case(case: &Case) {
         row_group: GroupCap {
             rows: case.cap.0,
             bytes: case.cap.1,
+            waiting: 4 * case.cap.1,
         },
         ..options(case.layout)
     };
