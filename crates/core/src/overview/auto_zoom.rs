@@ -17,6 +17,22 @@
 //! Distances are Web Mercator meters (EPSG:4326 latitude deltas are scaled by
 //! `1 / cos(latitude)`), the same space tile pixels are measured in.
 //!
+//! That estimate says where features can be told apart, not whether their
+//! coordinates are drawn accurately there, so two more rules can only
+//! deepen it, up to the same ceiling:
+//!
+//! - **vertex spacing**: the tile grid step is at most half the 25th
+//!   percentile of the gaps between consecutive vertices, over a bounded
+//!   sample of lines and polygons.
+//! - **minimum**: never coarser than [`AUTO_MIN_DETAIL_ZOOM`].
+//!
+//! Thinning keeps counting from the estimate, not from the deeper zoom
+//! (`ConvertOptions::thinning_base_zoom`, tippecanoe's base zoom): coarse
+//! zooms keep the features they had (lines and polygons there are simplified
+//! from a deeper level, so a few vertices move), and every zoom from the
+//! estimate down keeps every feature and only removes vertices. Partitioning mode takes the estimate alone:
+//! it stores each feature once, unsimplified, so a deeper level would be empty.
+//!
 //! With neither signal (a single location, or only empty geometries) the
 //! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does.
 //!
@@ -30,9 +46,10 @@
 //! GeoParquet 1.1 bbox covering whose four fields are all `f64`
 //! validated against footer statistics by `ResolvedSchema`, the sample
 //! projects ONLY the covering struct and
-//! takes each sampled row's bbox from it — no geometry bytes are read at all,
-//! which on gpio-optimized input (the documented input contract) turns the
-//! pre-conversion read from the file's dominant column into its smallest.
+//! takes each sampled row's bbox from it. No geometry bytes are read for the
+//! estimate (the shape sample described below reads them for lines and
+//! polygons only), which on gpio-optimized input (the documented input
+//! contract) turns that read from the file's dominant column into its smallest.
 //! Otherwise the geometry column is projected and the bbox is computed
 //! straight from the GeoArrow scalars. Both signals are pure functions of the
 //! f64 bboxes, so the two paths resolve the IDENTICAL zoom for the same rows;
@@ -43,7 +60,8 @@
 //! contains a geometry value").
 //!
 //! Either way that bounds memory and geometry work, not I/O: the selected
-//! row groups' sampled column is still read once.
+//! row groups' sampled column is still read once. The shape sample then reads
+//! the geometry column of at most 8 row groups (`DETAIL_ROW_GROUPS`). Points have no extent, so an input of points skips it.
 //!
 //! How this differs from tippecanoe's method (4096-unit resolution, vertex
 //! spacing, quadkey deltas) and why the whole-file footer statistics are not
@@ -64,12 +82,12 @@ use geoarrow_array::GeoArrowArrayAccessor;
 
 use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
 use crate::diagnostics::{CoveringWarning, Diagnostic, Diagnostics};
-use crate::input_set::{ConvertSource, ReadPlan};
+use crate::input_set::{ConvertSource, ReadPlan, RowGroupSelection};
 use crate::tile::MAX_LATITUDE;
 
 use super::convert::{prepare_staging, validate_options, ConvertError, ConvertOptions, LevelPlan};
 use super::filter::{parse_filter, BoundFilter};
-use super::level::{Crs, WEBMERC_CIRCUMFERENCE_M};
+use super::level::{Crs, Mode, WEBMERC_CIRCUMFERENCE_M};
 use super::memory::MemoryBudget;
 use super::read::{read_staged, ReadFlow};
 use super::stream::reserve_rolling_stage;
@@ -84,6 +102,19 @@ pub const AUTO_MAX_ZOOM_CEILING: u8 = 16;
 /// Upper bound on how many rows the estimator converts to a bbox, whatever
 /// the input size — `O(sample)` memory and geometry work.
 pub(crate) const AUTO_ZOOM_SAMPLE_CAP: usize = 200_000;
+
+/// The coarsest zoom `auto` picks unless capped: its grid step is 9.6 m, so
+/// a point moves less than 7 m (half a grid cell's diagonal).
+pub const AUTO_MIN_DETAIL_ZOOM: u8 = 10;
+
+/// Percentile of the vertex gaps the grid step must resolve.
+const DETAIL_GAP_PERCENTILE: f64 = 0.25;
+
+/// Bounds on the shape sample: row groups read, features measured, and
+/// vertex gaps held.
+const DETAIL_ROW_GROUPS: usize = 8;
+const DETAIL_FEATURES: u64 = 20_000;
+const DETAIL_GAPS: usize = 1_000_000;
 
 /// Tile width, in pixels, the resolvable distance is compared against: the
 /// standard 256 px web-map tile. tippecanoe instead resolves at its full
@@ -213,7 +244,10 @@ impl MaxZoom {
         let mut evidence = estimate_max_zoom(source, options)?;
         evidence.ceiling = evidence.ceiling.min(max_zoom);
         evidence.chosen_zoom = evidence.chosen_zoom.min(evidence.ceiling);
+        evidence.estimate_zoom = evidence.estimate_zoom.min(evidence.ceiling);
         evidence.log();
+        options.thinning_base_zoom =
+            (evidence.estimate_zoom < evidence.chosen_zoom).then_some(evidence.estimate_zoom);
         options.levels = LevelPlan::ZoomRange {
             min_zoom,
             max_zoom: evidence.chosen_zoom,
@@ -267,6 +301,11 @@ pub struct AutoZoomEvidence {
     pub nearby_spacing_m: f64,
     /// `min(typical_extent_m, nearby_spacing_m)` over the available signals.
     pub resolvable_m: f64,
+    /// The zoom `resolvable_m` alone gives; thinning counts from it.
+    pub estimate_zoom: u8,
+    /// 25th-percentile gap between consecutive vertices of the sampled lines
+    /// and polygons, in Web Mercator meters; `None` when none was measured.
+    pub vertex_gap_m: Option<f64>,
     /// The zoom this evidence resolved to.
     pub chosen_zoom: u8,
     /// The floor `chosen_zoom` was clamped to.
@@ -280,14 +319,46 @@ pub struct AutoZoomEvidence {
 }
 
 impl AutoZoomEvidence {
+    /// Deepen the estimate until the tile grid resolves the shapes and points.
+    fn deepen(mut self) -> Self {
+        for (rule_zoom, _) in self.rules() {
+            self.chosen_zoom = self.chosen_zoom.max(rule_zoom.min(self.ceiling));
+        }
+        self
+    }
+
+    /// The zoom each rule asks for, and its name.
+    fn rules(&self) -> [(u8, &'static str); 3] {
+        let spacing = self.vertex_gap_m.map_or(0, |gap| {
+            let extent = f64::from(super::export::DEFAULT_EXTENT);
+            zoom_for_step(gap / 2.0, extent, self.ceiling)
+        });
+        [
+            (self.estimate_zoom, "feature spacing and size"),
+            (AUTO_MIN_DETAIL_ZOOM, "the minimum for auto"),
+            (spacing, "vertex spacing"),
+        ]
+    }
+
+    /// The rule that set `chosen_zoom`.
+    fn decided_by(&self) -> &'static str {
+        self.rules()
+            .into_iter()
+            .find(|&(z, _)| z >= self.chosen_zoom)
+            .map_or("", |(_, name)| name)
+    }
+
     /// Log the pick (issue #444) so a user can see — and question — the
     /// inputs that drove it.
     pub(crate) fn log(&self) {
         log::info!(
-            "--max-zoom auto: chose z{} (clamped to [{}, {}]) from {} sampled features of {} \
+            "--max-zoom auto: chose z{} (set by {}; thinning counts from z{}; clamped to \
+             [{}, {}]) from {} sampled features of {} \
              rows read; typical feature extent ~{:.1}m, nearby spacing ~{:.1}m, resolvable \
-             distance ~{:.1}m (Web Mercator meters){}",
+             distance ~{:.1}m, vertex gap {} (Web Mercator meters){}",
             self.chosen_zoom,
+            self.decided_by(),
+            self.estimate_zoom,
             self.min_zoom,
             self.ceiling,
             self.sampled_count,
@@ -295,6 +366,8 @@ impl AutoZoomEvidence {
             self.typical_extent_m,
             self.nearby_spacing_m,
             self.resolvable_m,
+            self.vertex_gap_m
+                .map_or_else(|| "not measured".to_string(), |g| format!("~{g:.1}m")),
             if self.sampled_from_covering {
                 "; bboxes read from the covering column (#693)"
             } else {
@@ -366,6 +439,14 @@ pub(crate) fn morton_key(cx: f64, cy: f64, crs: Crs) -> u64 {
     spread_bits(qx) | (spread_bits(qy) << 1)
 }
 
+/// The coarsest zoom whose tiles, `units` to a side, have a unit no larger
+/// than `step_m`.
+fn zoom_for_step(step_m: f64, units: f64, ceiling: u8) -> u8 {
+    let z = (WEBMERC_CIRCUMFERENCE_M / units / step_m).log2().ceil();
+    // A subnormal `step_m` gives `+inf`, which the cast saturates.
+    (z as u8).min(ceiling)
+}
+
 /// Core estimator (pure — no I/O), given sampled bbox diagonals and
 /// Morton-order consecutive-center gaps, both in Web Mercator meters.
 ///
@@ -409,15 +490,8 @@ pub(crate) fn choose_auto_max_zoom(
         }
     };
 
-    let want = resolvable_m / 2.0;
-    let z = (WEBMERC_CIRCUMFERENCE_M / AUTO_ZOOM_TILE_PIXELS / want)
-        .log2()
-        .ceil();
-    // A subnormal `want` gives `+inf`; `as i64` would saturate anyway, but
-    // say what is meant.
-    let z = if z.is_finite() { z } else { f64::from(ceiling) };
-    // `min_zoom <= ceiling` was checked above, so the clamp cannot panic.
-    let chosen_zoom = (z as i64).clamp(i64::from(min_zoom), i64::from(ceiling)) as u8;
+    let chosen_zoom =
+        zoom_for_step(resolvable_m / 2.0, AUTO_ZOOM_TILE_PIXELS, ceiling).max(min_zoom);
 
     Ok(AutoZoomEvidence {
         rows_read,
@@ -425,6 +499,8 @@ pub(crate) fn choose_auto_max_zoom(
         typical_extent_m: extent_signal.unwrap_or(0.0),
         nearby_spacing_m: spacing_signal.unwrap_or(f64::INFINITY),
         resolvable_m,
+        estimate_zoom: chosen_zoom,
+        vertex_gap_m: None,
         chosen_zoom,
         min_zoom,
         ceiling,
@@ -568,6 +644,59 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
     }
 }
 
+/// Feeds `gaps` the distances between consecutive vertices of each row in
+/// `rows`, in Web Mercator meters. Zero gaps are skipped.
+struct VertexGaps<'r> {
+    rows: &'r [usize],
+    crs: Crs,
+    gaps: &'r mut Thinned<f64>,
+}
+
+impl GeoArrowVisitor for VertexGaps<'_> {
+    type Output = ();
+
+    fn visit<'a, A>(self, accessor: &'a A) -> crate::Result<()>
+    where
+        A: GeoArrowArrayAccessor<'a>,
+        A::Item: ToGeoGeometry<f64>,
+    {
+        for &i in self.rows {
+            let item =
+                accessor
+                    .get(i)
+                    .map_err(|e| crate::GeoParquetReadError::InvalidGeometry {
+                        index: i,
+                        message: e.to_string(),
+                    })?;
+            if let Some(g) = item.and_then(|g| g.try_to_geometry()) {
+                each_segment(&g, &mut |l| {
+                    let mid_y = (l.start.y + l.end.y) * 0.5;
+                    let gap = mercator_delta_m(l.dx(), l.dy(), mid_y, self.crs);
+                    if gap.is_finite() && gap > 0.0 {
+                        self.gaps.push(gap);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn each_segment(g: &geo::Geometry<f64>, f: &mut dyn FnMut(geo::Line<f64>)) {
+    use geo::{Geometry, LinesIter};
+    match g {
+        Geometry::Point(_) | Geometry::MultiPoint(_) => {}
+        Geometry::Line(l) => f(*l),
+        Geometry::LineString(l) => l.lines_iter().for_each(f),
+        Geometry::MultiLineString(l) => l.lines_iter().for_each(f),
+        Geometry::Polygon(p) => p.lines_iter().for_each(f),
+        Geometry::MultiPolygon(p) => p.lines_iter().for_each(f),
+        Geometry::Rect(r) => r.lines_iter().for_each(f),
+        Geometry::Triangle(t) => t.lines_iter().for_each(f),
+        Geometry::GeometryCollection(c) => c.iter().for_each(|g| each_segment(g, f)),
+    }
+}
+
 /// The bbox of each row in `rows` (batch-local indices), read from the f64
 /// covering struct `col` with child fields `names` (`xmin, ymin, xmax, ymax`
 /// order). `None` — the row is skipped, exactly as the geometry path skips a
@@ -633,51 +762,46 @@ fn covering_bboxes(
         .collect())
 }
 
-/// One sampling pass's signals: a mercator diagonal and a center per
-/// sampled feature, in sample order (the caller sorts the centers).
+/// A systematic sample of at most `cap` of the items pushed, in push order.
 ///
-/// Keeps every `keep_every`-th accepted feature and halves itself when it
-/// passes `cap`, so a pass over every row (the stride-1 retry) stays
-/// within the sample cap without an RNG.
-struct SampledSignals {
-    diags_m: Vec<f64>,
-    centers: Vec<(f64, f64)>,
+/// Keeps every `keep_every`-th item and halves itself when it passes `cap`,
+/// so a pass over every row (the stride-1 retry) stays within the sample cap
+/// without an RNG.
+struct Thinned<T> {
+    items: Vec<T>,
     keep_every: u64,
-    accepted: u64,
+    seen: u64,
     cap: usize,
 }
 
-fn keep_even_positions<T>(v: &mut Vec<T>) {
-    let mut keep = false;
-    v.retain(|_| {
-        keep = !keep;
-        keep
-    });
-}
+/// One sampling pass's signals: a mercator diagonal and a center per sampled
+/// feature.
+type SampledSignals = Thinned<(f64, (f64, f64))>;
 
-impl SampledSignals {
+impl<T> Thinned<T> {
     fn new(cap: usize) -> Self {
         Self {
-            diags_m: Vec::new(),
-            centers: Vec::new(),
+            items: Vec::new(),
             keep_every: 1,
-            accepted: 0,
+            seen: 0,
             cap: cap.max(1),
         }
     }
 
-    fn push(&mut self, diag_m: f64, center: (f64, f64)) {
-        self.accepted += 1;
-        if !(self.accepted - 1).is_multiple_of(self.keep_every) {
+    fn push(&mut self, item: T) {
+        self.seen += 1;
+        if !(self.seen - 1).is_multiple_of(self.keep_every) {
             return;
         }
-        self.diags_m.push(diag_m);
-        self.centers.push(center);
-        if self.centers.len() > self.cap {
-            // Retained entries sit at accepted indices 0, k, 2k, ...; keeping
+        self.items.push(item);
+        if self.items.len() > self.cap {
+            // Retained entries sit at pushed indices 0, k, 2k, ...; keeping
             // the even positions leaves 0, 2k, 4k, ... as the new stride.
-            keep_even_positions(&mut self.diags_m);
-            keep_even_positions(&mut self.centers);
+            let mut keep = false;
+            self.items.retain(|_| {
+                keep = !keep;
+                keep
+            });
             self.keep_every *= 2;
         }
     }
@@ -709,7 +833,11 @@ pub fn estimate_max_zoom(
     let LevelPlan::ZoomRange { min_zoom, .. } = options.levels else {
         return Err(super::convert::InvalidOption::AutoMaxZoomNeedsZoomRange.into());
     };
-    estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)
+    let estimate = estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)?;
+    Ok(match options.mode {
+        Mode::Duplicating => estimate.deepen(),
+        Mode::Partitioning => estimate,
+    })
 }
 
 /// [`estimate_under`] with its inputs spelled out (tests pin the ceiling).
@@ -724,6 +852,10 @@ pub(crate) fn estimate_with(
     profile: super::level::MemoryProfile,
 ) -> Result<AutoZoomEvidence, ConvertError> {
     let options = ConvertOptions {
+        levels: LevelPlan::ZoomRange {
+            min_zoom,
+            max_zoom: ceiling,
+        },
         bbox: bbox.copied(),
         filter: filter.map(str::to_string),
         mask: mask.cloned(),
@@ -733,7 +865,7 @@ pub(crate) fn estimate_with(
     estimate_under(source, min_zoom, ceiling, &options)
 }
 
-/// [`estimate_max_zoom`] below `ceiling`.
+/// [`estimate_max_zoom`] below `ceiling`, before [`AutoZoomEvidence::deepen`].
 fn estimate_under(
     source: &ConvertSource,
     min_zoom: u8,
@@ -810,8 +942,12 @@ fn estimate_under(
     // `--max-zoom auto` into a hard `AutoZoomNoSignal` whose message blames
     // "fewer than two distinct locations", naming neither the covering nor
     // the real cause, on a file whose geometries are perfectly fine.
+    //
+    // `gaps` also collects the sampled shapes' vertex gaps.
     let sample = |covering: Option<&(usize, [String; 4])>,
-                  stride: u64|
+                  stride: u64,
+                  row_groups: Option<&RowGroupSelection>,
+                  mut gaps: Option<&mut Thinned<f64>>|
      -> Result<SampledSignals, ConvertError> {
         let sample_idx = covering.map_or(geom_idx, |(idx, _)| *idx);
         let mut cols = vec![sample_idx];
@@ -828,7 +964,7 @@ fn estimate_under(
         let plan = ReadPlan {
             batch_size: AUTO_ZOOM_BATCH_ROWS,
             projection: Some(&cols),
-            row_groups: selection.as_ref(),
+            row_groups,
         };
         // The conversion that follows reads the same source, so its pass 0
         // skips the chunks staged here.
@@ -850,31 +986,43 @@ fn estimate_under(
                 let mask = f.eval_mask(&batch, &proj);
                 picks.retain(|&i| mask[i] == Some(true));
             }
+            let decode_geometry = || {
+                from_arrow_array(batch.column(sample_pos).as_ref(), &geom_field).map_err(|e| {
+                    crate::GeoParquetReadError::decode("auto max-zoom geometry decode", e)
+                })
+            };
             let bboxes = match covering {
                 Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?,
-                None => {
-                    let garr = from_arrow_array(batch.column(sample_pos).as_ref(), &geom_field)
-                        .map_err(|e| {
-                            crate::GeoParquetReadError::decode("auto max-zoom geometry decode", e)
-                        })?;
-                    visit_geoarrow_array(
-                        garr.as_ref(),
-                        SampledBboxes {
-                            rows: &picks,
-                            mask: mask_index.as_ref(),
-                        },
-                    )?
-                }
+                None => visit_geoarrow_array(
+                    decode_geometry()?.as_ref(),
+                    SampledBboxes {
+                        rows: &picks,
+                        mask: mask_index.as_ref(),
+                    },
+                )?,
             };
-            for bb in bboxes.into_iter().flatten() {
-                if bbox_query.as_ref().is_some_and(|q| !q.intersects(&bb)) {
+            let mut kept = Vec::with_capacity(picks.len());
+            for (&row, bb) in picks.iter().zip(&bboxes) {
+                let Some(bb) = bb else { continue };
+                if bbox_query.as_ref().is_some_and(|q| !q.intersects(bb)) {
                     continue;
                 }
+                kept.push(row);
                 let (cx, cy) = ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5);
-                signals.push(
+                signals.push((
                     mercator_delta_m(bb[2] - bb[0], bb[3] - bb[1], cy, crs),
                     (cx, cy),
-                );
+                ));
+            }
+            if let Some(gaps) = gaps.as_deref_mut() {
+                visit_geoarrow_array(
+                    decode_geometry()?.as_ref(),
+                    VertexGaps {
+                        rows: &kept,
+                        crs,
+                        gaps,
+                    },
+                )?;
             }
             Ok(ReadFlow::Continue)
         };
@@ -895,16 +1043,13 @@ fn estimate_under(
     let estimate = |stride: u64| -> Result<AutoZoomEvidence, ConvertError> {
         let (
             SampledSignals {
-                diags_m,
-                mut centers,
-                keep_every,
-                ..
+                items, keep_every, ..
             },
             used_covering,
         ) = match declared.as_ref() {
-            None => (sample(None, stride)?, false),
-            Some(cv) => match sample(Some(cv), stride) {
-                Ok(got) if !got.centers.is_empty() => (got, true),
+            None => (sample(None, stride, selection.as_ref(), None)?, false),
+            Some(cv) => match sample(Some(cv), stride, selection.as_ref(), None) {
+                Ok(got) if !got.items.is_empty() => (got, true),
                 // The sample is capped at AUTO_ZOOM_SAMPLE_CAP rows either way,
                 // so the retry is bounded; and when the geometry path finds
                 // nothing either, the resulting AutoZoomNoSignal is the honest
@@ -914,27 +1059,21 @@ fn estimate_under(
                         count: 1,
                         reason: CoveringWarning::NoUsableSample,
                     });
-                    (sample(None, stride)?, false)
+                    (sample(None, stride, selection.as_ref(), None)?, false)
                 }
                 Err(e) => {
                     diagnostics.once(Diagnostic::CoveringRejected {
                         count: 1,
                         reason: CoveringWarning::ReadFailed(e.to_string()),
                     });
-                    (sample(None, stride)?, false)
+                    (sample(None, stride, selection.as_ref(), None)?, false)
                 }
             },
         };
 
+        let (diags_m, centers): (Vec<f64>, Vec<(f64, f64)>) = items.into_iter().unzip();
         let sampled_count = centers.len();
-        centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy, crs));
-        let gaps_m: Vec<f64> = centers
-            .windows(2)
-            .map(|w| {
-                let mid_y = (w[0].1 + w[1].1) * 0.5;
-                mercator_delta_m(w[1].0 - w[0].0, w[1].1 - w[0].1, mid_y, crs)
-            })
-            .collect();
+        let gaps_m = morton_gaps_m(centers, crs);
 
         let mut evidence = choose_auto_max_zoom(
             rows_read,
@@ -949,14 +1088,12 @@ fn estimate_under(
         Ok(evidence)
     };
 
-    match estimate(stride) {
+    let scoped = mask_index.is_some() || bound_filter.is_some() || bbox_query.is_some();
+    let mut evidence = match estimate(stride) {
         // The fixed-offset sample can miss every row a row-level test keeps
         // (a small mask part in a broad mask bbox, a rare filter value):
         // re-read the selected rows whole, once, as conversion will.
-        Err(ConvertError::AutoZoomNoSignal { .. })
-            if stride > 1
-                && (mask_index.is_some() || bound_filter.is_some() || bbox_query.is_some()) =>
-        {
+        Err(ConvertError::AutoZoomNoSignal { .. }) if stride > 1 && scoped => {
             log::debug!(
                 "[auto-zoom] stride-{stride} sample found no signal under --bbox/--mask/--filter; \
                  re-sampling all {rows_read} selected rows"
@@ -964,7 +1101,71 @@ fn estimate_under(
             estimate(1)
         }
         r => r,
+    }?;
+    if detail_can_deepen(&evidence, ceiling, options) {
+        let (detail, stride) = detail_sample(source, selection.as_ref())?;
+        let mut gaps = Thinned::new(DETAIL_GAPS);
+        sample(None, stride, Some(&detail), Some(&mut gaps))?;
+        let mut gaps = gaps.items;
+        evidence.vertex_gap_m =
+            (!gaps.is_empty()).then(|| percentile(&mut gaps, DETAIL_GAP_PERCENTILE));
     }
+    Ok(evidence)
+}
+
+/// Gaps between Morton-order neighbors, in Web Mercator meters.
+fn morton_gaps_m(mut centers: Vec<(f64, f64)>, crs: Crs) -> Vec<f64> {
+    centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy, crs));
+    let gap = |w: &[(f64, f64)]| {
+        let mid_y = (w[0].1 + w[1].1) * 0.5;
+        mercator_delta_m(w[1].0 - w[0].0, w[1].1 - w[0].1, mid_y, crs)
+    };
+    centers.windows(2).map(gap).collect()
+}
+
+/// Whether measuring shapes can change the pick: points have none, and nothing
+/// deepens partitioning mode or an estimate already at the cap.
+fn detail_can_deepen(evidence: &AutoZoomEvidence, ceiling: u8, options: &ConvertOptions) -> bool {
+    let cap = match options.levels {
+        LevelPlan::ZoomRange { max_zoom, .. } => ceiling.min(max_zoom),
+        LevelPlan::Gsds(_) => ceiling,
+    };
+    evidence.typical_extent_m > 0.0
+        && evidence.estimate_zoom < cap
+        && matches!(options.mode, Mode::Duplicating)
+}
+
+/// The shape sample: at most [`DETAIL_ROW_GROUPS`] of the selected row groups,
+/// evenly spread, and the row stride through them.
+// shortcut: a filter whose rows all sit off the sample measures nothing and
+// leaves the other rules to decide; sample again if that bites.
+fn detail_sample(
+    source: &ConvertSource,
+    selected: Option<&RowGroupSelection>,
+) -> Result<(RowGroupSelection, u64), ConvertError> {
+    let counts = source.part_row_group_row_counts()?;
+    let all: Vec<(usize, usize)> = match selected {
+        Some(s) => s
+            .parts()
+            .iter()
+            .enumerate()
+            .flat_map(|(part, groups)| groups.iter().map(move |&g| (part, g)))
+            .collect(),
+        None => counts
+            .iter()
+            .enumerate()
+            .flat_map(|(part, groups)| (0..groups.len()).map(move |g| (part, g)))
+            .collect(),
+    };
+    let mut parts = vec![Vec::new(); counts.len()];
+    let n = all.len().min(DETAIL_ROW_GROUPS);
+    for k in 0..n {
+        let (part, group) = all[k * all.len() / n];
+        parts[part].push(group);
+    }
+    let detail = RowGroupSelection::from_parts(parts);
+    let rows = source.selected_row_count(Some(&detail))?.max(0) as u64;
+    Ok((detail, rows.div_ceil(DETAIL_FEATURES).max(1)))
 }
 
 #[cfg(test)]
@@ -973,6 +1174,7 @@ mod tests {
     use super::*;
     use crate::input_set::ConvertSource;
     use geo::{Geometry, LineString, MultiPolygon, Point, Polygon};
+    use proptest::strategy::Strategy;
     use std::path::Path;
 
     /// An `n x n` grid of points, `step_deg` degrees apart (EPSG:4326), from
@@ -1228,7 +1430,7 @@ mod tests {
     fn an_auto_convert_estimates_on_its_own_source_and_fetches_each_chunk_once() {
         let dir = tempfile::tempdir().unwrap();
         let (path, local) = covered_row_groups(&dir);
-        let want = estimate(&local, 0).unwrap().chosen_zoom;
+        let want = estimate(&local, 0).unwrap().deepen().chosen_zoom;
         let remote = ConvertSource::single(crate::input::test_memory_source(
             std::fs::read(&path).unwrap(),
             "groups.parquet",
@@ -2046,18 +2248,18 @@ mod tests {
     /// than its cap.
     #[test]
     fn sampled_signals_thin_to_their_cap() {
-        let mut s = SampledSignals::new(4);
+        let mut s = Thinned::new(4);
         for i in 0..100u32 {
-            s.push(f64::from(i), (f64::from(i), 0.0));
-            assert!(s.centers.len() <= 4);
+            s.push(i);
+            assert!(s.items.len() <= 4);
         }
         assert_eq!(s.keep_every, 32);
-        assert_eq!(s.diags_m, vec![0.0, 32.0, 64.0, 96.0]);
-        let mut small = SampledSignals::new(4);
+        assert_eq!(s.items, vec![0, 32, 64, 96]);
+        let mut small = Thinned::new(4);
         for i in 0..3u32 {
-            small.push(f64::from(i), (0.0, 0.0));
+            small.push(i);
         }
-        assert_eq!((small.keep_every, small.centers.len()), (1, 3));
+        assert_eq!((small.keep_every, small.items.len()), (1, 3));
     }
 
     /// #826: the stride-1 retry stays within the sample cap when the mask
@@ -2370,12 +2572,13 @@ mod tests {
     /// reviewed diff: km-scale admin polygons < road segments < buildings.
     #[test]
     fn real_fixtures_choose_pinned_zooms() {
-        let fixtures: &[(&str, u8)] = &[
-            ("fieldmaps-madagascar-adm4.parquet", ADM4_Z),
-            ("road-detections.parquet", ROADS_Z),
-            ("open-buildings.parquet", BUILDINGS_Z),
+        // The estimate, then the pick once the detail rules have run.
+        let fixtures: &[(&str, u8, u8)] = &[
+            ("fieldmaps-madagascar-adm4.parquet", ADM4_Z, 12),
+            ("road-detections.parquet", ROADS_Z, ROADS_Z),
+            ("open-buildings.parquet", BUILDINGS_Z, BUILDINGS_Z),
         ];
-        for (name, want) in fixtures {
+        for (name, want, deepened) in fixtures {
             let path = Path::new("../../tests/fixtures/realdata").join(name);
             if !path.exists() {
                 eprintln!("skipping {name}: fixture not present");
@@ -2385,6 +2588,7 @@ mod tests {
             let evidence = estimate(&source, 0).unwrap();
             eprintln!("{name}: {evidence:?}");
             assert_eq!(evidence.chosen_zoom, *want, "{name}: {evidence:?}");
+            assert_eq!(evidence.deepen().chosen_zoom, *deepened, "{name}");
         }
     }
     const ADM4_Z: u8 = 8;
@@ -2492,5 +2696,329 @@ mod tests {
             "{}",
             ev.nearby_spacing_m
         );
+    }
+
+    fn evidence(
+        extent_m: f64,
+        vertex_gap_m: Option<f64>,
+        min: u8,
+        ceiling: u8,
+    ) -> AutoZoomEvidence {
+        let mut ev =
+            choose_auto_max_zoom(1000, 1000, vec![extent_m; 5], vec![], 1.0, min, ceiling).unwrap();
+        ev.vertex_gap_m = vertex_gap_m;
+        ev.deepen()
+    }
+
+    /// The deepest rule wins, inside `[min_zoom, ceiling]`, and
+    /// the estimate thinning counts from never moves.
+    #[test]
+    fn each_rule_can_set_the_zoom() {
+        let picks = |extent_m, gap, min, ceiling| {
+            let ev = evidence(extent_m, gap, min, ceiling);
+            (ev.chosen_zoom, ev.estimate_zoom, ev.decided_by())
+        };
+        let sizes = "feature spacing and size";
+        // The estimate: 22 m apart is z14, deeper than 7 m vertex gaps ask.
+        assert_eq!(picks(22.0, Some(7.0), 0, 16), (14, 14, sizes));
+        // Vertex spacing: world pipelines, 12.1 m vertex gaps.
+        assert_eq!(
+            picks(18_722.0, Some(12.1), 0, 16),
+            (11, 5, "vertex spacing")
+        );
+        // The minimum: sparse points, or shapes with long straight edges.
+        assert_eq!(
+            picks(18_722.0, None, 0, 16),
+            (10, 5, "the minimum for auto")
+        );
+        assert_eq!(
+            picks(18_722.0, Some(630.0), 0, 16),
+            (10, 5, "the minimum for auto")
+        );
+        // A minimum zoom above every rule.
+        assert_eq!(picks(18_722.0, Some(12.1), 12, 16), (12, 12, sizes));
+        // The ceiling.
+        assert_eq!(picks(18_722.0, Some(1e-300), 0, 16).0, 16);
+        assert_eq!(
+            picks(18_722.0, Some(12.1), 0, 7),
+            (7, 5, "the minimum for auto")
+        );
+    }
+
+    proptest::proptest! {
+        /// The pick is in range, meets every rule the ceiling allows, and is
+        /// no deeper than one of them needs.
+        #[test]
+        fn the_pick_is_the_coarsest_zoom_meeting_every_rule(
+            extent_exp in -3.0f64..8.0,
+            gap_exp in proptest::option::of(-3.0f64..8.0),
+            (min, ceiling) in (0u8..=16).prop_flat_map(|c| (0..=c, proptest::strategy::Just(c))),
+        ) {
+            let gap = gap_exp.map(|e| 10f64.powf(e));
+            let ev = evidence(10f64.powf(extent_exp), gap, min, ceiling);
+            let z = ev.chosen_zoom;
+            proptest::prop_assert!((ev.estimate_zoom..=ceiling).contains(&z) && ev.estimate_zoom >= min);
+            let grid = |z: u8| WEBMERC_CIRCUMFERENCE_M / 4096.0 / 2f64.powi(i32::from(z));
+            let meets = |z: u8| {
+                z >= ev.estimate_zoom
+                    && z >= 10
+                    && gap.is_none_or(|g| grid(z) <= g / 2.0)
+            };
+            proptest::prop_assert!(z == ceiling || meets(z), "{:?}", ev);
+            proptest::prop_assert!(z == ev.estimate_zoom || !meets(z - 1), "{:?}", ev);
+        }
+    }
+
+    /// `n` lines about 0.5 degrees long and a degree apart, with a vertex
+    /// every `step_deg`.
+    fn dense_lines(n: usize, step_deg: f64) -> Vec<Option<Geometry<f64>>> {
+        (0..n)
+            .map(|i| {
+                let (x0, y0) = ((i % 20) as f64, (i / 20) as f64);
+                let steps = (0.5 / step_deg) as usize;
+                Some(Geometry::LineString(LineString::from_iter(
+                    (0..=steps).map(|k| (x0 + k as f64 * step_deg, y0 + (k % 2) as f64 * step_deg)),
+                )))
+            })
+            .collect()
+    }
+
+    fn auto_options(cap: u8) -> ConvertOptions {
+        ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 0,
+                max_zoom: cap,
+            },
+            auto_max_zoom: true,
+            ..Default::default()
+        }
+    }
+
+    /// Shape detail is measured from the geometry on covered input too, and
+    /// points (whose sample shows no extent) skip the geometry.
+    #[test]
+    fn vertex_gaps_are_measured_for_shapes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = dense_lines(40, 0.0001);
+        for source in [
+            write(&dir, "plain.parquet", &lines),
+            write_covered(&dir, "covered.parquet", &lines),
+        ] {
+            let ev = estimate_max_zoom(&source, &auto_options(16)).unwrap();
+            // sqrt(2) * 0.0001 degrees.
+            assert!((ev.vertex_gap_m.unwrap() - 15.74).abs() < 0.1, "{ev:?}");
+            assert_eq!((ev.chosen_zoom, ev.estimate_zoom), (11, 3), "{ev:?}");
+        }
+        let points = write_covered(&dir, "points.parquet", &point_grid(10, 1.0));
+        let ev = estimate_max_zoom(&points, &auto_options(16)).unwrap();
+        assert!(
+            ev.vertex_gap_m.is_none() && ev.sampled_from_covering,
+            "{ev:?}"
+        );
+        assert_eq!(ev.chosen_zoom, AUTO_MIN_DETAIL_ZOOM);
+    }
+
+    /// A filter keeps the shape sample's stride: one that admits every row
+    /// measures the rows no filter does. Odd rows, off the stride, are finer.
+    #[test]
+    fn a_broad_filter_keeps_the_shape_sample_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lines.parquet");
+        let lines: Vec<_> = (0..30_000)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 200) * 0.1, f64::from(i / 200) * 0.1);
+                let gap = if i % 2 == 0 { 0.01 } else { 0.0001 };
+                Some(Geometry::LineString(vec![(x, y), (x + gap, y)].into()))
+            })
+            .collect();
+        super::super::testutil::write_input_with_f64(&path, &lines, "v", &vec![1.0; lines.len()]);
+        let source = ConvertSource::resolve_path(&path).unwrap();
+        let gap = |filter: Option<&str>| {
+            let options = ConvertOptions {
+                filter: filter.map(str::to_string),
+                ..auto_options(16)
+            };
+            estimate_max_zoom(&source, &options).unwrap().vertex_gap_m
+        };
+        assert!(gap(None).unwrap() > 1000.0);
+        assert_eq!(gap(Some("v >= 0")), gap(None));
+    }
+
+    /// No geometry is read when the shapes cannot change the pick: in
+    /// partitioning mode, or with the estimate already at `auto:N`'s cap.
+    #[test]
+    fn shapes_are_not_measured_when_they_cannot_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write_covered(&dir, "lines.parquet", &dense_lines(300, 0.01));
+        let free = estimate_max_zoom(&source, &auto_options(16)).unwrap();
+        assert!(free.vertex_gap_m.is_some(), "{free:?}");
+        let partitioning = ConvertOptions {
+            mode: Mode::Partitioning,
+            ..auto_options(16)
+        };
+        for options in [partitioning, auto_options(free.estimate_zoom)] {
+            let ev = estimate_max_zoom(&source, &options).unwrap();
+            assert_eq!(ev.vertex_gap_m, None);
+            assert_eq!(ev.estimate_zoom, free.estimate_zoom);
+        }
+    }
+
+    /// Partitioning stores each feature once, unsimplified: deeper levels
+    /// would be empty, so the estimate stands.
+    #[test]
+    fn partitioning_keeps_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write(&dir, "p.parquet", &point_grid(10, 1.0));
+        let mut options = ConvertOptions {
+            mode: Mode::Partitioning,
+            ..auto_options(16)
+        };
+        let ev = estimate_max_zoom(&source, &options).unwrap();
+        assert_eq!(ev.chosen_zoom, ev.estimate_zoom);
+        assert!(ev.estimate_zoom < 10);
+        MaxZoom::Auto.resolve(&source, &mut options, None).unwrap();
+        assert_eq!(options.thinning_base_zoom, None);
+    }
+
+    /// Levels as `(zoom, features)`.
+    fn level_rows(source: &ConvertSource, out: &Path, o: &ConvertOptions) -> Vec<(u8, usize)> {
+        super::super::convert::convert_to_overviews_sources(source, out, o)
+            .unwrap()
+            .levels
+            .iter()
+            .map(|l| (l.zoom.unwrap(), l.feature_count))
+            .collect()
+    }
+
+    /// Deepening leaves the thinned zooms as an explicit `--max-zoom
+    /// <estimate>` draws them, and the zooms from the estimate down keep every
+    /// feature: with the density budget, clustering, coalesced lines and the
+    /// streamed polygon assignment.
+    #[test]
+    fn thinning_counts_from_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let points = write(&dir, "points.parquet", &point_grid(60, 0.4));
+        // Each with outliers under the base zoom's simplify tolerance; the
+        // two short lines touch, so coalescing could merge them.
+        let mut lines = dense_lines(300, 0.01);
+        for x in [0.0, 0.0005] {
+            lines.push(Some(Geometry::LineString(
+                vec![(x, 20.0), (x + 0.0005, 20.0)].into(),
+            )));
+        }
+        let lines = write(&dir, "lines.parquet", &lines);
+        let mut polygons = polygon_row(400, 0.2);
+        polygons.push(Some(square(0.0, 20.0, 0.0005)));
+        let polygons = write_covered(&dir, "polygons.parquet", &polygons);
+        let mut each_level_alone = auto_options(16);
+        each_level_alone.simplify.cascade = false;
+        let cluster = ConvertOptions {
+            cluster: true,
+            ..auto_options(16)
+        };
+        let mut drop_lines = auto_options(16);
+        drop_lines.density.kinds.lines = true;
+        let separate_lines = ConvertOptions {
+            coalesce_lines: false,
+            ..drop_lines.clone()
+        };
+        // A polygon band leaves the lines to the same rule.
+        let band = |spec: &str| ConvertOptions {
+            representation: super::super::convert::parse_representation_spec(spec).unwrap(),
+            ..separate_lines.clone()
+        };
+        let (point_band, square_band) = (band("0-5:point"), band("0-5:square"));
+        for (name, source, auto) in [
+            ("points", &points, auto_options(16)),
+            ("clustered points", &points, cluster),
+            ("coalesced lines", &lines, drop_lines),
+            ("lines", &lines, separate_lines.clone()),
+            ("lines, point band", &lines, point_band),
+            ("lines, square band", &lines, square_band),
+            ("polygons", &polygons, auto_options(16)),
+            ("polygons, no cascade", &polygons, each_level_alone),
+        ] {
+            let ev = estimate_max_zoom(source, &auto).unwrap();
+            let base = ev.estimate_zoom;
+            assert!(base + 1 < ev.chosen_zoom, "{name}: {ev:?}");
+            let fixed = ConvertOptions {
+                levels: LevelPlan::ZoomRange {
+                    min_zoom: 0,
+                    max_zoom: base,
+                },
+                auto_max_zoom: false,
+                // The bands reach past this run's finest level.
+                representation: Vec::new(),
+                ..auto.clone()
+            };
+            let out = dir.path().join("out.parquet");
+            let deep = level_rows(source, &out, &auto);
+            let shallow = level_rows(source, &out, &fixed);
+            let split = deep.iter().position(|&(z, _)| z == base).unwrap();
+            assert_eq!(deep[..split], shallow[..split], "{name}: thinned zooms");
+            assert!(shallow[0].1 < shallow[split].1, "{name}: {shallow:?} thins");
+            assert_eq!(deep.last().unwrap().0, ev.chosen_zoom, "{name}");
+            let all = shallow[split].1;
+            assert!(
+                deep[split..].iter().all(|&(_, n)| n == all),
+                "{name}: {deep:?} keeps all {all} from z{base}"
+            );
+        }
+    }
+
+    /// An entry-zoom ladder still decides past the base zoom.
+    #[test]
+    fn an_entry_zoom_past_the_thinning_base_holds() {
+        use super::super::ladder::{EntryZoomKind, EntryZoomSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.parquet");
+        let geoms = point_grid(10, 1.0);
+        let v: Vec<f64> = (0..100).map(|i| f64::from(i % 2)).collect();
+        super::super::testutil::write_input_with_f64(&path, &geoms, "v", &v);
+        let source = ConvertSource::resolve_path(&path).unwrap();
+        let options = ConvertOptions {
+            entry_zoom: Some(EntryZoomSpec::new(
+                "v".to_string(),
+                EntryZoomKind::Explicit(vec![(0.0, 0), (1.0, 9)]),
+            )),
+            ..auto_options(16)
+        };
+        let ev = estimate_max_zoom(&source, &options).unwrap();
+        assert!(ev.estimate_zoom < 8, "{ev:?}");
+        let rows = level_rows(&source, &dir.path().join("out.parquet"), &options);
+        assert_eq!(rows[8..], [(8, 50), (9, 100), (10, 100)]);
+    }
+
+    /// A saved plan carries the base: the same auto run replays it, and a run
+    /// that thins from its max zoom instead is refused by name.
+    #[test]
+    fn a_saved_plan_carries_the_thinning_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write(&dir, "p.parquet", &point_grid(60, 0.4));
+        let plan = dir.path().join("plan");
+        let (a, b) = (dir.path().join("a.parquet"), dir.path().join("b.parquet"));
+        let save = ConvertOptions {
+            save_plan: Some(plan.clone()),
+            ..auto_options(16)
+        };
+        let saved = level_rows(&source, &a, &save);
+        let replay = ConvertOptions {
+            plan: Some(plan),
+            ..auto_options(16)
+        };
+        assert_eq!(level_rows(&source, &b, &replay), saved);
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        let fixed = ConvertOptions {
+            auto_max_zoom: false,
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 0,
+                max_zoom: 10,
+            },
+            ..replay
+        };
+        let err = super::super::convert::convert_to_overviews_sources(&source, &b, &fixed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thinning_base_zoom"), "{err}");
     }
 }

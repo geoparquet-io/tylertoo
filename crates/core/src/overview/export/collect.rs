@@ -972,9 +972,7 @@ pub(super) fn finest_zoom_geometry<'g>(
     opts: &ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> std::borrow::Cow<'g, Geometry<f64>> {
-    use super::super::simplify::{
-        level_tolerance, simplify_line_vertices_only, simplify_polygon_vertices_only,
-    };
+    use super::super::simplify::{level_tolerance, simplify_vertices_only};
     let line = matches!(geom, Geometry::LineString(_) | Geometry::MultiLineString(_));
     let factor = match opts.max_zoom_simplify_factor {
         Some(factor) => factor,
@@ -986,24 +984,8 @@ pub(super) fn finest_zoom_geometry<'g>(
     };
     // Export geometry is lon/lat whatever the file's CRS (`decode_geometry_chunk`).
     let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg4326, factor);
-    // Part by part and ring by ring, so nothing but vertices goes: a part or
-    // ring under the tolerance keeps its own geometry, as a whole feature
-    // does, since at the finest level it can still span tile units.
-    let line = |ls| simplify_line_vertices_only(ls, tol);
-    let polygon = |p| simplify_polygon_vertices_only(p, tol, pins, diagnostics);
-    let out = match geom {
-        Geometry::LineString(ls) => Geometry::LineString(line(ls)),
-        Geometry::MultiLineString(m) => {
-            Geometry::MultiLineString(geo::MultiLineString::new(m.0.iter().map(line).collect()))
-        }
-        Geometry::Polygon(p) => Geometry::Polygon(polygon(p)),
-        Geometry::MultiPolygon(m) => {
-            Geometry::MultiPolygon(geo::MultiPolygon::new(m.0.iter().map(polygon).collect()))
-        }
-        // Points have nothing to simplify; a collection keeps its members.
-        _ => return std::borrow::Cow::Borrowed(geom),
-    };
-    std::borrow::Cow::Owned(out)
+    simplify_vertices_only(geom, tol, pins, diagnostics)
+        .map_or(std::borrow::Cow::Borrowed(geom), std::borrow::Cow::Owned)
 }
 
 /// One feature's clipped pieces, one per tile key.

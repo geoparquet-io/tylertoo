@@ -533,6 +533,15 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip = false))]
     pub auto_max_zoom: bool,
+    /// The zoom thinning counts from when it is coarser than the plan's
+    /// `max_zoom`: the assignment, the density budget and coalescing treat it
+    /// as their finest level. From it down, every level keeps every feature as
+    /// its own row and only loses vertices (tippecanoe's base zoom). `None`:
+    /// count from `max_zoom`.
+    /// Only the `auto_max_zoom` resolution sets it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) thinning_base_zoom: Option<u8>,
     /// Thinning / visibility / sort configuration for level assignment.
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
@@ -1131,6 +1140,7 @@ with_setters!(ConvertOptions {
 } internal {
     overview_codec,
     shard_buffer_margin_only,
+    thinning_base_zoom,
 });
 
 /// Default rows per read batch for the streaming pipeline (H3).
@@ -1525,6 +1535,14 @@ impl ConvertOptions {
         self
     }
 
+    /// The level thinning counts from: [`Self::thinning_base_zoom`]'s, or
+    /// the finest. The levels past it keep every feature.
+    pub(super) fn thinning_level(&self, level_specs: &[(f64, Option<u8>)]) -> usize {
+        self.thinning_base_zoom
+            .and_then(|base| level_specs.iter().position(|&(_, z)| z == Some(base)))
+            .unwrap_or(level_specs.len().saturating_sub(1))
+    }
+
     /// Set every generalization knob from the caller's explicit values,
     /// with `verbatim` choosing what an unset knob falls back to: off (`0`,
     /// `false`) under verbatim, the normal default otherwise (#445).
@@ -1858,6 +1876,7 @@ impl Default for ConvertOptions {
                 max_zoom: 6,
             },
             auto_max_zoom: false,
+            thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,
             sort_key: None,
@@ -7554,7 +7573,8 @@ impl GroupInterner {
 /// candidate count — `budget(L) = num_lines / drop_rate^(finest − L)`, with
 /// the same [`MIN_DENSITY_LEVEL_FEATURES`](super::assign) floor and
 /// spatial-fairness gamma — so coalescing does not bypass the mid-zoom cap
-/// the budget was calibrated for. Deterministic; shared verbatim by both
+/// the budget was calibrated for. `finest` is the level thinning counts from
+/// ([`ConvertOptions::thinning_level`]). Deterministic; shared verbatim by both
 /// pipelines (and the streaming counting pass) so their outputs and hints
 /// stay identical.
 pub(super) fn coalesce_level_chains<'e>(
