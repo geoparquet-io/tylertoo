@@ -598,6 +598,9 @@ pub struct CascadeStep {
     /// square is floored at (#407); `None` derives the zoom from the GSD the
     /// way the exporter does.
     pub zoom: Option<u8>,
+    /// Remove vertices only ([`simplify_vertices_only`]): set for geometry
+    /// levels from the one thinning counts from down, which drop nothing.
+    pub(crate) keep_all: bool,
 }
 
 impl CascadeStep {
@@ -607,6 +610,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Geometry,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -616,6 +620,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Point,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -625,6 +630,7 @@ impl CascadeStep {
             gsd_meters,
             repr: Representation::Square,
             zoom: None,
+            keep_all: false,
         }
     }
 
@@ -974,6 +980,30 @@ impl<'p> CascadeFold<'p> {
             if let Geometry::MultiPolygon(parts) = canonical.as_ref() {
                 self.part_sources = (0..parts.0.len()).collect();
             }
+        }
+        if step.keep_all && step.repr == Representation::Geometry {
+            let tol = world_tolerance(step.gsd_meters, crs, opts);
+            // A polygon of a few tile units is drawn from the source: its few
+            // simplified vertices can all round into a line.
+            let gsd = level_tolerance(step.gsd_meters, crs, 1.0);
+            let polygonal = matches!(
+                canonical.as_ref(),
+                Geometry::Polygon(_) | Geometry::MultiPolygon(_)
+            );
+            if polygonal && canonical.unsigned_area() < gsd * gsd {
+                self.current = Some(Arc::clone(canonical));
+                return FoldStep::Keep {
+                    geom: Arc::clone(canonical),
+                    shared: true,
+                };
+            }
+            let thinned = simplify_vertices_only(base, tol, self.pins, diagnostics);
+            let (geom, shared) = match thinned.filter(|g| g != base.as_ref()) {
+                Some(g) => (Arc::new(g), false),
+                None => (Arc::clone(base), true),
+            };
+            self.current = Some(Arc::clone(&geom));
+            return FoldStep::Keep { geom, shared };
         }
         let (out, unchanged) = simplify_step_checked(
             base.as_ref(),
@@ -1697,6 +1727,34 @@ fn simplify_polygon_impl_checked(
     (Simplified::Keep(Geometry::Polygon(poly.clone())), true)
 }
 
+/// Remove vertices and nothing else, part by part and ring by ring: a part or
+/// ring under `tol` keeps its own geometry, since it can still span tile
+/// units. `None` when there is nothing to simplify: a zero tolerance, points,
+/// or a collection, which keeps its members.
+pub(crate) fn simplify_vertices_only(
+    geom: &Geometry<f64>,
+    tol: f64,
+    pins: Option<&JunctionNodes>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Option<Geometry<f64>> {
+    if tol <= 0.0 {
+        return None;
+    }
+    let line = |ls| simplify_line_vertices_only(ls, tol);
+    let polygon = |p| simplify_polygon_vertices_only(p, tol, pins, diagnostics);
+    match geom {
+        Geometry::LineString(ls) => Some(Geometry::LineString(line(ls))),
+        Geometry::MultiLineString(m) => Some(Geometry::MultiLineString(MultiLineString::new(
+            m.0.iter().map(line).collect(),
+        ))),
+        Geometry::Polygon(p) => Some(Geometry::Polygon(polygon(p))),
+        Geometry::MultiPolygon(m) => Some(Geometry::MultiPolygon(MultiPolygon::new(
+            m.0.iter().map(polygon).collect(),
+        ))),
+        _ => None,
+    }
+}
+
 /// The finest level's line simplification (#814): RDP, keeping the original
 /// line where [`simplify_for_level`] would drop it as under the tolerance or
 /// degenerate.
@@ -1987,6 +2045,42 @@ mod tests {
             simplify_polygon_vertices_only(&tiny, 1.0, None, &diagnostics),
             tiny
         );
+    }
+
+    /// A keep-all step draws a polygon of a few tile units from its source:
+    /// its few simplified vertices can round to nothing in the tile.
+    #[test]
+    fn keep_all_draws_tiny_polygons_from_the_source() {
+        let zigzag = |size: f64| {
+            let edge = (0..=20).map(|k| {
+                let k = f64::from(k);
+                (k * size / 20.0, (k % 2.0) * size / 100.0)
+            });
+            Arc::new(Geometry::Polygon(Polygon::new(
+                edge.chain([(size, size), (0.0, size), (0.0, 0.0)])
+                    .collect(),
+                vec![],
+            )))
+        };
+        let step = |gsd_meters| CascadeStep {
+            keep_all: true,
+            ..CascadeStep::geom(gsd_meters)
+        };
+        let run = |source: &Arc<Geometry<f64>>| {
+            let mut fold = CascadeFold::new(None);
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let opts = SimplifyOptions::default();
+            [5.0, 10.0].map(|gsd| {
+                match fold.step(source, &step(gsd), Crs::Epsg3857, &opts, &diagnostics) {
+                    FoldStep::Keep { geom, .. } => geom,
+                    FoldStep::Dropped => panic!("dropped at {gsd}"),
+                }
+            })
+        };
+        let tiny = zigzag(9.0);
+        let [fine, coarse] = run(&tiny);
+        assert_ne!(fine, tiny, "above one GSD squared: simplified");
+        assert_eq!(coarse, tiny, "under it: the source, not the finer level");
     }
 
     // ---- helpers -----------------------------------------------------------

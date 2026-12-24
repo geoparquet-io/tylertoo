@@ -30,7 +30,7 @@
 //! (`ConvertOptions::thinning_base_zoom`, tippecanoe's base zoom): coarse
 //! zooms keep the features they had (lines and polygons there are simplified
 //! from a deeper level, so a few vertices move), and every zoom from the
-//! estimate down keeps them all. Partitioning mode takes the estimate alone:
+//! estimate down keeps every feature and only removes vertices. Partitioning mode takes the estimate alone:
 //! it stores each feature once, unsimplified, so a deeper level would be empty.
 //!
 //! With neither signal (a single location, or only empty geometries) the
@@ -852,6 +852,10 @@ pub(crate) fn estimate_with(
     profile: super::level::MemoryProfile,
 ) -> Result<AutoZoomEvidence, ConvertError> {
     let options = ConvertOptions {
+        levels: LevelPlan::ZoomRange {
+            min_zoom,
+            max_zoom: ceiling,
+        },
         bbox: bbox.copied(),
         filter: filter.map(str::to_string),
         mask: mask.cloned(),
@@ -1098,9 +1102,8 @@ fn estimate_under(
         }
         r => r,
     }?;
-    // Points have no extent and no shape, and nothing can deepen the ceiling.
-    if evidence.typical_extent_m > 0.0 && evidence.estimate_zoom < ceiling {
-        let (detail, stride) = detail_sample(source, selection.as_ref(), scoped)?;
+    if detail_can_deepen(&evidence, ceiling, options) {
+        let (detail, stride) = detail_sample(source, selection.as_ref())?;
         let mut gaps = Thinned::new(DETAIL_GAPS);
         sample(None, stride, Some(&detail), Some(&mut gaps))?;
         let mut gaps = gaps.items;
@@ -1120,14 +1123,25 @@ fn morton_gaps_m(mut centers: Vec<(f64, f64)>, crs: Crs) -> Vec<f64> {
     centers.windows(2).map(gap).collect()
 }
 
+/// Whether measuring shapes can change the pick: points have none, and nothing
+/// deepens partitioning mode or an estimate already at the cap.
+fn detail_can_deepen(evidence: &AutoZoomEvidence, ceiling: u8, options: &ConvertOptions) -> bool {
+    let cap = match options.levels {
+        LevelPlan::ZoomRange { max_zoom, .. } => ceiling.min(max_zoom),
+        LevelPlan::Gsds(_) => ceiling,
+    };
+    evidence.typical_extent_m > 0.0
+        && evidence.estimate_zoom < cap
+        && matches!(options.mode, Mode::Duplicating)
+}
+
 /// The shape sample: at most [`DETAIL_ROW_GROUPS`] of the selected row groups,
 /// evenly spread, and the row stride through them.
-// shortcut: a filter whose rows all sit in other row groups measures nothing
-// and leaves the other rules to decide; walk more groups if that bites.
+// shortcut: a filter whose rows all sit off the sample measures nothing and
+// leaves the other rules to decide; sample again if that bites.
 fn detail_sample(
     source: &ConvertSource,
     selected: Option<&RowGroupSelection>,
-    scoped: bool,
 ) -> Result<(RowGroupSelection, u64), ConvertError> {
     let counts = source.part_row_group_row_counts()?;
     let all: Vec<(usize, usize)> = match selected {
@@ -1151,9 +1165,7 @@ fn detail_sample(
     }
     let detail = RowGroupSelection::from_parts(parts);
     let rows = source.selected_row_count(Some(&detail))?.max(0) as u64;
-    // Scoped rows may be few and off the stride, so read them all.
-    let cap = if scoped { u64::MAX } else { DETAIL_FEATURES };
-    Ok((detail, rows.div_ceil(cap).max(1)))
+    Ok((detail, rows.div_ceil(DETAIL_FEATURES).max(1)))
 }
 
 #[cfg(test)]
@@ -2806,6 +2818,51 @@ mod tests {
         assert_eq!(ev.chosen_zoom, AUTO_MIN_DETAIL_ZOOM);
     }
 
+    /// A filter keeps the shape sample's stride: one that admits every row
+    /// measures the rows no filter does. Odd rows, off the stride, are finer.
+    #[test]
+    fn a_broad_filter_keeps_the_shape_sample_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lines.parquet");
+        let lines: Vec<_> = (0..30_000)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 200) * 0.1, f64::from(i / 200) * 0.1);
+                let gap = if i % 2 == 0 { 0.01 } else { 0.0001 };
+                Some(Geometry::LineString(vec![(x, y), (x + gap, y)].into()))
+            })
+            .collect();
+        super::super::testutil::write_input_with_f64(&path, &lines, "v", &vec![1.0; lines.len()]);
+        let source = ConvertSource::resolve_path(&path).unwrap();
+        let gap = |filter: Option<&str>| {
+            let options = ConvertOptions {
+                filter: filter.map(str::to_string),
+                ..auto_options(16)
+            };
+            estimate_max_zoom(&source, &options).unwrap().vertex_gap_m
+        };
+        assert!(gap(None).unwrap() > 1000.0);
+        assert_eq!(gap(Some("v >= 0")), gap(None));
+    }
+
+    /// No geometry is read when the shapes cannot change the pick: in
+    /// partitioning mode, or with the estimate already at `auto:N`'s cap.
+    #[test]
+    fn shapes_are_not_measured_when_they_cannot_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = write_covered(&dir, "lines.parquet", &dense_lines(300, 0.01));
+        let free = estimate_max_zoom(&source, &auto_options(16)).unwrap();
+        assert!(free.vertex_gap_m.is_some(), "{free:?}");
+        let partitioning = ConvertOptions {
+            mode: Mode::Partitioning,
+            ..auto_options(16)
+        };
+        for options in [partitioning, auto_options(free.estimate_zoom)] {
+            let ev = estimate_max_zoom(&source, &options).unwrap();
+            assert_eq!(ev.vertex_gap_m, None);
+            assert_eq!(ev.estimate_zoom, free.estimate_zoom);
+        }
+    }
+
     /// Partitioning stores each feature once, unsimplified: deeper levels
     /// would be empty, so the estimate stands.
     #[test]
@@ -2841,8 +2898,20 @@ mod tests {
     fn thinning_counts_from_the_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let points = write(&dir, "points.parquet", &point_grid(60, 0.4));
-        let lines = write(&dir, "lines.parquet", &dense_lines(300, 0.01));
-        let polygons = write_covered(&dir, "polygons.parquet", &polygon_row(400, 0.2));
+        // Each with outliers under the base zoom's simplify tolerance; the
+        // two short lines touch, so coalescing could merge them.
+        let mut lines = dense_lines(300, 0.01);
+        for x in [0.0, 0.0005] {
+            lines.push(Some(Geometry::LineString(
+                vec![(x, 20.0), (x + 0.0005, 20.0)].into(),
+            )));
+        }
+        let lines = write(&dir, "lines.parquet", &lines);
+        let mut polygons = polygon_row(400, 0.2);
+        polygons.push(Some(square(0.0, 20.0, 0.0005)));
+        let polygons = write_covered(&dir, "polygons.parquet", &polygons);
+        let mut each_level_alone = auto_options(16);
+        each_level_alone.simplify.cascade = false;
         let cluster = ConvertOptions {
             cluster: true,
             ..auto_options(16)
@@ -2859,6 +2928,7 @@ mod tests {
             ("coalesced lines", &lines, drop_lines),
             ("lines", &lines, separate_lines),
             ("polygons", &polygons, auto_options(16)),
+            ("polygons, no cascade", &polygons, each_level_alone),
         ] {
             let ev = estimate_max_zoom(source, &auto).unwrap();
             let base = ev.estimate_zoom;

@@ -135,7 +135,7 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | `--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | `--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `6`. |
+| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--mode partitioning`, `auto` stops at the zoom that separates features, which can be coarser than z10. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |

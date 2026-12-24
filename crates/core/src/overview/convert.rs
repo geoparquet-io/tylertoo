@@ -534,9 +534,10 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(skip = false))]
     pub auto_max_zoom: bool,
     /// The zoom thinning counts from when it is coarser than the plan's
-    /// `max_zoom`: the assignment, the density budget and the coalescing
-    /// budget treat it as their finest level, and the levels below it keep
-    /// every feature (tippecanoe's base zoom). `None`: count from `max_zoom`.
+    /// `max_zoom`: the assignment, the density budget and coalescing treat it
+    /// as their finest level. From it down, every level keeps every feature as
+    /// its own row and only loses vertices (tippecanoe's base zoom). `None`:
+    /// count from `max_zoom`.
     /// Only the `auto_max_zoom` resolution sets it.
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip))]
@@ -7573,9 +7574,9 @@ impl GroupInterner {
 /// the same [`MIN_DENSITY_LEVEL_FEATURES`](super::assign) floor and
 /// spatial-fairness gamma — so coalescing does not bypass the mid-zoom cap
 /// the budget was calibrated for. `finest` is the level thinning counts from
-/// ([`ConvertOptions::thinning_level`]); it and every deeper level keep all
-/// chains. Deterministic; shared verbatim by both pipelines (and the
-/// streaming counting pass) so their outputs and hints stay identical.
+/// ([`ConvertOptions::thinning_level`]). Deterministic; shared verbatim by both
+/// pipelines (and the streaming counting pass) so their outputs and hints
+/// stay identical.
 pub(super) fn coalesce_level_chains<'e>(
     lines: &'e ExactChains<'_>,
     level: usize,
@@ -7599,16 +7600,11 @@ pub(super) fn coalesce_level_chains<'e>(
     } else {
         None
     };
-    let mut assign = options.assign;
-    if level >= finest {
-        assign.line_visibility = 0.0;
-        assign.line_thinning = 0.0;
-    }
     coalesce_level_lines_with(
         lines,
         gsd_m,
         crs,
-        &assign,
+        &options.assign,
         &CoalesceParams {
             snap_gsd_factor: options.coalesce_snap,
             junction_angle_deg: options.coalesce_junction_angle,

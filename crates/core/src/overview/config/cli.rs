@@ -624,7 +624,9 @@ pub struct OverviewArgs {
     /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
     /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
     /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
-    /// the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`.
+    /// the archive size; `auto:14` caps the choice at z14. With
+    /// `--mode partitioning`, `auto` stops at the zoom that separates features,
+    /// which can be coarser than z10. Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(default_zooms(&ConvertOptions::default()).1))]
     pub max_zoom: MaxZoom,
 

@@ -22,7 +22,8 @@ Args:
         input. `"auto"` goes to z10 or deeper, up to
         z{const:AUTO_MAX_ZOOM_CEILING}, so that coordinates and shapes are drawn
         accurately. Deeper zooms can multiply the archive size; `"auto:14"`
-        caps the choice at z14.
+        caps the choice at z14. With `mode="partitioning"`, `"auto"` stops at
+        the zoom that separates features, which can be coarser than z10.
     gsds: Per-level GSDs in meters, coarse to fine, instead of
         zooms.
     gsd_base: Pixels per tile edge when mapping zooms to GSDs. A
