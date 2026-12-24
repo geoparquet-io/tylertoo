@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::{Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon};
 use geoarrow::array::from_arrow_array;
 use proptest::prelude::*;
@@ -346,21 +346,31 @@ fn every_level_equals_the_per_level_engines() {
     }
 }
 
-/// `from` again, its geometry marked by the `geo` key alone, in `crs`.
-fn unannotated(from: &Path, to: &Path, crs: Option<&str>) {
+/// How a file says which column is its geometry.
+#[derive(Debug, Clone, Copy)]
+enum Known<'a> {
+    /// By the `geo` key, in a CRS.
+    Key(Option<&'a str>),
+    /// By its name.
+    Name,
+}
+
+/// `from` again, without the Arrow annotation of its geometry.
+fn unannotated(from: &Path, to: &Path, known: Known<'_>) {
     let file = tylertoo_io::open_parquet(std::fs::File::open(from).unwrap()).unwrap();
-    let mut keys = file
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
+    let keys = file.metadata().file_metadata().key_value_metadata();
+    let mut geo = keys
+        .unwrap()
+        .iter()
+        .find(|k| k.key == "geo")
         .unwrap()
         .clone();
-    let geo = keys.iter_mut().find(|k| k.key == "geo").unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
-    if let Some(crs) = crs {
+    if let Known::Key(Some(crs)) = known {
+        let mut json: serde_json::Value =
+            serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
         json["columns"]["geometry"]["crs"] = crs.into();
+        geo.value = Some(json.to_string());
     }
-    geo.value = Some(json.to_string());
     let mut writer = tylertoo_io::test_support::ArrowWriter::try_new_with_options(
         std::fs::File::create(to).unwrap(),
         file.schema().clone(),
@@ -370,22 +380,43 @@ fn unannotated(from: &Path, to: &Path, crs: Option<&str>) {
     for b in file.build().unwrap() {
         writer.write(&b.unwrap()).unwrap();
     }
-    for key in keys.into_iter().filter(|k| k.key == "geo") {
-        writer.append_key_value_metadata(key);
+    if matches!(known, Known::Key(_)) {
+        writer.append_key_value_metadata(geo);
     }
     writer.close().unwrap();
 }
 
 /// As most GeoParquet is written: no Arrow annotation on the geometry.
 #[test]
-fn geometry_known_from_the_geo_key_alone_is_kept() {
+fn geometry_without_an_annotation_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let (written, input) = (dir.path().join("written"), dir.path().join("in.parquet"));
     write(&written, &fixture());
-    unannotated(&written, &input, None);
-    let mut seen = Seen::default();
-    check(&input, &zooms(0, 6), &mut seen);
-    assert!(seen.levels > 4 && seen.rows > 200, "{seen:?}");
+    for known in [Known::Key(None), Known::Name] {
+        unannotated(&written, &input, known);
+        let mut seen = Seen::default();
+        check(&input, &zooms(0, 6), &mut seen);
+        assert!(seen.levels > 4 && seen.rows > 200, "{known:?}: {seen:?}");
+    }
+}
+
+/// A native point column is a struct, which only its type tells from WKB.
+#[test]
+fn a_native_point_column_is_marked_as_one() {
+    use geoarrow::datatypes::{CoordType, Dimension, GeoArrowType, PointType};
+    let typ =
+        PointType::new(Dimension::XY, Default::default()).with_coord_type(CoordType::Separated);
+    let field = typ
+        .to_field("geometry", true)
+        .with_metadata(Default::default());
+    let marked = super::convert::source_geometry_schema(
+        &Schema::new(vec![field]),
+        0,
+        super::level::Crs::Epsg3857,
+    )
+    .unwrap();
+    let marked = GeoArrowType::from_extension_field(marked.field(0)).unwrap();
+    assert!(matches!(marked, Some(GeoArrowType::Point(_))), "{marked:?}");
 }
 
 /// The product declares the CRS its coordinates are in: the input's own for
@@ -403,7 +434,7 @@ fn the_product_declares_the_crs_of_its_coordinates() {
         ("EPSG:3857", super::level::Crs::Epsg3857, true),
         ("EPSG:32633", super::level::Crs::Epsg4326, false),
     ] {
-        unannotated(&path("written"), &path("in"), Some(code));
+        unannotated(&path("written"), &path("in"), Known::Key(Some(code)));
         convert_to_overviews_strategy(path("in"), path("out"), &zooms(4, 8), once(Layout::Product))
             .unwrap();
         let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();

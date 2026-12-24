@@ -1126,18 +1126,13 @@ pub(super) fn build_writer_options(
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<OverviewWriterOptions, ConvertError> {
-    let renames: Vec<_> = descriptor
-        .renames()
-        .iter()
-        .map(|(to, from)| (from.clone(), to.clone()))
-        .collect();
     build_writer_options_with_ceiling(
         writer_levels,
         emitted_gsds,
         level_row_counts,
         WriterProvenance {
             ranking_provenance,
-            renames: &renames,
+            renames: &source_renames(descriptor),
         },
         options,
         super::writer::SAFE_ROW_GROUP_CEILING,
@@ -1145,11 +1140,19 @@ pub(super) fn build_writer_options(
     )
 }
 
-/// [`build_writer_options`], parameterized on the safety ceiling (#507 test
-/// seam): production always calls it via `build_writer_options` with
-/// [`super::writer::SAFE_ROW_GROUP_CEILING`]; tests pass a tiny ceiling to
-/// exercise the auto-scale / unreachable-error paths without constructing
-/// tens of thousands of row groups.
+/// The input's names of the columns convert renamed, with their new ones.
+fn source_renames(descriptor: &ResolvedSchema) -> Vec<(String, String)> {
+    let renames = descriptor.renames().iter();
+    renames
+        .map(|(to, from)| (from.clone(), to.clone()))
+        .collect()
+}
+
+/// [`build_writer_options`] with the row groups the row cap may end (#507):
+/// the feature-once writer leaves half of Parquet's to its byte cap
+/// ([`ROWS_CEILING`]), and tests pass a tiny ceiling to exercise the
+/// auto-scale / unreachable-error paths without constructing tens of
+/// thousands of row groups.
 fn build_writer_options_with_ceiling(
     writer_levels: Vec<LevelSpec>,
     emitted_gsds: &[f64],
@@ -4456,9 +4459,10 @@ fn run_rows_once(
         .zip(cluster_categories)
         .map(|(column, values)| ClusterCategories { column, values });
     let schema = Arc::new(super::convert::source_geometry_schema(
-        &preflight.descriptor,
+        preflight.descriptor.schema(),
+        preflight.geom_idx,
         preflight.crs,
-    ));
+    )?);
     let avg_geom_bytes = (plan.num_rows > 0).then(|| plan.geom_bytes / plan.num_rows as u64);
     let pass = RowPass {
         diagnostics,
@@ -4491,10 +4495,15 @@ fn run_rows_once(
         schema,
     };
 
-    // Every attribute has a column a level (#827).
-    let generated = pass.attribute_fields().len() * emitted.len();
-    let footer = footer.map(|f| f.with_generated_int64_columns(generated));
-    let price = budget.output_row_bytes(options.mode, avg_geom_bytes, footer.map(|f| f.row_bytes));
+    // Every attribute has a column a level (#827), where a tile's row takes
+    // one level's.
+    let attributes = pass.attribute_fields().len();
+    let priced = |columns: usize| {
+        let row = footer.map(|f| f.with_generated_int64_columns(columns).row_bytes);
+        budget.output_row_bytes(options.mode, avg_geom_bytes, row)
+    };
+    let price = priced(attributes * emitted.len());
+    let drawn_price = priced(attributes);
     let level_rows: Vec<usize> = emitted.iter().map(|e| e.hint).collect();
     // Under a ceiling most features draw at no level the file has.
     let rows = plan.num_features.min(level_rows.iter().sum());
@@ -4503,8 +4512,8 @@ fn run_rows_once(
         preflight.selected_row_groups.as_ref(),
         options,
         (output_path, archive),
-        (rows, &level_rows),
-        price,
+        (rows, price),
+        (&level_rows, drawn_price),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
         diagnostics.disk_shortage(message);
@@ -4540,8 +4549,10 @@ fn run_rows_once(
         profile: options.profile,
     };
     // A batch's rows keep the input's columns and add their packed
-    // geometries, which together are less than the input's row.
-    let grants = grant_pass2_read(&mut budget, read_tuning, in_flight_batches, 1.0, 1);
+    // geometries, which together are less than the input's row, and every
+    // level's attributes.
+    let fanout = footer.map_or(1.0, |f| price as f64 / f.row_bytes.max(1) as f64);
+    let grants = grant_pass2_read(&mut budget, read_tuning, in_flight_batches, fanout, 1);
     let timers = Pass2Timers::default();
     let vertices = pass.run(
         &mut writer,
@@ -4673,6 +4684,11 @@ fn row_levels<'a>(
         .collect()
 }
 
+/// The row groups [`GroupCap::rows`] may end, and [`GroupCap::bytes`] as many
+/// more: heavy rows can fill groups by bytes while light ones fill theirs by
+/// count.
+const ROWS_CEILING: usize = super::writer::SAFE_ROW_GROUP_CEILING / 2;
+
 /// Where the row groups of a file of about `total` bytes end. The size grows
 /// where Parquet's row-group limit needs it (#507): a group closes at the
 /// latest when [`GroupCap::waiting`] bytes wait over all `levels`, and then
@@ -4681,7 +4697,7 @@ fn group_cap(rows: usize, total: u64, levels: usize) -> GroupCap {
     let at = |bytes| GroupCap { rows, bytes };
     let smallest = |bytes| (at(bytes).waiting() / levels.max(1) as u64).min(bytes);
     let mut bytes = ROW_GROUP_BYTES;
-    while total / smallest(bytes) > super::writer::SAFE_ROW_GROUP_CEILING as u64 {
+    while total / smallest(bytes) > ROWS_CEILING as u64 {
         bytes = bytes.saturating_mul(2);
     }
     at(bytes)
@@ -4699,14 +4715,17 @@ fn create_levels_writer(
     facts: FooterFacts,
 ) -> Result<(LevelsWriter, usize), ConvertError> {
     let options = &preflight.options;
-    let mut writer_opts = build_writer_options(
+    let mut writer_opts = build_writer_options_with_ceiling(
         vec![LevelSpec::new(emitted[emitted.len() - 1].gsd, None)],
         &emitted.iter().map(|e| e.gsd).collect::<Vec<_>>(),
         // Each feature is one row; the row groups that fill early are few.
         &[features],
-        &preflight.descriptor,
-        facts.ranking_provenance,
+        WriterProvenance {
+            ranking_provenance: facts.ranking_provenance,
+            renames: &source_renames(&preflight.descriptor),
+        },
         options,
+        ROWS_CEILING,
         pass.diagnostics,
     )?;
     record_coalesce_merged(writer_opts.generalization.as_mut(), facts.coalesce_merged);
@@ -8694,7 +8713,7 @@ pub(super) mod tests {
             for total in [TIB, 20 * TIB] {
                 let cap = group_cap(9, total, levels);
                 let smallest = cap.bytes.min(cap.waiting() / levels as u64);
-                let limit = super::super::writer::SAFE_ROW_GROUP_CEILING as u64;
+                let limit = ROWS_CEILING as u64;
                 assert!(total / smallest <= limit, "{levels} levels, {total} bytes");
                 assert!(cap.bytes < 2 * ROW_GROUP_BYTES.max(total * levels as u64 / limit));
             }

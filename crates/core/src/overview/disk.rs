@@ -443,20 +443,19 @@ impl DiskFootprint {
     /// [`post_pass1`](Self::post_pass1) for a feature-once file (#840): one
     /// read, no spill, and `rows` rows of `price` bytes in the file, however
     /// many of the levels' `level_rows` they draw. The archive and the
-    /// export's members still grow with the level rows.
+    /// export's members still grow with the level rows, at `drawn_price`.
     pub(super) fn rows_once(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
         (overview, archive): (&Path, Option<&Path>),
-        (rows, level_rows): (usize, &[usize]),
-        price: u64,
+        (rows, price): (usize, u64),
+        (level_rows, drawn_price): (&[usize], u64),
     ) -> Result<Self, ConvertError> {
         let raw = RawSinkSize::from_source(source, selection, options)?;
-        let bytes = |rows: usize| (rows as u64).saturating_mul(price);
-        let stored = |rows| {
-            ((bytes(rows) as f64 * raw.intermediate_factor).ceil() as u64)
-                .saturating_add(raw.framing)
+        let bytes = |rows: usize, price: u64| (rows as u64).saturating_mul(price);
+        let stored = |bytes: u64| {
+            ((bytes as f64 * raw.intermediate_factor).ceil() as u64).saturating_add(raw.framing)
         };
         let mut footprint = Self {
             post_pass1: true,
@@ -469,7 +468,7 @@ impl DiskFootprint {
             let staged = super::read::rolling_peak_bytes(&part_bytes, window);
             footprint.add_phased(&scratch, "staged input", staged, vec![staged, 0]);
         }
-        let file = stored(rows);
+        let file = stored(bytes(rows, price));
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -480,7 +479,7 @@ impl DiskFootprint {
             let drawn = level_rows
                 .iter()
                 .fold(0, |n: usize, &l| n.saturating_add(l));
-            let output = stored(drawn)
+            let output = stored(bytes(drawn, drawn_price))
                 .div_ceil(OUTPUT_PER_INTERMEDIATE.1)
                 .saturating_mul(OUTPUT_PER_INTERMEDIATE.0);
             footprint.add_phased(
@@ -491,7 +490,7 @@ impl DiskFootprint {
             );
             if matches!(options.profile, MemoryProfile::Bounded) {
                 let largest = level_rows.iter().copied().max().unwrap_or(0);
-                let members = bytes(largest).saturating_mul(MEMBER_SPILL_FACTOR);
+                let members = bytes(largest, drawn_price).saturating_mul(MEMBER_SPILL_FACTOR);
                 footprint.add_phased(&scratch, "export member spill", members, vec![0, members]);
             }
         }
@@ -696,8 +695,8 @@ mod tests {
                 None,
                 &options,
                 (&out, archive),
-                (100_000, level_rows),
-                1_600,
+                (100_000, 1_600),
+                (level_rows, 400),
             )
             .unwrap();
             let of = |name| {
@@ -716,7 +715,7 @@ mod tests {
         let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
         assert_eq!(few.0, many.0);
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
-        assert_eq!((few.2, few.3), (100_000 * 1_600 * MEMBER_SPILL_FACTOR, 0));
+        assert_eq!((few.2, few.3), (100_000 * 400 * MEMBER_SPILL_FACTOR, 0));
         let (file, no_archive, no_members, _) = priced(&[10, 100_000], None);
         assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
     }

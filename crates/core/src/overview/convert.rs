@@ -6529,55 +6529,44 @@ fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
 }
 
 /// The input's columns for a file that keeps its geometry as it is (#840).
-/// In a WKB GeoParquet file only the `geo` key says which columns are
-/// geometry, and in which CRS; here their fields say so.
-///
-/// The primary geometry declares `crs`, the one its rows are delivered in:
-/// a part of another CRS is reprojected as it is read (#670).
+/// Often only the `geo` key, or the name, says that a column is the geometry;
+/// here the primary's field says so. It declares `crs`, the one its rows are
+/// delivered in: a part of another CRS is reprojected as it is read (#670).
 pub(super) fn source_geometry_schema(
-    descriptor: &crate::resolved_schema::ResolvedSchema,
+    schema: &Schema,
+    geom_idx: usize,
     crs: Crs,
-) -> Schema {
+) -> Result<Schema, ConvertError> {
     use crate::quality::{classify_crs_projjson, CrsKind};
-    use geoarrow::datatypes::{Crs as GeoCrs, Edges, Metadata};
+    use geoarrow::datatypes::{Crs as GeoCrs, Edges, GeoArrowType, Metadata};
 
-    let schema = descriptor.schema();
-    let fields = schema.fields().iter().enumerate().map(|(i, field)| {
-        if !descriptor.geometry_columns().contains(field.name()) {
-            return field.as_ref().clone();
-        }
-        let mut projjson = declared_projjson(schema, i);
-        if descriptor.geometry_index() == Some(i) {
-            // GeoParquet takes a column without a CRS for OGC:CRS84.
-            let (kind, canonical) = match crs {
-                Crs::Epsg4326 => (CrsKind::Wgs84, None),
-                Crs::Epsg3857 => (CrsKind::WebMercator, Some(web_mercator_projjson())),
-            };
-            projjson = projjson
-                .filter(|v| classify_crs_projjson(v) == kind)
-                .or(canonical);
-        }
-        let spherical = geo_column(schema, i)
-            .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
-        let edges = Metadata::try_from(field.as_ref())
-            .ok()
-            .and_then(|m| m.edges())
-            .or(spherical.then_some(Edges::Spherical));
-        let declared = Metadata::new(
-            projjson.map_or_else(GeoCrs::default, GeoCrs::from_projjson),
-            edges,
-        );
-        let mut metadata = field.metadata().clone();
-        metadata
-            .entry("ARROW:extension:name".into())
-            .or_insert_with(|| "geoarrow.wkb".into());
-        metadata.insert(
-            "ARROW:extension:metadata".into(),
-            serde_json::to_string(&declared).expect("a CRS serializes"),
-        );
-        field.as_ref().clone().with_metadata(metadata)
-    });
-    Schema::new(fields.collect::<Vec<_>>())
+    let field = schema.field(geom_idx);
+    let typ = GeoArrowType::from_arrow_field(field)
+        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
+    // GeoParquet takes a column without a CRS for OGC:CRS84.
+    let (kind, canonical) = match crs {
+        Crs::Epsg4326 => (CrsKind::Wgs84, None),
+        Crs::Epsg3857 => (CrsKind::WebMercator, Some(web_mercator_projjson())),
+    };
+    let projjson = declared_projjson(schema, geom_idx)
+        .filter(|v| classify_crs_projjson(v) == kind)
+        .or(canonical);
+    let spherical = geo_column(schema, geom_idx)
+        .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
+    let edges = typ
+        .metadata()
+        .edges()
+        .or(spherical.then_some(Edges::Spherical));
+    let declared = Metadata::new(
+        projjson.map_or_else(GeoCrs::default, GeoCrs::from_projjson),
+        edges,
+    );
+    let marked = typ
+        .with_metadata(Arc::new(declared))
+        .to_field(field.name(), field.is_nullable());
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    fields[geom_idx] = Arc::new(field.clone().with_metadata(marked.metadata().clone()));
+    Ok(Schema::new(fields))
 }
 
 /// PROJJSON for EPSG:3857.
