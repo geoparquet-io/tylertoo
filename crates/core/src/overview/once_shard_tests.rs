@@ -16,7 +16,10 @@ use super::memory::MemoryBudget;
 use super::pass2_tests::{clustered, shape, write, zooms};
 use super::read::{ReadFlow, ReadTuning};
 use super::simplify::CollapseMode;
-use super::tiles::{convert_to_pmtiles, TilesInput, TilesOptions, TilesShard};
+use super::tiles::{
+    convert_produced_nothing, convert_to_pmtiles, TilesError, TilesInput, TilesOptions,
+    TilesOutcome, TilesShard,
+};
 use crate::archive_index::ArchiveIndex;
 use crate::input_set::ConvertSource;
 use crate::merge::{merge_shards, MergeOptions};
@@ -142,40 +145,39 @@ proptest! {
                 ..Default::default()
             };
             convert_to_pmtiles(&TilesInput::Path(input.clone()), &at(name), &options)
-                .map_err(|e| e.to_string())
         };
-        let whole = run("whole", None, (None, None));
+        match run("whole", None, (None, None)) {
+            // No feature to draw.
+            Err(TilesError::Convert(e)) if convert_produced_nothing(&e) => return Ok(()),
+            whole => drop(whole.unwrap()),
+        }
         let cut = ShardPlan::compute(
             &ConvertSource::resolve_path(&input).unwrap(),
             pivot,
             shards,
-        );
-        let (Ok(_), Ok(cut)) = (whole, cut) else {
-            return Ok(()); // No feature to draw.
-        };
+        )
+        .unwrap();
         let job = |role, range| {
             Some(TilesShard::new(role, range, pivot, cut.cut_digest_hex(), None))
         };
-        run("coarse", job(ShardRole::Coarse, None), (Some("plan"), None)).unwrap();
+        let coarse = run("coarse", job(ShardRole::Coarse, None), (Some("plan"), None)).unwrap();
         let mut parts = vec![at("coarse")];
+        let mut converted = vec![matches!(coarse, TilesOutcome::Converted(_))];
         for index in 0..shards {
             let name = format!("shard{index}");
             let range = cut.range(index).unwrap();
-            run(&name, job(ShardRole::Shard { index, shards }, Some(range)), (None, Some("plan")))
-                .unwrap();
+            let role = ShardRole::Shard { index, shards };
+            let part = run(&name, job(role, Some(range)), (None, Some("plan"))).unwrap();
             parts.push(at(&name));
+            converted.push(matches!(part, TilesOutcome::Converted(_)));
         }
         merge_shards(&parts, &at("merged"), &MergeOptions::default()).unwrap();
         prop_assert!(tiles(&at("whole")) == tiles(&at("merged")), "the archives differ");
 
         if keep {
             let whole = rows(&at("whole.parquet"));
-            for part in &parts {
-                let kept = part.with_extension("parquet");
-                if !kept.exists() {
-                    continue; // An empty job.
-                }
-                let part = rows(&kept);
+            for (part, _) in parts.iter().zip(converted).filter(|(_, c)| *c) {
+                let part = rows(&part.with_extension("parquet"));
                 for (row, level) in &part.entry {
                     let first = i32::from(part.first);
                     prop_assert_eq!(*level, whole.entry[row].max(first), "row {}", row);

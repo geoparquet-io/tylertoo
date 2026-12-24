@@ -460,10 +460,10 @@ pub(super) struct VdScan {
     /// The canonical band's point rows at each level's zoom, when the band
     /// is mixed.
     canonical_points: Vec<HashMap<u64, usize>>,
-    /// The canonical band's bboxes, and its point rows' when it is mixed,
-    /// until `finish` sizes them.
+    /// The canonical band's bboxes until `finish` sizes them, and whether
+    /// each is a point's when the band may be mixed.
     canonical_rows: Vec<TileBounds>,
-    canonical_point_rows: Vec<TileBounds>,
+    canonical_is_point: Vec<bool>,
     /// Each mixed band's point rows at its own zoom.
     level_points: Vec<HashMap<u64, usize>>,
     /// Bad tiles found while reading: clusters and early releases.
@@ -520,7 +520,7 @@ impl VdScan {
             canonical_counts: vec![HashMap::new(); n],
             canonical_points: vec![HashMap::new(); n],
             canonical_rows: Vec::new(),
-            canonical_point_rows: Vec::new(),
+            canonical_is_point: Vec::new(),
             level_points: vec![HashMap::new(); n],
             bad: Vec::new(),
             zooms,
@@ -534,7 +534,7 @@ impl VdScan {
         self.canonical_counts = vec![HashMap::new(); n];
         self.canonical_points = vec![HashMap::new(); n];
         self.canonical_rows = Vec::new();
-        self.canonical_point_rows = Vec::new();
+        self.canonical_is_point = Vec::new();
         self.level_points = vec![HashMap::new(); n];
         self.bad.clear();
     }
@@ -590,10 +590,10 @@ impl VdScan {
         if canonical {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
-            self.canonical_rows.extend(bboxes.iter().flatten());
+            self.canonical_rows.extend(aligned.iter().flatten());
             if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
-                self.canonical_point_rows
-                    .extend(points(flags).into_iter().flatten());
+                let drawn = aligned.iter().zip(flags).filter(|(b, _)| b.is_some());
+                self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
             }
             if let Some(release) = &self.release {
                 // A row is bad in every tile a coarser level's own buffer
@@ -650,32 +650,40 @@ impl VdScan {
     /// Compare every band's point counts with the canonical band's, and
     /// build the policy. `scans` are the scan's own per-level results.
     pub(super) fn finish(mut self, scans: &[LevelScan], opts: &ExportOptions) -> VdPlan {
+        let first = self.first_probed;
+        let coarser = &self.zooms[first..self.canonical];
+        let rows = std::mem::take(&mut self.canonical_rows);
+        let mut canonical_kinds = self.kinds[self.canonical];
+        if canonical_kinds == Kinds::Mixed {
+            // A footer that names no kinds may hold rows of one all the same.
+            let is_point = std::mem::take(&mut self.canonical_is_point);
+            canonical_kinds = match is_point.iter().filter(|&&p| p).count() {
+                0 => Kinds::NoPoints,
+                n if n == rows.len() => Kinds::Points,
+                _ => Kinds::Mixed,
+            };
+            if canonical_kinds == Kinds::Mixed {
+                let points = rows.iter().zip(&is_point).filter(|(_, &p)| p);
+                let points: Vec<TileBounds> = points.map(|(b, _)| *b).collect();
+                add_runs(
+                    &mut self.canonical_points[first..],
+                    member_runs(&points, coarser, opts),
+                );
+            }
+        }
+        add_runs(
+            &mut self.canonical_counts[first..],
+            member_runs(&rows, coarser, opts),
+        );
         // With both kinds in the canonical band and polygons that may
         // stand as points, an equal count proves nothing: a collapsed
         // polygon can replace a thinned point. Every tile with a point
         // is blocked instead.
-        let unprovable = self.collapsed_points
-            && self.kinds[self.canonical] == Kinds::Mixed
-            && self.canonical_point_rows.len() < self.canonical_rows.len();
-        let first = self.first_probed;
-        let coarser = &self.zooms[first..self.canonical];
-        add_runs(
-            &mut self.canonical_counts[first..],
-            member_runs(&std::mem::take(&mut self.canonical_rows), coarser, opts),
-        );
-        add_runs(
-            &mut self.canonical_points[first..],
-            member_runs(
-                &std::mem::take(&mut self.canonical_point_rows),
-                coarser,
-                opts,
-            ),
-        );
+        let unprovable = self.collapsed_points && canonical_kinds == Kinds::Mixed;
         let mut policy = StopPolicy::default();
         for (zoom, key) in std::mem::take(&mut self.bad) {
             policy.block(zoom, key);
         }
-        let canonical_kinds = self.kinds[self.canonical];
         let empty = HashMap::new();
         // Each level compares on its own, so the levels run in parallel.
         let bad: Vec<(u8, Vec<u64>)> = (self.first_probed..self.canonical)

@@ -1246,6 +1246,13 @@ pub fn convert_to_pmtiles_observed(
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
     let config = options.validate()?;
+    let policy = options.convert.row_group_size_policy;
+    if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
+        log::info!(
+            "--row-group-size-policy {} applies to a kept overview; this run's is temporary",
+            policy.as_str()
+        );
+    }
     if let Some(column) = &options.layer_column {
         return super::layer_column::convert_by_layer(input, output, options, column);
     }
@@ -3041,6 +3048,11 @@ mod tests {
         assert!(matches!(err, TilesError::Convert(_)), "{err:?}");
     }
 
+    fn has_geometry(overview: &Path) -> bool {
+        let file = tylertoo_io::open_parquet(std::fs::File::open(overview).unwrap()).unwrap();
+        file.schema().index_of("geometry").is_ok()
+    }
+
     /// The facade's happy path: a PMTiles archive, a combined report whose
     /// JSON is exactly `{"convert", "export"}`, the #380 declared minimum,
     /// and a temp intermediate that is gone afterwards.
@@ -3056,6 +3068,7 @@ mod tests {
             fn overview_written(&mut self, i: &IntermediateOverview, c: &ConvertReport) {
                 assert!(c.input_features > 0);
                 self.0 = Some(i.clone());
+                assert!(!has_geometry(&i.path), "nothing here reads the source's");
             }
         }
         let mut saw = Saw(None);
@@ -3150,7 +3163,9 @@ mod tests {
         };
         assert!(report.intermediate.retained);
         assert_eq!(report.intermediate.path, kept);
-        assert!(kept.exists(), "retained intermediate must survive");
+        let checked = crate::overview::check::validate_file(&kept).unwrap();
+        assert!(checked.is_valid(), "retained intermediate must survive");
+        assert!(has_geometry(&kept), "other readers need the source's");
     }
 
     /// The temp intermediate is read once by the export and removed, so it is
