@@ -4537,7 +4537,7 @@ pub(super) fn rolling_window_bytes() -> u64 {
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
-fn normalize_convert_options(
+pub(super) fn normalize_convert_options(
     source: &ConvertSource,
     options: &ConvertOptions,
     output: Option<&Path>,

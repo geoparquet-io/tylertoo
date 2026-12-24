@@ -22,6 +22,8 @@ pub mod coalesce;
 pub mod config;
 pub mod convert;
 mod disk;
+#[cfg_attr(not(test), expect(dead_code, reason = "#870 S7 wires it into pass 2"))]
+mod entry;
 pub mod export;
 pub mod filter;
 #[cfg(test)]

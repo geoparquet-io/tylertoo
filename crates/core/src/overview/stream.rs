@@ -7369,6 +7369,19 @@ impl LevelStreamCtx<'_> {
         }
     }
 
+    /// Is row `g` emitted here? At a coalesced level line rows bypass the
+    /// winner table: only surviving chain reps are emitted (with merged
+    /// geometry).
+    #[inline]
+    fn selects(&self, g: usize) -> bool {
+        if let Some(table) = self.coalesce_table {
+            if self.kinds.expect("kinds present when coalescing")[g] == FeatureKind::Line {
+                return table.contains_key(&g);
+            }
+        }
+        self.is_member(g)
+    }
+
     /// Is row `g` a carrier here (emitted as a square, not as itself)?
     #[inline]
     fn is_carrier_row(&self, g: usize) -> bool {
@@ -7629,19 +7642,7 @@ pub(super) fn process_level_batch(
 ) -> Result<Option<(RecordBatch, usize)>, ConvertError> {
     let n = batch.num_rows();
     let t_decode = Instant::now();
-    let selected: Vec<usize> = (0..n)
-        .filter(|&i| {
-            let g = row_offset + i;
-            // Coalesced level: line rows bypass the winner table entirely —
-            // only surviving chain reps are emitted (with merged geometry).
-            if let Some(table) = ctx.coalesce_table {
-                if ctx.kinds.expect("kinds present when coalescing")[g] == FeatureKind::Line {
-                    return table.contains_key(&g);
-                }
-            }
-            ctx.is_member(g)
-        })
-        .collect();
+    let selected: Vec<usize> = (0..n).filter(|&i| ctx.selects(row_offset + i)).collect();
     if selected.is_empty() {
         return Ok(None);
     }
@@ -7858,6 +7859,10 @@ const POOL_MIN_SHARED: u64 = 250;
 fn pool_pays(reused: u64, kept: usize) -> bool {
     reused > 0 && reused * 1000 >= kept as u64 * POOL_MIN_SHARED
 }
+
+#[cfg(test)]
+#[path = "entry_tests.rs"]
+mod entry_tests;
 
 #[cfg(test)]
 thread_local! {
