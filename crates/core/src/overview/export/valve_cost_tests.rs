@@ -144,8 +144,16 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
         bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 0.0, 0.0)),
         members: 100_000,
     }];
+    let price = |bytes| Some(MemberPrice::flat(bytes));
     let cap = |bytes, budget: &MemoryBudget| {
-        level_group_member_cap(8, 100_000, Some(bytes), MemoryProfile::Auto, Some(budget))
+        level_group_member_cap(
+            8,
+            100_000,
+            price(bytes),
+            0,
+            MemoryProfile::Auto,
+            Some(budget),
+        )
     };
     // The widest wave a level of eight such partitions cuts into at
     // ceiling 8 (#876).
@@ -158,7 +166,7 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
                 members: partitions[0].members,
             })
             .collect();
-        let cap = memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, budget);
+        let cap = memory_safe_wave_members(price(bytes), 0, MemoryProfile::Auto, budget);
         LevelPlan::cut(0, eight, 8, cap).widest_wave()
     };
     let tight = MemoryBudget::with_available(Some(1024 * 1024 * 1024));
@@ -191,7 +199,7 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
                 partition_target: 100_000,
                 ceiling_wave: 8,
                 auto_wave: true,
-                member_bytes: Some(merged),
+                member: Some(MemberPrice::flat(merged)),
                 fit_member_bytes: Some(base),
                 profile: MemoryProfile::Auto,
                 budget,
@@ -203,7 +211,14 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
         )
     };
     let plans = plan(base * 100_000).expect("the pre-valve refusal price must still fit");
-    let cap = |bytes| memory_safe_wave_members(Some(bytes), MemoryProfile::Auto, &budget);
+    let cap = |bytes| {
+        memory_safe_wave_members(
+            Some(MemberPrice::flat(bytes)),
+            0,
+            MemoryProfile::Auto,
+            &budget,
+        )
+    };
     assert_eq!(
         plans[0].wave_starts,
         cut_waves(&plans[0].partitions, 8, cap(merged)).0

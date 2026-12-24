@@ -659,9 +659,9 @@ pub(super) struct ExportLevelCtx<'a> {
     /// member store is filled: once, into a one-level [`MemberStore`]
     /// (#740), or, `None`, once per wave.
     pub(super) level_read: Option<LevelRead>,
-    /// Resident bytes of one member, the price a level group's cap is sized
-    /// at ([`queued_members`]), when known.
-    pub(super) member_bytes: Option<u64>,
+    /// What one member costs, the price a level group's cap is sized at, when
+    /// known.
+    pub(super) member: Option<MemberPrice>,
     /// #802: the finest level's junction pins ([`finest_level_pins`]).
     pub(super) pins: Option<&'a JunctionNodes>,
     /// #768: the valve floors, with `--valve-scope smooth|zoom`.
@@ -1001,7 +1001,7 @@ pub(super) fn export_level_group(
         error: None,
     });
     let in_flight = InFlight {
-        queue: QueueCharge::new(gate.overlap, levels[0].member_bytes),
+        queue: QueueCharge::new(gate.overlap, levels[0].member.map(|m| m.held)),
         ..InFlight::new(if levels.iter().any(|level| level_waves(level.plan) > 1) {
             gate.cap
         } else {
@@ -1361,8 +1361,8 @@ pub(super) enum QueueCharge {
     Off,
     /// The partition's members: the member price is unknown.
     Members,
-    /// The tiles' bytes at this many bytes a member, the price the cap was
-    /// sized at.
+    /// The tiles' bytes at this many bytes a member, what the cap holds a
+    /// waiting member at.
     Bytes(u64),
 }
 

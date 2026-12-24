@@ -78,13 +78,13 @@ pub(super) type PackedMember = Member<MemberGeom>;
 
 impl<G> Member<G> {
     /// This member with `geom` for its geometry.
-    pub(super) fn with_geom<H>(&self, geom: H) -> Member<H> {
+    pub(super) fn with_geom<H>(self, geom: H) -> Member<H> {
         Member {
             key: self.key,
             seq: self.seq,
             rank: self.rank,
             geom,
-            props: self.props.clone(),
+            props: self.props,
             id: self.id,
             bbox: self.bbox,
             layer: self.layer,
@@ -92,11 +92,32 @@ impl<G> Member<G> {
     }
 }
 
-/// One tile's members with their geometries unpacked, for its encode.
-pub(super) fn unpack_tile(tile: &[PackedMember]) -> Result<Vec<Member>, ExportError> {
-    tile.par_iter()
+/// `members`, sorted by key, as one vector a tile, so that a tile's encode
+/// can free its packed members ([`unpack_tile`]).
+pub(super) fn split_tiles(mut members: Vec<PackedMember>) -> Vec<Vec<PackedMember>> {
+    let mut tiles = Vec::new();
+    while let Some(last) = members.last() {
+        let start = members.partition_point(|m| m.key < last.key);
+        tiles.push(if start == 0 {
+            members.shrink_to_fit();
+            std::mem::take(&mut members)
+        } else {
+            members.split_off(start)
+        });
+    }
+    tiles.reverse();
+    tiles
+}
+
+/// One tile's members with their geometries unpacked, for its encode. The
+/// packed ones are freed, so the encode holds each member once.
+pub(super) fn unpack_tile(tile: Vec<PackedMember>) -> Result<Vec<Member>, ExportError> {
+    tile.into_par_iter()
         .with_min_len(UNPACK_MIN_MEMBERS)
-        .map(|m| Ok(m.with_geom(m.geom.unpack()?)))
+        .map(|m| {
+            let geom = m.geom.unpack()?;
+            Ok(m.with_geom(geom))
+        })
         .collect()
 }
 
@@ -462,9 +483,11 @@ pub(super) struct LevelRead {
     pub(super) forced: Option<SinkBacking>,
     /// The fill buffer of a spilling store: the run's store grant.
     pub(super) ram_budget: usize,
-    /// Resident bytes of one member (a footer price, see
-    /// [`member_resident_bytes`]), when known.
-    pub(super) member_bytes: Option<u64>,
+    /// What one member costs, when known.
+    pub(super) member: Option<MemberPrice>,
+    /// Members in tiles that may encode at once, at any level: the levels
+    /// before this one may still encode while it fills ([`encoding_members`]).
+    pub(super) encoding: usize,
     /// The run's memory profile: `bounded` grants the wave only and
     /// spills the level, `speed` keeps the whole level in RAM, `auto` keeps
     /// what the budget affords.
@@ -475,7 +498,7 @@ pub(super) struct LevelRead {
 /// when the level's planned members fit [`MemoryPhase::ExportCollect`]
 /// after the drain's widest wave, otherwise spill, keeping as many bytes
 /// resident as the grant covers and spilling only the remainder. Members
-/// are priced at the footer's per-member bytes. Spills whole when RAM or
+/// are priced packed, and the wave's encoding tiles at what that adds. Spills whole when RAM or
 /// the member size is unknown. Returns the grants the level holds until
 /// its last wave is written.
 pub(super) fn level_read_backing(
@@ -492,9 +515,10 @@ pub(super) fn level_read_backing(
     if let Some(backing) = read.forced {
         return (StoreBacking { backing, ..spill }, Vec::new());
     }
-    let (Some(per_member), Some(_)) = (read.member_bytes.filter(|&b| b > 0), budget.limit) else {
+    let (Some(member), Some(_)) = (read.member, budget.limit) else {
         return (spill, Vec::new());
     };
+    let per_member = member.held;
     let price = Price::new(per_member, PriceBasis::Footer);
     let members = |ps: &[Partition]| ps.iter().map(|p| p.members).sum::<usize>();
     let level_members = members(&plan.partitions);
@@ -504,7 +528,7 @@ pub(super) fn level_read_backing(
     let wave = budget.fit(
         read.profile,
         MemoryPhase::ExportCollect,
-        price,
+        Price::new(member.mean(wave_members, read.encoding), PriceBasis::Footer),
         wave_members,
         wave_members,
     );

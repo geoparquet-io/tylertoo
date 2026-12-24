@@ -206,7 +206,7 @@ struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
     auto_wave: bool,
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
     /// The historical member price for the hard refusal, without valve workspace.
     fit_member_bytes: Option<u64>,
     /// The run's profile: the per-level #311 guard sizes under it.
@@ -2221,7 +2221,7 @@ fn export_pmtiles_validated(
         &level_zooms,
     )?;
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
-    let member_bytes = fit_member_bytes.map(|bytes| export_member_resident_bytes(bytes, options));
+    let member = export_member_price(&reader, &published, mean_member_bytes, options);
 
     // Writer: field metadata + layer name are derived from the first level's
     // schema (property columns, level/covering excluded).
@@ -2360,7 +2360,7 @@ fn export_pmtiles_validated(
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         fit_member_bytes,
         profile: options.profile,
         budget: *budget,
@@ -2398,10 +2398,12 @@ fn export_pmtiles_validated(
     // An explicit wave sizes the cap from its width alone, as #311 does.
     // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
     // before the store's grant below, like every other plan decision.
+    let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
     let group_cap = level_group_member_cap(
         ceiling_wave,
         partition_target,
-        member_bytes.filter(|_| auto_wave),
+        member.filter(|_| auto_wave),
+        encoding,
         options.profile,
         auto_wave.then_some(&*budget),
     );
@@ -2512,7 +2514,8 @@ fn export_pmtiles_validated(
     let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
-        member_bytes,
+        member,
+        encoding,
         profile: options.profile,
     });
     #[cfg(test)]
@@ -2559,7 +2562,7 @@ fn export_pmtiles_validated(
         fills: None,
         terminals: &[],
         level_read,
-        member_bytes,
+        member,
         pins: pins.as_ref(),
         floors: Some(&floors),
         #[cfg(test)]
@@ -2845,19 +2848,34 @@ impl ExportReport {
 /// One member's estimated resident size (#665): [`member_resident_bytes`]
 /// over the finest level's mean stored row size and the properties every
 /// member carries. The [`check_levels_fit`] refusal uses this price; wave,
-/// group and store fits add merge-valve workspace through
-/// [`export_member_resident_bytes`]. Neither affects output bytes.
-/// Pulled out of `export_pmtiles_run` to keep it
-/// under clippy's function-length ceiling.
+/// group and store fits use [`export_member_price`]. Neither affects output
+/// bytes.
 fn export_member_bytes(
     reader: &OverviewFile,
     published: &PublishedNames,
     mean_stored_bytes: Option<u64>,
 ) -> Option<u64> {
-    let properties = reader
-        .geometry_index()
-        .map_or(0, |g| property_columns(reader.schema(), g, published).len());
+    let properties = published_properties(reader, published);
     mean_stored_bytes.map(|mean| member_resident_bytes(mean, properties))
+}
+
+/// What the planner takes a member to cost; `None`, as for a file of empty
+/// rows, when the footer does not tell.
+fn export_member_price(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+    mean_stored_bytes: Option<u64>,
+    options: &ExportOptions,
+) -> Option<MemberPrice> {
+    let properties = published_properties(reader, published);
+    mean_stored_bytes.map(|mean| MemberPrice::new(mean, properties, options))
+}
+
+/// How many properties every member carries.
+fn published_properties(reader: &OverviewFile, published: &PublishedNames) -> usize {
+    reader
+        .geometry_index()
+        .map_or(0, |g| property_columns(reader.schema(), g, published).len())
 }
 
 #[cfg(test)]

@@ -348,9 +348,8 @@ pub(super) fn encode_layer_members(
         members.sort_by_key(|m| m.key);
     }
 
-    // Runs of equal key. `members` is sorted by key above, so consecutive
-    // grouping is total grouping.
-    let groups: Vec<&[PackedMember]> = members.chunk_by(|a, b| a.key == b.key).collect();
+    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
+        split_tiles(members).into_iter().enumerate().collect();
 
     // Encode AND gzip-compress every tile in the parallel section, so the serial
     // writer loop only dedups and appends bytes (issue #227). Compression must
@@ -391,7 +390,7 @@ pub(super) fn encode_layer_members(
         Some(encoded_tile(x, y, mvt, fill_tally))
     };
     // #876: each tile's span in the trace, with what it encoded to.
-    let encode_group = |g: &[PackedMember]| {
+    let encode_group = |g: Vec<PackedMember>| {
         let span = crate::tile_trace::tile(g[0].key, zoom);
         let _encode = ExportTimers::scope(&timers.encode);
         let g = match unpack_tile(g) {
@@ -415,14 +414,13 @@ pub(super) fn encode_layer_members(
     // serial chain, so a dense tile that starts late sets the wall of its
     // level group. The results are put back in key order, so the output is
     // unchanged.
-    let mut order: Vec<usize> = (0..groups.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(groups[i].len()));
+    tiles.sort_by_key(|(_, g)| std::cmp::Reverse(g.len()));
     let mut done: Vec<(usize, Option<Result<EncodedTile, ExportError>>)> =
         crate::tile_trace::wait("tiles", |site| {
-            order
+            tiles
                 .into_par_iter()
                 .with_max_len(1)
-                .map(|i| (i, site.body(|| encode_group(groups[i]))))
+                .map(|(i, g)| (i, site.body(|| encode_group(g))))
                 .collect()
         });
     done.sort_unstable_by_key(|(i, _)| *i);
