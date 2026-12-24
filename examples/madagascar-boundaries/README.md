@@ -79,20 +79,20 @@ tylertoo overview fieldmaps-madagascar-adm4-hilbert.parquet preview-ov.parquet \
 
 ```text
 ✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → preview-ov.parquet  (Duplicating mode)
-  943 input features → 7,642 rows across 13 levels in 0.18s
+  943 input features → 7,654 rows across 13 levels in 0.18s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           5  3.99 KiB
     1      19567.88           6          30  4.84 KiB
     2       9783.94          24         120  6.76 KiB
-    3       4891.97          99         494  13.85 KiB
-    4       2445.98         345       1,699  35.06 KiB
-    5       1222.99         668       3,120  63.40 KiB
-    6        611.50         856       4,219  81.99 KiB
-    7        305.75         929       5,602  97.16 KiB
-    8        152.87         942       7,533  112.94 KiB
-    9         76.44         943      10,088  132.27 KiB
-   10         38.22         943      13,262  156.60 KiB
-   11         19.11         943      17,266  187.85 KiB
+    3       4891.97          99         495  13.86 KiB
+    4       2445.98         348       1,707  36.46 KiB
+    5       1222.99         677       3,473  68.14 KiB
+    6        611.50         856       5,318  91.43 KiB
+    7        305.75         929       7,486  111.95 KiB
+    8        152.87         942      10,085  132.23 KiB
+    9         76.44         943      13,262  156.60 KiB
+   10         38.22         943      17,263  187.83 KiB
+   11         19.11         943      22,131  226.70 KiB
    12          9.55         943      58,321  517.75 KiB
 ```
 
@@ -124,17 +124,17 @@ tylertoo validate madagascar-ov.parquet
 
 ```text
 ✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → madagascar-ov.parquet  (Duplicating mode)
-  17,465 input features → 134,717 rows across 10 levels in 0.42s
+  17,465 input features → 134,986 rows across 10 levels in 0.42s
   lvl        gsd(m)    features    vertices         bytes
-    0      19567.88       1,558       7,763  157.80 KiB
-    1       9783.94       4,691      22,924  450.76 KiB
-    2       4891.97      10,102      48,691  957.85 KiB
-    3       2445.98      14,836      73,412  1.39 MiB
-    4       1222.99      16,572      96,022  1.65 MiB
-    5        611.50      17,174     130,279  1.95 MiB
-    6        305.75      17,393     177,644  2.34 MiB
-    7        152.87      17,461     239,621  2.88 MiB
-    8         76.44      17,465     322,984  3.59 MiB
+    0      19567.88       1,566       7,770  162.18 KiB
+    1       9783.94       4,742      23,557  477.60 KiB
+    2       4891.97      10,203      53,413  1.01 MiB
+    3       2445.98      14,907      89,346  1.53 MiB
+    4       1222.99      16,605     127,523  1.90 MiB
+    5        611.50      17,179     176,305  2.33 MiB
+    6        305.75      17,393     238,685  2.87 MiB
+    7        152.87      17,461     322,020  3.58 MiB
+    8         76.44      17,465     433,221  4.54 MiB
     9         38.22      17,465   1,749,880  17.18 MiB
 Validating madagascar-ov.parquet
 ...
@@ -165,27 +165,28 @@ tylertoo stats madagascar.pmtiles
 ```text
 Exporting madagascar-ov.parquet → madagascar.pmtiles
   mode=duplicating zooms z1..z10
-  z1  (level 0):       1 tiles,      1558 features
+  z1  (level 0):       1 tiles,      1565 features, 1 collapsed at extent
 ...
-  z5  (level 4):       4 tiles,     14958 features, 1 oversized, 12 collapsed at extent
+  z4  (level 3):       4 tiles,     15489 features, 1 oversized, 20 collapsed at extent
+  z5  (level 4):       4 tiles,     14790 features, 1 oversized, 13 collapsed at extent
 ...
   z10 (level 9):     524 tiles,     25838 features, 12 collapsed at extent
 
-✓ 751 tiles, 157767 features, 1 oversized tiles in 0.29s
+✓ 751 tiles, 155579 features, 2 oversized tiles in 0.59s
 ...
  z  tiles      total     mean      p50      p99      max
- 1      1     69,972   69,972   69,972   69,972   69,972
+ 1      1     71,024   71,024   71,024   71,024   71,024
 ...
 10    524  3,799,853    7,251    5,819   26,534   84,168
 
 Largest 10 tile(s):
 z   x   y    bytes
-4  10   8  402,253
+6  40  35  433,700
 ...
 ```
 
-The export counts one tile as `oversized` because it exceeded the size limit
-before tylertoo adjusted it. The stats show the sizes of the tiles in the
+The export counts two tiles as `oversized` because they exceeded the size
+limit before tylertoo adjusted them. The stats show the sizes of the tiles in the
 finished archive.
 
 Open `madagascar.pmtiles` in the [PMTiles viewer](https://pmtiles.io/). To

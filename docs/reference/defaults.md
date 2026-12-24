@@ -56,28 +56,27 @@ We used these datasets:
 The table compares `tylertoo tiles` builds with no flags. Each time is the
 median of three builds, except world districts, which uses one build per side.
 Builds alternate between old and new, one at a time, with a 30 GB memory cap.
-Old builds use commit `ece8939d`. New builds use commit `06c6522a`
-(`c52107ae` for world districts) and produce the same bytes as the final version.
+Old builds use commit `ece8939d`. New builds use commit `c52107ae`.
 The measurements use a 64-core Arm Neoverse-V1 with 123 GiB of
 memory on 2026-12-24.
 
 | Dataset | Size | Build time | Deepest zoom |
 | --- | --- | --- | --- |
 | World airports (86,416 points) | 182 → 64 MB | 1.1 → 0.6 s | 14 → 10 |
-| Earthquakes (298,149 points) | 329 → 149 MB | 2.1 → 1.2 s | 14 → 10 |
-| Dutch roads (1.6 million lines) | 556 → 324 MB | 8.9 → 6.4 s | 14 |
+| Earthquakes (298,149 points) | 329 → 149 MB | 2.0 → 1.2 s | 14 → 10 |
+| Dutch roads (1.6 million lines) | 556 → 324 MB | 8.9 → 6.3 s | 14 |
 | Mexico and Guatemala roads (2.8 million lines) | 1,218 → 814 MB | 17.6 → 11.5 s | 14 |
-| World power lines (3.1 million lines) | 3,404 → 482 MB | 38.7 → 9.2 s | 14 → 11 |
+| World power lines (3.1 million lines) | 3,404 → 482 MB | 38.5 → 9.1 s | 14 → 11 |
 | Estonian watercourses (1.0 million lines) | 185 → 54 MB | 3.3 → 1.9 s | 14 → 12 |
-| World gas pipelines (4,608 lines) | 1,176 → 129 MB | 35.4 → 2.6 s | 14 → 11 |
-| Massachusetts contours (964,423 lines) | 310 → 160 MB | 8.1 → 12.3 s | 14 → 13 |
+| World gas pipelines (4,608 lines) | 1,176 → 129 MB | 35.3 → 2.6 s | 14 → 11 |
+| Massachusetts contours (964,423 lines) | 310 → 160 MB | 7.9 → 12.3 s | 14 → 13 |
 | Portland buildings (813,322 polygons) | 99 → 102 MB | 2.9 → 3.1 s | 14 |
 | Vancouver parcels (99,662 polygons) | 11 → 14 MB | 0.6 → 0.7 s | 14 → 15 |
-| Rwanda fields (4.1 million polygons) | 373 → 378 MB | 14.4 → 17.3 s | 14 |
+| Rwanda fields (4.1 million polygons) | 373 → 378 MB | 14.2 → 17.3 s | 14 |
 | World districts (56,276 polygons) | 5,647 → 806 MB | 736 → 44 s | 14 → 11 |
 
 Part of the size reduction comes from the shallower deepest zoom.
-Builds take about 1.5 times as long on dense contours, about 20% longer on
+Builds take about 1.6 times as long on dense contours, about 20% longer on
 Rwanda fields, and under 0.3 seconds longer on Portland buildings and Vancouver
 parcels.
 
@@ -107,7 +106,7 @@ Vancouver parcels at zoom 12. [Contains information licensed under the Open Gove
   joins such a set. Set
   [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) to join
   anyway.
-- On dense contours, builds take about 1.5 times as long and use 5.3 GiB
+- On dense contours, builds take about 1.6 times as long and use 5.3 GiB
   instead of 4.1 GiB because line joining now runs on them. The old limit
   skips joining: it also bounds geometry size, which contours reach before
   the row count. To restore it, use
@@ -123,7 +122,7 @@ Vancouver parcels at zoom 12. [Contains information licensed under the Open Gove
   deepest zoom at 14, use [`--max-zoom 14`](cli.md#option-max-zoom).
 - When the deepest zoom stays the same, polygon archives grow by 1% to 3%.
   Builds with many tiles over the size limit take longer (Rwanda fields:
-  14.4 s to 17.3 s) because merging features in those tiles takes more work.
+  14.2 s to 17.3 s) because merging features in those tiles takes more work.
   To undo, use [`--simplify-factor 1`](cli.md#option-simplify-factor).
 
 The discussion is in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).
