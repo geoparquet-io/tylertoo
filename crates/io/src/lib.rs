@@ -117,6 +117,8 @@ pub enum Error {
 pub mod test_support {
     mod http;
     pub use http::serve_bytes_over_http;
+    /// Fixtures leave out the Arrow schema, as most other writers do.
+    pub use parquet::arrow::arrow_writer::ArrowWriterOptions;
     /// Fixtures need raw encoding to construct deliberately malformed inputs.
     pub use parquet::arrow::ArrowWriter;
     /// Fixtures construct footer column chunks without allocating huge data pages.

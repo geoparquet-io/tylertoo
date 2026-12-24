@@ -6495,32 +6495,89 @@ pub(super) fn geometry_field_metadata(
 ) -> Arc<geoarrow::datatypes::Metadata> {
     use geoarrow::datatypes::{Crs as GeoCrs, Metadata};
 
-    let field = schema.field(geom_idx);
-    let declared_projjson = || -> Option<serde_json::Value> {
-        if let Ok(md) = Metadata::try_from(field) {
-            if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
-                return Some(v.clone());
-            }
-        }
-        // Case-insensitive, like every other reader of this key (#519).
-        let geo_json = schema
-            .metadata()
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("geo"))
-            .map(|(_, v)| v)?;
-        let v: serde_json::Value = serde_json::from_str(geo_json).ok()?;
-        match v.get("columns")?.get(field.name())?.get("crs")? {
-            o @ serde_json::Value::Object(_) => Some(o.clone()),
-            _ => None,
-        }
-    };
-
-    let projjson = declared_projjson()
+    let projjson = declared_projjson(schema, geom_idx)
         .filter(|v| {
             crate::quality::classify_crs_projjson(v) == crate::quality::CrsKind::WebMercator
         })
         .unwrap_or_else(web_mercator_projjson);
     Arc::new(Metadata::new(GeoCrs::from_projjson(projjson), None))
+}
+
+/// The CRS the geometry column `index` declares, when it is PROJJSON: in its
+/// field's extension metadata, or else in the `geo` key.
+fn declared_projjson(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    if let Ok(md) = geoarrow::datatypes::Metadata::try_from(schema.field(index)) {
+        if let Some(v @ serde_json::Value::Object(_)) = md.crs().crs_value() {
+            return Some(v.clone());
+        }
+    }
+    match geo_column(schema, index)?.get("crs")? {
+        o @ serde_json::Value::Object(_) => Some(o.clone()),
+        _ => None,
+    }
+}
+
+/// What the `geo` key says of the column `index`.
+fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
+    // Case-insensitive, like every other reader of this key (#519).
+    let (_, json) = schema
+        .metadata()
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("geo"))?;
+    let geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    geo.get("columns")?.get(schema.field(index).name()).cloned()
+}
+
+/// The input's columns for a file that keeps its geometry as it is (#840).
+/// In a WKB GeoParquet file only the `geo` key says which columns are
+/// geometry, and in which CRS; here their fields say so.
+///
+/// The primary geometry declares `crs`, the one its rows are delivered in:
+/// a part of another CRS is reprojected as it is read (#670).
+pub(super) fn source_geometry_schema(
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+    crs: Crs,
+) -> Schema {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+    use geoarrow::datatypes::{Crs as GeoCrs, Edges, Metadata};
+
+    let schema = descriptor.schema();
+    let fields = schema.fields().iter().enumerate().map(|(i, field)| {
+        if !descriptor.geometry_columns().contains(field.name()) {
+            return field.as_ref().clone();
+        }
+        let mut projjson = declared_projjson(schema, i);
+        if descriptor.geometry_index() == Some(i) {
+            // GeoParquet takes a column without a CRS for OGC:CRS84.
+            let (kind, canonical) = match crs {
+                Crs::Epsg4326 => (CrsKind::Wgs84, None),
+                Crs::Epsg3857 => (CrsKind::WebMercator, Some(web_mercator_projjson())),
+            };
+            projjson = projjson
+                .filter(|v| classify_crs_projjson(v) == kind)
+                .or(canonical);
+        }
+        let spherical = geo_column(schema, i)
+            .is_some_and(|c| c.get("edges").and_then(|e| e.as_str()) == Some("spherical"));
+        let edges = Metadata::try_from(field.as_ref())
+            .ok()
+            .and_then(|m| m.edges())
+            .or(spherical.then_some(Edges::Spherical));
+        let declared = Metadata::new(
+            projjson.map_or_else(GeoCrs::default, GeoCrs::from_projjson),
+            edges,
+        );
+        let mut metadata = field.metadata().clone();
+        metadata
+            .entry("ARROW:extension:name".into())
+            .or_insert_with(|| "geoarrow.wkb".into());
+        metadata.insert(
+            "ARROW:extension:metadata".into(),
+            serde_json::to_string(&declared).expect("a CRS serializes"),
+        );
+        field.as_ref().clone().with_metadata(metadata)
+    });
+    Schema::new(fields.collect::<Vec<_>>())
 }
 
 /// PROJJSON for EPSG:3857.

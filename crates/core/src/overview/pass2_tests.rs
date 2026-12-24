@@ -102,6 +102,13 @@ fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) {
         }
         assert!(new.levels.iter().all(|l| l.compressed_bytes > 0));
 
+        if layout == Layout::Product {
+            // Among its rules: every row's extent is the cells it draws in.
+            let report = super::check::validate_file(&new_path).unwrap();
+            let failures: Vec<_> = report.read_failures().collect();
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
         let old_reader = OverviewReader::open(&old_path).unwrap();
         let reader = LevelsReader::open(&new_path).unwrap();
         let grid = reader.meta().grid();
@@ -336,6 +343,75 @@ fn every_level_equals_the_per_level_engines() {
         println!("{name}");
         check(&input, &options, &mut seen);
         assert!(seen.levels > 4 && seen.rows > 200, "{name}: {seen:?}");
+    }
+}
+
+/// `from` again, its geometry marked by the `geo` key alone, in `crs`.
+fn unannotated(from: &Path, to: &Path, crs: Option<&str>) {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(from).unwrap()).unwrap();
+    let mut keys = file
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .clone();
+    let geo = keys.iter_mut().find(|k| k.key == "geo").unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
+    if let Some(crs) = crs {
+        json["columns"]["geometry"]["crs"] = crs.into();
+    }
+    geo.value = Some(json.to_string());
+    let mut writer = tylertoo_io::test_support::ArrowWriter::try_new_with_options(
+        std::fs::File::create(to).unwrap(),
+        file.schema().clone(),
+        tylertoo_io::test_support::ArrowWriterOptions::new().with_skip_arrow_metadata(true),
+    )
+    .unwrap();
+    for b in file.build().unwrap() {
+        writer.write(&b.unwrap()).unwrap();
+    }
+    for key in keys.into_iter().filter(|k| k.key == "geo") {
+        writer.append_key_value_metadata(key);
+    }
+    writer.close().unwrap();
+}
+
+/// As most GeoParquet is written: no Arrow annotation on the geometry.
+#[test]
+fn geometry_known_from_the_geo_key_alone_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (written, input) = (dir.path().join("written"), dir.path().join("in.parquet"));
+    write(&written, &fixture());
+    unannotated(&written, &input, None);
+    let mut seen = Seen::default();
+    check(&input, &zooms(0, 6), &mut seen);
+    assert!(seen.levels > 4 && seen.rows > 200, "{seen:?}");
+}
+
+/// The product declares the CRS its coordinates are in: the input's own for
+/// one convert reads as it is, lon/lat for one it reprojects.
+#[test]
+fn the_product_declares_the_crs_of_its_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    // Metres, valid in both.
+    let geoms: Vec<_> = (0..40)
+        .map(|i| Some(square(300_000.0 + f64::from(i) * 9_000.0, 5_500_000.0, 900.0).into()))
+        .collect();
+    write(&path("written"), &geoms);
+    for (code, crs, kept) in [
+        ("EPSG:3857", super::level::Crs::Epsg3857, true),
+        ("EPSG:32633", super::level::Crs::Epsg4326, false),
+    ] {
+        unannotated(&path("written"), &path("in"), Some(code));
+        convert_to_overviews_strategy(path("in"), path("out"), &zooms(4, 8), once(Layout::Product))
+            .unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
+        let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+        assert_eq!((out.crs(), out.reprojects()), (Some(crs), false), "{code}");
+        let (stored, source) = (primary(&path("out")), primary(&path("in")));
+        assert_eq!(stored.len(), geoms.len());
+        assert_eq!(stored == source, kept, "{code}");
     }
 }
 

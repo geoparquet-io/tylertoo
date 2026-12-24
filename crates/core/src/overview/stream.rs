@@ -4346,7 +4346,8 @@ pub(crate) fn run_stages(
     .with_diagnostics(diagnostics)
 }
 
-/// Bytes of geometry, text and binary values that end a row group.
+/// Bytes of geometry, text and binary values that end a row group, in a file
+/// of a size Parquet can hold at that.
 const ROW_GROUP_BYTES: u64 = 32 << 20;
 
 /// [`run_stages`] for a feature-once file (#840): the same front half, then
@@ -4454,9 +4455,11 @@ fn run_rows_once(
         .clone()
         .zip(cluster_categories)
         .map(|(column, values)| ClusterCategories { column, values });
-    let schema = Arc::new(Schema::new(preflight.descriptor.schema().fields().clone()));
+    let schema = Arc::new(super::convert::source_geometry_schema(
+        &preflight.descriptor,
+        preflight.crs,
+    ));
     let avg_geom_bytes = (plan.num_rows > 0).then(|| plan.geom_bytes / plan.num_rows as u64);
-    let row_bytes = footer.map(|f| f.row_bytes);
     let pass = RowPass {
         diagnostics,
         geom_idx: preflight.geom_idx,
@@ -4488,14 +4491,19 @@ fn run_rows_once(
         schema,
     };
 
-    let price = budget.output_row_bytes(options.mode, avg_geom_bytes, row_bytes);
+    // Every attribute has a column a level (#827).
+    let generated = pass.attribute_fields().len() * emitted.len();
+    let footer = footer.map(|f| f.with_generated_int64_columns(generated));
+    let price = budget.output_row_bytes(options.mode, avg_geom_bytes, footer.map(|f| f.row_bytes));
     let level_rows: Vec<usize> = emitted.iter().map(|e| e.hint).collect();
+    // Under a ceiling most features draw at no level the file has.
+    let rows = plan.num_features.min(level_rows.iter().sum());
     let disk = super::disk::DiskFootprint::rows_once(
         source,
         preflight.selected_row_groups.as_ref(),
         options,
         (output_path, archive),
-        (plan.num_features, &level_rows),
+        (rows, &level_rows),
         price,
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
@@ -4506,7 +4514,7 @@ fn run_rows_once(
         &pass,
         emitted,
         &preflight,
-        (plan.num_features, price),
+        (rows, price),
         &mut budget,
         FooterFacts {
             ranking_provenance: plan.ranking_provenance,
@@ -4665,6 +4673,20 @@ fn row_levels<'a>(
         .collect()
 }
 
+/// Where the row groups of a file of about `total` bytes end. The size grows
+/// where Parquet's row-group limit needs it (#507): a group closes at the
+/// latest when [`GroupCap::waiting`] bytes wait over all `levels`, and then
+/// it is the largest of them.
+fn group_cap(rows: usize, total: u64, levels: usize) -> GroupCap {
+    let at = |bytes| GroupCap { rows, bytes };
+    let smallest = |bytes| (at(bytes).waiting() / levels.max(1) as u64).min(bytes);
+    let mut bytes = ROW_GROUP_BYTES;
+    while total / smallest(bytes) > super::writer::SAFE_ROW_GROUP_CEILING as u64 {
+        bytes = bytes.saturating_mul(2);
+    }
+    at(bytes)
+}
+
 /// Open the feature-once file and grant its writer its memory. Returns the
 /// rows a row group holds too, which #507 may have raised.
 fn create_levels_writer(
@@ -4695,13 +4717,14 @@ fn create_levels_writer(
             c.categories = facts.cluster_categories;
         }
     }
-    let row_group = GroupCap {
-        rows: writer_opts.max_row_group_size,
-        bytes: ROW_GROUP_BYTES,
-    };
+    let row_group = group_cap(
+        writer_opts.max_row_group_size,
+        (features as u64).saturating_mul(price),
+        emitted.len(),
+    );
     let group_bytes = (row_group.rows as u64)
         .saturating_mul(price)
-        .min(ROW_GROUP_BYTES);
+        .min(row_group.bytes);
     // Rows wait for their entry level's row group to fill.
     budget.reserve_up_to(
         MemoryPhase::Write,
@@ -8660,6 +8683,23 @@ pub(super) fn process_batch_cascade(
 
 #[cfg(test)]
 pub(super) mod tests {
+    /// #507: a file of any size fits Parquet's row groups, however its rows
+    /// spread over the levels.
+    #[test]
+    fn row_groups_grow_with_the_file() {
+        const TIB: u64 = 1 << 40;
+        for levels in [1, 4, 15, 31] {
+            assert_eq!(group_cap(9, TIB / 64, levels).bytes, ROW_GROUP_BYTES);
+            for total in [TIB, 20 * TIB] {
+                let cap = group_cap(9, total, levels);
+                let smallest = cap.bytes.min(cap.waiting() / levels as u64);
+                let limit = super::super::writer::SAFE_ROW_GROUP_CEILING as u64;
+                assert!(total / smallest <= limit, "{levels} levels, {total} bytes");
+                assert!(cap.bytes < 2 * ROW_GROUP_BYTES.max(total * levels as u64 / limit));
+            }
+        }
+    }
+
     /// #852: a geometry several levels keep unchanged (one `Arc`, #499) is
     /// pooled once, and each level indexes its own geometries in order.
     #[test]
