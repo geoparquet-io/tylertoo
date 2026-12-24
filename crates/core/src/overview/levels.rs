@@ -89,6 +89,10 @@ pub(super) struct FileLevel {
     /// Absent when the levels were given as explicit GSDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) zoom: Option<u8>,
+    /// Rows that draw something here, which [`writer::LevelsWriter::finish`]
+    /// fills in. The levels are listed before any row is seen, so one can
+    /// turn out empty; an export starts at the first that is not.
+    pub(super) features: u64,
 }
 
 impl FileLevel {

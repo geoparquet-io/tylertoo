@@ -33,6 +33,7 @@ fn levels() -> Vec<FileLevel> {
             index,
             gsd: 1000.0 / f64::from(1u32 << index),
             zoom: Some(index + 4),
+            features: 0,
         })
         .collect()
 }
@@ -436,7 +437,7 @@ fn json(version: &str, rest: &str) -> String {
 /// fields it lacks; a newer minor is read and its new fields are ignored.
 #[test]
 fn the_version_decides_before_the_fields() {
-    let levels = r#""levels":[{"index":0,"gsd":10.0,"zoom":3}]"#;
+    let levels = r#""levels":[{"index":0,"gsd":10.0,"zoom":3,"features":5}]"#;
     let old =
         r#"{"version":"0.2.0","mode":"duplicating","levels":[{"row_group_end":0,"gsd":1.0}]}"#;
     let message = LevelsMeta::from_json(old).unwrap_err().to_string();
@@ -469,8 +470,9 @@ fn the_version_decides_before_the_fields() {
 
 #[test]
 fn a_footer_that_contradicts_itself_is_refused() {
-    let level =
-        |index: u8, gsd: f64, zoom: &str| format!(r#"{{"index":{index},"gsd":{gsd:?}{zoom}}}"#);
+    let level = |index: u8, gsd: f64, zoom: &str| {
+        format!(r#"{{"index":{index},"gsd":{gsd:?},"features":1{zoom}}}"#)
+    };
     let (a, b) = (level(0, 10.0, ""), level(1, 5.0, ""));
     let list = |l: &[&String]| {
         let l: Vec<&str> = l.iter().map(|s| s.as_str()).collect();
@@ -879,6 +881,12 @@ fn check_finds_each_kind_of_damaged_row() {
             .unwrap();
         assert!(message.ends_with(want), "{message}\nwant {want}");
     }
+    let path = tempfile::NamedTempFile::new().unwrap();
+    let miscounted = meta.replace(r#""features":1200"#, r#""features":1199"#);
+    raw(path.path(), &[&batch], &miscounted, "");
+    let failed = failures(path.path());
+    let miscounted = "level 3 says it draws 1199 feature(s), but draws 1200";
+    assert!(failed.iter().any(|(_, m)| m == miscounted), "{failed:?}");
 }
 
 /// Input order reads a level by decoding only the rows in at it, whatever row
@@ -917,7 +925,11 @@ fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
     write(&path, shard, 700);
     let reader = LevelsReader::open(&path).unwrap();
     assert_eq!(reader.meta().grid(), grid());
-    assert_eq!(reader.meta().levels, levels());
+    let mut expected = levels();
+    for (level, rows) in expected.iter_mut().zip([600, 1200, 2400]) {
+        level.features = rows;
+    }
+    assert_eq!(reader.meta().levels, expected);
     assert!(reader.resolved_schema().source_is_subset());
     let geometry = *reader.file_columns(&[]).last().unwrap();
     let cost: Vec<u64> = (0..3)
@@ -985,7 +997,7 @@ fn a_product_converts_as_its_source_does() {
 /// A source column renamed to make room is published under its own name.
 #[test]
 fn renames_are_read_from_the_footer() {
-    let json = r#"{"version":"0.3.0","grid_bits":32,"levels":[{"index":0,"gsd":1.0}],
+    let json = r#"{"version":"0.3.0","grid_bits":32,"levels":[{"index":0,"gsd":1.0,"features":1}],
         "generalization":{"renamed_columns":{"extent_":"extent"}}}"#
         .to_string();
     let schema = Schema::new(vec![Field::new("extent_", DataType::Utf8, true)])
@@ -1091,6 +1103,7 @@ fn check_case(case: &Case) {
             index: 2 * i,
             gsd: 1000.0 / f64::from(1u32 << i),
             zoom: Some(i),
+            features: 0,
         })
         .collect();
     let mut input_row = 0;

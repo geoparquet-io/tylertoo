@@ -60,8 +60,10 @@ pub(in crate::overview) fn validate(
             format!("row group {g} holds rows of more than one level"),
         ),
     }
-    let checked = rows(&file, metadata, &footer)
-        .and_then(|n| stored_once(&file, metadata, &footer).map(|()| n));
+    let checked = rows(&file, metadata, &footer).and_then(|(n, drawn)| {
+        stored_once(&file, metadata, &footer)?;
+        counted(&drawn, &footer).map(|()| n)
+    });
     match checked {
         Ok(rows) => report.pass(
             "rows_match_footer",
@@ -72,12 +74,17 @@ pub(in crate::overview) fn validate(
     report
 }
 
-/// Rows checked, or what is wrong with the first that breaks a rule.
-fn rows(file: &File, metadata: &ReaderMetadata, footer: &Footer) -> Result<u64, String> {
+/// Rows checked and features drawn per level, or what is wrong with the first that breaks a rule.
+fn rows(
+    file: &File,
+    metadata: &ReaderMetadata,
+    footer: &Footer,
+) -> Result<(u64, Vec<u64>), String> {
     let columns = [footer.level, footer.input_row, footer.extent, footer.levels];
     let mut checked = 0;
     // Last input row of each level's groups so far.
     let mut last: Vec<Option<u64>> = vec![None; footer.meta.levels.len()];
+    let mut drawn = vec![0; footer.meta.levels.len()];
     for (g, group) in footer.groups.iter().enumerate() {
         let Some(group) = group else { continue };
         let file = file.try_clone().map_err(|e| e.to_string())?;
@@ -94,12 +101,23 @@ fn rows(file: &File, metadata: &ReaderMetadata, footer: &Footer) -> Result<u64, 
             .expect("a footer lists its groups' levels");
         for batch in read {
             let batch = batch.map_err(|e| e.to_string())?;
-            batch_rows(&batch, footer, &mut last[band])
+            batch_rows(&batch, footer, &mut last[band], &mut drawn)
                 .map_err(|e| format!("row group {g}: {e}"))?;
             checked += batch.num_rows() as u64;
         }
     }
-    Ok(checked)
+    Ok((checked, drawn))
+}
+
+/// Whether the footer counts each level's features right.
+fn counted(drawn: &[u64], footer: &Footer) -> Result<(), String> {
+    match (footer.meta.levels.iter().zip(drawn)).find(|(l, &n)| l.features != n) {
+        None => Ok(()),
+        Some((level, drawn)) => Err(format!(
+            "level {} says it draws {} feature(s), but draws {drawn}",
+            level.index, level.features
+        )),
+    }
 }
 
 /// Whether no input row is in the groups of two levels. Each level's rows
@@ -149,7 +167,12 @@ fn stored_once(file: &File, metadata: &ReaderMetadata, footer: &Footer) -> Resul
     Ok(())
 }
 
-fn batch_rows(batch: &RecordBatch, footer: &Footer, last: &mut Option<u64>) -> Result<(), String> {
+fn batch_rows(
+    batch: &RecordBatch,
+    footer: &Footer,
+    last: &mut Option<u64>,
+    drawn: &mut [u64],
+) -> Result<(), String> {
     let column = |name: &str| batch.column_by_name(name).expect("projected");
     let level = column(LEVEL_COLUMN).as_primitive::<Int32Type>();
     let input_row = column(INPUT_ROW_COLUMN).as_primitive::<UInt64Type>();
@@ -163,8 +186,11 @@ fn batch_rows(batch: &RecordBatch, footer: &Footer, last: &mut Option<u64>) -> R
             return fail("input_row does not ascend".to_string());
         }
         *last = Some(row);
-        let stored = children.iter().position(|c| c.is_valid(r));
         let draws = |c: &&BinaryArray| c.is_valid(r) && c.value_length(r) > 0;
+        for (total, child) in drawn.iter_mut().zip(&children) {
+            *total += u64::from(draws(child));
+        }
+        let stored = children.iter().position(|c| c.is_valid(r));
         let entry = children
             .iter()
             .position(draws)

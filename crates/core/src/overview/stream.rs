@@ -4752,6 +4752,7 @@ fn create_levels_writer(
                     index: e.orig,
                     gsd: e.gsd,
                     zoom: e.zoom,
+                    features: 0,
                 })
                 .collect(),
             attributes: pass.attribute_fields(),
