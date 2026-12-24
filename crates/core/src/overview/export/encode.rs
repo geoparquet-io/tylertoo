@@ -360,7 +360,7 @@ pub(super) fn encode_layer_members(
     let encode_tile = |g: &[Member]| -> Option<Result<EncodedTile, ExportError>> {
         let _encode = ExportTimers::scope(&timers.encode);
         let (x, y) = key_to_xy(g[0].key, zoom);
-        let tb = TileCoord::new(x, y, zoom).bounds();
+        let tb = tile_box(TileCoord::new(x, y, zoom));
         // #788: the tile's fill is owned for the encode and dropped once
         // its fill commands are built; a spilled fill's read can fail.
         let fill = fills.map(|f| {
@@ -841,7 +841,7 @@ pub(super) struct OpenedJointSource<'a> {
     pub(super) source: &'a JointSource,
     pub(super) reader: OverviewReader,
     pub(super) columns: ResolvedColumns,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) zooms: Vec<u8>,
     /// #802: the finest level's pins, as the source export built them, so a
     /// refitted max-zoom tile keeps the borders its source export kept.
@@ -917,9 +917,10 @@ impl<'a> JoinedTileFitter<'a> {
                 };
                 let columns = resolve_export_columns((&reader, band), &source.options, &zooms)?;
                 let crs = crs_from_descriptor(reader.resolved_schema(), &source.path, replay)?;
+                let plane = FilePlane::new(crs, zooms[zooms.len() - 1], &source.options);
                 let pins = finest_level_pins(
                     (&reader, band),
-                    crs,
+                    plane,
                     &source.options,
                     &mut export_budget(),
                     replay,
@@ -928,7 +929,7 @@ impl<'a> JoinedTileFitter<'a> {
                     source,
                     reader,
                     columns,
-                    crs,
+                    plane,
                     zooms,
                     pins,
                 })
@@ -984,7 +985,7 @@ impl<'a> JoinedTileFitter<'a> {
                 source,
                 reader,
                 columns,
-                crs,
+                plane,
                 zooms,
                 pins,
             } in &self.sources
@@ -1003,7 +1004,7 @@ impl<'a> JoinedTileFitter<'a> {
                         profile: source.options.profile,
                     },
                     level_idx,
-                    crs: *crs,
+                    plane: *plane,
                     zoom,
                     opts: &source.options,
                     gzip_cache: &cache,
@@ -1739,16 +1740,10 @@ mod tests {
     fn drop_valve_point_tile_keeps_its_best_ranked_points() {
         let members: Vec<Member> = (0..10).map(|i| point_member(i as f64, 0.0, i)).collect();
         let kept = select_kept_members(&members, 3);
-        let xs: Vec<f64> = kept
-            .iter()
-            .map(|m| match &*m.geom {
-                Geometry::Point(p) => p.x(),
-                _ => unreachable!("built points"),
-            })
-            .collect();
+        let rows: Vec<u64> = kept.iter().map(|m| m.seq).collect();
         // Rows 0, 8 and 4 rank best: spread across the tile, not the prefix
         // 0..3, nor a stride 0, 3, 6.
-        assert_eq!(xs, vec![0.0, 4.0, 8.0]);
+        assert_eq!(rows, [0, 4, 8]);
     }
 
     /// Sized geometries keep the largest-by-vertex-count survivors (pre-#280
@@ -1789,8 +1784,8 @@ mod tests {
         members.extend((90..100).map(|i| {
             Member {
                 geom: Geometry::MultiPoint(geo::MultiPoint(vec![
-                    Point::new(179.5, i as f64 / 10.0),
-                    Point::new(-180.5, i as f64 / 10.0),
+                    Point::new(0.499 * WORLD, i as f64),
+                    Point::new(-0.501 * WORLD, i as f64),
                 ]))
                 .into(),
                 ..point_member(0.0, 0.0, i)
@@ -1814,17 +1809,17 @@ mod tests {
             geom: Geometry::MultiPoint(geo::MultiPoint(vec![a.into(), b.into()])).into(),
             ..point_member(0.0, 0.0, 0)
         };
-        let east = 179.3;
+        let (east, west) = (0.498 * WORLD, -0.4997 * WORLD);
         for wrapped in [
-            pair((east, 4.0), (east - 360.0, 4.0)),
-            pair((-179.9, 4.0), (-179.9 + 360.0, 4.0)),
+            pair((east, 4.0), (east - WORLD, 4.0)),
+            pair((west, 4.0), (west + WORLD, 4.0)),
         ] {
             assert!(is_point_like(&[wrapped]));
         }
         for real in [
             pair((10.0, 4.0), (20.0, 4.0)),
-            pair((179.5, 4.0), (-179.5, 4.0)),
-            pair((east, 4.0), (east - 360.0, 4.5)),
+            pair((east, 4.0), (-east, 4.0)),
+            pair((east, 4.0), (east - WORLD, 4.5)),
         ] {
             assert!(!is_point_like(&[real]));
         }
@@ -1987,7 +1982,7 @@ mod tests {
         let members: Vec<Member> = (0..64)
             .map(|i| point_member(-100.0 + i as f64 * 0.001, 40.0, i))
             .collect();
-        let tb = TileCoord::new(0, 0, 0).bounds();
+        let tb = tile_box(TileCoord::new(0, 0, 0));
         let opts = ExportOptions {
             tile_size_limit: Some(0),
             ..Default::default()

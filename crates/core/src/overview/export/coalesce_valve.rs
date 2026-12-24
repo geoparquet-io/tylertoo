@@ -49,90 +49,51 @@ use geo::{
 };
 use rayon::prelude::*;
 
-use super::{Member, SharedProps};
+use super::{Member, SharedProps, TileBounds};
 
 /// The gap of a row with no predecessor in its row group, or with no bbox.
 /// Never below any threshold, so such a member is never merged.
 pub(super) const GAP_NONE: u64 = u64::MAX;
 
-/// Web Mercator world size the gap is measured in: tippecanoe's 32-bit world.
-const WORLD: f64 = 4_294_967_296.0;
-
-/// Web Mercator's latitude limit.
-const MAX_LAT: f64 = 85.051_128_779_806_59;
-
-/// A lon/lat position in Web Mercator world units, `0..2^32` on both axes,
-/// `y` growing southward.
-pub(super) fn world_xy(lng: f64, lat: f64) -> (f64, f64) {
-    let x = (lng + 180.0) / 360.0 * WORLD;
-    let phi = lat.clamp(-MAX_LAT, MAX_LAT).to_radians();
-    let y = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0 * WORLD;
-    (x, y)
-}
-
-/// A lon/lat bbox's corners in world units, as `(x at min lng, y at min
-/// lat, x at max lng, y at max lat)`. [`world_xy`] maps each axis alone, so
-/// these four values give every corner, bit for bit.
-pub(super) fn world_box(rect: &Rect<f64>) -> [f64; 4] {
-    #[cfg(test)]
-    if rayon::current_thread_index().is_none() {
-        SERIAL_GAPS.with(|n| n.set(n.get() + 1));
-    }
-    let (min, max) = (
-        world_xy(rect.min().x, rect.min().y),
-        world_xy(rect.max().x, rect.max().y),
-    );
-    [min.0, min.1, max.0, max.1]
-}
-
-/// The gap from the point `from` (world units) to a bbox, given as its
-/// [`world_box`]: the largest squared distance to one of its corners,
-/// saturating below [`GAP_NONE`]. The bbox is projected once, because the
-/// #768 predictor measures one row against a tile's previous member at
-/// every level it reaches, and the fill's ordered walk measures rows the
-/// pool projected ([`RowGapCursor::boxes`]).
-pub(super) fn gap_to_world_box(from: (f64, f64), b: &[f64; 4]) -> u64 {
+/// The gap from the point `from` to a bbox, both in world units: the largest
+/// squared distance to one of its corners, saturating below [`GAP_NONE`].
+pub(super) fn gap_to_box(from: (f64, f64), b: &TileBounds) -> u64 {
     let mut d2_max = 0.0_f64;
-    for (x, y) in [(b[0], b[1]), (b[0], b[3]), (b[2], b[1]), (b[2], b[3])] {
-        let (dx, dy) = (x - from.0, y - from.1);
-        d2_max = d2_max.max(dx * dx + dy * dy);
+    for x in [b.lng_min, b.lng_max] {
+        for y in [b.lat_min, b.lat_max] {
+            let (dx, dy) = (x - from.0, y - from.1);
+            d2_max = d2_max.max(dx * dx + dy * dy);
+        }
     }
     // `as` saturates at `u64::MAX`; keep one below so a real gap never reads
     // as GAP_NONE.
     (d2_max as u64).min(GAP_NONE - 1)
 }
 
+/// A bbox's centre: the point the next row's gap is measured from
+/// (tippecanoe's index point).
+pub(super) fn box_centre(b: &TileBounds) -> (f64, f64) {
+    (
+        f64::midpoint(b.lng_min, b.lng_max),
+        f64::midpoint(b.lat_min, b.lat_max),
+    )
+}
+
+fn row_box(r: Rect<f64>) -> TileBounds {
+    #[cfg(test)]
+    if rayon::current_thread_index().is_none() {
+        SERIAL_GAPS.with(|n| n.set(n.get() + 1));
+    }
+    TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y)
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Bboxes this thread projected outside the Rayon pool (test counter, #817).
+    /// Bboxes this thread took outside the Rayon pool (test counter, #817).
     static SERIAL_GAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Rows this thread walked in [`RowGapCursor::batch_boxes`] (test
     /// counter, #876).
     static WALKED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// A rect's centre in world units: the point the next row's gap is measured
-/// from (tippecanoe's index point).
-fn rect_center(rect: &Rect<f64>) -> (f64, f64) {
-    let c = rect.center();
-    world_xy(c.x, c.y)
-}
-
-/// A row's bbox, projected once in the pool ([`RowGapCursor::boxes`]): its
-/// corners ([`world_box`]) and centre, all the ordered walk needs.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RowBox {
-    corners: [f64; 4],
-    centre: (f64, f64),
-}
-
-impl RowBox {
-    fn of(rect: &Rect<f64>) -> Self {
-        Self {
-            corners: world_box(rect),
-            centre: rect_center(rect),
-        }
-    }
 }
 
 /// Assigns each row read from an overview file its gap and band, in read
@@ -175,21 +136,19 @@ impl RowGapCursor {
     /// The next row's `(gap, band)`, given its bbox (`None` for an empty
     /// geometry, which gets [`GAP_NONE`] and leaves the predecessor as is).
     pub(super) fn next_row(&mut self, rect: Option<Rect<f64>>) -> (u64, u16) {
-        self.step(rect.map(|r| RowBox::of(&r)).as_ref())
+        self.step(rect.map(row_box).as_ref())
     }
 
-    /// [`Self::next_row`] given the row's projected bbox.
-    fn step(&mut self, b: Option<&RowBox>) -> (u64, u16) {
+    /// [`Self::next_row`] given the row's bbox.
+    fn step(&mut self, b: Option<&TileBounds>) -> (u64, u16) {
         #[cfg(test)]
         WALKED_ROWS.with(|n| n.set(n.get() + 1));
         self.enter_row();
         let Some(b) = b else {
             return (GAP_NONE, self.band);
         };
-        let gap = self
-            .prev
-            .map_or(GAP_NONE, |p| gap_to_world_box(p, &b.corners));
-        self.prev = Some(b.centre);
+        let gap = self.prev.map_or(GAP_NONE, |p| gap_to_box(p, b));
+        self.prev = Some(box_centre(b));
         (gap, self.band)
     }
 
@@ -220,23 +179,21 @@ impl RowGapCursor {
         self.batch_boxes(&boxes)
     }
 
-    /// The projected bboxes [`Self::batch_boxes`] needs for `geoms`: none
-    /// unless it `measure`s gaps ([`Self::measuring`]).
+    /// The bboxes [`Self::batch_boxes`] needs for `geoms`: none unless it
+    /// `measure`s gaps ([`Self::measuring`]).
     ///
-    /// PERF (#817, #876): the projections, five Web Mercator ones a row,
-    /// run here in the pool, per row chunk. Measured on the calling thread,
+    /// PERF (#817, #876): run here in the pool, per row chunk. Measured on
+    /// the calling thread,
     /// they held the export's ordered collect stage to one core; as
     /// parallel calls inside the ordered walk, each waited on whatever
     /// clip work its thread stole meanwhile (8.9 ms a group on `BR_MT` z13).
-    pub(super) fn boxes(measure: bool, geoms: &[Geometry<f64>]) -> Vec<Option<RowBox>> {
+    pub(super) fn boxes(measure: bool, geoms: &[Geometry<f64>]) -> Vec<Option<TileBounds>> {
         if measure {
             super::collect_chunks(geoms.len())
                 .flat_map_iter(|rows| {
                     #[cfg(test)]
                     crate::valve_counter::note(|c| c.gap_tasks += 1);
-                    geoms[rows]
-                        .iter()
-                        .map(|g| g.bounding_rect().map(|r| RowBox::of(&r)))
+                    geoms[rows].iter().map(|g| g.bounding_rect().map(row_box))
                 })
                 .collect()
         } else {
@@ -244,15 +201,15 @@ impl RowGapCursor {
         }
     }
 
-    /// [`Self::batch`] over the rows' projected bboxes ([`Self::boxes`]), so
+    /// [`Self::batch`] over the rows' bboxes ([`Self::boxes`]), so
     /// the geometries can be consumed before the ordered walk. The walk is
-    /// [`Self::next_row`]'s, with the projections done: a few sums a row.
+    /// [`Self::next_row`]'s: a few sums a row.
     ///
     /// PERF (#876): one serial loop with no Rayon call. A parallel call here
     /// waits by running stolen work, in the store fill the group's clip, so
     /// each finish lasted as long as that clip. The sums are too small to
     /// share out even with `owner_map`.
-    pub(super) fn batch_boxes(&mut self, boxes: &[Option<RowBox>]) -> Vec<(u64, u16)> {
+    pub(super) fn batch_boxes(&mut self, boxes: &[Option<TileBounds>]) -> Vec<(u64, u16)> {
         if !self.measure {
             return boxes.iter().map(|_| self.next_row(None)).collect();
         }
@@ -491,9 +448,8 @@ mod tests {
 
     use super::*;
 
-    /// The gap from `from` to a lon/lat bbox.
     fn gap_to_rect(from: (f64, f64), rect: &Rect<f64>) -> u64 {
-        gap_to_world_box(from, &world_box(rect))
+        gap_to_box(from, &row_box(*rect))
     }
 
     fn member(seq: u64, geom: Geometry<f64>, gap: u64, band: u16) -> Member {
@@ -584,39 +540,19 @@ mod tests {
     }
 
     #[test]
-    fn world_xy_spans_the_32_bit_world() {
-        let (x0, y0) = world_xy(-180.0, MAX_LAT);
-        let (x1, y1) = world_xy(180.0, -MAX_LAT);
-        assert!(x0.abs() < 1.0 && y0.abs() < 1.0, "{x0} {y0}");
-        assert!(
-            (x1 - WORLD).abs() < 1.0 && (y1 - WORLD).abs() < 1.0,
-            "{x1} {y1}"
-        );
-        let (xc, yc) = world_xy(0.0, 0.0);
-        assert!((xc - WORLD / 2.0).abs() < 1.0 && (yc - WORLD / 2.0).abs() < 1.0);
-    }
-
-    #[test]
     fn gap_is_the_farthest_corner_squared() {
-        let from = world_xy(0.0, 0.0);
-        let near = Rect::new(coord! { x: 0.0, y: 0.0 }, coord! { x: 0.001, y: 0.001 });
-        let far = Rect::new(coord! { x: 0.0, y: 0.0 }, coord! { x: 1.0, y: 1.0 });
-        let g_near = gap_to_rect(from, &near);
-        let g_far = gap_to_rect(from, &far);
-        assert!(g_near > 0 && g_near < g_far);
-        // 1° of longitude at the equator is 2^32/360 world units.
-        let unit = WORLD / 360.0;
-        let expect = 2.0 * unit * unit;
-        assert!(
-            (g_far as f64 / expect - 1.0).abs() < 1e-3,
-            "{g_far} vs {expect}"
-        );
+        let from = (0.0, 0.0);
+        let near = Rect::new(coord! { x: 0.0, y: 0.0 }, coord! { x: 3.0, y: 4.0 });
+        assert_eq!(gap_to_rect(from, &near), 25);
+        let far = Rect::new(coord! { x: -30.0, y: -40.0 }, coord! { x: 3.0, y: 4.0 });
+        assert_eq!(gap_to_rect(from, &far), 2500);
     }
 
     #[test]
     fn gap_saturates_below_gap_none() {
-        let from = world_xy(-180.0, MAX_LAT);
-        let world = Rect::new(coord! { x: -180.0, y: -90.0 }, coord! { x: 180.0, y: 90.0 });
+        const H: f64 = crate::world::HALF_WORLD;
+        let from = (-H, H);
+        let world = Rect::new(coord! { x: -H, y: -H }, coord! { x: H, y: H });
         // dx² + dy² is 2^65 here, past u64.
         assert_eq!(gap_to_rect(from, &world), GAP_NONE - 1);
     }
@@ -627,13 +563,13 @@ mod tests {
         let r = |x: f64| {
             Some(Rect::new(
                 coord! { x: x, y: 0.0 },
-                coord! { x: x + 0.1, y: 0.1 },
+                coord! { x: x + 10.0, y: 10.0 },
             ))
         };
         let (g0, b0) = c.next_row(r(0.0));
-        let (g1, b1) = c.next_row(r(1.0));
-        let (g2, b2) = c.next_row(r(2.0));
-        let (g3, b3) = c.next_row(r(3.0));
+        let (g1, b1) = c.next_row(r(100.0));
+        let (g2, b2) = c.next_row(r(200.0));
+        let (g3, b3) = c.next_row(r(300.0));
         assert_eq!(
             (g0, b0),
             (GAP_NONE, 0),
@@ -650,14 +586,14 @@ mod tests {
         let r = |x: f64| {
             Some(Rect::new(
                 coord! { x: x, y: 0.0 },
-                coord! { x: x + 0.1, y: 0.1 },
+                coord! { x: x + 10.0, y: 10.0 },
             ))
         };
         c.next_row(r(0.0));
         assert_eq!(c.next_row(None).0, GAP_NONE);
         let mut d = RowGapCursor::new(vec![(0, 2)]);
         d.next_row(r(0.0));
-        assert_eq!(c.next_row(r(1.0)).0, d.next_row(r(1.0)).0);
+        assert_eq!(c.next_row(r(100.0)).0, d.next_row(r(100.0)).0);
     }
 
     /// #817: `batch` measures its gaps in the pool, and gives exactly the
@@ -667,15 +603,15 @@ mod tests {
     fn batch_gaps_are_measured_in_the_pool_and_match_the_row_walk() {
         let geoms: Vec<Geometry<f64>> = (0..3000)
             .map(|i| {
-                let x = f64::from(i % 97) * 0.37 - 170.0;
-                let y = f64::from(i % 89) * 0.41 - 40.0;
+                let x = f64::from(i % 97) * 37.0 - 17_000.0;
+                let y = f64::from(i % 89) * 41.0 - 4_000.0;
                 if i % 11 == 0 {
                     Geometry::GeometryCollection(geo::GeometryCollection::default())
                 } else {
                     Geometry::Polygon(polygon![
                         (x: x, y: y),
-                        (x: x + 0.2, y: y),
-                        (x: x, y: y + 0.3),
+                        (x: x + 20.0, y: y),
+                        (x: x, y: y + 30.0),
                     ])
                 }
             })
@@ -696,7 +632,7 @@ mod tests {
         assert_eq!(
             SERIAL_GAPS.with(std::cell::Cell::get),
             0,
-            "bboxes projected on the calling thread"
+            "bboxes taken on the calling thread"
         );
     }
 
@@ -709,7 +645,7 @@ mod tests {
     fn batch_gaps_run_as_collect_chunks_not_per_row_tasks() {
         let geoms: Vec<Geometry<f64>> = (0..1000)
             .map(|i| {
-                let x = f64::from(i % 97) * 0.37 - 170.0;
+                let x = f64::from(i % 97) * 37.0 - 17_000.0;
                 Geometry::Polygon(polygon![(x: x, y: 0.0), (x: x + 0.2, y: 0.0), (x: x, y: 0.3)])
             })
             .collect();
@@ -740,7 +676,7 @@ mod tests {
     fn parallel_walk(c: &mut RowGapCursor, rects: &[Option<Rect<f64>>]) -> Vec<(u64, u16)> {
         let centres: Vec<Option<(f64, f64)>> = rects
             .par_iter()
-            .map(|r| r.as_ref().map(rect_center))
+            .map(|r| r.map(|r| box_centre(&row_box(r))))
             .collect();
         let mut last = c.prev;
         let walk: Vec<(Option<(f64, f64)>, u16)> = centres
@@ -778,7 +714,7 @@ mod tests {
             rows in proptest::collection::vec(
                 proptest::option::weighted(
                     0.9,
-                    (-180.0..180.0_f64, -90.0..90.0_f64, 0.0..20.0_f64, 0.0..20.0_f64),
+                    (-2e9..2e9_f64, -2e9..2e9_f64, 0.0..2e8_f64, 0.0..2e8_f64),
                 ),
                 0..400,
             ),
@@ -788,7 +724,7 @@ mod tests {
             let rects: Vec<Option<Rect<f64>>> = rows
                 .iter()
                 .map(|r| r.map(|(x, y, w, h)| {
-                    Rect::new(coord! { x: x, y: y }, coord! { x: x + w, y: (y + h).min(90.0) })
+                    Rect::new(coord! { x: x, y: y }, coord! { x: x + w, y: y + h })
                 }))
                 .collect();
             let mut groups: Vec<(u16, u64)> =
@@ -796,10 +732,7 @@ mod tests {
             // The cursor's row groups hold every row.
             let held: u64 = groups.iter().map(|g| g.1).sum();
             groups.push((groups.len() as u16, (rects.len() as u64).saturating_sub(held)));
-            let boxes: Vec<Option<RowBox>> = rects
-                .iter()
-                .map(|r| r.map(|r| RowBox::of(&r)))
-                .collect();
+            let boxes: Vec<Option<TileBounds>> = rects.iter().map(|r| r.map(row_box)).collect();
             let mut cuts: Vec<usize> = splits.iter().map(|&s| s.min(rects.len())).collect();
             cuts.push(0);
             cuts.push(rects.len());

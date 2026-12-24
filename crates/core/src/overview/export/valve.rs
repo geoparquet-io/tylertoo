@@ -168,15 +168,15 @@ pub(super) fn valve_merges(opts: &ExportOptions) -> bool {
 /// the two date-line copies of one point count as one ([`draws_one_point`]).
 pub(super) fn is_point_like<M: TileFeature>(members: &[M]) -> bool {
     members.iter().all(|m| match m.geometry() {
-        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), 360.0),
+        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), WORLD),
         g => g.coords_count() <= 1,
     })
 }
 
-/// Whether a member's points, as `(x, y)` (degrees, or MVT units), draw one
+/// Whether a member's points, as `(x, y)` (world or MVT units), draw one
 /// point: none or one, or the pair [`join_wrapped_pieces`] makes when a
 /// point within the buffer of the date line reaches a z0 tile twice (#342).
-/// The two copies share a latitude and lie one `world` width apart, the
+/// The two copies share a y and lie one `world` width apart, the
 /// shift [`wrap_shifts`] gave the copy.
 pub(crate) fn draws_one_point<T>(mut points: impl Iterator<Item = (T, T)>, world: T) -> bool
 where
@@ -893,7 +893,7 @@ mod diagnostic_row_alignment {
             ..Default::default()
         };
         let cache = test_gzip_cache();
-        let tb = TileCoord::new(0, 0, 0).bounds();
+        let tb = tile_box(TileCoord::new(0, 0, 0));
         let ordered: Vec<_> = members.iter().collect();
         let merged = coalesce_valve::coalesce_members(&ordered, 2);
         // Exactly enough room for the merged lines and one unmerged point.
@@ -1029,7 +1029,7 @@ mod diagnostic_row_alignment {
             let mvt = encode_tile(
                 &cache,
                 &members,
-                &TileCoord::new(0, 0, 0).bounds(),
+                &tile_box(TileCoord::new(0, 0, 0)),
                 &opts,
                 &[],
                 &mut FillTally::default(),
@@ -1226,13 +1226,16 @@ mod diagnostic_row_alignment {
             &batch,
             &schema,
             geometry_index(&schema).unwrap(),
-            Crs::Epsg4326,
+            plane::lonlat::plane(),
             &ExportTimers::default(),
             &diagnostics,
         )
         .unwrap();
         assert_eq!(geoms.len(), 2, "null rows must retain their source ID slot");
         assert_eq!(geoms[0].coords_count(), 0);
-        assert_eq!(geoms[1], Geometry::Point(geo::Point::new(12.0, 34.0)));
+        assert_eq!(
+            geoms[1],
+            plane::lonlat::placed(&Geometry::Point(geo::Point::new(12.0, 34.0)))
+        );
     }
 }

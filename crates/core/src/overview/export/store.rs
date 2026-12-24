@@ -129,7 +129,7 @@ impl PruneRegion {
             self.add(&b);
         }
     }
-    /// Grow each rectangle by `margin` degrees on every side.
+    /// Grow each rectangle by `margin` on every side.
     pub(super) fn grow(&mut self, margin: f64) {
         for b in [&mut self.west, &mut self.east].into_iter().flatten() {
             *b = TileBounds::new(
@@ -203,7 +203,7 @@ pub(super) struct LevelCtx<'a> {
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     pub(super) level_idx: usize,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) zoom: u8,
     pub(super) opts: &'a ExportOptions,
     pub(super) gzip_cache: &'a Arc<TileGzipCache>,
@@ -238,7 +238,7 @@ pub(super) struct LevelCtx<'a> {
 pub(super) struct FanoutCtx<'a> {
     /// How the bands are read ([`send_bands`]).
     pub(super) band: BandRead<'a>,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) plans: &'a [LevelPlan],
     pub(super) opts: &'a ExportOptions,
     pub(super) published: &'a PublishedNames,
@@ -1288,7 +1288,7 @@ pub(super) fn fanout_batch_members(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
     let FanoutCtx {
-        crs,
+        plane,
         plans,
         opts,
         published,
@@ -1298,7 +1298,7 @@ pub(super) fn fanout_batch_members(
     } = *ctx;
     let schema = batch.schema();
     let geom_idx = batch_geometry_index(batch, published.geometry.as_deref())?;
-    let geoms = decode_batch_geometries(batch, &schema, geom_idx, crs, timers, diagnostics)?;
+    let geoms = decode_batch_geometries(batch, &schema, geom_idx, plane, timers, diagnostics)?;
     let row_gaps = ExportTimers::time(&timers.decode, || gaps.batch(&geoms));
     debug_assert!(row_gaps.iter().all(|&(_, b)| usize::from(b) == band));
     let geoms: Vec<Arc<Geometry<f64>>> = geoms.into_iter().map(Arc::new).collect();
@@ -1358,7 +1358,7 @@ pub(super) fn fanout_batch_members(
                                 MemberSource::Shared(g),
                                 finest,
                                 plan.zoom,
-                                opts,
+                                (plane.grid, opts),
                                 window,
                                 diagnostics,
                             )

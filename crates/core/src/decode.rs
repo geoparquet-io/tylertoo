@@ -1660,7 +1660,7 @@ mod tests {
     use crate::mvt::{command_encode, encode_geometry, zigzag_encode};
     use crate::tile::MAX_LATITUDE;
     use crate::tile::{tile_bounds, TileBounds};
-    use geo::{MultiLineString, MultiPoint, MultiPolygon};
+    use geo::{MapCoords, MultiLineString, MultiPoint, MultiPolygon};
 
     // ---- Coordinate transform ---------------------------------------------
 
@@ -1732,11 +1732,18 @@ mod tests {
     /// Encode a geometry with the production encoder for the given tile,
     /// then parse + assemble it back and return the decoded geometry.
     fn roundtrip(geom: &Geometry<f64>, z: u8, x: u32, y: u32) -> Option<Geometry<f64>> {
-        let bounds: TileBounds = tile_bounds(x, y, z);
+        // The encoder reads projected coordinates.
+        let mercator = crate::world::from_lnglat;
+        let b = tile_bounds(x, y, z);
+        let (min, max) = (
+            mercator(b.lng_min, b.lat_min),
+            mercator(b.lng_max, b.lat_max),
+        );
+        let bounds = TileBounds::new(min.x, min.y, max.x, max.y);
         // encode_geometry returns the MVT GeomType alongside the commands;
         // feed both straight into the decoder, mirroring decode_tile_features.
         let (commands, geom_type) = encode_geometry(
-            geom,
+            &geom.map_coords(|c| mercator(c.x, c.y)),
             &bounds,
             4096,
             &crate::diagnostics::Diagnostics::default(),

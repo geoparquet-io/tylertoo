@@ -18,7 +18,6 @@ use geo::{
     CoordsIter, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
 };
 
-use crate::world::mercator_y_fraction;
 use crate::{
     box_pairs::{par_strip_box_pairs, strip_box_pairs},
     tile::TileBounds,
@@ -139,24 +138,6 @@ pub fn orient_multi_polygon_for_mvt(multi: &MultiPolygon) -> MultiPolygon {
 // Coordinate Transformation
 // ============================================================================
 
-/// Transform geographic coordinates (lng/lat) to tile-local coordinates.
-///
-/// Tile coordinates range from 0 to extent (typically 4096).
-/// The tile bounds define the geographic extent being mapped.
-///
-/// # Arguments
-/// * `lng` - Longitude in degrees
-/// * `lat` - Latitude in degrees
-/// * `bounds` - The geographic bounds of the tile
-/// * `extent` - The tile extent (default 4096)
-///
-/// # Returns
-/// (x, y) in tile-local coordinates, where (0,0) is top-left
-pub fn geo_to_tile_coords(lng: f64, lat: f64, bounds: &TileBounds, extent: u32) -> (i32, i32) {
-    let (x, y) = geo_to_tile_coords_unrounded(lng, lat, bounds, extent);
-    (snap_tile_coord(x), snap_tile_coord(y))
-}
-
 /// Magnitude bound on a snapped tile coordinate: every integer tile
 /// coordinate this module produces lies in `[-TILE_COORD_CLAMP,
 /// TILE_COORD_CLAMP]` (±2^24 tile units).
@@ -187,7 +168,7 @@ pub fn geo_to_tile_coords(lng: f64, lat: f64, bounds: &TileBounds, extent: u32) 
 /// practical use (65536 + buffer).
 ///
 /// Only input outside the tile — reachable through the public
-/// [`encode_polygon`] / [`encode_multi_polygon`] / [`geo_to_tile_coords`]
+/// [`encode_polygon`] / [`encode_multi_polygon`]
 /// entry points, never from the export path, which clips first — is
 /// affected: anything within the tile plus buffer rounds exactly as before.
 pub const TILE_COORD_CLAMP: i32 = 1 << 24;
@@ -212,80 +193,45 @@ fn snap_tile_coord(v: f64) -> i32 {
     v.round().clamp(-c, c) as i32
 }
 
-/// One tile's lon/lat → tile-unit transform, with the parts that depend only
-/// on the tile precomputed.
-///
-/// PERF (#535): the transform needs three Mercator Y fractions —
-/// `bounds.lat_max`, `bounds.lat_min` and the coordinate's own latitude — and
-/// each one is a `tan` plus an `asinh`. The first two are constant for the
-/// whole tile, but the per-coordinate entry point recomputed them on **every**
-/// vertex, so two thirds of the transcendental work was redundant: profiling a
-/// 3.07 M-feature z0–13 export put `tan`/`log1p`/`hypot` under
-/// [`mercator_y_fraction`] at ~6 % of all active CPU. Building this once per
-/// tile and reusing it across every ring of every feature leaves one `tan` +
-/// `asinh` per coordinate.
-///
-/// The stored spans are the same subtractions the per-coordinate form did, and
-/// the ratios are still `(v - lo) / span` divisions (not
-/// multiply-by-reciprocal), so every projected coordinate is **bit-identical**
-/// to the pre-#535 value.
+/// One tile's map from a position to tile units, with (0, 0) the tile's north
+/// west corner. Linear on both axes: the export hands geometry and `bounds`
+/// over in Web Mercator world units (`crate::world`), `lng_*` being x and
+/// `lat_*` y, growing north.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TileProjector {
-    lng_min: f64,
-    lng_span: f64,
-    merc_top: f64,
-    merc_span: f64,
-    extent_f: f64,
+    west: f64,
+    north: f64,
+    scale_x: f64,
+    scale_y: f64,
 }
 
 impl TileProjector {
     #[inline]
     pub(crate) fn new(bounds: &TileBounds, extent: u32) -> Self {
-        let merc_top = mercator_y_fraction(bounds.lat_max);
-        let merc_bottom = mercator_y_fraction(bounds.lat_min);
         Self {
-            lng_min: bounds.lng_min,
-            lng_span: bounds.lng_max - bounds.lng_min,
-            merc_top,
-            merc_span: merc_bottom - merc_top,
-            extent_f: extent as f64,
+            west: bounds.lng_min,
+            north: bounds.lat_max,
+            // Exact on the export's plane, where a tile is 2^k wide.
+            scale_x: f64::from(extent) / (bounds.lng_max - bounds.lng_min),
+            scale_y: f64::from(extent) / (bounds.lat_max - bounds.lat_min),
         }
     }
 
-    /// Unrounded tile-unit position of a lon/lat coordinate.
+    /// Unrounded tile-unit position.
     #[inline]
-    pub(crate) fn project(&self, lng: f64, lat: f64) -> (f64, f64) {
-        let x_ratio = (lng - self.lng_min) / self.lng_span;
-        let y_ratio = (mercator_y_fraction(lat) - self.merc_top) / self.merc_span;
-        (x_ratio * self.extent_f, y_ratio * self.extent_f)
+    pub(crate) fn project(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            (x - self.west) * self.scale_x,
+            (self.north - y) * self.scale_y,
+        )
     }
 
     /// [`Self::project`] snapped to integer tile units.
     #[inline]
-    pub(crate) fn round(&self, lng: f64, lat: f64) -> (i32, i32) {
-        let (x, y) = self.project(lng, lat);
+    pub(crate) fn round(&self, x: f64, y: f64) -> (i32, i32) {
+        let (x, y) = self.project(x, y);
         (snap_tile_coord(x), snap_tile_coord(y))
     }
-}
-
-/// f64 (unrounded) core of [`geo_to_tile_coords`], shared with the
-/// simplification and feature-drop paths so filtering/simplification sees the
-/// exact coordinates MVT encoding will produce.
-///
-/// Longitude is linear in Web Mercator X, so X interpolates linearly between
-/// the tile's degree bounds. Latitude is NOT linear in Web Mercator Y: tile
-/// bounds are Mercator-derived (see `TileCoord::bounds`), so Y must
-/// interpolate in Mercator fraction space. Linear latitude interpolation
-/// displaces features toward the poles — ~470/4096 units at z0 for 40.7°N —
-/// shrinking below one unit only around z12.
-#[inline]
-pub(crate) fn geo_to_tile_coords_unrounded(
-    lng: f64,
-    lat: f64,
-    bounds: &TileBounds,
-    extent: u32,
-) -> (f64, f64) {
-    TileProjector::new(bounds, extent).project(lng, lat)
 }
 
 // ============================================================================
@@ -294,7 +240,7 @@ pub(crate) fn geo_to_tile_coords_unrounded(
 
 /// Encode a Point geometry to MVT geometry commands.
 pub fn encode_point(point: &Point, bounds: &TileBounds, extent: u32) -> Vec<u32> {
-    let (x, y) = geo_to_tile_coords(point.x(), point.y(), bounds, extent);
+    let (x, y) = TileProjector::new(bounds, extent).round(point.x(), point.y());
 
     vec![
         command_encode(CMD_MOVE_TO, 1),
@@ -1940,7 +1886,6 @@ mod tests {
     use geo::{line_string, point, polygon};
 
     use super::*;
-    use crate::tile::TileCoord;
 
     // ------------------------------------------------------------------------
     // Zigzag Encoding Tests
@@ -2443,130 +2388,18 @@ mod tests {
         }
     }
 
+    /// The box's corners and centre, y growing south.
     #[test]
-    fn test_geo_to_tile_coords_center() {
-        let bounds = test_bounds();
-        let (x, y) = geo_to_tile_coords(0.5, 0.5, &bounds, 4096);
-        // Center should be (2048, 2048)
-        assert_eq!(x, 2048);
-        assert_eq!(y, 2048);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_origin() {
-        let bounds = test_bounds();
-        // Bottom-left corner (lng_min, lat_min) → (0, extent) since Y is flipped
-        let (x, y) = geo_to_tile_coords(0.0, 0.0, &bounds, 4096);
-        assert_eq!(x, 0);
-        assert_eq!(y, 4096);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_top_right() {
-        let bounds = test_bounds();
-        // Top-right corner (lng_max, lat_max) → (extent, 0)
-        let (x, y) = geo_to_tile_coords(1.0, 1.0, &bounds, 4096);
-        assert_eq!(x, 4096);
-        assert_eq!(y, 0);
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_top_left() {
-        let bounds = test_bounds();
-        // Top-left corner (lng_min, lat_max) → (0, 0)
-        let (x, y) = geo_to_tile_coords(0.0, 1.0, &bounds, 4096);
-        assert_eq!(x, 0);
-        assert_eq!(y, 0);
-    }
-
-    /// Web-Mercator-correct expected tile-local Y for a latitude at a zoom,
-    /// computed independently of production code:
-    /// merc fraction y = (1 - ln(tan(φ) + 1/cos(φ)) / π) / 2,
-    /// tile-local = (y * 2^z - `tile_y`) * extent.
-    fn expected_mercator_tile_y(lat: f64, zoom: u8, tile_y: u32, extent: u32) -> i32 {
-        let phi = lat.to_radians();
-        let merc = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0;
-        // #371: u64 tile-grid math — `1u32 << zoom` masks in release at z32.
-        ((merc * crate::tile::tiles_per_axis(zoom) as f64 - tile_y as f64) * extent as f64).round()
-            as i32
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z0() {
-        // NYC (40.7128°N, -74.0060°W) in the single z0 tile. Latitude must be
-        // placed with Web Mercator Y, not linear interpolation between the
-        // tile's degree bounds. Linear interpolation puts this ~472 units too
-        // far north (y≈1068 instead of 1540), i.e. renders NYC at ~65°N.
-        let (lng, lat) = (-74.0060, 40.7128);
-        let tile = TileCoord::new(0, 0, 0);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, 0, 0, extent);
-        let expected_x = (((lng + 180.0) / 360.0) * extent as f64).round() as i32;
-
-        let (x, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (x - expected_x).abs() <= 1,
-            "z0 X: got {x}, expected {expected_x}"
-        );
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z0 Y must be Web Mercator: got {y}, expected {expected_y}"
-        );
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z2() {
-        // Same point in its z2 tile (x=1, y=1). Linear interpolation still
-        // misplaces latitude by tens of units at z2.
-        let (lng, lat) = (-74.0060, 40.7128);
-        let tile = TileCoord::new(1, 1, 2);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, 2, 1, extent);
-        let (_, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z2 Y must be Web Mercator: got {y}, expected {expected_y}"
-        );
-    }
-
-    #[test]
-    fn test_geo_to_tile_coords_mercator_y_z12_regression() {
-        // Fine-zoom regression pin: at z12 a tile spans so few degrees that
-        // mercator and linear agree to sub-unit precision — fine zooms were
-        // visually correct before the mercator fix and must not shift.
-        let (lng, lat) = (-74.0060_f64, 40.7128_f64);
-        let zoom = 12u8;
-        // #371: u64 tile-grid math — `1u32 << zoom` masks in release at z32.
-        let n = crate::tile::tiles_per_axis(zoom);
-        let tx = (((lng + 180.0) / 360.0) * n as f64).floor() as u32;
-        let phi = lat.to_radians();
-        let merc = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / std::f64::consts::PI) / 2.0;
-        let ty = (merc * n as f64).floor() as u32;
-        let tile = TileCoord::new(tx, ty, zoom);
-        let bounds = tile.bounds();
-        let extent = 4096;
-
-        let expected_y = expected_mercator_tile_y(lat, zoom, ty, extent);
-        // The pre-fix linear-interpolation value, pinned so the fix provably
-        // does not move fine-zoom output by more than 1 unit.
-        let linear_y = (((bounds.lat_max - lat) / (bounds.lat_max - bounds.lat_min))
-            * extent as f64)
-            .round() as i32;
-        assert!(
-            (expected_y - linear_y).abs() <= 1,
-            "test premise: mercator and linear must agree at z12 \
-             (mercator {expected_y} vs linear {linear_y})"
-        );
-
-        let (_, y) = geo_to_tile_coords(lng, lat, &bounds, extent);
-        assert!(
-            (y - expected_y).abs() <= 1,
-            "z12 Y: got {y}, expected {expected_y} (pre-fix {linear_y})"
-        );
+    fn the_projector_maps_the_box_onto_the_tile() {
+        let proj = TileProjector::new(&test_bounds(), 4096);
+        for ((x, y), tile) in [
+            ((0.5, 0.5), (2048, 2048)),
+            ((0.0, 0.0), (0, 4096)),
+            ((1.0, 1.0), (4096, 0)),
+            ((0.0, 1.0), (0, 0)),
+        ] {
+            assert_eq!(proj.round(x, y), tile);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3340,13 +3173,7 @@ mod tests {
     fn lnglat(x: f64, y: f64) -> (f64, f64) {
         let b = unit_bounds();
         let lng = b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min);
-        let top = mercator_y_fraction(b.lat_max);
-        let bottom = mercator_y_fraction(b.lat_min);
-        let f = top + y / 4096.0 * (bottom - top);
-        let lat = (std::f64::consts::PI * (1.0 - 2.0 * f))
-            .sinh()
-            .atan()
-            .to_degrees();
+        let lat = b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min);
         (lng, lat)
     }
     fn poly_in_tile_units(exterior: &[(f64, f64)]) -> Polygon<f64> {
@@ -3957,53 +3784,6 @@ mod tests {
             reference_next as usize,
             "value table length diverged"
         );
-    }
-
-    /// The tile projector is a hoisted-constant refactor of the
-    /// per-coordinate transform, so every projected coordinate must come out
-    /// BIT-identical (not merely close) to the pre-#535 formula.
-    #[test]
-    fn tile_projector_is_bit_identical_to_per_coordinate_transform() {
-        let reference = |lng: f64, lat: f64, b: &TileBounds, extent: u32| -> (f64, f64) {
-            let extent_f = extent as f64;
-            let x_ratio = (lng - b.lng_min) / (b.lng_max - b.lng_min);
-            let merc_top = mercator_y_fraction(b.lat_max);
-            let merc_bottom = mercator_y_fraction(b.lat_min);
-            let y_ratio = (mercator_y_fraction(lat) - merc_top) / (merc_bottom - merc_top);
-            (x_ratio * extent_f, y_ratio * extent_f)
-        };
-        for &(z, x, y) in &[
-            (0u8, 0u32, 0u32),
-            (1, 1, 0),
-            (5, 17, 9),
-            (10, 511, 700),
-            (13, 4013, 4700),
-            (14, 0, 16383),
-        ] {
-            let b = crate::tile::TileCoord::new(x, y, z).bounds();
-            let proj = TileProjector::new(&b, DEFAULT_EXTENT);
-            for i in 0..=20 {
-                let f = i as f64 / 20.0;
-                // Inside the tile, and outside it on both axes (the buffer
-                // carries coordinates beyond the tile edge).
-                for spread in [0.0f64, 0.15, -0.15] {
-                    let lng = b.lng_min + (b.lng_max - b.lng_min) * (f + spread);
-                    let lat = b.lat_min + (b.lat_max - b.lat_min) * (f + spread);
-                    let want = reference(lng, lat, &b, DEFAULT_EXTENT);
-                    let got = proj.project(lng, lat);
-                    assert_eq!(
-                        got.0.to_bits(),
-                        want.0.to_bits(),
-                        "x at z{z}/{x}/{y} lng={lng}"
-                    );
-                    assert_eq!(
-                        got.1.to_bits(),
-                        want.1.to_bits(),
-                        "y at z{z}/{x}/{y} lat={lat}"
-                    );
-                }
-            }
-        }
     }
 
     /// A collinear vertex at ring[0] (RDP never tests the ring's first
@@ -4681,7 +4461,7 @@ mod tests {
         assert_eq!(snap_tile_coord(f64::NEG_INFINITY), -c);
         assert_eq!(snap_tile_coord(f64::NAN), 0);
         // The public per-coordinate entry point snaps the same way.
-        let (x, y) = geo_to_tile_coords(1e12, 0.5, &test_bounds(), 4096);
+        let (x, y) = TileProjector::new(&test_bounds(), 4096).round(1e12, 0.5);
         assert_eq!(x, c);
         assert!(y.abs() <= c);
     }
@@ -4972,13 +4752,7 @@ mod tile_space_validity_748 {
         let b = unit_bounds();
         let (x, y) = (f64::from(x) + 0.25, f64::from(y) + 0.25);
         let lng = b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min);
-        let top = mercator_y_fraction(b.lat_max);
-        let bottom = mercator_y_fraction(b.lat_min);
-        let f = top + y / 4096.0 * (bottom - top);
-        let lat = (std::f64::consts::PI * (1.0 - 2.0 * f))
-            .sinh()
-            .atan()
-            .to_degrees();
+        let lat = b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min);
         geo::Coord { x: lng, y: lat }
     }
 
@@ -5047,17 +4821,9 @@ mod tile_space_validity_748 {
     #[test]
     fn valid_thin_source_survives_bowtie_rounding() {
         let b = unit_bounds();
-        let to_geo = |(x, y): (f64, f64)| {
-            let top = mercator_y_fraction(b.lat_max);
-            let bottom = mercator_y_fraction(b.lat_min);
-            let f = top + y / 4096.0 * (bottom - top);
-            geo::Coord {
-                x: b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min),
-                y: (std::f64::consts::PI * (1.0 - 2.0 * f))
-                    .sinh()
-                    .atan()
-                    .to_degrees(),
-            }
+        let to_geo = |(x, y): (f64, f64)| geo::Coord {
+            x: b.lng_min + x / 4096.0 * (b.lng_max - b.lng_min),
+            y: b.lat_max - y / 4096.0 * (b.lat_max - b.lat_min),
         };
         let mut vertices: Vec<_> = [
             (99.51, 99.51),

@@ -162,51 +162,34 @@ pub(super) fn collect_into(
 ) -> Result<u64, ExportError> {
     debug_assert!(!wave.is_empty(), "wave must be non-empty");
 
-    // Row-group pruning is only valid when the file's coordinates (and thus its
-    // row-group bbox statistics) are lon/lat. For 3857 files the stats are in
-    // meters; skip pruning (correct, just unpruned). Prune to the *union* of the
-    // wave's partition regions (each side of the prime meridian on its own,
-    // see [`PruneRegion`]), and of that union shifted ±360°: the export
-    // draws a feature stored one world width away at its wrapped position
-    // (#342, `wrap_shifts`), so its row group's stats sit there, not over the
-    // wave's tiles.
-    let bboxes = match ctx.crs {
-        Crs::Epsg4326 => {
-            let mut region = wave[0].bbox;
-            for p in &wave[1..] {
-                region.expand(&p.bbox);
-            }
-            // #803: with variable depth the wave's tiles can be few and far
-            // apart (the rest stopped), so prune to each tile, not their union.
-            let regions: Vec<PruneRegion> = match ctx.tiles {
-                Some(tiles) => {
-                    let margin = 360.0 / 2f64.powi(i32::from(ctx.zoom));
-                    tiles
-                        .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
-                        .map(|(&key, _)| {
-                            let (x, y) = key_to_xy(key, ctx.zoom);
-                            let mut r = PruneRegion::of(TileCoord::new(x, y, ctx.zoom).bounds());
-                            r.grow(margin);
-                            r
-                        })
-                        .collect()
-                }
-                None => vec![region],
-            };
-            Some(
-                regions
-                    .iter()
-                    .flat_map(PruneRegion::rects)
-                    .flat_map(|b| {
-                        [0.0, -360.0, 360.0].map(|shift| {
-                            [b.lng_min + shift, b.lat_min, b.lng_max + shift, b.lat_max]
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
-        Crs::Epsg3857 => None,
+    // Prune row groups to the *union* of the wave's partition regions (each
+    // side of the prime meridian on its own, see [`PruneRegion`]), and of that
+    // union shifted a world either way: the export draws a feature stored one
+    // world width away at its wrapped position (#342, `wrap_shifts`), so its
+    // row group's stats sit there, not over the wave's tiles.
+    let mut region = wave[0].bbox;
+    for p in &wave[1..] {
+        region.expand(&p.bbox);
+    }
+    // #803: with variable depth the wave's tiles can be few and far apart (the
+    // rest stopped), so prune to each tile, not their union.
+    let regions: Vec<PruneRegion> = match ctx.tiles {
+        Some(tiles) => tiles
+            .range(wave[0].key_lo..=wave[wave.len() - 1].key_hi)
+            .map(|(&key, _)| {
+                let (x, y) = key_to_xy(key, ctx.zoom);
+                let mut r = PruneRegion::of(tile_box(TileCoord::new(x, y, ctx.zoom)));
+                r.grow(tile_width(ctx.zoom));
+                r
+            })
+            .collect(),
+        None => vec![region],
     };
+    let bboxes: Vec<[f64; 4]> = regions
+        .iter()
+        .flat_map(PruneRegion::rects)
+        .flat_map(|b| [0.0, -WORLD, WORLD].map(|dx| ctx.plane.file_box(&shift_bbox(&b, dx))))
+        .collect();
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
     // `clip_group` and `finish_group` charge their own `decode`/`clip`.
@@ -223,7 +206,7 @@ pub(super) fn collect_into(
     // where each one starts and which band it belongs to.
     let selected = ctx
         .reader
-        .selected_row_groups_any(ctx.level_idx, bboxes.as_deref())?;
+        .selected_row_groups_any(ctx.level_idx, Some(&bboxes))?;
     let mut rows = WaveRows {
         read: 0,
         gaps: RowGapCursor::new(ctx.reader.row_group_bands(&selected))
@@ -845,7 +828,7 @@ pub(super) fn decode_batch_geometries(
     batch: &RecordBatch,
     schema: &Schema,
     geom_idx: usize,
-    crs: Crs,
+    plane: FilePlane,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
@@ -856,7 +839,7 @@ pub(super) fn decode_batch_geometries(
     let chunks: Vec<Vec<Geometry<f64>>> = collect_chunks(batch.num_rows())
         .map(|range| {
             ExportTimers::time(&timers.decode, || {
-                decode_geometry_chunk(garr.as_ref(), range, crs, diagnostics)
+                decode_geometry_chunk(garr.as_ref(), range, plane, diagnostics)
             })
         })
         .collect::<Result<_, _>>()?;
@@ -867,7 +850,7 @@ pub(super) fn decode_batch_geometries(
 pub(super) fn decode_geometry_chunk(
     garr: &dyn GeoArrowArray,
     range: std::ops::Range<usize>,
-    crs: Crs,
+    plane: FilePlane,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
     let slice = garr.slice(range.start, range.len());
@@ -880,13 +863,11 @@ pub(super) fn decode_geometry_chunk(
     Ok(rows
         .into_iter()
         .map(|row| {
-            let g = row.unwrap_or_else(|| {
+            let mut g = row.unwrap_or_else(|| {
                 Geometry::GeometryCollection(geo::GeometryCollection::default())
             });
-            match crs {
-                Crs::Epsg3857 => reproject_3857_to_4326(&g),
-                Crs::Epsg4326 => g,
-            }
+            g.map_coords_in_place(|c| plane.place(c));
+            g
         })
         .collect())
 }
@@ -906,7 +887,7 @@ pub(super) type Finest<'p> = Option<(u8, Option<&'p JunctionNodes>)>;
 /// [`Diagnostic::SharedBordersUnpinned`]: crate::diagnostics::Diagnostic::SharedBordersUnpinned
 pub(super) fn finest_level_pins(
     (reader, band): (&OverviewReader, BandRead<'_>),
-    crs: Crs,
+    plane: FilePlane,
     opts: &ExportOptions,
     budget: &mut MemoryBudget,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -928,7 +909,7 @@ pub(super) fn finest_level_pins(
         BAND_READ_AHEAD_BATCHES,
         |batch, _| {
             let geoms =
-                decode_batch_geometries(&batch, &batch.schema(), 0, crs, &timers, diagnostics)?;
+                decode_batch_geometries(&batch, &batch.schema(), 0, plane, &timers, diagnostics)?;
             let mut chunks = junction::occurrences_of(&geoms);
             let fit = |bytes| budget.require(MemoryPhase::ExportCollect, bytes).is_ok();
             fits = junction::absorb(&mut occ, &mut chunks, fit, diagnostics);
@@ -989,8 +970,10 @@ pub(super) fn finest_zoom_geometry<'g>(
     let Some((zoom, pins)) = finest.filter(|_| factor > 0.0) else {
         return std::borrow::Cow::Borrowed(geom);
     };
-    // Export geometry is lon/lat whatever the file's CRS (`decode_geometry_chunk`).
-    let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg4326, factor);
+    // Metres to world units, whatever the file's CRS.
+    let tol = level_tolerance(super::super::level::gsd(zoom), Crs::Epsg3857, factor)
+        / crate::tile::WEBMERC_HALF_M
+        * HALF_WORLD;
     // Part by part and ring by ring, so nothing but vertices goes: a part or
     // ring under the tolerance keeps its own geometry, as a whole feature
     // does, since at the finest level it can still span tile units.
@@ -1038,7 +1021,7 @@ pub(super) struct ClippedGroup {
     pub(super) geom_idxs: Vec<usize>,
     /// The decoded geometries' projected bboxes, kept for the in-order gap
     /// walk; the geometries themselves went to their members.
-    pub(super) boxes: Vec<Vec<Option<super::coalesce_valve::RowBox>>>,
+    pub(super) boxes: Vec<Vec<Option<TileBounds>>>,
     /// Per batch, per row: the row's `(key, clipped geometry)` members.
     pub(super) row_members: Vec<Vec<TileMembers>>,
 }
@@ -1063,7 +1046,9 @@ pub(super) fn clip_group(
         .par_iter()
         .zip(&geom_idxs)
         .map(|(b, &gi)| {
-            site.body(|| decode_batch_geometries(b, &b.schema(), gi, ctx.crs, timers, diagnostics))
+            site.body(|| {
+                decode_batch_geometries(b, &b.schema(), gi, ctx.plane, timers, diagnostics)
+            })
         })
         .collect::<Result<_, _>>()?;
     // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
@@ -1093,7 +1078,7 @@ pub(super) fn clip_group(
                                     MemberSource::Owned(g),
                                     finest_zoom,
                                     ctx.zoom,
-                                    ctx.opts,
+                                    (ctx.plane.grid, ctx.opts),
                                     (key_lo, key_hi),
                                     diagnostics,
                                 );
@@ -1459,7 +1444,7 @@ pub(super) fn feature_tile_pieces(
     // Ring simplicity survives a pure x translation, so one check covers every
     // copy (issue #237, RC3).
     let assume_simple = geometry_is_simple(geom);
-    let buffer = buffer_deg_at_zoom(zoom, opts);
+    let buffer = buffer_at_zoom(zoom, opts);
     let mut out = Vec::new();
     if !near_world_edge(&bbox, buffer) {
         copy_tile_members(
@@ -1483,7 +1468,7 @@ pub(super) fn feature_tile_pieces(
     // whole.
     let mut by_key: BTreeMap<u64, TilePiece> = BTreeMap::new();
     for shift in wrap_shifts(&bbox, buffer) {
-        let copy = shift_lng(geom, shift);
+        let copy = shift_x(geom, shift);
         copy_tile_members(
             &copy,
             &shift_bbox(&bbox, shift),
@@ -1579,7 +1564,7 @@ pub(super) fn shared_tile_members(
     source: MemberSource<'_>,
     finest: Finest<'_>,
     zoom: u8,
-    opts: &ExportOptions,
+    (grid, opts): (Grid, &ExportOptions),
     (key_lo, key_hi): (u64, u64),
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Vec<(u64, MemberGeom)> {
@@ -1627,18 +1612,22 @@ pub(super) fn shared_tile_members(
                 };
                 (key, geom)
             }
-            TilePiece::Clipped(g) => (key, MemberGeom::Owned(g)),
+            TilePiece::Clipped(mut g) => {
+                // The clip's own vertices, at tile edges and crossings.
+                g.map_coords_in_place(|c| grid.snap(c));
+                (key, MemberGeom::Owned(g))
+            }
         })
         .collect()
 }
 
-/// Longitude shift of each world copy of a feature with `bbox` that reaches
-/// the tile grid at a zoom whose edge buffer is `buffer` degrees (#342).
+/// The x shift of each world copy of a feature with `bbox` that reaches
+/// the tile grid at a zoom whose edge buffer is `buffer` (#342).
 ///
 /// The stored copy (shift 0) comes first, unless it lies wholly outside the
-/// world grown by the buffer: `expand_bbox` would collapse such a copy onto
+/// world grown by the buffer: `tile_ranges` would collapse such a copy onto
 /// the edge column, where the clip drops it, so planning it only inflates
-/// that column's counts. A ±360° copy joins when it overlaps the buffered
+/// that column's counts. A copy a world away joins when it overlaps the buffered
 /// world with positive width: a feature past +180° draws its
 /// overhang at the west edge, a feature at 0..360 lands at its -180..0 twin,
 /// and a feature within `buffer` of +180° fills the west-edge tile's buffer.
@@ -1650,31 +1639,31 @@ pub(super) fn shared_tile_members(
 /// away anyway, so the tiles are the same. A copy that only touches the
 /// buffered world's edge holds no area inside it and is left out.
 pub(super) fn wrap_shifts(bbox: &TileBounds, buffer: f64) -> impl Iterator<Item = f64> + '_ {
-    [0.0, -360.0, 360.0]
+    [0.0, -WORLD, WORLD]
         .into_iter()
         .filter(move |&shift: &f64| {
             let (lo, hi) = (bbox.lng_min + shift, bbox.lng_max + shift);
             if shift == 0.0 {
                 // Edge contact counts for the stored copy, as it always has.
-                hi >= -180.0 - buffer && lo <= 180.0 + buffer
+                hi >= -HALF_WORLD - buffer && lo <= HALF_WORLD + buffer
             } else {
-                hi > -180.0 - buffer && lo < 180.0 + buffer
+                hi > -HALF_WORLD - buffer && lo < HALF_WORLD + buffer
             }
         })
 }
 
 /// `false` when [`wrap_shifts`] yields only the stored copy: the bbox stays
-/// more than `buffer` inside both world edges. Every ±360° copy test implies
+/// more than `buffer` inside both world edges. Every shifted copy test implies
 /// this one, so it is the cheap gate that keeps ordinary features off the
 /// wrap path (no copy, no per-key join).
 #[inline]
 pub(super) fn near_world_edge(bbox: &TileBounds, buffer: f64) -> bool {
-    bbox.lng_min < -180.0 + buffer || bbox.lng_max > 180.0 - buffer
+    bbox.lng_min < -HALF_WORLD + buffer || bbox.lng_max > HALF_WORLD - buffer
 }
 
-/// `geom` moved `shift` degrees east. The stored copy borrows, so a large
+/// `geom` moved `shift` east. The stored copy borrows, so a large
 /// polygon on the world edge is not cloned for it.
-pub(super) fn shift_lng(geom: &Geometry<f64>, shift: f64) -> std::borrow::Cow<'_, Geometry<f64>> {
+pub(super) fn shift_x(geom: &Geometry<f64>, shift: f64) -> std::borrow::Cow<'_, Geometry<f64>> {
     if shift == 0.0 {
         return std::borrow::Cow::Borrowed(geom);
     }
@@ -1684,7 +1673,7 @@ pub(super) fn shift_lng(geom: &Geometry<f64>, shift: f64) -> std::borrow::Cow<'_
     }))
 }
 
-/// `bbox` moved `shift` degrees east.
+/// `bbox` moved `shift` east.
 pub(super) fn shift_bbox(bbox: &TileBounds, shift: f64) -> TileBounds {
     TileBounds::new(
         bbox.lng_min + shift,
@@ -1759,7 +1748,7 @@ pub(super) fn copy_tile_members(
     // `tiles_spanned × vertex_count`. The recursive cascade wins big when that
     // product explodes (few huge admin polygons: high span AND high vertex
     // count, the adm4 blowup), but its per-node overhead (an intermediate clip
-    // + trig-heavy `TileCoord::bounds()` at every pyramid node) is dead weight
+    // at every pyramid node) is dead weight
     // for the common case of many features that are already small — overview
     // levels are pre-simplified, so a deep-zoom feature carries few vertices and
     // the plain per-tile clip is cheaper. Routing those through the direct loop
@@ -1786,21 +1775,10 @@ pub(super) fn copy_tile_members(
     }
 }
 
-/// Longitude degrees corresponding to the edge buffer at `zoom`, under the same
-/// convention the clip uses (`tile_width * buffer_px / 256`, applied to both
-/// axes — see [`bbox_within_buffered`]).
-///
-/// DIVERGENCE FROM TIPPECANOE: this single degree value is applied to BOTH
-/// axes, so it is exactly `buffer_px` only on the x axis. Because a Mercator
-/// tile's latitude span shrinks as `cos(lat)` while its longitude span does
-/// not, the vertical buffer is effectively `buffer_px * sec(lat)` pixels —
-/// 8 px at the equator, ~16 px at 60°, ~92 px at 85°. Tippecanoe buffers in
-/// tile pixels on both axes. The over-draw is bounded (it stays under one tile
-/// height below ~88.2° latitude, outside the Mercator domain) and it errs
-/// towards carrying more geometry across the seam rather than less, so it is
-/// documented rather than fixed here: a per-axis buffer has to be threaded
-/// through `bbox_within_buffered` and `clip_geometry_simple` too, which moves
-/// tile bytes again. See `context/ARCHITECTURE.md`.
+/// The edge buffer at `zoom` in world units, `tile width * buffer px / 256`
+/// on both axes, as tippecanoe buffers a tile.
+/// TODO(docs): drop the per-axis buffer divergence from
+/// `context/ARCHITECTURE.md`; the y buffer was `buffer px * sec(lat)`.
 ///
 /// Tile MEMBERSHIP must be computed from the buffer-expanded bbox, not the bare
 /// one: a feature lying outside a tile but inside its buffer still has to reach
@@ -1809,46 +1787,18 @@ pub(super) fn copy_tile_members(
 /// bare bbox every point lands in exactly one tile and a symbol straddling a
 /// seam renders as a half circle.
 #[inline]
-pub(super) fn buffer_deg_at_zoom(zoom: u8, opts: &ExportOptions) -> f64 {
-    // #371: `1u32 << zoom` overflowed at z32 — a debug panic, and in release a
-    // masked shift that produced a silently wrong buffer for every tile.
-    // `powi` is exact for these powers of two and total for any u8 zoom.
-    let tile_width = 360.0 / 2f64.powi(i32::from(zoom));
-    tile_width * buffer_fraction(opts)
+pub(super) fn buffer_at_zoom(zoom: u8, opts: &ExportOptions) -> f64 {
+    tile_width(zoom) * buffer_fraction(opts)
 }
 
-/// `bbox` grown by `buffer` on every side, clamped to the valid lon/lat domain
-/// so the expansion cannot manufacture a wrapped (`lng_min > lng_max`) bbox and
-/// flip [`tile_ranges_for_bbox`] onto its antimeridian branch.
-///
-/// Clamping each edge independently is NOT enough. `lng_min` floored at -180
-/// and `lng_max` capped at +180 cross over for a bbox lying wholly outside the
-/// domain — a point at lng 180.5, say, which a dataset using the 0..360
-/// convention is full of. The result reads as wrapped, and
-/// `tile_ranges_for_bbox` then hands back every tile column at the zoom:
-/// 16,385 of them at z14, per feature, for a feature that ends up in none of
-/// them. So the edges are re-ordered back after clamping.
-///
-/// The clamp keeps each copy's membership on its own side of the
-/// antimeridian. Continuity across it comes from [`wrap_shifts`] instead: a
-/// feature at lng 179.99 reaches tile x=0 through its copy at -180.01 (#342).
+/// `bbox` grown by `buffer` on every side.
 #[inline]
 pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
-    // A bbox that was ALREADY wrapped on the way in must stay wrapped; only a
-    // wrap newly manufactured by the clamp is collapsed.
-    let was_wrapped = bbox.lng_min > bbox.lng_max;
-    let mut lng_min = (bbox.lng_min - buffer).clamp(-180.0, 180.0);
-    let lng_max = (bbox.lng_max + buffer).clamp(-180.0, 180.0);
-    if !was_wrapped && lng_min > lng_max {
-        // Wholly outside the domain: collapse onto the edge it was clamped to
-        // rather than claiming the world.
-        lng_min = lng_max;
-    }
     TileBounds::new(
-        lng_min,
-        (bbox.lat_min - buffer).clamp(-90.0, 90.0),
-        lng_max,
-        (bbox.lat_max + buffer).clamp(-90.0, 90.0),
+        bbox.lng_min - buffer,
+        bbox.lat_min - buffer,
+        bbox.lng_max + buffer,
+        bbox.lat_max + buffer,
     )
 }
 
@@ -1862,7 +1812,7 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 /// makes them agree by construction rather than by matching edits.
 #[inline]
 pub(super) fn member_ranges(bbox: &TileBounds, zoom: u8, opts: &ExportOptions) -> BboxTileRanges {
-    tile_ranges_for_bbox(&expand_bbox(bbox, buffer_deg_at_zoom(zoom, opts)), zoom)
+    tile_ranges(&expand_bbox(bbox, buffer_at_zoom(zoom, opts)), zoom)
 }
 
 /// Direct-path cost budget, in `tiles_spanned × vertices` clip-vertex ops. At
@@ -1933,14 +1883,14 @@ pub(super) fn feature_tile_members_direct(
         if !inputs.wants(key..=key) {
             continue;
         }
-        let tb = tc.bounds();
-        let buffer_deg = tb.width() * buffer_fraction(opts);
-        if bbox_within_buffered(bbox, &tb, buffer_deg) {
+        let tb = tile_box(tc);
+        let buffer = tb.width() * buffer_fraction(opts);
+        if bbox_within_buffered(bbox, &tb, buffer) {
             out.push((key, TilePiece::Whole));
         } else if let Some(clipped) = clip_geometry_simple(
             geom,
             &tb,
-            buffer_deg,
+            buffer,
             assume_simple,
             opts.simple_clip_fastpath,
             diagnostics,
@@ -2040,8 +1990,8 @@ pub(super) fn split_feature_into_tiles(
         return;
     }
 
-    let tb = node.bounds();
-    let buffer_deg = tb.width() * buffer_fraction(opts);
+    let tb = tile_box(node);
+    let buffer = tb.width() * buffer_fraction(opts);
 
     if node.z == zoom {
         // Leaf tile. The prune above already proved this tile is in the
@@ -2055,7 +2005,7 @@ pub(super) fn split_feature_into_tiles(
         // feature interior to the leaf this reproduces the direct loop's
         // `geom.clone()` byte-for-byte, since every ancestor also fast-pathed
         // and `cur` is still the original geometry.
-        if bbox_within_buffered(cur_bbox, &tb, buffer_deg) {
+        if bbox_within_buffered(cur_bbox, &tb, buffer) {
             let piece = if std::ptr::eq(cur, source) {
                 TilePiece::Whole
             } else {
@@ -2065,7 +2015,7 @@ pub(super) fn split_feature_into_tiles(
         } else if let Some(clipped) = clip_geometry_simple(
             cur,
             &tb,
-            buffer_deg,
+            buffer,
             assume_simple,
             opts.simple_clip_fastpath,
             diagnostics,
@@ -2080,7 +2030,7 @@ pub(super) fn split_feature_into_tiles(
     // `node ± buffer` (not the bare node) preserves the superset chain that
     // makes the cascade equal to a direct leaf clip.
     let children = node.children().expect("non-leaf node has children");
-    if bbox_within_buffered(cur_bbox, &tb, buffer_deg) {
+    if bbox_within_buffered(cur_bbox, &tb, buffer) {
         // Feature already inside this node's buffered bounds — no clip needed;
         // descend with the same geometry (this is what makes the coarse top of
         // the pyramid essentially free).
@@ -2088,7 +2038,7 @@ pub(super) fn split_feature_into_tiles(
     } else if let Some(clipped) = clip_geometry_simple(
         cur,
         &tb,
-        buffer_deg,
+        buffer,
         assume_simple,
         opts.simple_clip_fastpath,
         diagnostics,
@@ -2278,7 +2228,7 @@ mod tests {
     /// features all failed to encode is not written for its fill alone.
     #[test]
     fn fill_features_do_not_count_as_tile_features() {
-        let tb = TileCoord::new(512, 300, 10).bounds();
+        let tb = tile_box(TileCoord::new(512, 300, 10));
         let fill = [fill_square(7, 0, 0, 100)];
         let mvt = build_mvt::<Member>(
             &test_gzip_cache(),
@@ -2300,7 +2250,7 @@ mod tests {
     /// A z10 tile of 400 small, merge-able squares with a tag each, and a
     /// fill of 80 squares between them.
     fn crowded_tile() -> (TileBounds, Vec<Member>, Vec<FillFeature>) {
-        let tb = TileCoord::new(512, 300, 10).bounds();
+        let tb = tile_box(TileCoord::new(512, 300, 10));
         let (dx, dy) = (
             (tb.lng_max - tb.lng_min) / 40.0,
             (tb.lat_max - tb.lat_min) / 40.0,
@@ -2541,7 +2491,7 @@ mod tests {
     #[test]
     fn fill_polygons_carry_their_host_features_tags() {
         let zoom = 10;
-        let tb = TileCoord::new(512, 300, zoom).bounds();
+        let tb = tile_box(TileCoord::new(512, 300, zoom));
         let mid = (tb.lng_min + tb.lng_max) / 2.0;
         let half = |lng0: f64, lng1: f64, name: &str, id: u64| Member {
             key: 0,
@@ -2731,7 +2681,7 @@ mod tests {
         let zoom = 1;
         // Buffer in degrees at z1: tile_width * buffer_px / 256
         // = 180 * 8 / 256 = 5.625°.
-        let buffer_deg = buffer_deg_at_zoom(zoom, &opts);
+        let buffer_deg = buffer_at_zoom(zoom, &opts);
         let west = tile_key(0, 0, zoom);
         let east = tile_key(1, 0, zoom);
 
@@ -2792,8 +2742,8 @@ mod tests {
             };
             for zoom in [1u8, 10, 14] {
                 for lng in [180.5, -180.5] {
-                    let bbox = TileBounds::new(lng, -17.0, lng, -17.0);
-                    let widened = expand_bbox(&bbox, buffer_deg_at_zoom(zoom, &opts));
+                    let bbox = plane::lonlat::boxed(lng, -17.0, lng, -17.0);
+                    let widened = expand_bbox(&bbox, buffer_at_zoom(zoom, &opts));
                     assert!(
                         widened.lng_min <= widened.lng_max,
                         "expand_bbox manufactured a wrapped bbox at lng {lng}, z{zoom}, \
@@ -2814,18 +2764,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A bbox that arrives ALREADY wrapped must stay wrapped — the collapse
-    /// above is only for a wrap the clamp itself manufactured.
-    #[test]
-    fn genuinely_wrapped_bbox_survives_expansion() {
-        let opts = ExportOptions::default();
-        let bbox = TileBounds::new(170.0, 0.0, -170.0, 10.0);
-        let widened = expand_bbox(&bbox, buffer_deg_at_zoom(4, &opts));
-        assert!(
-            widened.lng_min > widened.lng_max,
-            "a genuinely wrapped bbox must not be collapsed: {widened:?}"
-        );
     }
 }

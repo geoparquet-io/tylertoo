@@ -158,7 +158,7 @@ pub(super) mod cost_probe {
 
 struct FillSeed<'a> {
     geometry: Option<&'a str>,
-    crs: super::Crs,
+    plane: super::FilePlane,
     seed_zoom: u8,
     opts: &'a super::ExportOptions,
     timers: &'a super::ExportTimers,
@@ -2192,7 +2192,7 @@ fn seed_batch(
 ) -> Result<(), super::ExportError> {
     let FillSeed {
         geometry,
-        crs,
+        plane,
         seed_zoom,
         opts,
         timers,
@@ -2211,7 +2211,7 @@ fn seed_batch(
         batch,
         &schema,
         geom_idx,
-        crs,
+        plane,
         &super::ExportTimers::default(),
         diagnostics,
     )?;
@@ -2232,7 +2232,7 @@ fn seed_batch(
                 .into_iter()
                 .map(|(key, clipped)| {
                     let (x, y) = super::key_to_xy(key, seed_zoom);
-                    let tb = super::TileCoord::new(x, y, seed_zoom).bounds();
+                    let tb = super::tile_box(super::TileCoord::new(x, y, seed_zoom));
                     let proj = crate::mvt::TileProjector::new(&tb, FILL_EXTENT as u32);
                     let shapes: Vec<Shape> = match &clipped {
                         geo::Geometry::Polygon(p) => vec![project_polygon(p, &proj)],
@@ -2456,7 +2456,7 @@ pub(super) fn build_fill_map(
 ) -> Result<FillMap, super::ExportError> {
     let reader = level.reader;
     let level_idx = level.level_idx;
-    let crs = level.crs;
+    let plane = level.plane;
     let geometry = level.published.geometry.as_deref();
     let finest_zoom = level.plan.zoom;
     let opts = level.options;
@@ -2530,7 +2530,7 @@ pub(super) fn build_fill_map(
                         &batch.slice(offset, (batch.num_rows() - offset).min(rows)),
                         FillSeed {
                             geometry,
-                            crs,
+                            plane,
                             seed_zoom,
                             opts: &seed_opts,
                             timers,
@@ -3528,7 +3528,7 @@ pub(super) mod tests {
             batch,
             FillSeed {
                 geometry: Some("geometry"),
-                crs: super::super::Crs::Epsg4326,
+                plane: super::super::plane::lonlat::plane(),
                 seed_zoom: 4,
                 opts: &opts,
                 timers: &super::super::ExportTimers::default(),

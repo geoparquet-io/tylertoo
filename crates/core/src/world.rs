@@ -48,13 +48,6 @@ fn mercator_y(lat: f64) -> f64 {
     lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() / PI
 }
 
-/// Mercator y as a fraction from the world's north edge (0) to its south
-/// edge (1).
-#[inline]
-pub fn mercator_y_fraction(lat: f64) -> f64 {
-    (1.0 - mercator_y(lat)) / 2.0
-}
-
 /// A lon/lat position in world units.
 #[inline]
 pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {

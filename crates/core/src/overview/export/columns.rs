@@ -44,9 +44,10 @@ pub(super) fn encode_level_tiles(
                 .collect(),
         );
         // #745: the slice stands in for one row group of one band.
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let placed = plane::lonlat::placed(&f.geom);
+        let (gap, band) = gaps.next_row(placed.bounding_rect());
         for (key, geom) in feature_tile_members(
-            &f.geom,
+            &placed,
             zoom,
             opts,
             0,
@@ -102,19 +103,18 @@ pub(super) fn find_property_value<'a>(
     props.iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
-/// Test-support: read every feature (geometry + carried properties) of a level
-/// band into memory.
+/// Test-support: read every feature (geometry in lon/lat + carried
+/// properties) of a level band into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
     reader: &OverviewReader,
     level_idx: usize,
-    crs: Crs,
 ) -> Result<Vec<Feature>, ExportError> {
     let batch_reader = reader.read_level(level_idx, None)?;
     let mut out = Vec::new();
     for batch in batch_reader {
         let batch = batch.map_err(|e| read_error(e.into()))?;
-        decode_batch(&batch, geometry_name(reader), crs, &mut out)?;
+        decode_batch(&batch, geometry_name(reader), &mut out)?;
     }
     Ok(out)
 }
@@ -126,7 +126,6 @@ pub(super) fn read_level_features(
 pub(super) fn decode_batch(
     batch: &RecordBatch,
     geometry: Option<&str>,
-    crs: Crs,
     out: &mut Vec<Feature>,
 ) -> Result<(), ExportError> {
     let schema = batch.schema();
@@ -153,10 +152,7 @@ pub(super) fn decode_batch(
     }
 
     for row in 0..batch.num_rows() {
-        let mut geom = geoms[row].clone();
-        if matches!(crs, Crs::Epsg3857) {
-            geom = reproject_3857_to_4326(&geom);
-        }
+        let geom = geoms[row].clone();
         let mut props = Vec::with_capacity(extracted.len());
         for (name, col) in &extracted {
             if let Some(v) = &col[row] {
@@ -1624,15 +1620,6 @@ pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
         - std::f64::consts::FRAC_PI_2)
         .to_degrees();
     (lng, lat)
-}
-
-/// Reproject a geometry from EPSG:3857 (meters) to EPSG:4326 (lon/lat degrees)
-/// so the geographic tile grid math applies.
-pub(super) fn reproject_3857_to_4326(g: &Geometry<f64>) -> Geometry<f64> {
-    g.map_coords(|c| {
-        let (lng, lat) = webmerc_to_lnglat(c.x, c.y);
-        geo::coord! { x: lng, y: lat }
-    })
 }
 
 #[cfg(test)]

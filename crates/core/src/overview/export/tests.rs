@@ -3,7 +3,35 @@ use arrow_schema::{Field, Schema};
 use geo::{Geometry, LineString, Point};
 use geoarrow::{array::GeometryBuilder, datatypes::GeometryType};
 
+use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
+
+// The tests write their geometry and boxes in lon/lat: these shadow the
+// export's functions and place it on the plane first.
+
+fn feature_tile_members(
+    geom: &Geometry<f64>,
+    zoom: u8,
+    opts: &ExportOptions,
+    key_lo: u64,
+    key_hi: u64,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Vec<(u64, Geometry<f64>)> {
+    super::feature_tile_members(&placed(geom), zoom, opts, key_lo, key_hi, diagnostics)
+}
+
+fn size_bboxes(
+    bboxes: &[Option<TileBounds>],
+    zoom: u8,
+    opts: &ExportOptions,
+    counts: bool,
+) -> (Option<TileBounds>, HashMap<u64, usize>) {
+    let bboxes: Vec<_> = bboxes
+        .iter()
+        .map(|b| b.map(|b| boxed(b.lng_min, b.lat_min, b.lng_max, b.lat_max)))
+        .collect();
+    super::size_bboxes(&bboxes, zoom, opts, counts)
+}
 
 #[test]
 fn tile_memory_message_reports_its_estimate_and_remedies() {
@@ -276,6 +304,13 @@ fn equivalence_fixture(path: &Path) {
 /// grows by the 16,201 zero bytes of prefix padding (1651 -> 17852). That
 /// padding is the one slack go-pmtiles' `verify` accepts (verify.go
 /// L84-89) — `pmtiles verify` passes on the new archive.
+///
+/// REPIN (#870, world grid): the clip runs on the Web Mercator plane, so a
+/// segment's cut lies on the straight line a map draws between its ends, not
+/// on the lon/lat one. 10 of the 13 features are unchanged; three lines at
+/// z4 move their cut at the buffer's edge by one unit in y (4/6/7: 2240 ->
+/// 2239, 4/5/7: 2333 -> 2332, 4/4/7: 2385 -> 2384). No vertex of the data
+/// moved, and the tile set and byte count are the same.
 #[test]
 fn export_archive_matches_pre_refactor_reference() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -307,7 +342,7 @@ fn export_archive_matches_pre_refactor_reference() {
         // RE-BLESSED: gzip moved from zlib-rs to libdeflate (level 6).
         // The compressed bytes changed; the tiles under them did not
         // (the same tree with zlib-rs still hashes caf04e1922c86b7b).
-        "6184eb9615bf50b8",
+        "68fc7046bc753197",
         "archive bytes diverged from the pre-refactor reference"
     );
 
@@ -1579,7 +1614,7 @@ fn multi_wave_levels_overlap_their_waves() {
     let input = tempfile::NamedTempFile::new().unwrap();
     let pts = |n: usize, l: i64| -> (Vec<i64>, Vec<Geometry<f64>>) {
         let g = (0..n)
-            .map(|k| Geometry::Point(Point::new(-150.3 + k as f64 * 70.0, -40.3)))
+            .map(|k| Geometry::Point(Point::new(-150.3 + k as f64 * 70.0, -40.5)))
             .collect();
         ((0..n as i64).map(|k| l * 10 + k).collect(), g)
     };
@@ -2956,7 +2991,7 @@ fn parallel_encode_threshold_counts_vertices() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: geom.into(),
+        geom: placed(&geom).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
         gap: GAP_NONE,
@@ -2994,7 +3029,7 @@ fn parallel_encode_threshold_counts_vertices() {
 /// feature order, same counts of empty and collapsed members.
 #[test]
 fn build_mvt_parallel_geometry_encode_matches_serial() {
-    let tb = TileCoord::new(0, 0, 1).bounds();
+    let tb = tile_box(TileCoord::new(0, 0, 1));
     let opts = ExportOptions::default();
     let n = PARALLEL_ENCODE_MIN_COORDS;
     let members: Vec<Member> = (0..n)
@@ -3027,7 +3062,7 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
                 key: 0,
                 seq: i as u64,
                 rank: point_rank(i as u64),
-                geom: geom.into(),
+                geom: placed(&geom).into(),
                 props: SharedProps::new(props),
                 id: None,
                 gap: GAP_NONE,
@@ -3370,7 +3405,7 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
                 profile,
                 ..test_band(source)
             },
-            Crs::Epsg4326,
+            plane(),
             &ExportOptions::default(),
             &ExportTimers::default(),
             None,
@@ -3484,7 +3519,7 @@ fn floors_of_file(
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let (scans, floors) = scan_with_floors(
         &reader,
-        Crs::Epsg4326,
+        plane(),
         (&cols.published, cols.feature_id.as_ref()),
         (&opts, &zooms),
         budget,
@@ -3705,7 +3740,13 @@ fn a_range_clip_gives_each_tile_the_piece_of_its_own_clip() {
             let ends = vec![keys[0], keys[keys.len() - 1]];
             let alternate: Vec<u64> = keys.iter().step_by(2).copied().collect();
             for wanted in [&keys, &alternate, &ends] {
-                let shared = members_by_key(feature_tile_members_of(&geom, z, &opts, wanted, &d));
+                let shared = members_by_key(feature_tile_members_of(
+                    &placed(&geom),
+                    z,
+                    &opts,
+                    wanted,
+                    &d,
+                ));
                 let mut own = HashMap::new();
                 for &k in wanted {
                     own.extend(feature_tile_members(&geom, z, &opts, k, k, &d));
@@ -3792,7 +3833,7 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
                 -170.0 + f64::from(i % 1000) * 0.03,
                 -60.0 + f64::from(i / 1000) * 0.03,
             );
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
     p.batch(1, &sparse, 0..=0, &zooms, &opts);
@@ -3820,9 +3861,10 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     );
     let timers = ExportTimers::default();
     let opts = ExportOptions::default();
+    let plane = FilePlane::new(crs, 14, &opts);
     let covering = scan_all_levels_from(
         (&reader, test_band(reader.source())),
-        crs,
+        plane,
         &opts,
         &timers,
         &source,
@@ -3833,7 +3875,7 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     .unwrap();
     let geometry = scan_all_levels_from(
         (&reader, test_band(reader.source())),
-        crs,
+        plane,
         &opts,
         &timers,
         &ScanBboxSource::Geometry,
@@ -3847,7 +3889,7 @@ fn scans_by_source(path: &Path, crs: Crs) -> (Option<Vec<LevelScan>>, Vec<LevelS
     let mut predict = valve_predict::Scan::new(reader.num_levels());
     let predicted = scan_all_levels_from(
         (&reader, test_band(reader.source())),
-        crs,
+        plane,
         &opts,
         &timers,
         &source,
@@ -3931,7 +3973,7 @@ fn empty_geometry_covering_row_falls_back_to_the_geometry() {
     let scans = scan_all_levels(
         &reader,
         test_band(reader.source()),
-        Crs::Epsg4326,
+        plane(),
         &ExportOptions::default(),
         &ExportTimers::default(),
         None,
@@ -3991,12 +4033,11 @@ fn covering_row_must_be_finite_and_ordered() {
         let schema = Schema::new(vec![Field::new("bbox", strukt.data_type().clone(), true)]);
         RecordBatch::try_new(Arc::new(schema), vec![strukt]).unwrap()
     };
-    let read = |row: [f64; 4]| {
-        covering_batch_bboxes(&batch_of(row), "bbox", &names, Crs::Epsg4326).unwrap()
-    };
+    let read =
+        |row: [f64; 4]| covering_batch_bboxes(&batch_of(row), "bbox", &names, plane()).unwrap();
     assert_eq!(
         read([1.0, 2.0, 3.0, 4.0]),
-        Some(vec![Some(TileBounds::new(1.0, 2.0, 3.0, 4.0))])
+        Some(vec![Some(boxed(1.0, 2.0, 3.0, 4.0))])
     );
     let inf = f64::INFINITY;
     for row in [
@@ -4085,7 +4126,7 @@ pub(super) fn members_by_key(v: Vec<(u64, Geometry<f64>)>) -> HashMap<u64, Geome
 /// tile-output equivalence.
 pub(super) fn tile_mvt(key: u64, geom: &Geometry<f64>, zoom: u8, opts: &ExportOptions) -> Vec<u8> {
     let (x, y) = key_to_xy(key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
+    let tb = tile_box(TileCoord::new(x, y, zoom));
     let m = Member {
         key,
         seq: 0,
@@ -4201,10 +4242,14 @@ fn rect_polygon(lng_min: f64, lat_min: f64, lng_max: f64, lat_max: f64) -> Geome
     ))
 }
 
-/// The lon/lat bbox of a member geometry.
-fn member_bbox(g: &Geometry<f64>) -> TileBounds {
+fn raw_bbox(g: &Geometry<f64>) -> TileBounds {
     let r = g.bounding_rect().expect("member has a bbox");
     TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y)
+}
+
+/// The lon/lat bbox of a geometry of the plane.
+fn member_bbox(g: &Geometry<f64>) -> TileBounds {
+    lnglat_box(&raw_bbox(g))
 }
 
 /// #342 reproducer: a cell stored as `x: 178 … 181` overhangs +180. The
@@ -4239,7 +4284,7 @@ fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     // The west piece is the 180°–181° sliver moved to -180°…-179°.
     let w = member_bbox(west);
     assert!(
-        (w.lng_max - -179.0).abs() < 1e-9,
+        (w.lng_max - -179.0).abs() < 1e-7,
         "wrapped piece must end at -179°: {w:?}"
     );
     assert!(
@@ -4249,7 +4294,7 @@ fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     // The east piece keeps its in-range extent.
     let e = member_bbox(east);
     assert!(
-        (e.lng_min - 178.0).abs() < 1e-9,
+        (e.lng_min - 178.0).abs() < 1e-7,
         "east piece starts at 178°: {e:?}"
     );
     // The buffer also reaches the row below; every member sits in one of
@@ -4283,7 +4328,8 @@ fn out_of_domain_point_is_drawn_at_its_wrapped_longitude() {
                  emitted {members:?}"
             );
         };
-        assert!((p.x() - -160.0).abs() < 1e-9, "z{zoom}: drawn at {p:?}");
+        let (lng, _) = crate::world::to_lnglat(p.0);
+        assert!((lng - -160.0).abs() < 1e-7, "z{zoom}: drawn at {p:?}");
         assert_eq!(members.len(), 1, "z{zoom}: one tile only: {members:?}");
     }
 }
@@ -4295,13 +4341,13 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
     let opts = ExportOptions::default();
     let zoom = 4;
     let square = |x: f64, y: f64| {
-        Geometry::Polygon(
+        placed(&Geometry::Polygon(
             geo::Rect::new(
                 geo::coord! { x: x, y: y },
                 geo::coord! { x: x + 1e-6, y: y + 1e-6 },
             )
             .to_polygon(),
-        )
+        ))
     };
     // On the x=7 | x=8 border: inside both tiles' buffers.
     let source = Arc::new(square(1e-7, 10.0));
@@ -4309,7 +4355,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
         MemberSource::Shared(&source),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4332,7 +4378,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
         MemberSource::Owned((*source).clone()),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4350,7 +4396,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
         MemberSource::Owned(inside),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4364,12 +4410,12 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
     let line: geo::LineString<f64> = (0..=DIRECT_CLIP_BUDGET)
         .map(|i| geo::coord! { x: 11.0 + i as f64 * 1e-6, y: 10.0 })
         .collect();
-    let source = Arc::new(Geometry::LineString(line));
+    let source = Arc::new(placed(&Geometry::LineString(line)));
     let members = shared_tile_members(
         MemberSource::Shared(&source),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4381,13 +4427,13 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
 
     // On the world edge, the stored copy's tile shares it; the shifted
     // copy in the far tile's buffer is its own.
-    let lng = 180.0 - 0.5 * buffer_deg_at_zoom(zoom, &opts);
+    let lng = 180.0 - 0.5 * buffer_deg(zoom, &opts);
     let source = Arc::new(square(lng, 10.0));
     let members = shared_tile_members(
         MemberSource::Shared(&source),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4396,12 +4442,12 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
     assert!(!shared(&members, tile_key(0, y, zoom), &source));
 
     // A point has no coordinates to share: each tile holds it inline.
-    let source = Arc::new(Geometry::Point(geo::Point::new(1e-6, 10.0)));
+    let source = Arc::new(placed(&Geometry::Point(geo::Point::new(1e-6, 10.0))));
     let members = shared_tile_members(
         MemberSource::Shared(&source),
         None,
         zoom,
-        &opts,
+        (plane().grid, &opts),
         (0, u64::MAX),
         &crate::diagnostics::Diagnostics::default(),
     );
@@ -4419,7 +4465,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
 fn tile_buffer_continues_across_the_antimeridian() {
     let opts = ExportOptions::default();
     let zoom = 4;
-    let buffer = buffer_deg_at_zoom(zoom, &opts);
+    let buffer = buffer_deg(zoom, &opts);
     let lng = 180.0 - 0.5 * buffer;
     let members = members_by_key(feature_tile_members(
         &Geometry::Point(geo::Point::new(lng, 10.0)),
@@ -4436,7 +4482,7 @@ fn tile_buffer_continues_across_the_antimeridian() {
         panic!("the point is in tile x=0's buffer; emitted {members:?}");
     };
     assert!(
-        (p.x() - (lng - 360.0)).abs() < 1e-9,
+        (crate::world::to_lnglat(p.0).0 - (lng - 360.0)).abs() < 1e-7,
         "the far-side copy is shifted by 360°: {p:?}"
     );
 
@@ -4528,7 +4574,7 @@ fn scan_plans_wrapped_copies_and_counts_shared_tiles_once() {
     ];
     for zoom in [0u8, 2, 5, 9] {
         for g in &geoms {
-            let bbox = member_bbox(g);
+            let bbox = raw_bbox(g);
             let (_, counts) = size_bboxes(&[Some(bbox)], zoom, &opts, true);
             assert!(
                 counts.values().all(|&c| c == 1),
@@ -4558,7 +4604,18 @@ fn scan_plans_wrapped_copies_and_counts_shared_tiles_once() {
 #[test]
 fn scan_bounds_wrap_into_the_lng_domain() {
     let opts = ExportOptions::default();
-    let bounds = |b: TileBounds| size_bboxes(&[Some(b)], 4, &opts, true).0.expect("bounds");
+    let bounds = |b: TileBounds| {
+        let b = size_bboxes(&[Some(b)], 4, &opts, true).0.expect("bounds");
+        // The snap moves a position by up to half a cell, 4e-8 degrees.
+        let near = |v: f64| (v * 1e6).round() / 1e6;
+        let b = lnglat_box(&b);
+        TileBounds::new(
+            near(b.lng_min),
+            near(b.lat_min),
+            near(b.lng_max),
+            near(b.lat_max),
+        )
+    };
 
     let b = bounds(TileBounds::new(178.0, -1.0, 181.0, 1.0));
     assert_eq!((b.lng_min, b.lng_max), (-180.0, 180.0), "{b:?}");
@@ -4982,12 +5039,12 @@ fn zoom_for_level_sorts_out_the_non_finite_gsds() {
 /// (hence a wildly wrong buffer) from z32 up. Exact at the ceiling, and
 /// finite and shrinking all the way past it.
 #[test]
-fn buffer_deg_is_exact_at_max_zoom_and_never_overflows() {
+fn buffer_is_exact_at_max_zoom_and_never_overflows() {
     let opts = ExportOptions::default();
-    let at = |z: u8| buffer_deg_at_zoom(z, &opts);
+    let at = |z: u8| buffer_at_zoom(z, &opts);
     let frac = buffer_fraction(&opts);
-    assert_eq!(at(0), 360.0 * frac);
-    assert_eq!(at(MAX_ZOOM), 360.0 / 1_073_741_824.0 * frac);
+    assert_eq!(at(0), WORLD * frac);
+    assert_eq!(at(MAX_ZOOM), WORLD / 1_073_741_824.0 * frac);
     // Defensive: reachable from PMTiles-reading paths that bypass the
     // level plan, so it must stay finite and monotone past the ceiling.
     let mut prev = at(MAX_ZOOM);
@@ -5044,8 +5101,8 @@ fn partitioning_prefix_semantics_via_reader() {
     w.finish().unwrap();
 
     let reader = OverviewReader::open(tmp.path()).unwrap();
-    let l0 = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
-    let l1 = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
+    let l0 = read_level_features(&reader, 0).unwrap();
+    let l1 = read_level_features(&reader, 1).unwrap();
     // Level 0 band = {feature 0}. Level 1 = prefix {0,1}.
     assert_eq!(l0.len(), 1);
     assert_eq!(l1.len(), 2);
@@ -5137,7 +5194,7 @@ fn fanout_scan_matches_per_level_prefix_scan_partitioning() {
     let scans = scan_all_levels(
         &reader,
         test_band(reader.source()),
-        Crs::Epsg4326,
+        plane(),
         &opts,
         &ExportTimers::default(),
         None,
@@ -5154,7 +5211,7 @@ fn fanout_scan_matches_per_level_prefix_scan_partitioning() {
 
     for (level_idx, scan) in scans.iter().enumerate() {
         let zoom = zoom_for_level(&meta, level_idx).unwrap();
-        let oracle = scan_level(&reader, level_idx, Crs::Epsg4326, zoom, &opts).unwrap();
+        let oracle = scan_level(&reader, level_idx, plane(), zoom, &opts).unwrap();
         assert_eq!(
             *scan, oracle,
             "fan-out scan differs from per-level prefix scan at level {level_idx}"
@@ -5453,7 +5510,7 @@ fn member_codec_survives_truncation_and_byte_flips() {
         key: 9,
         seq: 3,
         rank: point_rank(3),
-        geom: Geometry::Point(Point::new(1.5, -2.5)).into(),
+        geom: placed(&Geometry::Point(Point::new(1.5, -2.5))).into(),
         props: SharedProps::new(vec![
             ("empty".into(), PropertyValue::String(String::new())),
             ("s".into(), PropertyValue::String("héllo".into())),
@@ -5761,7 +5818,7 @@ fn temporal_properties_reach_a_decoded_tile() {
     writer.finish().unwrap();
 
     let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     assert_eq!(tiles.len(), 1);
 
@@ -6002,7 +6059,7 @@ fn overture_shaped_nested_columns_export_as_json_strings() {
 
     // The tile values themselves: one JSON string per non-null row.
     let reader = OverviewReader::open(tin.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     let tiles = encode_level_tiles(&feats, 2, &ExportOptions::default()).unwrap();
     let strings: Vec<String> = tiles
         .iter()
@@ -6454,7 +6511,7 @@ fn export_feature_counts_and_level_absent_from_props() {
     );
 
     let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 0, Crs::Epsg4326).unwrap();
+    let feats = read_level_features(&reader, 0).unwrap();
     assert_eq!(feats.len(), 2);
 
     // Level 0 -> zoom 2. Two far-apart points => two distinct tiles.
@@ -6499,7 +6556,7 @@ fn clipped_features_within_tile_plus_buffer() {
         &[(vec![0], vec![line.clone()]), (vec![0], vec![line.clone()])],
     );
     let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
+    let feats = read_level_features(&reader, 1).unwrap();
 
     let opts = ExportOptions::default();
     // Level 1 -> zoom 4.
@@ -6555,7 +6612,7 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
         key: tile_key(tiles[0].x, tiles[0].y, 4),
         seq: 0,
         rank: point_rank(0),
-        geom: poly.clone().into(),
+        geom: placed(&poly).into(),
         props: SharedProps::new(vec![]),
         id: None,
         gap: GAP_NONE,
@@ -6564,7 +6621,7 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
     let expected = build_mvt(
         &test_gzip_cache(),
         &[&member],
-        &tc.bounds(),
+        &tile_box(tc),
         &opts,
         &[],
         &crate::diagnostics::Diagnostics::default(),
@@ -6878,7 +6935,7 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom).into(),
             props: SharedProps::new(if i < 2 {
                 vec![]
             } else {
@@ -6898,7 +6955,7 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
     let mvt = encode_tile(
         &test_gzip_cache(),
         &members,
-        &TileCoord::new(512, 511, 10).bounds(),
+        &tile_box(TileCoord::new(512, 511, 10)),
         &opts,
         &[],
         &mut FillTally::default(),
@@ -6999,7 +7056,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: None,
             gap: if i == 0 { GAP_NONE } else { i as u64 },
@@ -7021,7 +7078,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
         encode_tile_layers(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(&opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
@@ -7063,7 +7120,7 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: None,
             gap: if i == 0 { GAP_NONE } else { i as u64 },
@@ -7081,7 +7138,7 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
         encode_tile_layers(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
@@ -7128,7 +7185,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
             let (cell, partner) = (i / 2, i % 2);
             let x = 10.2 + f64::from(cell % 112) * 0.0012 + f64::from(partner) * 1e-5;
             let y = 10.0 + f64::from(cell / 112) * 0.001;
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
     // West, in (539, 483): 2,000 points that fit on their own.
@@ -7138,7 +7195,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
                 9.6 + f64::from(i % 50) * 0.004,
                 10.0 + f64::from(i / 50) * 0.002,
             );
-            Some(TileBounds::new(x, y, x, y))
+            Some(boxed(x, y, x, y))
         })
         .collect();
     let dense = valve_predict::dense_points(70_000);
@@ -7147,7 +7204,8 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
             .enumerate()
             .map(|(i, r)| Member {
                 band,
-                ..point_member(r.unwrap().lng_min, r.unwrap().lat_min, i as u64)
+                geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)).into(),
+                ..point_member(0.0, 0.0, i as u64)
             })
             .collect()
     };
@@ -7157,7 +7215,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
             encode_tile_layers(
                 &test_gzip_cache(),
                 members,
-                &TileCoord::new(x, y, z).bounds(),
+                &tile_box(TileCoord::new(x, y, z)),
                 &TileEncoding::single(opts)
                     .with_floors(floors)
                     .for_tile(z, x, y),
@@ -7253,7 +7311,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     let plain = drop_members_to_fit(
         &test_gzip_cache(),
         &on_pairs,
-        &TileCoord::new(541, 483, 10).bounds(),
+        &tile_box(TileCoord::new(541, 483, 10)),
         &TileEncoding::single(&opts),
         &[],
         &mut FillTally::default(),
@@ -7633,7 +7691,7 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             key: tile_key(512, 511, 10),
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: f.geom.into(),
+            geom: placed(&f.geom).into(),
             props: SharedProps::new(vec![]),
             id: Some(i as u64),
             gap: if i % 2 == 0 { GAP_NONE } else { 1 },
@@ -7653,7 +7711,7 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(512, 511, 10).bounds(),
+            &tile_box(TileCoord::new(512, 511, 10)),
             &opts,
             &[fill_square(78, 0, 0, 100)],
             &mut fill,
@@ -8206,7 +8264,7 @@ fn encode_members_for_test(
     let mut members = Vec::new();
     let mut gaps = RowGapCursor::new(vec![(0, feats.len() as u64)]);
     for (i, f) in feats.iter().enumerate() {
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let (gap, band) = gaps.next_row(placed(&f.geom).bounding_rect());
         let props: SharedProps = SharedProps::new(
             f.props
                 .iter()
@@ -8265,7 +8323,7 @@ fn oversized_valve_fires_with_tiny_limit() {
         &[(ids.clone(), geoms.clone()), (ids.clone(), geoms.clone())],
     );
     let reader = OverviewReader::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1, Crs::Epsg4326).unwrap();
+    let feats = read_level_features(&reader, 1).unwrap();
 
     // No limit (both caps off explicitly, since both are on by default):
     // no oversized tiles.
@@ -8440,7 +8498,10 @@ fn max_zoom_simplify_keeps_holes_under_the_tolerance() {
         (1e-3, 5e-4 + 2e-6),
         (1e-3, 5e-4),
     ]);
-    let poly = geo::Polygon::new(LineString::from(ring), vec![hole.clone()]);
+    let poly = geo::Polygon::new(LineString::from(ring), vec![hole]);
+    let Geometry::Polygon(poly) = placed(&Geometry::Polygon(poly)) else {
+        unreachable!()
+    };
     let explicit = ExportOptions {
         max_zoom_simplify_factor: Some(0.25),
         ..Default::default()
@@ -8451,7 +8512,7 @@ fn max_zoom_simplify_keeps_holes_under_the_tolerance() {
             out.exterior().0.len() < poly.exterior().0.len(),
             "the exterior simplifies"
         );
-        assert_eq!(out.interiors(), std::slice::from_ref(&hole));
+        assert_eq!(out.interiors(), poly.interiors());
     };
     let single = Geometry::Polygon(poly.clone());
     let out = finest_zoom_geometry(&single, Some((14, None)), &explicit, &diagnostics);
@@ -8482,10 +8543,10 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         .map(|k| (f64::from(k) * 1e-5, if k % 2 == 0 { 1e-6 } else { -1e-6 }))
         .collect();
     let short = LineString::from(vec![(0.01, 0.01), (0.01 + 3e-6, 0.01)]);
-    let lines = Geometry::MultiLineString(MultiLineString::new(vec![
+    let lines = placed(&Geometry::MultiLineString(MultiLineString::new(vec![
         LineString::from(zig.clone()),
         short.clone(),
-    ]));
+    ])));
     let mut ring = zig;
     ring.extend([(2e-3, 1e-3), (0.0, 1e-3), (0.0, 1e-6)]);
     let tiny = geo::Polygon::new(
@@ -8497,10 +8558,10 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         ]),
         vec![],
     );
-    let polys = Geometry::MultiPolygon(MultiPolygon::new(vec![
+    let polys = placed(&Geometry::MultiPolygon(MultiPolygon::new(vec![
         geo::Polygon::new(LineString::from(ring), vec![]),
         tiny.clone(),
-    ]));
+    ])));
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let out = finest_zoom_geometry(
         &lines,
@@ -8516,7 +8577,7 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         "the zigzag simplifies"
     );
     assert_eq!(m.0.len(), 2);
-    assert_eq!(m.0[1], short);
+    assert_eq!(Geometry::from(m.0[1].clone()), placed(&short.into()));
     let explicit = ExportOptions {
         max_zoom_simplify_factor: Some(0.25),
         ..Default::default()
@@ -8530,7 +8591,7 @@ fn max_zoom_simplify_keeps_parts_under_the_tolerance() {
         "the zigzag simplifies"
     );
     assert_eq!(m.0.len(), 2);
-    assert_eq!(m.0[1], tiny);
+    assert_eq!(Geometry::from(m.0[1].clone()), placed(&tiny.into()));
 }
 
 /// Unset, `max_zoom_simplify_factor` simplifies lines at the finest zoom
@@ -8544,10 +8605,13 @@ fn max_zoom_simplify_defaults_to_lines_only() {
     let zig: Vec<(f64, f64)> = (0..200)
         .map(|k| (f64::from(k) * 1e-5, if k % 2 == 0 { 1e-6 } else { -1e-6 }))
         .collect();
-    let line = Geometry::LineString(LineString::from(zig.clone()));
+    let line = placed(&Geometry::LineString(LineString::from(zig.clone())));
     let mut ring = zig;
     ring.extend([(2e-3, 1e-3), (0.0, 1e-3), (0.0, 1e-6)]);
-    let poly = Geometry::Polygon(geo::Polygon::new(LineString::from(ring), vec![]));
+    let poly = placed(&Geometry::Polygon(geo::Polygon::new(
+        LineString::from(ring),
+        vec![],
+    )));
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let kept = |g: &Geometry<f64>, opts: &ExportOptions| {
         let out = finest_zoom_geometry(g, Some((14, None)), opts, &diagnostics);
@@ -8690,7 +8754,7 @@ pub(super) fn point_member(x: f64, y: f64, seq: u64) -> Member {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(x, y)).into(),
+        geom: placed(&Geometry::Point(Point::new(x, y))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
         gap: GAP_NONE,
@@ -8903,7 +8967,7 @@ fn joined_layer_encoder_groups_members_once() {
     ];
     let cache = test_gzip_cache();
     let opts = ExportOptions::default();
-    let bounds = TileCoord::new(0, 0, 0).bounds();
+    let bounds = tile_box(TileCoord::new(0, 0, 0));
     let diagnostics = crate::diagnostics::Diagnostics::silent();
     JOINT_BAND_READS.with(|n| n.set(0));
     let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &[], &diagnostics);
@@ -9028,7 +9092,7 @@ fn member_spill_codec_roundtrip_is_exact() {
             key: tile_key(7, 11, 5) + i as u64,
             seq: u64::MAX - i as u64,
             rank: point_rank(u64::MAX - i as u64),
-            geom: g.into(),
+            geom: placed(&g).into(),
             props: SharedProps::new(props.clone()),
             id,
             // #745: both the "no predecessor" sentinel and real values.
@@ -9066,7 +9130,7 @@ fn member_spill_rejects_invalid_utf8() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: Geometry::Point(Point::new(0.0, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))).into(),
         props: SharedProps::new(vec![(
             "text".into(),
             PropertyValue::String("utf8-marker".into()),
@@ -9241,7 +9305,7 @@ fn fill_store(path: &Path, profile: MemoryProfile) -> MemberStore {
     let scans = scan_all_levels(
         &reader,
         test_band(reader.source()),
-        Crs::Epsg4326,
+        plane(),
         &opts,
         &ExportTimers::default(),
         None,
@@ -9266,7 +9330,7 @@ fn fill_store(path: &Path, profile: MemoryProfile) -> MemberStore {
                 profile,
                 ..test_band(reader.source())
             },
-            crs: Crs::Epsg4326,
+            plane: plane(),
             plans: &plans,
             opts: &opts,
             published: &PublishedNames::from_reader(&reader),
@@ -9404,7 +9468,7 @@ fn member_store_ram_wave_reuses_its_allocation() {
                         key: 0,
                         seq,
                         rank: point_rank(seq),
-                        geom: Geometry::Point(Point::new(seq as f64, -1.0)).into(),
+                        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
                         props: SharedProps::new(vec![]),
                         id: None,
                         gap: GAP_NONE,
@@ -9442,7 +9506,7 @@ fn member_store_spill_segments_roundtrip() {
         key,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, -1.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, -1.0))).into(),
         props: SharedProps::new(vec![("id".into(), PropertyValue::Int(seq as i64))]),
         id: None,
         gap: GAP_NONE,
@@ -9481,7 +9545,11 @@ fn member_bytes_estimate_charges_handles_and_payloads() {
         key: 0,
         seq: 0,
         rank: point_rank(0),
-        geom: Geometry::LineString(LineString::from(vec![(0.0, 0.0), (1.0, 1.0)])).into(),
+        geom: placed(&Geometry::LineString(LineString::from(vec![
+            (0.0, 0.0),
+            (1.0, 1.0),
+        ])))
+        .into(),
         props: SharedProps::new(props),
         id: None,
         gap: GAP_NONE,
@@ -9517,7 +9585,7 @@ fn member_store_spill_reload_shares_schema_tables() {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
         props: SharedProps::new(props),
         id: None,
         gap: GAP_NONE,
@@ -9591,7 +9659,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         key: 0,
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
         gap: GAP_NONE,
@@ -9642,7 +9710,7 @@ fn member_store_parallel_segments_roundtrip_in_order() {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
                     props: SharedProps::new(vec![(name, PropertyValue::UInt(seq))]),
                     id: None,
                     gap: GAP_NONE,
@@ -11834,7 +11902,7 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                     key: 0,
                     seq,
                     rank: point_rank(seq),
-                    geom: Geometry::Point(Point::new(seq as f64, 0.0)).into(),
+                    geom: placed(&Geometry::Point(Point::new(seq as f64, 0.0))).into(),
                     props: SharedProps::new(Vec::new()),
                     id: None,
                     gap: GAP_NONE,
@@ -11857,17 +11925,17 @@ fn a_flush_writes_whole_segments_on_any_pool() {
 /// With no `--feature-id`, even later parallel chunks omit feature ids.
 #[test]
 fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
-    let tb = TileCoord::new(0, 0, 1).bounds();
+    let tb = tile_box(TileCoord::new(0, 0, 1));
     let n = 4096 + 3;
     let members: Vec<Member> = (0..n)
         .map(|i| Member {
             key: 0,
             seq: i as u64,
             rank: point_rank(i as u64),
-            geom: Geometry::Point(Point::new(
+            geom: placed(&Geometry::Point(Point::new(
                 -170.0 + (i % 300) as f64 * 0.5,
                 10.0 + (i / 300) as f64 * 0.5,
-            ))
+            )))
             .into(),
             props: SharedProps::new(Vec::new()),
             id: None,

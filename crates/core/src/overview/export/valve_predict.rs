@@ -16,7 +16,7 @@
 //! holding most of them from there on and, under `merge`, from its 1,024th
 //! member on, a half-octave histogram of each line or polygon member's gap
 //! to the tile's previous member in its band (the merge valve's gap measure,
-//! [`super::coalesce_valve::gap_to_world_box`]). A tile below that holds only its
+//! [`super::coalesce_valve::gap_to_box`]). A tile below that holds only its
 //! count, as the scan's tile counts do; the rest is checked against the scan's memory budget
 //! after every batch, and dropped with a warning when it is over
 //! (`--valve-scope tile` from there on).
@@ -62,10 +62,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 
-use geo::Rect;
 use rayon::prelude::*;
 
-use super::coalesce_valve::{gap_to_world_box, world_box, world_xy, GAP_NONE};
+use super::coalesce_valve::{box_centre, gap_to_box, GAP_NONE};
 use super::{
     for_each_member_key, key_to_xy, member_tiles_bound, ExportOptions, SizeValve, ValveScope,
 };
@@ -224,12 +223,9 @@ pub(crate) struct Scan {
     pub(crate) spent: std::time::Duration,
 }
 
-/// A row as [`Scan::flush`] sizes it: its bbox, its corners ([`world_box`])
-/// and centre in world units, whether it is a point, and its band row.
-/// PERF: projected once a row, not once a row and level (France points:
-/// four Web Mercator projections per membership were most of the scan's
-/// predictor time).
-type SizedRow = (TileBounds, [f64; 4], (f64, f64), bool, u64);
+/// A row as [`Scan::flush`] sizes it: its bbox, whether it is a point, and
+/// its place in its band.
+type SizedRow = (TileBounds, bool, u64);
 
 /// Rows one [`Scan::flush`] sizes: what one pass over the levels holds.
 /// PERF: large, so each flush's fork-join over a level's maps has work
@@ -622,9 +618,9 @@ impl Scan {
         let t = std::time::Instant::now();
         let band = u16::try_from(self.band.expect("a band is open")).unwrap_or(u16::MAX);
         let first = self.band_rows;
-        // Each row's bbox, its centre, and whether it is a point (a point's
-        // gap never counts: points never merge). Computed once for every
-        // level. Under drop only a point tile has a need, and no gap counts.
+        // Each row's bbox, and whether it is a point (a point's gap never
+        // counts: points never merge). Under drop only a point tile has a
+        // need, and no gap counts.
         let drop = opts.size_valve == SizeValve::Drop;
         let rows: Vec<SizedRow> = self
             .pending
@@ -634,10 +630,8 @@ impl Scan {
             .filter_map(|(i, r)| {
                 let row = first + i as u64;
                 let b = (*r)?;
-                let rect = Rect::new((b.lng_min, b.lat_min), (b.lng_max, b.lat_max));
-                let c = rect.center();
                 let point = b.lng_min == b.lng_max && b.lat_min == b.lat_max;
-                Some((b, world_box(&rect), world_xy(c.x, c.y), point, row))
+                Some((b, point, row))
             })
             .collect();
         // Per level, a window of rows at a time: per run of rows, each map's
@@ -669,7 +663,7 @@ impl Scan {
                         .enumerate()
                         .map(|(c, run)| {
                             let mut out: Fanned = std::array::from_fn(|_| Vec::new());
-                            for (i, (b, _, _, point, _)) in run.iter().enumerate() {
+                            for (i, (b, point, _)) in run.iter().enumerate() {
                                 let i = (start + c * FAN_ROWS + i) as u32;
                                 for_each_member_key(b, zoom, opts, |key| {
                                     let runs = &mut out[part(key)];
@@ -712,7 +706,7 @@ impl Scan {
                             });
                             for (n, i) in (before + 1 + u64::from(skip)..).zip(first + skip..=last)
                             {
-                                let (_, corners, centre, point, row) = &rows[i as usize];
+                                let (b, point, row) = &rows[i as usize];
                                 if t.run.0 != band || t.run.1 == 0 {
                                     if t.run.1 > t.best.1 {
                                         t.best = t.run;
@@ -728,12 +722,10 @@ impl Scan {
                                     continue;
                                 }
                                 let gap = match t.prev {
-                                    Some((b, p)) if b == band && !*point => {
-                                        gap_to_world_box(p, corners)
-                                    }
+                                    Some((prev, p)) if prev == band && !*point => gap_to_box(p, b),
                                     _ => GAP_NONE,
                                 };
-                                t.prev = Some((band, *centre));
+                                t.prev = Some((band, box_centre(b)));
                                 if n >= HIST_MIN_MEMBERS && gap != GAP_NONE {
                                     let hist = t.hist.get_or_insert_with(|| {
                                         charge(HIST_BYTES);
@@ -972,6 +964,7 @@ pub(crate) fn predict_drop_need(count: u64, bytes: MemberBytes, caps: Caps) -> O
 /// Points 1e-6..9.7e-5 degrees apart along rows 0.1 degrees wide, from
 /// lon/lat 10: inside z10 tile (540, 483).
 pub(crate) fn dense_points(n: u32) -> Vec<Option<TileBounds>> {
+    use super::plane::lonlat::boxed;
     let (mut x, mut y) = (0.0, 0.0);
     (0..n)
         .map(|i| {
@@ -979,13 +972,14 @@ pub(crate) fn dense_points(n: u32) -> Vec<Option<TileBounds>> {
             if x > 0.1 {
                 (x, y) = (0.0, y + 1e-4);
             }
-            Some(TileBounds::new(10.0 + x, 10.0 + y, 10.0 + x, 10.0 + y))
+            Some(boxed(10.0 + x, 10.0 + y, 10.0 + x, 10.0 + y))
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::plane::lonlat::boxed;
     use super::*;
 
     #[test]
@@ -1028,12 +1022,12 @@ mod tests {
     fn inside(i: u32) -> TileBounds {
         let x = 10.0 + f64::from(i % 300) * 1e-4;
         let y = 10.0 + f64::from(i / 300) * 1e-5;
-        TileBounds::new(x, y, x + 1e-5, y + 1e-5)
+        boxed(x, y, x + 1e-5, y + 1e-5)
     }
 
     fn far(i: u32) -> TileBounds {
         let x = -60.0 + f64::from(i % 50) * 1e-3;
-        TileBounds::new(x, -30.0, x + 1e-4, -29.9999)
+        boxed(x, -30.0, x + 1e-4, -29.9999)
     }
 
     /// One scan of `bands`, each a band's rows, at z10.
@@ -1360,9 +1354,9 @@ mod tests {
             .map(|i| {
                 let x = f64::from(i % 7);
                 Some(if i % 2 == 0 {
-                    TileBounds::new(-30.0 + x, -20.0, 30.0 + x, 20.0)
+                    boxed(-30.0 + x, -20.0, 30.0 + x, 20.0)
                 } else {
-                    TileBounds::new(x, 1.0, x + 1e-4, 1.0001)
+                    boxed(x, 1.0, x + 1e-4, 1.0001)
                 })
             })
             .collect();
@@ -1389,16 +1383,15 @@ mod tests {
     }
 
     /// The bound a flush windows by never undercounts the members a row
-    /// fans to: inside the world, across the antimeridian, past 180°.
+    /// fans to: inside the world, past 180°.
     #[test]
     fn member_tiles_bound_covers_every_member() {
         let opts = ExportOptions::default();
         for b in [
-            TileBounds::new(10.0, 10.0, 10.0, 10.0),
-            TileBounds::new(-30.0, -20.0, 30.0, 20.0),
-            TileBounds::new(170.0, -5.0, -170.0, 5.0),
-            TileBounds::new(179.9, 0.0, 200.0, 1.0),
-            TileBounds::new(-180.0, -85.0, 180.0, 85.0),
+            boxed(10.0, 10.0, 10.0, 10.0),
+            boxed(-30.0, -20.0, 30.0, 20.0),
+            boxed(179.9, 0.0, 200.0, 1.0),
+            boxed(-180.0, -85.0, 180.0, 85.0),
         ] {
             for zoom in [0u8, 3, 6, 9] {
                 let mut n = 0u64;
@@ -1430,7 +1423,7 @@ mod tests {
     #[test]
     fn a_flush_stops_adding_dense_state_at_its_room() {
         let (zooms, opts) = ([6u8], ExportOptions::default());
-        let rows = vec![Some(TileBounds::new(-179.0, -80.0, 179.0, 80.0)); 1_100];
+        let rows = vec![Some(boxed(-179.0, -80.0, 179.0, 80.0)); 1_100];
         let held = |room: u64| {
             let mut scan = Scan::new(1);
             scan.set_room(room);

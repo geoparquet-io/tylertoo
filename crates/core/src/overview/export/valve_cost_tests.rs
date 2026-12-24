@@ -14,7 +14,7 @@ fn valve_encode_peak_live_bytes_matches_price() {
     valve_encode_ledger(
         "squares",
         square_members(100_000, true),
-        (5_960_687_766_429_934_319, Some(9_520_880_044_975_794_392)),
+        (14_815_927_911_049_792_667, Some(6_434_140_669_707_662_032)),
     );
 }
 
@@ -24,7 +24,7 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
     valve_encode_ledger(
         "vertex-heavy",
         vertex_heavy_members(100_000),
-        (14_617_291_466_410_147_389, Some(1_039_302_976_210_442_976)),
+        (363_951_026_236_773_233, Some(6_045_468_877_876_651_176)),
     );
 }
 
@@ -51,7 +51,7 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
             &[],
             &mut FillTally::default(),
@@ -103,13 +103,7 @@ fn vertex_heavy_members(rows: usize) -> Vec<Member> {
                 let radius = 10.0 + 2.0 * (7.0 * angle + i as f64 * 0.01).sin();
                 let x = x + radius * angle.cos();
                 let y = y + radius * angle.sin();
-                (
-                    x / 4096.0 * 360.0 - 180.0,
-                    (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                        .sinh()
-                        .atan()
-                        .to_degrees(),
-                )
+                unproject(x, y)
             })
             .collect();
         ring.push(ring[0]);
@@ -252,6 +246,11 @@ fn dense_members(rows: usize) -> Vec<Member> {
     square_members(rows, false)
 }
 
+/// A z0 tile-unit position on the export's plane.
+fn unproject(x: f64, y: f64) -> (f64, f64) {
+    ((x / 4096.0 - 0.5) * WORLD, (0.5 - y / 4096.0) * WORLD)
+}
+
 fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
     let side = (rows as f64).sqrt().ceil() as usize;
     let step = if overlapping {
@@ -265,15 +264,6 @@ fn square_members(rows: usize, overlapping: bool) -> Vec<Member> {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         (seed >> 11) as f64 / ((1u64 << 53) as f64)
-    };
-    let unproject = |x: f64, y: f64| {
-        (
-            x / 4096.0 * 360.0 - 180.0,
-            (std::f64::consts::PI * (1.0 - 2.0 * y / 4096.0))
-                .sinh()
-                .atan()
-                .to_degrees(),
-        )
     };
     let geoms: Vec<Geometry<f64>> = (0..rows)
         .map(|i| {
@@ -343,7 +333,7 @@ fn check_work(rows: usize) {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
             &[],
             &mut FillTally::default(),
@@ -423,7 +413,7 @@ fn valve_work_overlapping_parts_is_bounded() {
         encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 0).bounds(),
+            &tile_box(TileCoord::new(0, 0, 0)),
             &ExportOptions {
                 tile_size_limit: Some(rows * 2),
                 compressed_tile_size_limit: Some(rows / 2),
@@ -498,7 +488,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
                 feature_order: order,
                 ..Default::default()
             };
-            let bounds = TileCoord::new(0, 0, 0).bounds();
+            let bounds = tile_box(TileCoord::new(0, 0, 0));
             let diagnostics = crate::diagnostics::Diagnostics::default();
             let cache = test_gzip_cache();
             let (mvt, c) = valve_counter::measure(|| {

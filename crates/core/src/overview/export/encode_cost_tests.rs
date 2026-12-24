@@ -1,6 +1,6 @@
 use geo::Point;
 
-use super::*;
+use super::{plane::lonlat::placed, *};
 use crate::compression::gzip_counter;
 
 fn point_member(x: u32, seq: u64) -> Member {
@@ -8,7 +8,7 @@ fn point_member(x: u32, seq: u64) -> Member {
         key: tile_key(x, 0, 1),
         seq,
         rank: point_rank(seq),
-        geom: Geometry::Point(Point::new(-90.0 + x as f64 * 180.0, 40.0)).into(),
+        geom: placed(&Geometry::Point(Point::new(-90.0 + x as f64 * 180.0, 40.0))).into(),
         props: SharedProps::new(Vec::new()),
         id: None,
         gap: GAP_NONE,
@@ -163,7 +163,7 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
-            &TileCoord::new(0, 0, 1).bounds(),
+            &tile_box(TileCoord::new(0, 0, 1)),
             &opts,
             &[],
             &mut FillTally::default(),
