@@ -39,10 +39,31 @@ use crate::error::Classify;
 use crate::input_set::ConvertSource;
 use crate::shard::{ShardRole, TileRange};
 
-/// `tylertoo tiles`'s default finest zoom, and [`TilesOptions::default`]'s.
+/// `tylertoo tiles`'s finest zoom where the default, `auto`, does not serve
+/// (`unset_max_zoom`), and [`TilesOptions::default`]'s.
+///
 /// (`overview` keeps [`ConvertOptions::default`]'s z6: an overview file is
 /// a level ladder, not a full tile pyramid.)
-pub const TILES_DEFAULT_MAX_ZOOM: u8 = 14;
+pub const TILES_FIXED_MAX_ZOOM: u8 = 14;
+
+/// The finest zoom of a `tiles` call that names none (#964): `auto`, or
+/// [`TILES_FIXED_MAX_ZOOM`] where `auto` does not serve. An explicit GSD list
+/// sets the levels itself; a representation band may end past the zoom `auto`
+/// picks; the preset's tool defaults to z14 too; and every job of a sharded
+/// build would sample the whole input.
+pub(crate) fn unset_max_zoom(
+    gsds: bool,
+    representation: bool,
+    preset: Option<super::config::Preset>,
+    sharded: bool,
+) -> super::auto_zoom::MaxZoom {
+    use super::auto_zoom::MaxZoom;
+    if gsds || representation || preset.is_some() || sharded {
+        MaxZoom::Fixed(TILES_FIXED_MAX_ZOOM)
+    } else {
+        MaxZoom::Auto
+    }
+}
 
 /// What the facade reads: a path (file/dir/glob/URL/prefix, resolved by
 /// core's input resolution) or a manifest of explicit files/URLs (the CLI's
@@ -367,7 +388,7 @@ impl Default for TilesOptions {
             convert: ConvertOptions {
                 levels: LevelPlan::ZoomRange {
                     min_zoom: 0,
-                    max_zoom: TILES_DEFAULT_MAX_ZOOM,
+                    max_zoom: TILES_FIXED_MAX_ZOOM,
                 },
                 ..ConvertOptions::default()
             },
@@ -1198,11 +1219,24 @@ pub(super) fn resolve_on_source<'a>(
     // The estimate's staged sample lands in the spill; place it where the
     // conversion will (#272) before the first chunk creates the file.
     super::convert::place_staging(source, &convert);
-    let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert, None)
-        .map_err(TilesError::Convert)?
-    {
-        Some(resolved) => Cow::Owned(resolved),
-        None => convert,
+    let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert, None) {
+        Ok(Some(resolved)) => Cow::Owned(resolved),
+        Ok(None) => convert,
+        // `auto` is the default, which must not fail a file with one location
+        // in it (#964).
+        Err(ConvertError::AutoZoomNoSignal { .. }) => {
+            let mut fixed = convert.into_owned();
+            fixed.auto_max_zoom = false;
+            if let LevelPlan::ZoomRange { min_zoom, max_zoom } = &mut fixed.levels {
+                *max_zoom = TILES_FIXED_MAX_ZOOM.clamp(*min_zoom, *max_zoom);
+                log::warn!(
+                    "[tiles] --max-zoom auto: fewer than two distinct locations and no \
+                     measurable extent to choose from; using z{max_zoom}"
+                );
+            }
+            Cow::Owned(fixed)
+        }
+        Err(e) => return Err(TilesError::Convert(e)),
     };
     if let Some(job) = shard {
         job.check_max_zoom(&convert.levels)?;
@@ -3923,7 +3957,7 @@ mod tests {
             TilesOptions::default().convert.levels,
             LevelPlan::ZoomRange {
                 min_zoom: 0,
-                max_zoom: TILES_DEFAULT_MAX_ZOOM
+                max_zoom: TILES_FIXED_MAX_ZOOM
             }
         );
     }

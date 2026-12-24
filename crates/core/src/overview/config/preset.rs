@@ -147,7 +147,8 @@ mod tests {
                 ValveScope::Zoom,
             )
         );
-        let mut expected = tiles(json!({}));
+        // The preset's max zoom is fixed, as tippecanoe's is.
+        let mut expected = tiles(json!({"max_zoom": 14}));
         expected.convert.density.drop_rate = 2.5;
         expected.convert.density.gamma = 1.0;
         expected.convert.simplify.factor = Some(0.25);

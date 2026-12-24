@@ -366,15 +366,8 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
                 export.remove(key);
             }
             out.extend(export);
-            let tiles = TilesOptions::default();
-            out.insert(
-                "max_zoom".into(),
-                match &tiles.convert.levels {
-                    LevelPlan::ZoomRange { max_zoom, .. } => (*max_zoom).into(),
-                    LevelPlan::Gsds(_) => unreachable!(),
-                },
-            );
-            out.extend(facade_defaults(tiles));
+            out.insert("max_zoom".into(), "auto".into());
+            out.extend(facade_defaults(TilesOptions::default()));
             // #332: `--band`, as a list of specs.
             out.insert("bands".into(), Value::Null);
             out
@@ -469,6 +462,16 @@ pub fn tiles(
         .transpose()
         .map_err(|e| error("preset", e))?
         .flatten();
+    let given = |key| values.get(key).is_some_and(|v: &Value| !v.is_null());
+    let default_zoom = crate::overview::tiles::unset_max_zoom(
+        given("gsds"),
+        given("representation"),
+        preset,
+        false,
+    );
+    if default_zoom.is_auto() && !values.contains_key("max_zoom") {
+        values.insert("max_zoom".into(), "auto".into());
+    }
     let convert = convert(
         group(&mut values, command_defaults("overview")),
         base.convert,
@@ -660,9 +663,12 @@ impl Default for ConvertSyntax {
 
 /// Numeric facts used by the generated Python docstrings.
 pub fn doc_constant(name: &str) -> Option<String> {
-    use crate::overview::{assign, auto_zoom, cluster, convert, export};
+    use crate::overview::{assign, auto_zoom, cluster, convert, export, simplify, tiles};
     Some(match name {
         "CLUSTER_POINT_THINNING_DEFAULT" => assign::CLUSTER_POINT_THINNING_DEFAULT.to_string(),
+        "DEFAULT_SIMPLIFY_FACTOR" => simplify::DEFAULT_SIMPLIFY_FACTOR.to_string(),
+        "DEFAULT_POLYGON_SIMPLIFY_FACTOR" => simplify::DEFAULT_POLYGON_SIMPLIFY_FACTOR.to_string(),
+        "TILES_FIXED_MAX_ZOOM" => tiles::TILES_FIXED_MAX_ZOOM.to_string(),
         "AUTO_MAX_ZOOM_CEILING" => auto_zoom::AUTO_MAX_ZOOM_CEILING.to_string(),
         "MAX_CLUSTER_CATEGORIES" => cluster::MAX_CLUSTER_CATEGORIES.to_string(),
         "WORKER_THREADS_MAX" => convert::WORKER_THREADS_MAX.to_string(),
@@ -723,6 +729,38 @@ mod auto_max_zoom_tests {
             ConvertOptions::default()
         )
         .is_err());
+    }
+
+    /// #964: `tiles` without a `max_zoom` is `auto`, except where `auto` does
+    /// not serve. An overview keeps z6: past the zoom that tells features
+    /// apart, its levels would be copies of the whole input.
+    #[test]
+    fn no_max_zoom_is_auto_for_tiles_except_with_bands_or_a_preset() {
+        for (keys, auto) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"min_zoom": 15}), true),
+            (serde_json::json!({"gsds": [1000.0, 500.0]}), false),
+            (serde_json::json!({"representation": "0-13:point"}), false),
+            (serde_json::json!({"preset": "tippecanoe"}), false),
+            (serde_json::json!({"bands": ["0-9:geom"]}), false),
+        ] {
+            let tiles = tiles(keywords(keys.clone())).unwrap().convert;
+            assert_eq!(tiles.auto_max_zoom, auto, "{keys}");
+            if let LevelPlan::ZoomRange { max_zoom, .. } = &tiles.levels {
+                let want = if auto {
+                    16
+                } else if keys.get("bands").is_some() {
+                    9
+                } else {
+                    14
+                };
+                assert_eq!(*max_zoom, want, "{keys}");
+            }
+        }
+        let overview = convert(Map::new(), ConvertOptions::default()).unwrap();
+        assert!(!overview.auto_max_zoom);
+        assert_eq!(command_defaults("convert")["max_zoom"], "auto");
+        assert_eq!(command_defaults("overview")["max_zoom"], 6);
     }
 
     #[test]

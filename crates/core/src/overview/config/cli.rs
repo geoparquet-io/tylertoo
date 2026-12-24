@@ -2,7 +2,7 @@
 use super::ConfigError;
 use crate::overview::auto_zoom::MaxZoom;
 use crate::overview::properties::PropertySelection as ExportPropertyArgs;
-use crate::overview::tiles::{TilesError, TilesOptions, TILES_DEFAULT_MAX_ZOOM};
+use crate::overview::tiles::{unset_max_zoom, TilesError, TilesOptions};
 use crate::TilesetMetadata as TilesetMetadataArgs;
 use clap::{Args, FromArgMatches, Parser};
 use std::path::PathBuf;
@@ -694,8 +694,8 @@ pub struct TilesArgs {
     /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
     /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
     /// the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`.
-    #[arg(long, default_value_t = MaxZoom::Fixed(TILES_DEFAULT_MAX_ZOOM))]
-    pub max_zoom: MaxZoom,
+    #[arg(long, help = format!("Maximum (finest) Web Mercator zoom. Defaults to `auto`, which samples the input and chooses z10 to z16. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--representation`, `--preset tippecanoe`, `--shard` or `--shard-plan`, defaults to {fixed}. With no signal (one location or only empty geometry), warns and uses {fixed}. Ignored with `--gsd`", fixed = crate::overview::tiles::TILES_FIXED_MAX_ZOOM))]
+    pub max_zoom: Option<MaxZoom>,
 
     /// Comma-separated ground sample distances (GSDs) in meters, each
     /// smaller than the last. Overrides `--min-zoom` and `--max-zoom`.
@@ -854,6 +854,21 @@ pub fn default_zooms(options: &ConvertOptions) -> (u8, u8) {
     }
 }
 
+impl TilesArgs {
+    /// `--max-zoom`, or the default for the other flags (#964).
+    pub fn max_zoom(&self) -> MaxZoom {
+        self.max_zoom.unwrap_or_else(|| {
+            let syntax = &self.tuning.syntax;
+            unset_max_zoom(
+                self.gsd.is_some(),
+                syntax.representation.is_some(),
+                syntax.preset,
+                self.shard.is_some() || self.shard_plan.is_some(),
+            )
+        })
+    }
+}
+
 /// The export defaults a `tiles` command line starts from, before its
 /// explicit export flags: `--verbatim`'s, then `--preset`'s (#822).
 pub fn tiles_export_defaults(args: &TilesArgs) -> ExportOptions {
@@ -869,10 +884,11 @@ pub fn tiles_export_defaults(args: &TilesArgs) -> ExportOptions {
 pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
     use crate::overview::level::Mode;
 
+    let max_zoom = args.max_zoom();
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
         args.min_zoom,
-        args.max_zoom,
+        max_zoom,
         args.tuning.options.bbox,
     )?;
     // Overviews for PMTiles are always duplicating (partitioning can't be
@@ -882,7 +898,7 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
         .build_convert_options(Mode::Duplicating, levels, bbox, false)
         .map_err(TilesError::Convert)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
-    convert.auto_max_zoom = args.max_zoom.is_auto();
+    convert.auto_max_zoom = max_zoom.is_auto();
     let export = args.export.apply(tiles_export_defaults(args));
     let mut options = TilesOptions {
         export: ExportOptions {

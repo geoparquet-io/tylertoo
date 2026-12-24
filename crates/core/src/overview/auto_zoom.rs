@@ -34,7 +34,8 @@
 //! it stores each feature once, unsimplified, so a deeper level would be empty.
 //!
 //! With neither signal (a single location, or only empty geometries) the
-//! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does.
+//! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does; the
+//! tiles facade, whose default `auto` is, then takes its fixed z14.
 //!
 //! The estimate honors `--bbox` and `--filter` exactly as the conversion does
 //! (footer-statistics row-group pruning, then the per-feature tests), reads
@@ -2120,6 +2121,30 @@ mod tests {
         );
     }
 
+    /// #964: `auto` is the default of `tiles`, so a file it cannot estimate
+    /// from builds at the fixed zoom instead of failing.
+    #[test]
+    fn a_tiles_run_without_a_signal_falls_back_to_the_fixed_zoom() {
+        use super::super::tiles::{convert_to_pmtiles, TilesInput, TilesOptions, TilesOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let geoms = vec![Some(Geometry::Point(Point::new(1.0, 1.0))); 5];
+        write(&dir, "one.parquet", &geoms);
+        let input = TilesInput::Path(dir.path().join("one.parquet"));
+        for (min_zoom, max_zoom, want) in [(0, 16, 14), (0, 4, 4), (15, 16, 15)] {
+            let options = TilesOptions::default().with_convert(ConvertOptions {
+                levels: LevelPlan::ZoomRange { min_zoom, max_zoom },
+                auto_max_zoom: true,
+                ..Default::default()
+            });
+            let output = dir.path().join("out.pmtiles");
+            let outcome = convert_to_pmtiles(&input, &output, &options).unwrap();
+            let TilesOutcome::Converted(report) = outcome else {
+                panic!("built")
+            };
+            assert_eq!(report.export.max_zoom, want, "z{min_zoom}-{max_zoom}");
+        }
+    }
+
     /// S1-c: a NaN coordinate must neither panic the percentile sort nor
     /// poison the estimate — the feature is skipped.
     #[test]
@@ -2790,7 +2815,7 @@ mod tests {
                 max_zoom: cap,
             },
             auto_max_zoom: true,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         }
     }
 
