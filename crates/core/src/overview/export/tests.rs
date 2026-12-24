@@ -8114,25 +8114,8 @@ fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, f
     };
     let finest = finest.then_some((13, None));
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let (gap, got) = file::packed_tile_members(
-        &bytes,
-        finest,
-        13,
-        (plane, &opts),
-        (0, u64::MAX),
-        &diagnostics,
-    )
-    .unwrap();
     let mut placed = plane.grid.unpack(&bytes).unwrap();
     plane.place_geometry(&mut placed);
-    let want = shared_tile_members(
-        (&placed, &mut None),
-        finest,
-        13,
-        (plane.grid, &opts),
-        (0, u64::MAX),
-        &diagnostics,
-    );
     let shown = |members: TileMembers| -> BTreeMap<u64, String> {
         let shown = |g: MemberGeom| match g {
             MemberGeom::Point(p) => format!("{p:?}"),
@@ -8140,8 +8123,26 @@ fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, f
         };
         members.into_iter().map(|(k, g)| (k, shown(g))).collect()
     };
-    assert_eq!(shown(got), shown(want));
-    assert_eq!(gap, GapBox::of(&placed));
+    let check = |window| {
+        let want = shared_tile_members(
+            (&placed, &mut None),
+            finest,
+            13,
+            (plane.grid, &opts),
+            window,
+            &diagnostics,
+        );
+        let (gap, got) =
+            file::packed_tile_members(&bytes, finest, 13, (plane, &opts), window, &diagnostics)
+                .unwrap();
+        assert_eq!(gap, GapBox::of(&placed));
+        let want = shown(want);
+        assert_eq!(shown(got), want);
+        want
+    };
+    for key in check((0, u64::MAX)).into_keys() {
+        check((key, key));
+    }
 }
 
 /// The smallest cases of [`a_packed_shape_passes_as_its_clip_would`]: whole
@@ -8169,9 +8170,9 @@ proptest::proptest! {
     fn a_packed_shape_passes_as_its_clip_would(
         kind in 0u8..7,
         edge in proptest::bool::weighted(0.2),
-        parts in proptest::collection::vec(
-            proptest::collection::vec((-3i64..5, -3i64..5), 2..7), 1..3),
-        factor in proptest::option::of(proptest::sample::select(vec![0.0, 0.25, 40.0])),
+        parts in proptest::strategy::Strategy::prop_flat_map(1i64..6, |r| proptest::collection::vec(
+            proptest::collection::vec((-r..=r, -r..=r), 2..7), 1..3)),
+        factor in proptest::option::of(proptest::sample::select(vec![0.0, 0.25, 10.0])),
         finest in proptest::bool::ANY,
     ) {
         assert_passing_free(&(kind, edge, parts), factor, finest);
