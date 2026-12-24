@@ -251,7 +251,31 @@ fn clustered(options: ConvertOptions) -> ConvertOptions {
     }
 }
 
-/// Clumped points, chains of short lines, dust and large polygons, a
+/// A thin river whose sides cross once z5 simplifies it, and are repaired:
+/// z4 looks different from the repaired shape and from the source.
+fn river() -> Polygon<f64> {
+    let ring = vec![
+        (100.000, 9.956),
+        (100.040, 9.967),
+        (100.080, 10.013),
+        (100.120, 10.015),
+        (100.160, 10.061),
+        (100.200, 10.075),
+        (100.240, 10.102),
+        (100.280, 10.101),
+        (100.285, 10.106),
+        (100.241, 10.107),
+        (100.209, 10.080),
+        (100.163, 10.066),
+        (100.126, 10.020),
+        (100.085, 10.018),
+        (100.048, 9.972),
+        (100.001, 9.961),
+    ];
+    Polygon::new(LineString::from(ring), vec![])
+}
+
+/// Clumped points, chains of short lines, dust and large polygons, a river, a
 /// collection past the pole, an empty line and a null.
 fn fixture() -> Vec<Option<Geometry<f64>>> {
     let mut geoms = Vec::new();
@@ -268,6 +292,7 @@ fn fixture() -> Vec<Option<Geometry<f64>>> {
         geoms.push(square(20.0 + t * 0.011, 30.0, 0.005).into());
         geoms.push(square(-60.0 + t, 45.0, 0.02 * (1.0 + t)).into());
     }
+    geoms.push(river().into());
     geoms[7] = Geometry::LineString(LineString::new(vec![]));
     geoms.push(Geometry::GeometryCollection(GeometryCollection(vec![
         square(170.0, 88.0, 3.0).into(),
