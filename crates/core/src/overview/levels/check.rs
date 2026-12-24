@@ -1,5 +1,7 @@
 //! The conformance rules of a kept feature-once file (spec §6.2).
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::File;
 
 use arrow_array::cast::AsArray;
@@ -9,7 +11,7 @@ use geo::CoordsIter;
 use tylertoo_io::ReaderMetadata;
 
 use super::super::check::ValidationReport;
-use super::{Footer, EXTENT_COLUMN, INPUT_ROW_COLUMN, LEVELS_COLUMN, LEVEL_COLUMN};
+use super::{Footer, Group, EXTENT_COLUMN, INPUT_ROW_COLUMN, LEVELS_COLUMN, LEVEL_COLUMN};
 use crate::resolved_schema::ResolvedSchema;
 
 /// Check `file`, whose footer is `metadata` and holds the overview object
@@ -58,7 +60,9 @@ pub(in crate::overview) fn validate(
             format!("row group {g} holds rows of more than one level"),
         ),
     }
-    match rows(file, metadata, &footer) {
+    let checked = rows(&file, metadata, &footer)
+        .and_then(|n| stored_once(&file, metadata, &footer).map(|()| n));
+    match checked {
         Ok(rows) => report.pass(
             "rows_match_footer",
             format!("{rows} row(s) ascend, agree with their level and decode"),
@@ -69,7 +73,7 @@ pub(in crate::overview) fn validate(
 }
 
 /// Rows checked, or what is wrong with the first that breaks a rule.
-fn rows(file: File, metadata: &ReaderMetadata, footer: &Footer) -> Result<u64, String> {
+fn rows(file: &File, metadata: &ReaderMetadata, footer: &Footer) -> Result<u64, String> {
     let columns = [footer.level, footer.input_row, footer.extent, footer.levels];
     let mut checked = 0;
     // Last input row of each level's groups so far.
@@ -96,6 +100,53 @@ fn rows(file: File, metadata: &ReaderMetadata, footer: &Footer) -> Result<u64, S
         }
     }
     Ok(checked)
+}
+
+/// Whether no input row is in the groups of two levels. Each level's rows
+/// ascend ([`rows`]), so a merge of them meets equal ones together.
+fn stored_once(file: &File, metadata: &ReaderMetadata, footer: &Footer) -> Result<(), String> {
+    let mut levels = Vec::new();
+    for level in &footer.meta.levels {
+        let of_level = |g: &Group| g.levels.0 == i64::from(level.index);
+        let groups = (0..footer.groups.len())
+            .filter(|&g| footer.groups[g].as_ref().is_some_and(of_level))
+            .collect();
+        let file = file.try_clone().map_err(|e| e.to_string())?;
+        let read = tylertoo_io::open_parquet_with_metadata(file, metadata.clone())
+            .with_projection_roots([footer.input_row])
+            .with_row_groups(groups)
+            .build()
+            .map_err(|e| e.to_string())?;
+        levels.push(read.flat_map(|batch| {
+            match batch {
+                Ok(b) => b
+                    .column(0)
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .map(|&r| Ok(r))
+                    .collect(),
+                Err(e) => vec![Err(e.to_string())],
+            }
+        }));
+    }
+    let mut heads = BinaryHeap::new();
+    for (level, rows) in levels.iter_mut().enumerate() {
+        if let Some(row) = rows.next() {
+            heads.push(Reverse((row?, level)));
+        }
+    }
+    let mut last = None;
+    while let Some(Reverse((row, level))) = heads.pop() {
+        if last == Some(row) {
+            return Err(format!("input row {row} is stored twice"));
+        }
+        last = Some(row);
+        if let Some(next) = levels[level].next() {
+            heads.push(Reverse((next?, level)));
+        }
+    }
+    Ok(())
 }
 
 fn batch_rows(batch: &RecordBatch, footer: &Footer, last: &mut Option<u64>) -> Result<(), String> {

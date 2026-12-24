@@ -4068,8 +4068,7 @@ pub(super) fn apply_property_selection(
     let schema = source.file_schema()?;
     // A feature-once overview read as ordinary data: the columns its format
     // added are no part of that data (#840).
-    let is_own = |i: usize| super::levels::is_own_column(schema.field(i));
-    let any_own = (0..schema.fields().len()).any(is_own);
+    let any_own = (schema.fields().iter()).any(|f| super::levels::is_own_column(f));
     if options.properties.is_identity() && !any_own {
         return Ok(());
     }
@@ -4079,13 +4078,12 @@ pub(super) fn apply_property_selection(
         }
     })?;
     let mut warn = |msg: String| diagnostics.warn(format!("[convert] {msg}"));
-    let mut keep = options.properties.resolve(
+    let keep = options.properties.resolve(
         &schema,
         geom_idx,
         &knob_columns(options, &schema),
         &mut warn,
     )?;
-    keep.retain(|&i| !is_own(i));
     if let Some(note) = auto_rank_exclusion_note(&schema, &keep, options) {
         log::info!("[convert] {note}");
     }

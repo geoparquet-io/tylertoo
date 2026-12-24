@@ -224,8 +224,8 @@ impl LevelsReader {
             })
             .collect();
         let selection = RowGroupSelection::from_parts(vec![row_groups.to_vec()]);
-        // The rows a decoded batch may hold bound a merged one too: by their
-        // bytes, and by a dictionary's narrow keys.
+        // The rows a decoded batch may hold bound a merged one too, by their
+        // bytes. `gather` splits what a row count cannot bound.
         let batch_rows = self.views[level].read_batch_rows(
             Some(&selection),
             Some(&read),
@@ -518,6 +518,9 @@ impl<'a> Merge<'a> {
                 .map(|(_, head)| head)
                 .min()
                 .map_or(bound, |other| other.min(bound));
+            if limit <= head {
+                return Err(unordered("an input_row is in two row groups"));
+            }
             let run = &mut self.runs[run];
             let front = &run.waiting[0];
             let rows = &input_rows(front)[run.at..];
@@ -571,7 +574,7 @@ impl<'a> Merge<'a> {
 }
 
 /// The rows `picked` of `sources` as one batch, or as several where one would
-/// overflow a 32-bit offset.
+/// overflow a 32-bit offset, or a narrow dictionary key inside a list (#857).
 fn gather(
     sources: &[RecordBatch],
     picked: &[(usize, usize)],
@@ -586,7 +589,9 @@ fn gather(
     let all: Vec<&RecordBatch> = sources.iter().collect();
     match arrow_select::interleave::interleave_record_batch(&all, picked) {
         Ok(batch) => Ok(vec![batch]),
-        Err(ArrowError::OffsetOverflowError(_)) if picked.len() > 1 => {
+        Err(ArrowError::OffsetOverflowError(_) | ArrowError::DictionaryKeyOverflowError)
+            if picked.len() > 1 =>
+        {
             let (a, b) = picked.split_at(picked.len() / 2);
             let mut out = gather(sources, a)?;
             out.extend(gather(sources, b)?);

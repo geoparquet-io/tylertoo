@@ -490,11 +490,12 @@ fn a_footer_that_contradicts_itself_is_refused() {
 /// statistics for `unstated`.
 fn open_error(batch: &RecordBatch, meta: &str, unstated: &str) -> String {
     let path = tempfile::NamedTempFile::new().unwrap();
-    raw(path.path(), batch, meta, unstated);
+    raw(path.path(), &[batch], meta, unstated);
     LevelsReader::open(path.path()).unwrap_err().to_string()
 }
 
-fn raw(path: &Path, batch: &RecordBatch, meta: &str, unstated: &str) {
+/// A file with a row group per batch.
+fn raw(path: &Path, groups: &[&RecordBatch], meta: &str, unstated: &str) {
     let options = tylertoo_io::OverviewWriteOptions {
         compression: tylertoo_io::OverviewCompression::Lz4,
         full_column_stats: false,
@@ -503,9 +504,12 @@ fn raw(path: &Path, batch: &RecordBatch, meta: &str, unstated: &str) {
         blob_leaves: vec![vec![unstated.to_string()]],
     };
     let file = std::fs::File::create(path).unwrap();
-    let schema = batch.schema();
+    let schema = groups[0].schema();
     let mut w = tylertoo_io::overview_writer(file, schema.clone(), &schema, &options).unwrap();
-    w.write(batch).unwrap();
+    for group in groups {
+        w.write(group).unwrap();
+        w.flush().unwrap();
+    }
     w.append_key_value_metadata(tylertoo_io::KeyValue::new(
         OVERVIEWS_KEY.to_string(),
         meta.to_string(),
@@ -547,7 +551,7 @@ fn replace(batch: &RecordBatch, name: &str, field: Field, column: ArrayRef) -> R
 fn a_file_its_reader_could_not_select_from_is_refused_at_open() {
     let (batch, meta) = whole_file();
     let ok = tempfile::NamedTempFile::new().unwrap();
-    raw(ok.path(), &batch, &meta, "none");
+    raw(ok.path(), &[&batch], &meta, "none");
     assert_eq!(
         LevelsReader::open(ok.path()).unwrap().row_groups(0, None),
         [0]
@@ -591,10 +595,102 @@ fn rows_out_of_order_are_an_error() {
         arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(order))
             .unwrap();
     let path = tempfile::NamedTempFile::new().unwrap();
-    raw(path.path(), &swapped, &meta, "");
+    raw(path.path(), &[&swapped], &meta, "");
     let reader = LevelsReader::open(path.path()).unwrap();
     let e = read(&reader, 2, &[0], &[], 1).unwrap_err().to_string();
     assert!(e.contains("does not ascend"), "{e}");
+}
+
+/// Two files put together repeat an input row in groups of different levels:
+/// an error to the reader, which has no order for them, and to the check.
+#[test]
+fn an_input_row_in_two_groups_is_an_error() {
+    let (batch, meta) = whole_file();
+    let of = |level: i32| {
+        let levels = batch.column_by_name("level").unwrap();
+        let levels = levels.as_primitive::<Int32Type>().values();
+        let rows: Vec<u32> = (0..levels.len() as u32)
+            .filter(|&r| levels[r as usize] == level)
+            .collect();
+        arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(rows))
+            .unwrap()
+    };
+    let (coarse, fine) = (of(2), of(5));
+    let mut rows = fine
+        .column_by_name("input_row")
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    rows[0] = coarse
+        .column_by_name("input_row")
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .value(1);
+    assert!(rows[0] < rows[1]);
+    let field = fine.schema().field_with_name("input_row").unwrap().clone();
+    let fine = replace(
+        &fine,
+        "input_row",
+        field,
+        Arc::new(arrow_array::UInt64Array::from(rows)),
+    );
+
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&coarse, &fine], &meta, "");
+    let reader = LevelsReader::open(path.path()).unwrap();
+    let e = read(&reader, 2, &reader.row_groups(2, None), &[], 1).unwrap_err();
+    assert!(e.to_string().contains("in two row groups"), "{e}");
+    let failed = failures(path.path());
+    assert!(
+        failed
+            .iter()
+            .any(|(_, m)| m == "input row 2 is stored twice"),
+        "{failed:?}"
+    );
+}
+
+/// No row count bounds the values lists of a narrow-keyed dictionary hold, so
+/// a merged batch splits where they pass its keys.
+#[test]
+fn merged_lists_of_narrow_dictionaries_split() {
+    use arrow_array::builder::{ListBuilder, StringDictionaryBuilder};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let tags = |i: usize| [0, 1, 2, 3].map(|k| format!("t{}", (i * 4 + k) % 1000));
+    let lists = |rows: std::ops::Range<usize>| {
+        let mut b = ListBuilder::new(StringDictionaryBuilder::<Int8Type>::new());
+        for i in rows {
+            for tag in tags(i) {
+                b.values().append_value(tag);
+            }
+            b.append(true);
+        }
+        Arc::new(b.finish()) as ArrayRef
+    };
+    let mut fields = source_schema().fields().to_vec();
+    fields[4] = Arc::new(Field::new("tags", lists(0..1).data_type().clone(), true));
+    let schema = Arc::new(Schema::new(fields));
+    let mut w = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
+    for start in (0..ROWS).step_by(20) {
+        let mut b = batch(start..start + 20);
+        let mut columns = b.rows.columns().to_vec();
+        columns[4] = lists(start..start + 20);
+        b.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        w.write(b).unwrap();
+    }
+    w.finish().unwrap();
+    let reader = LevelsReader::open(&path).unwrap();
+    let mut want = (0..ROWS).filter(|&i| draws(i)[2]);
+    for b in read(&reader, 2, &reader.row_groups(2, None), &[3], 1).unwrap() {
+        for r in 0..b.num_rows() {
+            let list = b.column(0).as_list::<i32>().value(r);
+            let list = arrow_cast::cast(&list, &DataType::Utf8).unwrap();
+            let got: Vec<_> = list.as_string::<i32>().iter().flatten().collect();
+            assert_eq!(got, tags(want.next().unwrap()));
+        }
+    }
+    assert_eq!(want.next(), None);
 }
 
 #[test]
@@ -765,7 +861,7 @@ fn check_finds_each_kind_of_damaged_row() {
     ];
     for (damaged, want) in cases {
         let path = tempfile::NamedTempFile::new().unwrap();
-        raw(path.path(), &damaged, &meta, "");
+        raw(path.path(), &[&damaged], &meta, "");
         let failed = failures(path.path());
         let (_, message) = failed
             .iter()
@@ -826,6 +922,12 @@ fn a_product_converts_as_its_source_does() {
         .map(|&i| resolved.schema().field(i).name().as_str())
         .collect();
     assert_eq!(properties, ["id", "geom_source", "population", "kind"]);
+    // Nor are they data in a copy that lost the footer key.
+    let mut bare = resolved.schema().as_ref().clone();
+    bare.metadata.remove(OVERVIEWS_KEY);
+    let bare = crate::resolved_schema::ResolvedSchema::resolve(&bare).unwrap();
+    let marked = |i: &usize| is_own_column(bare.schema().field(*i));
+    assert!(!bare.properties().iter().any(marked));
 
     crate::overview::convert::convert_to_overviews(&input, &output, &Default::default()).unwrap();
     let out = tylertoo_io::open_parquet(std::fs::File::open(&output).unwrap()).unwrap();

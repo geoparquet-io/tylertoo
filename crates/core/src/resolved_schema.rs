@@ -692,6 +692,7 @@ fn property_indices(
         .filter(|(i, f)| {
             Some(*i) != geometry_index
                 && !geometry_columns.contains(f.name())
+                && !crate::overview::levels::is_own_column(f)
                 && (!schema
                     .metadata()
                     .contains_key(crate::overview::level::OVERVIEWS_KEY)
