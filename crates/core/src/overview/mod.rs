@@ -37,8 +37,13 @@ pub mod level;
     expect(dead_code, reason = "#840 S7 wires it into convert and export")
 )]
 pub(crate) mod levels;
+#[cfg(test)]
+#[path = "../../tests/levels_support/mod.rs"]
+mod levels_support;
 pub mod mask;
 mod memory;
+#[cfg(test)]
+mod once_shard_tests;
 mod pass2;
 #[cfg(test)]
 mod pass2_tests;

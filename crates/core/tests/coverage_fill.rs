@@ -140,7 +140,9 @@ fn coverage_fill_closes_coarse_holes_without_overdrawing() {
     let island = drawn_area(&today, 8);
     let today_z4 = drawn_area(&today, 4) / island;
     assert!(
-        today_z4 < 0.95,
+        // 0.9508 since #870 simplifies in Web Mercator: the lon/lat tolerance
+        // was 1/cos(lat) longer north to south, and left 0.9487.
+        today_z4 < 0.96,
         "the defaults should still show the #750 holes at z4: {today_z4:.4}"
     );
     // Where z4 draws, not only how much: per z8 tile, against z8.

@@ -67,7 +67,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | <a id="option-files-from"></a>`--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | <a id="option-min-zoom"></a>`--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| <a id="option-max-zoom"></a>`--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`. Default: `14`. |
+| <a id="option-max-zoom"></a>`--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom. Defaults to `auto`, which samples the input and chooses z10 to z16. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--entry-zoom`, `--magnitude-ladder`, `--representation`, `--tile-range`, `--preset tippecanoe`, `--shard` or `--shard-plan`, defaults to 14. With no signal (one location or only empty geometry), warns and uses 14. Ignored with `--gsd`. |
 | <a id="option-gsd"></a>`--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | <a id="option-band"></a>`--band <LO-HI:KIND>` | `bands` | Draw features or cells by zoom range. Repeat with LO-HI:KIND or Z:KIND (inclusive). Use geom, point or square for features; grid, h3, s2 or a5 for cells in the same layer. Requires contiguous feature bands. No overlaps. Excludes `--min-zoom`, `--max-zoom`, `--gsd` and `--representation`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
 | <a id="option-name"></a>`--name <TEXT>` | `name` | Human-readable name stored in the archive metadata. |
@@ -135,7 +135,7 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | `--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | `--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to estimate it from a sample of the input; `auto:14` caps the estimate at z14. Ignored with `--gsd`. Default: `6`. |
+| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--mode partitioning`, `auto` stops at the zoom that separates features, which can be coarser than z10. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
@@ -351,7 +351,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 
 | Option | Python | Description |
 | --- | --- | --- |
-| `--profile <PROFILE>` | `profile` | Memory profile, as for tiles, for every GeoParquet band's convert and export; changes memory use, not output bytes. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
+| `--profile <PROFILE>` | `profile` | Memory profile, as for tiles, for every GeoParquet band's convert and export; changes only speed and memory use, except for large line inputs with default coalescing limits. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
 | `--workers <N>` | `workers` | Worker threads, as for tiles. |
 | `--memory-limit <SIZE>` | `memory_limit` | Memory the run may use, such as `24G`, as for tiles. |
 
@@ -462,10 +462,10 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-point-thinning"></a>`--point-thinning <POINT_THINNING>` | `point_thinning` | Point thinning grid cell, as a multiple of the level's GSD. With `--cluster`, the default is 16. Larger cells keep fewer points. Default: `4`. |
-| <a id="option-line-thinning"></a>`--line-thinning <LINE_THINNING>` | `line_thinning` | Line thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer lines. Default: `1`. |
+| <a id="option-point-thinning"></a>`--point-thinning <POINT_THINNING>` | `point_thinning` | Point thinning grid cell, as a multiple of the level's GSD. With `--cluster`, the default is 16. Larger cells keep fewer points. Default: `2`. |
+| <a id="option-line-thinning"></a>`--line-thinning <LINE_THINNING>` | `line_thinning` | Line thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer lines. Default: `0`. |
 | <a id="option-polygon-thinning"></a>`--polygon-thinning <POLYGON_THINNING>` | `polygon_thinning` | Polygon thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer polygons and can remove a polygon whose center falls in a larger neighbor's cell. Default: `0`. |
-| <a id="option-line-visibility"></a>`--line-visibility <LINE_VISIBILITY>` | `line_visibility` | Drop lines whose bbox diagonal is shorter than this many GSDs at a level. Default: `2`. |
+| <a id="option-line-visibility"></a>`--line-visibility <LINE_VISIBILITY>` | `line_visibility` | Drop lines whose bbox diagonal is shorter than this many GSDs at a level. Default: `12`. |
 | <a id="option-polygon-visibility"></a>`--polygon-visibility <POLYGON_VISIBILITY>` | `polygon_visibility` | Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area. Default: `2`. |
 | <a id="option-verbatim"></a>`--verbatim` | `verbatim` | Disable thinning, simplification, and density reduction for pre-aggregated or pre-levelled input. Explicit tuning flags override these defaults. |
 
@@ -485,7 +485,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Default: `1`. |
+| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get 1 and polygons 0.5. |
 | <a id="option-no-cascade"></a>`--no-cascade` | `cascade=False` | Simplify each level from the source instead of from the next finer level. Slower, but each level stays within its own tolerance of the source. |
 | `--no-simplification-of-shared-nodes` | `no_simplification_of_shared_nodes` | Keep the vertices where shared polygon borders meet, end, or branch, and simplify every shared stretch between them the same way in each polygon, so neighbours share their simplified borders instead of opening slivers. Costs time, memory and archive bytes on dense coverages. Like tippecanoe's -pn. |
 | <a id="option-gsd-base"></a>`--gsd-base <F>` | `gsd_base` | Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of 40075016.69 meters. No effect with `--gsd`. Default: `1024`. |
@@ -499,8 +499,8 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | Option | Python | Description |
 | --- | --- | --- |
 | <a id="option-no-density-drop"></a>`--no-density-drop` | `density_drop=False` | Turn off the per-level density budget, leaving cell-winner thinning only. |
-| <a id="option-drop-rate"></a>`--drop-rate <F>` | `drop_rate` | Density budget decay: each coarser level keeps the next finer level's budget divided by this rate. Larger values thin mid zooms more. A rate at or below one silently disables the budget. Default: `2.5`. |
-| <a id="option-drop-gamma"></a>`--drop-gamma <F>` | `drop_gamma` | Sparse-area protection, at least 1: 1 reduces every neighborhood equally; larger values protect sparse areas more. Smaller values are rejected. Default: `1.5`. |
+| <a id="option-drop-rate"></a>`--drop-rate <F>` | `drop_rate` | Density budget decay: each coarser level keeps the next finer level's budget divided by this rate. Larger values thin mid zooms more. A rate at or below one silently disables the budget. Default: `1.75`. |
+| <a id="option-drop-gamma"></a>`--drop-gamma <F>` | `drop_gamma` | Sparse-area protection, at least 1: 1 reduces every neighborhood equally; larger values protect sparse areas more. Smaller values are rejected. Default: `1`. |
 | <a id="option-drop-lines"></a>`--drop-lines` | `drop_lines` | Apply the density budget to lines as well as points: smaller, faster tiles that drop line features at coarse zooms (tippecanoe's `--drop-lines`). |
 | <a id="option-drop-polygons"></a>`--drop-polygons` | `drop_polygons` | Apply the density budget to polygons as well as points. Removing a polygon leaves a hole in a coverage such as admin areas or parcels, so the budget excludes polygons by default (tippecanoe's `--drop-polygons`). Polygons too small to see (outside `square` representation bands), or removed by `--polygon-thinning`, still become placeholder squares, so coarse zooms can hold more features than the budget; `--no-collapse` removes them outside `square` bands. |
 
@@ -540,9 +540,9 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | Option | Python | Description |
 | --- | --- | --- |
 | <a id="option-no-coalesce-lines"></a>`--no-coalesce-lines` | `coalesce_lines=False` | Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique. |
-| <a id="option-coalesce-snap"></a>`--coalesce-snap <F>` | `coalesce_snap` | Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly. Default: `1`. |
-| <a id="option-coalesce-max-level-rows"></a>`--coalesce-max-level-rows <ROWS>` | `coalesce_max_level_rows` | Skip coalescing above this candidate-line count to bound memory. Long lines reach a corresponding geometry-size limit first. Default: `2000000`. |
-| <a id="option-coalesce-junction-angle"></a>`--coalesce-junction-angle <DEG>` | `coalesce_junction_angle` | Continue a line through a junction when the straightest pair turns by at most this many degrees. Set 0 to stop chains at every junction. Default: `0`. |
+| <a id="option-coalesce-snap"></a>`--coalesce-snap <F>` | `coalesce_snap` | Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly. Default: `0`. |
+| <a id="option-coalesce-max-level-rows"></a>`--coalesce-max-level-rows <ROWS>` | `coalesce_max_level_rows` | Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check. |
+| <a id="option-coalesce-junction-angle"></a>`--coalesce-junction-angle <DEG>` | `coalesce_junction_angle` | Continue a line through a junction when the straightest pair turns by at most this many degrees. Set 0 to stop chains at every junction. Default: `60`. |
 
 ### Options
 

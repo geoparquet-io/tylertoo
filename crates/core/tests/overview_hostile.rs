@@ -7,7 +7,7 @@
 //!
 //! Moved here from `crates/core/src/overview/hostile.rs` (#457): the suite
 //! only ever drove the pipeline through its public API (`convert_to_overviews`,
-//! `export_pmtiles`, `OverviewReader`, ...) with real parquet I/O -- exactly
+//! `export_pmtiles`, `check`, ...) with real parquet I/O -- exactly
 //! the kind of full-pipeline test that used to make `cargo test --lib` a trap. As a
 //! `tests/*.rs` integration binary it no longer runs under `--lib`. It is
 //! fast (tiny synthetic fixtures), so it runs in nextest's `quick` profile
@@ -52,6 +52,7 @@ use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions}
 // to this integration-test crate), but it depends only on std and external
 // crates, so `#[path]` can include the same source here and the two can't
 // drift. Not every helper in it is used by this binary.
+mod levels_support;
 #[expect(
     dead_code,
     reason = "#779: this test binary uses a subset of the shared fixture writers"
@@ -59,6 +60,7 @@ use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions}
 #[path = "../src/overview/testutil.rs"]
 mod testutil;
 
+use levels_support::{near, published_names, Levels};
 use testutil::{write_input, write_input_with_f64};
 
 // ============================================================================
@@ -91,11 +93,18 @@ fn read_level_ids_geoms(path: &Path, level: usize) -> Vec<(i64, Geometry<f64>)> 
     use geoarrow::array::from_arrow_array;
     use tylertoo_core::internal::batch_processor::extract_geometries_from_array;
 
-    let reader = OverviewReader::open(path).unwrap();
-    let rdr = reader.read_level(level, None).unwrap();
+    // Partitioning still writes the level-banded format.
+    let batches: Vec<RecordBatch> = match Levels::open(path) {
+        Ok(reader) => reader.read_level(level, None).unwrap().collect(),
+        Err(_) => {
+            let reader = OverviewReader::open(path).unwrap();
+            let read = reader.read_level(level, None).unwrap();
+            Ok(read.map(Result::unwrap).collect())
+        }
+    }
+    .unwrap();
     let mut out = Vec::new();
-    for batch in rdr {
-        let batch = batch.unwrap();
+    for batch in batches {
         let schema = batch.schema();
         let ids = batch
             .column(schema.index_of("id").unwrap())
@@ -168,6 +177,13 @@ fn make_valid_overview(out: &Path) {
     convert_to_overviews(tin.path(), out, &opts()).unwrap();
 }
 
+/// One in the level-banded format, which partitioning still writes (#840).
+fn make_banded_overview(out: &Path) {
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    write_input(tin.path(), &spread_points(6), true, None);
+    convert_to_overviews(tin.path(), out, &opts().with_mode(Mode::Partitioning)).unwrap();
+}
+
 // ============================================================================
 // Class 1: empty file (0 rows) / all-null geometry column
 // ============================================================================
@@ -217,7 +233,7 @@ fn partial_null_geometry_rows_skipped_with_aligned_attributes() {
     // Canonical level: exactly the 5 non-null rows, each id paired with
     // ITS OWN geometry (regression: misalignment pairs id with the next
     // non-null row's geometry).
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     let rows = read_level_ids_geoms(tout.path(), canonical);
     let expected_ids: Vec<i64> = vec![0, 2, 3, 5, 6];
@@ -239,11 +255,7 @@ fn partial_null_geometry_rows_skipped_with_aligned_attributes() {
             _ => unreachable!(),
         };
         let expected = Point::new(-60.0 + orig as f64 * 20.0, -30.0 + orig as f64 * 12.0);
-        assert_eq!(
-            p,
-            &mercator(&expected.into()).try_into().unwrap(),
-            "id {id}"
-        );
+        assert!(near(g, &mercator(&expected.into())), "id {id}: {p:?}");
     }
 }
 
@@ -268,7 +280,7 @@ fn mercator(g: &Geometry<f64>) -> Geometry<f64> {
 fn export_counts_a_non_finite_overview_vertex() {
     let dir = tempfile::tempdir().unwrap();
     let valid = dir.path().join("valid.parquet");
-    make_valid_overview(&valid);
+    make_banded_overview(&valid);
 
     // Rewrite the overview row group by row group (the level bands must
     // keep their row groups), with row 0's geometry replaced by a square
@@ -369,7 +381,7 @@ fn nonfinite_coordinate_rows_skipped() {
         .unwrap_or_else(|e| panic!("conversion failed: {e}"));
     assert_eq!(report.input_features, 4);
 
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     let rows = read_level_ids_geoms(tout.path(), canonical);
     assert_eq!(
@@ -400,7 +412,7 @@ fn empty_coordinate_geometries_skipped() {
     let report = convert_to_overviews(tin.path(), tout.path(), &opts())
         .unwrap_or_else(|e| panic!("conversion failed: {e}"));
     assert_eq!(report.input_features, 3);
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     let rows = read_level_ids_geoms(tout.path(), canonical);
     assert_eq!(
@@ -658,7 +670,7 @@ fn geometry_collection_passes_through() {
     let report = convert_to_overviews(tin.path(), tout.path(), &opts())
         .unwrap_or_else(|e| panic!("conversion failed: {e}"));
     assert_eq!(report.input_features, 4);
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     let rows = read_level_ids_geoms(tout.path(), canonical);
     assert!(
@@ -855,7 +867,7 @@ fn antimeridian_and_pole_features_convert() {
         "failures: {:?}",
         vr.failures().collect::<Vec<_>>()
     );
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     assert_eq!(read_level_ids_geoms(tout.path(), canonical).len(), 5);
 }
@@ -876,7 +888,7 @@ fn single_point_dataset_converts() {
     let vr = validate_file(tout.path()).unwrap();
     assert!(vr.is_valid());
     // The single point survives at every emitted level.
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     for l in 0..reader.num_levels() {
         assert_eq!(read_level_ids_geoms(tout.path(), l).len(), 1, "level={l}");
     }
@@ -896,7 +908,7 @@ fn all_identical_geometries_convert() {
     let vr = validate_file(tout.path()).unwrap();
     assert!(vr.is_valid());
     // Coarse levels keep exactly one cell winner; canonical keeps all 10.
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     assert_eq!(read_level_ids_geoms(tout.path(), 0).len(), 1);
     assert_eq!(read_level_ids_geoms(tout.path(), canonical).len(), 10);
@@ -927,7 +939,7 @@ fn extent_smaller_than_finest_gsd_converts() {
     assert_eq!(report.input_features, 5);
     let vr = validate_file(tout.path()).unwrap();
     assert!(vr.is_valid());
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let canonical = reader.num_levels() - 1;
     assert_eq!(read_level_ids_geoms(tout.path(), 0).len(), 1);
     assert_eq!(read_level_ids_geoms(tout.path(), canonical).len(), 5);
@@ -1105,18 +1117,6 @@ fn coalesce_nan_knobs_rejected() {
 // Class 7: pre-existing reserved columns (verify-only; case-insensitive)
 // ============================================================================
 
-/// Field names of an overview output file, in schema order.
-fn output_column_names(path: &Path) -> Vec<String> {
-    let file = std::fs::File::open(path).unwrap();
-    let builder = open_parquet(file).unwrap();
-    builder
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect()
-}
-
 #[test]
 fn reserved_columns_auto_renamed_case_insensitive() {
     // #288: a source property colliding (case-insensitively) with a reserved
@@ -1131,7 +1131,7 @@ fn reserved_columns_auto_renamed_case_insensitive() {
     write_input(tin.path(), &spread_points(3), true, Some("LEVEL"));
     convert_to_overviews(tin.path(), tout.path(), &opts())
         .unwrap_or_else(|e| panic!("expected auto-rename, got {e}"));
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     assert_eq!(
         names
             .iter()
@@ -1151,7 +1151,7 @@ fn reserved_columns_auto_renamed_case_insensitive() {
     write_input(tin.path(), &spread_points(3), true, Some("Point_Count"));
     let o = opts().with_cluster(true);
     convert_to_overviews(tin.path(), tout.path(), &o).expect("Point_Count auto-renamed");
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     assert!(
         names.iter().any(|n| n == "Point_Count_"),
         "renamed source column present, names={names:?}"
@@ -1170,7 +1170,7 @@ fn reserved_columns_auto_renamed_case_insensitive() {
     let tout = tempfile::NamedTempFile::new().unwrap();
     write_input(tin.path(), &spread_points(3), true, Some("COALESCED_COUNT"));
     convert_to_overviews(tin.path(), tout.path(), &opts()).expect("COALESCED_COUNT auto-renamed");
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     assert!(
         names.iter().any(|n| n == "COALESCED_COUNT_"),
         "renamed source column present, names={names:?}"
@@ -1194,7 +1194,7 @@ fn renamed_source_column_is_restored_in_the_exported_archive() {
     convert_to_overviews(tin.path(), tov.path(), &opts()).unwrap();
 
     // The intermediate file keeps the rename — the collision is real here.
-    let names = output_column_names(tov.path());
+    let names = published_names(tov.path());
     assert!(
         names.iter().any(|n| n == "level_") && names.iter().any(|n| n == "level"),
         "both columns must coexist in the overview \
@@ -1203,7 +1203,7 @@ fn renamed_source_column_is_restored_in_the_exported_archive() {
 
     // ...and records why, so a later standalone `export-pmtiles` on this
     // file can restore the name without the converting process's state.
-    let renames = OverviewReader::open(tov.path())
+    let renames = Levels::open(tov.path())
         .unwrap()
         .meta()
         .generalization
@@ -1239,8 +1239,8 @@ fn a_source_input_row_column_is_published_and_the_converts_is_marked() {
     let tov = tempfile::NamedTempFile::new().unwrap();
     write_input(tin.path(), &spread_points(6), true, Some("input_row"));
     convert_to_overviews(tin.path(), tov.path(), &opts()).unwrap();
-    let reader = OverviewReader::open(tov.path()).unwrap();
-    let schema = reader.schema();
+    let overview = open_parquet(std::fs::File::open(tov.path()).unwrap()).unwrap();
+    let schema = overview.schema();
     let ours = schema.field_with_name("input_row").unwrap();
     assert!(
         ours.metadata().contains_key("tylertoo:input_row"),
@@ -1509,7 +1509,7 @@ fn level_strong_counts(path: &Path, min_mag: f64) -> Vec<usize> {
     use arrow_array::types::Float64Type;
     use arrow_array::Array;
 
-    let reader = OverviewReader::open(path).unwrap();
+    let reader = Levels::open(path).unwrap();
     let n = reader.meta().levels.len();
     (0..n)
         .map(|level| {
@@ -1624,7 +1624,7 @@ fn footer_entry_zoom(
     output: &Path,
 ) -> Option<tylertoo_core::internal::overview::level::EntryZoomProvenance> {
     convert_to_overviews(input, output, options).unwrap();
-    let reader = OverviewReader::open(output).unwrap();
+    let reader = Levels::open(output).unwrap();
     reader
         .meta()
         .generalization
@@ -1702,7 +1702,7 @@ fn entry_zoom_ladder_is_recorded_in_the_footer() {
             "the footer must record the resolved ladder"
         );
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let g = reader.meta().generalization.as_ref().unwrap();
         // The ranking block keeps its meaning: the cell-winner tier for
         // the features the ladder leaves to ordinary thinning.
@@ -1776,7 +1776,7 @@ fn entry_zoom_provenance_names_the_renamed_column() {
     let got = footer_entry_zoom(&o, tin.path(), tout.path()).expect("ladder recorded");
     assert_eq!(got.column, "level_");
 
-    let reader = OverviewReader::open(tout.path()).unwrap();
+    let reader = Levels::open(tout.path()).unwrap();
     let g = reader.meta().generalization.as_ref().unwrap();
     let renamed = g.renamed_columns.as_ref().expect("rename recorded");
     assert_eq!(
@@ -1815,7 +1815,7 @@ fn entry_zoom_provenance_survives_a_saved_plan_and_a_zoom_ceiling() {
         "the planned finest zoom, not the ceiling"
     );
     assert_eq!(from_scan.rung_count, 3);
-    let reader = OverviewReader::open(&capped_out).unwrap();
+    let reader = Levels::open(&capped_out).unwrap();
     let g = reader.meta().generalization.as_ref().unwrap();
     assert_eq!(g.zoom_ceiling, Some(4));
     assert!(reader.meta().levels.iter().all(|l| l.zoom <= Some(4)));
@@ -1901,7 +1901,7 @@ fn nan_sort_key_rows_are_keyless_not_dropped() {
         );
         validate_file(tout.path()).unwrap();
 
-        let reader = OverviewReader::open(tout.path()).unwrap();
+        let reader = Levels::open(tout.path()).unwrap();
         let levels = reader.num_levels();
         let ids: Vec<Vec<i64>> = (0..levels)
             .map(|l| {
@@ -2057,7 +2057,7 @@ fn empty_coarse_levels_omitted_with_clustering() {
 #[test]
 fn export_names_an_overview_file_without_geometry() {
     let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_valid_overview(tovr.path());
+    make_banded_overview(tovr.path());
     let open = || open_parquet(std::fs::File::open(tovr.path()).unwrap()).unwrap();
     let source = open();
     let kvs = source
@@ -2134,7 +2134,7 @@ fn export_footer_data_mismatch_errors() {
     // groups: the reader must reject the file on open instead of reading
     // wrong bands (or allocating from hostile row_group_end values).
     let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_valid_overview(tovr.path());
+    make_banded_overview(tovr.path());
 
     // Out-of-range row_group_end.
     let tbad = tempfile::NamedTempFile::new().unwrap();
@@ -2153,7 +2153,7 @@ fn reader_rejects_negative_row_group_end() {
     // A negative row_group_end would wrap through `as usize` into a huge band
     // range; the reader must reject it at open.
     let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_valid_overview(tovr.path());
+    make_banded_overview(tovr.path());
 
     let tbad = tempfile::NamedTempFile::new().unwrap();
     rewrite_with_tampered_footer(tovr.path(), tbad.path(), |v| {
@@ -2372,7 +2372,7 @@ fn bbox_on_the_far_side_of_the_antimeridian_selects_the_overhang() {
     write_input(tin.path(), &geoms, true, None);
     let options = opts().with_bbox(Some([-180.0, -1.0, -179.0, 1.0]));
     convert_to_overviews(tin.path(), tout.path(), &options).unwrap_or_else(|e| panic!("{e}"));
-    let canonical = OverviewReader::open(tout.path()).unwrap().num_levels() - 1;
+    let canonical = Levels::open(tout.path()).unwrap().num_levels() - 1;
     let ids: Vec<i64> = read_level_ids_geoms(tout.path(), canonical)
         .into_iter()
         .map(|(id, _)| id)
@@ -2442,7 +2442,7 @@ fn property_selection_narrows_the_overview_columns() {
     let o = opts()
         .with_properties(PropertySelection::default().with_include(Some(vec!["name".to_string()])));
     convert_to_overviews(tin.path(), tout.path(), &o).expect("include converts");
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     assert!(names.contains(&"name".to_string()), "{names:?}");
     assert!(names.contains(&"geometry".to_string()), "{names:?}");
     // #401: the selection does not read the input covering, and the
@@ -2456,7 +2456,7 @@ fn property_selection_narrows_the_overview_columns() {
     let o = opts()
         .with_properties(PropertySelection::default().with_exclude(vec!["extra".to_string()]));
     convert_to_overviews(tin.path(), tout.path(), &o).expect("exclude converts");
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     assert!(names.contains(&"id".to_string()), "{names:?}");
     assert!(names.contains(&"name".to_string()), "{names:?}");
     assert!(!names.contains(&"extra".to_string()), "{names:?}");
@@ -2466,7 +2466,7 @@ fn property_selection_narrows_the_overview_columns() {
     let o = opts().with_properties(PropertySelection::default().with_exclude_all(true));
     let report = convert_to_overviews(tin.path(), tout.path(), &o).expect("exclude_all converts");
     assert_eq!(report.input_features, 4);
-    let names = output_column_names(tout.path());
+    let names = published_names(tout.path());
     for dropped in ["id", "name", "extra"] {
         assert!(!names.contains(&dropped.to_string()), "{names:?}");
     }
@@ -2798,7 +2798,7 @@ fn small_factor_placeholders_reach_the_tiles() {
             })
             .with_simplify(
                 SimplifyOptions::default()
-                    .with_factor(factor)
+                    .with_factor(Some(factor))
                     .with_collapse(CollapseMode::Square),
             );
         let tov = tempfile::NamedTempFile::new().unwrap();

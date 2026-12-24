@@ -313,11 +313,21 @@ fn every_level_equals_the_per_level_engines() {
     };
     let mut no_cascade = base.clone();
     no_cascade.simplify.cascade = false;
+    // As `--max-zoom auto` plans when vertex spacing deepens its choice.
+    let deepened = ConvertOptions {
+        thinning_base_zoom: Some(4),
+        ..base.clone()
+    };
+    let mut deepened_no_cascade = deepened.clone();
+    deepened_no_cascade.simplify.cascade = false;
     let mut drop = base.clone();
     drop.simplify.collapse = CollapseMode::Drop;
     let cases = [
         ("default", base.clone()),
         ("no cascade", no_cascade),
+        ("clusters past a thinning base", clustered(deepened.clone())),
+        ("thinning base", deepened),
+        ("thinning base, no cascade", deepened_no_cascade),
         ("drop", drop),
         ("clusters", clustered(base.clone())),
         (
@@ -589,6 +599,141 @@ fn the_product_declares_the_crs_of_its_coordinates() {
     }
 }
 
+/// The product declares every geometry its source declares, also one only the
+/// `geo` key tells of, and in its own CRS.
+#[test]
+fn the_product_declares_the_other_geometries() {
+    use geoarrow::datatypes::GeoArrowType;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let geoms: Vec<_> = (0..40)
+        .map(|i| square(f64::from(i), 1.0, 0.4).into())
+        .collect();
+    // Whole row groups of nulls, then points of which some have a height.
+    let centre = |i: u32| {
+        let (kind, z) = if i >= 36 { (1001u32, 7f64) } else { (1, 0.0) };
+        let mut wkb = vec![1];
+        wkb.extend(kind.to_le_bytes());
+        wkb.extend((f64::from(i) * 1e5).to_le_bytes());
+        wkb.extend(1e5f64.to_le_bytes());
+        wkb.extend(if kind == 1 {
+            vec![]
+        } else {
+            z.to_le_bytes().to_vec()
+        });
+        (i >= 20).then_some(wkb)
+    };
+    let centres: ArrayRef = Arc::new((0..40).map(centre).collect::<BinaryArray>());
+    super::testutil::write_input_columns(
+        &path("written"),
+        &geoms.into_iter().map(Some).collect::<Vec<_>>(),
+        true,
+        vec![(
+            Field::new("centre", DataType::Binary, true),
+            centres.clone(),
+        )],
+    );
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path("written")).unwrap()).unwrap();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let bare = |f: &Arc<Field>| f.as_ref().clone().with_metadata(Default::default());
+    let fields: Vec<_> = batches[0].schema().fields().iter().map(bare).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let crs = serde_json::json!({"type": "ProjectedCRS", "name": "WGS 84 / Pseudo-Mercator",
+        "id": {"authority": "EPSG", "code": 3857}});
+    let options = ConvertOptions {
+        max_row_group_size: 5,
+        ..zooms(2, 5)
+    };
+    for declared in [crs, serde_json::Value::Null] {
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
+            "geometry": {"encoding": "WKB", "geometry_types": ["Polygon"]},
+            "centre": {"encoding": "WKB", "geometry_types": ["Point"], "crs": declared},
+        }});
+        let keys = vec![tylertoo_io::KeyValue::new("geo".into(), geo.to_string())];
+        let props = tylertoo_io::test_support::WriterProperties::builder()
+            .set_key_value_metadata(Some(keys))
+            .build();
+        let to = std::fs::File::create(path("in")).unwrap();
+        let mut writer =
+            tylertoo_io::test_support::ArrowWriter::try_new(to, schema.clone(), Some(props))
+                .unwrap();
+        for b in &batches {
+            let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
+            writer.write(&b).unwrap();
+        }
+        writer.close().unwrap();
+
+        convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
+            .unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
+        let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+        assert_eq!(out.geometry_name(), Some("geometry"));
+        assert_eq!(out.geometry_columns(), ["centre", "geometry"]);
+        let keys = file.metadata().file_metadata().key_value_metadata();
+        let written = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(written.value.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            written["columns"]["centre"].get("crs"),
+            Some(&declared),
+            "{written}"
+        );
+        assert_eq!(
+            written["columns"]["centre"]["bbox"],
+            serde_json::json!([2e6, 1e5, 3.9e6, 1e5])
+        );
+        assert_eq!(
+            written["columns"]["centre"]["geometry_types"],
+            serde_json::json!(["Point", "Point Z"])
+        );
+        assert!(written["columns"]["geometry"]
+            .get("crs")
+            .is_none_or(|c| c.is_null()));
+        let field = file.schema().field_with_name("centre").unwrap();
+        assert!(GeoArrowType::from_extension_field(field).unwrap().is_some());
+        let read: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+        let mut stored: Vec<_> = read
+            .iter()
+            .flat_map(|b| {
+                let c = b.column_by_name("centre").unwrap().as_binary::<i32>();
+                (0..c.len())
+                    .map(|i| c.is_valid(i).then(|| c.value(i).to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut source: Vec<_> = centres
+            .as_binary::<i32>()
+            .iter()
+            .map(|v| v.map(<[u8]>::to_vec))
+            .collect();
+        stored.sort();
+        source.sort();
+        assert_eq!(stored, source, "its bytes pass through");
+    }
+}
+
+/// Every job of a sharded build snaps to the grid of the whole pyramid, the
+/// coarse one too, whose own levels would do with a wider one.
+#[test]
+fn a_level_ceiling_keeps_the_grid_of_the_whole_ladder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    write(&path("in"), &fixture());
+    let grid = |name: &str, zoom_ceiling| {
+        let options = ConvertOptions {
+            zoom_ceiling,
+            ..zooms(17, 22)
+        };
+        convert_to_overviews_strategy(path("in"), path(name), &options, once(Layout::Working))
+            .unwrap();
+        let file = super::levels::reader::LevelsReader::open(&path(name)).unwrap();
+        file.meta().grid()
+    };
+    let whole = grid("whole", None);
+    assert!(whole.exponent() > crate::world::Grid::for_tiles(18, 4096).exponent());
+    assert_eq!(grid("coarse", Some(18)), whole);
+}
+
 /// A shard replays the plan: its rows are a part of the input, its tables are
 /// trimmed to them, and its file lists only the levels from the pivot on.
 #[test]
@@ -658,6 +803,7 @@ proptest! {
             Just(CollapseMode::Square),
         ],
         ceiling in proptest::option::of(0u8..8),
+        thinning_base in proptest::option::of(0u8..8),
         (read_batch_size, max_row_group_size) in (1usize..70, 1usize..40),
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -670,6 +816,7 @@ proptest! {
             max_row_group_size,
             full_column_stats: full,
             zoom_ceiling: ceiling.map(|c| c.clamp(min_zoom, max_zoom)),
+            thinning_base_zoom: thinning_base.map(|z| z.clamp(min_zoom, max_zoom)),
             ..zooms(min_zoom, max_zoom)
         };
         options.simplify.cascade = cascade;

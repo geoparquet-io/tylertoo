@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use super::super::config::ConfigError;
 use super::super::convert::ConvertOptions;
 use super::super::ladder::EntryZoomLadder;
-use super::super::level::{Mode, OverviewsMeta};
+use super::super::level::{Mode, OverviewsMeta, UNRECORDED_LINE_THINNING};
 use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::writer::recv_in_pool;
 use super::{
@@ -73,15 +73,14 @@ pub(crate) fn check_options(options: &ExportOptions) -> Result<(), ConfigError> 
 ///
 /// [`ConfigError::VariableDepthConflict`] naming the first conflict.
 pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(), ConfigError> {
-    let defaults = super::super::assign::AssignConfig::default();
     let conflict = if sharded {
         Some("--shard (a sharded build)")
     } else if convert.mode == Mode::Partitioning {
         Some("--mode partitioning")
     } else if convert.assign.polygon_thinning > 0.0 {
         Some("--polygon-thinning above 0")
-    } else if convert.assign.line_thinning != defaults.line_thinning {
-        Some("a non-default --line-thinning")
+    } else if convert.assign.line_thinning > UNRECORDED_LINE_THINNING {
+        Some("--line-thinning above 1")
     } else if convert.density.enabled && convert.density.kinds.lines {
         Some("--drop-lines")
     } else if convert.density.enabled && convert.density.kinds.polygons {
@@ -116,8 +115,11 @@ pub(crate) fn check_file(meta: &OverviewsMeta, mode: Mode) -> Result<(), ConfigE
         ))
     } else if g.is_some_and(|g| g.levels.iter().any(|l| l.thinning_factor > 0.0)) {
         Some("an overview built with --polygon-thinning above 0".to_string())
-    } else if g.is_some_and(|g| g.line_thinning.is_some()) {
-        Some("an overview built with a non-default --line-thinning".to_string())
+    } else if g
+        .and_then(|g| g.line_thinning)
+        .is_some_and(|t| t > UNRECORDED_LINE_THINNING)
+    {
+        Some("an overview built with --line-thinning above 1".to_string())
     } else if density.is_some_and(|d| d.drop_lines) {
         Some("an overview built with --drop-lines".to_string())
     } else if density.is_some_and(|d| d.drop_polygons) {
@@ -428,11 +430,14 @@ fn add_runs(into: &mut [HashMap<u64, usize>], runs: Vec<Vec<Vec<(u64, usize)>>>)
 }
 
 /// How [`VdScan::fold`] gets a batch's rows one by one when it needs them:
-/// row-aligned bboxes (`None` for a null row), or the decoded geometries.
+/// row-aligned bboxes (`None` for a null row), or those and which are points.
 pub(super) struct RowSource<'a> {
     pub(super) bboxes: &'a dyn Fn() -> Result<Vec<Option<TileBounds>>, ExportError>,
-    pub(super) geometries: &'a dyn Fn() -> Result<Vec<Option<geo::Geometry<f64>>>, ExportError>,
+    pub(super) kinds: &'a dyn Fn() -> Result<RowKinds, ExportError>,
 }
+
+/// Each row's box, `None` for a null row, and whether it is a point.
+pub(super) type RowKinds = (Vec<Option<TileBounds>>, Vec<bool>);
 
 /// The scan's variable-depth side: everything rule A′ needs, gathered in
 /// the scan's one read of every band. The canonical band is sized at every
@@ -457,10 +462,10 @@ pub(super) struct VdScan {
     /// The canonical band's point rows at each level's zoom, when the band
     /// is mixed.
     canonical_points: Vec<HashMap<u64, usize>>,
-    /// The canonical band's bboxes, and its point rows' when it is mixed,
-    /// until `finish` sizes them.
+    /// The canonical band's bboxes until `finish` sizes them, and whether
+    /// each is a point's when the band may be mixed.
     canonical_rows: Vec<TileBounds>,
-    canonical_point_rows: Vec<TileBounds>,
+    canonical_is_point: Vec<bool>,
     /// Each mixed band's point rows at its own zoom.
     level_points: Vec<HashMap<u64, usize>>,
     /// Bad tiles found while reading: clusters and early releases.
@@ -517,7 +522,7 @@ impl VdScan {
             canonical_counts: vec![HashMap::new(); n],
             canonical_points: vec![HashMap::new(); n],
             canonical_rows: Vec::new(),
-            canonical_point_rows: Vec::new(),
+            canonical_is_point: Vec::new(),
             level_points: vec![HashMap::new(); n],
             bad: Vec::new(),
             zooms,
@@ -531,7 +536,7 @@ impl VdScan {
         self.canonical_counts = vec![HashMap::new(); n];
         self.canonical_points = vec![HashMap::new(); n];
         self.canonical_rows = Vec::new();
-        self.canonical_point_rows = Vec::new();
+        self.canonical_is_point = Vec::new();
         self.level_points = vec![HashMap::new(); n];
         self.bad.clear();
     }
@@ -558,7 +563,6 @@ impl VdScan {
         batch: &RecordBatch,
         bboxes: &[Option<TileBounds>],
         rows: &RowSource<'_>,
-        plane: FilePlane,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
         if j < self.first_probed {
@@ -570,23 +574,8 @@ impl VdScan {
             || (!canonical && self.cluster_column.is_some())
             || (canonical && self.release.is_some());
         // Row-aligned bboxes and point flags, decoded only when needed.
-        let decoded: Option<(Vec<Option<TileBounds>>, Vec<bool>)> = if mixed {
-            let geoms = (rows.geometries)()?;
-            Some((
-                geoms
-                    .iter()
-                    .map(|g| g.as_ref().and_then(|g| plane.geometry_box(g)))
-                    .collect(),
-                geoms
-                    .iter()
-                    .map(|g| {
-                        matches!(
-                            g,
-                            Some(geo::Geometry::Point(_) | geo::Geometry::MultiPoint(_))
-                        )
-                    })
-                    .collect(),
-            ))
+        let decoded: Option<RowKinds> = if mixed {
+            Some((rows.kinds)()?)
         } else if per_row && bboxes.len() != batch.num_rows() {
             Some(((rows.bboxes)()?, Vec::new()))
         } else {
@@ -603,10 +592,10 @@ impl VdScan {
         if canonical {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
-            self.canonical_rows.extend(bboxes.iter().flatten());
+            self.canonical_rows.extend(aligned.iter().flatten());
             if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
-                self.canonical_point_rows
-                    .extend(points(flags).into_iter().flatten());
+                let drawn = aligned.iter().zip(flags).filter(|(b, _)| b.is_some());
+                self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
             }
             if let Some(release) = &self.release {
                 // A row is bad in every tile a coarser level's own buffer
@@ -665,28 +654,38 @@ impl VdScan {
     pub(super) fn finish(mut self, scans: &[LevelScan], opts: &ExportOptions) -> VdPlan {
         let first = self.first_probed;
         let coarser = &self.zooms[first..self.canonical];
+        let rows = std::mem::take(&mut self.canonical_rows);
+        let mut canonical_kinds = self.kinds[self.canonical];
+        if canonical_kinds == Kinds::Mixed {
+            // A footer that names no kinds may hold rows of one all the same.
+            let is_point = std::mem::take(&mut self.canonical_is_point);
+            canonical_kinds = match is_point.iter().filter(|&&p| p).count() {
+                0 => Kinds::NoPoints,
+                n if n == rows.len() => Kinds::Points,
+                _ => Kinds::Mixed,
+            };
+            if canonical_kinds == Kinds::Mixed {
+                let points = rows.iter().zip(&is_point).filter(|(_, &p)| p);
+                let points: Vec<TileBounds> = points.map(|(b, _)| *b).collect();
+                add_runs(
+                    &mut self.canonical_points[first..],
+                    member_runs(&points, coarser, opts),
+                );
+            }
+        }
         add_runs(
             &mut self.canonical_counts[first..],
-            member_runs(&std::mem::take(&mut self.canonical_rows), coarser, opts),
+            member_runs(&rows, coarser, opts),
         );
-        add_runs(
-            &mut self.canonical_points[first..],
-            member_runs(
-                &std::mem::take(&mut self.canonical_point_rows),
-                coarser,
-                opts,
-            ),
-        );
-        let mut policy = StopPolicy::default();
-        for (zoom, key) in std::mem::take(&mut self.bad) {
-            policy.block(zoom, key);
-        }
-        let canonical_kinds = self.kinds[self.canonical];
         // With both kinds in the canonical band and polygons that may
         // stand as points, an equal count proves nothing: a collapsed
         // polygon can replace a thinned point. Every tile with a point
         // is blocked instead.
         let unprovable = self.collapsed_points && canonical_kinds == Kinds::Mixed;
+        let mut policy = StopPolicy::default();
+        for (zoom, key) in std::mem::take(&mut self.bad) {
+            policy.block(zoom, key);
+        }
         let empty = HashMap::new();
         // Each level compares on its own, so the levels run in parallel.
         let bad: Vec<(u8, Vec<u64>)> = (self.first_probed..self.canonical)
@@ -1497,6 +1496,28 @@ mod tests {
         let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
         super::check_file(&meta, Mode::Duplicating).expect("a default overview is accepted");
 
+        // #964: 1 was the default, so files do not record it; any other
+        // value is recorded, and only one that drops more lines is refused.
+        for (factor, recorded, accepted) in [
+            (0.0, Some(0.0), true),
+            (1.0, None, true),
+            (2.0, Some(2.0), false),
+        ] {
+            let mut convert = ConvertOptions::default();
+            convert.assign.line_thinning = factor;
+            assert_eq!(super::check_convert(&convert, false).is_ok(), accepted);
+            let ov = overview(dir.path(), 64, convert);
+            let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
+            assert_eq!(
+                meta.generalization.as_ref().unwrap().line_thinning,
+                recorded
+            );
+            assert_eq!(
+                super::check_file(&meta, Mode::Duplicating).is_ok(),
+                accepted
+            );
+        }
+
         let mut thinned = meta.clone();
         thinned.generalization.as_mut().unwrap().levels[0].thinning_factor = 1.0;
         let err = super::check_file(&thinned, Mode::Duplicating).unwrap_err();
@@ -1605,11 +1626,14 @@ mod tests {
         let reader = super::OverviewFile::open(ov).unwrap();
         let meta = reader.meta().clone();
         let zooms = resolve_level_zooms(&meta, reader.num_levels()).unwrap();
+        let finest = *zooms.last().unwrap();
         let mut scan = VdScan::new(&meta, reader.geo_metadata_json(), zooms).unwrap();
         let scans = scan_all_levels(
             &reader,
             test_band(&reader),
-            super::super::plane::FilePlane::new(super::super::Crs::Epsg3857, 14, &vd()),
+            reader
+                .plane(finest, &vd(), &crate::diagnostics::Diagnostics::default())
+                .unwrap(),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),

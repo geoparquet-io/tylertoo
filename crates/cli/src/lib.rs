@@ -888,9 +888,10 @@ fn resolve_tiles_job(
     };
     validate(options)?;
     // The options' zoom range: `--band` sets it in place of the flags.
+    let asked = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (min_zoom, max_zoom) = match options.convert.levels {
         tylertoo_core::LevelPlan::ZoomRange { min_zoom, max_zoom } => (min_zoom, max_zoom),
-        _ => (args.min_zoom, args.max_zoom.plan_zoom()),
+        _ => (args.min_zoom, asked.plan_zoom()),
     };
     let shard = resolve_shard_job(args.shard.as_deref(), args.shard_plan.as_deref(), max_zoom)?;
     if let Some(job) = &shard {
@@ -922,7 +923,7 @@ fn resolve_tiles_job(
             );
         } else {
             let finest = if options.convert.auto_max_zoom {
-                args.max_zoom
+                asked
             } else {
                 MaxZoom::Fixed(max_zoom)
             };
@@ -3730,7 +3731,7 @@ mod tests {
         );
         // The generalization knobs ARE still all off — that half is unchanged,
         // which is what keeps the partitioning guard firing.
-        assert!(laddered.simplify.factor == 0.0 && !laddered.density.enabled);
+        assert!(laddered.simplify.factor == Some(0.0) && !laddered.density.enabled);
 
         // Without a ladder, --verbatim is still verbatim.
         assert!(verbatim_opts(&["--verbatim"]).is_verbatim());
@@ -3805,7 +3806,11 @@ mod tests {
             "--line-visibility",
             "3.0",
         ]);
-        assert_eq!(opts.simplify.factor, 0.5, "explicit --simplify-factor");
+        assert_eq!(
+            opts.simplify.factor,
+            Some(0.5),
+            "explicit --simplify-factor"
+        );
         assert_eq!(
             opts.assign.polygon_thinning, 2.0,
             "explicit --polygon-thinning"
@@ -3823,18 +3828,18 @@ mod tests {
 
         // And bare --verbatim still zeroes the lot.
         let bare = verbatim_opts(&["--verbatim"]);
-        assert_eq!(bare.simplify.factor, 0.0);
+        assert_eq!(bare.simplify.factor, Some(0.0));
         assert_eq!(bare.assign.polygon_thinning, 0.0);
         assert_eq!(bare.assign.line_visibility, 0.0);
 
         // A default run is unchanged.
         let plain = verbatim_opts(&[]);
-        assert_eq!(plain.simplify.factor, 1.0);
+        assert_eq!(plain.simplify.factor, None);
         assert_eq!(plain.assign.polygon_thinning, 0.0);
-        assert_eq!(plain.assign.line_visibility, 2.0);
+        assert_eq!(plain.assign.line_visibility, 12.0);
         assert_eq!(plain.assign.polygon_visibility, 2.0);
-        assert_eq!(plain.assign.line_thinning, 1.0);
-        assert_eq!(plain.assign.point_thinning, 4.0);
+        assert_eq!(plain.assign.line_thinning, 0.0);
+        assert_eq!(plain.assign.point_thinning, 2.0);
     }
 
     #[test]
@@ -3976,10 +3981,13 @@ mod tests {
     fn max_zoom_flag_parses_numbers_and_auto() {
         assert_eq!(
             parse_tiles(&["--max-zoom", "9"]).max_zoom,
-            MaxZoom::Fixed(9)
+            Some(MaxZoom::Fixed(9))
         );
-        assert_eq!(parse_tiles(&["--max-zoom", "AUTO"]).max_zoom, MaxZoom::Auto);
-        assert_eq!(parse_tiles(&[]).max_zoom, MaxZoom::Fixed(14));
+        assert_eq!(
+            parse_tiles(&["--max-zoom", "AUTO"]).max_zoom,
+            Some(MaxZoom::Auto)
+        );
+        assert_eq!(parse_tiles(&[]).max_zoom, None);
     }
 
     /// #444/#788: `--max-zoom` becomes the options' level plan and auto flag
@@ -4000,6 +4008,40 @@ mod tests {
             LevelPlan::ZoomRange { max_zoom, .. }
                 if max_zoom == MaxZoom::Auto.plan_zoom()
         ));
+    }
+
+    /// #964: no `--max-zoom` is `auto`, but a sharded job keeps z14: every job
+    /// would sample the whole input, and could pick a zoom above the pivot.
+    #[test]
+    fn no_max_zoom_is_auto_except_where_a_fixed_zoom_is_needed() {
+        use tylertoo_core::internal::overview::convert::LevelPlan;
+        for (flags, auto) in [
+            (&[][..], true),
+            (&["--tile-range", "1365..1366"], false),
+            (&["--entry-zoom", "v:0=4,1=12"], false),
+            (&["--magnitude-ladder", "v"], false),
+            (&["--gsd", "1000,500"], false),
+            (&["--representation", "0-13:point"], false),
+            (&["--preset", "tippecanoe"], false),
+            (&["--band", "0-9:geom"], false),
+            (&["--shard", "coarse", "--shard-plan", "s.json"], false),
+        ] {
+            let options = tiles_options(&parse_tiles(flags)).unwrap().convert;
+            assert_eq!(options.auto_max_zoom, auto, "{flags:?}");
+            match options.levels {
+                LevelPlan::ZoomRange { max_zoom, .. } => {
+                    let want = if flags == ["--band", "0-9:geom"] {
+                        9
+                    } else if auto {
+                        MaxZoom::Auto.plan_zoom()
+                    } else {
+                        14
+                    };
+                    assert_eq!(max_zoom, want, "{flags:?}");
+                }
+                _ => assert_eq!(flags[0], "--gsd"),
+            }
+        }
     }
 
     #[test]
@@ -4031,7 +4073,13 @@ mod tests {
 
         // --gsd on `tiles` reaches the same absolute-GSD ladder as `overview`.
         let a = parse_tiles(&["--gsd", "800,400,200"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![800.0, 400.0, 200.0]),
             other => panic!("expected Gsds, got {other:?}"),
         }
@@ -4058,16 +4106,28 @@ mod tests {
         let a = parse_tiles(&["--min-zoom", "30", "--max-zoom", "33"]);
         assert_eq!(
             a.max_zoom,
-            MaxZoom::Fixed(33),
+            Some(MaxZoom::Fixed(33)),
             "the CLI must not silently clamp"
         );
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::ZoomRange { max_zoom, .. } => assert_eq!(max_zoom, 33),
             other => panic!("expected ZoomRange, got {other:?}"),
         }
 
         let a = parse_tiles(&["--gsd", "0.000005"]);
-        match resolve_level_plan(a.gsd.as_deref(), a.min_zoom, a.max_zoom.plan_zoom()).unwrap() {
+        match resolve_level_plan(
+            a.gsd.as_deref(),
+            a.min_zoom,
+            a.max_zoom.unwrap_or(MaxZoom::Auto).plan_zoom(),
+        )
+        .unwrap()
+        {
             LevelPlan::Gsds(gsds) => assert_eq!(gsds, vec![0.000_005]),
             other => panic!("expected Gsds, got {other:?}"),
         }

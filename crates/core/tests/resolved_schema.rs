@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use tylertoo_core::internal::input_set::ConvertSource;
 use tylertoo_core::internal::overview::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
 use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions};
-use tylertoo_core::internal::overview::reader::OverviewReader;
-use tylertoo_core::internal::resolved_schema::{ResolvedSchema, RESOLVED_SCHEMA_KEY};
+use tylertoo_core::internal::resolved_schema::ResolvedSchema;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,8 +28,8 @@ fn shape_descriptor_survives_convert_check_export_and_auto_zoom() {
     let temp = tempfile::tempdir().unwrap();
     let overview = temp.path().join("overview.parquet");
     convert_to_overviews(&input, &overview, &options).unwrap();
-    let reader = OverviewReader::open(&overview).unwrap();
-    let out = reader.resolved_schema();
+    let reader = ConvertSource::resolve_path(&overview).unwrap();
+    let out = reader.resolved_schema().unwrap();
     assert_eq!(out.geometry_name(), Some("SHAPE"));
     assert!(out.covering().is_some());
     assert!(out.bounds().iter().all(Option::is_some));
@@ -39,14 +38,6 @@ fn shape_descriptor_survives_convert_check_export_and_auto_zoom() {
         .properties()
         .iter()
         .all(|&i| Some(i) != out.geometry_index() && out.schema().field(i).name() != "level"));
-    let metadata =
-        tylertoo_io::read_parquet_metadata(&std::fs::File::open(&overview).unwrap()).unwrap();
-    assert!(metadata
-        .file_metadata()
-        .key_value_metadata()
-        .unwrap()
-        .iter()
-        .any(|kv| kv.key == RESOLVED_SCHEMA_KEY));
     let overview_source = ConvertSource::resolve_path(&overview).unwrap();
     assert_eq!(
         overview_source.resolved_schema().unwrap().geometry_name(),

@@ -950,8 +950,8 @@ pub(super) fn collect_chunks(
 }
 
 /// Decode a batch's geometry column to `geo::Geometry` (geoarrow, no WKB
-/// round trip), reprojecting EPSG:3857 input to lon/lat — shared by both
-/// pass-2 paths. #535: charged to `decode`, per chunk (core-seconds).
+/// round trip), in world units. Shared by both pass-2 paths. #535: charged to
+/// `decode`, per chunk (core-seconds).
 ///
 /// PERF (#740): the decode runs over row chunks in the pool. It used to be
 /// one serial pass on the wave's consumer thread, about 28% of that
@@ -1099,9 +1099,7 @@ pub(super) fn finest_zoom_geometry<'g>(
     opts: &ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> std::borrow::Cow<'g, Geometry<f64>> {
-    use super::super::simplify::{
-        level_tolerance, simplify_line_vertices_only, simplify_polygon_vertices_only,
-    };
+    use super::super::simplify::{level_tolerance, simplify_vertices_only};
     let line = matches!(geom, Geometry::LineString(_) | Geometry::MultiLineString(_));
     let factor = finest_factor(line, opts);
     let Some((zoom, pins)) = finest.filter(|_| factor > 0.0) else {
@@ -1110,24 +1108,8 @@ pub(super) fn finest_zoom_geometry<'g>(
     // Metres to world units, whatever the file's CRS.
     let gsd = super::super::level::gsd(zoom) / crate::tile::WEBMERC_HALF_M * HALF_WORLD;
     let tol = level_tolerance(gsd, factor);
-    // Part by part and ring by ring, so nothing but vertices goes: a part or
-    // ring under the tolerance keeps its own geometry, as a whole feature
-    // does, since at the finest level it can still span tile units.
-    let line = |ls| simplify_line_vertices_only(ls, tol);
-    let polygon = |p| simplify_polygon_vertices_only(p, tol, pins, diagnostics);
-    let out = match geom {
-        Geometry::LineString(ls) => Geometry::LineString(line(ls)),
-        Geometry::MultiLineString(m) => {
-            Geometry::MultiLineString(geo::MultiLineString::new(m.0.iter().map(line).collect()))
-        }
-        Geometry::Polygon(p) => Geometry::Polygon(polygon(p)),
-        Geometry::MultiPolygon(m) => {
-            Geometry::MultiPolygon(geo::MultiPolygon::new(m.0.iter().map(polygon).collect()))
-        }
-        // Points have nothing to simplify; a collection keeps its members.
-        _ => return std::borrow::Cow::Borrowed(geom),
-    };
-    std::borrow::Cow::Owned(out)
+    simplify_vertices_only(geom, tol, pins, diagnostics)
+        .map_or(std::borrow::Cow::Borrowed(geom), std::borrow::Cow::Owned)
 }
 
 /// The factor [`finest_zoom_geometry`] simplifies lines, or polygons, by.
