@@ -702,6 +702,28 @@ fn the_product_declares_the_other_geometries() {
     }
 }
 
+/// Every job of a sharded build snaps to the grid of the whole pyramid, the
+/// coarse one too, whose own levels would do with a wider one.
+#[test]
+fn a_level_ceiling_keeps_the_grid_of_the_whole_ladder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    write(&path("in"), &fixture());
+    let grid = |name: &str, zoom_ceiling| {
+        let options = ConvertOptions {
+            zoom_ceiling,
+            ..zooms(17, 22)
+        };
+        convert_to_overviews_strategy(path("in"), path(name), &options, once(Layout::Working))
+            .unwrap();
+        let file = super::levels::reader::LevelsReader::open(&path(name)).unwrap();
+        file.meta().grid()
+    };
+    let whole = grid("whole", None);
+    assert!(whole.exponent() > crate::world::Grid::for_tiles(18, 4096).exponent());
+    assert_eq!(grid("coarse", Some(18)), whole);
+}
+
 /// A shard replays the plan: its rows are a part of the input, its tables are
 /// trimmed to them, and its file lists only the levels from the pivot on.
 #[test]

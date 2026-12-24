@@ -1117,7 +1117,6 @@ fn coalesce_nan_knobs_rejected() {
 // Class 7: pre-existing reserved columns (verify-only; case-insensitive)
 // ============================================================================
 
-/// Field names of an overview output file, in schema order.
 #[test]
 fn reserved_columns_auto_renamed_case_insensitive() {
     // #288: a source property colliding (case-insensitively) with a reserved

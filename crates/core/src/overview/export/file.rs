@@ -213,7 +213,7 @@ impl OverviewFile {
                 if Grid::for_tiles(finest_zoom, opts.extent).exponent() > grid.exponent() {
                     return Err(ReaderError::Conformance(format!(
                         "{}: an extent of {} is finer than the grid this file's coordinates are \
-                         on; convert the source again for that extent, or export at a smaller one",
+                         on; make the tiles from the source, with `tiles`, or export at a smaller one",
                         f.path.display(),
                         opts.extent
                     ))
