@@ -1006,7 +1006,8 @@ fn sharded_build_matches_monolithic_with_merge_floors() {
     let input = dir.path().join("squares.parquet");
     write_dense_squares(&input);
     let build = |scope| Build {
-        min_zoom: 0,
+        // One coarse zoom: the floors under test are the data shards'.
+        min_zoom: 6,
         max_zoom: 8,
         pivot: 7,
         shards: 3,
@@ -1044,7 +1045,8 @@ fn sharded_build_matches_monolithic_with_merge_floors_and_a_feature_order() {
     let input = dir.path().join("squares.parquet");
     write_dense_squares(&input);
     let build = Build {
-        min_zoom: 0,
+        // One coarse zoom: the floors under test are the data shards'.
+        min_zoom: 6,
         max_zoom: 8,
         pivot: 7,
         shards: 3,
