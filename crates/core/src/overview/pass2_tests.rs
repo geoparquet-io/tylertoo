@@ -9,7 +9,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use geo::{Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon};
+use geo::{
+    Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon, Validation,
+};
 use geoarrow::array::from_arrow_array;
 use proptest::prelude::*;
 
@@ -251,28 +253,23 @@ fn clustered(options: ConvertOptions) -> ConvertOptions {
     }
 }
 
-/// A thin river whose sides cross once z5 simplifies it, and are repaired:
-/// z4 looks different from the repaired shape and from the source.
+/// A thin river whose z4 shape differs when z5 is not drawn first.
 fn river() -> Polygon<f64> {
     let ring = vec![
-        (100.000, 9.956),
-        (100.040, 9.967),
-        (100.080, 10.013),
-        (100.120, 10.015),
-        (100.160, 10.061),
-        (100.200, 10.075),
-        (100.240, 10.102),
-        (100.280, 10.101),
-        (100.285, 10.106),
-        (100.241, 10.107),
-        (100.209, 10.080),
-        (100.163, 10.066),
-        (100.126, 10.020),
-        (100.085, 10.018),
-        (100.048, 9.972),
-        (100.001, 9.961),
+        (100.000, 10.027),
+        (100.040, 10.035),
+        (100.080, 10.069),
+        (100.120, 10.092),
+        (100.160, 10.098),
+        (100.164, 10.120),
+        (100.122, 10.114),
+        (100.090, 10.091),
+        (100.048, 10.057),
+        (100.008, 10.049),
     ];
-    Polygon::new(LineString::from(ring), vec![])
+    let river = Polygon::new(LineString::from(ring), vec![]);
+    assert!(river.is_valid(), "the source itself needs no repair");
+    river
 }
 
 /// Clumped points, chains of short lines, dust and large polygons, a river, a
