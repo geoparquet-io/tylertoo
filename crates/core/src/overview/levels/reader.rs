@@ -107,16 +107,6 @@ impl LevelsReader {
         &self.resolved
     }
 
-    /// The GeoParquet `geo` footer object, which a working file has not.
-    pub(in crate::overview) fn geo_metadata_json(&self) -> Option<&str> {
-        let metadata = self.metadata.metadata().file_metadata();
-        let geo = metadata
-            .key_value_metadata()?
-            .iter()
-            .find(|kv| kv.key == "geo")?;
-        geo.value.as_deref()
-    }
-
     /// The columns of a level, the same for every one: the properties under
     /// their published names, then [`INPUT_ROW_COLUMN`] and
     /// [`LEVELS_COLUMN`], here the level's packed geometry.

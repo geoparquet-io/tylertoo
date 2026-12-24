@@ -428,11 +428,14 @@ fn add_runs(into: &mut [HashMap<u64, usize>], runs: Vec<Vec<Vec<(u64, usize)>>>)
 }
 
 /// How [`VdScan::fold`] gets a batch's rows one by one when it needs them:
-/// row-aligned bboxes (`None` for a null row), or the decoded geometries.
+/// row-aligned bboxes (`None` for a null row), or those and which are points.
 pub(super) struct RowSource<'a> {
     pub(super) bboxes: &'a dyn Fn() -> Result<Vec<Option<TileBounds>>, ExportError>,
-    pub(super) geometries: &'a dyn Fn() -> Result<Vec<Option<geo::Geometry<f64>>>, ExportError>,
+    pub(super) kinds: &'a dyn Fn() -> Result<RowKinds, ExportError>,
 }
+
+/// Each row's box, `None` for a null row, and whether it is a point.
+pub(super) type RowKinds = (Vec<Option<TileBounds>>, Vec<bool>);
 
 /// The scan's variable-depth side: everything rule A′ needs, gathered in
 /// the scan's one read of every band. The canonical band is sized at every
@@ -558,7 +561,6 @@ impl VdScan {
         batch: &RecordBatch,
         bboxes: &[Option<TileBounds>],
         rows: &RowSource<'_>,
-        plane: FilePlane,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
         if j < self.first_probed {
@@ -570,23 +572,8 @@ impl VdScan {
             || (!canonical && self.cluster_column.is_some())
             || (canonical && self.release.is_some());
         // Row-aligned bboxes and point flags, decoded only when needed.
-        let decoded: Option<(Vec<Option<TileBounds>>, Vec<bool>)> = if mixed {
-            let geoms = (rows.geometries)()?;
-            Some((
-                geoms
-                    .iter()
-                    .map(|g| g.as_ref().and_then(|g| plane.geometry_box(g)))
-                    .collect(),
-                geoms
-                    .iter()
-                    .map(|g| {
-                        matches!(
-                            g,
-                            Some(geo::Geometry::Point(_) | geo::Geometry::MultiPoint(_))
-                        )
-                    })
-                    .collect(),
-            ))
+        let decoded: Option<RowKinds> = if mixed {
+            Some((rows.kinds)()?)
         } else if per_row && bboxes.len() != batch.num_rows() {
             Some(((rows.bboxes)()?, Vec::new()))
         } else {
@@ -663,6 +650,13 @@ impl VdScan {
     /// Compare every band's point counts with the canonical band's, and
     /// build the policy. `scans` are the scan's own per-level results.
     pub(super) fn finish(mut self, scans: &[LevelScan], opts: &ExportOptions) -> VdPlan {
+        // With both kinds in the canonical band and polygons that may
+        // stand as points, an equal count proves nothing: a collapsed
+        // polygon can replace a thinned point. Every tile with a point
+        // is blocked instead.
+        let unprovable = self.collapsed_points
+            && self.kinds[self.canonical] == Kinds::Mixed
+            && self.canonical_point_rows.len() < self.canonical_rows.len();
         let first = self.first_probed;
         let coarser = &self.zooms[first..self.canonical];
         add_runs(
@@ -682,11 +676,6 @@ impl VdScan {
             policy.block(zoom, key);
         }
         let canonical_kinds = self.kinds[self.canonical];
-        // With both kinds in the canonical band and polygons that may
-        // stand as points, an equal count proves nothing: a collapsed
-        // polygon can replace a thinned point. Every tile with a point
-        // is blocked instead.
-        let unprovable = self.collapsed_points && canonical_kinds == Kinds::Mixed;
         let empty = HashMap::new();
         // Each level compares on its own, so the levels run in parallel.
         let bad: Vec<(u8, Vec<u64>)> = (self.first_probed..self.canonical)
@@ -1605,11 +1594,14 @@ mod tests {
         let reader = super::OverviewFile::open(ov).unwrap();
         let meta = reader.meta().clone();
         let zooms = resolve_level_zooms(&meta, reader.num_levels()).unwrap();
+        let finest = *zooms.last().unwrap();
         let mut scan = VdScan::new(&meta, reader.geo_metadata_json(), zooms).unwrap();
         let scans = scan_all_levels(
             &reader,
             test_band(&reader),
-            super::super::plane::FilePlane::new(super::super::Crs::Epsg3857, 14, &vd()),
+            reader
+                .plane(finest, &vd(), &crate::diagnostics::Diagnostics::default())
+                .unwrap(),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),

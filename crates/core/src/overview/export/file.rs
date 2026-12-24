@@ -48,6 +48,13 @@ impl FeatureOnce {
                 path.display()
             )));
         }
+        // One entry a level, as a level-banded footer has.
+        let mut generalization = file.generalization.clone();
+        if let Some(g) = &mut generalization {
+            if g.levels.len() == file.levels.len() {
+                g.levels = levels.iter().map(|&k| g.levels[k].clone()).collect();
+            }
+        }
         let meta = OverviewsMeta {
             version: String::new(),
             mode: Some(Mode::Duplicating),
@@ -60,7 +67,7 @@ impl FeatureOnce {
                     zoom: file.levels[k].zoom,
                 })
                 .collect(),
-            generalization: file.generalization.clone(),
+            generalization,
         };
         Ok(Self {
             path: path.to_path_buf(),
@@ -170,10 +177,12 @@ impl OverviewFile {
         }
     }
 
+    /// The `geo` key that says what the levels draw. A feature-once file's
+    /// tells of its source geometry alone.
     pub(super) fn geo_metadata_json(&self) -> Option<&str> {
         match self {
             Self::Bands(r) => r.geo_metadata_json(),
-            Self::Once(f) => f.reader.geo_metadata_json(),
+            Self::Once(_) => None,
         }
     }
 
@@ -576,6 +585,15 @@ pub(super) fn packed_boxes(
         .into_par_iter()
         .with_min_len(256)
         .map(|i| Ok(packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox)))
+        .collect()
+}
+
+/// Which rows are a point or multipoint. Their bytes are checked by
+/// [`packed_boxes`].
+pub(super) fn packed_points(column: &dyn arrow_array::Array) -> Vec<bool> {
+    let packed = column.as_binary::<i32>();
+    (0..packed.len())
+        .map(|i| crate::world::is_packed_point(packed.value(i)))
         .collect()
 }
 
