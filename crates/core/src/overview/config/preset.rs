@@ -72,7 +72,7 @@ impl Preset {
             // Unchanged by the preset; tippecanoe agrees (main.cpp:3191).
             base.density.drop_rate = 2.5;
             base.density.gamma = 1.0;
-            base.simplify.factor = 0.25;
+            base.simplify.factor = Some(0.25);
         }
         base
     }
@@ -112,7 +112,7 @@ mod tests {
     type PresetFields = (
         f64,
         f64,
-        f64,
+        Option<f64>,
         u32,
         Option<usize>,
         Option<usize>,
@@ -143,7 +143,7 @@ mod tests {
             (
                 2.5,
                 1.0,
-                0.25,
+                Some(0.25),
                 5,
                 Some(500_000),
                 None,
@@ -155,7 +155,7 @@ mod tests {
         let mut expected = tiles(json!({}));
         expected.convert.density.drop_rate = 2.5;
         expected.convert.density.gamma = 1.0;
-        expected.convert.simplify.factor = 0.25;
+        expected.convert.simplify.factor = Some(0.25);
         expected.export.tile_buffer = 5;
         expected.export.compressed_tile_size_limit = Some(500_000);
         expected.export.tile_size_limit = None;
@@ -199,7 +199,7 @@ mod tests {
             match key {
                 "drop_rate" => expected.0 = 3.0,
                 "drop_gamma" => expected.1 = 2.0,
-                "simplify_factor" => expected.2 = 0.5,
+                "simplify_factor" => expected.2 = Some(0.5),
                 "tile_buffer" => expected.3 = 12,
                 "max_compressed_tile_size" => expected.4 = Some(1_000_000),
                 "tile_size_limit" => expected.5 = Some(4_000_000),

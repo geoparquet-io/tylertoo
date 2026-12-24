@@ -1346,7 +1346,7 @@ mod tests {
     fn eligible() -> ConvertOptions {
         ConvertOptions {
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         }
     }
 

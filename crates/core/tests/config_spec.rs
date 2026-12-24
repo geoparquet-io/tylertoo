@@ -58,13 +58,13 @@ fn validation_returns_an_immutable_configuration() {
 fn non_finite_generalization_values_are_configuration_errors() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut options = ConvertOptions::default();
-        options.simplify.factor = value;
+        options.simplify.factor = Some(value);
         assert!(options
             .validate()
             .unwrap_err()
             .to_string()
             .contains("simplify-factor"));
-        options.simplify.factor = 1.0;
+        options.simplify.factor = Some(1.0);
         options.density.gamma = value;
         assert!(options
             .validate()

@@ -6597,7 +6597,7 @@ fn merge_pass1_chunks(
 /// polygons simplify (duplicating mode, `--simplify-factor` > 0).
 fn wants_pins(options: &ConvertOptions) -> bool {
     let s = &options.simplify;
-    s.shared_nodes && s.factor > 0.0 && options.mode == Mode::Duplicating
+    s.shared_nodes && s.factor_for(true) > 0.0 && options.mode == Mode::Duplicating
 }
 
 /// #802: [`super::junction::absorb`] beside the feature table, in the
@@ -8739,7 +8739,7 @@ pub(super) mod tests {
         };
         assert_eq!(pins(partitioning), 0);
         let mut unsimplified = pinned;
-        unsimplified.simplify.factor = 0.0;
+        unsimplified.simplify.factor = Some(0.0);
         assert_eq!(pins(unsimplified), 0);
     }
 
@@ -11395,7 +11395,7 @@ pub(super) mod tests {
         let options = ConvertOptions {
             mode: Mode::Duplicating,
             simplify: SimplifyOptions {
-                factor,
+                factor: Some(factor),
                 collapse: CollapseMode::Square,
                 ..SimplifyOptions::default()
             },
@@ -11797,7 +11797,7 @@ pub(super) mod tests {
         let mut options = ConvertOptions {
             levels: LevelPlan::Gsds(vec![2.0, 1.0, 0.5]),
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         };
         options.assign.line_visibility = 0.0;
         let line = |index: usize, bbox: [f64; 4]| AssignFeature {
@@ -11963,7 +11963,7 @@ pub(super) mod tests {
                 max_zoom: 12,
             },
             coalesce_lines: false,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         };
         let square_band = ConvertOptions {
             representation: vec![super::super::convert::RepresentationBand::new(
@@ -12364,7 +12364,7 @@ pub(super) mod tests {
             let options = ConvertOptions {
                 zoom_ceiling: Some(6),
                 save_plan,
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             coalesce_level_counts(
                 MemoryBudget::with_available(None),

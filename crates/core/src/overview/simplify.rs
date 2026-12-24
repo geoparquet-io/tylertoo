@@ -28,8 +28,10 @@
 //!
 //! - `gsd_meters` is the level's GSD in meters (spec §5.2 GSD table; always
 //!   meters regardless of file CRS).
-//! - `factor` is a multiplier (default [`DEFAULT_SIMPLIFY_FACTOR`] = `1.0`):
-//!   one GSD is the smallest ground distance independently meaningful at a
+//! - `factor` is a multiplier (default [`DEFAULT_SIMPLIFY_FACTOR`] = `1.0`
+//!   for lines and other types, [`DEFAULT_POLYGON_SIMPLIFY_FACTOR`] = `0.5`
+//!   for polygons). An explicit factor applies to every type.
+//!   One GSD is the smallest ground distance independently meaningful at a
 //!   level, so sub-GSD vertex wobble is exactly the detail an overview should
 //!   shed. `factor = 1.0` matches that "collapse anything finer than one
 //!   ground sample" intent; callers may set it lower to preserve more detail
@@ -67,12 +69,17 @@ use super::level::{zoom_for_gsd, WEBMERC_CIRCUMFERENCE_M};
 pub use super::level::{Crs, METERS_PER_DEGREE};
 use crate::mvt::{DEFAULT_EXTENT, MIN_SURVIVING_SQUARE_SIDE};
 
-/// Default simplification factor: `tolerance = factor * gsd`.
+/// Default simplification factor of lines: `tolerance = factor * gsd`.
 ///
 /// `1.0` means "simplify away detail finer than one ground sample". One GSD is
 /// the smallest ground distance that is independently meaningful at a level
 /// (spec §1.2), so this is the natural default; see the module docs.
 pub const DEFAULT_SIMPLIFY_FACTOR: f64 = 1.0;
+
+/// Default simplification factor of polygons (#964). Lines keep
+/// [`DEFAULT_SIMPLIFY_FACTOR`]: at half of it, dense contours carry so many
+/// more vertices that full tiles lose lines.
+pub const DEFAULT_POLYGON_SIMPLIFY_FACTOR: f64 = 0.5;
 
 /// Minimum number of coordinates for a closed polygon ring to be valid
 /// (3 distinct vertices + the closing vertex). Mirrors
@@ -139,13 +146,21 @@ impl CollapseMode {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SimplifyOptions {
-    /// Tolerance multiplier: `tolerance = factor * gsd`. See
-    /// [`DEFAULT_SIMPLIFY_FACTOR`].
+    /// Tolerance multiplier: `tolerance = factor * gsd`, for every geometry
+    /// type. `None` (default) is [`DEFAULT_SIMPLIFY_FACTOR`] for lines and
+    /// [`DEFAULT_POLYGON_SIMPLIFY_FACTOR`] for polygons.
     #[serde(rename = "simplify_factor")]
-    #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().factor, long = "simplify-factor", id = "simplify_factor", help_heading = "Generalization"))]
-    #[cfg_attr(feature = "cli", arg(help = "Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices", long_help = None))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long = "simplify-factor",
+            id = "simplify_factor",
+            help_heading = "Generalization"
+        )
+    )]
+    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "SIMPLIFY_FACTOR"))]
-    pub factor: f64,
+    pub factor: Option<f64>,
     /// Disposition of polygons that collapse below the visibility gate
     /// (default [`CollapseMode::Auto`]; see [`CollapseMode`]).
     #[serde(rename = "collapse_mode")]
@@ -187,7 +202,7 @@ pub struct SimplifyOptions {
 }
 
 with_setters!(SimplifyOptions {
-    with_factor => factor: f64,
+    with_factor => factor: Option<f64>,
     with_collapse => collapse: CollapseMode,
     with_cascade => cascade: bool,
     with_shared_nodes => shared_nodes: bool,
@@ -196,12 +211,27 @@ with_setters!(SimplifyOptions {
 impl Default for SimplifyOptions {
     fn default() -> Self {
         Self {
-            factor: DEFAULT_SIMPLIFY_FACTOR,
+            factor: None,
             collapse: CollapseMode::Auto,
             cascade: true,
             shared_nodes: false,
         }
     }
+}
+
+impl SimplifyOptions {
+    /// The factor that applies to polygons, or to everything else.
+    pub(crate) fn factor_for(&self, polygonal: bool) -> f64 {
+        self.factor.unwrap_or(if polygonal {
+            DEFAULT_POLYGON_SIMPLIFY_FACTOR
+        } else {
+            DEFAULT_SIMPLIFY_FACTOR
+        })
+    }
+}
+
+fn is_polygonal(geom: &Geometry<f64>) -> bool {
+    matches!(geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
 }
 
 /// Result of simplifying one feature's geometry for a level.
@@ -218,13 +248,13 @@ pub enum Simplified {
 }
 
 /// The world-space RDP tolerance for a level, in the geometry's coordinate
-/// units.
+/// units, for polygons or for everything else.
 ///
 /// Returns `0.0` for the canonical/identity case (`gsd_meters <= 0` or
 /// `factor <= 0`), which callers and [`simplify_for_level`] treat as "no
 /// simplification".
-pub fn world_tolerance(gsd_meters: f64, crs: Crs, opts: &SimplifyOptions) -> f64 {
-    level_tolerance(gsd_meters, crs, opts.factor)
+pub fn world_tolerance(gsd_meters: f64, crs: Crs, opts: &SimplifyOptions, polygonal: bool) -> f64 {
+    level_tolerance(gsd_meters, crs, opts.factor_for(polygonal))
 }
 
 /// `factor × gsd`, in the geometry's coordinate units: the one tolerance
@@ -368,7 +398,7 @@ pub(super) fn simplify_for_level_checked(
     mut part_sources: Option<&mut Vec<usize>>,
     pins: Option<&JunctionNodes>,
 ) -> (Simplified, bool) {
-    let tol = world_tolerance(gsd_meters, crs, opts);
+    let tol = world_tolerance(gsd_meters, crs, opts, is_polygonal(geom));
     // The placeholder side only matters to the square disposition; skip the
     // zoom arithmetic otherwise.
     let side = if opts.collapse.is_square() {
@@ -982,13 +1012,10 @@ impl<'p> CascadeFold<'p> {
                 self.part_sources = (0..parts.0.len()).collect();
             }
         }
-        let polygonal = matches!(
-            canonical.as_ref(),
-            Geometry::Polygon(_) | Geometry::MultiPolygon(_)
-        );
+        let polygonal = is_polygonal(canonical);
         // Bands represent polygons only: lines keep all in any of them.
         if step.keep_all && (step.repr == Representation::Geometry || !polygonal) {
-            let tol = world_tolerance(step.gsd_meters, crs, opts);
+            let tol = world_tolerance(step.gsd_meters, crs, opts, polygonal);
             // A polygon of a few tile units is drawn from the source: its few
             // simplified vertices can all round into a line.
             // shortcut: a hole it fills keeps its simplified border, even
@@ -2143,23 +2170,75 @@ mod tests {
     fn test_tolerance_crs_conversion() {
         let opts = SimplifyOptions::default();
         // 3857: meters verbatim.
-        assert_eq!(world_tolerance(1000.0, Crs::Epsg3857, &opts), 1000.0);
+        assert_eq!(world_tolerance(1000.0, Crs::Epsg3857, &opts, false), 1000.0);
         // 4326: meters / 111320.
-        let deg = world_tolerance(1000.0, Crs::Epsg4326, &opts);
+        let deg = world_tolerance(1000.0, Crs::Epsg4326, &opts, false);
         assert!((deg - 1000.0 / METERS_PER_DEGREE).abs() < 1e-12);
         // The two differ by the degree factor.
         assert!(deg < 1.0 && deg > 0.0);
     }
 
+    /// #964: without a factor, polygons keep detail down to half a GSD, while
+    /// lines keep today's one: at half, dense contours fill up their tiles.
+    #[test]
+    fn the_default_factor_halves_the_tolerance_for_polygons_only() {
+        use geo::CoordsIter;
+        let keeps_bump = |polygonal, opts: &SimplifyOptions| {
+            // One bump, 700 m off a 100 km edge, at a 1000 m GSD.
+            let mut path = vec![(0.0, 0.0), (50_000.0, 700.0), (100_000.0, 0.0)];
+            let geom: Geometry<f64> = if polygonal {
+                path.extend([(100_000.0, 90_000.0), (0.0, 90_000.0), (0.0, 0.0)]);
+                Polygon::new(path.into(), vec![]).into()
+            } else {
+                LineString::from(path).into()
+            };
+            let before = geom.coords_count();
+            let diagnostics = crate::diagnostics::Diagnostics::silent();
+            let out = simplify_for_level(&geom, 1000.0, Crs::Epsg3857, opts, &diagnostics);
+            let Simplified::Keep(out) = out else {
+                panic!("kept")
+            };
+            let mut fold = CascadeFold::new(None);
+            let step = CascadeStep {
+                gsd_meters: 1000.0,
+                zoom: None,
+                repr: Representation::Geometry,
+                keep_all: true,
+            };
+            let step = fold.step(&Arc::new(geom), &step, Crs::Epsg3857, opts, &diagnostics);
+            let FoldStep::Keep { geom: thinned, .. } = step else {
+                panic!("kept")
+            };
+            assert_eq!(out.coords_count(), thinned.coords_count(), "both paths");
+            out.coords_count() == before
+        };
+        let defaults = SimplifyOptions::default();
+        assert!(keeps_bump(true, &defaults), "a polygon keeps the bump");
+        assert!(!keeps_bump(false, &defaults), "a line drops it");
+        let one = defaults.with_factor(Some(1.0));
+        assert!(
+            !keeps_bump(true, &one),
+            "an explicit factor is every type's"
+        );
+        let half = defaults.with_factor(Some(0.5));
+        assert!(
+            keeps_bump(false, &half),
+            "an explicit factor is every type's"
+        );
+    }
+
     #[test]
     fn test_tolerance_zero_is_canonical() {
         let opts = SimplifyOptions::default();
-        assert_eq!(world_tolerance(0.0, Crs::Epsg3857, &opts), 0.0);
+        assert_eq!(world_tolerance(0.0, Crs::Epsg3857, &opts, false), 0.0);
         let zero_factor = SimplifyOptions {
-            factor: 0.0,
+            factor: Some(0.0),
             ..opts
         };
-        assert_eq!(world_tolerance(500.0, Crs::Epsg3857, &zero_factor), 0.0);
+        assert_eq!(
+            world_tolerance(500.0, Crs::Epsg3857, &zero_factor, false),
+            0.0
+        );
     }
 
     // ---- #407: placeholder side floored at one tile unit -------------------
@@ -2188,7 +2267,7 @@ mod tests {
     #[test]
     fn square_dither_uses_the_one_gsd_side() {
         let opts = SimplifyOptions {
-            factor: 0.1,
+            factor: Some(0.1),
             collapse: CollapseMode::Square,
             ..SimplifyOptions::default()
         };
@@ -3038,7 +3117,7 @@ mod tests {
         // The geometry step must drop, so not the square default (#745).
         let opts = SimplifyOptions {
             collapse: CollapseMode::Drop,
-            ..SimplifyOptions::default()
+            ..SimplifyOptions::default().with_factor(Some(1.0))
         };
         // Scan anchors for one the dither keeps (deterministic per anchor).
         let mut revived = 0;
@@ -3219,7 +3298,7 @@ mod tests {
         let tol = 5000.0;
         let opts = SimplifyOptions {
             collapse: CollapseMode::Square,
-            ..Default::default()
+            ..SimplifyOptions::default().with_factor(Some(1.0))
         };
         // 40 tiny parts of p ≈ 0.64 each: expect several survivors.
         let parts: Vec<Polygon<f64>> = (0..40)

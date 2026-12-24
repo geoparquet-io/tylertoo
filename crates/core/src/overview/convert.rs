@@ -1472,7 +1472,7 @@ impl ConvertOptions {
             ("polygon-thinning", self.assign.polygon_thinning),
             ("line-visibility", self.assign.line_visibility),
             ("polygon-visibility", self.assign.polygon_visibility),
-            ("simplify-factor", self.simplify.factor),
+            ("simplify-factor", self.simplify.factor.unwrap_or_default()),
             ("drop-rate", self.density.drop_rate),
             ("drop-gamma", self.density.gamma),
             ("coalesce-snap", self.coalesce_snap),
@@ -1529,7 +1529,7 @@ impl ConvertOptions {
         self.assign.polygon_thinning = 0.0;
         self.assign.line_visibility = 0.0;
         self.assign.polygon_visibility = 0.0;
-        self.simplify.factor = 0.0;
+        self.simplify.factor = Some(0.0);
         self.density.enabled = false;
         self.coalesce_lines = false;
         self
@@ -1622,7 +1622,11 @@ impl ConvertOptions {
             overrides.polygon_visibility,
             defaults.assign.polygon_visibility,
         );
-        self.simplify.factor = tuned(overrides.simplify_factor, defaults.simplify.factor);
+        self.simplify.factor = overrides.simplify_factor.or(if verbatim {
+            Some(0.0)
+        } else {
+            defaults.simplify.factor
+        });
         self.density.enabled = overrides
             .density_drop
             .unwrap_or(!verbatim && defaults.density.enabled);
@@ -1677,7 +1681,7 @@ impl ConvertOptions {
             && self.assign.polygon_thinning == 0.0
             && self.assign.line_visibility == 0.0
             && self.assign.polygon_visibility == 0.0
-            && self.simplify.factor == 0.0
+            && self.simplify.factor == Some(0.0)
             && !self.density.enabled
             && !self.coalesce_lines
     }
@@ -1727,7 +1731,7 @@ mod generalization_override_tests {
     use super::*;
     use crate::overview::assign::CLUSTER_POINT_THINNING_DEFAULT;
 
-    fn knobs(o: &ConvertOptions) -> ([f64; 6], bool, bool) {
+    fn knobs(o: &ConvertOptions) -> ([f64; 7], bool, bool) {
         (
             [
                 o.assign.point_thinning,
@@ -1735,7 +1739,8 @@ mod generalization_override_tests {
                 o.assign.polygon_thinning,
                 o.assign.line_visibility,
                 o.assign.polygon_visibility,
-                o.simplify.factor,
+                o.simplify.factor_for(false),
+                o.simplify.factor_for(true),
             ],
             o.density.enabled,
             o.coalesce_lines,
@@ -1772,7 +1777,7 @@ mod generalization_override_tests {
             .with_generalization(&overrides, true)
             .unwrap();
         assert_eq!(o.assign.polygon_thinning, 8.0);
-        assert_eq!(o.simplify.factor, 0.5);
+        assert_eq!(o.simplify.factor, Some(0.5));
         assert!(o.density.enabled);
         assert!(o.coalesce_lines);
         assert_eq!(o.assign.line_thinning, 0.0);
@@ -1864,6 +1869,25 @@ mod generalization_override_tests {
         assert!(partitioning
             .with_generalization(&GeneralizationOverrides::default(), false)
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+impl ConvertOptions {
+    /// The defaults before #964, which older tests' fixtures and pinned
+    /// digests were worked out for.
+    pub(crate) fn pre_964() -> Self {
+        let mut o = Self::default();
+        o.assign.point_thinning = 4.0;
+        o.assign.line_thinning = 1.0;
+        o.assign.line_visibility = 2.0;
+        o.density.drop_rate = 2.5;
+        o.density.gamma = 1.5;
+        o.simplify.factor = Some(1.0);
+        o.coalesce_snap = 1.0;
+        o.coalesce_junction_angle = 0.0;
+        o.coalesce_max_level_rows = 2_000_000;
+        o
     }
 }
 
@@ -2971,7 +2995,10 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     non_negative("polygon-thinning", options.assign.polygon_thinning)?;
     non_negative("line-visibility", options.assign.line_visibility)?;
     non_negative("polygon-visibility", options.assign.polygon_visibility)?;
-    non_negative("simplify-factor", options.simplify.factor)?;
+    non_negative(
+        "simplify-factor",
+        options.simplify.factor.unwrap_or_default(),
+    )?;
     // Below 1 the budget used to clamp silently to 1; refuse it instead.
     if options.density.enabled && options.density.gamma < 1.0 {
         return Err(InvalidOption::DropGamma {
@@ -7842,7 +7869,9 @@ pub(super) fn resolve_entry_levels(
     // the whole premise is that the strongest signal is the smallest geometry.
     // Orthogonal mechanisms, so this warns rather than overriding; the CLI
     // composes them by defaulting `--collapse` on alongside a ladder.
-    if matches!(options.simplify.collapse, CollapseMode::Drop) && options.simplify.factor > 0.0 {
+    if matches!(options.simplify.collapse, CollapseMode::Drop)
+        && options.simplify.factor_for(true) > 0.0
+    {
         diagnostics.warn(
             "[assign] entry-zoom ladder with --collapse off: a laddered feature \
              admitted to a coarse level is still DROPPED there if its geometry \
@@ -7915,7 +7944,8 @@ pub(super) fn build_generalization(
         .iter()
         .map(|&gsd_m| GeneralizationLevel {
             simplify_tolerance_m: match options.mode {
-                Mode::Duplicating => options.simplify.factor * gsd_m,
+                // The coarser of the two defaults, which bounds both.
+                Mode::Duplicating => options.simplify.factor_for(false) * gsd_m,
                 Mode::Partitioning => 0.0,
             },
             thinning_factor: options.assign.polygon_thinning,
@@ -13243,7 +13273,7 @@ mod tests {
                     max_zoom: 10,
                 },
                 no_auto_rank: true, // force size fallback
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
             let reader = OverviewReader::open(tout.path()).unwrap();
@@ -13268,7 +13298,7 @@ mod tests {
                     ranks: vec![("motorway".to_string(), 5.0), ("footway".to_string(), 1.0)],
                     unknown_rank: 0.0,
                 }),
-                ..Default::default()
+                ..ConvertOptions::pre_964()
             };
             convert_to_overviews(tin.path(), tout.path(), &opts).unwrap();
             let reader = OverviewReader::open(tout.path()).unwrap();
@@ -14192,7 +14222,7 @@ mod tests {
                 collapse: CollapseMode::Square, // #384 tiny-polygon accumulator on
                 ..Default::default()
             },
-            ..Default::default() // coalesce_lines is on by default
+            ..ConvertOptions::pre_964() // coalesce_lines is on by default
         };
         assert_streaming_equivalent(tin.path(), &base);
 
@@ -14829,7 +14859,7 @@ mod tests {
                 max_zoom: 10,
             },
             no_auto_rank: true,
-            ..Default::default() // coalescing is ON by default
+            ..ConvertOptions::pre_964() // coalescing is ON by default
         };
 
         // Baseline (opt-out): fragments vanish from the coarse level.
@@ -14912,7 +14942,7 @@ mod tests {
                 max_zoom: 10,
             },
             no_auto_rank: true,
-            ..Default::default()
+            ..ConvertOptions::pre_964()
         };
         let coarse = |geoms: &[Geometry<f64>], streaming: bool| {
             let tin = tempfile::NamedTempFile::new().unwrap();

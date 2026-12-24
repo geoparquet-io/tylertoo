@@ -1078,7 +1078,7 @@ mod config_parity {
         .unwrap();
         let mut core = TilesOptions::default();
         core.convert = Preset::convert(tippecanoe, core.convert);
-        core.convert.simplify.factor = 0.5;
+        core.convert.simplify.factor = Some(0.5);
         core.export = Preset::export(tippecanoe, core.export);
         core.export.tile_buffer = 3;
         same(

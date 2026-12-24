@@ -3391,12 +3391,12 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardRange
 #[non_exhaustive] pub struct tylertoo_core::SimplifyOptions
 pub tylertoo_core::SimplifyOptions::cascade: bool
 pub tylertoo_core::SimplifyOptions::collapse: tylertoo_core::CollapseMode
-pub tylertoo_core::SimplifyOptions::factor: f64
+pub tylertoo_core::SimplifyOptions::factor: core::option::Option<f64>
 pub tylertoo_core::SimplifyOptions::shared_nodes: bool
 impl tylertoo_core::SimplifyOptions
 pub fn tylertoo_core::SimplifyOptions::with_cascade(self, bool) -> Self
 pub fn tylertoo_core::SimplifyOptions::with_collapse(self, tylertoo_core::CollapseMode) -> Self
-pub fn tylertoo_core::SimplifyOptions::with_factor(self, f64) -> Self
+pub fn tylertoo_core::SimplifyOptions::with_factor(self, core::option::Option<f64>) -> Self
 pub fn tylertoo_core::SimplifyOptions::with_shared_nodes(self, bool) -> Self
 impl core::clone::Clone for tylertoo_core::SimplifyOptions
 pub fn tylertoo_core::SimplifyOptions::clone(&self) -> tylertoo_core::SimplifyOptions

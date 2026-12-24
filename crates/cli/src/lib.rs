@@ -3730,7 +3730,7 @@ mod tests {
         );
         // The generalization knobs ARE still all off — that half is unchanged,
         // which is what keeps the partitioning guard firing.
-        assert!(laddered.simplify.factor == 0.0 && !laddered.density.enabled);
+        assert!(laddered.simplify.factor == Some(0.0) && !laddered.density.enabled);
 
         // Without a ladder, --verbatim is still verbatim.
         assert!(verbatim_opts(&["--verbatim"]).is_verbatim());
@@ -3805,7 +3805,11 @@ mod tests {
             "--line-visibility",
             "3.0",
         ]);
-        assert_eq!(opts.simplify.factor, 0.5, "explicit --simplify-factor");
+        assert_eq!(
+            opts.simplify.factor,
+            Some(0.5),
+            "explicit --simplify-factor"
+        );
         assert_eq!(
             opts.assign.polygon_thinning, 2.0,
             "explicit --polygon-thinning"
@@ -3823,13 +3827,13 @@ mod tests {
 
         // And bare --verbatim still zeroes the lot.
         let bare = verbatim_opts(&["--verbatim"]);
-        assert_eq!(bare.simplify.factor, 0.0);
+        assert_eq!(bare.simplify.factor, Some(0.0));
         assert_eq!(bare.assign.polygon_thinning, 0.0);
         assert_eq!(bare.assign.line_visibility, 0.0);
 
         // A default run is unchanged.
         let plain = verbatim_opts(&[]);
-        assert_eq!(plain.simplify.factor, 1.0);
+        assert_eq!(plain.simplify.factor, None);
         assert_eq!(plain.assign.polygon_thinning, 0.0);
         assert_eq!(plain.assign.line_visibility, 2.0);
         assert_eq!(plain.assign.polygon_visibility, 2.0);
