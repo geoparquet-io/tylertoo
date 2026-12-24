@@ -31,6 +31,8 @@ pub(super) struct GroupRows {
     pub(super) row_group: usize,
     pub(super) first: u64,
     pub(super) last: u64,
+    /// The last row that it or any group before it may hold.
+    pub(super) reach: u64,
 }
 
 impl FeatureOnce {
@@ -198,7 +200,6 @@ impl OverviewFile {
                 Ok(FilePlane::new(crs, finest_zoom, opts))
             }
             Self::Once(f) => {
-                f.reader.resolved_schema().record_diagnostics(diagnostics);
                 let grid = f.reader.meta().grid();
                 if Grid::for_tiles(finest_zoom, opts.extent).exponent() > grid.exponent() {
                     return Err(ReaderError::Conformance(format!(
@@ -346,6 +347,16 @@ impl OverviewFile {
     /// ([`Self::rows_by_input`]), by their first.
     pub(super) fn rows_of_groups(&self, level: usize) -> Result<Vec<GroupRows>, ReaderError> {
         let groups = self.band(level)?;
+        let mut reach = 0;
+        let mut group = |row_group, (first, last): (u64, u64)| {
+            reach = last.max(reach);
+            GroupRows {
+                row_group,
+                first,
+                last,
+                reach,
+            }
+        };
         Ok(match self {
             Self::Bands(r) => {
                 let mut next = 0;
@@ -356,24 +367,13 @@ impl OverviewFile {
                     .map(|row_group| {
                         let first = next;
                         next += rows(row_group);
-                        GroupRows {
-                            row_group,
-                            first,
-                            last: next - 1,
-                        }
+                        group(row_group, (first, next - 1))
                     })
                     .collect()
             }
             Self::Once(f) => groups
                 .into_iter()
-                .filter_map(|row_group| {
-                    let (first, last) = f.reader.group_rows(row_group)?;
-                    Some(GroupRows {
-                        row_group,
-                        first,
-                        last,
-                    })
-                })
+                .filter_map(|g| Some(group(g, f.reader.group_rows(g)?)))
                 .collect(),
         })
     }
@@ -439,6 +439,56 @@ impl OverviewFile {
         }
     }
 
+    /// Of `group`, the rows of `wanted` by level, ascending
+    /// ([`Self::rows_by_input`]), with every column, and their names.
+    pub(super) fn read_wanted(
+        &self,
+        group: &GroupRows,
+        wanted: &BTreeMap<usize, Vec<u64>>,
+        mut on_batch: impl FnMut(usize, &RecordBatch, &[u64]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        if let Self::Once(f) = self {
+            let at: BTreeMap<usize, usize> = f.levels.iter().copied().zip(0..).collect();
+            let wanted = wanted
+                .iter()
+                .map(|(&level, rows)| (f.levels[level], rows.clone()))
+                .collect();
+            let mut failed = None;
+            f.reader
+                .read_rows(group.row_group, &wanted, |level, batch, ids| {
+                    let done = on_batch(at[&level], batch, ids);
+                    failed = done.err();
+                    Ok(if failed.is_some() {
+                        ReadFlow::Stop
+                    } else {
+                        ReadFlow::Continue
+                    })
+                })
+                .map_err(read_error)?;
+            return failed.map_or(Ok(()), Err);
+        }
+        for (&level, rows) in wanted {
+            let last = rows.last().copied().unwrap_or(0);
+            self.read_rows(level, std::slice::from_ref(group), None, |batch, ids| {
+                let (names, places): (Vec<u64>, Vec<u32>) = rows
+                    .iter()
+                    .filter_map(|r| Some((r, ids.binary_search(r).ok()? as u32)))
+                    .unzip();
+                if !names.is_empty() {
+                    let places = arrow_array::UInt32Array::from(places);
+                    let taken = arrow_select::take::take_record_batch(batch, &places)?;
+                    on_batch(level, &taken, &names)?;
+                }
+                Ok(if ids.last().is_some_and(|&id| id >= last) {
+                    ReadFlow::Stop
+                } else {
+                    ReadFlow::Continue
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// The level-banded reader, for tests of that format.
     #[cfg(test)]
     pub(super) fn bands(&self) -> &OverviewReader {
@@ -456,13 +506,64 @@ pub(super) fn unpack(
     plane: FilePlane,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
     let packed = column.as_binary::<i32>();
-    range
-        .map(|i| {
-            let mut g = plane.grid.unpack(packed.value(i)).map_err(damaged)?;
-            plane.place_geometry(&mut g);
-            Ok(g)
-        })
-        .collect()
+    range.map(|i| unpack_one(packed.value(i), plane)).collect()
+}
+
+fn unpack_one(bytes: &[u8], plane: FilePlane) -> Result<Geometry<f64>, ExportError> {
+    let mut g = plane.grid.unpack(bytes).map_err(damaged)?;
+    plane.place_geometry(&mut g);
+    Ok(g)
+}
+
+/// The box of a packed geometry, over every vertex, and whether
+/// [`FilePlane::place_geometry`] may have a vertex to drop from it.
+fn packed_box(bytes: &[u8], plane: FilePlane) -> Result<Option<(TileBounds, bool)>, ExportError> {
+    let (cells, repeats) = plane.grid.walk(bytes).map_err(damaged)?;
+    Ok(cells.map(|[x0, y0, x1, y1]| {
+        // Cells grow south, the plane north.
+        let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
+        (TileBounds::new(min.x, min.y, max.x, max.y), repeats)
+    }))
+}
+
+/// [`shared_tile_members`] of the packed geometry `bytes`, and its gap box.
+/// PERF (#840): where every tile it reaches holds it whole, as nine in ten
+/// shapes are, the members share the file's own bytes, and nothing is
+/// unpacked, clipped or packed.
+pub(super) fn packed_tile_members(
+    bytes: &[u8],
+    finest: Finest<'_>,
+    zoom: u8,
+    (plane, opts): (FilePlane, &ExportOptions),
+    window: (u64, u64),
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(GapBox, TileMembers), ExportError> {
+    let Some((bbox, repeats)) = packed_box(bytes, plane)? else {
+        return Ok((GapBox::NONE, Vec::new()));
+    };
+    let gap = GapBox::of_box(&bbox);
+    let simplified = finest.is_some()
+        && match bytes[0] {
+            2 | 5 => finest_factor(true, opts) > 0.0,
+            3 | 6 => finest_factor(false, opts) > 0.0,
+            _ => false,
+        };
+    let mut whole =
+        (!repeats && !simplified).then(|| MemberGeom::of_packed(plane.grid, bytes, &bbox));
+    if let Some(geom) = &whole {
+        if let Some(keys) = tiles_if_whole(&bbox, zoom, opts, window) {
+            return Ok((gap, keys.into_iter().map(|k| (k, geom.clone())).collect()));
+        }
+    }
+    let members = shared_tile_members(
+        (&unpack_one(bytes, plane)?, &mut whole),
+        finest,
+        zoom,
+        (plane.grid, opts),
+        window,
+        diagnostics,
+    );
+    Ok((gap, members))
 }
 
 /// Each row's box, over every vertex as a covering's is.
@@ -474,14 +575,7 @@ pub(super) fn packed_boxes(
     (0..packed.len())
         .into_par_iter()
         .with_min_len(256)
-        .map(|i| {
-            let cells = plane.grid.span(packed.value(i)).map_err(damaged)?;
-            Ok(cells.map(|[x0, y0, x1, y1]| {
-                // Cells grow south, the plane north.
-                let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
-                TileBounds::new(min.x, min.y, max.x, max.y)
-            }))
-        })
+        .map(|i| Ok(packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox)))
         .collect()
 }
 

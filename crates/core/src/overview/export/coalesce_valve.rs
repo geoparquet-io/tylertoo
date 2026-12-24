@@ -83,8 +83,12 @@ impl GapBox {
 
     pub(super) fn of(geom: &Geometry<f64>) -> Self {
         geom.bounding_rect().map_or(Self::NONE, |r| {
-            Self([r.min().x, r.min().y, r.max().x, r.max().y].map(|v| (v / Self::STEP) as i32))
+            Self::of_box(&TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y))
         })
+    }
+
+    pub(super) fn of_box(b: &TileBounds) -> Self {
+        Self([b.lng_min, b.lat_min, b.lng_max, b.lat_max].map(|v| (v / Self::STEP) as i32))
     }
 
     /// Every row's box, or [`Self::NONE`]s when the valve merges nothing.

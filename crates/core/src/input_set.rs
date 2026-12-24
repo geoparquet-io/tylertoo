@@ -562,7 +562,7 @@ impl ConvertSource {
         }
     }
 
-    fn leaves(&self) -> Option<&[usize]> {
+    pub(crate) fn leaves(&self) -> Option<&[usize]> {
         self.view().map(|v| v.leaves.as_slice())
     }
 

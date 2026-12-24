@@ -1,0 +1,288 @@
+//! An archive exported from a feature-once file (#840) is, byte for byte, the
+//! one exported from the level-banded file it replaces.
+
+use std::path::{Path, PathBuf};
+
+use geo::{Geometry, LineString, Point};
+use proptest::prelude::*;
+
+use super::super::convert::{convert_to_overviews_strategy, ConvertOptions};
+use super::super::levels::writer::Layout;
+use super::super::pass2_tests::{clustered, fixture, shape, square, write, zooms};
+use super::super::simplify::CollapseMode;
+use super::super::stream::Pass2Strategy;
+use super::*;
+
+/// The overviews of one input: level-banded, then feature-once in both
+/// layouts.
+struct Overviews {
+    dir: tempfile::TempDir,
+    files: [Result<PathBuf, String>; 3],
+}
+
+impl Overviews {
+    fn new(input: &Path, options: &ConvertOptions, extent: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let once = |layout| Pass2Strategy::RowsOnce { layout, extent };
+        let files = [
+            ("bands", Pass2Strategy::Pipelined),
+            ("working", once(Layout::Working)),
+            ("product", once(Layout::Product)),
+        ]
+        .map(|(name, strategy)| {
+            let path = dir.path().join(name);
+            convert_to_overviews_strategy(input, &path, options, strategy)
+                .map(|_| path)
+                .map_err(|e| e.to_string())
+        });
+        Self { dir, files }
+    }
+
+    /// Export all three alike; the report, or the error, they share.
+    fn check(&self, options: &ExportOptions, target: usize) -> Result<ExportReport, String> {
+        let [bands, working, product] = self.files.each_ref().map(|file| {
+            let out = self.dir.path().join("out");
+            let report = export_pmtiles_with_partition_target(
+                file.as_ref().map_err(String::clone)?,
+                &out,
+                options,
+                target,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((std::fs::read(out).unwrap(), report))
+        });
+        let facts = |r: &ExportReport| {
+            let zooms = r.zooms.iter().map(|z| (z.zoom, z.tile_count));
+            (
+                zooms.collect::<Vec<_>>(),
+                (r.total_tiles, r.total_tile_features),
+                (r.oversized_tiles, r.over_limit_tiles),
+                (r.encode_dropped_features, r.encode_quantized_features),
+                (r.merged_features, r.valve_dropped_features),
+            )
+        };
+        for (layout, once) in [("working", working), ("product", product)] {
+            match (&bands, once) {
+                (Ok((old, was)), Ok((new, is))) => {
+                    assert_eq!(facts(was), facts(&is), "{layout}");
+                    assert!(*old == new, "{layout}: the archives differ");
+                }
+                (Err(old), Err(new)) => assert_eq!(*old, new, "{layout}"),
+                (old, new) => panic!("{layout}: {:?}, {:?}", old.as_ref().err(), new.err()),
+            }
+        }
+        bands.map(|(_, report)| report)
+    }
+}
+
+/// [`fixture`], and enough points and lines in one place that the valve
+/// predictor prices tiles by the rows it sampled.
+fn crowded() -> Vec<Option<Geometry<f64>>> {
+    let mut geoms = fixture();
+    for i in 0..150 {
+        let t = f64::from(i);
+        let at = (12.0 + (t * 0.37) % 1.3, 41.0 + (t * 0.61) % 1.7);
+        geoms.push(Some(Geometry::Point(Point::new(at.0, at.1))));
+        geoms.push(Some(Geometry::LineString(LineString::from(vec![
+            at,
+            (at.0 + 0.3, at.1 + 0.2 * (t % 7.0)),
+        ]))));
+        geoms.push(Some(square(at.0, at.1, 0.004 * (1.0 + t % 9.0)).into()));
+    }
+    geoms
+}
+
+#[test]
+fn an_archive_does_not_depend_on_the_overviews_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.parquet");
+    write(&input, &crowded());
+    let base = ConvertOptions {
+        max_row_group_size: 200,
+        ..zooms(0, 4)
+    };
+    let small = ExportOptions {
+        layer_name: "l".into(),
+        tile_size_limit: Some(3_000),
+        ..Default::default()
+    };
+    let export = |change: &dyn Fn(&mut ExportOptions)| {
+        let mut options = small.clone();
+        change(&mut options);
+        options
+    };
+    let one_step = ConvertOptions {
+        coalesce_lines: false,
+        ..base.clone()
+    };
+    let ceiling = ConvertOptions {
+        zoom_ceiling: Some(2),
+        ..base.clone()
+    };
+    let clustered = clustered(base.clone());
+    let [base, one_step, ceiling, clustered] =
+        [base, one_step, ceiling, clustered].map(|o| Overviews::new(&input, &o, 8192));
+    let cases = [
+        ("valve", &base, small.clone()),
+        ("no valve", &base, export(&|o| o.tile_size_limit = None)),
+        (
+            "tile scope",
+            &base,
+            export(&|o| o.valve_scope = ValveScope::Tile),
+        ),
+        ("drop", &base, export(&|o| o.size_valve = SizeValve::Drop)),
+        ("clusters", &clustered, small.clone()),
+        ("no coalescing", &one_step, small.clone()),
+        ("ceiling", &ceiling, export(&|o| o.zoom_ceiling = Some(2))),
+        ("id", &base, export(&|o| o.feature_id = Some("id".into()))),
+        (
+            "order",
+            &base,
+            export(&|o| o.feature_order = "height:desc".parse().unwrap()),
+        ),
+        (
+            "level",
+            &base,
+            export(&|o| o.feature_order = "level:desc".parse().unwrap()),
+        ),
+        ("extent", &base, export(&|o| o.extent = 1024)),
+        ("fine", &base, export(&|o| o.extent = 8192)),
+        (
+            "simplified",
+            &base,
+            export(&|o| o.max_zoom_simplify_factor = Some(2.0)),
+        ),
+        (
+            "bounded",
+            &base,
+            export(&|o| o.profile = MemoryProfile::Bounded),
+        ),
+        ("fill", &base, export(&|o| o.coverage_fill = true)),
+        ("depth", &base, export(&|o| o.variable_depth = true)),
+    ];
+    let mut merged = 0;
+    for (name, overviews, options) in cases {
+        println!("{name}");
+        let report = overviews.check(&options, 300).unwrap();
+        assert!(report.total_tiles > 10, "{name}");
+        merged += report.merged_features;
+    }
+    assert!(merged > 500, "the valve never ran");
+}
+
+proptest! {
+    // Three converts and exports a case.
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn any_input_and_options_give_one_archive(
+        geoms in proptest::collection::vec(shape(), 1..60),
+        (min_zoom, more) in (0u8..3, 0u8..6),
+        (cluster, coalesce_lines, cascade) in any::<(bool, bool, bool)>(),
+        collapse in prop_oneof![
+            Just(CollapseMode::Drop), Just(CollapseMode::Point), Just(CollapseMode::Square),
+        ],
+        (max_row_group_size, target) in (1usize..40, 1usize..40),
+        limit in proptest::option::of(100usize..3000),
+        (tile_scope, drop, bounded, by_id, simple) in any::<(bool, bool, bool, bool, bool)>(),
+        (extent, tile_buffer) in (9u32..14, 0u32..100),
+        order in prop_oneof![
+            Just("input"), Just("height"), Just("height:desc"), Just("kind"), Just("level:desc"),
+        ],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        write(&input, &geoms);
+        let mut convert = ConvertOptions {
+            coalesce_lines,
+            max_row_group_size,
+            ..zooms(min_zoom, min_zoom + more)
+        };
+        convert.simplify.cascade = cascade;
+        convert.simplify.collapse = collapse;
+        if cluster {
+            convert = clustered(convert);
+        }
+        let options = ExportOptions {
+            layer_name: "l".into(),
+            tile_size_limit: limit,
+            valve_scope: if tile_scope { ValveScope::Tile } else { ValveScope::Smooth },
+            size_valve: if drop { SizeValve::Drop } else { SizeValve::Merge },
+            profile: if bounded { MemoryProfile::Bounded } else { MemoryProfile::Auto },
+            feature_id: by_id.then(|| "id".into()),
+            max_zoom_simplify_factor: simple.then_some(1.5),
+            extent: 1 << extent,
+            tile_buffer,
+            feature_order: order.parse().unwrap(),
+            ..Default::default()
+        };
+        let _: Result<_, _> = Overviews::new(&input, &convert, options.extent).check(&options, target);
+    }
+}
+
+/// A file's grid takes every extent up to its own, and a coarse zoom's more.
+#[test]
+fn an_extent_finer_than_the_files_grid_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, overview) = (dir.path().join("in"), dir.path().join("ov"));
+    write(&input, &fixture());
+    let strategy = Pass2Strategy::RowsOnce {
+        layout: Layout::Product,
+        extent: 512,
+    };
+    convert_to_overviews_strategy(&input, &overview, &zooms(0, 4), strategy).unwrap();
+    let file = OverviewFile::open(&overview).unwrap();
+    let plane = |extent| {
+        let options = ExportOptions {
+            extent,
+            ..Default::default()
+        };
+        file.plane(4, &options, &crate::diagnostics::Diagnostics::default())
+            .map_err(|e| e.to_string())
+    };
+    assert!(plane(512).is_ok() && plane(4096).is_ok());
+    let error = plane(1 << 30).unwrap_err();
+    assert!(error.contains("is finer than the grid"), "{error}");
+}
+
+#[test]
+fn a_bad_feature_id_is_named_by_its_level_and_input_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, overview) = (dir.path().join("in"), dir.path().join("ov"));
+    // The finer rows draw later: row 2 is the first bad one that draws.
+    let geoms = [40.0, 30.0, 0.001, 0.001].map(|half| Some(square(half / 2.0, 10.0, half).into()));
+    let ids = arrow_array::Int64Array::from(vec![Some(5), Some(6), None, Some(-1)]);
+    crate::overview::testutil::write_input_columns(
+        &input,
+        &geoms,
+        true,
+        vec![(
+            arrow_schema::Field::new("fid", DataType::Int64, true),
+            Arc::new(ids),
+        )],
+    );
+    let mut convert = zooms(0, 14);
+    convert.simplify.collapse = CollapseMode::Drop;
+    for layout in [Layout::Working, Layout::Product] {
+        let strategy = Pass2Strategy::RowsOnce {
+            layout,
+            extent: 4096,
+        };
+        convert_to_overviews_strategy(&input, &overview, &convert, strategy).unwrap();
+        let options = ExportOptions {
+            layer_name: "l".into(),
+            feature_id: Some("fid".into()),
+            ..Default::default()
+        };
+        let meta = OverviewFile::open(&overview).unwrap().meta().clone();
+        match export_pmtiles(&overview, dir.path().join("out"), &options) {
+            Err(ExportError::InvalidFeatureId {
+                level, zoom, row, ..
+            }) => {
+                assert_eq!(row, 2);
+                assert!(level > 0, "the small rows draw at fine levels alone");
+                assert_eq!(meta.levels[level].zoom, Some(zoom));
+            }
+            other => panic!("{:?}", other.err()),
+        }
+    }
+}
