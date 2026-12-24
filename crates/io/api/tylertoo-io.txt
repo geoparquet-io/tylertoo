@@ -13,6 +13,7 @@ pub use tylertoo_io::ParquetMetaData
 pub use tylertoo_io::PhysicalType
 pub use tylertoo_io::ProjectionMask
 pub use tylertoo_io::RowGroupMetaData
+pub use tylertoo_io::RowSelection
 pub use tylertoo_io::SerializedFileWriter
 pub use tylertoo_io::Statistics
 pub use tylertoo_io::compute_leaves
@@ -202,6 +203,7 @@ pub fn tylertoo_io::ParquetSource<R>::with_limit(self, usize) -> Self
 pub fn tylertoo_io::ParquetSource<R>::with_projection(self, parquet::arrow::ProjectionMask) -> Self
 pub fn tylertoo_io::ParquetSource<R>::with_projection_roots(self, impl core::iter::traits::collect::IntoIterator<Item = usize>) -> Self
 pub fn tylertoo_io::ParquetSource<R>::with_row_groups(self, alloc::vec::Vec<usize>) -> Self
+pub fn tylertoo_io::ParquetSource<R>::with_selected_rows(self, alloc::sync::Arc<alloc::vec::Vec<core::option::Option<parquet::arrow::arrow_reader::selection::RowSelection>>>) -> Self
 impl<R: parquet::file::reader::ChunkReader + 'static> core::fmt::Debug for tylertoo_io::ParquetSource<R>
 pub fn tylertoo_io::ParquetSource<R>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<R> core::marker::Freeze for tylertoo_io::ParquetSource<R> where R: core::marker::Freeze

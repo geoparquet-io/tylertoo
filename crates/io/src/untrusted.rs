@@ -52,7 +52,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-    ParquetRecordBatchReaderBuilder,
+    ParquetRecordBatchReaderBuilder, RowSelection,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
@@ -2349,6 +2349,7 @@ pub struct ParquetSource<R: ChunkReader + 'static> {
     batch_rows: usize,
     limit: Option<usize>,
     decode_threads: usize,
+    selected_rows: Option<Arc<Vec<Option<RowSelection>>>>,
 }
 
 impl<R: ChunkReader + 'static> std::fmt::Debug for ParquetSource<R> {
@@ -2387,6 +2388,7 @@ pub fn open_parquet_with_metadata<R: ChunkReader + 'static>(
         batch_rows: DEFAULT_BATCH_ROWS,
         limit: None,
         decode_threads: 1,
+        selected_rows: None,
     }
 }
 
@@ -2464,6 +2466,14 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
         self
     }
 
+    /// Of each row group read, decode only these rows: an entry per row group
+    /// of the file, `None` for every row. Pages without one are skipped.
+    #[must_use]
+    pub fn with_selected_rows(mut self, rows: Arc<Vec<Option<RowSelection>>>) -> Self {
+        self.selected_rows = Some(rows);
+        self
+    }
+
     /// Build a reader that decodes shared byte views, splits against both
     /// memory and offset ceilings, then restores the projected input schema.
     ///
@@ -2515,6 +2525,7 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
             self.projection.as_ref(),
             self.decode_threads,
         );
+        let selected_rows = self.selected_rows;
         let projection = self.projection;
         let read = projection.clone();
         let open: OpenGroups = Box::new(move |groups, limit| {
@@ -2531,6 +2542,11 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
                 .with_row_groups(groups.clone());
                 if let Some(mask) = mask {
                     builder = builder.with_projection(mask.clone());
+                }
+                // `GroupReaders` opens one group at a time.
+                let rows = selected_rows.as_ref().zip(groups.first());
+                if let Some(rows) = rows.and_then(|(rows, &group)| rows.get(group)?.as_ref()) {
+                    builder = builder.with_row_selection(rows.clone());
                 }
                 if let Some(limit) = limit {
                     builder = builder.with_limit(limit);
@@ -5057,6 +5073,64 @@ mod tests {
 
     /// Dictionaries arrow does not merge pass an Int8 key by their size alone;
     /// their picked values pass it only when there are too many.
+    /// Only the selected rows of each group arrive, joined across groups, on
+    /// one decode thread or several, and with a limit.
+    #[test]
+    fn selected_rows_are_the_rows_read() {
+        use arrow_array::cast::AsArray as _;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false),
+        ]));
+        let mut file = Vec::new();
+        let mut writer = crate::batch_writer(&mut file, schema.clone()).unwrap();
+        for g in 0..4i64 {
+            let ids = arrow_array::Int64Array::from_iter_values(g * 1000..(g + 1) * 1000);
+            let text = arrow_array::StringArray::from_iter_values(
+                ids.values().iter().map(|i| format!("{i:0>900}")),
+            );
+            let columns: Vec<arrow_array::ArrayRef> = vec![Arc::new(ids), Arc::new(text)];
+            writer
+                .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let file = Bytes::from(file);
+        // All of group 0, a third of 1, one row of 2; group 3 is not read.
+        let keep = |id: i64| id < 1000 || (id < 2000 && id % 3 == 0) || id == 2500;
+        let rows = |g: i64| {
+            let mask =
+                arrow_buffer::BooleanBuffer::collect_bool(1000, |i| keep(g * 1000 + i as i64));
+            Some(RowSelection::from_boolean_buffer(mask))
+        };
+        let rows = Arc::new(vec![None, rows(1), rows(2), None]);
+        let want: Vec<i64> = (0..3000).filter(|&id| keep(id)).collect();
+        for (threads, limit) in [(1, None), (2, None), (1, Some(1100))] {
+            let mut source = open_parquet(file.clone())
+                .unwrap()
+                .with_row_groups(vec![0, 1, 2])
+                .with_selected_rows(rows.clone())
+                .with_decode_threads(threads);
+            if let Some(limit) = limit {
+                source = source.with_limit(limit);
+            }
+            let mut got = Vec::new();
+            for batch in source.build().unwrap() {
+                let batch = batch.unwrap();
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                let text = batch.column(1).as_string::<i32>();
+                for (id, text) in ids.values().iter().zip(text) {
+                    assert_eq!(text.unwrap().parse::<i64>().unwrap(), *id);
+                    got.push(*id);
+                }
+            }
+            assert_eq!(got, want[..limit.unwrap_or(want.len())]);
+        }
+    }
+
     #[test]
     fn interleave_delivered_joins_narrow_dictionaries_by_their_picked_values() {
         use arrow_array::cast::AsArray;

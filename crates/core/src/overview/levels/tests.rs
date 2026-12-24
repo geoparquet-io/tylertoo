@@ -881,6 +881,29 @@ fn check_finds_each_kind_of_damaged_row() {
     }
 }
 
+/// Input order reads a level by decoding only the rows in at it, whatever row
+/// group they are in; a product's row groups need no such cut.
+#[test]
+fn a_working_file_decodes_only_the_rows_in_at_a_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Working), 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    for level in 0..3 {
+        let rows = reader.source(level).view_rows().unwrap();
+        let picked: usize = reader
+            .row_groups(level, None)
+            .into_iter()
+            .map(|g| rows.decoded[g].as_ref().map_or(100, |r| r.row_count()))
+            .sum();
+        let entered = (0..ROWS).filter(|&i| draws(i)[..=level].contains(&true));
+        assert_eq!(picked, entered.count(), "level {level}");
+    }
+    write(&path, options(Layout::Product), 700);
+    let reader = LevelsReader::open(&path).unwrap();
+    assert!((0..3).all(|l| reader.source(l).view_rows().is_none()));
+}
+
 /// A level is priced by its own child, and the footer's facts reach the
 /// export: the grid, whether the file is a shard's, and its renames.
 #[test]
