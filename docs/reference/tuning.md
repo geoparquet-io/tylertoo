@@ -3,12 +3,13 @@
 Use this page to choose what to change. The [CLI reference](cli.md) and
 [Python reference](python.md) own the accepted values, limits, and defaults.
 Check the result in your map style as well as the build report.
+For the reasons behind the settings, see [How the defaults were chosen](defaults.md).
 
 ## How a level is built
 
 A ground sample distance (GSD) sets the scale for each level. Choose a zoom
 range with [`--min-zoom`](cli.md#option-min-zoom) and [`--max-zoom`](cli.md#option-max-zoom), or supply distances with [`--gsd`](cli.md#option-gsd).
-For `tiles` and Python `convert()`, max zoom defaults to `auto`, which chooses
+For `tiles` and `convert()`, max zoom defaults to `auto`, which chooses
 it from your data. Some options use a fixed zoom instead; see
 [`--max-zoom`](cli.md#option-max-zoom) in the CLI reference.
 With zoom-based levels, increasing [`--gsd-base`](cli.md#option-gsd-base) keeps more detail.
@@ -143,7 +144,12 @@ continuation, or use [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines).
 
 [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) bounds the candidates held for chaining. Long
 lines can reach its geometry-size guard before its row-count guard.
-Raising it trades memory for more coalescing.
+When unset, the limit also depends on the run's memory allowance. If joining
+would not fit, the build skips it and warns with the flag to set. A value
+sets the only limits, regardless of memory. `--profile bounded` uses a lower
+ceiling; `--profile speed` skips the memory check. Free memory can affect
+the result. The first pass decides once, and a saved
+[`--plan`](cli.md#option-plan) carries the decision for shards and replays.
 
 Clustering and coalescing reserve output columns. Input columns with those
 names are renamed; see the option help before relying on a property name.
@@ -192,7 +198,9 @@ Read the estimate in the preflight message. Reduce the selected input with a
 region or filter, use a larger machine, or reuse a compatible [`--plan`](cli.md#option-plan) to
 skip the first scan. A saved plan avoids the feature table, not export memory.
 Wide property schemas add to the working set; exclude properties you do not need.
-If line chaining is the problem, lower [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
+The default line guard skips joining when its memory check fails. If line
+chaining still uses too much memory, lower
+[`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
 [`--no-coalesce-lines`](cli.md#option-no-coalesce-lines). To size a run, use `true_peak_mib` from the
 `TYLERTOO_PROFILE_JSON` record rather than the process high-water RSS.
 

@@ -664,25 +664,5 @@ accept the higher peak RSS on very large inputs.
 
 ## Decision 14: retune geometry defaults and choose max zoom from the data
 
-**Decision (2026-12-24, #964):**
-
-| Option | Old | New | Reason |
-|---|---|---|---|
-| `point_thinning` | 4 | 2 | Coarse and middle zooms had too few points. |
-| `drop_rate` | 2.5 | 1.75 | Coarse and middle zooms had too few points. |
-| `drop_gamma` | 1.5 | 1 | A proportional cut matches tippecanoe's gamma behavior. |
-| `coalesce_max_level_rows` | 2,000,000 | 10,000,000 | Maintainer render review of Dutch roads, watercourses, contours and pipelines favors long connected lines over fragments. |
-| `coalesce_junction_angle` | 0 | 60 | Continue connected lines through junctions. |
-| `coalesce_snap` | 1 | 0 | Join only exactly equal endpoints. |
-| `line_visibility` | 2 | 12 | Short lines wait until their bounding-box diagonal reaches 12 GSDs. |
-| `line_thinning` | 1 | 0 (off) | Keep connected lines. |
-| Polygon `simplify_factor` | 1 | 0.5 | Outlines at one GSD were visibly rough; 0.5 on lines leaves holes in dense Massachusetts contours at z8, so lines and other types keep 1. |
-| `tiles` / `convert()` max zoom | 14 | `auto` | Fixed 14 is too deep for coarse data and too shallow for detailed data. |
-
-Explicit options still win; line and polygon dropping stay off, `--cluster`
-keeps point thinning 16, and `--preset tippecanoe` explicitly sets drop rate
-2.5 (different from the default) and gamma 1 (the same as the default).
-With explicit GSD levels, max zoom is unused; representation bands, the
-tippecanoe preset and sharded builds keep 14, `auto` without a signal warns
-and uses 14 in `tiles` / `convert()`, `overview` keeps 6, and Rust option
-defaults keep fixed zooms of 6 / 14.
+See [How the defaults were chosen](../docs/reference/defaults.md) for the choices, render review, and results.
+The discussion and evidence are in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).

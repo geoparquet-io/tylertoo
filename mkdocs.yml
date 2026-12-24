@@ -83,6 +83,7 @@ nav:
       - Python: reference/python.md
       - Rust (docs.rs): https://docs.rs/tylertoo-core
       - Tuning knobs: reference/tuning.md
+      - How the defaults were chosen: reference/defaults.md
   - Specification:
       - "geo:overviews": spec/overviews.md
   - Contributing: contributing.md
