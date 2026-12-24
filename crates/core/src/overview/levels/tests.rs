@@ -11,6 +11,7 @@ use proptest::prelude::*;
 
 use super::super::memory::MemoryBudget;
 use super::super::read::{ReadFlow, ReadTuning};
+use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
 use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
@@ -162,6 +163,7 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         primary_column: Some("geometry".into()),
         source_is_subset: false,
         encode_concurrency: 2,
+        row_group_size_policy: RowGroupSizePolicy::Constant,
         row_group: GroupCap {
             rows: 100,
             bytes: 1 << 20,
@@ -366,6 +368,31 @@ fn product_row_groups_are_pure_capped_and_independent_of_batches() {
     let working = groups_of(&path);
     assert_eq!(working.len(), ROWS / 10 * 9 / 100);
     assert!(working.iter().all(|((lo, hi), _)| lo < hi));
+}
+
+/// `zoom-scaled` doubles the rows a group holds per zoom of its level above
+/// the finest one's. The working file's groups mix levels, and keep the cap.
+#[test]
+fn zoom_scaled_row_groups_follow_their_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let scaled = |layout| LevelsWriterOptions {
+        row_group_size_policy: RowGroupSizePolicy::ZoomScaled,
+        ..options(layout)
+    };
+    write(&path, scaled(Layout::Product), 700);
+    let groups = groups_of(&path);
+    let finest = levels()[2].zoom.unwrap();
+    for facts in levels() {
+        let of_level = |g: &&((i64, i64), i64)| g.0 .0 == i64::from(facts.index);
+        let rows: i64 = groups.iter().filter(of_level).map(|g| g.1).sum();
+        let largest = groups.iter().filter(of_level).map(|g| g.1).max().unwrap();
+        let cap = 100 << (finest - facts.zoom.unwrap());
+        assert!(rows > 100, "a level with more rows than the base cap");
+        assert_eq!(largest, rows.min(cap), "level {}", facts.index);
+    }
+    write(&path, scaled(Layout::Working), 700);
+    assert!(groups_of(&path).iter().all(|(_, rows)| *rows <= 100));
 }
 
 /// Rows that arrive a few at a time are joined while they wait, in order.

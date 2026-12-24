@@ -23,10 +23,10 @@ use tylertoo_io::{
 
 use super::super::level::{Generalization, OVERVIEWS_KEY};
 use super::super::writer::{
-    align_to_target_schema, catch_encode_panic, covering_name_for, encode_row_group,
-    fold_geo_metadata, geo_metadata_json_deterministic, geoparquet_options,
+    align_to_target_schema, catch_encode_panic, covering_name_for, effective_rg_cap,
+    encode_row_group, fold_geo_metadata, geo_metadata_json_deterministic, geoparquet_options,
     is_bbox_covering_struct, is_covering_column, poisoned_writer_error, recv_in_pool,
-    wkb_encode_chunk, OverviewCodec, WriterError,
+    wkb_encode_chunk, OverviewCodec, RowGroupSizePolicy, WriterError,
 };
 use super::{attribute_column, reserved_columns, FileLevel, LevelsMeta, MetaError, LEVELS_COLUMN};
 use crate::resolved_schema::{ResolvedSchema, SOURCE_SUBSET_KEY};
@@ -64,6 +64,9 @@ pub(in crate::overview) struct LevelsWriterOptions {
     pub source_is_subset: bool,
     /// Row groups that may encode at once.
     pub encode_concurrency: usize,
+    /// How [`GroupCap::rows`] varies by level in the product, whose groups
+    /// each hold one entry level. The working file's mix them.
+    pub row_group_size_policy: RowGroupSizePolicy,
     /// Where a row group ends.
     pub row_group: GroupCap,
 }
@@ -318,6 +321,16 @@ impl LevelsWriter {
         let weights = weights(&rows);
         let product = self.options.layout == Layout::Product;
         let cap = self.options.row_group;
+        let caps: Vec<usize> = if product {
+            let zooms = || self.meta.levels.iter().map(|l| l.zoom);
+            let finest = zooms().next_back().flatten();
+            let policy = self.options.row_group_size_policy;
+            zooms()
+                .map(|zoom| effective_rg_cap(cap.rows, policy, zoom, finest))
+                .collect()
+        } else {
+            vec![cap.rows]
+        };
         // Rows of this batch bound for each band's next row group.
         let mut taken: Vec<Vec<u32>> = vec![Vec::new(); self.pending.len()];
         let mut waiting: u64 = self.pending.iter().map(|p| p.bytes).sum();
@@ -329,7 +342,7 @@ impl LevelsWriter {
             p.rows += 1;
             p.bytes += weights[row];
             waiting += weights[row];
-            let full = if p.rows >= cap.rows || p.bytes >= cap.bytes {
+            let full = if p.rows >= caps[band] || p.bytes >= cap.bytes {
                 Some(band)
             } else if waiting >= cap.waiting {
                 (0..self.pending.len()).max_by_key(|&b| (self.pending[b].bytes, b))

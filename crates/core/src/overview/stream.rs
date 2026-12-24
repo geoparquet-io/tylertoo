@@ -4756,9 +4756,17 @@ fn create_levels_writer(
         emitted.len(),
         options.profile,
     );
-    let group_bytes = (row_group.rows as u64)
-        .saturating_mul(price)
-        .min(row_group.bytes);
+    // The coarsest level's groups are the largest under `zoom-scaled`.
+    let largest = match layout {
+        Layout::Product => super::writer::effective_rg_cap(
+            row_group.rows,
+            writer_opts.row_group_size_policy,
+            emitted[0].zoom,
+            emitted[emitted.len() - 1].zoom,
+        ),
+        Layout::Working => row_group.rows,
+    };
+    let group_bytes = (largest as u64).saturating_mul(price).min(row_group.bytes);
     // Rows wait for their entry level's row group to fill.
     budget.reserve_up_to(
         MemoryPhase::Write,
@@ -4796,6 +4804,7 @@ fn create_levels_writer(
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
             source_is_subset: writer_opts.source_is_subset,
             encode_concurrency: encodes.units,
+            row_group_size_policy: writer_opts.row_group_size_policy,
             row_group,
         },
     )?;

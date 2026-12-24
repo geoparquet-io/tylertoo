@@ -425,6 +425,35 @@ fn a_source_column_with_a_name_the_format_takes_is_kept() {
     assert!(reader.schema().field_with_name("levels_above").is_ok());
 }
 
+/// Under a zoom ceiling the file is sized by the rows it holds: a size that
+/// suits them is kept, though the whole input would not fit Parquet's row
+/// groups at it (#507).
+#[test]
+fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    // One point a z0 cell, and more in a few of them than groups may be.
+    let geoms: Vec<_> = (0..17_000)
+        .map(|i| {
+            let (cell, rest) = (f64::from(i % 20), f64::from(i / 20));
+            Some(Point::new(-90.0 + cell * 9.0 + rest * 1e-5, 0.0).into())
+        })
+        .collect();
+    write(&input, &geoms);
+    for (ceiling, fits) in [(None, false), (Some(0), true)] {
+        let options = ConvertOptions {
+            max_row_group_size: 1,
+            zoom_ceiling: ceiling,
+            ..zooms(0, 6)
+        };
+        convert_to_overviews_strategy(&input, &out, &options, once(Layout::Working)).unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+        let groups = file.metadata().row_groups();
+        let largest = groups.iter().map(|g| g.num_rows()).max().unwrap();
+        assert_eq!(largest == 1, fits, "{ceiling:?}: {largest} rows a group");
+    }
+}
+
 /// How a file says which column is its geometry.
 #[derive(Debug, Clone, Copy)]
 enum Known<'a> {
