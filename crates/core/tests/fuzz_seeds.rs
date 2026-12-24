@@ -301,6 +301,15 @@ fn shard_plan_seeds() {
 }
 
 #[test]
+fn world_geometry_seeds() {
+    replay(
+        "world_geometry",
+        &["seed-false-count.bin", "seed-nested-101.bin"],
+        tylertoo_core::internal::world::fuzz_unpack,
+    );
+}
+
+#[test]
 fn decompress_seeds() {
     replay(
         "decompress",

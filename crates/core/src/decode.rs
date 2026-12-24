@@ -1381,14 +1381,10 @@ fn assemble_geometry(
 /// outside the tile's geographic bounds, exactly as tippecanoe-decode emits
 /// them.
 pub fn tile_local_to_lonlat(z: u8, tx: u32, ty: u32, extent: u32, px: i64, py: i64) -> (f64, f64) {
-    const WORLD: f64 = 4_294_967_296.0; // 2^32
     let wscale = 2f64.powi(32 - i32::from(z));
     let wx = wscale * f64::from(tx) + (wscale / f64::from(extent)) * px as f64;
     let wy = wscale * f64::from(ty) + (wscale / f64::from(extent)) * py as f64;
-    let lon = wx / WORLD * 360.0 - 180.0;
-    let n = std::f64::consts::PI - 2.0 * std::f64::consts::PI * wy / WORLD;
-    let lat = n.sinh().atan().to_degrees();
-    (lon, lat)
+    crate::world::corner_to_lnglat(wx, wy)
 }
 
 // ============================================================================
