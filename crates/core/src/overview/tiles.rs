@@ -1366,7 +1366,8 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // Read once by the export below and removed, so its codec is the
     // caller's choice; a kept overview is a deliverable and keeps ZSTD.
     let mut convert_options = convert_options;
-    if options.keep_overview.is_none() {
+    let keep = options.keep_overview.is_some();
+    if !keep {
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
 
@@ -1391,7 +1392,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         &overview_path,
         &convert_options,
-        super::stream::Pass2Strategy::Pipelined,
+        super::stream::Pass2Strategy::of(&convert_options, keep, options.export.extent),
         &diagnostics,
         Some(output),
     ) {
