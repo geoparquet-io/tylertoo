@@ -7,6 +7,7 @@ use arrow_array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_select::concat::concat_batches;
 use proptest::prelude::*;
 
 use super::super::memory::MemoryBudget;
@@ -281,6 +282,35 @@ fn every_level_reads_back_from_either_layout() {
                     }
                 }
                 assert_eq!(want.next(), None);
+            }
+        }
+    }
+}
+
+/// The coarse levels kept decoded read as from the file, whichever row groups
+/// and columns are asked for, and a limit too small keeps none.
+#[test]
+fn kept_coarse_levels_read_as_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Working), 700);
+    let file = LevelsReader::open(&path).unwrap();
+    let mut kept = LevelsReader::open(&path).unwrap();
+    kept.keep_coarse(1 << 10).unwrap();
+    assert!(!kept.keeps(0), "over the limit");
+    kept.keep_coarse(1 << 30).unwrap();
+    assert!(kept.keeps(1) && !kept.keeps(2), "all but the finest");
+    for level in 0..3 {
+        let all = file.row_groups(level, None);
+        let some: Vec<usize> = all.iter().copied().step_by(3).collect();
+        assert!(some.len() > 1);
+        for groups in [&all, &some] {
+            for columns in [&[0, 2, 3, 4][..], &[]] {
+                let rows = |reader| {
+                    let batches = read(reader, level, groups, columns, 2).unwrap();
+                    concat_batches(&batches[0].schema(), &batches).unwrap()
+                };
+                assert_eq!(rows(&file), rows(&kept));
             }
         }
     }

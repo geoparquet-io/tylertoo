@@ -489,6 +489,15 @@ impl OverviewFile {
         Ok(())
     }
 
+    /// Hold the rows of the coarse levels decoded, in `limit` bytes, where
+    /// each level's read would decode them again.
+    pub(super) fn keep_coarse(&mut self, limit: u64) -> Result<(), ExportError> {
+        match self {
+            Self::Bands(_) => Ok(()),
+            Self::Once(f) => f.reader.keep_coarse(limit).map_err(read_error),
+        }
+    }
+
     /// The level-banded reader, for tests of that format.
     #[cfg(test)]
     pub(super) fn bands(&self) -> &OverviewReader {

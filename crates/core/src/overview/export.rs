@@ -2088,6 +2088,10 @@ fn export_pmtiles_run(
     )
 }
 
+/// The most memory the decoded rows of coarse levels take, in MiB. Holds all
+/// but the finest level of a segments extract.
+const COARSE_ROWS_MIB: usize = 512;
+
 #[expect(
     clippy::too_many_lines,
     reason = "#779: export orchestration keeps scan, writer and checkpoint lifetimes explicit"
@@ -2119,7 +2123,7 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let reader = OverviewFile::open(input_path)?;
+    let mut reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
         variable_depth::check_file(&meta, reader.mode())?;
@@ -2444,6 +2448,18 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
+    // Every level's grant but these was sized; what is left holds the coarse
+    // rows. A shard's few row groups are not worth the whole file's.
+    if options.tile_range.is_none() {
+        let grant = budget.fit(
+            options.profile,
+            MemoryPhase::ExportCollect,
+            Price::model(1 << 20),
+            COARSE_ROWS_MIB,
+            0,
+        );
+        reader.keep_coarse(grant.bytes())?;
+    }
     let mut store = if single_read {
         let backing = knobs.backing_override.unwrap_or_else(|| {
             fill_backing(
