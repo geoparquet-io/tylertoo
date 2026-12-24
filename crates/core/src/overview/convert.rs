@@ -17363,7 +17363,7 @@ mod tests {
         type Row = (i64, String, f64, Geometry<f64>);
 
         fn geometry(&(kind, lng, lat, w, h): &Shape) -> Geometry<f64> {
-            let deg = |m: f64| m / super::super::super::level::METERS_PER_DEGREE;
+            let deg = |m: f64| m / 111_320.0;
             let (w, h) = (deg(w), deg(h));
             let r = geo::Rect::new((lng - w, lat - h), (lng + w, lat + h));
             match kind {
