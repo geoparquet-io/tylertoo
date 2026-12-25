@@ -10060,7 +10060,7 @@ fn member_store_spill_lives_under_spill_dir() {
 fn a_small_coarse_store_opens_no_spill_file() {
     let plans = [plan_with_members(4, &[10], 1)];
     for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
-        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET, false);
+        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET, false, u64::MAX);
         let missing = Some(Path::new("/nonexistent"));
         let mut store = MemberStore::new(&plans, backing.backing, backing.ram_budget, missing);
         store.resident = backing.resident;

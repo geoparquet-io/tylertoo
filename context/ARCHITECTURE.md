@@ -663,7 +663,7 @@ member counts and the header bounds move.
 A level's own read of a working file decodes most of the file to keep few of
 its rows. So one read fills one member store for the coarsest levels
 (`fill_coarse_levels`): as many as fit 512 MiB of members
-(`COARSE_MEMBERS_MIB`), at least two, and never the finest, whose rows are most
+(`COARSE_MEMBERS_MIB`) and weigh no more than one read decodes, at least two, and never the finest, whose rows are most
 of the file. The profile decides what backs the store (`coarse_backing`):
 
 | Profile | Members | Held in |

@@ -194,6 +194,17 @@ impl OverviewFile {
         )
     }
 
+    /// Bytes a read of the finest level decodes.
+    pub(super) fn decoded_bytes(&self) -> Result<u64, ConvertError> {
+        let finest = self.num_levels() - 1;
+        let groups = self.row_groups(finest, None);
+        let price = self.price(finest, &groups, None)?;
+        let groups = RowGroupSelection::from_parts(vec![groups]);
+        let source = self.reader.source(self.levels[finest]);
+        let rows = u64::try_from(source.selected_row_count(Some(&groups))?).unwrap_or(0);
+        Ok(price.map_or(0, |p| p.row_bytes.saturating_mul(rows)))
+    }
+
     /// Whether [`Self::read_coarse`] saves reads: every level's read decodes
     /// most of such a file.
     pub(super) fn shares_reads(&self) -> bool {

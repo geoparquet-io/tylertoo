@@ -2465,7 +2465,12 @@ fn export_pmtiles_validated(
         let one_reader = plans.len() > 1
             && memory_limit_in_force(None)
             && reads_with_one(template.band, plans.len() - 2)?;
-        let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader);
+        let (limit, backing) = coarse_backing(
+            options.profile,
+            store_ram,
+            one_reader,
+            reader.decoded_bytes().map_err(read_error)?,
+        );
         let coarse = coarse_levels(&plans, member, limit);
         if coarse > 0 {
             store = Some(fill_coarse_levels(

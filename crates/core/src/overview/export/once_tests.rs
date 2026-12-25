@@ -85,6 +85,12 @@ fn crowded() -> Vec<Option<Geometry<f64>>> {
         ]))));
         geoms.push(Some(square(at.0, at.1, 0.004 * (1.0 + t % 9.0)).into()));
     }
+    // Too small for the coarse levels, whose reads they make worth sharing.
+    for i in 0..3000 {
+        let t = f64::from(i);
+        let at = (12.0 + (t * 0.37) % 1.3, 41.0 + (t * 0.61) % 1.7);
+        geoms.push(Some(square(at.0, at.1, 0.0005).into()));
+    }
     geoms
 }
 
@@ -171,7 +177,7 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
             .iter()
             .filter(|l| l.contains("coarse levels read at once"));
         assert!(
-            !logging || shared.count() == usize::from(name != "depth"),
+            !logging || shared.count() == usize::from(!["depth", "ceiling"].contains(&name)),
             "{name}: one export shares its read"
         );
         assert!(report.total_tiles > 10, "{name}");
@@ -389,7 +395,7 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     };
     let coarse = |members: &[usize]| {
         let plans: Vec<_> = members.iter().copied().map(plan_of_members).collect();
-        coarse_levels(&plans, member, 100)
+        coarse_levels(&plans, member, 100 << 20)
     };
     assert_eq!(coarse(&[1, 2, 3, 4]), 3);
     assert_eq!(coarse(&[1, 2, 100, 4]), 2);
@@ -411,12 +417,32 @@ fn levels_with_one_reader_share_all_but_the_finest() {
     let member = MemberPrice::flat(1 << 20);
     let plans: Vec<_> = [1, 2, 9_000_000, 4].map(plan_of_members).into();
     let coarse = |profile, one_reader| {
-        let (limit, _) = coarse_backing(profile, 64 << 20, one_reader);
+        let (limit, _) = coarse_backing(profile, 64 << 20, one_reader, u64::MAX);
         coarse_levels(&plans, member, limit)
     };
     assert_eq!(coarse(MemoryProfile::Auto, true), 3);
     assert_eq!(coarse(MemoryProfile::Auto, false), 2);
     assert_eq!(coarse(MemoryProfile::Bounded, true), 2);
+}
+
+/// Levels whose members outweigh the read they would spare read alone.
+#[test]
+fn shared_levels_weigh_no_more_than_the_read_they_spare() {
+    let member = MemberPrice::flat(1 << 20);
+    let plans: Vec<_> = [1, 2, 4, 8, 16].map(plan_of_members).into();
+    let coarse = |profile, read: u64| {
+        let (limit, _) = coarse_backing(profile, 64 << 20, false, read << 20);
+        coarse_levels(&plans, member, limit)
+    };
+    for profile in [
+        MemoryProfile::Bounded,
+        MemoryProfile::Auto,
+        MemoryProfile::Speed,
+    ] {
+        assert_eq!(coarse(profile, 15), 4);
+        assert_eq!(coarse(profile, 14), 3);
+        assert_eq!(coarse(profile, 2), 0);
+    }
 }
 
 /// The coarse levels' store fits the store grant, which is all that is charged
@@ -425,12 +451,12 @@ fn levels_with_one_reader_share_all_but_the_finest() {
 fn the_coarse_store_holds_no_more_than_its_grant() {
     for profile in [MemoryProfile::Bounded, MemoryProfile::Auto] {
         for store_ram in [0, 1, MEMBER_STORE_RAM_BUDGET] {
-            let (_, backing) = coarse_backing(profile, store_ram, true);
+            let (_, backing) = coarse_backing(profile, store_ram, true, u64::MAX);
             assert!(matches!(backing.backing, SinkBacking::Spill));
             assert_eq!(backing.ram_budget + backing.resident, store_ram);
         }
     }
-    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1, true);
+    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1, true, u64::MAX);
     assert!(matches!(speed.backing, SinkBacking::Ram));
 }
 

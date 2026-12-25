@@ -148,7 +148,7 @@ pub(super) fn fill_level_store(
 /// The most the members of the coarse levels may take ([`fill_coarse_levels`]).
 pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 
-/// The most MiB of members the coarse levels' shared store takes, and what
+/// The most bytes of members the coarse levels' shared store takes, and what
 /// backs it. `speed` keeps them all in RAM. The others hold no more than
 /// `store_ram`, the store grant: with 512 MiB of its own, Moldova without
 /// simplification peaked at 2.7 to 4.0 GB under `auto` where main peaks at
@@ -159,21 +159,24 @@ pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 /// above main's. `auto` takes every level it may where each would read alone
 /// (`one_reader`): on segments at 1 GiB two levels waited 3 and 4 s for theirs,
 /// and 1.4 s for their share of this read. With three readers it saves nothing.
+/// Elsewhere the members weigh no more than `read`, what a level's own read decodes.
 pub(super) fn coarse_backing(
     profile: MemoryProfile,
     store_ram: usize,
     one_reader: bool,
-) -> (usize, StoreBacking) {
+    read: u64,
+) -> (u64, StoreBacking) {
+    let coarse_members = (COARSE_MEMBERS_MIB << 20) as u64;
     let (limit, backing, resident) = match profile {
         // Reading a spill back takes as much.
         MemoryProfile::Bounded => (
-            store_ram >> 20,
+            (store_ram as u64).min(read),
             SinkBacking::Spill,
             (store_ram / 2).min(SPILL_READ_GROUP_BYTES as usize),
         ),
-        MemoryProfile::Auto if one_reader => (usize::MAX, SinkBacking::Spill, store_ram / 2),
-        MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
-        MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
+        MemoryProfile::Auto if one_reader => (u64::MAX, SinkBacking::Spill, store_ram / 2),
+        MemoryProfile::Auto => (coarse_members.min(read), SinkBacking::Spill, store_ram / 2),
+        MemoryProfile::Speed => (coarse_members.min(read), SinkBacking::Ram, 0),
     };
     let backing = StoreBacking {
         backing,
@@ -184,14 +187,14 @@ pub(super) fn coarse_backing(
 }
 
 /// How many of the coarsest `plans` to read at once, their members priced at
-/// `limit` MiB or less: at least two, or none, and never the finest, whose
+/// `limit` bytes or less: at least two, or none, and never the finest, whose
 /// rows are most of the file.
-pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: usize) -> usize {
+pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: u64) -> usize {
     let members = |plan: &LevelPlan| plan.partitions.iter().map(|p| p.members).sum::<usize>();
     let (mut coarse, mut held, mut drawing) = (0, 0, 0);
     for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
         let with = held + member.held.saturating_mul(members(plan) as u64);
-        if with > (limit as u64).saturating_mul(1 << 20) {
+        if with > limit {
             break;
         }
         // A level with no members is read only on the way to a finer one: a
