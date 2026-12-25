@@ -253,7 +253,14 @@ impl DiskFootprint {
         let drawn = level_rows
             .iter()
             .fold(0, |n: usize, &l| n.saturating_add(l));
-        let file = stored(bytes(rows, price).saturating_add(bytes(drawn, geometry)));
+        // Coarse levels draw the largest features, and unsimplified ones keep
+        // every vertex, so the average feature is too small a price for them.
+        let geometry = if options.simplify.factor == Some(0.0) {
+            raw.geometry.saturating_mul(level_rows.len() as u64)
+        } else {
+            bytes(drawn, geometry)
+        };
+        let file = stored(bytes(rows, price).saturating_add(geometry));
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -582,7 +589,22 @@ mod tests {
             let vertex = |k: u32| (x + f64::from(k) * 0.01, y + 0.001 * f64::from(k % 2));
             Some(geo::Geometry::LineString((0..=10).map(vertex).collect()))
         };
-        let inputs: [(&str, Vec<_>); 4] = [
+        // Nearly every vertex is in the few polygons that coarse levels draw.
+        let skewed = |i: u32| {
+            let (n, r) = if i < 5 { (40_000, 5.0) } else { (4, 0.0001) };
+            let (x, y) = at(i % 2_500);
+            let point = |k: u32| {
+                let t = f64::from(k) * std::f64::consts::TAU / f64::from(n);
+                let r = r * (1.0 + 0.1 * (f64::from(i * 200 + k) * 12.9898).sin());
+                (x + r * t.cos(), y + r * t.sin())
+            };
+            Some(geo::Geometry::Polygon(geo::Polygon::new(
+                (0..n).map(point).collect(),
+                vec![],
+            )))
+        };
+        let inputs: [(&str, Vec<_>); 5] = [
+            ("skewed", (0..5_000).map(skewed).collect()),
             ("rough", (0..500).map(|i| ring(i, true)).collect()),
             ("smooth", (0..500).map(|i| ring(i, false)).collect()),
             ("lines", (0..5_000).map(chained).collect()),
@@ -602,6 +624,12 @@ mod tests {
         });
         let runs = [
             ("defaults", defaults.clone()),
+            (
+                "unsimplified",
+                defaults
+                    .clone()
+                    .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0))),
+            ),
             ("verbatim", defaults.verbatim()),
         ];
         for (name, geoms) in &inputs {
