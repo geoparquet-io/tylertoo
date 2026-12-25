@@ -1829,6 +1829,32 @@ fn a_level_group_charges_every_wave_its_bytes() {
     assert_eq!(bytes, run(false).0);
 }
 
+/// However many partitions wait to be encoded, a worker takes up few inside
+/// each other (`stealing_map` checks the depth in a debug build).
+#[test]
+fn partitions_do_not_nest_on_a_workers_stack() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let level = |l: i64| -> (Vec<i64>, Vec<Geometry<f64>>) {
+        let at = |k: i64| Point::new((k % 80) as f64 * 4.4 - 175.0, (k / 80) as f64 * 3.0 - 70.0);
+        let pts = (0..3_200).map(|k| Geometry::Point(at(k))).collect();
+        ((0..3_200).map(|k| l * 10_000 + k).collect(), pts)
+    };
+    write_grouped_fixture(input.path(), &[level(0), level(1), level(2)], 512);
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let opts = ExportOptions {
+        layer_name: "many".to_string(),
+        ..Default::default()
+    };
+    export_pmtiles_run(
+        input.path(),
+        out.path(),
+        &opts,
+        20,
+        &knobs(false, None, true),
+    )
+    .unwrap();
+}
+
 /// #817: small single-wave levels whose summed members exceed the
 /// largest wave still form one concurrent group: the cap bounds members
 /// in flight, not the group.

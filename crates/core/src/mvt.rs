@@ -557,14 +557,10 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
     let clean: Vec<bool> = if parts.len() < PAR_BOXES {
         parts.iter().map(|p| part_clean(p)).collect()
     } else {
-        use rayon::prelude::*;
         #[cfg(test)]
         crate::valve_counter::note(|c| c.forked_part_checks += 1);
         crate::tile_trace::wait("part_clean", |site| {
-            parts
-                .par_iter()
-                .map(|p| site.body(|| part_clean(p)))
-                .collect()
+            crate::owner_map::owner_map(parts, |p| site.body(|| part_clean(p)))
         })
     };
     let components = uf_rush::UFRush::new(parts.len());
@@ -1200,12 +1196,12 @@ impl QuantizedPolygons {
         // Most tests are answered from the cache, in tens of nanoseconds, so
         // a fork pays only for many (see [`PAR_BOXES`]).
         if todo.len() >= 16 * PAR_BOXES {
-            use rayon::prelude::*;
             // #876: timed as a wall only; most tests cost less than a timed
             // body does.
-            crate::tile_trace::wait("pairs_within", |_| {
-                todo.par_iter().filter_map(hit).collect()
-            })
+            crate::tile_trace::wait("pairs_within", |_| crate::owner_map::owner_map(&todo, hit))
+                .into_iter()
+                .flatten()
+                .collect()
         } else {
             todo.iter().filter_map(hit).collect()
         }
@@ -2327,9 +2323,7 @@ mod tests {
         assert_eq!(got, expected);
     }
 
-    /// A small feature's parts are checked where the caller runs: a fork
-    /// for a few microseconds' work lets the caller, while it waits, pick up
-    /// a whole other tile.
+    /// A small feature's parts are checked where the caller runs.
     #[test]
     fn only_a_large_feature_forks_its_part_checks() {
         let parts = |n: i32| -> Vec<Vec<TileRing>> {

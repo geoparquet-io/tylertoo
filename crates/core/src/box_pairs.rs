@@ -65,11 +65,7 @@ const STRIP_BOXES: usize = 256;
 
 /// Boxes from which [`par_strip_box_pairs`], and the checks a caller makes on
 /// each box before it, run on rayon's workers.
-///
-/// Below it the work is microseconds, and a fork costs far more than its
-/// overhead: a caller waiting for its stolen half picks up any other job, a
-/// whole tile's encode included, and its own tile waits for that. On NZ
-/// parcels, 64 cores, a 12,000-member z3 tile waited 20 s so.
+/// Below it the work is microseconds, less than starting the helpers costs.
 pub(crate) const PAR_BOXES: usize = 2 * STRIP_BOXES;
 
 /// Most strips [`strip_box_pairs`] cuts the boxes' y range into.
@@ -102,6 +98,9 @@ pub(crate) fn strip_box_pairs(
 /// A sweep's callback: true stops the sweep.
 type PairHit<'a> = dyn FnMut(usize, usize) -> bool + 'a;
 
+/// Gives the pairs of the run at a position to a callback.
+type RunPairs<'a> = dyn Fn(usize, &mut PairHit<'_>) -> bool + Sync + 'a;
+
 /// [`strip_box_pairs`]'s pairs, each given to `found` from rayon's workers
 /// in no fixed order; what it returns for them is collected (#908: one
 /// merged feature can hold a million parts).
@@ -109,45 +108,47 @@ pub(crate) fn par_strip_box_pairs<T: Send>(
     boxes: &[(i32, i32, i32, i32)],
     found: impl Fn(usize, usize) -> Option<T> + Sync,
 ) -> Vec<T> {
-    use rayon::prelude::*;
-    // One run's pairs, collected by the worker that sweeps it.
-    let collect = |run: &dyn Fn(&mut PairHit<'_>) -> bool| {
+    if boxes.len() < PAR_BOXES {
         let mut out = Vec::new();
-        run(&mut |i, j| {
+        any_box_pair(boxes, |i, j| {
             out.extend(found(i, j));
             false
         });
-        out
-    };
-    if boxes.len() < PAR_BOXES {
-        return collect(&|hit| any_box_pair(boxes, hit));
+        return out;
     }
-    crate::tile_trace::wait("box_pairs", |site| match Strips::cut(boxes) {
-        Some(s) => (0..boxes.len())
-            .into_par_iter()
-            .flat_map_iter(|p| {
-                site.body(|| collect(&|hit| s.tall_run(boxes, p, &mut |i, j| hit(i, j))))
-            })
-            .chain(s.members.par_iter().enumerate().flat_map_iter(|(k, list)| {
+    // The pairs of the runs `0..count`.
+    let sweep = |count: usize, run: &RunPairs<'_>| -> Vec<T> {
+        let step = (count / MAX_STRIPS).max(1);
+        let starts: Vec<usize> = (0..count).step_by(step).collect();
+        crate::tile_trace::wait("box_pairs", |site| {
+            crate::owner_map::owner_map(&starts, |&start| {
                 site.body(|| {
-                    (0..list.len())
-                        .flat_map(|p| {
-                            collect(&|hit| s.strip_run(boxes, k, p, &mut |i, j| hit(i, j)))
-                        })
-                        .collect::<Vec<_>>()
+                    let mut out = Vec::new();
+                    for p in start..(start + step).min(count) {
+                        run(p, &mut |i, j| {
+                            out.extend(found(i, j));
+                            false
+                        });
+                    }
+                    out
                 })
-            }))
-            .collect(),
-        None => {
-            let order = x_order(boxes);
-            (0..order.len())
-                .into_par_iter()
-                .flat_map_iter(|p| {
-                    site.body(|| collect(&|hit| x_run(boxes, &order[p..], &mut |i, j| hit(i, j))))
-                })
-                .collect()
-        }
-    })
+            })
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    let Some(s) = Strips::cut(boxes) else {
+        let order = x_order(boxes);
+        return sweep(boxes.len(), &|p, mut hit| {
+            x_run(boxes, &order[p..], &mut hit)
+        });
+    };
+    let mut pairs = sweep(boxes.len(), &|p, mut hit| s.tall_run(boxes, p, &mut hit));
+    pairs.extend(sweep(s.members.len(), &|k, mut hit| {
+        (0..s.members[k].len()).any(|p| s.strip_run(boxes, k, p, &mut hit))
+    }));
+    pairs
 }
 
 /// Indices of `boxes` by min x: [`any_box_pair`]'s order.
