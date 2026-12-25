@@ -39,9 +39,11 @@ Validating ov.parquet
   [PASS] geo_overviews_valid: version 0.3.0, 7 level(s), 2^32 grid
   [PASS] source_geometry: source geometry "geometry" with its bbox covering
   [PASS] entry_pure_row_groups: each row group holds one level
+  [PASS] coalesce_count_column: "coalesced_count" is one Int32 per level
   [PASS] rows_match_footer: 20 row(s) ascend, agree with their level and decode
+  [PASS] coalesce_count_values: at least 1 where drawn, 1 at a whole file's finest level
 
-✓ valid overview file (4 checks passed)
+✓ valid overview file (6 checks passed)
 
 ```
 

@@ -407,7 +407,7 @@ impl Counts {
                 // The kind of the finest geometry, a (multi)point: a small
                 // polygon can be drawn as a point at a coarser level.
                 let source = children.iter().rev().find(|c| draws(c, r));
-                if source.is_some_and(|c| matches!(c.value(r)[0], 0 | 4)) {
+                if source.is_some_and(|c| crate::world::is_packed_point(c.value(r))) {
                     self.sums[l] = self.sums[l].and_then(|n| n.checked_add(stored.value(r)));
                     self.source_points += i64::from(l == finest);
                 }
