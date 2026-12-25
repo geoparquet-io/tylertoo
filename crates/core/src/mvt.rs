@@ -2323,9 +2323,7 @@ mod tests {
         assert_eq!(got, expected);
     }
 
-    /// A small feature's parts are checked where the caller runs: a fork
-    /// for a few microseconds' work lets the caller, while it waits, pick up
-    /// a whole other tile.
+    /// A small feature's parts are checked where the caller runs.
     #[test]
     fn only_a_large_feature_forks_its_part_checks() {
         let parts = |n: i32| -> Vec<Vec<TileRing>> {

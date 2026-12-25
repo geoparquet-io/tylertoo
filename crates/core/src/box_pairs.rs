@@ -65,11 +65,7 @@ const STRIP_BOXES: usize = 256;
 
 /// Boxes from which [`par_strip_box_pairs`], and the checks a caller makes on
 /// each box before it, run on rayon's workers.
-///
-/// Below it the work is microseconds, and a fork costs far more than its
-/// overhead: a caller waiting for its stolen half picks up any other job, a
-/// whole tile's encode included, and its own tile waits for that. On NZ
-/// parcels, 64 cores, a 12,000-member z3 tile waited 20 s so.
+/// Below it the work is microseconds, less than starting the helpers costs.
 pub(crate) const PAR_BOXES: usize = 2 * STRIP_BOXES;
 
 /// Most strips [`strip_box_pairs`] cuts the boxes' y range into.
@@ -120,8 +116,9 @@ pub(crate) fn par_strip_box_pairs<T: Send>(
         });
         return out;
     }
-    // The pairs of the runs `0..count`, `step` of them to a job.
-    let sweep = |count: usize, step: usize, run: &RunPairs<'_>| -> Vec<T> {
+    // The pairs of the runs `0..count`.
+    let sweep = |count: usize, run: &RunPairs<'_>| -> Vec<T> {
+        let step = (count / MAX_STRIPS).max(1);
         let starts: Vec<usize> = (0..count).step_by(step).collect();
         crate::tile_trace::wait("box_pairs", |site| {
             crate::owner_map::owner_map(&starts, |&start| {
@@ -143,14 +140,12 @@ pub(crate) fn par_strip_box_pairs<T: Send>(
     };
     let Some(s) = Strips::cut(boxes) else {
         let order = x_order(boxes);
-        return sweep(boxes.len(), STRIP_BOXES, &|p, mut hit| {
+        return sweep(boxes.len(), &|p, mut hit| {
             x_run(boxes, &order[p..], &mut hit)
         });
     };
-    let mut pairs = sweep(boxes.len(), STRIP_BOXES, &|p, mut hit| {
-        s.tall_run(boxes, p, &mut hit)
-    });
-    pairs.extend(sweep(s.members.len(), 1, &|k, mut hit| {
+    let mut pairs = sweep(boxes.len(), &|p, mut hit| s.tall_run(boxes, p, &mut hit));
+    pairs.extend(sweep(s.members.len(), &|k, mut hit| {
         (0..s.members[k].len()).any(|p| s.strip_run(boxes, k, p, &mut hit))
     }));
     pairs
