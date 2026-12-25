@@ -744,9 +744,12 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
     if schema.fields().iter().any(|f| is(f)) {
         return None;
     }
-    (first_names(schema).into_iter())
-        .find(|(_, first)| first.eq_ignore_ascii_case(name))
-        .map(|(file, _)| file)
+    // Of two names that differ only in case, one is not a first name.
+    let exact = (schema_renames(schema).into_iter())
+        .find(|(file, source)| source == name && schema.index_of(file).is_ok());
+    let any_case =
+        || (first_names(schema).into_iter()).find(|(_, first)| first.eq_ignore_ascii_case(name));
+    exact.or_else(any_case).map(|(file, _)| file)
 }
 
 fn primary_name(geo: &Value) -> Option<&str> {

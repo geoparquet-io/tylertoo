@@ -478,3 +478,26 @@ fn native_column_implies_2_0_so_missing_geo_version_does_not_warn() {
     resolved.record_diagnostics(&sink);
     assert_eq!(sink.snapshot().len(), 1);
 }
+
+/// Two columns of the data whose names differ only in case, both renamed: a
+/// name means the one it spells, whichever of the two publishes under it.
+#[test]
+fn a_renamed_column_is_found_by_its_exact_name_first() {
+    let field = |name: &str| arrow_schema::Field::new(name, DataType::Int64, true);
+    let overviews = r#"{"generalization":{"renamed_columns":
+        {"LEVEL__":"LEVEL","level_":"level","gone":"Level"}}}"#;
+    let schema = Schema::new_with_metadata(
+        vec![field("level_"), field("LEVEL__")],
+        [(
+            crate::overview::level::OVERVIEWS_KEY.to_owned(),
+            overviews.to_owned(),
+        )]
+        .into(),
+    );
+    let named = |name| super::file_name(&schema, name);
+    assert_eq!(named("level").as_deref(), Some("level_"));
+    assert_eq!(named("LEVEL").as_deref(), Some("LEVEL__"));
+    // Neither: the one that publishes under it.
+    assert_eq!(named("Level").as_deref(), Some("LEVEL__"));
+    assert_eq!(named("level_"), None);
+}
