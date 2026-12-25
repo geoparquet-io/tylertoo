@@ -75,7 +75,6 @@ file by leaving out the columns this format adds.
   overviews, and a client reads one of them with range requests.
 - **COPC and COGP**: like both, a feature has one place in the file, at the
   coarsest level that shows it, and a reader reads a prefix of levels.
-  Unlike COGP, each level also has a generalized geometry.
 - **ESRI Spatially Optimized Parquet**: like it, a row holds one geometry
   for each scale. Here, those geometries are the children of one struct
   column.
