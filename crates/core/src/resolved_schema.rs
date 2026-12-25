@@ -91,12 +91,22 @@ impl ResolvedSchema {
             .iter()
             .filter_map(|&i| schema.index_of(&name(self.schema.field(i).name())).ok())
             .collect();
-        // The new overview records this conversion's renames, as the writer
-        // did before descriptors were threaded through its stages.
-        result.facts.renames = renames
-            .iter()
+        // A column an earlier convert renamed keeps its first name (#840),
+        // unless a column of the data has that name by now.
+        let of_the_data = |source: &str| {
+            (self.schema.fields().iter())
+                .any(|f| f.name() == source && !crate::overview::levels::is_own_column(f))
+        };
+        result.facts.renames = (renames.iter())
             .map(|(from, to)| (to.clone(), from.clone()))
             .collect();
+        let earlier = self.renames().iter();
+        for (output, source) in earlier.filter(|(_, source)| !of_the_data(source)) {
+            let output = name(output);
+            if schema.index_of(&output).is_ok() {
+                result.facts.renames.insert(output, source.clone());
+            }
+        }
         if let Some(geo) = schema.metadata().get("geo") {
             result.facts.geo_json = Some(geo.clone());
         }

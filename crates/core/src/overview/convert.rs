@@ -3834,6 +3834,43 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
     out
 }
 
+/// Refuse an option of `options` that names a column the format added to
+/// `source`, an overview read as ordinary data (#840). The data has none such,
+/// or has it under the name an earlier convert moved it to.
+pub(super) fn refuse_format_columns(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<(), ConvertError> {
+    let schema = source.file_schema()?;
+    let own = |name: &str| {
+        (schema.fields().iter())
+            .any(|f| super::levels::is_own_column(f) && f.name().eq_ignore_ascii_case(name))
+    };
+    let (include, exclude) = (&options.properties.include, &options.properties.exclude);
+    let include = (include.iter().flatten()).map(|n| (n.clone(), "--include-property".into()));
+    let exclude = (exclude.iter()).map(|n| (n.clone(), "--exclude-property".into()));
+    let named = (knob_columns(options, &schema).into_iter())
+        .chain(include)
+        .chain(exclude);
+    let resolved = source.resolved_schema()?;
+    for (name, knob) in named {
+        let of_the_data = |f: &Field| *f.name() == name && !super::levels::is_own_column(f);
+        if !own(&name) || schema.fields().iter().any(|f| of_the_data(f)) {
+            continue;
+        }
+        let renamed = (resolved.renames().iter())
+            .find(|(_, source)| source.eq_ignore_ascii_case(&name))
+            .map(|(output, _)| output.clone());
+        return Err(super::properties::PropertySelectionError::FormatColumn {
+            name,
+            knob,
+            renamed,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Every column auto-rank probes (Q1 tier 3, as [`super::stream`]'s rank
 /// plan and the shared ranking stage probe them), in probe order, with its tier:
 /// each Overture road-class candidate in schema order, then the first places
@@ -4424,6 +4461,7 @@ pub(super) fn normalize_convert_options(
     validate_options(options)?;
     // Before the `auto` estimate, whose staged sample lands in the same spill.
     place_staging(source, options);
+    refuse_format_columns(source, options)?;
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
@@ -6987,7 +7025,9 @@ pub(crate) fn predicted_overview(
     let Some(geom_idx) = resolved.geometry_index() else {
         return Ok(None);
     };
-    let input_schema = if options.properties.is_identity() {
+    refuse_format_columns(source, options)?;
+    let any_own = (file_schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    let input_schema = if options.properties.is_identity() && !any_own {
         file_schema
     } else {
         let knobs = knob_columns(options, &file_schema);

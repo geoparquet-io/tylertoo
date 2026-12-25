@@ -524,17 +524,18 @@ fn split(
 /// The index of the routing column in `schema`, refusing a missing column or
 /// one whose values cannot name a layer.
 fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, LayerColumnError> {
-    let idx = super::filter::resolve_column(schema, column).ok_or_else(|| {
-        LayerColumnError::MissingColumn {
+    // An overview read as data: its format's columns are none of the data's.
+    let of_the_data = |f: &&arrow_schema::FieldRef| !super::levels::is_own_column(f);
+    let idx = super::filter::resolve_column(schema, column)
+        .filter(|&i| of_the_data(&&schema.fields()[i]))
+        .ok_or_else(|| LayerColumnError::MissingColumn {
             name: column.to_string(),
-            available: schema
-                .fields()
-                .iter()
+            available: (schema.fields().iter())
+                .filter(of_the_data)
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
-        }
-    })?;
+        })?;
     let field = schema.field(idx);
     if !routable(field.data_type()) {
         return Err(LayerColumnError::UnsupportedType {

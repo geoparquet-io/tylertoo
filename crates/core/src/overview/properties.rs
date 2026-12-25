@@ -97,6 +97,22 @@ pub enum PropertySelectionError {
     #[non_exhaustive]
     CoveringColumn { name: String },
 
+    /// The name of a column the overview format added to the input, itself
+    /// an overview (#840).
+    #[error(
+        "{knob} names {name:?}, a column the overview format added to the input{}",
+        renamed.as_ref().map_or(String::new(), |new| format!(
+            "; the data's column of that name is {new:?} there, so name that one"
+        ))
+    )]
+    #[non_exhaustive]
+    FormatColumn {
+        name: String,
+        knob: String,
+        /// The data's own column of that name, as the input calls it.
+        renamed: Option<String>,
+    },
+
     /// A column a tuning knob reads was excluded.
     #[error(
         "property {name:?} is excluded but {knob} reads it; keep it in the selection or \

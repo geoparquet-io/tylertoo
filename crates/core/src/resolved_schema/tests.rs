@@ -377,7 +377,7 @@ fn native_declared_crs_has_no_assumption_diagnostics() {
 }
 
 #[test]
-fn transformed_schema_preserves_crs_and_only_records_this_conversions_renames() {
+fn transformed_schema_preserves_crs_and_the_first_name_of_a_column() {
     let mut descriptor =
         ResolvedSchema::from_metadata(&native_metadata(Some("EPSG:3857"))).unwrap();
     descriptor
@@ -395,7 +395,7 @@ fn transformed_schema_preserves_crs_and_only_records_this_conversions_renames() 
     assert_eq!(transformed.geometry_index(), Some(0));
     assert_eq!(
         transformed.renames(),
-        &BTreeMap::from([("geom".into(), "SHAPE".into())])
+        &BTreeMap::from([("geom".into(), "old_shape".into())])
     );
 }
 

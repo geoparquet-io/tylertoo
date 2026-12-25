@@ -5790,6 +5790,120 @@ fn archive_fields(path: &Path) -> HashMap<String, String> {
         .collect()
 }
 
+/// A product read as ordinary data is its data: a column convert renamed goes
+/// back to its first name, and an option that names a column of the format is
+/// refused, with the name the file has for the data's own.
+#[test]
+fn a_product_as_input_publishes_the_first_names() {
+    use crate::ConvertOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let ints = |name: &str| {
+        let values: arrow_array::Int64Array = (0..40).map(Some).collect();
+        let field = arrow_schema::Field::new(name, arrow_schema::DataType::Int64, true);
+        (field, Arc::new(values) as arrow_array::ArrayRef)
+    };
+    let geoms: Vec<_> = (0..40)
+        .map(|i| Some(geo::Point::new(f64::from(i), 1.0).into()))
+        .collect();
+    let named = ["extent", "id", "level", "levels", "levels_x"];
+    super::super::testutil::write_input_columns(
+        &path("in"),
+        &geoms,
+        true,
+        named.map(ints).to_vec(),
+    );
+    let convert = ConvertOptions {
+        levels: super::super::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 4,
+        },
+        ..Default::default()
+    };
+    let overview = |from: &str, to: &str| {
+        super::super::convert::convert_to_overviews(path(from), path(to), &convert).unwrap()
+    };
+    let tiles = |options: ConvertOptions, export: ExportOptions| {
+        let options = super::super::tiles::TilesOptions {
+            convert: options,
+            export,
+            layer_name: Some("x".into()),
+            ..Default::default()
+        };
+        let input = super::super::tiles::TilesInput::Path(path("ov"));
+        super::super::tiles::convert_to_pmtiles(&input, &path("tiles"), &options)
+            .map(|_| decoded_property_names(&path("tiles")))
+            .map_err(|e| e.to_string())
+    };
+    overview("in", "ov");
+    let all = [&named[..], &["name"]].concat();
+    assert_eq!(
+        tiles(convert.clone(), ExportOptions::default()).unwrap(),
+        all
+    );
+    overview("ov", "ov2");
+    export_pmtiles(path("ov2"), path("tiles"), &ExportOptions::default()).unwrap();
+    assert_eq!(decoded_property_names(&path("tiles")), all);
+    // The name the file has works, and so does the first one on the export.
+    let by_file_name = ConvertOptions {
+        sort_key: Some("level_".into()),
+        filter: Some("level_ < 10".into()),
+        properties: crate::overview::properties::PropertySelection {
+            include: Some(vec!["level_".into()]),
+            ..Default::default()
+        },
+        ..convert.clone()
+    };
+    assert_eq!(
+        tiles(by_file_name, ExportOptions::default()).unwrap(),
+        ["level"]
+    );
+
+    let selection = |include: Option<&str>, exclude: Option<&str>| ConvertOptions {
+        properties: crate::overview::properties::PropertySelection {
+            include: include.map(|name| vec![name.into()]),
+            exclude: exclude.map(str::to_owned).into_iter().collect(),
+            ..Default::default()
+        },
+        ..convert.clone()
+    };
+    for (options, why) in [
+        (
+            ConvertOptions {
+                sort_key: Some("level".into()),
+                ..convert.clone()
+            },
+            r#"--sort-key names "level""#,
+        ),
+        (
+            ConvertOptions {
+                filter: Some("LEVEL > 3".into()),
+                auto_max_zoom: true,
+                ..convert.clone()
+            },
+            r#"--filter names "level""#,
+        ),
+        (
+            selection(Some("level"), None),
+            r#"--include-property names "level""#,
+        ),
+        (
+            selection(None, Some("level")),
+            r#"--exclude-property names "level""#,
+        ),
+    ] {
+        let error = tiles(options, ExportOptions::default()).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert!(error.contains(r#"is "level_" there"#), "{error}");
+    }
+    let error = tiles(selection(Some("input_row"), None), ExportOptions::default()).unwrap_err();
+    assert!(
+        error.ends_with("a column the overview format added to the input"),
+        "{error}"
+    );
+}
+
 /// The decoded parquet's property column names (everything `decode`
 /// adds and the geometry left out).
 fn decoded_property_names(pmtiles: &Path) -> Vec<String> {
