@@ -5921,6 +5921,34 @@ fn a_product_as_input_publishes_the_first_names() {
     assert_eq!(layers.unwrap(), [""; 0]);
     let error = tiles_by(convert.clone(), by_level(), Some("LEVEL")).unwrap_err();
     assert!(error.contains("--feature-id"), "{error}");
+    // The file's names work in every option too, together or mixed.
+    let by_file = ExportOptions {
+        feature_id: Some("level_".into()),
+        feature_order: FeatureOrder::Column {
+            name: "levels_".into(),
+            descending: false,
+        },
+        ..Default::default()
+    };
+    let mut reads = selection(Some("level_"), None);
+    let include = reads.properties.include.as_mut().unwrap();
+    include.push("levels_".into());
+    assert_eq!(tiles(reads, by_file).unwrap(), ["levels"]);
+    let sorted = ConvertOptions {
+        sort_key: Some("level".into()),
+        ..convert.clone()
+    };
+    let error = tiles_by(sorted, ExportOptions::default(), Some("level_")).unwrap_err();
+    assert!(error.contains("--sort-key cannot use it"), "{error}");
+    // The format's own columns filter nothing, whoever binds the filter.
+    let own = ConvertOptions {
+        filter: Some("input_row > 3".into()),
+        ..convert.clone()
+    };
+    for by in [None, Some("extent")] {
+        let error = tiles_by(own.clone(), ExportOptions::default(), by).unwrap_err();
+        assert!(error.contains("input_row"), "{by:?}: {error}");
+    }
     let error = tiles(selection(Some("input_row"), None), ExportOptions::default()).unwrap_err();
     assert!(
         error.contains(r#""input_row" is not a column of the input"#),

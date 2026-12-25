@@ -859,13 +859,28 @@ fn a_second_geometry_is_copied_unread() {
         "bbox_",
         "the covering makes way for a column: {names:?}"
     );
-    let keys = file
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
+    let declared = |name: &str| -> serde_json::Value {
+        let file = tylertoo_io::open_parquet(std::fs::File::open(path(name)).unwrap()).unwrap();
+        let keys = file.metadata().file_metadata().key_value_metadata();
+        let geo = keys.unwrap().iter().find(|k| k.key == "geo").unwrap();
+        serde_json::from_str(geo.value.as_ref().unwrap()).unwrap()
+    };
+    let geo = declared("out");
+    // An overview of the overview has them all still.
+    convert_to_overviews_shape(path("out"), path("twice"), &options, once(Layout::Product))
         .unwrap();
-    let geo = keys.iter().find(|k| k.key == "geo").unwrap();
-    let geo: serde_json::Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
+    let twice = tylertoo_io::open_parquet(std::fs::File::open(path("twice")).unwrap()).unwrap();
+    let again: Vec<_> = twice
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(again, names);
+    let entries = |geo: &serde_json::Value| {
+        ["geography", "extent_", "odd"].map(|name| geo["columns"][name].clone())
+    };
+    assert_eq!(entries(&declared("twice")), entries(&geo));
     let columns = &geo["columns"];
     assert_eq!(
         columns["geometry"]["covering"]["bbox"]["xmin"],
@@ -887,19 +902,13 @@ fn a_second_geometry_is_copied_unread() {
         columns["odd"],
         plain(serde_json::json!({"orientation": "counterclockwise"}))
     );
-    for b in file.build().unwrap() {
+    for b in file.build().unwrap().chain(twice.build().unwrap()) {
         let b = b.unwrap();
-        let rows = b.column_by_name("input_row").unwrap();
         let odd_out = b.column_by_name("odd").unwrap().as_binary::<i32>();
         let text_out = b.column_by_name("bbox").unwrap().as_string::<i32>();
-        for (i, &row) in rows
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .enumerate()
-        {
-            assert_eq!(odd_out.value(i), odd[row as usize % 4]);
-            assert_eq!(text_out.value(i), format!("bbox{row}"));
+        for (text, value) in text_out.iter().zip(odd_out) {
+            let row: usize = text.unwrap().strip_prefix("bbox").unwrap().parse().unwrap();
+            assert_eq!(value.unwrap(), odd[row % 4]);
         }
     }
 }

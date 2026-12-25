@@ -3431,14 +3431,7 @@ pub fn write_convert_plan_sources(
     if options.zoom_ceiling.is_some() {
         return Err(InvalidOption::CeilingInPlanOnly.into());
     }
-    let inert_options: ConvertOptions;
-    let options: &ConvertOptions = match normalize_convert_options(source, options, diagnostics)? {
-        Some(adjusted) => {
-            inert_options = adjusted;
-            &inert_options
-        }
-        None => options,
-    };
+    let options = &normalize_convert_options(source, options, diagnostics)?;
     // #517's rule, applied to the other run that writes no dump: the profile
     // covers pass 2 and the export, neither of which a plan-only run reaches.
     // Said up front rather than exiting 0 with an empty (or untouched) file.
@@ -3845,14 +3838,19 @@ pub(super) fn with_file_names(
     let schema = source.file_schema()?;
     let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
     let mut options = options.clone();
-    rename_option_columns(&mut options, &named);
+    rename_columns(&mut options, &named);
+    Ok(options)
+}
+
+/// [`rename_option_columns`], and the property selection's.
+pub(super) fn rename_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+    rename_option_columns(options, new);
     let selection = &mut options.properties;
     for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
-        if let Some(new) = named(name) {
+        if let Some(new) = new(name) {
             *name = new;
         }
     }
-    Ok(options)
 }
 
 /// Rename each column an option of `options` names, where `new` has a name for
@@ -4449,8 +4447,7 @@ pub(super) fn rolling_window_bytes() -> u64 {
 /// input is read: knob sanity, the property projection, the spill directory,
 /// the mode-combination checks, and the ladder/mode rewrites.
 ///
-/// Returns `Some(adjusted)` when a rewrite applied, `None` to use the options
-/// as given. Shared by [`convert_to_overviews_source_shape`] and
+/// Returns the options to convert with. Shared by [`convert_to_overviews_source_shape`] and
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
@@ -4458,7 +4455,7 @@ pub(super) fn normalize_convert_options(
     source: &ConvertSource,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Option<ConvertOptions>, ConvertError> {
+) -> Result<ConvertOptions, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
     validate_options(options)?;
     // Before the `auto` estimate, whose staged sample lands in the same spill.
@@ -4472,7 +4469,7 @@ pub(super) fn normalize_convert_options(
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
     apply_property_selection(source, options, diagnostics)?;
-    Ok(Some(adjusted_for_ladder_and_mode(options).unwrap_or(named)))
+    Ok(adjusted_for_ladder_and_mode(options).unwrap_or(named))
 }
 
 pub(crate) fn convert_to_overviews_source_shape(
@@ -4522,8 +4519,7 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     options.validate()?;
     // Before the normalization, which may open the input.
     crate::atomic_output::check_writable(output_path)?;
-    let adjusted = normalize_convert_options(source, options, diagnostics)?;
-    let options = adjusted.as_ref().unwrap_or(options);
+    let options = &normalize_convert_options(source, options, diagnostics)?;
     let validated = options.validate()?;
     convert_to_overviews_validated(source, output_path, &validated, shape, diagnostics, archive)
 }

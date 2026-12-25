@@ -180,6 +180,18 @@ impl PropertySelection {
     ) -> Result<Vec<usize>, PropertySelectionError> {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let geom_name = names[geom_idx];
+        if self.is_identity() {
+            // Every column of the data, a second geometry too. Not the
+            // covering, which the writer builds from the geometry.
+            let covering = crate::resolved_schema::ResolvedSchema::resolve(schema)
+                .ok()
+                .and_then(|s| s.covering().and_then(|c| c.xmin_path.first().cloned()));
+            let fields = schema.fields().iter().enumerate();
+            let data = fields.filter(|(_, f)| {
+                !super::levels::is_own_column(f) && Some(f.name()) != covering.as_ref()
+            });
+            return Ok(data.map(|(i, _)| i).collect());
+        }
         // A column the overview format added to its file is none of the data's.
         let position = |n: &str| {
             (schema.fields().iter()).position(|f| f.name() == n && !super::levels::is_own_column(f))

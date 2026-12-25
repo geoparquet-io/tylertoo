@@ -886,9 +886,15 @@ impl BoundFilter {
 /// check (#401) so the two can never disagree on which column `--filter`
 /// reads.
 pub(crate) fn resolve_column(schema: &Schema, name: &str) -> Option<usize> {
-    schema.index_of(name).ok().or_else(|| {
+    // Of an overview read as data, never a column its format added (#840).
+    let data = || {
+        let fields = schema.fields().iter().enumerate();
+        fields.filter(|(_, f)| !super::levels::is_own_column(f))
+    };
+    let exact = data().find(|(_, f)| f.name() == name).map(|(i, _)| i);
+    exact.or_else(|| {
         let mut found = None;
-        for (i, f) in schema.fields().iter().enumerate() {
+        for (i, f) in data() {
             if f.name().eq_ignore_ascii_case(name) {
                 if found.is_some() {
                     return None; // ambiguous
@@ -898,6 +904,15 @@ pub(crate) fn resolve_column(schema: &Schema, name: &str) -> Option<usize> {
         }
         found
     })
+}
+
+/// The columns [`resolve_column`] finds, for a message.
+pub(crate) fn data_column_names(schema: &Schema) -> String {
+    (schema.fields().iter())
+        .filter(|f| !super::levels::is_own_column(f))
+        .map(|f| f.name().as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn bind_expr(
@@ -920,12 +935,7 @@ fn bind_expr(
             None => (name.to_string(), name.to_string()),
         };
         let Some(idx) = resolve_column(schema, &schema_name) else {
-            let available = schema
-                .fields()
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let available = data_column_names(schema);
             return Err(FilterError::UnknownColumn {
                 name: name.to_string(),
                 available,

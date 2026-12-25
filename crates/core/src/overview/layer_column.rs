@@ -528,18 +528,11 @@ fn split(
 /// The index of the routing column in `schema`, refusing a missing column or
 /// one whose values cannot name a layer.
 fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, LayerColumnError> {
-    // An overview read as data: its format's columns are none of the data's.
-    let of_the_data = |f: &&arrow_schema::FieldRef| !super::levels::is_own_column(f);
     let moved = crate::resolved_schema::file_name(schema, column);
     let idx = super::filter::resolve_column(schema, moved.as_deref().unwrap_or(column))
-        .filter(|&i| of_the_data(&&schema.fields()[i]))
         .ok_or_else(|| LayerColumnError::MissingColumn {
             name: column.to_string(),
-            available: (schema.fields().iter())
-                .filter(of_the_data)
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
+            available: super::filter::data_column_names(schema),
         })?;
     let field = schema.field(idx);
     if !routable(field.data_type()) {
@@ -714,6 +707,8 @@ pub(super) fn convert_by_layer(
 ) -> Result<TilesOutcome, TilesError> {
     crate::atomic_output::check_writable(output)?;
     let source = input.source().map_err(TilesError::Convert)?;
+    let options = &*super::tiles::with_first_names(&source, options)?;
+    let column = options.layer_column.as_deref().unwrap_or(column);
     // One zoom range for every layer: `--max-zoom auto` is estimated over
     // the whole input, as tippecanoe's `-zg` is.
     let convert = super::tiles::resolve_on_source(

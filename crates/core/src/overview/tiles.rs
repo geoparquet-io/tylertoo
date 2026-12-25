@@ -1183,6 +1183,38 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
     write_convert_plan_sources(&source, &convert).map_err(TilesError::Convert)
 }
 
+/// `options` with the columns of `source`, an overview read as ordinary data,
+/// under the names they have in the data and in the tiles (#840), so that
+/// every check and every zoom band agree on them: `level_` is `level`.
+pub(super) fn with_first_names<'a>(
+    source: &ConvertSource,
+    options: &'a TilesOptions,
+) -> Result<Cow<'a, TilesOptions>, TilesError> {
+    let schema = source.file_schema();
+    let schema = schema.map_err(|e| TilesError::Convert(e.into()))?;
+    let first = crate::resolved_schema::first_names(&schema);
+    if first.is_empty() {
+        return Ok(Cow::Borrowed(options));
+    }
+    let mut options = options.clone();
+    super::convert::rename_columns(&mut options.convert, &|name| first.get(name).cloned());
+    let export = &mut options.export;
+    let order = match &mut export.feature_order {
+        FeatureOrder::Column { name, .. } => Some(name),
+        _ => None,
+    };
+    for name in (export.feature_id.iter_mut())
+        .chain(&mut export.string_properties)
+        .chain(order)
+        .chain(&mut options.layer_column)
+    {
+        if let Some(first) = first.get(name) {
+            name.clone_from(first);
+        }
+    }
+    Ok(Cow::Owned(options))
+}
+
 /// Refuse a `--feature-id`, `--string-property` or `--feature-order` column
 /// the tiles would not have, before the convert that would find out (#949).
 pub(super) fn check_export_columns(
@@ -1363,6 +1395,12 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // message about the intermediate — and long before the export.
     crate::atomic_output::check_writable(output)?;
 
+    // The input is opened once: the shard binding, the `auto` estimate and
+    // the conversion all read this source. Before the declared zoom range
+    // below, which needs the resolved finest zoom.
+    let source = open().map_err(TilesError::Convert)?;
+    let options = &*with_first_names(&source, options)?;
+
     // #498/#541: the convert-side consequences of a sharded job are the
     // facade's, not the caller's. Applied to our own copy, so a Rust caller
     // that sets only `TilesOptions::shard` still gets the data shard's row
@@ -1377,10 +1415,6 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         }
         None => Cow::Borrowed(&options.convert),
     };
-    // The input is opened once: the shard binding, the `auto` estimate and
-    // the conversion all read this source. Before the declared zoom range
-    // below, which needs the resolved finest zoom.
-    let source = open().map_err(TilesError::Convert)?;
     // Before `resolve_on_source`, whose `auto` estimate reads a sample.
     check_export_columns(&source, &convert_options, &options.export)?;
     let convert_options = resolve_on_source(&source, options.shard.as_ref(), convert_options)?;
@@ -1664,6 +1698,7 @@ fn convert_with_cells(
     // cell read projects its own columns, so it finishes before the
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
+    let options = &*with_first_names(&source, options)?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
     let features = feature_zooms(&source, options)?;
     if options
