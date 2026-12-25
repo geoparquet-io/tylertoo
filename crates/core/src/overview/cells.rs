@@ -818,7 +818,7 @@ fn aggregate(
     // The rollup columns are checked exactly as `--cluster` checks them.
     let check = rollup_options(&*source.file_schema()?, rollup);
     // A cell table drops the input's other columns: they cannot collide.
-    let acc_idx = super::convert::validate_rollup_columns(descriptor.schema(), &check, false)?;
+    let acc_idx = super::convert::validate_rollup_columns(descriptor, &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);
     let mut projection: Vec<usize> = std::iter::once(geom_idx)
         .chain(acc_idx.iter().copied())

@@ -6329,7 +6329,7 @@ fn options_name_a_read_products_columns_either_way() {
 #[test]
 fn an_option_ignores_case_on_an_overview_as_on_its_source() {
     use super::super::{cells, ladder, tiles::TilesOptions};
-    use crate::{AccumulateOp, AccumulateSpec, ConvertError, InvalidOption};
+    use crate::{AccumulateOp, AccumulateSpec};
 
     type Set = fn(&mut TilesOptions, &str, &str);
     let options: [(&str, bool, Set); 15] = [
@@ -6397,13 +6397,6 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
     ];
     let one: &[&str] = &["level", "Extent", "rank", "kind"];
     let twins: &[&str] = &["LEVEL", "level", "extent", "Extent", "rank", "kind"];
-    // The columns an ambiguous name may mean, if that is why it was refused.
-    let ambiguous = |e: super::super::tiles::TilesError| match e {
-        super::super::tiles::TilesError::Convert(ConvertError::InvalidConfig(
-            InvalidOption::AmbiguousColumn { columns, .. },
-        )) => Some(columns),
-        _ => None,
-    };
     let mut differ = Vec::new();
     for columns in [one, twins] {
         let mut product = ReadProduct::of(columns);
@@ -6423,7 +6416,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
             let (input, to) = (product.path(input), product.path("tiles"));
             let input = super::super::tiles::TilesInput::Path(input);
             let report = super::super::tiles::convert_to_pmtiles(&input, &to, &options)
-                .map_err(ambiguous)?;
+                .map_err(|e| e.to_string())?;
             let warnings = match report {
                 super::super::tiles::TilesOutcome::Converted(r) => r.convert.diagnostics,
                 _ => Vec::new(),
@@ -6444,6 +6437,8 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                 (("Level", "EXTENT"), None),
                 (("rank", "kind"), None),
                 (("RANK", "KIND"), None),
+                // Each of the other's type.
+                (("Extent", "level"), None),
                 (("Level", "EXTENT"), Some(one)),
             ] {
                 let run = |input| run(input, set, names, keep);
@@ -6454,7 +6449,12 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                     ));
                 }
                 if (option, columns, keep) == ("sort key", twins, Some(one)) {
-                    assert_eq!(source, Err(Some(vec!["LEVEL".into(), "level".into()])));
+                    let error: &String = source.as_ref().unwrap_err();
+                    assert!(error.contains(r#"["LEVEL", "level"]"#), "{error}");
+                }
+                if let (("Extent", _), Err(error)) = (names, &source) {
+                    let own = ["\"Extent\"", "\"level\""];
+                    assert!(own.iter().any(|n| error.contains(n)), "{option}: {error}");
                 }
                 if names.0 == "RANK" {
                     assert_eq!(source.is_ok(), any_case, "{option}");

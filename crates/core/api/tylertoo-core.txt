@@ -1582,6 +1582,8 @@ pub tylertoo_core::PropertySelectionError::GeometryColumn::name: alloc::string::
 #[non_exhaustive] pub tylertoo_core::PropertySelectionError::RequiredByKnob
 pub tylertoo_core::PropertySelectionError::RequiredByKnob::knob: alloc::string::String
 pub tylertoo_core::PropertySelectionError::RequiredByKnob::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::PropertySelectionError::SecondGeometry
+pub tylertoo_core::PropertySelectionError::SecondGeometry::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::PropertySelectionError::UnknownInclude
 pub tylertoo_core::PropertySelectionError::UnknownInclude::available: alloc::string::String
 pub tylertoo_core::PropertySelectionError::UnknownInclude::name: alloc::string::String

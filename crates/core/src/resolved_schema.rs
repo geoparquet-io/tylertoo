@@ -318,6 +318,10 @@ impl ResolvedSchema {
     pub fn renames(&self) -> &BTreeMap<String, String> {
         &self.facts.renames
     }
+    /// The name the column `name` has in the data, for a message.
+    pub(crate) fn data_name(&self, name: &str) -> String {
+        self.renames().get(name).cloned().unwrap_or(name.into())
+    }
     /// Covering of the primary geometry, never another column's.
     pub fn covering(&self) -> Option<&CoveringSpec> {
         self.facts.covering.as_ref()
@@ -759,6 +763,13 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
         let (file, _) = found.next()?;
         found.next().is_none().then_some(file)
     })
+}
+
+/// The name the column `file` of the overview `schema` has in its data, for a
+/// message.
+pub(crate) fn data_name(schema: &Schema, file: &str) -> String {
+    let source = schema_renames(schema).remove(file);
+    source.unwrap_or_else(|| file.to_owned())
 }
 
 /// The columns `name` may mean, by the names they have in the data of
