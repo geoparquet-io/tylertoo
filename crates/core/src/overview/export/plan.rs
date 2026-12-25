@@ -245,17 +245,18 @@ const HELD_PROPERTY_BYTES: u64 = 24;
 /// per fixture, inputs allocated before profiling) on both 5-vertex squares
 /// and 40-vertex jittered-radius rings, including each ring's closing vertex.
 /// #908 added the part-join cache, the lock-free union-find and per-part
-/// validity flags (about 20 B/member on vertex-heavy, highest of three runs):
+/// validity flags (about 20 B/member on vertex-heavy, highest of three runs).
+/// Refit 2026-12 (#870), once no pass copied the merged polygons:
 ///
 /// | fixture | peak live bytes | bytes/member |
 /// |---|---|---|
-/// | squares | 26,829,040 | 268.29 |
-/// | vertex-heavy | 58,584,390 | 585.84 |
+/// | squares | 24,026,912 | 240.27 |
+/// | vertex-heavy | 59,146,578 | 591.47 |
 ///
 /// With the separately charged 8 MiB gzip cache, 400 B/member estimates
-/// 48,388,608 B: measured/estimated is 0.55× and 1.21× respectively. Refit
+/// 48,388,608 B: measured/estimated is 0.50× and 1.22× respectively. Refit
 /// with the process-isolated `valve_encode_peak_live_bytes_matches_price`
-/// ledgers; their 0.5–1.25× bound guards both underpricing and waste
+/// ledgers; their 0.45–1.25× bound guards both underpricing and waste
 /// returning. Drop/unlimited add nothing.
 pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
 

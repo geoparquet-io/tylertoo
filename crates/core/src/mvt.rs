@@ -1703,6 +1703,56 @@ impl EncodedFeatureGeometry {
     }
 }
 
+impl EncodedFeatureGeometry {
+    /// Encode the polygons, or the lines, of `members` as one feature: what
+    /// [`Self::encode`] gives for the multi-geometry of their parts, in
+    /// order, without building it.
+    pub(crate) fn encode_merged<'a>(
+        members: impl Iterator<Item = &'a Geometry>,
+        bounds: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Self {
+        let proj = TileProjector::new(bounds, extent);
+        let mut polys: Vec<Vec<TileRing>> = Vec::new();
+        let (mut lines, mut cursor) = (Vec::new(), (0i32, 0i32));
+        let mut line = |l: &LineString| {
+            if l.0.len() >= 2 {
+                append_linestring(l, &proj, &mut cursor, &mut lines);
+            }
+        };
+        let mut has_coords = false;
+        for g in members {
+            has_coords |= g.coords_count() > 0;
+            match g {
+                Geometry::Polygon(p) => polys.extend(quantized_polygons(p, &proj)),
+                Geometry::MultiPolygon(mp) => {
+                    polys.extend(mp.0.iter().flat_map(|p| quantized_polygons(p, &proj)));
+                }
+                Geometry::Rect(r) => polys.extend(quantized_polygons(&r.to_polygon(), &proj)),
+                Geometry::Triangle(t) => polys.extend(quantized_polygons(&t.to_polygon(), &proj)),
+                Geometry::LineString(l) => line(l),
+                Geometry::MultiLineString(ml) => ml.0.iter().for_each(&mut line),
+                Geometry::Line(l) => line(&LineString::from(*l)),
+                Geometry::Point(_) | Geometry::MultiPoint(_) | Geometry::GeometryCollection(_) => {}
+            }
+        }
+        let encoded = if lines.is_empty() {
+            let parts = resolve_part_overlaps(polys);
+            (encode_tile_polygons(parts, diagnostics), GeomType::Polygon)
+        } else {
+            (lines, GeomType::Linestring)
+        };
+        if !encoded.0.is_empty() {
+            Self::Parts(vec![encoded])
+        } else if has_coords {
+            Self::Quantized
+        } else {
+            Self::Unencodable
+        }
+    }
+}
+
 /// Builder for encoding features into an MVT layer.
 pub struct LayerBuilder {
     name: String,

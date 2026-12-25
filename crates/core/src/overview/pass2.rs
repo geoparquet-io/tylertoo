@@ -12,7 +12,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
-use geo::{BoundingRect, Coord, Geometry, MapCoords};
+use geo::{Coord, Geometry};
 use rayon::prelude::*;
 
 use super::cluster::ClusterEntry;
@@ -220,19 +220,16 @@ impl RowPass<'_> {
         let start = out.packed.len();
         // As the geometry column would hold it: export draws the same parts.
         let vertices = with_member(g, |g| {
-            let world = g.map_coords(|c| from_metres(c.x, c.y));
-            // No box: no vertex, so there is nothing to draw.
-            let Some(r) = world.bounding_rect() else {
+            let to_world = |c: Coord| from_metres(c.x, c.y);
+            let Some([x0, y0, x1, y1]) = self.grid.pack_from(&mut out.packed, g, to_world) else {
+                // No vertex, so nothing to draw.
+                out.packed.truncate(start);
                 return 0;
             };
-            let cell = |x, y| self.grid.cell(Coord { x, y });
-            let (x0, y0) = cell(r.min().x, r.max().y);
-            let (x1, y1) = cell(r.max().x, r.min().y);
             out.extent = Some(match out.extent {
                 None => [x0, y0, x1, y1],
                 Some(e) => [e[0].min(x0), e[1].min(y0), e[2].max(x1), e[3].max(y1)],
             });
-            self.grid.pack(&mut out.packed, &world);
             count_vertices(g)
         });
         (start..out.packed.len(), vertices)

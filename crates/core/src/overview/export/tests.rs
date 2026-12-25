@@ -3906,6 +3906,21 @@ fn price_samples_are_chunked_by_the_budget_to_the_same_floors() {
     assert_eq!(tight, roomy);
 }
 
+/// `bounded` samples a fixed amount at once, however much memory the machine
+/// has, and always a tile.
+#[test]
+fn bounded_samples_a_fixed_amount_at_once() {
+    let budget = MemoryBudget::with_available(Some(256 << 30));
+    let tiles = |profile, bytes| tiles_a_chunk(profile, &budget, Price::model(bytes));
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 20), 128);
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 30), 1);
+    assert!(tiles(MemoryProfile::Auto, 8 << 20) > 128);
+    let small = MemoryBudget::with_available(Some(64 << 20));
+    let price = Price::model(8 << 20);
+    let tight = tiles_a_chunk(MemoryProfile::Bounded, &small, price);
+    assert_eq!(tight, tiles_a_chunk(MemoryProfile::Auto, &small, price));
+}
+
 /// #919: a large polygon sampled by many tiles is clipped once a sample,
 /// not once per tile. Eight z2 tiles each hold 1,100 squares, then four
 /// 40,000-vertex discs cover all eight, so every tile samples every disc.
