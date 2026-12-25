@@ -10779,7 +10779,12 @@ fn feature_id_bad_value_fails_up_front_with_the_input_row_and_level() {
                 }
                 other => panic!("unexpected {other:?}"),
             }
-            assert!(err.to_string().contains("input row 10"));
+            assert!(
+                err.to_string().contains(
+                    "at input row 10 (from 0, in the data that was converted; level 2, z6)"
+                ),
+                "{err}"
+            );
             let leftovers: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())

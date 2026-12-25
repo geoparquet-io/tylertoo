@@ -1,6 +1,5 @@
-//! The feature-once pass 2 against the per-level one it replaces (#840):
-//! every level of the new file holds the rows, values, geometries and order
-//! of the old file's level.
+//! Pass 2 of a conversion (#840): the rows, values and geometries of every
+//! level, and what the file declares about them.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,18 +11,16 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::{
     Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon, Validation,
 };
-use geoarrow::array::from_arrow_array;
 use proptest::prelude::*;
 
 use super::cluster::{AccumulateOp, AccumulateSpec};
 use super::convert::{
-    convert_to_overviews_strategy, ConvertError, ConvertOptions, LevelPlan, RepresentationBand,
+    convert_to_overviews_strategy, ConvertOptions, LevelPlan, RepresentationBand,
 };
 use super::levels::reader::LevelsReader;
 use super::levels::writer::Layout;
 use super::memory::MemoryBudget;
 use super::read::{ReadFlow, ReadTuning};
-use super::reader::OverviewReader;
 use super::simplify::{CollapseMode, Representation};
 use super::stream::Pass2Strategy;
 use crate::world::from_metres;
@@ -69,136 +66,173 @@ struct Seen {
     rows: usize,
 }
 
-fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) {
-    let dir = tempfile::tempdir().unwrap();
-    let (old_path, new_path) = (dir.path().join("old"), dir.path().join("new"));
-    let old = convert_to_overviews_strategy(input, &old_path, options, Pass2Strategy::Pipelined);
-    for layout in [Layout::Working, Layout::Product] {
-        let new = convert_to_overviews_strategy(input, &new_path, options, once(layout));
-        let (old, new) = match (&old, new) {
-            (Ok(old), Ok(new)) => (old, new),
-            (Err(ConvertError::NoData), Err(ConvertError::NoData)) => continue,
-            (Err(old), Err(new)) => {
-                assert_eq!(old.to_string(), new.to_string());
-                continue;
-            }
-            (old, new) => panic!("old {:?}, new {:?}", old.as_ref().err(), new.as_ref().err()),
-        };
-        let facts = |r: &super::convert::ConvertReport| {
-            let levels: Vec<_> = r
-                .levels
-                .iter()
-                .map(|l| (l.level, l.zoom, l.gsd, l.feature_count, l.vertex_count))
-                .collect();
-            let skipped: Vec<_> = r
-                .skipped_empty_levels
-                .iter()
-                .map(|s| s.planned_level)
-                .collect();
-            (levels, skipped, r.input_features, r.total_rows)
-        };
-        // A shard's old file also holds levels it does not own.
-        let pivot = options.shard.map(|s| s.pivot_zoom());
-        if pivot.is_none() {
-            assert_eq!(facts(old), facts(&new));
-        }
-        assert!(new.levels.iter().all(|l| l.compressed_bytes > 0));
+/// What a conversion wrote: its report, and per level of the file the rows that
+/// draw there, their packed geometry last.
+struct Out {
+    facts: Facts,
+    levels: Vec<RecordBatch>,
+}
 
-        if layout == Layout::Product {
-            // Among its rules: every row's extent is the cells it draws in.
-            let report = super::check::validate_file(&new_path).unwrap();
-            let failures: Vec<_> = report.read_failures().collect();
-            assert!(failures.is_empty(), "{failures:?}");
-        }
+#[derive(Debug, PartialEq)]
+struct Facts {
+    /// Per level that draws: its features and vertices.
+    drawn: Vec<(usize, usize)>,
+    skipped: Vec<usize>,
+    input_features: usize,
+    total_rows: usize,
+}
 
-        let old_reader = OverviewReader::open(&old_path).unwrap();
-        let reader = LevelsReader::open(&new_path).unwrap();
-        let grid = reader.meta().grid();
-        let mut old_level = old_reader
-            .meta()
-            .levels
-            .partition_point(|l| l.zoom.zip(pivot).is_some_and(|(z, pivot)| z < pivot));
-        for (level, facts) in reader.meta().levels.iter().enumerate() {
-            let last = reader.schema().fields().len() - 1;
-            let properties: Vec<usize> = (0..last - 1).collect();
-            let mut batches = Vec::new();
-            let tuning = ReadTuning {
-                budget: MemoryBudget::with_available(None),
-                batch_size: 64,
-                workers: 1,
-                avg_geom_bytes: None,
-                footer: None,
-                profile: MemoryProfile::Speed,
-            };
-            let groups = reader.row_groups(level, None);
-            reader
-                .read_level(level, &groups, &properties, (tuning, None), |b, _| {
-                    batches.push(b);
-                    Ok(ReadFlow::Continue)
-                })
-                .unwrap();
-            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            seen.rows += rows;
-            // The old file leaves an empty level out.
-            if rows == 0 {
-                seen.skipped += 1;
-                continue;
-            }
-            assert_eq!(old_reader.meta().levels[old_level].gsd, facts.gsd);
-            seen.levels += 1;
-            let new = joined(&batches[0].schema(), &batches);
-            let old: Vec<RecordBatch> = old_reader
-                .read_level(old_level, None)
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            let old = joined(&old[0].schema(), &old);
-            old_level += 1;
-            assert_eq!(old.num_rows(), new.num_rows());
-            for (i, field) in reader.schema().fields()[..last].iter().enumerate() {
-                let was = old.column_by_name(field.name()).unwrap();
-                assert_eq!(
-                    was,
-                    new.column(i),
-                    "{layout:?} level {level} {}",
-                    field.name()
-                );
-            }
-            let column = old.schema().index_of("geometry").unwrap();
-            let array =
-                from_arrow_array(old.column(column).as_ref(), old.schema().field(column)).unwrap();
-            let mut geoms = Vec::new();
-            crate::batch_processor::extract_geometries_from_array(
-                array.as_ref(),
-                &mut geoms,
-                &crate::diagnostics::Diagnostics::default(),
-            )
+fn convert(
+    input: &Path,
+    out: &Path,
+    options: &ConvertOptions,
+    layout: Layout,
+) -> Result<Out, String> {
+    let report = convert_to_overviews_strategy(input, out, options, once(layout))
+        .map_err(|e| e.to_string())?;
+    assert!(report.levels.iter().all(|l| l.compressed_bytes > 0));
+    let reader = LevelsReader::open(out).unwrap();
+    let count = reader.schema().fields().len();
+    let columns: Vec<usize> = (0..count - 2).collect();
+    let mut levels = Vec::new();
+    for (level, facts) in reader.meta().levels.iter().enumerate() {
+        let mut batches = Vec::new();
+        let tuning = ReadTuning {
+            budget: MemoryBudget::with_available(None),
+            batch_size: 64,
+            workers: 1,
+            avg_geom_bytes: None,
+            footer: None,
+            profile: MemoryProfile::Speed,
+        };
+        let groups = reader.row_groups(level, None);
+        reader
+            .read_level(level, &groups, &columns, (tuning, None), |b, _| {
+                batches.push(b);
+                Ok(ReadFlow::Continue)
+            })
             .unwrap();
-            let packed: &BinaryArray = new.column(last).as_binary();
-            assert_eq!(geoms.len(), packed.len());
-            for (g, packed) in geoms.iter().zip(packed.iter()) {
-                let mut want = Vec::new();
-                grid.pack(&mut want, &g.map_coords(|c| from_metres(c.x, c.y)));
-                assert_eq!(
-                    grid.unpack(packed.unwrap()).unwrap(),
-                    grid.unpack(&want).unwrap(),
-                    "{layout:?} level {level}"
-                );
-            }
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows as u64, facts.features, "level {level}");
+        let schema = batches
+            .first()
+            .map_or(reader.schema().clone(), RecordBatch::schema);
+        levels.push(joined(&schema, &batches));
+    }
+    let drawn: Vec<_> = (report.levels.iter())
+        .map(|l| (l.feature_count, l.vertex_count))
+        .collect();
+    let rows: Vec<_> = (levels.iter().map(RecordBatch::num_rows))
+        .filter(|&n| n > 0)
+        .collect();
+    assert_eq!(drawn.iter().map(|d| d.0).collect::<Vec<_>>(), rows);
+    Ok(Out {
+        facts: Facts {
+            drawn,
+            skipped: (report.skipped_empty_levels.iter())
+                .map(|s| s.planned_level)
+                .collect(),
+            input_features: report.input_features,
+            total_rows: report.total_rows,
+        },
+        levels,
+    })
+}
+
+/// Convert `input` to both layouts and return the levels of the working file.
+/// They hold the same rows, values, geometries and order; how the input is
+/// batched changes neither; the product passes its own check; and the finest
+/// level is the input's rows as they are.
+fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) -> Vec<(usize, usize)> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let other = ConvertOptions {
+        read_batch_size: options.read_batch_size * 3 + 1,
+        in_flight_batches: 1,
+        ..options.clone()
+    };
+    let working = convert(input, &path("working"), options, Layout::Working);
+    let product = convert(input, &path("product"), &other, Layout::Product);
+    let (working, product) = match (working, product) {
+        (Ok(working), Ok(product)) => (working, product),
+        (Err(working), Err(product)) => {
+            assert_eq!(working, product);
+            return Vec::new();
         }
-        assert_eq!(old_level, old_reader.num_levels());
-        if layout == Layout::Product && options.zoom_ceiling.is_none() && pivot.is_none() {
-            // Every row pass 1 took is there once, with its source geometry.
-            let stored = primary(&new_path);
-            assert_eq!(stored.len(), new.input_features);
-            let source = primary(input);
-            for (row, wkb) in &stored {
-                assert_eq!(
-                    (*row, wkb),
-                    (source[*row as usize].0, &source[*row as usize].1)
-                );
-            }
+        (working, product) => panic!("working {:?}, product {:?}", working.err(), product.err()),
+    };
+    assert_eq!(working.facts, product.facts);
+    for (level, (w, p)) in working.levels.iter().zip(&product.levels).enumerate() {
+        assert_eq!(w, p, "level {level}");
+        seen.rows += w.num_rows();
+        match w.num_rows() {
+            0 => seen.skipped += 1,
+            _ => seen.levels += 1,
         }
+    }
+    // Among its rules: every row's extent is the cells it draws in.
+    let report = super::check::validate_file(path("product")).unwrap();
+    let failures: Vec<_> = report.read_failures().collect();
+    assert!(failures.is_empty(), "{failures:?}");
+    if options.zoom_ceiling.is_none() && options.shard.is_none() {
+        // Every row pass 1 took is there once, with its source geometry.
+        let stored = primary(&path("product"));
+        assert_eq!(stored.len(), product.facts.input_features);
+        let source = primary(input);
+        for (row, wkb) in &stored {
+            assert_eq!(
+                (*row, wkb),
+                (source[*row as usize].0, &source[*row as usize].1)
+            );
+        }
+        if options.filter.is_none() && options.bbox.is_none() {
+            verbatim(input, &path("product"), working.levels.last().unwrap());
+        }
+    }
+    working.facts.drawn
+}
+
+/// Whether `finest`, the last level of the file at `out`, draws every row of
+/// `input` that has a geometry, as it is.
+fn verbatim(input: &Path, out: &Path, finest: &RecordBatch) {
+    let grid = LevelsReader::open(out).unwrap().meta().grid();
+    let file = tylertoo_io::open_parquet(std::fs::File::open(input).unwrap()).unwrap();
+    let schema = file.schema().clone();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let source = joined(&schema, &batches);
+    let wkb = source
+        .column_by_name("geometry")
+        .unwrap()
+        .as_binary::<i32>();
+    let (mut rows, mut packed) = (Vec::new(), Vec::new());
+    for (row, wkb) in wkb.iter().enumerate() {
+        let Some(wkb) = wkb else { continue };
+        let g = crate::wkb::wkb_to_geometry(wkb).unwrap();
+        let g = super::level::Crs::Epsg4326.geometry_to_mercator(g);
+        if geo::CoordsIter::coords_count(&g) == 0 {
+            continue;
+        }
+        rows.push(row as u64);
+        let mut bytes = Vec::new();
+        super::convert::with_member(&g, |g| {
+            grid.pack(&mut bytes, &g.map_coords(|c| from_metres(c.x, c.y)));
+        });
+        packed.push(bytes);
+    }
+    let last = finest.num_columns() - 1;
+    let drawn = finest.column(last - 1).as_primitive::<UInt64Type>();
+    assert_eq!(drawn.values(), &rows[..]);
+    let geometry: &BinaryArray = finest.column(last).as_binary();
+    for (i, want) in packed.iter().enumerate() {
+        assert_eq!(geometry.value(i), want, "input row {}", rows[i]);
+    }
+    let rows = arrow_array::UInt64Array::from(rows);
+    for name in ["id", "height", "kind"] {
+        let Some(column) = source.column_by_name(name) else {
+            continue;
+        };
+        let want = arrow_select::take::take(column, &rows, None).unwrap();
+        assert_eq!(finest.column_by_name(name).unwrap(), &want, "{name}");
     }
 }
 
@@ -301,8 +335,10 @@ pub(super) fn fixture() -> Vec<Option<Geometry<f64>>> {
     geoms
 }
 
+/// The counts are those of the engine that wrote each level on its own, which
+/// this one had to match row for row before that engine was deleted (#840).
 #[test]
-fn every_level_equals_the_per_level_engines() {
+fn every_level_draws_what_it_did_before() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.parquet");
     write(&input, &fixture());
@@ -322,20 +358,113 @@ fn every_level_equals_the_per_level_engines() {
     deepened_no_cascade.simplify.cascade = false;
     let mut drop = base.clone();
     drop.simplify.collapse = CollapseMode::Drop;
-    let cases = [
-        ("default", base.clone()),
-        ("no cascade", no_cascade),
-        ("clusters past a thinning base", clustered(deepened.clone())),
-        ("thinning base", deepened),
-        ("thinning base, no cascade", deepened_no_cascade),
-        ("drop", drop),
-        ("clusters", clustered(base.clone())),
+    let cases: [(_, _, &[_]); 12] = [
+        (
+            "default",
+            base.clone(),
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 764),
+                (269, 870),
+                (354, 1297),
+                (481, 1577),
+            ],
+        ),
+        (
+            "no cascade",
+            no_cascade,
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 765),
+                (269, 870),
+                (354, 1297),
+                (481, 1577),
+            ],
+        ),
+        (
+            "clusters past a thinning base",
+            clustered(deepened.clone()),
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 764),
+                (481, 1573),
+                (481, 1575),
+                (481, 1577),
+            ],
+        ),
+        (
+            "thinning base",
+            deepened,
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 764),
+                (481, 1573),
+                (481, 1575),
+                (481, 1577),
+            ],
+        ),
+        (
+            "thinning base, no cascade",
+            deepened_no_cascade,
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 765),
+                (481, 1573),
+                (481, 1575),
+                (481, 1577),
+            ],
+        ),
+        (
+            "drop",
+            drop,
+            &[
+                (232, 683),
+                (237, 708),
+                (240, 723),
+                (241, 729),
+                (242, 735),
+                (242, 737),
+                (481, 1577),
+            ],
+        ),
+        (
+            "clusters",
+            clustered(base.clone()),
+            &[
+                (237, 708),
+                (239, 718),
+                (241, 728),
+                (248, 764),
+                (269, 870),
+                (354, 1297),
+                (481, 1577),
+            ],
+        ),
         (
             "no coalescing",
             ConvertOptions {
                 coalesce_lines: false,
                 ..base.clone()
             },
+            &[
+                (236, 706),
+                (238, 716),
+                (240, 726),
+                (367, 1002),
+                (388, 1108),
+                (473, 1535),
+                (481, 1577),
+            ],
         ),
         (
             "ceiling",
@@ -343,6 +472,7 @@ fn every_level_equals_the_per_level_engines() {
                 zoom_ceiling: Some(4),
                 ..base.clone()
             },
+            &[(237, 708), (239, 718), (241, 728), (248, 764), (269, 870)],
         ),
         (
             "bands",
@@ -353,6 +483,15 @@ fn every_level_equals_the_per_level_engines() {
                 ],
                 ..base.clone()
             },
+            &[
+                (245, 256),
+                (247, 258),
+                (251, 262),
+                (248, 764),
+                (270, 875),
+                (362, 1337),
+                (481, 1577),
+            ],
         ),
         (
             "filter and box",
@@ -361,6 +500,15 @@ fn every_level_equals_the_per_level_engines() {
                 bbox: Some([-40.0, -5.0, 20.0, 50.0]),
                 ..base.clone()
             },
+            &[
+                (60, 177),
+                (60, 177),
+                (60, 177),
+                (60, 177),
+                (60, 177),
+                (60, 177),
+                (91, 242),
+            ],
         ),
         (
             "gsds",
@@ -368,13 +516,14 @@ fn every_level_equals_the_per_level_engines() {
                 levels: LevelPlan::Gsds(vec![5000.0, 700.0, 90.0]),
                 ..base
             },
+            &[(248, 764), (362, 1338), (481, 1577)],
         ),
     ];
-    for (name, options) in cases {
+    for (name, options, want) in cases {
         let mut seen = Seen::default();
-        println!("{name}");
-        check(&input, &options, &mut seen);
-        assert!(seen.levels > 4 && seen.rows > 200, "{name}: {seen:?}");
+        let drawn = check(&input, &options, &mut seen);
+        assert_eq!(drawn, want, "{name}: features and vertices of each level");
+        assert!(seen.levels > 2 && seen.rows > 200, "{name}: {seen:?}");
     }
 }
 
@@ -788,7 +937,7 @@ fn a_shard_writes_the_levels_it_owns() {
         };
         check(&input, &shard, &mut seen);
     }
-    assert!(seen.levels == 12 && seen.rows > 100, "{seen:?}");
+    assert!(seen.levels == 6 && seen.rows > 50, "{seen:?}");
 }
 
 /// A geometry on a coarse lattice, so that lines share ends and polygons
@@ -812,10 +961,10 @@ pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
 }
 
 proptest! {
-    // Three converts a case.
+    // Two converts a case.
     #![proptest_config(ProptestConfig::with_cases(12))]
     #[test]
-    fn any_input_and_options_give_the_per_level_engines_levels(
+    fn any_input_and_options_give_one_set_of_levels(
         geoms in proptest::collection::vec(shape(), 1..60),
         (min_zoom, more) in (0u8..3, 0u8..6),
         (cluster, coalesce_lines, cascade, full) in any::<(bool, bool, bool, bool)>(),

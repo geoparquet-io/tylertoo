@@ -181,8 +181,8 @@ impl Kinds {
 pub(crate) trait RowRelease: Sync + Send {
     /// The canonical columns the rule reads, by name.
     fn columns(&self) -> &[String];
-    /// Each row's release zoom, row-bboxes with `batch`: `0` for a row
-    /// present at every zoom. `bboxes` is row-bboxes too; a row without one
+    /// Each row's release zoom, row-aligned with `batch`: `0` for a row
+    /// present at every zoom. `bboxes` is row-aligned too; a row without one
     /// is never drawn.
     ///
     /// # Errors

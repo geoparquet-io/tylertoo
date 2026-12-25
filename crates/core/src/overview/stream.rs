@@ -257,13 +257,9 @@ struct EmitLevel {
     hint: usize,
 }
 
-/// Pass-2 execution strategy. Both produce byte-identical output; `Serial` is
-/// the pre-#213 per-level-re-read reference, retained for differential testing.
+/// Pass-2 execution strategy.
 #[derive(Clone, Copy)]
 pub(crate) enum Pass2Strategy {
-    /// One in-order re-read per level (the reference path).
-    #[cfg(test)]
-    Serial,
     /// Single-read pipelined engine ([`super::pipeline`]); the production path.
     Pipelined,
     /// Each row once, with what it draws at every level
@@ -289,9 +285,6 @@ impl Pass2Strategy {
     }
 }
 
-/// Streaming counterpart of [`super::convert::convert_to_overviews`], with an
-/// explicit pass-2 [`Pass2Strategy`] (production uses `Pipelined`; tests pin
-/// `Serial` to assert the pipelined engine is equivalent).
 /// Pass 0 (#286/#287): stage the selected row groups to local disk up front so
 /// the two passes below read from the spill, not the network.
 ///
@@ -1816,43 +1809,6 @@ fn run_pass2_levels(
     let fanout = |levels: &[usize]| levels.iter().sum::<usize>() as f64 / num_rows.max(1) as f64;
     let (level_stats, engine_timers): (Vec<LevelStat>, Pass2Timers) = match strategy {
         Pass2Strategy::RowsOnce { .. } => unreachable!("run_stages sent it to run_rows_once"),
-        // Reference: one in-order re-read per level (pre-#213 behavior).
-        #[cfg(test)]
-        Pass2Strategy::Serial => (
-            ctxs.iter()
-                .enumerate()
-                .map(|(i, ctx)| {
-                    let grants = grant_pass2_read(
-                        &mut budget,
-                        read_tuning,
-                        in_flight_batches,
-                        fanout(&hints[i..=i]),
-                        1,
-                    );
-                    let level = write_level_streaming(
-                        writer,
-                        i,
-                        hints[i],
-                        StreamRead {
-                            source,
-                            read_tuning,
-                            in_flight: in_flight_batches,
-                            window: grants.window.units,
-                            row_groups: selected_row_groups,
-                        },
-                        ctx,
-                    );
-                    grants.release(&mut budget);
-                    level
-                        // Serial is a reference/test path (pre-#213 behavior, no
-                        // buffered engine); it never feeds `TYLERTOO_PROFILE_JSON`
-                        // in production, so its per-level timers are discarded
-                        // rather than accumulated.
-                        .map(|(o, r, v, _timers)| (o, r, v, 0u64))
-                })
-                .collect::<Result<_, _>>()?,
-            Pass2Timers::default(),
-        ),
         // Production: buffer levels 0..n-1 from a single read, then stream the
         // finest (verbatim, largest) level last straight into the writer.
         Pass2Strategy::Pipelined => {
@@ -5472,23 +5428,18 @@ fn nanos_secs(cell: &atomic::AtomicU64) -> f64 {
 )]
 pub(super) struct ExportTimers {
     /// Reading overview rows: opening the Parquet reader (footer / page-index
-    /// setup — paid once per band in partitioning mode, once per wave in
-    /// duplicating mode) plus every `ParquetRecordBatchReader::next()` call
-    /// (read + Arrow decode). Charged in both modes on a producer thread that
-    /// reads ahead of, and concurrently with, the decode/clip consumer: each
-    /// wave's producer in [`super::export::process_wave`] (duplicating mode,
-    /// #535) and the single-read producer in
-    /// [`super::export::fill_member_store`] (partitioning mode, #235) — so it
-    /// overlaps `decode`/`clip` in wall time. The producer's `tx.send` (which
-    /// can block on the consumer) is excluded.
+    /// setup, paid once per wave) plus every
+    /// `ParquetRecordBatchReader::next()` call (read + Arrow decode). Charged
+    /// on a producer thread that reads ahead of, and concurrently with, the
+    /// decode/clip consumer, so it overlaps `decode`/`clip` in wall time. The
+    /// producer's `tx.send` (which can block on the consumer) is excluded.
     pub(super) band_read: atomic::AtomicU64,
     /// Everything per batch around the clip that is not the clip: the
     /// geoarrow → `geo::Geometry` decode, the EPSG:3857 → 4326 reprojection
     /// (timed per geometry inside its `par_iter`), property-column
     /// extraction, and per-row member materialization + routing into the
-    /// partition buckets / `MemberStore` — in
-    /// [`super::export::collect_wave_members`] and
-    /// [`super::export::fanout_batch_members`]. A `MemberStore` spill flush
+    /// partition buckets / `MemberStore`, in
+    /// [`super::export::collect_wave_members`]. A `MemberStore` spill flush
     /// triggered while routing is subtracted out and charged to
     /// `spill_write` instead.
     pub(super) decode: atomic::AtomicU64,
@@ -5499,10 +5450,10 @@ pub(super) struct ExportTimers {
     /// hash + gzip, timed per tile inside [`super::export::encode_members`]'s
     /// parallel section. The member sort that precedes it is not counted.
     pub(super) encode: atomic::AtomicU64,
-    /// Partitioning mode only: serializing + writing `MemberStore` spill
+    /// Serializing + writing `MemberStore` spill
     /// segments (spill backing), during the fill and its final flush.
     pub(super) spill_write: atomic::AtomicU64,
-    /// Partitioning mode only: `MemberStore::take_wave` — reading and
+    /// `MemberStore::take_wave` — reading and
     /// decoding a wave's spilled segments back (plus the trivial in-RAM
     /// remainder move; ~0 under RAM backing). Single-threaded, per wave.
     pub(super) spill_read: atomic::AtomicU64,
@@ -5518,8 +5469,8 @@ pub(super) struct ExportTimers {
     /// scan's analogue of `band_read`. Single-threaded; overlaps
     /// `scan_decode` / `scan_size` in wall time.
     pub(super) scan_read: atomic::AtomicU64,
-    /// The level scan's per-batch bbox extraction (#730): reading the bbox
-    /// covering, or decoding the geometry when the file has none. A WALL
+    /// The level scan's per-batch bbox extraction (#730), off the packed
+    /// geometries. A WALL
     /// window on the scan's single consumer thread around each batch, so a
     /// rayon-parallel decode inside it counts once, not per core.
     pub(super) scan_decode: atomic::AtomicU64,
@@ -5669,10 +5620,6 @@ pub(super) struct ExportPhaseWalls {
     /// (so the walls then overlap). Exactly 0.0 without
     /// `--generate-variable-depth-tile-pyramid`.
     pub(super) probe: f64,
-    /// The partitioning-mode single-read fill (`fill_member_store`, #235).
-    /// Exactly 0.0 when there is no fill (duplicating mode, or the legacy
-    /// per-wave path): that work then happens per wave inside `levels`.
-    pub(super) fill: f64,
     /// The per-level loop: every level's wave loop plus the throttled
     /// checkpoints between levels.
     pub(super) levels: f64,
@@ -5691,9 +5638,7 @@ pub(super) struct ExportZoomProfile {
     pub(super) zoom: u8,
     /// Wall seconds of this zoom's wave loop in `export_level`, from its
     /// start to the last tile handed to the writer. EXCLUDES the
-    /// partitioning-mode fill (`phase_walls.fill`, which does the band reads,
-    /// decode and clip for every level up front) and the checkpoint after
-    /// the level; in duplicating mode it includes the per-wave reads/clip.
+    /// checkpoint after the level.
     /// In a concurrent level group (#647) it runs from the start of this
     /// zoom's collect to the end of its write, including any wait for a
     /// coarser zoom of the group. A group's zooms overlap and do not sum to
@@ -5787,7 +5732,6 @@ pub(super) fn write_export_profile_json(
             "phase_walls": {
                 "scan": walls.scan,
                 "probe": walls.probe,
-                "fill": walls.fill,
                 "levels": walls.levels,
                 "finalize": walls.finalize,
                 "total": inputs.total_secs,

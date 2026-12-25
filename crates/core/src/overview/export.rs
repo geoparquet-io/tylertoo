@@ -1514,19 +1514,19 @@ pub enum ExportError {
     /// levels -- is checked up front, before any tile is written, so this
     /// arrives in seconds rather than after the coarser levels export.
     #[error(
-        "--feature-id column {column:?} {reason} at input row {row} (level \
-         {level}, z{zoom}; the overview file's own row order, not the source file's): every \
-         exported feature needs a non-negative integer id"
+        "--feature-id column {column:?} {reason} at input row {row} (from 0, in the \
+         data that was converted; level {level}, z{zoom}): every exported feature needs a \
+         non-negative integer id"
     )]
     #[non_exhaustive]
     InvalidFeatureId {
         /// The `--feature-id` column, as the caller named it.
         column: String,
-        /// The overview level whose row group holds the row.
+        /// The coarsest level that draws the row.
         level: usize,
         /// That level's Web Mercator zoom.
         zoom: u8,
-        /// 0-based row index in the overview file.
+        /// The row's index in the input that was converted, from 0.
         row: u64,
         /// What is wrong with the value.
         reason: InvalidFeatureIdReason,

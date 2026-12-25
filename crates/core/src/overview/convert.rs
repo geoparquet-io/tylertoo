@@ -8979,7 +8979,6 @@ mod tests {
     use crate::overview::check::validate_file;
     use crate::overview::level::gsd;
     use crate::overview::levels_support::{near, published_names, Levels};
-    use crate::overview::reader::OverviewReader;
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use geo::{Geometry, LineString, Point, Polygon};
@@ -10425,50 +10424,12 @@ mod tests {
         }
     }
 
-    /// Either format: partitioning still writes the level-banded one.
-    trait ReadLevel {
-        fn num_levels(&self) -> usize;
-        fn batches(&self, level: usize) -> Vec<RecordBatch>;
-    }
-
-    impl ReadLevel for Levels {
-        fn num_levels(&self) -> usize {
-            self.num_levels()
-        }
-
-        fn batches(&self, level: usize) -> Vec<RecordBatch> {
-            let read = self.read_level(level, None).unwrap();
-            read.map(Result::unwrap).collect()
-        }
-    }
-
-    impl ReadLevel for OverviewReader {
-        fn num_levels(&self) -> usize {
-            self.num_levels()
-        }
-
-        fn batches(&self, level: usize) -> Vec<RecordBatch> {
-            let read = self.read_level(level, None).unwrap();
-            read.map(Result::unwrap).collect()
-        }
-    }
-
-    fn open_levels(path: &Path) -> Box<dyn ReadLevel> {
-        match Levels::open(path) {
-            Ok(levels) => Box::new(levels),
-            Err(_) => Box::new(OverviewReader::open(path).unwrap()),
-        }
-    }
-
     /// Read (id, name, rank, geometry) for a single level from an overview file.
-    fn read_level_rows(
-        reader: &(impl ReadLevel + ?Sized),
-        level: usize,
-    ) -> Vec<(i64, String, f64, Geometry<f64>)> {
+    fn read_level_rows(reader: &Levels, level: usize) -> Vec<(i64, String, f64, Geometry<f64>)> {
         use arrow_array::cast::AsArray;
         use arrow_array::types::Float64Type;
         let mut out = Vec::new();
-        for batch in reader.batches(level) {
+        for batch in reader.read_level(level, None).unwrap().map(Result::unwrap) {
             let ids = batch
                 .column(batch.schema().index_of("id").unwrap())
                 .as_primitive::<arrow_array::types::Int64Type>()
@@ -11110,33 +11071,6 @@ mod tests {
             "a partial overview fails exactly the completeness check: {vr:?}"
         );
         assert!(validate_file(&full_out).unwrap().is_valid());
-
-        // (5) And the serial engine, which derives each level from the full
-        // chain, agrees with the one that cascades past the cap.
-        let serial_out = dir.join("serial.parquet");
-        let serial = convert_to_overviews_strategy(
-            &input,
-            &serial_out,
-            &ConvertOptions {
-                zoom_ceiling: Some(ceiling),
-                ..base.clone()
-            },
-            super::super::stream::Pass2Strategy::Serial,
-        )
-        .unwrap();
-        assert_eq!(serial.levels.len(), capped.levels.len());
-        let serial_rdr = OverviewReader::open(&serial_out).unwrap();
-        for level in 0..capped.levels.len() {
-            let serial = read_level_rows(&serial_rdr, level);
-            let capped = read_level_rows(&capped_rdr, level);
-            assert_eq!(serial.len(), capped.len());
-            for (a, b) in serial.iter().zip(&capped) {
-                assert!(
-                    (a.0, &a.1, a.2) == (b.0, &b.1, b.2) && near(&a.3, &b.3),
-                    "level {level}: the engines disagree under a ceiling: {a:?}, {b:?}"
-                );
-            }
-        }
         (full, full_out, capped, capped_out)
     }
 
@@ -13419,245 +13353,19 @@ mod tests {
         assert!(validate_file(stream_out.path()).unwrap().is_valid());
 
         // Row-level equality per level (ids, attributes, geometry, order).
-        let mr = open_levels(mem_out.path());
-        let sr = open_levels(stream_out.path());
+        let mr = Levels::open(mem_out.path()).unwrap();
+        let sr = Levels::open(stream_out.path()).unwrap();
         assert_eq!(mr.num_levels(), sr.num_levels());
         for level in 0..mr.num_levels() {
             assert_eq!(
-                read_level_rows(&*mr, level),
-                read_level_rows(&*sr, level),
+                read_level_rows(&mr, level),
+                read_level_rows(&sr, level),
                 "level {level} rows differ"
             );
         }
     }
 
-    /// Assert two overview output files are structurally + logically identical:
-    /// same row-group layout (the deterministic on-disk structure), same footer
-    /// `geo:overviews` metadata, and same per-level row content (ids, attrs,
-    /// geometry, order). This is the meaningful "byte-identical" invariant — the
-    /// Parquet writer's footer metadata region is not byte-deterministic
-    /// run-to-run (serial-vs-serial also differs by a few bytes there), so a raw
-    /// `Vec<u8>` compare is not a valid equivalence check.
-    fn assert_outputs_equivalent(a: &Path, b: &Path, ctx: &str) {
-        // Row-group layout (num groups, rows per group, column count).
-        let layout = |p: &Path| -> Vec<(i64, usize)> {
-            let md = tylertoo_io::read_parquet_metadata(&std::fs::File::open(p).unwrap()).unwrap();
-            (0..md.num_row_groups())
-                .map(|i| (md.row_group(i).num_rows(), md.row_group(i).columns().len()))
-                .collect()
-        };
-        assert_eq!(layout(a), layout(b), "{ctx}: row-group layout differs");
-
-        // Footer geo:overviews metadata (semantic).
-        assert_eq!(
-            overviews_footer_json(a),
-            overviews_footer_json(b),
-            "{ctx}: geo:overviews footer differs"
-        );
-
-        // Per-level row content + order.
-        let ra = OverviewReader::open(a).unwrap();
-        let rb = OverviewReader::open(b).unwrap();
-        assert_eq!(
-            ra.num_levels(),
-            rb.num_levels(),
-            "{ctx}: level count differs"
-        );
-        for level in 0..ra.num_levels() {
-            assert_eq!(
-                read_level_rows(&ra, level),
-                read_level_rows(&rb, level),
-                "{ctx}: level {level} rows differ"
-            );
-        }
-    }
-
-    /// The single-read pipelined engine (#213/#212) must produce output
-    /// identical to the serial per-level-re-read reference — across both modes,
-    /// both sink backings (speed = RAM, bounded = Arrow IPC spill), and the
-    /// clustering feature. The bounded case also proves the spill round-trip is
-    /// lossless.
-    #[test]
-    fn pipelined_matches_serial() {
-        use super::super::level::MemoryProfile;
-        use super::super::stream::Pass2Strategy;
-
-        // A polygon set (duplicating/clustering simplify paths) and a dense
-        // point grid (partitioning fans many features across several levels, so
-        // the engine buffers/spills multiple non-finest levels).
-        let poly_in = tempfile::NamedTempFile::new().unwrap();
-        write_input(poly_in.path(), &synthetic_geometries(), false, None);
-        let grid_in = tempfile::NamedTempFile::new().unwrap();
-        write_input(grid_in.path(), &grid_points(600), false, None);
-
-        let cases: Vec<(&str, &Path, ConvertOptions)> = vec![
-            (
-                "duplicating",
-                poly_in.path(),
-                ConvertOptions {
-                    levels: LevelPlan::ZoomRange {
-                        min_zoom: 1,
-                        max_zoom: 10,
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "clustering",
-                grid_in.path(),
-                ConvertOptions {
-                    cluster: true,
-                    levels: LevelPlan::ZoomRange {
-                        min_zoom: 1,
-                        max_zoom: 9,
-                    },
-                    ..Default::default()
-                },
-            ),
-        ];
-
-        for (name, input, base) in &cases {
-            let serial_out = tempfile::NamedTempFile::new().unwrap();
-            convert_to_overviews_strategy(input, serial_out.path(), base, Pass2Strategy::Serial)
-                .unwrap();
-
-            // Auto included (#294): its workload-based backing choice must not
-            // change output — on this tiny input it resolves to RAM, matching
-            // Speed; the pipeline unit tests cover the large-input Spill flip,
-            // and the Bounded case proves the Spill round-trip is lossless.
-            for profile in [
-                MemoryProfile::Speed,
-                MemoryProfile::Bounded,
-                MemoryProfile::Auto,
-            ] {
-                let opts = ConvertOptions {
-                    profile,
-                    ..base.clone()
-                };
-                let piped_out = tempfile::NamedTempFile::new().unwrap();
-                convert_to_overviews_strategy(
-                    input,
-                    piped_out.path(),
-                    &opts,
-                    Pass2Strategy::Pipelined,
-                )
-                .unwrap();
-                assert_outputs_equivalent(
-                    serial_out.path(),
-                    piped_out.path(),
-                    &format!("{name}/{profile:?}"),
-                );
-            }
-        }
-    }
-
-    /// Many minimal-vertex squares (FTW-like: 4-point rings RDP can't shrink
-    /// without collapsing them entirely) spread across a wide grid so none
-    /// collide during simplification. Adjacent ladder levels commonly
-    /// simplify these to byte-identical geometry — exactly the case #499's
-    /// cascade Arc-sharing targets.
-    #[cfg(test)]
-    fn minimal_square_fixture(n: usize) -> Vec<Geometry<f64>> {
-        let mut geoms = Vec::with_capacity(n);
-        for i in 0..n {
-            let cx = -170.0 + (i % 20) as f64 * 17.0;
-            let cy = -80.0 + (i / 20) as f64 * 15.0;
-            let half = 0.05; // ~5.5km diagonal: survives many fine levels
-                             // unchanged, then drops once the visibility gate passes it.
-            geoms.push(centered_square(cx, cy, half));
-        }
-        geoms
-    }
-
-    /// #499: the pipelined cascade fold's Arc-sharing of identical
-    /// simplification steps must not change a single output byte. FTW-shaped
-    /// minimal-vertex squares exercise the sharing path hard — RDP can't
-    /// remove any more vertices from a 4-point ring without collapsing it, so
-    /// most of a long ladder's levels produce identical geometry. Serial
-    /// (`process_level_batch`, never shares — the "forced-clone" reference
-    /// path) must still match Pipelined (`process_batch_cascade`, shares via
-    /// `Arc`) row-for-row and level-for-level.
-    #[test]
-    fn cascade_shared_steps_produce_identical_batches() {
-        use super::super::stream::Pass2Strategy;
-
-        let geoms = minimal_square_fixture(80);
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        let opts = ConvertOptions {
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 0,
-                max_zoom: 12,
-            },
-            ..Default::default()
-        };
-
-        let serial_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(tin.path(), serial_out.path(), &opts, Pass2Strategy::Serial)
-            .unwrap();
-        let piped_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(
-            tin.path(),
-            piped_out.path(),
-            &opts,
-            Pass2Strategy::Pipelined,
-        )
-        .unwrap();
-
-        assert_outputs_equivalent(serial_out.path(), piped_out.path(), "minimal_square_ladder");
-    }
-
-    /// Cascade revive-semantics guard (#499): the fold's Point / Square band
-    /// steps revive from canonical geometry when the fine-level fold already
-    /// dropped a feature (see `simplify_cascade`'s doc comment) — sharing
-    /// must not collapse a revived step onto an earlier dropped one. A ladder
-    /// with Geometry levels at the fine end, a Square band in the middle, and
-    /// a Point band at the coarse end exercises every representation
-    /// transition the fold's `has_band_upto` / revival logic handles.
-    #[test]
-    fn cascade_mixed_point_square_bands_pipelined_matches_serial() {
-        use super::super::stream::Pass2Strategy;
-
-        let geoms = polygon_fixture();
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        write_input(tin.path(), &geoms, false, None);
-
-        let opts = ConvertOptions {
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 1,
-                max_zoom: 10,
-            },
-            // Fine levels (7-10) default to full geometry; 4-6 replace
-            // below-tolerance polygons with placeholder squares; 1-3 replace
-            // every polygon with its representative point.
-            representation: vec![
-                band(1, 3, Representation::Point),
-                band(4, 6, Representation::Square),
-            ],
-            ..Default::default()
-        };
-
-        let serial_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(tin.path(), serial_out.path(), &opts, Pass2Strategy::Serial)
-            .unwrap();
-        let piped_out = tempfile::NamedTempFile::new().unwrap();
-        convert_to_overviews_strategy(
-            tin.path(),
-            piped_out.path(),
-            &opts,
-            Pass2Strategy::Pipelined,
-        )
-        .unwrap();
-
-        assert_outputs_equivalent(
-            serial_out.path(),
-            piped_out.path(),
-            "mixed_point_square_bands",
-        );
-    }
-
-    /// Pipelined output must be invariant to batching/overlap/read knobs
+    /// The file must be invariant to batching/overlap/read knobs
     /// (`read_batch_size`, `in_flight_batches`, `read_workers`) — proving the
     /// ordered-sink / no-reorder-buffer invariant holds regardless of how the
     /// single read is chunked, how many batches overlap in flight, or how many
@@ -13668,8 +13376,7 @@ mod tests {
     /// split at all — a `read_workers` sweep over one of those exercises the
     /// sequential path four times and proves nothing about the in-order merge.
     #[test]
-    fn pipelined_invariant_to_batching_knobs() {
-        use super::super::stream::Pass2Strategy;
+    fn the_file_is_invariant_to_batching_knobs() {
         use crate::input_set::ConvertSource;
 
         let geoms = grid_points(600);
@@ -13710,9 +13417,8 @@ mod tests {
                 ..base.clone()
             };
             let out = tempfile::NamedTempFile::new().unwrap();
-            convert_to_overviews_strategy(&input, out.path(), &opts, Pass2Strategy::Pipelined)
-                .unwrap();
-            out
+            convert_to_overviews(&input, out.path(), &opts).unwrap();
+            std::fs::read(out.path()).unwrap()
         };
 
         // The reference is the single sequential reader at the smallest
@@ -13738,10 +13444,9 @@ mod tests {
             (8192, 0, 0),
         ] {
             let candidate = convert(rbs, ifb, workers);
-            assert_outputs_equivalent(
-                reference.path(),
-                candidate.path(),
-                &format!("read_batch_size={rbs} in_flight_batches={ifb} read_workers={workers}"),
+            assert!(
+                reference == candidate,
+                "read_batch_size={rbs} in_flight_batches={ifb} read_workers={workers}"
             );
         }
     }
@@ -17141,7 +16846,7 @@ mod tests {
                 "failures: {:?}",
                 vr.failures().collect::<Vec<_>>()
             );
-            let reader = open_levels(tout.path());
+            let reader = Levels::open(tout.path()).unwrap();
             assert_eq!(reader.num_levels(), 1);
             let tpm = tempfile::NamedTempFile::new().unwrap();
             let export = crate::overview::export::export_pmtiles(
