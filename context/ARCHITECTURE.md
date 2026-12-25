@@ -671,9 +671,10 @@ of the file. The profile decides what backs the store (`coarse_backing`):
 | `auto` | up to 512 MiB | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
 | `bounded` | up to the store grant | disk, through the grant as fill buffer |
 
-The read does not run with a tile range (`--tile-range`, data shards), whose
-reads skip most row groups, nor with variable depth, which plans its finer
-levels as it goes. A product file does not need it: its row groups already
+With a tile range (`--tile-range`, data shards), the read skips the row groups
+outside the range, and only levels with tiles in the range count toward the
+two. The read does not run with variable depth, which plans its finer levels as
+it goes. A product file does not need it: its row groups already
 separate the levels.
 
 Every other level reads by itself, with `cores / 4` readers up to
