@@ -7763,8 +7763,11 @@ pub(super) struct ResolvedEntryZoom {
 /// column is looked up by name (following any #288 rename, since `options` is
 /// already rewritten by then), its values extracted with the same numeric
 /// coercion `--sort-key` uses, and the rungs mapped onto the level plan.
+///
+/// Messages name the column `data_name`.
 pub(super) fn resolve_entry_levels(
     options: &ConvertOptions,
+    data_name: &str,
     column_values: &[Option<f64>],
     level_specs: &[(f64, Option<u8>)],
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -7773,7 +7776,11 @@ pub(super) fn resolve_entry_levels(
         return Ok(None);
     };
     let level_zooms: Vec<Option<u8>> = level_specs.iter().map(|(_, z)| *z).collect();
-    let ladder = build_ladder(spec, column_values, &level_zooms).map_err(|e| {
+    let named = super::ladder::EntryZoomSpec {
+        column: data_name.into(),
+        ..spec.clone()
+    };
+    let ladder = build_ladder(&named, column_values, &level_zooms).map_err(|e| {
         InvalidOption::EntryZoomLadder {
             message: e.to_string(),
         }
@@ -7782,7 +7789,7 @@ pub(super) fn resolve_entry_levels(
     let placed = levels.iter().filter(|l| l.is_some()).count();
     log::info!(
         "[assign] entry-zoom ladder on {:?}: {} rung(s) {:?}; {placed} of {} feature(s) placed",
-        spec.column,
+        data_name,
         ladder.len(),
         ladder.to_map(),
         column_values.len(),
@@ -12579,6 +12586,7 @@ mod tests {
         let options = explicit(many.iter().map(|&v| (v, 3)).collect());
         let p = resolve_entry_levels(
             &options,
+            "v",
             &values,
             &specs,
             &crate::diagnostics::Diagnostics::default(),
@@ -12598,6 +12606,7 @@ mod tests {
         let dupes = explicit((0..70).map(|i| (f64::from(i % 2), 3)).collect());
         let p = resolve_entry_levels(
             &dupes,
+            "v",
             &values,
             &specs,
             &crate::diagnostics::Diagnostics::default(),
@@ -12612,6 +12621,7 @@ mod tests {
         let widened = f64::from(0.3_f32);
         let p = resolve_entry_levels(
             &explicit(vec![(0.3, 2)]),
+            "v",
             &[Some(widened)],
             &specs,
             &crate::diagnostics::Diagnostics::default(),

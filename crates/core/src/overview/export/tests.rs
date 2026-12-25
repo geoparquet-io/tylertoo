@@ -6338,7 +6338,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
     use crate::{AccumulateOp, AccumulateSpec};
 
     type Set = fn(&mut TilesOptions, &str, &str);
-    let options: [(&str, bool, Set); 15] = [
+    let options: [(&str, bool, Set); 16] = [
         ("include", false, |o, n, _| {
             o.convert.properties.include = Some(vec![n.into()]);
         }),
@@ -6360,6 +6360,12 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
             o.convert.entry_zoom = Some(ladder::EntryZoomSpec {
                 column: n.into(),
                 kind: ladder::EntryZoomKind::DenseRank { step: 1 },
+            });
+        }),
+        ("entry zoom, no rung", false, |o, n, _| {
+            o.convert.entry_zoom = Some(ladder::EntryZoomSpec {
+                column: n.into(),
+                kind: ladder::EntryZoomKind::Explicit(vec![(-1.0, 0)]),
             });
         }),
         ("filter", true, |o, n, _| {
@@ -6458,7 +6464,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                     let error: &String = source.as_ref().unwrap_err();
                     assert!(error.contains(r#"["LEVEL", "level"]"#), "{error}");
                 }
-                if let (("Extent", _), Err(error)) = (names, &source) {
+                if let (("Extent" | "level", _), Err(error)) = (names, &source) {
                     let own = ["\"Extent\"", "\"level\""];
                     assert!(own.iter().any(|n| error.contains(n)), "{option}: {error}");
                 }

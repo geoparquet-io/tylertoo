@@ -5033,19 +5033,25 @@ fn pass1_projection(
 /// cognitive-complexity ceiling the workspace lints enforce, and this is a
 /// self-contained step with no other reader in that function.
 fn apply_entry_levels(
-    options: &ConvertOptions,
+    ctx: &Pass1Ctx<'_>,
     ladder_values: &[Option<f64>],
     num_rows: usize,
     features: &mut FeatureTable,
-    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<EntryZoomProvenance>, ConvertError> {
-    if options.entry_zoom.is_none() {
+    let (options, diagnostics) = (ctx.config.options(), ctx.diagnostics);
+    let Some(spec) = &options.entry_zoom else {
         return Ok(None);
-    }
+    };
+    let name = ctx.descriptor.data_name(&spec.column);
     debug_assert_eq!(ladder_values.len(), num_rows);
     let level_specs = options.levels.resolve(options.gsd_base)?;
-    let Some(entry) =
-        super::convert::resolve_entry_levels(options, ladder_values, &level_specs, diagnostics)?
+    let Some(entry) = super::convert::resolve_entry_levels(
+        options,
+        &name,
+        ladder_values,
+        &level_specs,
+        diagnostics,
+    )?
     else {
         return Ok(None);
     };
@@ -5879,7 +5885,6 @@ fn run_pass1_with_chunk_rows(
             input: ctx.source.display_name(),
         })?;
     let options = ctx.config.options();
-    let diagnostics = ctx.diagnostics;
     let acc_cols = ctx.acc_cols;
     let row_groups = ctx.selected_row_groups;
     let filter = ctx.bound_filter;
@@ -6113,13 +6118,7 @@ fn run_pass1_with_chunk_rows(
         }
     }
 
-    let entry_zoom = apply_entry_levels(
-        options,
-        &ladder_values,
-        num_rows,
-        &mut features,
-        diagnostics,
-    )?;
+    let entry_zoom = apply_entry_levels(ctx, &ladder_values, num_rows, &mut features)?;
 
     // Coalescing scratch (Q3): line sort keys + per-line groups. `rows` and
     // `groups` are row-indexed; sort keys live on the features. `None` when
