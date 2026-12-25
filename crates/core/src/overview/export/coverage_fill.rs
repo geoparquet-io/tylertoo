@@ -33,8 +33,8 @@
 //! pieces first ([`within_budget`]; `export.rs`, `with_fill`). It never makes
 //! the valve merge or drop a real feature.
 //!
-//! Memory: seed and parent runs spill under the shared fill-workspace
-//! grant. Each active tile preserves its f64 geometry and credit order.
+//! Memory: seed and parent runs spill. The export's grant sets how much runs
+//! at once; one tile or seed window may use more, up to a limit. Each active tile preserves its f64 geometry and credit order.
 //! Snapped payloads spill per zoom; only bounded indices remain resident.
 //! A level group owns its zoom's run and drops it after writing. Each tile
 //! lookup reads its own frame by position, without sharing a seek cursor.
@@ -2466,11 +2466,10 @@ pub(super) fn build_fill_map(
         counts: Default::default(),
         built: 0,
     };
-    // #788: the workspace the export's budget granted; F's spilling
-    // builder holds its seed and pyramid within it.
     log::debug!(
-        "[profile] coverage fill workspace grant: {} MiB",
-        workspace_bytes >> 20
+        "[profile] coverage fill workspace grant: {} MiB, at most {} MiB for one tile",
+        workspace_bytes >> 20,
+        limit_bytes.max(workspace_bytes) >> 20
     );
     if finest_zoom == 0 || min_zoom >= finest_zoom {
         return Ok(map);
@@ -2937,7 +2936,7 @@ pub(super) mod tests {
     /// 26.9 MB where the `bounded` grant left 26.5 MB.
     #[test]
     fn a_tile_over_the_grant_is_built_within_the_limit() {
-        // 9.6 MB of points, and four times that to union them.
+        // 38 MB of points: more than the 32 MiB floor.
         let points = 600_000;
         let mut runs = slide_runs(1, points, 1);
         let mut commit = empty_commit(16 * WORKSPACE_FLOOR_BYTES);
@@ -3950,6 +3949,7 @@ pub(super) mod tests {
             + ZOOM_WRITER_FIXED_BYTES
             + 4 * std::mem::size_of::<FillEntry>();
         assert!(workspace < prepare_bound(&fill, true));
+        commit.parents.budget = workspace;
         // As the zoom loop builds a lone tile.
         let reserved = commit.fixed(0) + 512;
         let mut tile = pyramid_tile(
