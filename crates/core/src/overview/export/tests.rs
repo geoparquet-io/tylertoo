@@ -6404,12 +6404,14 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
             min_zoom: 0,
             max_zoom: 2,
         };
-        let run = |input: &str, set: Set, (name, kind): (&str, &str)| {
+        let run = |input: &str, set: Set, (name, kind): (&str, &str), keep: Option<&[&str]>| {
             let mut options = TilesOptions {
                 convert: product.convert.clone(),
                 layer_name: Some("x".into()),
                 ..Default::default()
             };
+            options.convert.properties.include =
+                keep.map(|k| k.iter().map(ToString::to_string).collect());
             set(&mut options, name, kind);
             let (input, to) = (product.path(input), product.path("tiles"));
             let input = super::super::tiles::TilesInput::Path(input);
@@ -6427,16 +6429,21 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
             Some((decoded_property_names(&to), warnings))
         };
         for (option, any_case, set) in options {
-            for names in [
-                ("level", "Extent"),
-                ("LEVEL", "extent"),
-                ("Level", "EXTENT"),
-                ("rank", "kind"),
-                ("RANK", "KIND"),
+            // The last keeps one of the twins, where the option means neither.
+            for (names, keep) in [
+                (("level", "Extent"), None),
+                (("LEVEL", "extent"), None),
+                (("Level", "EXTENT"), None),
+                (("rank", "kind"), None),
+                (("RANK", "KIND"), None),
+                (("Level", "EXTENT"), Some(one)),
             ] {
-                let (source, overview) = (run("in", set, names), run("ov", set, names));
+                let run = |input| run(input, set, names, keep);
+                let (source, overview) = (run("in"), run("ov"));
                 if source != overview {
-                    differ.push(format!("{option} {names:?}: {source:?}, {overview:?}"));
+                    differ.push(format!(
+                        "{option} {names:?} {keep:?}: {source:?}, {overview:?}"
+                    ));
                 }
                 if names.0 == "RANK" {
                     assert_eq!(source.is_some(), any_case, "{option}");
