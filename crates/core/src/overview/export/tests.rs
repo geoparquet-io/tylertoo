@@ -1844,6 +1844,13 @@ fn waves_behind_a_stalled_one_go_on_encoding_within_the_cap() {
             _ => 5,
         };
         assert_eq!(run.work.peak_queued_waves, queued, "{profile:?}");
+        // The z6 store's fill reserves what can be in flight beside it, not
+        // the whole cap: the rest is the store's own.
+        let fills = &run.work.fill_grants;
+        assert!(
+            fills.len() == 1 && fills.iter().all(|&(held, units)| units <= held + tiles),
+            "{profile:?}: {fills:?}"
+        );
         assert_eq!(bytes, serial_bytes, "{profile:?}");
     }
 }

@@ -945,10 +945,10 @@ pub(super) fn injected_fault(
 /// pool until the next wave is read (#817).
 ///
 /// [`InFlight`] bounds the members collected and not yet encoded, and under
-/// `auto` and `speed` the encoded tiles still waiting to be written. A wave
-/// of a multi-wave level also waits until every wave but the one before it
-/// is written, so at most two of its waves' tiles wait on a slower coarser
-/// one; under `bounded` a group's single-wave levels are bounded by the
+/// `auto` and `speed` the encoded tiles still waiting to be written. Under
+/// `bounded` a wave of a multi-wave level instead waits until every wave but
+/// the one before it is written, so at most two of its waves' tiles wait on a
+/// slower coarser one, and a group's single-wave levels are bounded by the
 /// group's sum.
 ///
 /// A multi-wave level's one-level store fills as soon as the collect
@@ -1050,15 +1050,10 @@ pub(super) fn export_level_group(
                     Ok(t_fill.elapsed().as_secs_f64())
                 };
                 // Under `auto` and `speed` the store fills at once, while the
-                // levels before it still encode: the gate keeps their members
-                // and this level's waves within its cap together, so the
-                // store's wave grant is the cap, not this level's widest wave.
-                // A wave the gate let past the cap because nothing else was
-                // held can still be in flight: the grant then covers it, and
-                // no wave of this level is admitted until it is released.
+                // levels before it still encode.
                 let fill_start = Instant::now();
                 let fill_secs = if early {
-                    fill(gate.cap.max(in_flight.held()))?
+                    fill(gate.early_fill_grant(in_flight.held(), level.plan))?
                 } else {
                     0.0
                 };
@@ -1329,11 +1324,21 @@ pub(super) struct GroupGate {
     pub(super) single_wave_cap: usize,
     pub(super) waves: bool,
     /// `auto` and `speed`: fill a multi-wave level's one-level store before
-    /// waiting for the levels before it, its wave grant sized at `cap`, or at
-    /// the members still in flight when an oversized wave holds more; and
+    /// waiting for the levels before it ([`Self::early_fill_grant`]); and
     /// keep each encoded wave's share of the cap until it is written
     /// ([`EncodedWave::queued`]).
     pub(super) overlap: bool,
+}
+
+impl GroupGate {
+    /// The members an early fill of `plan`'s store leaves room for: what the
+    /// gate lets its waves and the `held` members in flight hold together.
+    /// A wave the gate let past the cap because nothing else was held is
+    /// covered too; no wave of `plan` is admitted until it is released.
+    fn early_fill_grant(self, held: usize, plan: &LevelPlan) -> usize {
+        let own: usize = plan.partitions.iter().map(|p| p.members).sum();
+        self.cap.min(held.saturating_add(own)).max(held)
+    }
 }
 
 /// The waves `plan` exports in, at least one: an empty level writes its
