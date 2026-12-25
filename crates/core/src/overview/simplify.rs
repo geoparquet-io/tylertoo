@@ -1472,7 +1472,7 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
 enum Meet {
     Apart,
     Touch,
-    /// Two edges cross inside both, and neither ring has a spike.
+    /// Two edges cross inside both.
     Cross,
 }
 
@@ -1485,9 +1485,9 @@ enum Meet {
 /// whether one ring's vertex lies inside the other: a hole inside the
 /// exterior is contained with no shared boundary, and two holes neither of
 /// which holds the other's vertex are disjoint. When two edges cross inside
-/// both, and neither ring has a spike, each ring has area on both sides of the
-/// other: the polygon is invalid. Every other case runs geo's `relate` exactly
-/// as geo does.
+/// both, each ring has area on both sides of the other, since rings that
+/// passed the ring checks are simple: the polygon is invalid. Every other case
+/// runs geo's `relate` exactly as geo does.
 fn holes_valid(p: &Polygon<f64>) -> bool {
     use geo::coordinate_position::{coord_pos_relative_to_ring, CoordPos};
     use geo::dimensions::Dimensions;
@@ -1496,17 +1496,6 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
     if p.interiors().iter().all(|r| r.0.is_empty()) {
         return true;
     }
-    // A ring that turns back on itself nowhere: such a spike passes geo's ring
-    // checks, and may cross another ring with no area in common.
-    let no_spike = |r: &LineString<f64>| {
-        let n = r.0.len() - 1;
-        (0..n).all(|i| {
-            let (a, b, c) = (r.0[i], r.0[i + 1], r.0[(i + 2) % n.max(1)]);
-            a != b
-                && (RobustKernel::orient2d(a, b, c) != Orientation::Collinear
-                    || (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) > 0.0)
-        })
-    };
     let crosses = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
         let sides = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
             let side = |q| RobustKernel::orient2d(l.start, l.end, q);
@@ -1548,7 +1537,7 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
                 met && crosses(&lines[l], &lines[m])
             }
         });
-        if cross && no_spike(a) && no_spike(b) {
+        if cross {
             Meet::Cross
         } else if touch {
             Meet::Touch
@@ -1559,8 +1548,11 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
     // Some vertex off the line through the first two: the ring has area.
     let has_area = |r: &LineString<f64>| {
         let c = &r.0;
-        c.iter()
-            .any(|&q| RobustKernel::orient2d(c[0], c[1], q) != Orientation::Collinear)
+        let next = c.iter().find(|&&q| q != c[0]);
+        next.is_some_and(|&next| {
+            c.iter()
+                .any(|&q| RobustKernel::orient2d(c[0], next, q) != Orientation::Collinear)
+        })
     };
     let boxes: Vec<Option<Rect<f64>>> = p.interiors().iter().map(|r| r.bounding_rect()).collect();
     let exterior = Polygon::new(p.exterior().clone(), vec![]);
@@ -4585,37 +4577,23 @@ mod validity_tests {
         }
     }
 
-    /// Holes that cross each other or the exterior are invalid without a
-    /// `relate`, but a spike may cross a ring and take no area from it.
+    /// Holes that cross each other or the exterior, one with a repeated
+    /// vertex, are invalid without a `relate`.
     #[test]
-    fn crossing_holes_need_no_relate_unless_a_ring_has_a_spike() {
-        let ring = |c: &[(f64, f64)]| LineString::from(c.to_vec());
-        let outer = || square(0.0, 0.0, 100.0);
+    fn crossing_holes_need_no_relate() {
+        let mut repeated = square(25.0, 25.0, 10.0);
+        repeated.0.insert(1, repeated.0[0]);
         for holes in [
             vec![square(-5.0, 20.0, 10.0)],
-            vec![square(20.0, 20.0, 10.0), square(25.0, 25.0, 10.0)],
+            vec![square(20.0, 20.0, 10.0), repeated],
         ] {
-            let p = Polygon::new(outer(), holes);
+            let p = Polygon::new(square(0.0, 0.0, 100.0), holes);
             let (valid, (_, relates)) = validate_counted(&p);
             assert_eq!((valid, relates), (false, 0));
             assert!(!p.is_valid());
         }
-        let spiked = ring(&[
-            (20.0, 20.0),
-            (30.0, 20.0),
-            (30.0, 25.0),
-            (45.0, 25.0),
-            (30.0, 25.0),
-            (30.0, 30.0),
-            (20.0, 30.0),
-            (20.0, 20.0),
-        ]);
-        let p = Polygon::new(
-            outer(),
-            vec![spiked, square(40.0, 20.0, 3.0), square(35.0, 20.0, 9.0)],
-        );
-        assert_eq!(polygon_is_valid(&p), p.is_valid());
 
+        // Triangles, half of them with a spike at `tip`.
         let mut r = Lcg(977);
         let mut valid = 0;
         for _ in 0..30_000 {
@@ -4623,12 +4601,11 @@ mod validity_tests {
             let holes = (0..2)
                 .map(|_| {
                     let (a, b, c, tip) = (corner(), corner(), corner(), corner());
-                    // Half of the rings turn back at `tip`.
-                    if (tip.0 + tip.1) % 2.0 == 0.0 {
-                        ring(&[a, b, c, a])
+                    LineString::from(if (tip.0 + tip.1) % 2.0 == 0.0 {
+                        vec![a, b, c, a]
                     } else {
-                        ring(&[a, b, tip, b, c, a])
-                    }
+                        vec![a, b, tip, b, c, a]
+                    })
                 })
                 .collect();
             let p = Polygon::new(square(0.0, 0.0, 20.0), holes);

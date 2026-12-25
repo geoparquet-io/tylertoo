@@ -634,6 +634,15 @@ pub(super) fn packed_boxes(
         .collect()
 }
 
+/// [`packed_boxes`] of row `i` alone.
+pub(super) fn packed_box_at(
+    column: &dyn arrow_array::Array,
+    i: usize,
+    plane: FilePlane,
+) -> Result<Option<TileBounds>, ExportError> {
+    Ok(packed_box(column.as_binary::<i32>().value(i), plane)?.map(|(bbox, _)| bbox))
+}
+
 /// Which rows are a point or multipoint. Their bytes are checked by
 /// [`packed_boxes`].
 pub(super) fn packed_points(column: &dyn arrow_array::Array) -> Vec<bool> {

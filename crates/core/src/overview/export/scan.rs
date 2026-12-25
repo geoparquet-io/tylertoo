@@ -1207,7 +1207,25 @@ fn valve_sample_rows(
                             decode_batch_bboxes(batch, geometry, plane, &diagnostics)?;
                         rows.unwrap_or(sized)
                     }
-                    ScanBboxSource::Packed => packed_batch_boxes(batch, geometry, plane)?,
+                    // PERF: a box is found by walking the geometry's bytes,
+                    // so only until the sample is full.
+                    ScanBboxSource::Packed => {
+                        let column = batch.column(batch_geometry_index(batch, geometry)?);
+                        for (k, &id) in ids.iter().enumerate().take(to).skip(from) {
+                            if rows.len() == sample_members {
+                                break;
+                            }
+                            let bbox = file::packed_box_at(column.as_ref(), k, plane)?;
+                            if bbox.as_ref().is_some_and(is_member) {
+                                rows.push(id);
+                            }
+                        }
+                        return Ok(if past || rows.len() == sample_members {
+                            ReadFlow::Stop
+                        } else {
+                            ReadFlow::Continue
+                        });
+                    }
                 };
                 let left = sample_members - rows.len();
                 rows.extend(
