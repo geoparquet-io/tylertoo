@@ -278,6 +278,54 @@ fn tiles_keep_overview_retains_and_matches_two_step() {
     );
 }
 
+/// `tiles`, `tiles --keep-overview` and `overview` then `export-pmtiles` read
+/// three different files (one in input order, two grouped by zoom) and make
+/// the same archive: merged polygons, lines, and clustered points.
+#[test]
+fn the_three_ways_to_make_tiles_agree() {
+    let cases: [(&str, u8, &[&str]); 3] = [
+        ("ftw-moldova-z10.parquet", 6, &[]),
+        ("road-detections.parquet", 10, &["--profile", "bounded"]),
+        ("open-buildings.parquet", 10, &["--cluster"]),
+    ];
+    for (name, max_zoom, flags) in cases {
+        let Some(input) = fixture::realdata(name) else {
+            continue;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let zoom = max_zoom.to_string();
+        let run = |args: &[&str]| {
+            let output = Command::new(tylertoo_bin())
+                .args(args)
+                .output()
+                .expect("run tylertoo");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+        };
+        let input = input.to_str().unwrap();
+        let convert = [&["--min-zoom", "0", "--max-zoom", &zoom], flags].concat();
+        let layer = ["--layer-name", "x"];
+        let (plain, kept, two_step) = (path("plain"), path("kept"), path("two-step"));
+        run(&[&["tiles", input, &plain], &convert[..], &layer].concat());
+        let keep = path("kept.parquet");
+        let keep = ["--keep-overview", &keep];
+        run(&[&["tiles", input, &kept], &convert[..], &layer, &keep].concat());
+        let overview = path("overview.parquet");
+        run(&[&["overview", input, &overview], &convert[..]].concat());
+        run(&[
+            &["export-pmtiles", &overview, &two_step],
+            &layer[..],
+            &["--min-zoom", "0"],
+        ]
+        .concat());
+        let read = |path: &str| std::fs::read(path).expect("read the archive");
+        let expected = read(&plain);
+        assert!(read(&kept) == expected, "{name} {flags:?}: --keep-overview");
+        assert!(read(&two_step) == expected, "{name} {flags:?}: two steps");
+    }
+}
+
 /// #314: a nonexistent --keep-overview directory fails fast with an error
 /// naming the flag, before any conversion work.
 #[test]
