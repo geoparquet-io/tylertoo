@@ -23,17 +23,16 @@ Peak resident memory of `tylertoo tiles` on three inputs, measured with
 `/usr/bin/time -v` on a 64-core aarch64 host with 123 GB of RAM, each run
 inside a 24 GB cgroup (`systemd-run -p MemoryMax=24G`), median of three
 runs. Input features is the input's row count. These are measurements;
-the arithmetic below is not. They were taken at 79b30fdd, with the engine
-that the feature-once format (#840) and the integer grid (#870) replaced.
+the arithmetic below is not. They were taken at b3a36f62.
 
 | Input | Profile | Input features | Peak RSS (GiB) |
 | --- | --- | ---: | ---: |
-| NZ parcels (z0–14) | `auto` | 4,343,547 | 7.7 |
-| NZ parcels (z0–14) | `bounded` | 4,343,547 | 2.5 |
-| Fields of The World (FTW) Brazil MT (z0–13) | `auto` | 4,579,024 | 6.5 |
-| FTW Brazil MT (z0–13) | `bounded` | 4,579,024 | 2.2 |
-| Overture segments, one full part (z0–14) | `auto` | 2,815,136 | 4.9 |
-| Overture segments, one full part (z0–14) | `bounded` | 2,815,136 | 2.5 |
+| NZ parcels (z0–14) | `auto` | 4,343,547 | 5.9 |
+| NZ parcels (z0–14) | `bounded` | 4,343,547 | 1.4 |
+| Fields of The World (FTW) Brazil MT (z0–13) | `auto` | 4,579,024 | 5.3 |
+| FTW Brazil MT (z0–13) | `bounded` | 4,579,024 | 1.2 |
+| Overture segments, one full part (z0–14) | `auto` | 2,815,136 | 4.3 |
+| Overture segments, one full part (z0–14) | `bounded` | 2,815,136 | 1.7 |
 
 `auto` sizes itself to the memory it finds, so on a host with less memory
 its peak is lower; `bounded` stays near its floor.
