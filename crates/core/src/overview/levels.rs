@@ -102,7 +102,7 @@ impl FileLevel {
 }
 
 /// The `geo:overviews` footer object. Fields it does not name are ignored
-/// (spec §3.8), so a newer minor version is read.
+/// (spec §3.7), so a newer minor version is read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct LevelsMeta {
     version: String,

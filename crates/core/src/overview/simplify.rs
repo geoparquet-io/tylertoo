@@ -50,7 +50,7 @@
 //! # Canonical level (identity path)
 //!
 //! The canonical (finest) level reproduces the source geometry
-//! value-for-value (spec §2.4, Q1). Passing `gsd_meters == 0.0` (or any
+//! value-for-value (spec §2.3, Q1). Passing `gsd_meters == 0.0` (or any
 //! `factor * gsd_meters <= 0`) yields a **bit-identical** clone via
 //! [`simplify_for_level`] with no simplification, gating, or dropping — an
 //! explicit, tested identity path rather than an emergent one.
@@ -391,7 +391,7 @@ pub(super) fn simplify_for_level_checked(
         tol
     };
 
-    // Canonical / identity path (spec §2.4, Q1): a zero tolerance means "this
+    // Canonical / identity path (spec §2.3, Q1): a zero tolerance means "this
     // is the canonical level" — return the geometry bit-identical, with no
     // simplification, gating, or dropping.
     if tol <= 0.0 {

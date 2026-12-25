@@ -282,7 +282,7 @@ pub struct Generalization {
     /// and every level finer than `z` is missing. A consumer MUST
     /// NOT treat such a file as a complete pyramid: tylertoo's export refuses
     /// to emit zooms past `z`, and the validator reports the file as not
-    /// conforming (§2.4 cannot hold). Absent on every complete file, which
+    /// conforming (§2.3 cannot hold). Absent on every complete file, which
     /// keeps their footers byte-identical to before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_ceiling: Option<u8>,

@@ -587,7 +587,7 @@ pub struct ConvertOptions {
     /// default to [`Representation::Geometry`]. A
     /// [`LevelPlan::ZoomRange`] plan only; bands must not overlap, a
     /// non-geometry band must end strictly before `max_zoom` (the canonical
-    /// level stays verbatim, spec §2.4), and every zoom coarser than a
+    /// level stays verbatim, spec §2.3), and every zoom coarser than a
     /// `point` zoom must also be `point` (the cascade's point passes through
     /// coarser levels regardless). Within a `point` band, polygons bypass
     /// the visibility gate (a dot is always visible) and thin on the
@@ -738,7 +738,7 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = format!("Reader threads for both passes, or `auto` to size each pass to the core count, up to {READ_WORKERS_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_workers: usize,
-    /// Enable point clustering (plan Q4; opt-in per spec §11 Q4). When enabled, each level's point cell-winners absorb the
+    /// Enable point clustering (plan Q4; opt-in per spec §12.1). When enabled, each level's point cell-winners absorb the
     /// other point features in their cell: the output gains a `point_count`
     /// INT64 NOT NULL column (1 at the canonical level) and the winner keeps
     /// its own geometry and attributes (see [`super::cluster`]). Lines and
@@ -2627,7 +2627,7 @@ pub enum InvalidOption {
     #[error(
         "representation band {} must end before the plan's \
          max zoom ({plan_max}): the canonical (finest) level reproduces \
-         source geometry verbatim (spec §2.4)",
+         source geometry verbatim (spec §2.3)",
         band_spec(band)
     )]
     #[non_exhaustive]
