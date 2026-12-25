@@ -266,7 +266,7 @@ pub(super) fn fill_coarse_levels(
             reader
                 .read_coarse(
                     levels.len(),
-                    |p| tuning_at(band, ReadPass::Build, p),
+                    |p| tuning_at(band, ReadPass::Level, p),
                     ahead,
                     send,
                 )
@@ -725,7 +725,7 @@ pub(super) fn read_band(
                 level,
                 selected,
                 None,
-                ReadPass::Build,
+                ReadPass::Level,
                 ahead,
                 |batch, read| {
                     add_nanos(&timers.band_read, read);

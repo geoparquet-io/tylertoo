@@ -2504,7 +2504,7 @@ pub(super) fn build_fill_map(
                 level_idx,
                 &reader.row_groups(level_idx, None)?,
                 root.as_ref().map(std::slice::from_ref),
-                super::ReadPass::Build,
+                super::ReadPass::Level,
                 super::BAND_READ_AHEAD_BATCHES,
                 |batch, _| {
                     // A closed channel is the consumer's error: stop cleanly.

@@ -9913,7 +9913,7 @@ fn fill_reads_bands_with_the_ordered_reader() {
         })
     };
     // The auto reader count follows the host's cores: one on one CPU.
-    let several = resolve_pass_read_workers(ReadPass::Build, READ_WORKERS_AUTO) > 1;
+    let several = resolve_pass_read_workers(ReadPass::Level, READ_WORKERS_AUTO) > 1;
     let auto = readers(MemoryProfile::Auto);
     assert_eq!(auto > 1, several, "auto filled with {auto} reader(s)");
     assert_eq!(

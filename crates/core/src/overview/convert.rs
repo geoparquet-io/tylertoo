@@ -1372,6 +1372,15 @@ pub const READ_WORKERS_AUTO: usize = 0;
 /// resident batches rather than throughput.
 pub const READ_WORKERS_MAX: usize = 4;
 
+/// Ceiling on export's auto-sized level readers ([`ReadPass::Level`]).
+///
+/// Twice pass 2's (#870): a feature-once file keeps a level's rows spread
+/// over all of it, so a level read decodes many rows for each it keeps, and
+/// the encode waits for it. On 64 cores, 4 -> 8 readers took 2.8M whole-file
+/// segments from 13.9 to 12.1 s; 16 were no faster and held a fifth more on
+/// other lines. The convert passes gained nothing from 8.
+const LEVEL_READERS_MAX: usize = 2 * READ_WORKERS_MAX;
+
 /// Hard ceiling on an EXPLICIT `read_workers` value (the auto path has its own,
 /// much lower, [`READ_WORKERS_MAX`]).
 ///
@@ -1437,6 +1446,7 @@ pub(super) fn resolve_read_workers_with_cores(
     match pass {
         ReadPass::Scan => (cores / 2).max(cores.min(2)).clamp(1, READ_WORKERS_MAX),
         ReadPass::Build => (cores / 4).clamp(1, READ_WORKERS_MAX),
+        ReadPass::Level => (cores / 4).clamp(1, LEVEL_READERS_MAX),
     }
 }
 
@@ -14173,6 +14183,12 @@ mod tests {
             assert!(auto(ReadPass::Scan, cores) >= auto(ReadPass::Build, cores));
             assert!(auto(ReadPass::Scan, cores) <= READ_WORKERS_MAX.max(cores));
         }
+        // Export's level reads take the quarter too, up to a higher ceiling:
+        // on 64 cores four readers left whole-file segments' levels waiting.
+        assert_eq!(
+            [1, 4, 16, 31, 32, 64].map(|cores| auto(ReadPass::Level, cores)),
+            [1, 1, 4, 7, 8, 8]
+        );
         // An explicit count applies to both passes.
         for pass in [ReadPass::Scan, ReadPass::Build] {
             assert_eq!(resolve_read_workers_with_cores(pass, 3, 4), 3);

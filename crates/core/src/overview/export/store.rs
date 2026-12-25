@@ -1186,7 +1186,7 @@ pub(super) fn fill_member_store(
             send_bands(
                 (reader, ctx.band),
                 None,
-                ReadPass::Build,
+                ReadPass::Level,
                 |read| add_nanos(&timers.band_read, read),
                 tx,
                 #[cfg(test)]
