@@ -169,9 +169,9 @@ PER_ZOOM_INVARIANTS = frozenset({"tile_size", "polygon_valid", "monotone"})
 DECAY_WINDOW = 3
 DECAY_MAX_RATIO = 0.5
 DECAY_MIN_SQUARES = 32
-# The e2e decay runs use GSD base 1024 and extent 4096: one-GSD
-# EPSG:3857 placeholders are four tile units across, plus one unit of
-# quantization. Geographic source CRS squares need not project to squares.
+# The e2e decay runs use GSD base 1024 and extent 4096: a placeholder is
+# one GSD, so four tile units across, at every latitude and for every source
+# CRS. The check allows one unit more.
 # Large source squares have not collapsed and owe no placeholder decay.
 DECAY_MAX_SIDE = 5
 
@@ -428,10 +428,8 @@ class ZoomScan:
 def is_placeholder_square(gtype: str, coords) -> bool:
     """A one-ring axis-aligned square: the shape tylertoo draws in place of a
     polygon too small for its level (`--collapse-square`, the default since
-    #745), for EPSG:3857 source geometry at the e2e runs' default GSD base
-    1024 / extent 4096. Geographic source squares may project to rectangles.
-    Tile-coordinate quantization may shift a side by one unit. Large source
-    squares are not placeholders."""
+    #745), at the e2e runs' default GSD base 1024 / extent 4096. A side may be
+    one unit off. Large source squares are not placeholders."""
     if gtype != "Polygon" or len(coords) != 1:
         return False
     ring = coords[0]
