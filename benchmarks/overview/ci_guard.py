@@ -82,7 +82,7 @@ def convert_signature(report: dict) -> dict:
     """Deterministic structural fingerprint of an `overview --report`."""
     return {
         "input_features": report.get("input_features"),
-        "total_rows": report.get("total_rows"),
+        "drawn_features": report.get("drawn_features"),
         "total_vertices": report.get("total_vertices"),
         "levels": [
             {

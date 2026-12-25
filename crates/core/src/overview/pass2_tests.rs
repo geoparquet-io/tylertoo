@@ -77,7 +77,7 @@ struct Facts {
     drawn: Vec<(usize, usize)>,
     skipped: Vec<usize>,
     input_features: usize,
-    total_rows: usize,
+    drawn_features: usize,
 }
 
 fn convert(
@@ -131,7 +131,7 @@ fn convert(
                 .map(|s| s.planned_level)
                 .collect(),
             input_features: report.input_features,
-            total_rows: report.total_rows,
+            drawn_features: report.drawn_features,
         },
         levels,
     })

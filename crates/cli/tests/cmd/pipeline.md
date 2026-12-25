@@ -21,7 +21,7 @@ The same conversion in two steps: build the overview file, check it, export it.
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
 ✓ Overview overture-names.parquet → ov.parquet
-  20 input features → 58 rows across 7 levels in [..]s
+  20 input features → 58 drawn across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           1  [..]
     1      19567.88           3           3  [..]

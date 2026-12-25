@@ -303,7 +303,7 @@ class TestOverviewIntegration:
 
             assert "mode" not in report
             assert report["input_features"] > 0
-            assert report["total_rows"] >= report["input_features"]
+            assert report["drawn_features"] >= report["input_features"]
             assert report["duration_secs"] > 0
             # Local inputs carry no remote fetch counters (#210).
             assert report["remote_fetch"] is None
@@ -440,7 +440,7 @@ class TestOverviewIntegration:
                 polygon_thinning=8.0,
                 polygon_visibility=16.0,
             )
-        assert sparse["total_rows"] < dense["total_rows"]
+        assert sparse["drawn_features"] < dense["drawn_features"]
 
     def test_overview_simplify_factor_and_collapse(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -511,7 +511,7 @@ class TestOverviewIntegration:
             _, budget_off = self._overview(tmpdir, max_zoom=4, density_drop=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             _, hard = self._overview(tmpdir, max_zoom=4, drop_rate=4.0, drop_gamma=2.0)
-        assert hard["total_rows"] <= budget_off["total_rows"]
+        assert hard["drawn_features"] <= budget_off["drawn_features"]
 
     def test_overview_cluster_and_accumulate(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -564,7 +564,7 @@ class TestOverviewIntegration:
             _, small = self._overview(tmpdir, max_zoom=4, read_batch_size=512)
         with tempfile.TemporaryDirectory() as tmpdir:
             _, default = self._overview(tmpdir, max_zoom=4)
-        assert small["total_rows"] == default["total_rows"]
+        assert small["drawn_features"] == default["drawn_features"]
 
     def test_overview_writer_options(self):
         with tempfile.TemporaryDirectory() as tmpdir:

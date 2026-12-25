@@ -1165,9 +1165,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             );
             if self.verbose {
                 say!(
-                    "Overview: {} input features → {} rows across {} levels in {:.2}s",
+                    "Overview: {} input features → {} drawn across {} levels in {:.2}s",
                     format_number(c.input_features as u64),
-                    format_number(c.total_rows as u64),
+                    format_number(c.drawn_features as u64),
                     c.levels.len(),
                     c.duration_secs
                 );
@@ -1404,9 +1404,9 @@ fn run_overview(args: OverviewArgs) -> Result<()> {
         output.file_name().unwrap_or_default().to_string_lossy()
     );
     say!(
-        "  {} input features → {} rows across {} levels in {:.2}s",
+        "  {} input features → {} drawn across {} levels in {:.2}s",
         format_number(report.input_features as u64),
-        format_number(report.total_rows as u64),
+        format_number(report.drawn_features as u64),
         report.levels.len(),
         report.duration_secs
     );

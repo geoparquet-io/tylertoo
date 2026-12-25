@@ -87,7 +87,7 @@ zoom_range() {
 pass_fail() { [ "$1" = "$2" ] && echo PASS || echo "FAIL($1!=$2)"; }
 
 # ---- results header ---------------------------------------------
-printf 'dataset\tinput_feat\ttotal_rows\tnlevels\twall_s\trss_mb\tout_mb\tin_mb\tvalidate\tduck_open\tduck_canon_cnt\tduck_npoints\tduck_env\tduck_idchk\tduck_wkb\tduck_bbox_pred\togr_fcount\togr_geom\tmono\tnotes\n' \
+printf 'dataset\tinput_feat\tdrawn_features\tnlevels\twall_s\trss_mb\tout_mb\tin_mb\tvalidate\tduck_open\tduck_canon_cnt\tduck_npoints\tduck_env\tduck_idchk\tduck_wkb\tduck_bbox_pred\togr_fcount\togr_geom\tmono\tnotes\n' \
   > "$RESULTS_TSV"
 
 # ---- per dataset run --------------------------------------------
@@ -129,9 +129,9 @@ run_one() {
   local out_mb; out_mb=$(du -m "$out" | cut -f1)
 
   # report-derived numbers
-  local input_feat total_rows nlevels
+  local input_feat drawn_features nlevels
   input_feat=$(jq '.input_features' "$rep")
-  total_rows=$(jq '.total_rows' "$rep")
+  drawn_features=$(jq '.drawn_features' "$rep")
   nlevels=$(jq '.levels|length' "$rep")
 
   # validate
@@ -199,7 +199,7 @@ run_one() {
   [ -z "$ogr_geom" ] && ogr_geom="?"
 
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$id" "$input_feat" "$total_rows" "$nlevels" \
+    "$id" "$input_feat" "$drawn_features" "$nlevels" \
     "${wall:-?}" "$rss_mb" "$out_mb" "$in_mb" \
     "$validate" "$duck_open" "$duck_canon" "$duck_np" "$duck_env" \
     "$duck_idchk" "$wkb" "$duck_bbox" "${ogr_fcount}" "${ogr_geom}" \

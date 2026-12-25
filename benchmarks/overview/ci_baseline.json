@@ -79,7 +79,7 @@
           "vertex_count": 1749880
         }
       ],
-      "total_rows": 205256,
+      "drawn_features": 205256,
       "total_vertices": 6406335
     },
     "export": {
@@ -226,7 +226,7 @@
           "vertex_count": 5433
         }
       ],
-      "total_rows": 2160,
+      "drawn_features": 2160,
       "total_vertices": 14307
     },
     "export": {
@@ -336,7 +336,7 @@
           "vertex_count": 6945
         }
       ],
-      "total_rows": 3626,
+      "drawn_features": 3626,
       "total_vertices": 21898
     },
     "export": {

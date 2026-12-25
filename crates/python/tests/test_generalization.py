@@ -54,7 +54,7 @@ class TestVerbatim:
             coalesce_lines=True,
         )
         implicit = _overview(max_zoom=8)
-        assert implicit["total_rows"] == explicit["total_rows"]
+        assert implicit["drawn_features"] == explicit["drawn_features"]
         assert implicit["total_vertices"] == explicit["total_vertices"]
 
     def test_the_default_run_generalizes(self) -> None:
