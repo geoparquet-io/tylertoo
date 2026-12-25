@@ -6511,32 +6511,45 @@ pub(super) fn settle_other_geometries(
     for (input, entry) in said.iter().skip(1).flatten() {
         let name = renames.iter().find(|(from, _)| from == input);
         let name = name.map_or(input, |(_, to)| to);
-        let bytes = schema.field_with_name(name).is_ok_and(is_bytes);
-        if bytes && !declared.iter().any(|(n, _)| n == name) {
-            declared.push((name.clone(), entry.clone()));
+        if declared.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        match schema.field_with_name(name) {
+            Ok(field) if is_bytes(field) => declared.push((name.clone(), entry.clone())),
+            Ok(_) => diagnostics.warn(format!(
+                "[convert] only some input files declare column {input:?} a geometry, and the \
+                 first does not: the overview file keeps it as plain data"
+            )),
+            Err(_) => {}
         }
     }
     for (name, entry) in declared {
         let input = renames.iter().find(|(_, to)| to == name);
         let input = input.map_or(&*name, |(from, _)| from);
-        let mut unknown = false;
-        for (i, part) in said.iter().enumerate() {
-            let other = part.iter().find(|(n, _)| n == input).map(|(_, e)| e);
-            let get = |key| other.and_then(|o| o.get(key));
-            let edges = |v: Option<&serde_json::Value>| {
-                v.and_then(serde_json::Value::as_str) == Some("spherical")
-            };
-            if edges(entry.get("edges")) != edges(get("edges")) {
-                return Err(crate::input::InputError::IncompatiblePartition {
-                    first: source.parts()[0].display_name(),
-                    offender: source.parts()[i.max(1)].display_name(),
-                    detail: format!(
-                        "geometry column {input:?} has different `edges` in its geo metadata \
-                         (an overview file declares one kind of edges for all rows)"
-                    ),
-                }
-                .into());
+        let of = |part: &[(String, serde_json::Value)]| {
+            let entry = part.iter().find(|(n, _)| n == input);
+            entry.map(|(_, e)| e.clone())
+        };
+        let entries: Vec<_> = said.iter().map(|part| of(part)).collect();
+        let spherical = |e: &Option<serde_json::Value>| {
+            e.as_ref()
+                .is_some_and(|e| e["edges"].as_str() == Some("spherical"))
+        };
+        let differs = |e| spherical(e) != spherical(&entries[0]);
+        if let Some(i) = entries.iter().position(differs) {
+            return Err(crate::input::InputError::IncompatiblePartition {
+                first: source.parts()[0].display_name(),
+                offender: source.parts()[i].display_name(),
+                detail: format!(
+                    "geometry column {input:?} has different `edges` in its geo metadata \
+                     (an overview file declares one kind of edges for all rows)"
+                ),
             }
+            .into());
+        }
+        let mut unknown = false;
+        for other in &entries {
+            let get = |key| other.as_ref().and_then(|o| o.get(key));
             unknown |= other.is_none()
                 || !same_crs(entry.get("crs"), get("crs"))
                 || entry.get("epoch") != get("epoch");

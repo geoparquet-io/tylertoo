@@ -1062,11 +1062,12 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         crs
     };
     // The declared `crs` of the output, or the error, and whether it warns.
-    let run = |a: serde_json::Value, b: serde_json::Value| {
+    let run_all = |declared: Vec<serde_json::Value>| {
         let dir = tempfile::tempdir().unwrap();
         let parts = dir.path().join("parts");
         std::fs::create_dir(&parts).unwrap();
-        for (name, declared) in [("a.parquet", a), ("b.parquet", b)] {
+        for (i, declared) in declared.into_iter().enumerate() {
+            let name = format!("{i}.parquet");
             let field = Field::new("centre", DataType::Binary, true);
             let others = match declared {
                 serde_json::Value::Null => serde_json::json!({}),
@@ -1092,6 +1093,7 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         assert_eq!(geo["columns"]["centre"].get("orientation"), None);
         Ok::<_, String>((geo["columns"]["centre"].get("crs").cloned(), warns))
     };
+    let run = |a, b| run_all(vec![a, b]);
     let with = |key: &str, value: serde_json::Value| {
         let mut entry = serde_json::json!({"encoding": "WKB", "geometry_types": []});
         entry[key] = value;
@@ -1139,6 +1141,12 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         let err = run(a.clone(), b.clone()).unwrap_err();
         assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
     }
+    // The file that differs is the one named.
+    let err = run_all(vec![silent.clone(), silent, round]).unwrap_err();
+    assert!(
+        err.contains("2.parquet") && !err.contains("1.parquet"),
+        "{err}"
+    );
 }
 
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the
