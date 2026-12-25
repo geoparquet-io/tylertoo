@@ -55,8 +55,10 @@ it does not necessarily add more visible area.
 The density budget selects points after thinning. [`--drop-lines`](cli.md#option-drop-lines) and
 [`--drop-polygons`](cli.md#option-drop-polygons) extend it to those geometry types. Dropping polygons can
 open holes in a coverage. [`--no-density-drop`](cli.md#option-no-density-drop) disables the budget.
-If points crowd the middle zooms, increase [`--drop-rate`](cli.md#option-drop-rate). If sparse areas
-lose too many points, increase [`--drop-gamma`](cli.md#option-drop-gamma) to protect them.
+If points crowd the middle zooms, increase [`--drop-rate`](cli.md#option-drop-rate). The budget stops
+once the busiest tile of a zoom is down to [`--drop-tile-target`](cli.md#option-drop-tile-target), so
+lower that too if the map stays crowded, or raise it for fuller tiles. If sparse areas lose too many
+points, increase [`--drop-gamma`](cli.md#option-drop-gamma) to protect them.
 
 ### Ranking and entry zooms
 
@@ -90,7 +92,8 @@ simplification can separate shared borders.
 
 Collapse squares preserve an approximation of the area of small polygons.
 [`--collapse-square`](cli.md#option-collapse-square) requests squares explicitly. [`--collapse`](cli.md#option-collapse) requests
-representative points, which need a point style. [`--no-collapse`](cli.md#option-no-collapse) drops the
+representative points, which need a point style. Add `--polygon-visibility 0` to keep every small
+polygon as a point when coarse zooms come out empty. [`--no-collapse`](cli.md#option-no-collapse) drops the
 small polygons instead. Under an entry-zoom ladder, automatic collapse uses
 points; an explicit square request keeps squares.
 

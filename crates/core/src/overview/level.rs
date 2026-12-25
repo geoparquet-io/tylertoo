@@ -394,6 +394,11 @@ pub struct DensityProvenance {
     /// Spatial-fairness strength: `1.0` = proportional cut; larger = sublinear
     /// (dense neighborhoods kept to the `1/gamma` power of their population).
     pub gamma: f64,
+    /// Points the busiest tile of a level kept before the budget thinned it
+    /// further (#947). The setting, whether or not a level reached it; absent
+    /// when it is 0 or the budget also thins lines or polygons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_target: Option<usize>,
     /// Super-cell edge length used for fairness, as a multiple of the level GSD.
     pub supercell_gsd_factor: f64,
     /// Whether the budget also dropped lines (`--drop-lines`, #803).
@@ -589,6 +594,7 @@ mod tests {
         g.density_drop = Some(DensityProvenance {
             drop_rate: 1.8,
             gamma: 1.5,
+            tile_target: Some(4000),
             supercell_gsd_factor: 128.0,
             drop_lines: false,
             drop_polygons: false,
@@ -615,7 +621,7 @@ mod tests {
         for block in [
             r#""ranking":{"mode":"auto-overture-roads","column":"road_class","ranks":{"motorway":18.0,"service":11.0},"unknown_rank":0.0}"#,
             r#""entry_zoom":{"mode":"explicit","column":"magnitude","rung_count":2,"rungs":{"250":5,"5000":2}}"#,
-            r#""density_drop":{"drop_rate":1.8,"gamma":1.5,"supercell_gsd_factor":128.0}"#,
+            r#""density_drop":{"drop_rate":1.8,"gamma":1.5,"tile_target":4000,"supercell_gsd_factor":128.0}"#,
             r#""clustering":{"enabled":true,"point_count_column":"point_count","accumulated":[{"column":"confidence","op":"mean"}]}"#,
             r#""coalescing":{"enabled":true,"snap_tolerance_gsd_factor":1.0,"junction_angle":0.0,"max_level_rows":2000000,"coalesced_count_column":"coalesced_count"}"#,
             r#""renamed_columns":{"level_":"level"}"#,

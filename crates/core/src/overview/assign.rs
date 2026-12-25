@@ -1968,6 +1968,11 @@ pub fn assign_levels_bounded(
 // limited, not density limited). A floor ([`MIN_DENSITY_LEVEL_FEATURES`]) leaves
 // already-sparse levels alone entirely.
 //
+// The rate knows nothing of tiles, so far from the finest level it left coarse
+// tiles nearly empty (#947). A points budget is therefore never under the one
+// that keeps [`DensityBudgetConfig::tile_target`] features in the level's
+// busiest tile.
+//
 // # Spatial fairness (tippecanoe gamma analog)
 //
 // A global rank-ordered cut would empty sparse rural neighborhoods to keep dense
@@ -2041,6 +2046,18 @@ pub struct DensityBudgetConfig {
     ))]
     #[cfg_attr(feature = "cli", arg(help = "Sparse-area protection, at least 1: 1 reduces every neighborhood equally; larger values protect sparse areas more. Smaller values are rejected", long_help = None))]
     pub gamma: f64,
+    /// The budget never thins a level's busiest tile below this many points
+    /// (#947); the other tiles keep the same share of theirs. `0` leaves the
+    /// drop rate alone, and so does a budget that also thins lines or
+    /// polygons. Approximate when `gamma` is above 1.
+    #[serde(rename = "drop_tile_target")]
+    #[cfg_attr(feature = "cli", arg(long = "drop-tile-target", id = "drop_tile_target",
+        value_name = "N",
+        default_value_t = Self::default().tile_target,
+        help_heading = "Density budget"
+    ))]
+    #[cfg_attr(feature = "cli", arg(help = "About how many points the busiest tile of a zoom keeps before the budget thins it further; other tiles keep the same share of theirs. 0 lets --drop-rate decide alone, as do --drop-lines and --drop-polygons", long_help = None))]
+    pub tile_target: usize,
     /// Which geometry kinds the budget thins (#745). A kind left out keeps
     /// its cell-winner level and does not count toward `N`. Default: points
     /// only, as tippecanoe's `-r` (lines and polygons opt in, its
@@ -2053,6 +2070,7 @@ with_setters!(DensityBudgetConfig {
     with_enabled => enabled: bool,
     with_drop_rate => drop_rate: f64,
     with_gamma => gamma: f64,
+    with_tile_target => tile_target: usize,
     with_kinds => kinds: BudgetKinds,
 });
 
@@ -2098,6 +2116,14 @@ with_setters!(BudgetKinds {
     with_lines => lines: bool,
     with_polygons => polygons: bool,
 });
+
+impl DensityBudgetConfig {
+    /// The tile target, where it applies. Points only: a line's or a
+    /// polygon's bytes say nothing about how many of them fill a tile.
+    pub(super) fn active_tile_target(&self) -> Option<usize> {
+        (self.tile_target > 0 && self.kinds == BudgetKinds::POINTS).then_some(self.tile_target)
+    }
+}
 
 impl BudgetKinds {
     /// Every kind: the budget before #745.
@@ -2166,6 +2192,10 @@ impl Default for DensityBudgetConfig {
             // by default (#745).
             drop_rate: 1.75,
             gamma: 1.0,
+            // DIVERGENCE FROM TIPPECANOE: its `-r` applies however few points
+            // a tile holds. This stops a layer from leaving its coarse tiles
+            // nearly empty (#947, `corpus/SWEEPS.md` Decision 15).
+            tile_target: 4000,
             kinds: BudgetKinds::default(),
         }
     }
@@ -2177,12 +2207,14 @@ impl Default for DensityBudgetConfig {
 /// be the exact inputs passed to [`assign_levels`] that produced `assignment`;
 /// the returned assignment is parallel to `features` in the same way. When the
 /// budget is disabled (or degenerate) the input assignment is returned unchanged.
+/// `gsd_base` is the number of GSDs across one of the levels' tiles.
 pub fn apply_density_budget(
     assignment: &Assignment,
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
     budget: &DensityBudgetConfig,
+    gsd_base: f64,
 ) -> Assignment {
     let num_levels = assignment.num_levels as usize;
     // Off-switch / degenerate: return the cell-winner assignment untouched.
@@ -2278,8 +2310,27 @@ pub fn apply_density_budget(
             continue;
         }
         let budget_l = effective_budget(level);
+        // The share of its points the level's busiest tile needs to reach the
+        // target. One share for the whole level, so tiles stay as dense
+        // against each other as their points are.
+        let share = if level == finest || kept_count + cands.len() <= budget_l {
+            1.0
+        } else if let Some(tile_target) = budget.active_tile_target() {
+            // What the level keeps already and its candidates.
+            let pool = (0..features.len())
+                .into_par_iter()
+                .filter(|&i| cw_min[i] <= level_u8 && budgeted.as_ref().is_none_or(|b| b[i]));
+            // The tile of the zoom the level exports at, which a `--gsd` level
+            // is rounded to.
+            let nominal = level_gsds[level] * gsd_base / super::level::GSD_TILE_BASE;
+            let tile_m = 2.0 * crate::tile::WEBMERC_HALF_M
+                / libm::exp2(super::simplify::export_zoom(nominal, None));
+            tile_target as f64 / busiest_tile(pool, features, tile_m) as f64
+        } else {
+            0.0
+        };
 
-        if level == finest || kept_count + cands.len() <= budget_l {
+        if share >= 1.0 {
             // Everything fits (or this is the canonical level): admit all.
             for &i in &cands {
                 admitted[i] = true;
@@ -2304,7 +2355,7 @@ pub fn apply_density_budget(
         let chosen = select_budget_survivors(
             &cands,
             &held,
-            available,
+            (available, share),
             features,
             dir,
             level_gsds[level],
@@ -2403,7 +2454,7 @@ fn priority_order(features: &FeatureTable, dir: SortDirection, a: usize, b: usiz
 pub(super) fn select_budget_survivors(
     cands: &[usize],
     held: &[usize],
-    available: usize,
+    (available, share): (usize, f64),
     features: &FeatureTable,
     dir: SortDirection,
     gsd_m: f64,
@@ -2463,7 +2514,7 @@ pub(super) fn select_budget_survivors(
         .collect();
     sort_unstable_maybe_par(&mut held_cells, Ord::cmp);
     let cells: Vec<SuperCell> = starts.iter().map(|&s| tagged[s].0).collect();
-    let allocs = newcomer_allocs(&cells, &pops, &held_cells, available, alpha);
+    let allocs = newcomer_allocs(&cells, &pops, &held_cells, (available, share), alpha);
 
     // Move each run's best `alloc` to its front. The runs are disjoint
     // subslices, so each is owned outright by the task that partitions it.
@@ -2500,12 +2551,13 @@ pub(super) fn select_budget_survivors(
 /// (sorted cells, one entry per feature) and admits `available` more: the
 /// level's whole budget is shared over every cell's total ([`water_level`]),
 /// and a cell's candidates get what its share leaves after its held
-/// features. The allocations sum to `available`, plus the tile floor below.
+/// features. The allocations sum to `available`, plus the tile floor below;
+/// `share` raises `available` until every cell keeps that part of its total.
 fn newcomer_allocs(
     cells: &[SuperCell],
     pops: &[usize],
     held: &[SuperCell],
-    available: usize,
+    (available, share): (usize, f64),
     alpha: f64,
 ) -> Vec<usize> {
     // Merge the two sorted cell lists into one, in key order.
@@ -2533,6 +2585,14 @@ fn newcomer_allocs(
         totals.push(total);
         held_in.push(h - start);
     }
+    // The budget that gives every cell `share` of its total. A cell already
+    // past it keeps its held features, which must not count against the rest.
+    let filled: f64 = held_in
+        .iter()
+        .zip(&totals)
+        .map(|(&h, &t)| (h as f64).max(share * t as f64))
+        .sum();
+    let available = available.max((filled.round() as usize).saturating_sub(held.len()));
     let quota = water_level(&held_in, &totals, held.len() + available, alpha);
     // Round the running total of the newcomers' shares, in Z-order, and give
     // each cell the step it adds. This is tippecanoe's `-g 0` carry from one
@@ -2574,6 +2634,26 @@ fn newcomer_allocs(
         }
     }
     allocs
+}
+
+/// The number of `pool` features in the tile that holds the most, at least 1.
+fn busiest_tile(
+    pool: impl ParallelIterator<Item = usize>,
+    features: &FeatureTable,
+    tile_m: f64,
+) -> usize {
+    let mut tiles: Vec<SuperCell> = pool
+        .map(|i| features.center(i))
+        // No tile holds a point past the Web Mercator domain.
+        .filter(|(_, cy)| cy.abs() <= crate::tile::WEBMERC_HALF_M)
+        .map(|(cx, cy)| super_cell(cx, cy, tile_m))
+        .collect();
+    sort_unstable_maybe_par(&mut tiles, Ord::cmp);
+    tiles
+        .chunk_by(|a, b| a == b)
+        .map(<[_]>::len)
+        .max()
+        .unwrap_or(1)
 }
 
 /// A super-cell's sort key: the Z-order (Morton) code of its grid index.
@@ -2689,6 +2769,7 @@ mod tests {
         feats.iter().collect()
     }
     use super::*;
+    use crate::overview::level::{gsd_with_base, GSD_TILE_BASE};
 
     /// GSD table from spec §5.2 for the zooms we test with.
     fn gsd(z: u32) -> f64 {
@@ -3640,7 +3721,14 @@ mod tests {
             for grid in [u64::MAX, 1] {
                 let (cw, budgeted) = pool.install(|| {
                     let cw = assign_levels_bounded(&table(&feats), &gsds, &cfg, grid, &[]);
-                    let b = apply_density_budget(&cw, &table(&feats), &gsds, &cfg, &budget);
+                    let b = apply_density_budget(
+                        &cw,
+                        &table(&feats),
+                        &gsds,
+                        &cfg,
+                        &budget,
+                        GSD_TILE_BASE,
+                    );
                     (cw, b)
                 });
                 assert_eq!(
@@ -4053,7 +4141,139 @@ mod tests {
             gamma,
             // The budget mechanics, on every kind (the default is points only).
             kinds: BudgetKinds::ALL,
+            tile_target: 0,
         }
+    }
+
+    /// Kept per level in a dense and a sparse tile, 20,000 and 2,000 points,
+    /// that the drop rate alone would cut to the 256-feature floor.
+    fn dense_and_sparse_kept(
+        budget: DensityBudgetConfig,
+        (gsd_base, stretch): (f64, f64),
+    ) -> (usize, usize) {
+        let mut gsds = [6, 12].map(|z| gsd_with_base(z, gsd_base));
+        let side = gsd_base * gsds[0];
+        gsds[0] *= stretch;
+        let feats: Vec<AssignFeature> = (0..22_000)
+            .map(|i| {
+                let tile = if i < 20_000 { 0.0 } else { side };
+                let at = |k: usize| side * (0.5 + k as f64) / 150.0;
+                let (x, y) = (tile + at(i % 150), at(i / 150 % 150));
+                point(i, x, y)
+            })
+            .collect();
+        let kept = apply_density_budget(
+            &all_at_level_zero(feats.len(), 2),
+            &table(&feats),
+            &gsds,
+            &AssignConfig::default(),
+            &budget,
+            gsd_base,
+        )
+        .drawn_at_level(0);
+        let dense = kept.iter().filter(|&&i| i < 20_000).count();
+        (dense, kept.len() - dense)
+    }
+
+    /// #947: the budget stops at the target in the busiest tile, and every
+    /// other tile keeps the same share of its points.
+    #[test]
+    fn budget_fills_the_busiest_tile_to_its_target() {
+        for grid in [
+            (GSD_TILE_BASE, 1.0),
+            (4.0 * GSD_TILE_BASE, 1.0),
+            // A `--gsd` level between zooms exports at the nearest, z6.
+            (GSD_TILE_BASE, 1.3),
+            (GSD_TILE_BASE, 0.75),
+        ] {
+            let budget = DensityBudgetConfig {
+                drop_rate: 1000.0,
+                ..DensityBudgetConfig::default()
+            };
+            let (dense, sparse) = dense_and_sparse_kept(budget, grid);
+            assert!(dense.abs_diff(4000) <= 20, "{grid:?}: {dense}");
+            assert!(sparse.abs_diff(400) <= 20, "{grid:?}: {sparse}");
+
+            // A target the busiest tile does not reach drops nothing.
+            let all = budget.with_tile_target(usize::MAX);
+            assert_eq!(dense_and_sparse_kept(all, grid), (20_000, 2_000));
+        }
+        // Points past the last tile row fill no tile.
+        let polar = |i| {
+            let (x, y) = crate::world::lnglat_to_metres(0.0, 89.0 + i as f64 / 1e6);
+            point(i, x, y)
+        };
+        let feats = table(&(0..9_000).map(polar).collect::<Vec<_>>());
+        assert_eq!(busiest_tile((0..9_000).into_par_iter(), &feats, 1e6), 1);
+    }
+
+    /// #947: points held from a coarser level with a larger share leave the
+    /// next level's busiest tile its own share. 10,000 points in one z5 tile
+    /// grow to 22,000 at z6, 16,000 of them in one z6 tile.
+    #[test]
+    fn budget_refills_the_busiest_tile_past_held_points() {
+        let gsds = [gsd(5), gsd(6), gsd(12)];
+        let side = 1024.0 * gsds[1];
+        let spread = |n: usize, x: f64, y: f64| {
+            (0..n).map(move |k| {
+                let at = |k: usize| side * (0.5 + k as f64) / 150.0;
+                (x * side + at(k % 150), y * side + at(k / 150 % 150))
+            })
+        };
+        // The z6 tile that fills up, its z5 neighbours, then four z5 tiles.
+        let xy: Vec<(f64, f64)> = spread(16_000, 0.0, 0.0)
+            .chain(spread(6_000, 1.0, 0.0))
+            .chain((1..5).flat_map(|t| spread(5_000, 2.0 * f64::from(t), 0.0)))
+            .collect();
+        let feats: Vec<AssignFeature> = xy
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| point(i, x, y))
+            .collect();
+        let assignment = Assignment {
+            assignments: (0..feats.len())
+                .map(|index| FeatureAssignment {
+                    index,
+                    min_level: u8::from(index < 16_000 && index % 4 != 0),
+                })
+                .collect(),
+            num_levels: 3,
+        };
+        let out = apply_density_budget(
+            &assignment,
+            &table(&feats),
+            &gsds,
+            &AssignConfig::default(),
+            &DensityBudgetConfig::default().with_drop_rate(1000.0),
+            GSD_TILE_BASE,
+        );
+        let kept = |level: u8, range: std::ops::Range<usize>| {
+            out.drawn_at_level(level)
+                .iter()
+                .filter(|i| range.contains(i))
+                .count()
+        };
+        assert!(kept(0, 0..22_000).abs_diff(4000) <= 20);
+        let busiest = kept(1, 0..16_000);
+        assert!(busiest.abs_diff(4000) <= 20, "{busiest}");
+    }
+
+    /// #947: a gentler rate than the target still decides, no target leaves
+    /// the rate alone, and a budget on other kinds has none.
+    #[test]
+    fn tile_target_only_raises_a_points_budget() {
+        let kept = |budget| {
+            let (dense, sparse) = dense_and_sparse_kept(budget, (GSD_TILE_BASE, 1.0));
+            dense + sparse
+        };
+        let base = DensityBudgetConfig::default();
+        assert_eq!(kept(base.with_drop_rate(2.0)), 11_000);
+        let hard = base.with_drop_rate(1000.0);
+        assert_eq!(kept(hard.with_tile_target(0)), MIN_DENSITY_LEVEL_FEATURES);
+        assert_eq!(
+            kept(hard.with_kinds(BudgetKinds::ALL)),
+            MIN_DENSITY_LEVEL_FEATURES
+        );
     }
 
     /// #745: a budget limited to points leaves lines and polygons at their
@@ -4083,6 +4303,7 @@ mod tests {
                 &gsds,
                 &AssignConfig::default(),
                 cfg,
+                GSD_TILE_BASE,
             )
         };
         let out = run(&mixed, &points_only);
@@ -4180,6 +4401,7 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.5, 1.0),
+            GSD_TILE_BASE,
         );
         let empty = |level: usize| {
             out.assignments[20_000..]
@@ -4218,6 +4440,7 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 1.0),
+            GSD_TILE_BASE,
         );
 
         let counts: Vec<usize> = (0..num_levels)
@@ -4260,6 +4483,7 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 1.5),
+            GSD_TILE_BASE,
         );
 
         // Budget(0) = 1024/2 = 512 < 1024 → binds.
@@ -4300,6 +4524,7 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 2.0),
+            GSD_TILE_BASE,
         );
 
         // Budget(0) = 640/2 = 320 → binds.
@@ -4338,8 +4563,10 @@ mod tests {
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
-            &DensityBudgetConfig::default(),
+            &DensityBudgetConfig::default().with_tile_target(0),
+            GSD_TILE_BASE,
         );
+        assert!(out.drawn_at_level(0).len() < n, "the budget must bind");
         assert_eq!(
             out.drawn_at_level(finest).len(),
             n,
@@ -4361,7 +4588,8 @@ mod tests {
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
-            &DensityBudgetConfig::default(),
+            &DensityBudgetConfig::default().with_tile_target(0),
+            GSD_TILE_BASE,
         );
         let counts: Vec<usize> = (0..num_levels)
             .map(|l| out.drawn_at_level(l).len())
@@ -4384,6 +4612,7 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(false, 2.0, 1.5),
+            GSD_TILE_BASE,
         );
         assert_eq!(
             cw.assignments, out.assignments,
@@ -4688,6 +4917,7 @@ mod tests {
             &gsds,
             &config,
             &DensityBudgetConfig::default(),
+            GSD_TILE_BASE,
         );
         assert_ne!(
             cw.assignments, out.assignments,
@@ -4710,7 +4940,7 @@ mod tests {
         let derived = select_budget_survivors(
             &cands,
             &[],
-            available,
+            (available, 0.0),
             &table(&feats),
             config.sort_direction,
             gsds[level],
@@ -4734,7 +4964,7 @@ mod tests {
         assert!(cells.len() > 1, "the replay must span several super-cells");
         let pops: Vec<usize> = cells.values().map(Vec::len).collect();
         let keys: Vec<SuperCell> = cells.keys().copied().collect();
-        let allocs = newcomer_allocs(&keys, &pops, &[], available, 1.0 / gamma.max(1.0));
+        let allocs = newcomer_allocs(&keys, &pops, &[], (available, 0.0), 1.0 / gamma.max(1.0));
         let mut expected: Vec<usize> = Vec::new();
         for ((_, members), alloc) in cells.iter_mut().zip(allocs) {
             members.sort_unstable_by(|&a, &b| table_order(&prio, a, b));
@@ -4780,7 +5010,7 @@ mod tests {
             .iter()
             .map(|k| if *k == big { 4000 } else { 1 })
             .collect();
-        let allocs = newcomer_allocs(&keys, &pops, &[], 1000, 1.0);
+        let allocs = newcomer_allocs(&keys, &pops, &[], (1000, 0.0), 1.0);
         assert_eq!(allocs.iter().sum::<usize>(), 1000);
         let kept: Vec<usize> = (0..keys.len())
             .filter(|&i| pops[i] == 1 && allocs[i] > 0)
@@ -4800,7 +5030,7 @@ mod tests {
         let held = cell_keys(&(0..n).map(|i| (i, 0)).collect::<Vec<_>>(), 100.0);
         let last = cell_keys(&[(n - 1, 0)], 100.0);
         // No room, and the newcomer's tile holds a feature: no floor either.
-        assert_eq!(newcomer_allocs(&last, &[1], &held, 0, 1.0), vec![0]);
+        assert_eq!(newcomer_allocs(&last, &[1], &held, (0, 0.0), 1.0), vec![0]);
         // Half the cells hold 3 of the 2.5 the budget would give each: they
         // keep 3, and the others share what is left, 2 each.
         let lo: Vec<usize> = (0..10).map(|i| if i % 2 == 0 { 3 } else { 0 }).collect();

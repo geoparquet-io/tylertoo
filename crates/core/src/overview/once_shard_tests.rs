@@ -8,6 +8,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use proptest::prelude::*;
 
+use super::assign::DensityBudgetConfig;
 use super::convert::ConvertOptions;
 use super::export::{ExportOptions, ValveScope};
 use super::levels::reader::LevelsReader;
@@ -194,4 +195,67 @@ proptest! {
             }
         }
     }
+}
+
+/// The points a zoom keeps come from its busiest tile (#947), which no shard
+/// sees whole: the plan carries them.
+#[test]
+fn shards_keep_the_points_the_whole_build_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    // A town of 9,000 points, and 3,000 over the world.
+    let points: Vec<_> = (0..12_000u32)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 97) / 97.0, f64::from(i / 97) / 124.0);
+            let (lng, lat) = if i % 4 == 0 {
+                (x * 340.0 - 170.0, y * 140.0 - 70.0)
+            } else {
+                (12.0 + x, 41.0 + y)
+            };
+            Some(geo::Geometry::Point(geo::Point::new(lng, lat)))
+        })
+        .collect();
+    super::testutil::write_input(&at("in"), &points, false, None);
+    let run = |name: &str, target: usize, shard, plan: (Option<&str>, Option<&str>)| {
+        let mut convert = zooms(0, 9);
+        convert.density = DensityBudgetConfig::default().with_drop_rate(4.0);
+        convert.density.tile_target = target;
+        convert.save_plan = plan.0.map(at);
+        convert.plan = plan.1.map(at);
+        let options = TilesOptions {
+            convert,
+            layer_name: Some("l".into()),
+            shard,
+            ..Default::default()
+        };
+        convert_to_pmtiles(&TilesInput::Path(at("in")), &at(name), &options)
+    };
+    let target = DensityBudgetConfig::default().tile_target;
+    run("whole", target, None, (None, None)).unwrap();
+    run("off", 0, None, (None, None)).unwrap();
+    assert!(
+        tiles(&at("whole")) != tiles(&at("off")),
+        "the target must bind"
+    );
+    let source = ConvertSource::resolve_path(&at("in")).unwrap();
+    let cut = ShardPlan::compute(&source, 4, 3).unwrap();
+    let job = |role, range| Some(TilesShard::new(role, range, 4, cut.cut_digest_hex(), None));
+    let coarse = job(ShardRole::Coarse, None);
+    run("coarse", target, coarse, (Some("plan"), None)).unwrap();
+    let mut parts = vec![at("coarse")];
+    for index in 0..3 {
+        let role = ShardRole::Shard { index, shards: 3 };
+        let shard = || job(role, Some(cut.range(index).unwrap()));
+        let name = format!("shard{index}");
+        run(&name, target, shard(), (None, Some("plan"))).unwrap();
+        parts.push(at(&name));
+        // A plan made for another target is refused.
+        let other = run("other", 0, shard(), (None, Some("plan"))).unwrap_err();
+        assert!(other.to_string().contains("density"), "{other}");
+    }
+    merge_shards(&parts, &at("merged"), &MergeOptions::default()).unwrap();
+    assert!(
+        tiles(&at("whole")) == tiles(&at("merged")),
+        "the archives differ"
+    );
 }

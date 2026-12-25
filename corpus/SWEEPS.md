@@ -666,3 +666,32 @@ accept the higher peak RSS on very large inputs.
 
 See [How the defaults were chosen](../docs/reference/defaults.md) for the choices, render review, and results.
 The discussion and evidence are in [issue #964](https://github.com/geoparquet-io/tylertoo/issues/964).
+
+## Decision 15: points fill the busiest tile to 4,000 (issue #947)
+
+The drop rate never looks at tiles, so small and middle-sized layers left
+their coarse tiles nearly empty. A points budget now stops once the level's
+busiest tile is down to `--drop-tile-target` points; every other tile keeps
+the same share of its own.
+
+Targets of 1,000, 2,000, 4,000 and 8,000 were built on seven point layers and
+rendered. Contrast is the crowded tiles' density over the middle ones'.
+
+| Level | Rate alone | Target 4,000 | Budget off |
+|---|---|---|---|
+| Airports z0, points | 982 (18% of the cap) | 4,000 (64%) | 6,179 (97%) |
+| Airports z0, contrast | 13.0x | 12.5x | 8.5x |
+| Airports z4, points | 9,227 | 30,120 | not measured |
+| GEM solar z3, points | 3,620 | 16,594 | not measured |
+
+Archives grow where the target binds: airports from 64 to 80 MB, Boise places
+from 28 to 41 MB, and a mixed layer of 2.5M Swiss infrastructure features from
+779 to 933 MB (19.0 to 23.4 s). Large layers whose tiles were already full, such
+as 7.4M Overture addresses, come out byte-identical.
+
+The Swiss times are medians of three alternating `tylertoo tiles IN OUT` runs
+with no flags, on main at `16ec9cd6` and on the change at `2bfb50a9`, on a
+64-core Arm Neoverse-V1 with 123 GiB of memory.
+
+**Decision (2026-12-25):** 4,000. 2,000 looks thin at world zooms, and turning
+the budget off flattens cities and shows tile edges, which #964 rejected.

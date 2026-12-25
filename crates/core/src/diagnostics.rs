@@ -10,7 +10,7 @@ pub(crate) const MAX_PYTHON_LOSS_BYTES: usize = 64 << 20;
 
 /// Advice shared by empty-level diagnostics and frontend flag checks.
 #[doc(hidden)]
-pub const EMPTY_LEVEL_ADVICE: &str = "To keep more source geometry, lower --polygon-visibility or --line-visibility. Small polygon area can still produce no collapse square at a coarse scale. See https://geoparquet-io.github.io/tylertoo/reference/tuning/#geometry-detail";
+pub const EMPTY_LEVEL_ADVICE: &str = "To draw small polygons there as points, pass --collapse --polygon-visibility 0 and add a point layer to the map style. To keep short lines, lower --line-visibility. See https://geoparquet-io.github.io/tylertoo/reference/tuning/#geometry-detail";
 use std::fmt;
 use std::sync::Mutex;
 
@@ -186,6 +186,13 @@ pub enum Diagnostic {
         first_written_gsd: f64,
         first_written_zoom: Option<u8>,
     },
+    /// Polygons written as points, counted once per exported zoom (#947):
+    /// small ones under `--collapse`, all of them in a `point` band.
+    #[non_exhaustive]
+    PolygonsAsPoints {
+        count: usize,
+        zooms: std::collections::BTreeSet<u8>,
+    },
     #[non_exhaustive]
     MemoryBudget {
         count: usize,
@@ -351,6 +358,7 @@ macro_rules! event_count {
             | Self::UnusableGeometry { count, .. }
             | Self::CrsAssumed { count, .. }
             | Self::EmptyLevels { count, .. }
+            | Self::PolygonsAsPoints { count, .. }
             | Self::MemoryBudget { count, .. }
             | Self::Advisory { count, .. }
             | Self::DiskShortage { count, .. }
@@ -441,6 +449,9 @@ impl Diagnostic {
                 crate::stats::keep_largest(a, b.iter().copied());
                 *m = m.saturating_add(*n);
             }
+            (Self::PolygonsAsPoints { zooms: a, .. }, Self::PolygonsAsPoints { zooms: b, .. }) => {
+                a.extend(b);
+            }
             _ => {}
         }
         *self.count_mut() = count;
@@ -501,6 +512,7 @@ impl Diagnostic {
                 Diagnostic::UnusableGeometry { total, .. } => *total = 0,
                 Diagnostic::MergedDropped { sources, .. } => *sources = 0,
                 Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
+                Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
                 Diagnostic::TilesOverLimit {
                     largest,
                     merged_tiles,
@@ -570,6 +582,10 @@ impl fmt::Display for Diagnostic {
                 let ids = levels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
                 let zoom = first_written_zoom.map_or_else(String::new, |z| format!(" (zoom {z})"));
                 write!(f, "omitting {n} empty level(s) [{ids}] spanning GSD {gsd_max:.2}–{gsd_min:.2} m: none of the {input_features} input feature(s) are visible at those scales (visibility gates / density budget); the output pyramid starts at GSD {first_written_gsd:.2} m{zoom}. {EMPTY_LEVEL_ADVICE}")
+            }
+            Self::PolygonsAsPoints {zooms,..} => {
+                let zooms = zooms.iter().map(|z| format!("z{z}")).collect::<Vec<_>>().join(", ");
+                write!(f, "some polygons are written as points at {zooms}; a fill layer does not draw them, so add a circle layer to the map style")
             }
             Self::SavedPlan {diagnostics,..} => {
                 write!(f, "saved plan (whole input): {}", diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
@@ -649,6 +665,8 @@ pub enum AccountingError {
 #[derive(Debug)]
 pub struct Diagnostics {
     emit_logs: bool,
+    /// The zooms the run exports.
+    pub(crate) zooms: std::ops::RangeInclusive<u8>,
     events: Mutex<Vec<Diagnostic>>,
     accounting: Mutex<accounting::Accounting>,
     input_rows: Mutex<Option<crate::input_set::StreamRowLocator>>,
@@ -658,6 +676,7 @@ impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             emit_logs: true,
+            zooms: 0..=u8::MAX,
             events: Mutex::default(),
             accounting: Mutex::default(),
             input_rows: Mutex::default(),
@@ -672,6 +691,14 @@ impl Diagnostics {
 
     pub(crate) fn disk_shortage(&self, message: String) {
         self.once(Diagnostic::DiskShortage { count: 1, message });
+    }
+
+    /// The sink of a run that exports only `zooms`.
+    pub(crate) fn for_zooms(zooms: std::ops::RangeInclusive<u8>) -> Self {
+        Self {
+            zooms,
+            ..Self::default()
+        }
     }
 
     /// Defer metadata warnings until the input is used by an operation.
@@ -794,6 +821,16 @@ impl Diagnostics {
     pub fn once(&self, event: Diagnostic) {
         self.insert(event, true);
     }
+    /// Log [`Diagnostic::PolygonsAsPoints`] once every level has counted.
+    pub(crate) fn log_polygons_as_points(&self) {
+        if self.emit_logs {
+            for event in self.snapshot() {
+                if matches!(event, Diagnostic::PolygonsAsPoints { .. }) {
+                    log::warn!("{event}");
+                }
+            }
+        }
+    }
     fn insert(&self, event: Diagnostic, once: bool) {
         if event.count() == 0 {
             return;
@@ -822,6 +859,8 @@ impl Diagnostics {
                             | CoveringWarning::Reprojected,
                         ..
                     } => log::debug!("{event}"),
+                    // The first batch cannot name every zoom: pass 2 logs it.
+                    Diagnostic::PolygonsAsPoints { .. } => {}
                     _ if event.is_user_warning() => {
                         log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");
                     }
@@ -1033,7 +1072,7 @@ mod api_tests;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn empty_levels_advice_accounts_for_collapse_squares() {
+    fn empty_levels_advice_names_the_flags_that_fill_the_level() {
         let text = super::Diagnostic::EmptyLevels {
             count: 1,
             levels: vec![0],
@@ -1045,8 +1084,8 @@ mod tests {
         }
         .to_string();
         assert!(
-            !text.contains("pass --collapse"),
-            "squares already preserve small polygon area: {text}"
+            text.contains("pass --collapse --polygon-visibility 0"),
+            "neither flag alone fills a level too coarse for one square (#947): {text}"
         );
         assert!(text.contains("reference/tuning/#geometry-detail"));
         let numbers: Vec<f64> = text
@@ -1055,7 +1094,7 @@ mod tests {
             .filter(|s| !s.is_empty())
             .map(|s| s.parse().unwrap())
             .collect();
-        assert_eq!(numbers, [1.0, 0.0, 20.0, 20.0, 100.0, 10.0, 4.0]);
+        assert_eq!(numbers, [1.0, 0.0, 20.0, 20.0, 100.0, 10.0, 4.0, 0.0]);
     }
     #[test]
     fn crs_assumed_hint_is_a_copy_pasteable_command() {
