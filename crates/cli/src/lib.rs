@@ -3641,7 +3641,7 @@ mod tests {
             .unwrap()
     }
 
-    /// #745: the empty-zoom hint blames "less than one placeholder" only when
+    /// #745: the empty-zoom hint blames "too little polygon area" only when
     /// squares are actually made: not under a ladder's points, `--collapse`
     /// or `--no-collapse`, and not in partitioning mode.
     #[test]

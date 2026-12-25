@@ -35,8 +35,12 @@ fn tiles_facade_produces_valid_pmtiles() {
         ])
         .output()
         .expect("run tylertoo tiles");
-    let status = run.status;
-    assert!(status.success(), "tiles facade exited with {status}");
+    assert!(
+        run.status.success(),
+        "tiles facade exited with {}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
     // The buildings hold 1.5 placeholders of area at z6, spread too thin.
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
