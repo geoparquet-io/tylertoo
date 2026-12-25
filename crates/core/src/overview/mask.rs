@@ -6,6 +6,7 @@
 //! vertices): an R-tree over the mask's edges finds boundary contacts, and
 //! an interval tree answers point-in-mask.
 
+use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use geo::algorithm::indexed::IntervalTreeMultiPolygon;
@@ -20,6 +21,7 @@ use super::config::ConfigError;
 use super::convert::{BboxQuery, ConvertError, WORLD_WIDTH_M};
 use super::level::Crs;
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::tile::WEBMERC_HALF_M;
 
 /// Polygons or multipolygons used by
 /// [`ConvertOptions::mask`](super::convert::ConvertOptions::mask) to keep
@@ -31,8 +33,7 @@ pub enum MaskSource {
     /// Read a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or
     /// GeoParquet file.
     /// A GeoParquet mask uses its declared CRS and the same reprojection
-    /// rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857
-    /// input and vice versa, vertex by vertex.
+    /// rules as input. The mask's edges are straight in its own CRS.
     Path(PathBuf),
     /// Read WKB polygons or multipolygons.
     /// WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input,
@@ -264,14 +265,65 @@ fn collect_polygons(g: Geometry<f64>, out: &mut Vec<Polygon<f64>>) -> Result<(),
 }
 
 impl LoadedMask {
-    /// The mask in Web Mercator meters, projected vertex by vertex, as the
-    /// features it tests are. One without a CRS is in `input`'s.
+    /// The mask in Web Mercator meters, as the features it tests are, its
+    /// edges straight in its own CRS. One without a CRS is in `input`'s.
     pub(crate) fn into_mercator(self, input: Crs) -> MultiPolygon<f64> {
-        use geo::MapCoords;
-        let crs = self.crs.unwrap_or(input);
-        self.polygons
-            .map_coords(|c| crs.to_mercator(c.x, c.y).into())
+        if self.crs.unwrap_or(input) == Crs::Epsg3857 {
+            return self.polygons;
+        }
+        let project = |p: &Polygon<f64>| {
+            let holes = p.interiors().iter().map(project_ring).collect();
+            Polygon::new(project_ring(p.exterior()), holes)
+        };
+        self.polygons.iter().map(project).collect()
     }
+}
+
+/// How far a mask's edge may lie from the lon/lat line it stands for, in Web
+/// Mercator meters: about a cell of the coarsest grid.
+const MAX_BEND_M: f64 = 0.1;
+
+/// An edge becomes at most `2^MAX_HALVINGS` pieces. Every edge up to 100
+/// degrees tall meets [`MAX_BEND_M`] within the world by then.
+const MAX_HALVINGS: u32 = 16;
+
+/// `ring`, in lon/lat, in Web Mercator meters. Its edges are straight in
+/// lon/lat (RFC 7946), so a slanted one is split until its pieces, straight in
+/// Web Mercator, are within [`MAX_BEND_M`] of it.
+fn project_ring(ring: &LineString<f64>) -> LineString<f64> {
+    let project = |c: Coord<f64>| Coord::from(Crs::Epsg4326.to_mercator(c.x, c.y));
+    let mut out = Vec::with_capacity(ring.0.len());
+    out.extend(ring.0.first().map(|&c| project(c)));
+    for edge in ring.lines() {
+        split_edge(edge, MAX_HALVINGS, &mut |c| out.push(project(c)));
+    }
+    LineString(out)
+}
+
+/// Give `vertex` the end of each piece of `edge`. A midpoint does not depend
+/// on the edge's direction, so two polygons still share their common edge.
+fn split_edge(edge: Line<f64>, halvings: u32, vertex: &mut impl FnMut(Coord<f64>)) {
+    if halvings == 0 || bend_m(edge) <= MAX_BEND_M {
+        return vertex(edge.end);
+    }
+    let middle = (edge.start + edge.end) / 2.0;
+    split_edge(Line::new(edge.start, middle), halvings - 1, vertex);
+    split_edge(Line::new(middle, edge.end), halvings - 1, vertex);
+}
+
+/// The most that a lon/lat line may lie from its chord in Web Mercator, in
+/// meters. Mercator `y` is off the chord by at most `h^2 / 8` times its second
+/// derivative, `R sec(lat) tan(lat)`, over `h` radians of latitude.
+fn bend_m(edge: Line<f64>) -> f64 {
+    let (dx, h) = (edge.dx(), edge.dy().to_radians());
+    if dx == 0.0 || h == 0.0 {
+        return 0.0;
+    }
+    let lat = edge.start.y.abs().max(edge.end.y.abs());
+    let lat = lat.min(crate::world::MAX_LAT).to_radians();
+    let off_y = WEBMERC_HALF_M / PI * lat.tan() / lat.cos() * h * h / 8.0;
+    let [a, b] = [edge.start, edge.end].map(|c| Crs::Epsg4326.to_mercator(c.x, c.y));
+    off_y * ((b.0 - a.0) / (b.0 - a.0).hypot(b.1 - a.1)).abs()
 }
 
 /// Load `source` for an input in `crs`, project it
@@ -616,6 +668,70 @@ mod tests {
         let x = 3.0 + WORLD_WIDTH_M;
         assert!(hit(&m, point!(x: x, y: 1.0).into()));
         assert!(!hit(&m, point!(x: x, y: 3.0).into()));
+    }
+
+    fn lnglat_mask(polygons: Vec<Polygon<f64>>) -> LoadedMask {
+        LoadedMask {
+            polygons: MultiPolygon::new(polygons),
+            crs: Some(Crs::Epsg4326),
+            crs_assumed: false,
+        }
+    }
+
+    /// Only a slanted lon/lat edge bends in Web Mercator, so only one is
+    /// split, and never without end.
+    #[test]
+    fn only_slanted_lnglat_edges_are_split() {
+        let count = |p: Polygon<f64>, crs: Crs| {
+            let mut mask = lnglat_mask(vec![p]);
+            mask.crs = Some(crs);
+            geo::CoordsIter::coords_count(&mask.into_mercator(Crs::Epsg4326))
+        };
+        let world = geo::Rect::new((-180.0, -90.0), (180.0, 90.0)).to_polygon();
+        assert_eq!(count(world, Crs::Epsg4326), 5);
+        let slanted = || wkt!(POLYGON((-180.0 -90.0,180.0 -90.0,180.0 90.0,-180.0 -90.0)));
+        assert_eq!(count(slanted(), Crs::Epsg3857), 4);
+        let n = count(slanted(), Crs::Epsg4326);
+        assert!((1_000..=1 << MAX_HALVINGS).contains(&n), "{n}");
+        let field = wkt!(POLYGON((10.0 50.0,10.01 50.0,10.0 50.01,10.0 50.0)));
+        assert_eq!(count(field, Crs::Epsg4326), 4, "short edges stay whole");
+    }
+
+    proptest::proptest! {
+        /// GeoJSON's edges are straight in lon/lat (RFC 7946): the mask keeps
+        /// the points a lon/lat test does, to within the split's tolerance.
+        #[test]
+        fn a_lnglat_mask_keeps_what_a_lnglat_test_does(
+            ring in proptest::collection::vec((-180.0..180.0f64, -84.0..84.0f64), 3..6),
+            at in 0.0..1.0f64,
+            edge in 0..6usize,
+            off in -5.0..0.5f64,
+            west in proptest::bool::ANY,
+            crs in proptest::sample::select(vec![Crs::Epsg4326, Crs::Epsg3857]),
+        ) {
+            use geo::{Distance, Euclidean};
+            let polygon = Polygon::new(LineString::from(ring), vec![]);
+            let edges: Vec<Line<f64>> = polygon.exterior().lines().collect();
+            let e = edges[edge % edges.len()];
+            let shift = 10f64.powf(off) * if west { -1.0 } else { 1.0 };
+            let p = e.start + (e.end - e.start) * at + Coord { x: shift, y: 0.0 };
+            // A degree is 111 km of Web Mercator or more, either way.
+            let far = edges.iter().all(|e| {
+                Euclidean.distance(&Point::from(p), e) * 111_000.0 > 2.0 * MAX_BEND_M
+            });
+            proptest::prop_assume!(far);
+            // Winding, not even-odd, as the index's: a ring may cross itself.
+            let want = {
+                use geo::{orient::Direction, Orient};
+                let mask = MultiPolygon::new(vec![polygon.clone()]).orient(Direction::Default);
+                IntervalTreeMultiPolygon::new(&mask).contains(&p)
+            };
+            let index = MaskIndex::new(&lnglat_mask(vec![polygon]).into_mercator(crs));
+            let (x, y) = crate::world::lnglat_to_metres(p.x, p.y);
+            // Only the mask as given: a copy a world away may hold the point.
+            let hit = Hit { mask: &index, near: None };
+            proptest::prop_assert_eq!(hit.hits_point(Coord { x, y }), want);
+        }
     }
 
     fn write(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {

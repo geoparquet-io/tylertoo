@@ -40,7 +40,7 @@ pub const HALF_WORLD: f64 = WORLD / 2.0;
 /// the world's edge (85.05) and this lies outside the world square, where the
 /// clip cuts it, as tippecanoe's does; clamping at 85.05 would flatten it onto
 /// the edge.
-const MAX_LAT: f64 = 89.9;
+pub(crate) const MAX_LAT: f64 = 89.9;
 
 /// Mercator y of a latitude in half worlds: 1 at the world's north edge.
 #[inline]
