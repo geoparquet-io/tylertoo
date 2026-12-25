@@ -353,10 +353,6 @@ impl AggState {
 /// - `values`: per [`AccumulateSpec`], the per-feature source values
 ///   (parallel to `features`; `None` = null).
 /// - `ops`: the operators, parallel to `values`.
-///
-/// Duplicating-mode semantics: a feature is *present* at level `L` iff
-/// `min_levels <= L`. Partitioning mode is not supported (see
-/// `ConvertError::ClusterPartitioningUnsupported`).
 pub fn build_cluster_tables(
     features: &FeatureTable,
     min_levels: &[u8],

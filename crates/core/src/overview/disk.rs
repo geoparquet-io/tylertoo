@@ -18,6 +18,9 @@ const SOURCE_VERTEX_BYTES: u64 = 16;
 /// A packed one ([`crate::world`]): two varints of the step from the vertex
 /// before it, 4 bytes each on a z14 grid whatever the step.
 const PACKED_VERTEX_BYTES: f64 = 8.0;
+/// What a packed geometry takes besides: its length, its kind, and a first
+/// vertex as steps from the world's corner. Most of a point's bytes.
+const PACKED_GEOMETRY_BYTES: u64 = 8;
 
 /// The kept features and their vertices, by the power of two of a feature's
 /// vertex count (#840): a level's geometry is priced from it, in constant
@@ -322,7 +325,8 @@ impl DiskFootprint {
         // Coordinates that compress in the input do so here too.
         let source_vertex = SOURCE_VERTEX_BYTES as f64 * raw.geometry_factor;
         let priced = |vertices: u64, bytes: f64| (vertices as f64 * bytes).ceil() as u64;
-        let packed = priced(vertices, source_vertex.min(PACKED_VERTEX_BYTES));
+        let packed = priced(vertices, source_vertex.min(PACKED_VERTEX_BYTES))
+            .saturating_add((drawn as u64).saturating_mul(PACKED_GEOMETRY_BYTES));
         let kept = match layout {
             Layout::Working => 0,
             Layout::Product => priced(sizes.largest(rows), source_vertex),
@@ -632,7 +636,7 @@ mod tests {
             Some(&archive),
             Layout::Working,
         );
-        let added = |rows: u64| rows * 120;
+        let added = |rows: u64| rows * (120 + PACKED_GEOMETRY_BYTES);
         assert_eq!(many.0 - few.0, added(300_000 - 100_010));
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
         assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
@@ -723,6 +727,15 @@ mod tests {
                 vec![],
             )))
         };
+        // Anywhere: neither a coordinate nor a step to the next compresses.
+        let point = |i: u32| {
+            let mut bits = u64::from(i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            bits ^= bits >> 27;
+            let part = |bits: u64| (bits & 0xffff_ffff) as f64 / f64::from(u32::MAX) - 0.5;
+            let (x, y) = (part(bits) * 300.0, part(bits >> 32) * 150.0);
+            Some(geo::Geometry::Point(geo::Point::new(x, y)))
+        };
         let inputs: [(&str, Vec<_>); 6] = [
             ("skewed", (0..5_000).map(skewed).collect()),
             // Its attributes compress far better than its geometry.
@@ -730,15 +743,7 @@ mod tests {
             ("rough", (0..500).map(|i| ring(i, true)).collect()),
             ("smooth", (0..500).map(|i| ring(i, false)).collect()),
             ("lines", (0..5_000).map(chained).collect()),
-            (
-                "points",
-                (0..20_000)
-                    .map(|i| {
-                        let (x, y) = (f64::from(i).sin() * 9.0, f64::from(i).cos() * 9.0);
-                        Some(geo::Geometry::Point(geo::Point::new(x, y)))
-                    })
-                    .collect(),
-            ),
+            ("points", (0..20_000).map(point).collect()),
         ];
         let defaults = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
             min_zoom: 0,
@@ -767,6 +772,14 @@ mod tests {
                     .with_plan(Some(plan.clone()))
                     .with_zoom_ceiling(Some(5)),
             ),
+            // No attribute, whose price is high, hides the geometry's.
+            (
+                "bare verbatim",
+                (defaults.clone().verbatim()).with_properties(crate::PropertySelection {
+                    exclude_all: true,
+                    ..Default::default()
+                }),
+            ),
             ("verbatim", defaults.verbatim()),
         ];
         let mut under = Vec::new();
@@ -794,7 +807,8 @@ mod tests {
                 let skip = match *name {
                     "skewed" => false,
                     "text" => !["one level", "unsimplified ceiling"].contains(mode),
-                    _ => *mode == "one level",
+                    "points" => *mode == "one level",
+                    _ => ["one level", "bare verbatim"].contains(mode),
                 };
                 if skip {
                     continue;
@@ -1201,7 +1215,9 @@ mod tests {
         let factor = (2.0 * compressed as f64 / uncompressed as f64).min(1.0);
         assert_eq!(
             intermediate.bytes,
-            (90.0 * 1_600.0 * factor).ceil() as u64 + raw.framing
+            (90.0 * 1_600.0 * factor).ceil() as u64
+                + raw.framing
+                + (80 + 90) * PACKED_GEOMETRY_BYTES
         );
     }
 
@@ -1303,7 +1319,8 @@ mod tests {
             .unwrap()
             .framing;
         let kept = part(&disk, "intermediate overview");
-        assert_eq!(kept, 100 * 1_600 + framing);
+        let packed = 10 * 100 * PACKED_GEOMETRY_BYTES;
+        assert_eq!(kept, 100 * 1_600 + framing + packed);
         assert_eq!(disk.components[0].dir, dir.path());
         assert!(kept * 4 < part(&before, "intermediate overview"));
         assert!(disk

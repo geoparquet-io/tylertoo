@@ -927,10 +927,7 @@ fn bind_expr(
         let name = moved.as_deref().unwrap_or(name);
         // A filter naming a reserved-renamed input column (#288) follows the
         // rename for schema resolution; pushdown keeps the file-side name.
-        let (schema_name, parquet_name) = match renames
-            .iter()
-            .find(|(old, _)| name.eq_ignore_ascii_case(old))
-        {
+        let (schema_name, parquet_name) = match super::convert::rename_of(renames, name) {
             Some((old, new)) => (new.clone(), old.clone()),
             None => (name.to_string(), name.to_string()),
         };

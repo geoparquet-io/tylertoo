@@ -659,8 +659,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = format!("Rows per Arrow read batch, in the range {READ_BATCH_SIZE_MIN}..={READ_BATCH_SIZE_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_batch_size: usize,
     /// Memory/throughput profile for the streaming pass-2 engine (#213/#212).
-    /// Default [`MemoryProfile::Auto`], resolved per mode + estimated output
-    /// size at convert entry. Changes only speed and peak memory, except for
+    /// Default [`MemoryProfile::Auto`]. Changes only speed and peak memory, except for
     /// large line inputs with default coalescing limits.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
@@ -1044,10 +1043,8 @@ pub struct ConvertOptions {
     /// count, tie-breaks hash global row indices), so a coarse job that
     /// assigned only its own zooms would hand its shards a different pyramid.
     /// What this skips is pass-2 *materialization*: the levels finer than the
-    /// ceiling are never coalesced, assembled, buffered, spilled, encoded or
-    /// written, and the verbatim canonical level — the largest of all, and the
-    /// one the pipelined engine re-reads the whole input for — is not built at
-    /// all. The coarse job's output holds exactly the levels it exports, which
+    /// ceiling are never coalesced, assembled, encoded or
+    /// written. The coarse job's output holds exactly the levels it exports, which
     /// is exactly what [`ExportOptions::zoom_ceiling`] keeps.
     ///
     /// What it does NOT skip: the ladder cascade's *fine* steps. A coarse
@@ -1059,7 +1056,7 @@ pub struct ConvertOptions {
     /// Deliberately **not fingerprinted** (absent from the convert plan's
     /// options digest): a capped coarse job and a full run save a
     /// byte-identical plan, which is the invariant every data shard depends
-    /// on. Streaming pipeline and a [`LevelPlan::ZoomRange`] plan only (a GSD
+    /// on. A [`LevelPlan::ZoomRange`] plan only (a GSD
     /// ladder has no zoom to compare against), and never
     /// together with [`shard`](Self::shard). Default `None` — every planned
     /// level is built.
@@ -3840,18 +3837,26 @@ pub(super) fn with_file_names(
     options: &ConvertOptions,
 ) -> Result<ConvertOptions, ConvertError> {
     let schema = source.file_schema()?;
-    let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
     let mut options = options.clone();
-    rename_columns(&mut options, &named);
+    rename_columns(
+        &mut options,
+        &|name| crate::resolved_schema::file_name(&schema, name),
+        &|name| crate::resolved_schema::exact_file_name(&schema, name),
+    );
     Ok(options)
 }
 
-/// [`rename_option_columns`], and the property selection's.
-pub(super) fn rename_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+/// [`rename_option_columns`], and the property selection's, which on a source
+/// have to be exact.
+pub(super) fn rename_columns(
+    options: &mut ConvertOptions,
+    new: &dyn Fn(&str) -> Option<String>,
+    new_property: &dyn Fn(&str) -> Option<String>,
+) {
     rename_option_columns(options, new);
     let selection = &mut options.properties;
     for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
-        if let Some(new) = new(name) {
+        if let Some(new) = new_property(name) {
             *name = new;
         }
     }
@@ -6277,8 +6282,7 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 /// answers "does not beat" in BOTH directions for one, which is not a strict
 /// weak order — the incumbent of a cell then keeps it whatever the keys say
 /// (inverting the documented "larger key wins" rule), and `sort_by` is
-/// entitled to permute or panic on it, which would break byte-identity
-/// between the two engines. Infinities are ordered, but they are nodata in
+/// entitled to permute or panic on it. Infinities are ordered, but they are nodata in
 /// this position just as much as a NaN is, and a rank of "larger than every
 /// real value" is not something an attribute column means to say.
 ///
@@ -6484,6 +6488,100 @@ pub(super) fn other_geometries(
             (schema.field(i).name().clone(), entry.into())
         })
         .collect()
+}
+
+/// Leave in `declared`, the first part's [`other_geometries`] under their names
+/// in the file of `schema`, only what every part of `source` says: one
+/// declaration stands for the rows of all. A part that does not call the column
+/// a geometry says nothing of it. `renames` has the (input, file) names that
+/// differ.
+///
+/// # Errors
+/// Edges that differ: a file cannot say that they are unknown.
+pub(super) fn settle_other_geometries(
+    source: &ConvertSource,
+    (schema, renames): (&Schema, &[(String, String)]),
+    declared: &mut Vec<(String, serde_json::Value)>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(), ConvertError> {
+    let parts = source.resolved_schemas()?;
+    let said = parts.iter().map(|part| {
+        let primary = part.geometry_name();
+        let primary = primary.and_then(|n| part.schema().index_of(n).ok());
+        other_geometries(part.schema(), primary.unwrap_or(usize::MAX))
+    });
+    let said: Vec<Vec<_>> = said.collect();
+    // The first part may be the one that says nothing.
+    for (input, entry) in said.iter().skip(1).flatten() {
+        let name = renames.iter().find(|(from, _)| from == input);
+        let name = name.map_or(input, |(_, to)| to);
+        if declared.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        match schema.field_with_name(name) {
+            Ok(field) if is_bytes(field) => declared.push((name.clone(), entry.clone())),
+            Ok(_) => diagnostics.warn(format!(
+                "[convert] only some input files declare column {input:?} a geometry, and the \
+                 first does not: the overview file keeps it as plain data"
+            )),
+            Err(_) => {}
+        }
+    }
+    for (name, entry) in declared {
+        let input = renames.iter().find(|(_, to)| to == name);
+        let input = input.map_or(&*name, |(from, _)| from);
+        let of = |part: &[(String, serde_json::Value)]| {
+            let entry = part.iter().find(|(n, _)| n == input);
+            entry.map(|(_, e)| e.clone())
+        };
+        let entries: Vec<_> = said.iter().map(|part| of(part)).collect();
+        let spherical = |e: &Option<serde_json::Value>| {
+            e.as_ref()
+                .is_some_and(|e| e["edges"].as_str() == Some("spherical"))
+        };
+        let differs = |e| spherical(e) != spherical(&entries[0]);
+        if let Some(i) = entries.iter().position(differs) {
+            return Err(crate::input::InputError::IncompatiblePartition {
+                first: source.parts()[0].display_name(),
+                offender: source.parts()[i].display_name(),
+                detail: format!(
+                    "geometry column {input:?} has different `edges` in its geo metadata \
+                     (an overview file declares one kind of edges for all rows)"
+                ),
+            }
+            .into());
+        }
+        let mut unknown = false;
+        for other in &entries {
+            let get = |key| other.as_ref().and_then(|o| o.get(key));
+            unknown |= other.is_none()
+                || !same_crs(entry.get("crs"), get("crs"))
+                || entry.get("epoch") != get("epoch");
+            if entry.get("orientation") != get("orientation") {
+                entry.as_object_mut().map(|e| e.remove("orientation"));
+            }
+        }
+        if unknown {
+            diagnostics.warn(format!(
+                "[convert] the input files do not declare one CRS and epoch for geometry column \
+                 {input:?}: the overview file declares its CRS as unknown (`\"crs\": null`). Its \
+                 values are copied as they are"
+            ));
+            entry["crs"] = serde_json::Value::Null;
+            entry.as_object_mut().map(|e| e.remove("epoch"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two `crs` values of a `geo` key declare the same one. None is
+/// OGC:CRS84, and `null` an unknown one.
+fn same_crs(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+
+    let kind = |v: Option<&serde_json::Value>| v.map_or(CrsKind::Wgs84, classify_crs_projjson);
+    let id = |v: Option<&serde_json::Value>| v.and_then(|v| v.get("id")).cloned();
+    a == b || kind(a) == kind(b) && kind(a) != CrsKind::Unknown || id(a).is_some() && id(a) == id(b)
 }
 
 /// The field `index`, marked as a geometry in the CRS `projjson`, with the
@@ -7081,9 +7179,7 @@ pub(super) fn level_schemas(
 }
 
 /// The name an output of `options` takes that a source column `name` would
-/// collide with, whatever its case. Beyond the per-level engines' columns
-/// these are the feature-once file's: `extent`, `levels`, and `levels_X` for
-/// each count or accumulated column `X`, which may itself gain a `_` here.
+/// collide with, whatever its case.
 fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
     let counts = [
         (options.cluster, POINT_COUNT_COLUMN),
@@ -7212,12 +7308,8 @@ pub(super) fn resolve_reserved_column_collisions(
     // A by-name option that pointed at a renamed column must follow the rename,
     // or a supported invocation (`--sort-key level`) would fail with
     // `*ColumnMissing` (or, for coalesce grouping, panic) downstream.
-    let remap = |col: &str| -> Option<String> {
-        renames
-            .iter()
-            .find(|(old, _)| col.eq_ignore_ascii_case(old))
-            .map(|(_, new)| new.clone())
-    };
+    let remap =
+        |col: &str| -> Option<String> { rename_of(&renames, col).map(|(_, new)| new.clone()) };
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
@@ -7231,6 +7323,21 @@ pub(super) fn resolve_reserved_column_collisions(
     }
     let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The entry of `renames` that an option's `name` means: its own, else the one
+/// that differs only in case.
+pub(super) fn rename_of<'a>(
+    renames: &'a [(String, String)],
+    name: &str,
+) -> Option<&'a (String, String)> {
+    let any_case = || {
+        let mut found = (renames.iter()).filter(|(old, _)| name.eq_ignore_ascii_case(old));
+        found.next().filter(|_| found.next().is_none())
+    };
+    (renames.iter())
+        .find(|(old, _)| name == old)
+        .or_else(any_case)
 }
 
 /// The `geo` key `json` with its columns under their new names, so that what
@@ -7522,12 +7629,6 @@ impl CoalesceGuard {
 /// when the ceiling is the default ([`CoalesceGuard`], #449). Logs when the guard trips (the file
 /// still carries the `coalesced_count` column, all 1, and the coalescing
 /// provenance).
-///
-/// Pure in its inputs: both engines evaluate it over the same two totals
-/// (the streaming engine additionally stops *collecting* as soon as the
-/// running totals cross, which is why its totals are still exact — see
-/// [`super::stream`]), so the verdict — and therefore the output — is
-/// identical between them and across read-batch sizes.
 pub(super) fn coalesce_effective(
     options: &ConvertOptions,
     budget: &super::memory::MemoryBudget,
@@ -13488,10 +13589,7 @@ mod tests {
     /// through entirely to `stable_hash(AssignFeature::index)` for every
     /// cell-winner tie. `AssignFeature::index` is exactly the value the
     /// chunked pass-1 scan (`overview::stream::run_pass1`) rebases per chunk
-    /// (`chunk_base + i`, #460) — any off-by-one or double-rebase there would
-    /// silently reshuffle which point wins each cell, which this test would
-    /// catch as a row-level mismatch between the streaming and in-memory
-    /// engines. 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
+    /// (`chunk_base + i`, #460). 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
     /// chunk size — this exercises `run_pass1` itself, not the
     /// `run_pass1_with_chunk_rows` test hook) packed into a ~0.027° box, so
     /// level 0 alone forces thousands of ties into a handful of cells.
@@ -13562,11 +13660,7 @@ mod tests {
     /// `want_areas`/`areas` rebasing) are pass 1's other two order-sensitive
     /// merges besides `AssignFeature::index` — this exercises both at once, at
     /// the PRODUCTION chunk size (1,800 lines + 400 polygons = 2,200 rows >
-    /// `PASS1_CHUNK_ROWS` = 1024). `assert_streaming_equivalent` is the
-    /// independent oracle (in-memory buffered engine, never calls
-    /// `run_pass1`); the `coalesced_count` check after it guards against the
-    /// comparison going vacuous (both engines agreeing only because nothing
-    /// actually coalesced).
+    /// `PASS1_CHUNK_ROWS` = 1024).
     #[test]
     fn pass1_chunked_scan_matches_in_memory_for_coalescing_and_tiny_polygons() {
         let mut geoms = many_fragment_chains(20, 15, 6, 0.5); // 1,800 line fragments
@@ -13599,8 +13693,7 @@ mod tests {
         assert!(
             coarse_counts.iter().any(|&c| c > 1),
             "fixture must produce at least one coalesced (merged) line at the \
-             coarsest level, or this test cannot catch a coalesce-rebasing \
-             regression: counts={coarse_counts:?}"
+             coarsest level: counts={coarse_counts:?}"
         );
         assert!(n_lines > 0, "sanity: fixture must include lines");
     }
@@ -14536,11 +14629,6 @@ mod tests {
     /// #449: the guard's byte limb. A row count does not bound memory, so
     /// the ceiling also trips on the geometry those rows retain
     /// (`coalesce_max_level_rows × COALESCE_NOMINAL_BYTES_PER_LINE`).
-    ///
-    /// The streaming engine now enforces the ceiling *while* collecting and
-    /// the buffered engine still measures it after the fact, so the two
-    /// agreeing here is the proof that the early release changed nothing but
-    /// peak RSS.
     #[test]
     fn coalesce_guard_trips_on_geometry_bytes_not_just_rows() {
         // 6 chainable 300-vertex lines: 6 rows, ~29 KiB of retained geometry.

@@ -1599,13 +1599,19 @@ fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
         }),
         DataType::Dictionary(_, value) => {
             let d = array.as_any_dictionary();
-            let keys = d.normalized_keys();
+            // `normalized_keys` panics on a dictionary without values, where
+            // every key is null.
+            let keys = if d.values().is_empty() {
+                Vec::new()
+            } else {
+                d.normalized_keys()
+            };
             (start..end).fold(0, |b, i| {
-                b.saturating_add(if d.keys().is_null(i) {
-                    null_bytes(value)
-                } else {
-                    rows_bytes(d.values().as_ref(), keys[i], keys[i] + 1)
-                })
+                let key = keys.get(i).filter(|_| d.keys().is_valid(i));
+                b.saturating_add(key.map_or_else(
+                    || null_bytes(value),
+                    |&k| rows_bytes(d.values().as_ref(), k, k + 1),
+                ))
             })
         }
         DataType::Union(_, _) => {
@@ -5212,6 +5218,21 @@ mod tests {
             }
             assert_eq!(got, want[..limit.unwrap_or(want.len())]);
         }
+    }
+
+    /// A dictionary of nothing but nulls has no value to look a key up in: a
+    /// row group reads that way where a category column is null throughout.
+    #[test]
+    fn rows_of_an_empty_dictionary_are_priced_as_nulls() {
+        use arrow_array::{Int8Array, Int8DictionaryArray, StringArray};
+        use std::sync::Arc;
+        let nulls = |values: Vec<&str>| {
+            let values = Arc::new(StringArray::from(values));
+            let kind = Int8DictionaryArray::new(Int8Array::from(vec![None; 3]), values);
+            super::rows_bytes(&kind, 1, 3)
+        };
+        assert_eq!(nulls(vec![]), 2 * 17);
+        assert_eq!(nulls(vec![]), nulls(vec!["a"]));
     }
 
     /// Dictionaries arrow does not merge pass an Int8 key by their size alone;

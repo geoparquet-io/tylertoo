@@ -116,14 +116,15 @@ pub enum InputError {
         #[doc(hidden)]
         error: ParquetError,
     },
-    /// The input is an overview file of a format older than this build reads:
-    /// its rows repeat each feature once per level, so it is no source.
+    /// The input is an overview file that is no source. Its format is older than
+    /// this build reads, so its rows repeat each feature once per level, or a
+    /// job of a sharded build kept it, so it holds only a part of the features.
     #[error("{input}: {reason}")]
     #[non_exhaustive]
     OldOverview {
         /// Display name of the input (path or URL).
         input: String,
-        /// The format's version, and what to do.
+        /// What is wrong with the file, and what to do.
         reason: String,
     },
     /// The input looks like a URL but uses a scheme we do not support.

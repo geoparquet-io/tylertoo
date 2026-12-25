@@ -149,13 +149,35 @@ fn check_version(version: &str) -> Result<(), MetaError> {
 }
 
 /// Why `metadata`'s file is no source: it is an overview of the older format,
-/// whose rows stand for one feature at each level it draws at. One of this
-/// format reads as the data it was made from.
+/// whose rows stand for one feature at each level it draws at, or one that a
+/// job of a sharded build kept, which holds a part of the features. Any other
+/// of this format reads as the data it was made from.
 pub(crate) fn no_source(metadata: &ParquetMetaData) -> Option<String> {
-    match LevelsMeta::from_json(overviews_json(metadata)?) {
-        Err(e @ MetaError::Old(_)) => Some(e.to_string()),
-        _ => None,
-    }
+    let part = match LevelsMeta::from_json(overviews_json(metadata)?) {
+        Err(e @ MetaError::Old(_)) => return Some(e.to_string()),
+        Err(_) => return None,
+        Ok(meta) => {
+            let made = meta.generalization?;
+            match made.zoom_ceiling {
+                Some(z) => partial(z),
+                None if made.source_subset => "the overview file is one data shard of a sharded \
+                     build, so it holds only the features near its tiles"
+                    .to_string(),
+                None => return None,
+            }
+        }
+    };
+    Some(format!(
+        "{part} and is not the whole dataset. Use the source data instead"
+    ))
+}
+
+/// What a file written under a zoom ceiling of `z` lacks.
+pub(super) fn partial(z: u8) -> String {
+    format!(
+        "the overview file is partial: it was built with a zoom ceiling of z{z} (the coarse job \
+         of a sharded build), so it holds no level finer than z{z}"
+    )
 }
 
 impl LevelsMeta {
