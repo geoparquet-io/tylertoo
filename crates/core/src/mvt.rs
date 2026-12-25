@@ -585,7 +585,7 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
 fn union_interacting_with(
     parts: Vec<Vec<TileRing>>,
     pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    union: impl FnMut(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>>,
+    union: impl Fn(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     crate::tile_trace::stage(crate::tile_trace::Stage::Union, || {
         union_interacting_parts(parts, pairs, union)
@@ -596,7 +596,7 @@ fn union_interacting_with(
 fn union_interacting_parts(
     parts: Vec<Vec<TileRing>>,
     pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    mut union: impl FnMut(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>>,
+    union: impl Fn(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     // Union-find over the parts.
     let mut root: Vec<usize> = (0..parts.len()).collect();
@@ -623,24 +623,27 @@ fn union_interacting_parts(
         let r = find(&mut root, i);
         groups[r].push(i);
     }
-    let mut out = Vec::with_capacity(parts.len());
-    let mut done = vec![false; parts.len()];
+    // Each component goes out in the place of its first part.
+    let mut firsts: Vec<Vec<usize>> = Vec::new();
     for i in 0..parts.len() {
-        if done[i] {
-            continue;
-        }
-        let group = &groups[find(&mut root, i)];
-        if group.len() < 2 {
-            out.push(parts[i].clone());
-            done[i] = true;
-            continue;
-        }
-        out.extend(union(group, &parts));
-        for &k in group {
-            done[k] = true;
+        let r = find(&mut root, i);
+        if groups[r].first() == Some(&i) {
+            firsts.push(std::mem::take(&mut groups[r]));
         }
     }
-    out
+    let piece = |group: &Vec<usize>| match group[..] {
+        [only] => vec![parts[only].clone()],
+        _ => union(group, &parts),
+    };
+    if parts.len() < PAR_BOXES {
+        return firsts.iter().flat_map(piece).collect();
+    }
+    crate::tile_trace::wait("unions", |site| {
+        crate::owner_map::owner_map(&firsts, |group| site.body(|| piece(group)))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// One component of interacting parts, unioned by the owner's integer
@@ -4233,6 +4236,43 @@ mod tests {
         assert_eq!(unioned.len(), 1, "no holes: {unioned:?}");
         assert_eq!(ring_area2(&unioned[0]).abs(), 2 * (1600 + 1600 - 400));
         assert!(out.contains(&c), "{out:?}");
+    }
+
+    /// Far-apart clusters union as each does alone, in the clusters' order,
+    /// also when there are enough parts to share the unions out.
+    #[test]
+    fn many_components_union_as_each_does_alone() {
+        use proptest::prelude::*;
+        let part = (0..90, 0..90, 1..40, 1..40);
+        let cluster = proptest::collection::vec(part, 1..12);
+        let clusters = proptest::collection::vec(cluster, 1..200);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let shared = std::cell::Cell::new(0);
+        runner
+            .run(&clusters, |clusters| {
+                let clusters: Vec<Vec<Vec<TileRing>>> = (0..)
+                    .zip(clusters)
+                    .map(|(k, parts)| {
+                        let at = |(x, y, w, h)| {
+                            let x = x + k * 200;
+                            let ring = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+                            vec![closed(&ring)]
+                        };
+                        parts.into_iter().map(at).collect()
+                    })
+                    .collect();
+                let all = clusters.concat();
+                prop_assert!(clusters.iter().all(|c| c.len() < PAR_BOXES));
+                shared.set(shared.get() + usize::from(all.len() >= PAR_BOXES));
+                let alone: Vec<_> = clusters
+                    .into_iter()
+                    .flat_map(resolve_part_overlaps)
+                    .collect();
+                prop_assert_eq!(resolve_part_overlaps(all), alone);
+                Ok(())
+            })
+            .unwrap();
+        assert!(shared.get() > 0);
     }
 
     // ------------------------------------------------------------------------
