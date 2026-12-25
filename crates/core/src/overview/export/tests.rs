@@ -6329,7 +6329,7 @@ fn options_name_a_read_products_columns_either_way() {
 #[test]
 fn an_option_ignores_case_on_an_overview_as_on_its_source() {
     use super::super::{cells, ladder, tiles::TilesOptions};
-    use crate::{AccumulateOp, AccumulateSpec};
+    use crate::{AccumulateOp, AccumulateSpec, ConvertError, InvalidOption};
 
     type Set = fn(&mut TilesOptions, &str, &str);
     let options: [(&str, bool, Set); 15] = [
@@ -6397,6 +6397,13 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
     ];
     let one: &[&str] = &["level", "Extent", "rank", "kind"];
     let twins: &[&str] = &["LEVEL", "level", "extent", "Extent", "rank", "kind"];
+    // The columns an ambiguous name may mean, if that is why it was refused.
+    let ambiguous = |e: super::super::tiles::TilesError| match e {
+        super::super::tiles::TilesError::Convert(ConvertError::InvalidConfig(
+            InvalidOption::AmbiguousColumn { columns, .. },
+        )) => Some(columns),
+        _ => None,
+    };
     let mut differ = Vec::new();
     for columns in [one, twins] {
         let mut product = ReadProduct::of(columns);
@@ -6415,7 +6422,8 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
             set(&mut options, name, kind);
             let (input, to) = (product.path(input), product.path("tiles"));
             let input = super::super::tiles::TilesInput::Path(input);
-            let report = super::super::tiles::convert_to_pmtiles(&input, &to, &options).ok()?;
+            let report = super::super::tiles::convert_to_pmtiles(&input, &to, &options)
+                .map_err(ambiguous)?;
             let warnings = match report {
                 super::super::tiles::TilesOutcome::Converted(r) => r.convert.diagnostics,
                 _ => Vec::new(),
@@ -6426,7 +6434,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                 // Of the source's own columns, not of an option.
                 .filter(|w| !w.contains("collides"))
                 .collect();
-            Some((decoded_property_names(&to), warnings))
+            Ok((decoded_property_names(&to), warnings))
         };
         for (option, any_case, set) in options {
             // The last keeps one of the twins, where the option means neither.
@@ -6445,10 +6453,13 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                         "{option} {names:?} {keep:?}: {source:?}, {overview:?}"
                     ));
                 }
+                if (option, columns, keep) == ("sort key", twins, Some(one)) {
+                    assert_eq!(source, Err(Some(vec!["LEVEL".into(), "level".into()])));
+                }
                 if names.0 == "RANK" {
-                    assert_eq!(source.is_some(), any_case, "{option}");
-                    let warned = source
-                        .is_some_and(|(_, w)| w.iter().any(|w| w.contains("nothing to drop")));
+                    assert_eq!(source.is_ok(), any_case, "{option}");
+                    let warned =
+                        source.is_ok_and(|(_, w)| w.iter().any(|w| w.contains("nothing to drop")));
                     assert_eq!(warned, option.contains("exclude") && any_case, "{option}");
                 }
             }
