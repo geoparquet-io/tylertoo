@@ -194,10 +194,14 @@ impl OverviewFile {
         )
     }
 
-    /// Bytes a read of the finest level decodes.
-    pub(super) fn decoded_bytes(&self) -> Result<u64, ConvertError> {
+    /// Bytes a read of the finest level decodes, but for the row groups that
+    /// touch none of `boxes`.
+    pub(super) fn decoded_bytes(
+        &self,
+        boxes: (&[TileBounds], FilePlane),
+    ) -> Result<u64, ConvertError> {
         let finest = self.num_levels() - 1;
-        let groups = self.row_groups(finest, None);
+        let groups = self.row_groups(finest, Some(boxes));
         let price = self.price(finest, &groups, None)?;
         let groups = RowGroupSelection::from_parts(vec![groups]);
         let source = self.reader.source(self.levels[finest]);

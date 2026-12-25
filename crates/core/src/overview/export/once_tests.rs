@@ -445,6 +445,32 @@ fn shared_levels_weigh_no_more_than_the_read_they_spare() {
     }
 }
 
+/// A tile range's levels weigh against a read of its own row groups.
+#[test]
+fn a_read_of_fewer_tiles_decodes_less() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.parquet");
+    let row = |i| Some(square(-60.0 + 0.2 * f64::from(i), 10.0, 0.1).into());
+    write(&input, &(0..600).map(row).collect::<Vec<_>>());
+    let options = ConvertOptions {
+        max_row_group_size: 200,
+        ..zooms(0, 4)
+    };
+    let overviews = Overviews::new(&input, &options, 4096);
+    let file = OverviewFile::open(overviews.files[0].as_ref().unwrap()).unwrap();
+    let plane = file.plane(4, &ExportOptions::default()).unwrap();
+    let read = |boxes: &[TileCoord]| {
+        let boxes: Vec<_> = boxes.iter().map(|&t| tile_box(t)).collect();
+        file.decoded_bytes((&boxes, plane)).unwrap()
+    };
+    let (whole, part) = (
+        read(&[TileCoord::new(0, 0, 0)]),
+        read(&[TileCoord::new(1, 1, 2)]),
+    );
+    assert!(0 < part && part < whole, "{part} of {whole}");
+    assert_eq!(read(&[]), 0);
+}
+
 /// The coarse levels' store fits the store grant, which is all that is charged
 /// for it, but under `speed`, which spills nothing.
 #[test]

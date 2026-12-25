@@ -281,11 +281,7 @@ pub(super) fn fill_coarse_levels(
         }
         Ok(Some(held))
     };
-    // What any of the levels draws: a tile range leaves most of the file out.
-    let boxes: Vec<TileBounds> = (ctxs.iter().zip(plans))
-        .filter(|(_, plan)| !plan.partitions.is_empty())
-        .flat_map(|(ctx, plan)| read_boxes(ctx, &plan.partitions))
-        .collect();
+    let boxes = drawn_boxes(levels, timers);
     let mut group = CollectGroup::sized(band.profile, &band.budget);
     let ahead = group.max_rows.div_ceil(EXPORT_BATCH_SIZE);
     let mut rows_read = 0;
@@ -333,6 +329,15 @@ pub(super) fn fill_coarse_levels(
         store.spilled_bytes() >> 20,
     );
     Ok(store)
+}
+
+/// Where the rows that any of `levels` draws may lie: a tile range leaves most
+/// of the file out.
+pub(super) fn drawn_boxes(levels: &[ExportLevelCtx<'_>], timers: &ExportTimers) -> Vec<TileBounds> {
+    let drawing = levels.iter().filter(|l| !l.plan.partitions.is_empty());
+    drawing
+        .flat_map(|l| read_boxes(&l.level_ctx(timers), &l.plan.partitions))
+        .collect()
 }
 
 /// Where the rows that `wave` of a level draws may lie: what a read of the
