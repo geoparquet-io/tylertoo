@@ -21,7 +21,9 @@ the incidents behind this rule.
 | Options and their validation, before any I/O, for tiles/overview/export/pyramid, CLI and Python | `TilesOptions { convert, export }` and its `validate()` (`overview/tiles.rs`, delegating to `ConvertOptions::validate` and `ExportOptions::validate`) |
 | Warnings, drop counters, and report lines | the typed `Diagnostic` channel in `diagnostics.rs`; one `Display` each |
 | Geometry column, CRS, version, renames, property columns of an input | `ResolvedSchema` (`resolved_schema.rs`), computed once per input part |
-| Pass-1 scan, assign, carriers, writer options, report, memory budget | the shared pipeline stages (`Pass1Ctx` in `overview/stream.rs`, `MemoryBudget` in `overview/memory.rs`) both engines call |
+| Pass-1 scan, assign, carriers, writer options, report, memory budget | the shared pipeline stages (`Pass1Ctx` in `overview/stream.rs`, `MemoryBudget` in `overview/memory.rs`) |
+| World grid, projection onto it, and packed geometry | `world.rs` |
+| Overview file format: columns, footer, reading, writing, checks | `overview/levels.rs` |
 | Error class: CLI exit code and Python exception | `ErrorKind` and `Classify` in `error.rs`; frontends map the kind, never match variants or message text |
 | What is stable Rust API | the crate root of `tylertoo-core`; everything else lives under the `#[doc(hidden)]` `internal` module. `crates/core/tests/public_api_gate.rs` checks the baseline |
 | Parallel ordered Parquet read (convert's passes, export's band reads and scan) | `read_in_order` / `read_in_order_capped` in `overview/read.rs`; the capped form bounds a caller's read-ahead |
