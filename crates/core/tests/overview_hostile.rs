@@ -436,15 +436,17 @@ fn hostile_wkb_values_error_instead_of_aborting() {
     }
 }
 
-/// #632: a second WKB geometry column is passed through to the output, where
-/// the geoparquet encoder reads it with the `wkb` crate. A hostile value there
-/// must fail the conversion with an error naming the column
-/// and on both the parallel and the single-threaded encode paths.
+/// #632: a second WKB geometry column is copied, never read (#840), so a
+/// hostile value there neither ends the run nor changes, on the parallel and
+/// the single-threaded paths.
 #[test]
-fn hostile_wkb_in_a_second_geometry_column_errors() {
+fn hostile_wkb_in_a_second_geometry_column_is_copied() {
+    use arrow_array::cast::AsArray;
+
     let good = wkb_point(10.0, 10.0);
-    for (name, bad, expect) in hostile_wkb_values() {
+    for (name, bad, _) in hostile_wkb_values() {
         let tin = tempfile::NamedTempFile::new().unwrap();
+        let second = [&good[..], &bad, &good];
         write_wkb_columns(
             tin.path(),
             &[&good, &good, &good],
@@ -456,14 +458,24 @@ fn hostile_wkb_in_a_second_geometry_column_errors() {
                 .build()
                 .unwrap();
             let tout = tempfile::NamedTempFile::new().unwrap();
-            let result = pool.install(|| convert_to_overviews(tin.path(), tout.path(), &opts()));
-            let err = match result {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("{name}, threads={threads}: must fail"),
-            };
+            pool.install(|| convert_to_overviews(tin.path(), tout.path(), &opts()))
+                .unwrap_or_else(|e| panic!("{name}, threads={threads}: {e}"));
+            let out = open_parquet(std::fs::File::open(tout.path()).unwrap()).unwrap();
+            let mut copied = Vec::new();
+            for batch in out.build().unwrap() {
+                let batch = batch.unwrap();
+                let column = batch.column_by_name("centroid").expect("kept");
+                copied.extend(
+                    column
+                        .as_binary::<i32>()
+                        .iter()
+                        .map(|v| v.unwrap().to_vec()),
+                );
+            }
+            assert_eq!(copied.len(), 3, "{name}, threads={threads}");
             assert!(
-                err.contains(expect) && err.contains(r#"column "centroid""#),
-                "{name}, threads={threads}: {err}"
+                second.iter().all(|v| copied.iter().any(|c| c == v)),
+                "{name}, threads={threads}"
             );
         }
     }
