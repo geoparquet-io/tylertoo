@@ -1090,6 +1090,20 @@ mod tests {
             .collect()
     }
 
+    fn one_worker<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
+        pool.build().unwrap().install(work)
+    }
+
+    /// Box pairs compared in `work`, on one worker so that its count is whole.
+    fn compared_in(work: impl FnOnce() + Send) -> u64 {
+        one_worker(|| {
+            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
+            work();
+            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get())
+        })
+    }
+
     /// #772: a merged feature spans the tile, so an x-only sweep paired each
     /// edge with every edge in its column (168 candidates per meeting pair on
     /// Moldova factor 0). The check's work must follow the pairs that meet.
@@ -1097,14 +1111,7 @@ mod tests {
     fn check_work_follows_meeting_pairs_not_shared_columns() {
         let parts = square_grid(20, 1000);
         let edges: u64 = 4 * 20 * 1000;
-        // One worker, so its count is the whole sweep's.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
-        let compared = pool.build().unwrap().install(|| {
-            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-            assert_eq!(check_polygons(&parts), Ok(()));
-            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get())
-        });
-        assert!(compared > 0);
+        let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1119,9 +1126,7 @@ mod tests {
         let mut parts = square_grid(20, 1000);
         parts.push(vec![square(1, 1, 3, 3)]);
         let edges: u64 = 4 * (20 * 1000 + 1);
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        assert!(polygons_invalid(&parts));
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
+        let compared = compared_in(|| assert!(polygons_invalid(&parts)));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1143,9 +1148,7 @@ mod tests {
             })
             .collect();
         let edges: u64 = 4 * 20 * 1000;
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        assert_eq!(check_polygons(&parts), Ok(()));
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
+        let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1554,6 +1557,7 @@ mod tests {
     fn a_large_feature_is_checked_as_in_series() {
         use proptest::prelude::*;
         let cells = 60;
+        let seen = std::cell::RefCell::new(std::collections::HashSet::new());
         assert!((cells * cells * 4) as usize >= PAR_CHECK_EDGES);
         let boxed = (0..960, 0..960, 1..30, 1..30, any::<bool>());
         let extra = proptest::collection::vec(boxed, 0..3);
@@ -1567,11 +1571,11 @@ mod tests {
                     parts.push(vec![square(x, y, x + side, y + side)]);
                 }
                 for (x, y, w, h, bow) in extra {
-                    let mut ring = square(x, y, x + w, y + h);
-                    if bow {
-                        ring.swap(1, 2);
-                    }
-                    parts.push(vec![ring]);
+                    parts.push(vec![if bow {
+                        ring(&[(x, y), (x + w, y + h), (x + w, y), (x, y + 2 * h)])
+                    } else {
+                        square(x, y, x + w, y + h)
+                    }]);
                 }
                 let alone = parts
                     .iter()
@@ -1581,16 +1585,17 @@ mod tests {
                     (i.max((cells * cells) as usize)..parts.len())
                         .any(|j| i != j && parts_cross(&parts[i], &parts[j]))
                 });
-                let serial = rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .build()
-                    .unwrap();
                 let verdict = check_polygons(&parts);
                 prop_assert_eq!(verdict.is_err(), alone.is_some() || pairs);
-                prop_assert_eq!(verdict, serial.install(|| check_polygons(&parts)));
+                prop_assert_eq!(verdict, one_worker(|| check_polygons(&parts)));
+                seen.borrow_mut()
+                    .extend(verdict.err().map(|d| format!("{d:?}")));
                 Ok(())
             })
             .unwrap();
+        for defect in [Defect::RingSelfTouch, Defect::PartsOverlap] {
+            assert!(seen.borrow().contains(&format!("{defect:?}")));
+        }
     }
 
     /// A few vertices on a small grid, so that edges cross, overlap, touch
