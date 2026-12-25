@@ -185,7 +185,7 @@ impl LevelPlan {
 
     /// Resolve to the coarse→fine list of `(gsd_meters, zoom?)` level specs.
     ///
-    /// `gsd_base` is the GSD tile-band base (spec §5.2 / Q6); it scales the
+    /// `gsd_base` is the GSD tile-band base (spec §5.2); it scales the
     /// per-zoom GSDs of a [`ZoomRange`](LevelPlan::ZoomRange) plan and has no
     /// effect on an explicit [`Gsds`](LevelPlan::Gsds) plan (those GSDs are
     /// already in meters).
@@ -587,7 +587,7 @@ pub struct ConvertOptions {
     /// default to [`Representation::Geometry`]. A
     /// [`LevelPlan::ZoomRange`] plan only; bands must not overlap, a
     /// non-geometry band must end strictly before `max_zoom` (the canonical
-    /// level stays verbatim, spec §2.3), and every zoom coarser than a
+    /// level is not simplified, spec §2.3), and every zoom coarser than a
     /// `point` zoom must also be `point` (the cascade's point passes through
     /// coarser levels regardless). Within a `point` band, polygons bypass
     /// the visibility gate (a dot is always visible) and thin on the
@@ -601,7 +601,7 @@ pub struct ConvertOptions {
     #[serde(flatten)]
     #[cfg_attr(feature = "cli", command(flatten))]
     pub density: DensityBudgetConfig,
-    /// GSD tile-band base for zoom→GSD derivation (spec §5.2 / Q6; the cogp-rs
+    /// GSD tile-band base for zoom→GSD derivation (spec §5.2; the cogp-rs
     /// `base` knob). Default [`GSD_TILE_BASE`] (1024). Larger ⇒ smaller GSDs
     /// (finer detail / less thinning); smaller ⇒ larger GSDs (coarser / more
     /// thinning). No effect on an explicit [`LevelPlan::Gsds`] plan.
@@ -613,19 +613,22 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = format!("Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of {circumference} meters. No effect with `--gsd`", circumference = super::level::WEBMERC_CIRCUMFERENCE_M), long_help = None))]
     pub gsd_base: f64,
-    /// Maximum row-group size in rows for the output writer.
+    /// Maximum rows in a row group. In a kept overview, each row group holds
+    /// features that enter at one level.
     #[serde(rename = "row_group_size")]
     #[cfg_attr(feature = "cli", arg(long = "row-group-size", id = "row_group_size",
         default_value_t = ConvertOptions::default().max_row_group_size,
         help_heading = "Output layout"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group at each level. The cap increases if a level would exceed Parquet's row-group limit", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group. Each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit", long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "ROW_GROUP_SIZE"))]
     pub max_row_group_size: usize,
     /// How the per-level row-group cap is derived from `max_row_group_size`
     /// (#202). Default [`RowGroupSizePolicy::Constant`]; `ZoomScaled` doubles
-    /// the cap per zoom step below the finest level (fewer requests on coarse
-    /// bands that wide viewports read mostly whole anyway).
+    /// the cap for each zoom that a level is coarser than the finest, so that
+    /// a wide viewport takes fewer requests. It applies to a kept overview:
+    /// the temporary one of `tiles` mixes levels in a row group and uses the
+    /// base cap.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
         long,
@@ -633,7 +636,7 @@ pub struct ConvertOptions {
         value_parser = super::config::cli::spelled::<RowGroupSizePolicy>(&["constant", "zoom-scaled"]),
         help_heading = "Output layout"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "How the row-group cap varies by level: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "How the row-group cap varies with the level that a row group's features first appear at: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. It has no effect on the temporary overview of `tiles`", long_help = None))]
     pub row_group_size_policy: RowGroupSizePolicy,
     /// Keep full Parquet statistics on every column (including high-cardinality
     /// string/binary property columns and the WKB geometry column). Default
@@ -739,16 +742,18 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = format!("Reader threads for both passes, or `auto` to size each pass to the core count, up to {READ_WORKERS_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_workers: usize,
     /// Enable point clustering (plan Q4; opt-in per spec §12.1). When enabled, each level's point cell-winners absorb the
-    /// other point features in their cell: the output gains a `point_count`
-    /// INT64 NOT NULL column (1 at the canonical level) and the winner keeps
-    /// its own geometry and attributes (see [`super::cluster`]). Lines and
-    /// polygons are unaffected. Default `false`.
+    /// other point features in their cell, and the winner keeps its own
+    /// geometry and attributes (see [`super::cluster`]). The column
+    /// `levels_point_count` holds the points counted at each level, 1 at the
+    /// finest, which readers publish as `point_count`. Lines and polygons are
+    /// unaffected. Default `false`.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Clustering"))]
-    #[cfg_attr(feature = "cli", arg(help = "Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Reserves `level`, `input_row`, and `point_count`; input columns with these names are renamed by appending underscores until unique", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Merge each thinning cell's points into its surviving point, which gains a `point_count`. An input column with this name is renamed by appending underscores until unique", long_help = None))]
     pub cluster: bool,
     /// Numeric per-cluster attribute aggregation (Q6): for each spec, the
-    /// winner's value of the column becomes the aggregate over itself + the
-    /// absorbed features at that level. Requires [`cluster`](Self::cluster).
+    /// winner's value of the column at a level becomes the aggregate over itself
+    /// and the features it absorbed there. The source column stays as it is.
+    /// Requires [`cluster`](Self::cluster).
     /// Empty by default.
     #[serde(rename = "accumulate_attributes", with = "super::config::accumulation")]
     #[cfg_attr(feature = "cli", arg(long = "accumulate-attribute", id = "accumulate_attributes", value_name = "COL:OP", help_heading = "Clustering", value_parser = parse_accumulate))]
@@ -771,12 +776,13 @@ pub struct ConvertOptions {
     /// non-canonical level, touching same-class line segments
     /// are chained into single "stroke" LineStrings BEFORE the visibility
     /// gate and thinning run (see [`super::coalesce`]), so fragmented
-    /// networks read as connected arteries at coarse zooms. The output
-    /// gains a `coalesced_count` INT32 NOT NULL column (source segments
-    /// merged per row; 1 for unmerged rows and at the canonical level).
+    /// networks read as connected arteries at coarse zooms. The column
+    /// `levels_coalesced_count` holds the source segments merged at each level
+    /// (1 for unmerged rows and at the finest level), which readers publish as
+    /// `coalesced_count`.
     /// Points and polygons are unaffected.
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().coalesce_lines, action = clap::ArgAction::SetFalse, long = "no-coalesce-lines", help_heading = "Line coalescing"))]
-    #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing adds `coalesced_count`; an input column with this name is renamed by appending underscores until unique", long_help = None))]
     pub coalesce_lines: bool,
     /// Endpoint snap tolerance for coalescing, in GSD multiples (default
     /// [`DEFAULT_SNAP_GSD_FACTOR`] = 0.0): after exact-endpoint chaining,
@@ -1929,25 +1935,27 @@ impl Default for ConvertOptions {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct LevelReport {
-    /// Level index in the output file (0 = coarsest).
+    /// Position among the levels that draw something, 0 being the coarsest. In
+    /// the file, `level` and the children of `levels` name a level by its
+    /// position in the plan instead.
     pub level: usize,
     /// Ground sample distance in meters for this level.
     pub gsd: f64,
     /// Web Mercator zoom, if the level plan supplied one.
     pub zoom: Option<u8>,
-    /// Number of features (rows) written at this level.
+    /// Number of features that draw at this level.
     pub feature_count: usize,
     /// Total geometry vertex (coordinate) count across the level's features.
     pub vertex_count: usize,
-    /// Uncompressed size of the level's row groups (bytes).
+    /// Uncompressed size (bytes) of the level's own columns, its geometry and
+    /// per-level values, over all row groups. The columns all levels share are
+    /// not in it.
     pub uncompressed_bytes: i64,
-    /// Compressed on-disk size of the level's row groups (bytes).
+    /// Compressed size of the same columns (bytes).
     pub compressed_bytes: i64,
 }
 
-/// A planned level omitted from the output because it contained no rows
-/// (#211 auto-clamp; spec §7.3 requires empty levels to be omitted and the
-/// remaining levels renumbered).
+/// A planned level at which no feature draws (#211 auto-clamp; spec §7.3).
 ///
 /// The most common shape is a coarse prefix: e.g. country-scale buildings
 /// where every feature is culled by the visibility gates at world zooms, so
@@ -1956,7 +1964,7 @@ pub struct LevelReport {
 #[non_exhaustive]
 pub struct SkippedLevelReport {
     /// Index of the level in the *planned* (requested) level range
-    /// (0 = requested coarsest). NOT an index into the written file.
+    /// (0 = requested coarsest). NOT an index into [`ConvertReport::levels`].
     pub planned_level: usize,
     /// Planned ground sample distance in meters.
     pub gsd: f64,
@@ -2075,23 +2083,20 @@ pub struct ConvertReport {
     pub source_row_ranges: Vec<(u64, u64)>,
     /// Aggregated diagnostics for this conversion only.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// Per-level statistics, coarse→fine. `level` here is the index in the
-    /// WRITTEN file, which is shifted down from the planned range when empty
-    /// levels were skipped (see
-    /// [`skipped_empty_levels`](Self::skipped_empty_levels)).
+    /// Statistics of each level that draws something, coarse→fine.
     pub levels: Vec<LevelReport>,
-    /// Planned levels omitted because they contained no rows (#211
-    /// auto-clamp), ordered by planned level. Empty when every planned level
-    /// was written. The effective level range of the output is exactly
+    /// Planned levels at which no feature draws (#211 auto-clamp), ordered by
+    /// planned level. The effective level range of the output is exactly
     /// [`levels`](Self::levels).
     pub skipped_empty_levels: Vec<SkippedLevelReport>,
     /// Number of source features read from the input.
     pub input_features: usize,
-    /// Features drawn, summed over the levels. The file holds each row once.
+    /// Features that draw at each level, summed over the levels: a feature
+    /// that draws at five levels counts five times. The file holds it once.
     pub drawn_features: usize,
-    /// Total vertices written across all levels.
+    /// Total vertices of the level geometries, over all levels.
     pub total_vertices: usize,
-    /// Total compressed output size (bytes) across all levels.
+    /// Compressed size (bytes) of all the output's columns.
     pub total_compressed_bytes: i64,
     /// Total row groups in the input file.
     pub row_groups_total: usize,
@@ -2106,9 +2111,9 @@ pub struct ConvertReport {
     /// `context/ANTIMERIDIAN.md` (issue #188).
     pub antimeridian_suspect_features: usize,
     /// Features whose bounding box falls outside the coordinate range the
-    /// tiler can draw — beyond ±90° latitude or ±540° longitude for
-    /// EPSG:4326, and the same multiples of the Web Mercator world extent for
-    /// EPSG:3857. Longitude past ±180° but within one wrap is not counted:
+    /// tiler can draw: beyond ±90° latitude or ±540° longitude for EPSG:4326,
+    /// and beyond ±44,927,335.43 m in y (89.9° latitude) or three times
+    /// ±20,037,508.34 m in x for EPSG:3857. Longitude past ±180° but within one wrap is not counted:
     /// the export draws it at its wrapped position, as tippecanoe does
     /// (#342). The near-certain cause (when the values are large) is
     /// projected coordinates stored under CRS84 metadata; such features
@@ -2116,10 +2121,10 @@ pub struct ConvertReport {
     /// aggregate `log::warn!`); see
     /// [`unprojectable_features`](Self::unprojectable_features) for the
     /// companion loss and the shared failure gate (#429).
-    // TODO(docs): for EPSG:3857 the y limit is latitude 89.9, not a multiple.
     pub out_of_range_features: usize,
-    /// Features with valid lon/lat that nonetheless lie outside the Web
-    /// Mercator tiling domain (`|lat| > 85.05°`) — an Arctic or Antarctic
+    /// Features with valid coordinates that nonetheless lie outside the Web
+    /// Mercator tiling domain (`|lat| > 85.05°`, or `|y| > 20,037,508.34 m`
+    /// for EPSG:3857) — an Arctic or Antarctic
     /// extract is legal CRS84 and still tiles to nothing, because the tiler
     /// clamps latitude and the tile-local clipping then discards the
     /// geometry. Disjoint from
@@ -2626,8 +2631,8 @@ pub enum InvalidOption {
     /// A non-geometry representation band reaching the canonical level.
     #[error(
         "representation band {} must end before the plan's \
-         max zoom ({plan_max}): the canonical (finest) level reproduces \
-         source geometry verbatim (spec §2.3)",
+         max zoom ({plan_max}): the finest level draws the source \
+         geometry without simplification or collapse (spec §2.3)",
         band_spec(band)
     )]
     #[non_exhaustive]
@@ -4927,8 +4932,8 @@ fn wrapped_max_x(r: &CrsRange) -> f64 {
 
 /// Whether a feature bbox lies (even partly) outside the coordinate range the
 /// tiler can draw for its CRS (#429): beyond ±90° latitude or ±540° longitude
-/// for EPSG:4326, and the same multiples of the Web Mercator world extent for
-/// EPSG:3857.
+/// for EPSG:4326, and beyond 89.9° latitude or three times the world's half
+/// width for EPSG:3857 ([`crs_coordinate_range`]).
 ///
 /// Longitude gets one world width of slack on each side because the export
 /// wraps it (#342): an a5 dateline cell stored as `x: 178 … 181`, or a whole
@@ -7750,7 +7755,7 @@ pub(super) fn build_generalization(
             .then_some(options.assign.line_thinning),
         // Only record the base when it deviates from the default: a default run
         // then produces a byte-identical footer to before this knob existed
-        // (the levels[].gsd already imply the default base, §5.2 / Q6).
+        // (the levels[].gsd already imply the default base, §5.2).
         gsd_base: if options.gsd_base == GSD_TILE_BASE {
             None
         } else {

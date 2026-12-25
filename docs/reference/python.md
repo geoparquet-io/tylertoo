@@ -84,7 +84,9 @@ overview(
 ) -> OverviewReport
 ```
 
-Build a GeoParquet overview file: one generalized level per zoom.
+Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
+
+The file keeps the source columns unchanged. The finest zoom draws the source geometry, moved by at most half a grid cell on each axis (less than 5 mm).
 
 ### Parameters
 
@@ -133,7 +135,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Clustering
 
-* `cluster`: Merge each cell's points and add `point_count`.
+* `cluster`: Merge each cell's points and add a `point_count` for each zoom.
 * `accumulate_attributes`: Aggregation method for each column in a cluster.
 * `cluster_categories`: String column to count per cluster in `COL:value` columns, or `None` for off. Requires `cluster`. Keep up to 100 values by frequency, breaking ties by ascending value; count the rest, nulls, and literal `other` in `COL:other` when needed. Null count cells mean zero. A point outside any cluster counts 1 for its own value; each row's counts sum to `point_count`.
 
@@ -152,7 +154,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Output, filtering, and memory
 
-* `row_group_size`: Maximum rows per output row group.
+* `row_group_size`: Maximum rows per output row group. Each row group holds features that first appear at one level.
 * `row_group_size_policy`: `"constant"`, or `"zoom-scaled"` to double the row-group cap per zoom coarser than the finest.
 * `full_column_stats`: Keep Parquet statistics for every column.
 * `read_batch_size`: Rows per [read batch](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory).
@@ -696,7 +698,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`.
 * `string_properties`: See `export_pmtiles()`.
-* `keep_overview`: Keep the intermediate overview file at this path instead of removing it. Its directory must exist.
+* `keep_overview`: Keep the overview file at this path instead of removing it: each feature once, with its source geometry and its geometry at every zoom. Its directory must exist.
 * `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.
 * `gsd_base`: See `overview()`.
@@ -803,10 +805,12 @@ class OverviewReport(TypedDict):
     effective_max_row_group_size: int | None
 ```
 
+* `drawn_features`: Features that draw at each level, summed over the levels. The file holds each feature once.
+* `total_compressed_bytes`: Compressed size of all the output's columns.
 * `skipped_empty_levels`: Planned levels with nothing visible.
 * `row_groups_read`: Row groups selected by `bbox` and `filter`.
 * `antimeridian_suspect_features`: Features wider than 180° of longitude, usually a broken antimeridian crossing.
-* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted.
+* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted. For EPSG:3857, y is valid up to 89.9° latitude.
 * `unprojectable_features`: Features beyond ±85.05° latitude, which Web Mercator cannot tile.
 * `wrapped_features`: Features past ±180° longitude but within ±540°, drawn wrapped across the antimeridian. Expected for 0..360 data; otherwise the declared CRS may be wrong. Not a loss.
 * `crs_assumed_wgs84`: True when the input declared no CRS and lon/lat WGS84 was assumed. If the coordinates are not lon/lat degrees, the output is misplaced.
@@ -881,6 +885,12 @@ class LevelReport(TypedDict):
     uncompressed_bytes: int
     compressed_bytes: int
 ```
+
+* `level`: Position among the levels that draw something, from 0, the coarsest.
+* `feature_count`: Features that draw at this level.
+* `vertex_count`: Vertices of their geometries at this level.
+* `uncompressed_bytes`: Size of the level's own columns: its geometry and per-level values.
+* `compressed_bytes`: Compressed size of the same columns.
 
 ### `SkippedLevel`
 

@@ -1,4 +1,7 @@
-Build a GeoParquet overview file: one generalized level per zoom.
+Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
+
+The file keeps the source columns unchanged. The finest zoom draws the
+source geometry, moved by at most half a grid cell on each axis (less than 5 mm).
 
 Args:
     input: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly;
@@ -88,7 +91,7 @@ Args:
         (outside `square` representation bands), or removed by
         `polygon_thinning`, still become placeholder squares;
         `no_collapse=True` removes them outside `square` bands.
-    cluster: Merge each cell's points and add `point_count`.
+    cluster: Merge each cell's points and add a `point_count` for each zoom.
     accumulate_attributes: Aggregation method for each column in
         a cluster.
     cluster_categories: String column to count per cluster in `COL:value`
@@ -118,7 +121,8 @@ Args:
         `include_properties` overrides it.
     exclude_all_properties: Drop every property column, writing
         geometry only. `include_properties` overrides it.
-    row_group_size: Maximum rows per output row group.
+    row_group_size: Maximum rows per output row group. Each row group
+        holds features that first appear at one level.
     row_group_size_policy: `"constant"`, or `"zoom-scaled"` to
         double the row-group cap per zoom coarser than the finest.
     full_column_stats: Keep Parquet statistics for every column.

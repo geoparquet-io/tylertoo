@@ -18,6 +18,8 @@ The build selects input rows, chooses features for each level, simplifies
 geometry, and exports tiles. Selection changes which features can appear.
 Simplification changes their shapes. The export size valve can change both.
 
+An overview file stores each feature once, with its geometry at every zoom.
+`--mode` is gone: one file serves every use, so drop the option.
 See the [overview specification](../spec/overviews.md).
 
 ## Complete tiles or small tiles
@@ -298,8 +300,10 @@ reads the tiles' value, so it sorts that property as text: `10` before `9`.
 
 ## Output layout
 
-For reusable overviews, [`--row-group-size`](cli.md#option-row-group-size) sets the row-group cap.
-[`--row-group-size-policy`](cli.md#option-row-group-size-policy) can increase it toward coarse levels. Larger groups
+In a reusable overview, each row group holds features that first appear at one
+level. [`--row-group-size`](cli.md#option-row-group-size) caps its rows.
+[`--row-group-size-policy`](cli.md#option-row-group-size-policy) can increase the cap toward coarse levels. It
+has no effect on the temporary overview of `tiles`. Larger groups
 can reduce requests for broad queries but read more data for small viewports.
 [`--full-column-stats`](cli.md#option-full-column-stats) keeps statistics on large columns when clients need
 property filtering.

@@ -28,7 +28,7 @@ Exit status:
 | Command | Purpose |
 | --- | --- |
 | [`tiles`](#tylertoo-tiles) | Generate PMTiles vector tiles from GeoParquet (the default command) |
-| [`overview`](#tylertoo-overview) | Build a multi-resolution overview GeoParquet file |
+| [`overview`](#tylertoo-overview) | Build an overview GeoParquet file: each feature once, with its geometry at every zoom |
 | [`validate`](#tylertoo-validate) | Check a GeoParquet overview file against the overviews spec |
 | [`export-pmtiles`](#tylertoo-export-pmtiles) | Export a PMTiles archive from an overview GeoParquet file |
 | [`decode`](#tylertoo-decode) | Decode a PMTiles vector-tile archive back to GeoParquet |
@@ -94,7 +94,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists. |
 | <a id="option-layer-name"></a>`--layer-name <LAYER_NAME>` | `layer_name` | Layer name for the tiles. Defaults to the input's file stem. |
 | <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. |
-| <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the intermediate overview GeoParquet to PATH after export. Does not change the PMTiles output. |
+| <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output. |
 | <a id="option-temp-compression"></a>`--temp-compression <CODEC>` | `temp_compression` | Compression of the temporary intermediate overview: `lz4` uses less CPU, and `zstd` writes a smaller file, for a host short of temp disk or on a slow disk. No effect with --keep-overview, whose file is always ZSTD. Does not change the PMTiles output. Default: `lz4`. Possible values: `lz4`, `zstd`. |
 
 ### Generalization
@@ -116,7 +116,7 @@ Also accepts all [shared conversion options](#shared-conversion-options).
 
 ## `tylertoo overview`
 
-Build a multi-resolution overview GeoParquet file
+Build an overview GeoParquet file: each feature once, with its geometry at every zoom
 
 ```text
 tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
@@ -506,8 +506,8 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group at each level. The cap increases if a level would exceed Parquet's row-group limit. Default: `10000`. |
-| <a id="option-row-group-size-policy"></a>`--row-group-size-policy <ROW_GROUP_SIZE_POLICY>` | `row_group_size_policy` | How the row-group cap varies by level: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. Default: `constant`. Possible values: `constant`, `zoom-scaled`. |
+| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group. Each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit. Default: `10000`. |
+| <a id="option-row-group-size-policy"></a>`--row-group-size-policy <ROW_GROUP_SIZE_POLICY>` | `row_group_size_policy` | How the row-group cap varies with the level that a row group's features first appear at: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. It has no effect on the temporary overview of `tiles`. Default: `constant`. Possible values: `constant`, `zoom-scaled`. |
 | <a id="option-full-column-stats"></a>`--full-column-stats` | `full_column_stats` | Keep Parquet min/max stats on every column, even large string and geometry columns. Use it when remote clients filter on property columns. |
 
 ### Memory & performance
@@ -529,7 +529,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Reserves `level`, `input_row`, and `point_count`; input columns with these names are renamed by appending underscores until unique. |
+| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count`. An input column with this name is renamed by appending underscores until unique. |
 | `--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column over each cluster as `COL:OP`, where `OP` is `sum`, `max`, `min`, or `mean` (repeatable). Requires `--cluster`. |
 | `--cluster-categories <COL>` | `cluster_categories` | Count a string column's values per cluster in `COL:value` columns (up to 100 values plus `other`, requires `--cluster`). |
 
@@ -537,7 +537,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-no-coalesce-lines"></a>`--no-coalesce-lines` | `coalesce_lines=False` | Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique. |
+| <a id="option-no-coalesce-lines"></a>`--no-coalesce-lines` | `coalesce_lines=False` | Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing adds `coalesced_count`; an input column with this name is renamed by appending underscores until unique. |
 | <a id="option-coalesce-snap"></a>`--coalesce-snap <F>` | `coalesce_snap` | Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly. Default: `0`. |
 | <a id="option-coalesce-max-level-rows"></a>`--coalesce-max-level-rows <ROWS>` | `coalesce_max_level_rows` | Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check. |
 | <a id="option-coalesce-junction-angle"></a>`--coalesce-junction-angle <DEG>` | `coalesce_junction_angle` | Continue a line through a junction when the straightest pair turns by at most this many degrees. Set 0 to stop chains at every junction. Default: `60`. |

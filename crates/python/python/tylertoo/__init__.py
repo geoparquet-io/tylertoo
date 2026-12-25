@@ -84,7 +84,16 @@ LevelReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
         "compressed_bytes": "int",
     },
 )
-LevelReport.__doc__ = """Counts and sizes for one overview level."""
+LevelReport.__doc__ = """Counts and sizes for one overview level.
+
+Attributes:
+    level: Position among the levels that draw something, from 0, the
+        coarsest.
+    feature_count: Features that draw at this level.
+    vertex_count: Vertices of their geometries at this level.
+    uncompressed_bytes: Size of the level's own columns: its geometry
+        and per-level values.
+    compressed_bytes: Compressed size of the same columns."""
 
 
 SkippedLevel = TypedDict(  # noqa: UP013 - keys describe serialized report data
@@ -234,6 +243,9 @@ OverviewReport = TypedDict(  # noqa: UP013 - keys describe serialized report dat
 OverviewReport.__doc__ = """Overview output counts, sizes, and input diagnostics.
 
 Attributes:
+    drawn_features: Features that draw at each level, summed over the
+        levels. The file holds each feature once.
+    total_compressed_bytes: Compressed size of all the output's columns.
     skipped_empty_levels: Planned levels with nothing visible.
     row_groups_read: Row groups selected by `bbox` and `filter`.
     antimeridian_suspect_features: Features wider than 180° of
@@ -241,6 +253,7 @@ Attributes:
     out_of_range_features: Features dropped or clipped because
         their coordinates are outside the valid range. Longitude
         past ±180° but within ±540° wraps and is not counted.
+        For EPSG:3857, y is valid up to 89.9° latitude.
     unprojectable_features: Features beyond ±85.05° latitude, which
         Web Mercator cannot tile.
     wrapped_features: Features past ±180° longitude but within
