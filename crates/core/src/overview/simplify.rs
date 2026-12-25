@@ -49,8 +49,8 @@
 //!
 //! # Canonical level (identity path)
 //!
-//! The canonical (finest) level reproduces the source geometry
-//! value-for-value (spec §2.3, Q1). Passing `gsd_meters == 0.0` (or any
+//! The canonical (finest) level draws the source geometry: only the grid
+//! moves its coordinates (spec §2.3). Passing `gsd_meters == 0.0` (or any
 //! `factor * gsd_meters <= 0`) yields a **bit-identical** clone via
 //! [`simplify_for_level`] with no simplification, gating, or dropping — an
 //! explicit, tested identity path rather than an emergent one.
@@ -93,7 +93,7 @@ const MIN_LINESTRING_POINTS: usize = 2;
 /// Collapse modes:
 /// - [`Auto`](CollapseMode::Auto) (default): acts as [`Square`](CollapseMode::Square).
 /// - [`Drop`](CollapseMode::Drop): the feature is omitted.
-/// - [`Point`](CollapseMode::Point) (`--collapse`, spec Q4 opt-in): replaced
+/// - [`Point`](CollapseMode::Point) (`--collapse`, spec §7.5): replaced
 ///   by a representative [`Point`]. Changes the geometry type.
 /// - [`Square`](CollapseMode::Square) (`--collapse-square`): replaced by a
 ///   ~1×tolerance placeholder **square** anchored at the representative
@@ -105,7 +105,7 @@ const MIN_LINESTRING_POINTS: usize = 2;
 pub enum CollapseMode {
     /// Omit the collapsed feature (the default before #745).
     Drop,
-    /// Replace with a representative point (centroid; spec Q4 opt-in).
+    /// Replace with a representative point (centroid; spec §7.5).
     Point,
     /// Replace with an area-dithered ~1×tolerance placeholder square
     /// (tippecanoe tiny-polygon reduction, #279).
@@ -391,7 +391,7 @@ pub(super) fn simplify_for_level_checked(
         tol
     };
 
-    // Canonical / identity path (spec §2.3, Q1): a zero tolerance means "this
+    // Canonical / identity path (spec §2.3): a zero tolerance means "this
     // is the canonical level" — return the geometry bit-identical, with no
     // simplification, gating, or dropping.
     if tol <= 0.0 {
@@ -2107,7 +2107,7 @@ pub(super) fn carrier_square(
 }
 
 /// Resolve a collapsed polygon per the [`CollapseMode`] (#279): drop by
-/// default, a representative [`Point`] at the polygon centroid (spec Q4,
+/// default, a representative [`Point`] at the polygon centroid (spec §7.5,
 /// `--collapse`), or an area-dithered placeholder square
 /// (`--collapse-square`, [`squarify_polygon`] with the placeholder `side`).
 fn collapse_polygon(poly: &Polygon<f64>, mode: CollapseMode, side: f64) -> Simplified {

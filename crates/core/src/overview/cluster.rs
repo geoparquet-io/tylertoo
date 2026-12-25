@@ -280,7 +280,7 @@ pub struct ClusterSums<'a> {
 /// [`AssignFeature::index`]. Only non-singleton clusters are stored (memory is
 /// `O(actual clusters)`), and the canonical (finest) level's table is always
 /// empty: every cluster there is a singleton and rows pass through verbatim
-/// (spec §2.3 value-identity).
+/// (spec §2.3).
 ///
 /// The [`AssignFeature::index`] of every POINT feature must be unique. The
 /// writer applies an entry to every row that carries its index, so a shared

@@ -97,6 +97,10 @@ A writer MAY leave features out of the file. tylertoo leaves out features
 with a null geometry, features that `--bbox`, `--filter`, or `--mask`
 exclude, and features that no level can draw.
 
+A writer MAY also leave out source columns. tylertoo does so with
+`--include-property` and `--exclude-property`. The footer does not record
+which columns are missing.
+
 ### 2.2 Entry level (normative)
 
 The `level` column holds a row's entry level. A row MUST NOT hold a
@@ -117,12 +121,15 @@ cell (§4.6), so the finest level is not bit-identical to the source geometry.
 
 ### 2.4 Source fidelity (normative)
 
-The source columns of every row MUST be value-identical to the source row.
+The source columns that the file holds MUST be value-identical to the source
+row, in the coordinate reference system (CRS) that the file declares.
 "Value-identical" means identical attribute values, and geometry whose
 coordinates are bit-for-bit equal after decoding: no simplification,
 reprojection, or rounding. Physical encoding (compression, dictionary, page
-layout) MAY differ. Two source columns can differ:
+layout) MAY differ. These source columns can differ:
 
+- The geometry of an input file whose CRS is not the one the output declares.
+  tylertoo writes EPSG:4326, unless every input file is in EPSG:3857.
 - A column whose name this format reserves is renamed (§4.1).
 - The covering of the source geometry is computed again (§4.4).
 
@@ -223,10 +230,12 @@ file as not conforming, and a consumer that recognizes it MUST NOT treat the
 file as the whole dataset (§5.3). Producers SHOULD treat partial files as
 intermediates, not as published artifacts.
 
-The `source_subset` member marks the file of one data shard. The file is a
-complete pyramid of a part of the input. The points of a cluster can lie in
-another shard, so the sum rule of §12.1 holds for the shards together and
-not for one file.
+The `source_subset` member marks the file of one data shard. The file holds
+the features near the shard's tiles, and only the levels at or finer than the
+zoom where the build is divided. Neighboring shards overlap: a row can be in
+several files, and the points of its cluster can be in another one. The sum
+rule of §12.1 therefore applies neither to one shard file nor to a sum over
+the shard files.
 
 ```
 Provenance := {
@@ -411,7 +420,8 @@ version.
 
 ### 4.1 Added columns (normative)
 
-A file contains the source columns in source order, then these columns:
+A file contains its source columns (§2.1) in source order, then these
+columns:
 
 | Column | Type | Value |
 |---|---|---|
@@ -624,8 +634,9 @@ needed, because each feature has one row:
 3. To restore the source names, apply `generalization.renamed_columns` (§3.5).
 4. To restore the source order, sort by `input_row`.
 
-A partial file (`generalization.zoom_ceiling`, §3.5) does not hold the whole
-dataset.
+A partial file or a shard file (`generalization.zoom_ceiling` and
+`source_subset`, §3.5) does not hold the whole dataset. Rows and columns that
+the writer left out (§2.1) cannot be recovered from any file.
 
 Example DuckDB SQL, for a file whose only per-level attribute is
 `coalesced_count`:
@@ -898,8 +909,8 @@ that level's grid, instead of them simply vanishing:
 - **Sum invariant (normative).** Consequently, at every level, the
   sum of the point counts over the point rows that draw at the level MUST equal
   the total source point-feature count exactly, including when a density
-  budget or any other post-thinning drop mechanism is active. In the files of a
-  sharded build (`source_subset`, §3.5), the sum holds over all shards.
+  budget or any other post-thinning drop mechanism is active. The rule does not
+  apply to the file of a data shard (`source_subset`, §3.5).
 - Absorption is **per level**: a feature absorbed at level `k` can draw
   itself, with its own, smaller cluster, at level `k+1`.
 - The winner keeps its **own geometry** and its own values for every

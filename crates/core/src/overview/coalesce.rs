@@ -36,7 +36,7 @@
 //!    merged chains (gate on the chain's bbox diagonal; one chain per
 //!    `line_thinning × GSD` grid cell, best `Priority` wins).
 //!
-//! The canonical level is NEVER coalesced (spec §2.3 value fidelity).
+//! The canonical level is NEVER coalesced (spec §2.3).
 //! Coalescing is ON by default in the conversion options (maintainer
 //! render review 2026-07-03: defaults should look right), with an opt-out.
 //!
