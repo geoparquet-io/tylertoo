@@ -407,6 +407,10 @@ EntryZoom := {
 DensityDrop := {
   "drop_rate":            number,  // each coarser level keeps 1/rate
   "gamma":                number,  // spatial-fairness exponent (>= 1)
+  "tile_target":          integer, // OPTIONAL: about how many points the
+                                   // level's busiest tile keeps (looser when
+                                   // gamma > 1); absent when drop_rate
+                                   // decided alone
   "supercell_gsd_factor": number,  // fairness neighborhood, × GSD
   "drop_lines":           boolean, // OPTIONAL: the budget also dropped
                                    // lines; absent when it did not

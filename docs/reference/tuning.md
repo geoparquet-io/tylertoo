@@ -56,8 +56,10 @@ it does not necessarily add more visible area.
 The density budget selects points after thinning. [`--drop-lines`](cli.md#option-drop-lines) and
 [`--drop-polygons`](cli.md#option-drop-polygons) extend it to those geometry types. Dropping polygons can
 open holes in a coverage. [`--no-density-drop`](cli.md#option-no-density-drop) disables the budget.
-If points crowd the middle zooms, increase [`--drop-rate`](cli.md#option-drop-rate). If sparse areas
-lose too many points, increase [`--drop-gamma`](cli.md#option-drop-gamma) to protect them.
+If points crowd the middle zooms, increase [`--drop-rate`](cli.md#option-drop-rate). The budget stops
+once the busiest tile of a zoom is down to [`--drop-tile-target`](cli.md#option-drop-tile-target), so
+lower that too if the map stays crowded, or raise it for fuller tiles. If sparse areas lose too many
+points, increase [`--drop-gamma`](cli.md#option-drop-gamma) to protect them.
 
 ### Ranking and entry zooms
 

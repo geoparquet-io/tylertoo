@@ -2672,11 +2672,13 @@ pub tylertoo_core::DensityBudgetConfig::drop_rate: f64
 pub tylertoo_core::DensityBudgetConfig::enabled: bool
 pub tylertoo_core::DensityBudgetConfig::gamma: f64
 pub tylertoo_core::DensityBudgetConfig::kinds: tylertoo_core::BudgetKinds
+pub tylertoo_core::DensityBudgetConfig::tile_target: usize
 impl tylertoo_core::DensityBudgetConfig
 pub fn tylertoo_core::DensityBudgetConfig::with_drop_rate(self, f64) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_enabled(self, bool) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_gamma(self, f64) -> Self
 pub fn tylertoo_core::DensityBudgetConfig::with_kinds(self, tylertoo_core::BudgetKinds) -> Self
+pub fn tylertoo_core::DensityBudgetConfig::with_tile_target(self, usize) -> Self
 impl core::clone::Clone for tylertoo_core::DensityBudgetConfig
 pub fn tylertoo_core::DensityBudgetConfig::clone(&self) -> tylertoo_core::DensityBudgetConfig
 impl core::default::Default for tylertoo_core::DensityBudgetConfig

@@ -21,6 +21,7 @@ The max zoom exceptions are:
 | Points | [`--point-thinning`](cli.md#option-point-thinning) | 4 | 2 | More points when zoomed out |
 | Points | [`--drop-rate`](cli.md#option-drop-rate) | 2.5 | 1.75 | More points when zoomed out |
 | Points | [`--drop-gamma`](cli.md#option-drop-gamma) | 1.5 | 1 | Thin every area equally; dense places stay dense |
+| Points | [`--drop-tile-target`](cli.md#option-drop-tile-target) | none | 4,000 | Small layers still fill coarse tiles (#947) |
 | Lines | [`--coalesce-junction-angle`](cli.md#option-coalesce-junction-angle) | 0 | 60 | Continue lines through junctions |
 | Lines | [`--coalesce-snap`](cli.md#option-coalesce-snap) | 1 | 0 | Join only ends that match exactly |
 | Lines | [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) | 2,000,000 | 10,000,000 if memory allows | Join lines on large inputs too |
@@ -74,6 +75,10 @@ memory on 2026-12-24.
 | Vancouver parcels (99,662 polygons) | 11 → 14 MB | 0.6 → 0.7 s | 14 → 15 |
 | Rwanda fields (4.1 million polygons) | 373 → 378 MB | 14.2 → 17.3 s | 14 |
 | World districts (56,276 polygons) | 5,647 → 806 MB | 736 → 44 s | 14 → 11 |
+
+The two point rows predate [`--drop-tile-target`](cli.md#option-drop-tile-target).
+With it, coarse zooms keep more points: airports take 80 MB and earthquakes
+167 MB, and each build takes about 0.4 seconds longer.
 
 Part of the size reduction comes from the shallower deepest zoom.
 Builds take about 1.6 times as long on dense contours, about 20% longer on

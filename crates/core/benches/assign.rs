@@ -20,6 +20,7 @@ use tylertoo_core::internal::overview::assign::{
     apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
     DensityBudgetConfig, FeatureKind, FeatureTable,
 };
+use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).
 fn table(feats: &[AssignFeature]) -> FeatureTable {
@@ -108,7 +109,15 @@ fn bench_assign(c: &mut Criterion) {
                     grid_budget,
                     &[],
                 );
-                let out = apply_density_budget(&cw, feats, &gsds, &config, &density, Crs::Epsg3857);
+                let out = apply_density_budget(
+                    &cw,
+                    feats,
+                    &gsds,
+                    &config,
+                    &density,
+                    Crs::Epsg3857,
+                    GSD_TILE_BASE,
+                );
                 black_box(out.assignments.len())
             });
         });

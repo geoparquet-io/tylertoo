@@ -495,7 +495,7 @@ fn coalesce_chains<'g>(
             let mut chosen = super::assign::select_budget_survivors(
                 &cands,
                 &[],
-                max_chains,
+                (max_chains, 0.0),
                 &feats,
                 config.sort_direction,
                 gsd_m,

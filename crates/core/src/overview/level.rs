@@ -456,6 +456,10 @@ pub struct DensityProvenance {
     /// Spatial-fairness strength: `1.0` = proportional cut; larger = sublinear
     /// (dense neighborhoods kept to the `1/gamma` power of their population).
     pub gamma: f64,
+    /// Points the busiest tile of a level kept before the budget thinned it
+    /// further (#947); absent when the drop rate decided alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_target: Option<usize>,
     /// Super-cell edge length used for fairness, as a multiple of the level GSD.
     pub supercell_gsd_factor: f64,
     /// Whether the budget also dropped lines (`--drop-lines`, #803).
@@ -1455,6 +1459,7 @@ mod tests {
                 drop_lines: false,
                 drop_polygons: false,
                 gamma: 1.5,
+                tile_target: Some(4000),
                 supercell_gsd_factor: 128.0,
             }),
             clustering: None,

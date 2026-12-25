@@ -169,6 +169,9 @@ fn run_overview_with(
         // default until #882; at 2.5 the tail no longer outgrows the budget.
         "--drop-rate",
         "1.65",
+        // And before the tile target (#947).
+        "--drop-tile-target",
+        "0",
     ])
     .env("RAYON_NUM_THREADS", threads)
     .env("RUST_LOG", "info,tylertoo_core::overview::pipeline=debug")

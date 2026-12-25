@@ -208,6 +208,7 @@ use tylertoo_core::internal::overview::assign::{
     apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
     DensityBudgetConfig, FeatureKind, FeatureTable,
 };
+use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
 
 /// Web-Mercator GSD (meters per pixel at a 256-px tile) for a zoom level.
 fn gsd(z: u32) -> f64 {
@@ -399,8 +400,15 @@ fn main() {
 
                 let budget_base = arm();
                 let tb = Instant::now();
-                let out =
-                    apply_density_budget(&cw, &features, &gsds, &config, &density, Crs::Epsg3857);
+                let out = apply_density_budget(
+                    &cw,
+                    &features,
+                    &gsds,
+                    &config,
+                    &density,
+                    Crs::Epsg3857,
+                    GSD_TILE_BASE,
+                );
                 let budget_s = tb.elapsed().as_secs_f64();
                 let budget_mem = added_since(budget_base);
 

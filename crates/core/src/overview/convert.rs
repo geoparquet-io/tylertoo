@@ -1767,9 +1767,10 @@ mod generalization_override_tests {
             (
                 o.assign.point_thinning,
                 o.density.drop_rate,
-                o.density.gamma
+                o.density.gamma,
+                o.density.tile_target
             ),
-            (2.0, 1.75, 1.0)
+            (2.0, 1.75, 1.0, 4000)
         );
         assert!(!o.density.kinds.lines && !o.density.kinds.polygons);
         assert_eq!(
@@ -1926,6 +1927,7 @@ impl ConvertOptions {
         o.assign.line_visibility = 2.0;
         o.density.drop_rate = 2.5;
         o.density.gamma = 1.5;
+        o.density.tile_target = 0;
         o.simplify.factor = Some(1.0);
         o.coalesce_snap = 1.0;
         o.coalesce_junction_angle = 0.0;
@@ -8108,6 +8110,8 @@ pub(super) fn build_generalization(
                 drop_lines: options.density.kinds.lines,
                 drop_polygons: options.density.kinds.polygons,
                 gamma: options.density.gamma,
+                // Recorded only when it applied.
+                tile_target: options.density.active_tile_target(),
                 supercell_gsd_factor: SUPERCELL_GSD_FACTOR,
             })
         } else {
@@ -13446,6 +13450,7 @@ mod tests {
         let d = density_provenance_of(tout.path()).expect("default run records density_drop");
         assert_eq!(d.drop_rate, DensityBudgetConfig::default().drop_rate);
         assert_eq!(d.gamma, DensityBudgetConfig::default().gamma);
+        assert_eq!(d.tile_target, Some(4000));
         assert_eq!(d.supercell_gsd_factor, SUPERCELL_GSD_FACTOR);
     }
 
@@ -13490,6 +13495,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 8,
             },
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         let on = convert_to_overviews(tin.path(), tout_on.path(), &base).unwrap();
@@ -14247,6 +14253,7 @@ mod tests {
                 max_zoom: 8,
             },
             read_batch_size: 7,
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         assert_streaming_equivalent(tin.path(), &base);
@@ -14623,6 +14630,8 @@ mod tests {
                             ..Default::default()
                         };
                         opts.density.enabled = density;
+                        // Or 300 points never reach the budget (#947).
+                        opts.density.tile_target = 0;
                         opts.assign.point_thinning = thinning;
                         let label =
                             format!("streaming={streaming} density={density} thinning={thinning}");

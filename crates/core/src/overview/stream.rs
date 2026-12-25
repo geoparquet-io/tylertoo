@@ -61,7 +61,9 @@ use super::convert::{
     KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
 };
 use super::junction::{JunctionNodes, Occurrence};
-use super::level::{ClusterCategories, Crs, EntryZoomProvenance, Mode, RankingProvenance};
+use super::level::{
+    ClusterCategories, Crs, EntryZoomProvenance, Mode, RankingProvenance, GSD_TILE_BASE,
+};
 use super::memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis};
 use super::pipe::{for_each_window_on_pool, scoped_pipe, split_in_flight, WindowStats};
 use super::pipeline;
@@ -2638,6 +2640,11 @@ fn resolve_winner_tables(
             &options.assign,
             &options.density,
             crs,
+            // A `--gsd` plan's levels export at the zooms of the default base.
+            match options.levels {
+                super::convert::LevelPlan::ZoomRange { .. } => options.gsd_base,
+                super::convert::LevelPlan::Gsds(_) => GSD_TILE_BASE,
+            },
         );
     }
     log::debug!(
@@ -12250,6 +12257,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             options.assign.polygon_thinning = thinning;
+            options.density.tile_target = 0;
             options.assign.point_thinning = 0.0;
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
@@ -12269,6 +12277,7 @@ pub(super) mod tests {
                 &options.assign,
                 &options.density,
                 Crs::Epsg3857,
+                GSD_TILE_BASE,
             );
             assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
             assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);
