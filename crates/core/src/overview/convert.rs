@@ -8271,7 +8271,7 @@ mod tests {
     /// in-place scan must give, bit for bit, what the old path gave: convert
     /// with `try_to_geometry`, then `scan_feature`.
     mod scan_feature_traits_props {
-        use super::super::{scan_feature, scan_feature_traits, FeatureKind};
+        use super::super::{count_vertices, scan_feature, scan_feature_traits, FeatureKind};
         use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
         use geo::{Geometry, GeometryCollection, LineString, Polygon};
         use geo_traits::to_geo::ToGeoGeometry;
@@ -8296,11 +8296,13 @@ mod tests {
                 WkbType::default(),
             ));
             let item = array.value(0).expect("test WKB parses");
-            let old = item.try_to_geometry().and_then(|g| scan_feature(&g));
-            (
-                bits(old),
-                bits(scan_feature_traits(&item).map(|(k, b, _)| (k, b))),
-            )
+            let converted = item.try_to_geometry();
+            let new = scan_feature_traits(&item);
+            if let (Some(g), Some((.., vertices))) = (&converted, new) {
+                assert_eq!(vertices, count_vertices(g) as u64);
+            }
+            let old = converted.and_then(|g| scan_feature(&g));
+            (bits(old), bits(new.map(|(k, b, _)| (k, b))))
         }
 
         /// geozero, not `crate::wkb`: the strategies generate polygons with an
