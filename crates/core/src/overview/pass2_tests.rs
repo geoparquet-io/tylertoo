@@ -653,15 +653,37 @@ fn the_product_declares_the_other_geometries() {
         let props = tylertoo_io::test_support::WriterProperties::builder()
             .set_key_value_metadata(Some(keys))
             .build();
-        let to = std::fs::File::create(path("in")).unwrap();
-        let mut writer =
-            tylertoo_io::test_support::ArrowWriter::try_new(to, schema.clone(), Some(props))
-                .unwrap();
-        for b in &batches {
-            let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec()).unwrap();
-            writer.write(&b).unwrap();
-        }
-        writer.close().unwrap();
+        let write = |centres: Option<ArrayRef>| {
+            let to = std::fs::File::create(path("in")).unwrap();
+            let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(
+                to,
+                schema.clone(),
+                Some(props.clone()),
+            )
+            .unwrap();
+            for b in &batches {
+                let mut columns = b.columns().to_vec();
+                if let Some(centres) = &centres {
+                    columns[schema.index_of("centre").unwrap()] = centres.clone();
+                }
+                let b = RecordBatch::try_new(schema.clone(), columns).unwrap();
+                writer.write(&b).unwrap();
+            }
+            writer.close().unwrap();
+        };
+        // One value cut short, in input row 31.
+        let cut = (0..40)
+            .map(|i| centre(i).map(|wkb| wkb[..if i == 31 { 9 } else { wkb.len() }].to_vec()));
+        write(Some(Arc::new(cut.collect::<BinaryArray>())));
+        let error =
+            convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains(r#"invalid geometry in column "centre" (input row 31)"#),
+            "{error}"
+        );
+        write(None);
 
         convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
             .unwrap();
