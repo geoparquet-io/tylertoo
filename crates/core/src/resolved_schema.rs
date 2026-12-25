@@ -4,6 +4,7 @@
 use crate::covering::{CoveringSpec, RowGroupBounds};
 use crate::diagnostics::{CoveringWarning, CrsWarning, Diagnostic, Diagnostics};
 use crate::overview::level::Crs;
+use crate::overview::levels::renamed_columns;
 use crate::quality::{is_wgs84_projjson, CrsInfo};
 use crate::{GeoParquetReadError, Result};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -160,7 +161,7 @@ impl ResolvedSchema {
                 crs,
                 version,
                 properties,
-                renames: schema_renames(schema),
+                renames: renamed_columns(schema),
                 covering,
                 geo_json,
             },
@@ -677,7 +678,7 @@ fn property_indices(
                 && (!schema
                     .metadata()
                     .contains_key(crate::overview::level::OVERVIEWS_KEY)
-                    || !crate::overview::writer::is_unpublished_column(f))
+                    || !crate::overview::levels::is_unpublished_column(f))
                 && !crate::overview::writer::is_covering_column(
                     f,
                     geometry,
@@ -724,20 +725,10 @@ fn resolve_crs(
     }
 }
 
-fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
-    schema
-        .metadata()
-        .get(crate::overview::level::OVERVIEWS_KEY)
-        // The one field every version of the object keeps in the same place.
-        .and_then(|j| serde_json::from_str::<Value>(j).ok())
-        .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
-        .unwrap_or_default()
-}
-
 /// The columns of the overview `schema` an earlier convert renamed, with the
 /// name each publishes under: its first, where no other column has that.
 pub(crate) fn first_names(schema: &Schema) -> HashMap<String, String> {
-    publication_names(schema, &schema_renames(schema), &HashSet::new())
+    publication_names(schema, &renamed_columns(schema), &HashSet::new())
 }
 
 /// The name the overview `schema` has for the column that is `name` in its
@@ -746,7 +737,7 @@ pub(crate) fn exact_file_name(schema: &Schema, name: &str) -> Option<String> {
     if has_data_column(schema, |n| n == name) {
         return None;
     }
-    (schema_renames(schema).into_iter())
+    (renamed_columns(schema).into_iter())
         .find(|(file, source)| source == name && schema.index_of(file).is_ok())
         .map(|(file, _)| file)
 }
@@ -757,7 +748,7 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
         if has_data_column(schema, |n| n.eq_ignore_ascii_case(name)) {
             return None;
         }
-        let mut found = (schema_renames(schema).into_iter()).filter(|(file, source)| {
+        let mut found = (renamed_columns(schema).into_iter()).filter(|(file, source)| {
             source.eq_ignore_ascii_case(name) && schema.index_of(file).is_ok()
         });
         let (file, _) = found.next()?;
@@ -768,7 +759,7 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
 /// The name the column `file` of the overview `schema` has in its data, for a
 /// message.
 pub(crate) fn data_name(schema: &Schema, file: &str) -> String {
-    let source = schema_renames(schema).remove(file);
+    let source = renamed_columns(schema).remove(file);
     source.unwrap_or_else(|| file.to_owned())
 }
 
@@ -776,7 +767,7 @@ pub(crate) fn data_name(schema: &Schema, file: &str) -> String {
 /// `schema`, if none has that name and more than one differs from it only in
 /// case.
 pub(crate) fn ambiguous_columns(schema: &Schema, name: &str) -> Option<Vec<String>> {
-    let renames = schema_renames(schema);
+    let renames = renamed_columns(schema);
     let mut found = Vec::new();
     for field in schema.fields() {
         let source = renames.get(field.name()).unwrap_or(field.name());
@@ -1203,7 +1194,7 @@ pub(crate) fn publication_names(
         .fields()
         .iter()
         .filter(|f| {
-            !crate::overview::writer::is_unpublished_column(f) && !suppressed.contains(f.name())
+            !crate::overview::levels::is_unpublished_column(f) && !suppressed.contains(f.name())
         })
         .map(|f| f.name().to_ascii_lowercase())
         .collect();

@@ -819,8 +819,10 @@ pub(super) fn emitted_max_zoom(
             });
         }
     }
-    Ok(match options.zoom_ceiling {
-        Some(c) => finest_level_zoom.min(c),
-        None => finest_level_zoom,
-    })
+    Ok(under_ceiling(options, finest_level_zoom))
+}
+
+/// `zoom`, capped by the export's own ceiling.
+pub(super) fn under_ceiling(options: &ExportOptions, zoom: u8) -> u8 {
+    options.zoom_ceiling.map_or(zoom, |c| zoom.min(c))
 }

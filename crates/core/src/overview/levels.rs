@@ -25,15 +25,29 @@ pub(super) mod writer;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use arrow_schema::{DataType, Field, Fields, Schema};
 use serde::{Deserialize, Serialize};
 use tylertoo_io::{ParquetMetaData, Statistics};
 
 use super::level::{Generalization, OVERVIEWS_KEY};
-use super::writer::{INPUT_ROW_COLUMN, LEVEL_COLUMN};
 use crate::world::Grid;
+
+/// Name of the mandatory level column (§4.1).
+pub(crate) const LEVEL_COLUMN: &str = "level";
+
+/// The overview's optional `input_row` column (#768): each row's position
+/// in the convert's input, counted over every part and row group in file
+/// order (pruned ones too), so a shard numbers a row as the whole build
+/// does. Export ranks points by it (`export::point_rank`); it is never
+/// published as a property.
+pub(crate) const INPUT_ROW_COLUMN: &str = "input_row";
+
+/// Field metadata key the convert puts on its own `input_row` column.
+/// Without it, a column of that name is a user property: published, and
+/// never taken for a rank.
+pub(super) const INPUT_ROW_MARKER: &str = "tylertoo:input_row";
 
 /// The struct column holding a geometry per level.
 pub(super) const LEVELS_COLUMN: &str = "levels";
@@ -54,6 +68,33 @@ const MIN_MINOR: u64 = 3;
 /// the file.
 pub(crate) fn is_own_column(field: &Field) -> bool {
     field.metadata().contains_key(OWN_COLUMN_KEY)
+}
+
+/// Whether `field` is the convert's own `input_row` column
+/// ([`INPUT_ROW_MARKER`]).
+pub(crate) fn is_input_row_column(field: &Field) -> bool {
+    field.name() == INPUT_ROW_COLUMN && field.metadata().contains_key(INPUT_ROW_MARKER)
+}
+
+/// Whether `field` is one of the columns an overview reserves for itself and
+/// never publishes: `level` (case-insensitively, as the collision renames
+/// match it) or the convert's `input_row` ([`is_input_row_column`]).
+pub(crate) fn is_unpublished_column(field: &Field) -> bool {
+    field.name().eq_ignore_ascii_case(LEVEL_COLUMN)
+        || is_input_row_column(field)
+        || is_own_column(field)
+}
+
+/// The columns of the overview `schema` that convert renamed, and their names
+/// in the data. Empty for a file that is no overview.
+pub(crate) fn renamed_columns(schema: &Schema) -> BTreeMap<String, String> {
+    schema
+        .metadata()
+        .get(OVERVIEWS_KEY)
+        // The one field every version of the object keeps in the same place.
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
+        .unwrap_or_default()
 }
 
 fn own(field: Field, publishes: &str) -> Field {

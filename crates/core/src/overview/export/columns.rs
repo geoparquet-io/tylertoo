@@ -661,7 +661,7 @@ pub(super) fn skipped_property_columns(
 pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
-    (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
+    (super::super::levels::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
         .then_some(i)
 }
 
@@ -682,7 +682,7 @@ pub(super) fn candidate_columns<'a>(
         .filter(move |&(i, f)| {
             published.properties.as_ref().map_or(
                 i != geom_idx
-                    && !super::super::writer::is_unpublished_column(f)
+                    && !super::super::levels::is_unpublished_column(f)
                     && !super::super::writer::is_covering_column(f, geom, None),
                 |indices| indices.contains(&i),
             ) && !published.is_suppressed(f.name())

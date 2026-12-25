@@ -104,14 +104,16 @@ impl OverviewFile {
     }
 
     /// The plane the export works in: the file's own. `finest_zoom` is the
-    /// zoom of its last level.
+    /// zoom of its last level. Only the zooms the export draws need its grid:
+    /// finer levels are read in whole cells, whatever the extent.
     pub(super) fn plane(
         &self,
         finest_zoom: u8,
         opts: &ExportOptions,
     ) -> Result<FilePlane, ExportError> {
         let grid = self.meta.grid();
-        if Grid::for_tiles(finest_zoom, opts.extent).exponent() > grid.exponent() {
+        let drawn = under_ceiling(opts, finest_zoom);
+        if Grid::for_tiles(drawn, opts.extent).exponent() > grid.exponent() {
             return Err(ReaderError::Conformance(format!(
                 "{}: an extent of {} is finer than the grid this file's coordinates are \
                  on; make the tiles from the source, with `tiles`, or export at a smaller one",
