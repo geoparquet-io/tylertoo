@@ -191,7 +191,7 @@ pub(super) fn write_levels(
             zstd_level: 3,
             full_column_stats: false,
             primary_column: Some("geometry".into()),
-            unknown_crs: Vec::new(),
+            other_geometries: Vec::new(),
             encode_concurrency: 1,
             row_group_size_policy: RowGroupSizePolicy::Constant,
             row_group: GroupCap {

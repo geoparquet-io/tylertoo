@@ -6337,10 +6337,13 @@ fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
 }
 
 /// The input's columns for a file that keeps its geometries as they are
-/// (#840). Often only the `geo` key, or the name, says that a column is one;
-/// here each one's field says so. The primary declares `crs`, the one its rows
-/// are delivered in: a part of another CRS is reprojected as it is read
-/// (#670). Any other geometry is passed through and keeps its own.
+/// (#840). Often only the `geo` key, or the name, says that a column is one.
+/// The primary's field says so here, and declares `crs`, the one its rows are
+/// delivered in: a part of another CRS is reprojected as it is read (#670).
+///
+/// Any other geometry is copied, never read: its bytes are a plain column's
+/// here, and [`other_geometries`] has what the footer says of it. One that is
+/// not stored as bytes is encoded, so its field is marked.
 pub(super) fn source_geometry_schema(
     schema: &Schema,
     geom_idx: usize,
@@ -6360,31 +6363,79 @@ pub(super) fn source_geometry_schema(
         if i == geom_idx {
             return geometry_field(schema, i, projjson.clone());
         }
-        // A field that says it is a geometry has said the rest too, and text
-        // is published as text whatever the key calls it.
-        if field.metadata().contains_key("ARROW:extension:name")
-            || field.data_type().is_string()
-            || geo_column(schema, i).is_none()
-        {
+        if !is_other_geometry(schema, i) || is_geoarrow(field) && !is_bytes(field) {
             return Ok(field.clone());
         }
-        // The key may name a column of no geometry type: then it is data.
-        Ok(geometry_field(schema, i, declared_projjson(schema, i)).unwrap_or(field.clone()))
+        if is_bytes(field) {
+            let mut plain = field.metadata().clone();
+            plain.retain(|key, _| !key.starts_with("ARROW:extension:"));
+            return Ok(Arc::new(field.as_ref().clone().with_metadata(plain)));
+        }
+        geometry_field(schema, i, None)
     });
     Ok(Schema::new(
         fields.collect::<Result<Vec<_>, ConvertError>>()?,
     ))
 }
 
-/// The geometries besides the primary whose `geo` entry says, with a null,
-/// that their CRS is not known.
-pub(super) fn unknown_crs_columns(schema: &Schema, geom_idx: usize) -> Vec<String> {
+fn is_geoarrow(field: &Field) -> bool {
+    let name = field.metadata().get("ARROW:extension:name");
+    name.is_some_and(|n| n.starts_with("geoarrow"))
+}
+
+fn is_bytes(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+/// Whether the column `index`, not the primary, is a geometry. Its field or
+/// the `geo` key says so. Text only its field can: the key may be wrong, and
+/// then it is data, like a column of no geometry type.
+fn is_other_geometry(schema: &Schema, index: usize) -> bool {
+    let field = schema.field(index);
+    is_geoarrow(field)
+        || geo_column(schema, index).is_some()
+            && !field.data_type().is_string()
+            && geometry_field(schema, index, None).is_ok()
+}
+
+/// The geometries besides the primary, each with what the footer's `geo` key
+/// says of it: the source's own words, but for what only its values could
+/// confirm, and its covering, which is a column of its own.
+pub(super) fn other_geometries(
+    schema: &Schema,
+    geom_idx: usize,
+) -> Vec<(String, serde_json::Value)> {
+    use geoarrow::datatypes::{Edges, Metadata};
+
     (0..schema.fields().len())
-        .filter(|&i| i != geom_idx && declared_projjson(schema, i).is_none())
-        .filter(|&i| {
-            geo_column(schema, i).is_some_and(|c| c.get("crs").is_some_and(|crs| crs.is_null()))
+        .filter(|&i| i != geom_idx && is_other_geometry(schema, i))
+        .map(|i| {
+            let mut entry = match geo_column(schema, i) {
+                Some(serde_json::Value::Object(entry)) => entry,
+                _ => serde_json::Map::new(),
+            };
+            let field = Metadata::try_from(schema.field(i)).unwrap_or_default();
+            entry.remove("bbox");
+            entry.remove("covering");
+            entry.insert("encoding".into(), "WKB".into());
+            entry.insert("geometry_types".into(), serde_json::json!([]));
+            if let Some(crs) = field.crs().crs_value() {
+                // A CRS that is no PROJJSON cannot be declared: it is unknown,
+                // where saying nothing would claim lon/lat.
+                let crs = Some(crs).filter(|c| c.is_object()).cloned();
+                match crs {
+                    Some(crs) => drop(entry.insert("crs".into(), crs)),
+                    None => drop(entry.entry("crs").or_insert(serde_json::Value::Null)),
+                }
+            }
+            if field.edges() == Some(Edges::Spherical) {
+                entry.insert("edges".into(), "spherical".into());
+            }
+            (schema.field(i).name().clone(), entry.into())
         })
-        .map(|i| schema.field(i).name().clone())
         .collect()
 }
 
@@ -7143,11 +7194,31 @@ pub(super) fn resolve_reserved_column_collisions(
         }
     }
 
-    let schema = Arc::new(Schema::new_with_metadata(
-        new_fields,
-        input_schema.metadata().clone(),
-    ));
+    let mut metadata = input_schema.metadata().clone();
+    for (_, json) in (metadata.iter_mut()).filter(|(key, _)| key.eq_ignore_ascii_case("geo")) {
+        if let Some(renamed) = rename_geo_columns(json, &renames) {
+            *json = renamed;
+        }
+    }
+    let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The `geo` key `json` with its columns under their new names, so that what
+/// it says of one is still found. `None`: it is not a GeoParquet key.
+fn rename_geo_columns(json: &str, renames: &[(String, String)]) -> Option<String> {
+    let mut geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    let columns = geo.get_mut("columns")?.as_object_mut()?;
+    for (old, new) in renames {
+        if let Some(entry) = columns.remove(old) {
+            columns.insert(new.clone(), entry);
+        }
+    }
+    let primary = geo["primary_column"].as_str();
+    if let Some((_, new)) = renames.iter().find(|(old, _)| primary == Some(old)) {
+        geo["primary_column"] = new.as_str().into();
+    }
+    Some(geo.to_string())
 }
 
 /// The writer schema with the trailing `coalesced_count` INT32 NOT NULL

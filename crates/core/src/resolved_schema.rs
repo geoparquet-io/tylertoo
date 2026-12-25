@@ -97,6 +97,9 @@ impl ResolvedSchema {
             .iter()
             .map(|(from, to)| (to.clone(), from.clone()))
             .collect();
+        if let Some(geo) = schema.metadata().get("geo") {
+            result.facts.geo_json = Some(geo.clone());
+        }
         result.schema = schema;
         result
     }
@@ -503,6 +506,29 @@ impl ResolvedSchema {
         } else {
             Err(problems.join("; "))
         }
+    }
+
+    /// Whether each covering the `geo` key declares names one column of the
+    /// file, and no two the same one.
+    pub(crate) fn validate_coverings(&self) -> std::result::Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for geometry in self.geometry_columns() {
+            let geo = self.facts.geo_json.as_deref().unwrap_or("{}");
+            let covering = parse_covering_metadata(geo, Some(geometry));
+            let Some(covering) = covering.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            let Some(name) = covering.xmin_path.first() else {
+                continue;
+            };
+            let columns = self.schema.fields().iter().filter(|f| f.name() == name);
+            match columns.count() {
+                1 if seen.insert(name.clone()) => {}
+                1 => return Err(format!("{name:?} is the covering of two geometries")),
+                n => return Err(format!("{n} columns are named {name:?}, a covering")),
+            }
+        }
+        Ok(())
     }
 
     /// Select the groups that reach any of `boxes` (Web Mercator meters),

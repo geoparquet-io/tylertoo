@@ -3584,7 +3584,7 @@ fn create_levels_writer(
             zstd_level: super::writer::DEFAULT_ZSTD_LEVEL,
             full_column_stats: options.full_column_stats,
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
-            unknown_crs: super::convert::unknown_crs_columns(
+            other_geometries: super::convert::other_geometries(
                 preflight.descriptor.schema(),
                 preflight.geom_idx,
             ),

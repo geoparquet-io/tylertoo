@@ -259,24 +259,23 @@ pub(super) fn square(x: f64, y: f64, half: f64) -> Polygon<f64> {
 
 /// `f64` and text columns, with nulls.
 pub(super) fn write(path: &Path, geoms: &[Option<Geometry<f64>>]) {
+    super::testutil::write_input_columns(path, geoms, true, properties(geoms.len()));
+}
+
+fn properties(rows: usize) -> Vec<(Field, ArrayRef)> {
     let of = |f: &dyn Fn(usize) -> Option<f64>| -> ArrayRef {
-        Arc::new((0..geoms.len()).map(f).collect::<Float64Array>())
+        Arc::new((0..rows).map(f).collect::<Float64Array>())
     };
-    let kinds: StringArray = (0..geoms.len())
+    let kinds: StringArray = (0..rows)
         .map(|i| [Some("a"), Some("b"), None, Some("a:b")][i % 4])
         .collect();
-    super::testutil::write_input_columns(
-        path,
-        geoms,
-        true,
-        vec![
-            (
-                Field::new("height", DataType::Float64, true),
-                of(&|i| (i % 5 != 0).then_some(i as f64 * 0.5)),
-            ),
-            (Field::new("kind", DataType::Utf8, true), Arc::new(kinds)),
-        ],
-    );
+    vec![
+        (
+            Field::new("height", DataType::Float64, true),
+            of(&|i| (i % 5 != 0).then_some(i as f64 * 0.5)),
+        ),
+        (Field::new("kind", DataType::Utf8, true), Arc::new(kinds)),
+    ]
 }
 
 pub(super) fn clustered(options: ConvertOptions) -> ConvertOptions {
@@ -749,15 +748,170 @@ fn the_product_declares_the_crs_of_its_coordinates() {
     }
 }
 
+/// Write `geoms` with the columns `extra`, of which only the `geo` key tells
+/// what the source says: `others`, by column.
+fn write_declared(
+    path: &Path,
+    geoms: &[Option<Geometry<f64>>],
+    extra: Vec<(Field, ArrayRef)>,
+    others: serde_json::Value,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let annotated = dir.path().join("annotated");
+    let covering = extra.iter().all(|(f, _)| f.name() != "bbox");
+    super::testutil::write_input_columns(&annotated, geoms, covering, extra);
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&annotated).unwrap()).unwrap();
+    let bare = |f: &Arc<Field>| f.as_ref().clone().with_metadata(Default::default());
+    let fields: Vec<_> = file.schema().fields().iter().map(bare).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let mut geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": []}}});
+    let columns = geo["columns"].as_object_mut().unwrap();
+    columns.extend(others.as_object().unwrap().clone());
+    let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        schema.clone(),
+        None,
+    )
+    .unwrap();
+    for b in file.build().unwrap() {
+        let b = RecordBatch::try_new(schema.clone(), b.unwrap().columns().to_vec()).unwrap();
+        writer.write(&b).unwrap();
+    }
+    writer.append_key_value_metadata(tylertoo_io::KeyValue::new("geo".into(), geo.to_string()));
+    writer.close().unwrap();
+}
+
+/// A second geometry is copied. It gets no covering, whose name another column
+/// may have and whose place would change from run to run, and a value of it
+/// that is no geometry stops nothing.
+#[test]
+fn a_second_geometry_is_copied_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let geoms: Vec<_> = (0..40)
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
+        .collect();
+    let binary = |name: &str, value: &dyn Fn(usize) -> Vec<u8>| {
+        let values: BinaryArray = (0..40).map(|i| Some(value(i))).collect();
+        (
+            Field::new(name, DataType::Binary, true),
+            Arc::new(values) as ArrayRef,
+        )
+    };
+    let text = |name: &str| {
+        let values: StringArray = (0..40).map(|i| Some(format!("{name}{i}"))).collect();
+        (
+            Field::new(name, DataType::Utf8, true),
+            Arc::new(values) as ArrayRef,
+        )
+    };
+    // A curve, a value cut short, an empty one and a number of no type.
+    let mut curve = vec![1u8, 8, 0, 0, 0, 3, 0, 0, 0];
+    curve.extend([0u8; 48]);
+    let odd = [curve, vec![1, 2], vec![], vec![1, 99, 0, 0, 0]];
+    let utm =
+        serde_json::json!({"type": "ProjectedCRS", "id": {"authority": "EPSG", "code": 32633}});
+    let declared = serde_json::json!({
+        "geography": {"encoding": "WKB", "geometry_types": [], "edges": "spherical"},
+        "extent": {"encoding": "WKB", "geometry_types": ["Point"], "crs": utm},
+        "odd": {"encoding": "WKB", "geometry_types": [], "orientation": "counterclockwise"},
+    });
+    let point =
+        |i: usize| crate::wkb::geometry_to_wkb(&Point::new(100.0, i as f64).into()).unwrap();
+    write_declared(
+        &path("in"),
+        &geoms,
+        vec![
+            binary("geography", &point),
+            binary("extent", &point),
+            binary("odd", &|i| odd[i % 4].clone()),
+            text("bbox"),
+            text("geography_bbox"),
+            text("odd_bbox"),
+        ],
+        declared,
+    );
+    let options = ConvertOptions {
+        max_row_group_size: 5,
+        ..zooms(2, 5)
+    };
+    let run = |to: &str| {
+        convert_to_overviews_shape(path("in"), path(to), &options, once(Layout::Product)).unwrap();
+        std::fs::read(path(to)).unwrap()
+    };
+    let first = run("out");
+    for _ in 0..4 {
+        assert!(run("again") == first, "the same file each time");
+    }
+    let report = super::check::validate_file(path("out")).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
+    let names: Vec<_> = file
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(
+        names[names.len() - 1],
+        "bbox_",
+        "the covering makes way for a column: {names:?}"
+    );
+    let keys = file
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    let geo = keys.iter().find(|k| k.key == "geo").unwrap();
+    let geo: serde_json::Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
+    let columns = &geo["columns"];
+    assert_eq!(
+        columns["geometry"]["covering"]["bbox"]["xmin"],
+        serde_json::json!(["bbox_", "xmin"])
+    );
+    let plain = |entry: serde_json::Value| {
+        let mut all = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+        all.as_object_mut()
+            .unwrap()
+            .extend(entry.as_object().unwrap().clone());
+        all
+    };
+    assert_eq!(
+        columns["geography"],
+        plain(serde_json::json!({"edges": "spherical"}))
+    );
+    assert_eq!(columns["extent_"], plain(serde_json::json!({"crs": utm})));
+    assert_eq!(
+        columns["odd"],
+        plain(serde_json::json!({"orientation": "counterclockwise"}))
+    );
+    for b in file.build().unwrap() {
+        let b = b.unwrap();
+        let rows = b.column_by_name("input_row").unwrap();
+        let odd_out = b.column_by_name("odd").unwrap().as_binary::<i32>();
+        let text_out = b.column_by_name("bbox").unwrap().as_string::<i32>();
+        for (i, &row) in rows
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(odd_out.value(i), odd[row as usize % 4]);
+            assert_eq!(text_out.value(i), format!("bbox{row}"));
+        }
+    }
+}
+
 /// The product declares every geometry its source declares, also one only the
 /// `geo` key tells of, and in its own CRS.
 #[test]
 fn the_product_declares_the_other_geometries() {
-    use geoarrow::datatypes::GeoArrowType;
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
     let geoms: Vec<_> = (0..40)
-        .map(|i| square(f64::from(i), 1.0, 0.4).into())
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
         .collect();
     // Whole row groups of nulls, then points of which some have a height.
     let centre = |i: u32| {
@@ -774,20 +928,6 @@ fn the_product_declares_the_other_geometries() {
         (i >= 20).then_some(wkb)
     };
     let centres: ArrayRef = Arc::new((0..40).map(centre).collect::<BinaryArray>());
-    super::testutil::write_input_columns(
-        &path("written"),
-        &geoms.into_iter().map(Some).collect::<Vec<_>>(),
-        true,
-        vec![(
-            Field::new("centre", DataType::Binary, true),
-            centres.clone(),
-        )],
-    );
-    let file = tylertoo_io::open_parquet(std::fs::File::open(path("written")).unwrap()).unwrap();
-    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
-    let bare = |f: &Arc<Field>| f.as_ref().clone().with_metadata(Default::default());
-    let fields: Vec<_> = batches[0].schema().fields().iter().map(bare).collect();
-    let schema = Arc::new(Schema::new(fields));
     let crs = serde_json::json!({"type": "ProjectedCRS", "name": "WGS 84 / Pseudo-Mercator",
         "id": {"authority": "EPSG", "code": 3857}});
     let options = ConvertOptions {
@@ -795,46 +935,16 @@ fn the_product_declares_the_other_geometries() {
         ..zooms(2, 5)
     };
     for declared in [crs, serde_json::Value::Null] {
-        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
-            "geometry": {"encoding": "WKB", "geometry_types": ["Polygon"]},
-            "centre": {"encoding": "WKB", "geometry_types": ["Point"], "crs": declared},
-        }});
-        let keys = vec![tylertoo_io::KeyValue::new("geo".into(), geo.to_string())];
-        let props = tylertoo_io::test_support::WriterProperties::builder()
-            .set_key_value_metadata(Some(keys))
-            .build();
-        let write = |centres: Option<ArrayRef>| {
-            let to = std::fs::File::create(path("in")).unwrap();
-            let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(
-                to,
-                schema.clone(),
-                Some(props.clone()),
-            )
-            .unwrap();
-            for b in &batches {
-                let mut columns = b.columns().to_vec();
-                if let Some(centres) = &centres {
-                    columns[schema.index_of("centre").unwrap()] = centres.clone();
-                }
-                let b = RecordBatch::try_new(schema.clone(), columns).unwrap();
-                writer.write(&b).unwrap();
-            }
-            writer.close().unwrap();
-        };
-        // One value cut short, in input row 31.
-        let cut = (0..40)
-            .map(|i| centre(i).map(|wkb| wkb[..if i == 31 { 9 } else { wkb.len() }].to_vec()));
-        write(Some(Arc::new(cut.collect::<BinaryArray>())));
-        let error =
-            convert_to_overviews_shape(path("in"), path("out"), &options, once(Layout::Product))
-                .unwrap_err()
-                .to_string();
-        assert!(
-            error.contains(r#"invalid geometry in column "centre" (input row 31)"#),
-            "{error}"
+        write_declared(
+            &path("in"),
+            &geoms,
+            vec![(
+                Field::new("centre", DataType::Binary, true),
+                centres.clone(),
+            )],
+            serde_json::json!({"centre": {"encoding": "WKB", "geometry_types": ["Point"],
+                "crs": declared, "bbox": [0.0, 0.0, 1.0, 1.0]}}),
         );
-        write(None);
-
         convert_to_overviews_shape(path("in"), path("out"), &options, once(Layout::Product))
             .unwrap();
         let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
@@ -850,19 +960,15 @@ fn the_product_declares_the_other_geometries() {
             Some(&declared),
             "{written}"
         );
-        assert_eq!(
-            written["columns"]["centre"]["bbox"],
-            serde_json::json!([2e6, 1e5, 3.9e6, 1e5])
-        );
+        // What only a look at every value could confirm is not said.
+        assert_eq!(written["columns"]["centre"].get("bbox"), None);
         assert_eq!(
             written["columns"]["centre"]["geometry_types"],
-            serde_json::json!(["Point", "Point Z"])
+            serde_json::json!([])
         );
         assert!(written["columns"]["geometry"]
             .get("crs")
             .is_none_or(|c| c.is_null()));
-        let field = file.schema().field_with_name("centre").unwrap();
-        assert!(GeoArrowType::from_extension_field(field).unwrap().is_some());
         let read: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
         let mut stored: Vec<_> = read
             .iter()
@@ -961,8 +1067,42 @@ pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
     ]
 }
 
+/// Names a second geometry, a covering or the format itself would take, each
+/// for a second geometry or for text.
+fn others() -> impl Strategy<Value = Vec<(&'static str, bool)>> {
+    let names = ["geography", "bbox", "c2", "c2_bbox", "extent", "level"];
+    let of = |name| proptest::option::of(any::<bool>().prop_map(move |geometry| (name, geometry)));
+    names
+        .map(of)
+        .prop_map(|all| all.into_iter().flatten().collect())
+}
+
+/// [`write`], with the columns of [`others`].
+fn write_with(path: &Path, geoms: &[Option<Geometry<f64>>], others: &[(&str, bool)]) {
+    let (mut extra, mut declared) = (properties(geoms.len()), serde_json::json!({}));
+    for &(name, geometry) in others {
+        let n = 0..geoms.len();
+        extra.push(if geometry {
+            declared[name] = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+            // Not all of them geometries.
+            let values: BinaryArray = n.map(|i| (i % 3 > 0).then_some([i as u8; 5])).collect();
+            (
+                Field::new(name, DataType::Binary, true),
+                Arc::new(values) as ArrayRef,
+            )
+        } else {
+            let values: StringArray = n.map(|i| Some(i.to_string())).collect();
+            (
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(values) as ArrayRef,
+            )
+        });
+    }
+    write_declared(path, geoms, extra, declared);
+}
+
 proptest! {
-    // Two converts a case.
+    // Four converts a case.
     #![proptest_config(ProptestConfig::with_cases(12))]
     #[test]
     fn any_input_and_options_give_one_set_of_levels(
@@ -977,10 +1117,11 @@ proptest! {
         ceiling in proptest::option::of(0u8..8),
         thinning_base in proptest::option::of(0u8..8),
         (read_batch_size, max_row_group_size) in (1usize..70, 1usize..40),
+        others in others(),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
-        write(&input, &geoms);
+        write_with(&input, &geoms, &others);
         let max_zoom = min_zoom + more;
         let mut options = ConvertOptions {
             coalesce_lines,
@@ -997,5 +1138,11 @@ proptest! {
             options = clustered(options);
         }
         check(&input, &options, &mut Seen::default());
+        let product = |name: &str| {
+            let out = dir.path().join(name);
+            convert_to_overviews_shape(&input, &out, &options, once(Layout::Product)).ok()?;
+            Some(std::fs::read(out).unwrap())
+        };
+        prop_assert!(product("one") == product("two"), "the same file each time");
     }
 }
