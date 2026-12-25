@@ -5,9 +5,12 @@
 //! small manual scope; unlike a Rayon scope, it never joins queued jobs.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::ops::Range;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use rayon::prelude::*;
 
 type Panic = Box<dyn Any + Send>;
 
@@ -144,13 +147,21 @@ impl Drop for OwnerGuard<'_> {
 /// Like a serial map in input order, sharing short batches with the current
 /// pool. The owner works too, then blocks only for already-admitted batches.
 pub(crate) fn owner_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    // At least four batches per worker for large inputs; cheap quantization
+    // items are grouped by count rather than paying for per-item scheduling.
+    let batch_size = items.len() / rayon::current_num_threads().saturating_mul(4);
+    batched_map(items, batch_size.max(1), f)
+}
+
+fn batched_map<T: Sync, R: Send>(
+    items: &[T],
+    batch_size: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     let threads = rayon::current_num_threads();
     if items.len() <= 1 || threads == 1 {
         return items.iter().map(f).collect();
     }
-    // At least four batches per worker for large inputs; cheap quantization
-    // items are grouped by count rather than paying for per-item scheduling.
-    let batch_size = (items.len() / threads.saturating_mul(4)).max(1);
     let batch_count = items.len().div_ceil(batch_size);
     let batches: Vec<_> = (0..batch_count).map(|_| Mutex::new(None)).collect();
     let work = |range: Range<usize>| {
@@ -199,6 +210,58 @@ pub(crate) fn owner_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Syn
         );
     }
     result
+}
+
+/// Levels of [`stealing_map`] and its items on a thread from which it no
+/// longer steals.
+const STEAL_DEPTH: usize = 4;
+
+/// The deepest a thread gets: a steal at the last level that allows one takes
+/// up a wave, whose partitions and tiles are each a map and its item.
+const MAX_DEPTH: usize = STEAL_DEPTH + 4;
+
+thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
+
+struct Deeper;
+
+impl Deeper {
+    fn enter() -> Self {
+        let depth = DEPTH.get() + 1;
+        debug_assert!(depth <= MAX_DEPTH, "waiting workers nest without bound");
+        DEPTH.set(depth);
+        Self
+    }
+}
+
+impl Drop for Deeper {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
+
+/// `f` of each item, in order. A waiting worker takes other work, but only
+/// [`STEAL_DEPTH`] levels deep, so its stack stays bounded.
+pub(crate) fn stealing_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let steal = DEPTH.get() < STEAL_DEPTH;
+    let _map = Deeper::enter();
+    let f = |item| {
+        let _item = Deeper::enter();
+        f(item)
+    };
+    if steal {
+        items.into_par_iter().with_max_len(1).map(f).collect()
+    } else {
+        owner_map_into(items, f)
+    }
+}
+
+/// [`owner_map`] of large items that `f` consumes, claimed one at a time.
+pub(crate) fn owner_map_into<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let items: Vec<_> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    batched_map(&items, 1, |item| {
+        let item = item.lock().unwrap_or_else(PoisonError::into_inner).take();
+        f(item.expect("each item is mapped once"))
+    })
 }
 
 #[cfg(test)]

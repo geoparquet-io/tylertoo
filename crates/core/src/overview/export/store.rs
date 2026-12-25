@@ -119,14 +119,30 @@ pub(super) fn split_tiles(mut members: Vec<PackedMember>) -> Vec<Vec<PackedMembe
 
 /// One tile's members with their geometries unpacked, for its encode. The
 /// packed ones are freed, so the encode holds each member once.
-pub(super) fn unpack_tile(tile: Vec<PackedMember>) -> Result<Vec<Member>, ExportError> {
-    tile.into_par_iter()
-        .with_min_len(UNPACK_MIN_MEMBERS)
-        .map(|m| {
-            let geom = m.geom.unpack()?;
-            Ok(m.with_geom(geom))
-        })
-        .collect()
+pub(super) fn unpack_tile(mut tile: Vec<PackedMember>) -> Result<Vec<Member>, ExportError> {
+    let unpack = |m: PackedMember| {
+        let geom = m.geom.unpack()?;
+        Ok(m.with_geom(geom))
+    };
+    if tile.len() < 2 * UNPACK_MIN_MEMBERS {
+        return tile.into_iter().map(unpack).collect();
+    }
+    let mut chunks = Vec::new();
+    while !tile.is_empty() {
+        chunks.push(tile.split_off(tile.len().saturating_sub(UNPACK_MIN_MEMBERS)));
+    }
+    chunks.reverse();
+    let unpacked = crate::owner_map::owner_map_into(chunks, |chunk| {
+        chunk
+            .into_iter()
+            .map(unpack)
+            .collect::<Result<Vec<_>, ExportError>>()
+    });
+    let mut members = Vec::with_capacity(unpacked.iter().flatten().map(Vec::len).sum());
+    for chunk in unpacked {
+        members.append(&mut chunk?);
+    }
+    Ok(members)
 }
 
 /// Members a pool task of [`unpack_tile`] takes at least: a usual tile is one
@@ -1207,30 +1223,29 @@ pub(super) fn encode_buckets(
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Vec<EncodedTile>>, ExportError> {
+    let buckets = buckets.into_iter().enumerate().collect();
     crate::tile_trace::wait("encode_buckets", |site| {
-        buckets
-            .into_par_iter()
-            .enumerate()
-            .map(|(part, members)| {
-                site.part(part, || {
-                    let n = members.len();
-                    let tiles = encode_layer_members(
-                        gzip_cache,
-                        members,
-                        zoom,
-                        opts,
-                        fills,
-                        timers,
-                        diagnostics,
-                    );
-                    if let Some(a) = admitted {
-                        a.encoded(n, tiles.as_deref().unwrap_or_default());
-                    }
-                    tiles
-                })
+        crate::owner_map::stealing_map(buckets, |(part, members): (usize, Vec<_>)| {
+            site.part(part, || {
+                let n = members.len();
+                let tiles = encode_layer_members(
+                    gzip_cache,
+                    members,
+                    zoom,
+                    opts,
+                    fills,
+                    timers,
+                    diagnostics,
+                );
+                if let Some(a) = admitted {
+                    a.encoded(n, tiles.as_deref().unwrap_or_default());
+                }
+                tiles
             })
-            .collect::<Result<_, _>>()
+        })
     })
+    .into_iter()
+    .collect()
 }
 
 /// Where a store holds its members until their tiles are built.

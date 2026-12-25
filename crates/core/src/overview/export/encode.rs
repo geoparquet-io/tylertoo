@@ -203,10 +203,20 @@ pub(super) fn compare_by_feature_order<G>(
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
 
+/// Members sorted as one task of [`sort_members_for_encode`].
+const SORT_CHUNK_MEMBERS: usize = 16 * 1024;
+
 pub(super) fn sort_members_for_encode<G: Send>(members: &mut [Member<G>], order: &FeatureOrder) {
     // #876: timed as a wall only; a per-key body would cost more than the key.
     crate::tile_trace::wait("sort", |_| {
-        members.par_sort_unstable_by_key(|m| (m.key, m.seq));
+        if members.len() > SORT_CHUNK_MEMBERS {
+            let chunks = members.chunks_mut(SORT_CHUNK_MEMBERS).collect();
+            crate::owner_map::owner_map_into(chunks, |c: &mut [Member<G>]| {
+                c.sort_unstable_by_key(|m| (m.key, m.seq));
+            });
+        }
+        // The stable sort merges the sorted chunks.
+        members.sort_by_key(|m| (m.key, m.seq));
     });
     let FeatureOrder::Column { name, descending } = order else {
         return;
@@ -417,11 +427,7 @@ pub(super) fn encode_layer_members(
     tiles.sort_by_key(|(_, g)| std::cmp::Reverse(g.len()));
     let mut done: Vec<(usize, Option<Result<EncodedTile, ExportError>>)> =
         crate::tile_trace::wait("tiles", |site| {
-            tiles
-                .into_par_iter()
-                .with_max_len(1)
-                .map(|(i, g)| (i, site.body(|| encode_group(g))))
-                .collect()
+            crate::owner_map::stealing_map(tiles, |(i, g)| (i, site.body(|| encode_group(g))))
         });
     done.sort_unstable_by_key(|(i, _)| *i);
     done.into_iter().filter_map(|(_, r)| r).collect()
@@ -1297,19 +1303,16 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     // Layers encode independently; the joint valve re-encodes all of them on
     // every pass, so build them in parallel and join in layer order.
     let built: Vec<TileMvt> = crate::tile_trace::wait("layers", |site| {
-        grouped
-            .into_par_iter()
-            .map(|(name, selected)| {
-                site.body(|| {
-                    let layer_opts = ExportOptions {
-                        layer_name: name.clone(),
-                        tile_format: TileFormat::Mvt,
-                        ..opts.clone()
-                    };
-                    build_mvt_with(cache, &selected, &layer_opts, &[], |m| encode(*m))
-                })
+        crate::owner_map::owner_map(&grouped, |(name, selected)| {
+            site.body(|| {
+                let layer_opts = ExportOptions {
+                    layer_name: name.to_string(),
+                    tile_format: TileFormat::Mvt,
+                    ..opts.clone()
+                };
+                build_mvt_with(cache, selected, &layer_opts, &[], |m| encode(*m))
             })
-            .collect()
+        })
     });
     for layer in built {
         bytes.extend_from_slice(&layer.data);
@@ -1539,6 +1542,25 @@ mod tests {
             ordered_member(5, 0.35),
         ];
         assert_eq!(paint_order(members, &FeatureOrder::Input), vec![2, 5, 7]);
+    }
+
+    #[test]
+    fn members_sorted_and_unpacked_in_chunks_keep_their_order() {
+        let n = 3 * SORT_CHUNK_MEMBERS as u64 + 1;
+        let mut members: Vec<PackedMember> = (0..n)
+            .map(|k| {
+                let mut m = ordered_member(k * 7919 % n, 0.0);
+                m.key = m.seq / 9_000;
+                packed(m)
+            })
+            .collect();
+        sort_members_for_encode(&mut members, &FeatureOrder::Input);
+        let tiles = split_tiles(members).into_iter();
+        let seqs: Vec<u64> = tiles
+            .flat_map(|t| unpack_tile(t).unwrap())
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(seqs, (0..n).collect::<Vec<_>>());
     }
 
     /// #361: styling a nested stack needs the small hot cores painted last.
