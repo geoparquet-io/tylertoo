@@ -1294,9 +1294,11 @@ re-pinned to the new engine for this reason; the counts did not change.
 
 **One result on every platform (#870).** The last bit of std's `asinh`,
 `hypot` and the like depends on the C library, so clippy bans them and core
-calls the `libm` crate. Two dependencies still call std: `proj4rs`, on input
-in a CRS other than EPSG:4326 and EPSG:3857, and `a5`, under `--band Z:a5`.
-Their last bit moves a vertex only if it lies on the edge of a grid cell.
+calls the `libm` crate. Three dependencies still call std: `proj4rs`, on input
+in a CRS other than EPSG:4326 and EPSG:3857; `a5`, under `--band Z:a5`; and
+`geo`, for the centroid of a line or a zero-area polygon and the distance to a
+mask edge. Their last bit moves a vertex, or a feature to the next cell, only
+if it lies on the edge of a grid cell.
 
 **Input guard:** i_float 5's adapter panics ("Invalid adapter bounds") when
 the subject's extent is non-finite or a coordinate magnitude exceeds its
