@@ -139,7 +139,10 @@ A source MAY have other geometry columns besides the primary one. The file
 copies them as they are. They have no packed geometry and no covering.
 tylertoo copies WKB columns without reading the values, so their entry in
 the `geo` metadata has an empty `geometry_types` list, which in GeoParquet
-means that the types are not known, and no `bbox`.
+means that the types are not known, and no `bbox`. When the input files
+declare different CRSs or epochs for such a column, tylertoo writes
+`"crs": null`, which in GeoParquet means that the CRS is not known. It refuses
+files that declare different `edges`.
 
 ---
 

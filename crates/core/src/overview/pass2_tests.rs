@@ -999,6 +999,86 @@ fn the_product_declares_the_other_geometries() {
     }
 }
 
+/// A second geometry has one declaration for the rows of every part. A CRS
+/// that is not the same in each is unknown, never the first part's; edges have
+/// no such value.
+#[test]
+fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
+    let geoms: Vec<_> = (0..10)
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
+        .collect();
+    let centres: ArrayRef = Arc::new((0..10).map(|_| Some([1u8])).collect::<BinaryArray>());
+    let id = |code: u32| serde_json::json!({"id": {"authority": "EPSG", "code": code}});
+    let named = |code: u32| {
+        let mut crs = id(code);
+        crs["name"] = "another spelling".into();
+        crs
+    };
+    // The declared `crs` of the output, or the error, and whether it warns.
+    let run = |a: serde_json::Value, b: serde_json::Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        for (name, declared) in [("a.parquet", a), ("b.parquet", b)] {
+            let field = Field::new("centre", DataType::Binary, true);
+            let others = match declared {
+                serde_json::Value::Null => serde_json::json!({}),
+                declared => serde_json::json!({"centre": declared}),
+            };
+            write_declared(
+                &parts.join(name),
+                &geoms,
+                vec![(field, centres.clone())],
+                others,
+            );
+        }
+        let out = dir.path().join("out");
+        let report =
+            convert_to_overviews_shape(parts, out.clone(), &zooms(2, 5), once(Layout::Product))
+                .map_err(|e| e.to_string())?;
+        let file = tylertoo_io::open_parquet(std::fs::File::open(out).unwrap()).unwrap();
+        let keys = file.metadata().file_metadata().key_value_metadata();
+        let geo = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
+        let geo: serde_json::Value = serde_json::from_str(geo.value.as_deref().unwrap()).unwrap();
+        let warns = (report.diagnostics.iter()).any(|d| d.to_string().contains("\"centre\""));
+        assert_eq!(geo["columns"]["centre"].get("epoch"), None);
+        Ok::<_, String>((geo["columns"]["centre"].get("crs").cloned(), warns))
+    };
+    let with = |key: &str, value: serde_json::Value| {
+        let mut entry = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+        entry[key] = value;
+        entry
+    };
+    let plain = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+    let unknown = with("crs", serde_json::Value::Null);
+    for (a, b, declared) in [
+        (with("crs", id(2154)), with("crs", id(3857)), None),
+        // No CRS is lon/lat, `null` an unknown one.
+        (plain.clone(), unknown.clone(), None),
+        (with("crs", id(2154)), plain.clone(), None),
+        (with("epoch", 2020.5.into()), plain.clone(), None),
+        // The other part does not say that it is a geometry.
+        (with("crs", id(2154)), serde_json::Value::Null, None),
+        (
+            with("crs", id(2154)),
+            with("crs", named(2154)),
+            Some(Some(id(2154))),
+        ),
+        (plain.clone(), with("crs", id(4326)), Some(None)),
+        (
+            unknown.clone(),
+            unknown,
+            Some(Some(serde_json::Value::Null)),
+        ),
+    ] {
+        let (crs, warns) = run(a.clone(), b.clone()).unwrap();
+        let want = declared.clone().unwrap_or(Some(serde_json::Value::Null));
+        assert_eq!((crs, warns), (want, declared.is_none()), "{a} {b}");
+    }
+    let err = run(with("edges", "spherical".into()), plain).unwrap_err();
+    assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+}
+
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the
 /// coarse one too, whose own levels would do with a wider one.
 #[test]

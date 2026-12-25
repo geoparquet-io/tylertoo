@@ -6486,6 +6486,82 @@ pub(super) fn other_geometries(
         .collect()
 }
 
+/// Leave in `declared`, the first part's [`other_geometries`] under their names
+/// in the file, only what every part of `source` says: one declaration stands
+/// for the rows of all. `renames` has the (input, file) names that differ.
+///
+/// # Errors
+/// Edges that differ: a file cannot say that they are unknown.
+pub(super) fn settle_other_geometries(
+    source: &ConvertSource,
+    renames: &[(String, String)],
+    declared: &mut [(String, serde_json::Value)],
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(), ConvertError> {
+    if declared.is_empty() {
+        return Ok(());
+    }
+    let parts = source.resolved_schemas()?;
+    let said = parts.iter().map(|part| {
+        let primary = part
+            .geometry_name()
+            .and_then(|n| part.schema().index_of(n).ok());
+        other_geometries(part.schema(), primary.unwrap_or(usize::MAX))
+    });
+    let said: Vec<HashMap<_, _>> = said.map(|part| part.into_iter().collect()).collect();
+    for (name, entry) in declared {
+        let input = renames.iter().find(|(_, to)| to == name);
+        let input = input.map_or(&*name, |(from, _)| from);
+        let mut unknown = false;
+        for (i, other) in said.iter().enumerate().skip(1) {
+            // A part that does not call the column a geometry has no CRS for it.
+            let Some(other) = other.get(input) else {
+                unknown = true;
+                continue;
+            };
+            let edges = |v: &serde_json::Value| {
+                v.get("edges").and_then(|e| e.as_str()) == Some("spherical")
+            };
+            if edges(entry) != edges(other) {
+                return Err(crate::input::InputError::IncompatiblePartition {
+                    first: source.parts()[0].display_name(),
+                    offender: source.parts()[i].display_name(),
+                    detail: format!(
+                        "geometry column {input:?} has different `edges` in its geo metadata \
+                         (an overview file declares one kind of edges for all rows)"
+                    ),
+                }
+                .into());
+            }
+            unknown |= !same_crs(entry.get("crs"), other.get("crs"))
+                || entry.get("epoch") != other.get("epoch");
+            if entry.get("orientation") != other.get("orientation") {
+                entry.as_object_mut().map(|e| e.remove("orientation"));
+            }
+        }
+        if unknown {
+            diagnostics.warn(format!(
+                "[convert] the input files do not declare one CRS and epoch for geometry column \
+                 {input:?}: the overview file declares its CRS as unknown (`\"crs\": null`). Its \
+                 values are copied as they are"
+            ));
+            entry["crs"] = serde_json::Value::Null;
+            entry.as_object_mut().map(|e| e.remove("epoch"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two `crs` values of a `geo` key declare the same one. None is
+/// OGC:CRS84, and `null` an unknown one.
+fn same_crs(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+
+    let kind = |v: Option<&serde_json::Value>| v.map_or(CrsKind::Wgs84, classify_crs_projjson);
+    let id = |v: Option<&serde_json::Value>| v.and_then(|v| v.get("id")).cloned();
+    a == b || kind(a) == kind(b) && kind(a) != CrsKind::Unknown || id(a).is_some() && id(a) == id(b)
+}
+
 /// The field `index`, marked as a geometry in the CRS `projjson`, with the
 /// edges it or the `geo` key declares.
 fn geometry_field(

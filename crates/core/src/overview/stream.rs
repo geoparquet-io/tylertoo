@@ -2143,6 +2143,8 @@ struct Preflight {
     options: ConvertOptions,
     crs: Crs,
     geom_idx: usize,
+    /// The geometries besides the primary, as the file declares them.
+    other_geometries: Vec<(String, serde_json::Value)>,
     /// Schema indices of the accumulate columns (Q4).
     acc_cols: Vec<usize>,
     bbox_query: Option<BboxQuery>,
@@ -2285,6 +2287,17 @@ fn preflight_with_memory_limit(
         .ok_or_else(|| ConvertError::NoGeometryColumn {
             input: source.display_name(),
         })?;
+
+    let mut other_geometries = super::convert::other_geometries(input_schema, geom_idx);
+    // The temporary file declares none.
+    if matches!(overview, Some((_, Layout::Product))) {
+        super::convert::settle_other_geometries(
+            source,
+            &renames,
+            &mut other_geometries,
+            diagnostics,
+        )?;
+    }
 
     // Attribute filter (#315): parse + bind against the input schema.
     // Syntax was already validated in `validate_options`; binding resolves
@@ -2444,6 +2457,7 @@ fn preflight_with_memory_limit(
         options,
         crs,
         geom_idx,
+        other_geometries,
         acc_cols,
         bbox_query,
         mask,
@@ -3592,10 +3606,7 @@ fn create_levels_writer(
             zstd_level: super::writer::DEFAULT_ZSTD_LEVEL,
             full_column_stats: options.full_column_stats,
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
-            other_geometries: super::convert::other_geometries(
-                preflight.descriptor.schema(),
-                preflight.geom_idx,
-            ),
+            other_geometries: preflight.other_geometries.clone(),
             encode_concurrency: encodes.units,
             row_group_size_policy: options.row_group_size_policy,
             row_group,
