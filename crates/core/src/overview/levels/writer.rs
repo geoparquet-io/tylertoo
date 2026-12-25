@@ -28,7 +28,10 @@ use super::super::writer::{
     is_covering_column, poisoned_writer_error, recv_in_pool, wkb_encode_chunk, OverviewCodec,
     RowGroupSizePolicy, WriterError,
 };
-use super::{attribute_column, reserved_columns, FileLevel, LevelsMeta, MetaError, LEVELS_COLUMN};
+use super::{
+    attribute_column, extent_type, reserved_columns, FileLevel, LevelsMeta, MetaError,
+    EXTENT_COLUMN, INPUT_ROW_COLUMN, LEVELS_COLUMN,
+};
 use crate::resolved_schema::ResolvedSchema;
 use crate::wkb_column::check_wkb_column;
 use crate::world::Grid;
@@ -447,6 +450,14 @@ impl LevelsWriter {
             .iter()
             .map(|l| vec![LEVELS_COLUMN.to_string(), l.child()])
             .collect();
+        let mut delta_leaves = vec![vec![INPUT_ROW_COLUMN.to_string()]];
+        if let DataType::Struct(cells) = extent_type() {
+            delta_leaves.extend(
+                cells
+                    .iter()
+                    .map(|c| vec![EXTENT_COLUMN.into(), c.name().clone()]),
+            );
+        }
         let io_options = OverviewWriteOptions {
             compression: match options.codec {
                 OverviewCodec::Zstd => OverviewCompression::Zstd(options.zstd_level),
@@ -456,6 +467,7 @@ impl LevelsWriter {
             geometry_columns: geometry,
             covering_columns: covered.iter().map(|(_, c)| c.clone()).collect(),
             blob_leaves,
+            delta_leaves,
         };
         let (file, output) = crate::atomic_output::create(path)?;
         let (writer, factory) =

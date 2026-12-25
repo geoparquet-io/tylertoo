@@ -1171,6 +1171,7 @@ mod tests {
                 full_column_stats: true,
                 geometry_columns: vec![],
                 covering_columns: vec![],
+                delta_leaves: vec![],
             },
         )
         .unwrap();

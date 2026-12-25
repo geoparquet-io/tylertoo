@@ -12,6 +12,7 @@
 //! files against the spec (§6.2).
 
 pub mod accumulate;
+mod area;
 pub mod assign;
 mod assign_stream;
 pub mod auto_zoom;
