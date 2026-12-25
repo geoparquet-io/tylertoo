@@ -1140,11 +1140,12 @@ fn stored_sample_rows(
 /// tile's first `sample_members` member rows in its span, read from the
 /// boxes' source alone ([`OverviewFile::bbox_source`]).
 ///
-/// PERF: tiles in parallel, each walking its span's row groups in order and
-/// stopping at its sample. Walking every row group of every span in
-/// parallel read and scanned a coarse tile's whole band for a sample its
-/// first row group already held (France points: 6 of 15 s of CPU).
-fn valve_sample_rows(
+/// PERF: in rounds. Each reads, in parallel, the row groups that some tile
+/// needs next, once for all the tiles whose spans hold them: on NZ parcels a
+/// row was read and boxed for seven tiles in turn. A tile takes its rows in
+/// order and stops at its sample, so no group past a coarse tile's first is
+/// read for it (France points: a whole band was 6 of 15 s of CPU).
+pub(super) fn valve_sample_rows(
     reader: &OverviewFile,
     published: &PublishedNames,
     plane: FilePlane,
@@ -1162,91 +1163,130 @@ fn valve_sample_rows(
     .map(|i| vec![i]);
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let groups = groups_by_level(reader)?;
-    // One tile's first `sample_members` member rows, in band order.
-    let sample_tile = |t: &valve_predict::SampleAt| -> Result<Vec<u64>, ExportError> {
-        let is_member = |b: &TileBounds| is_member_key(b, zooms[t.level], opts, t.key);
+    let is_member =
+        |t: &valve_predict::SampleAt, b: &TileBounds| is_member_key(b, zooms[t.level], opts, t.key);
+    // Each level's groups in runs that follow each other in row order. The
+    // groups of a kept overview interleave, so there a level is one run.
+    let runs: Vec<Vec<&[file::GroupRows]>> = groups
+        .iter()
+        .map(|g| g.chunk_by(|a, b| b.first <= a.reach).collect())
+        .collect();
+    // The rows of `run` that each tile of `serve` (its place in `tiles`, and
+    // the most rows it still takes) may sample, in order.
+    let read_run = |level: usize, run: usize, serve: &[(usize, usize)]| {
+        let mut found: Vec<Vec<u64>> = vec![Vec::new(); serve.len()];
+        let (first, last) = serve.iter().fold((u64::MAX, 0), |(first, last), &(i, _)| {
+            (first.min(tiles[i].row), last.max(tiles[i].last))
+        });
+        let groups = groups_in_span(runs[level][run], (first, last));
+        reader.read_rows(level, &groups, projection.as_deref(), |batch, ids| {
+            let mut boxes: Vec<Option<TileBounds>> = match &source {
+                // A malformed covering row (the scan then fell back
+                // to geometry) is sampled as no member.
+                ScanBboxSource::Covering { column, names } => {
+                    covering_rows(batch, column, names, plane)?
+                        .map(Option::flatten)
+                        .collect()
+                }
+                ScanBboxSource::Geometry => {
+                    let (sized, rows) = decode_batch_bboxes(batch, geometry, plane, &diagnostics)?;
+                    rows.unwrap_or(sized)
+                }
+                ScanBboxSource::Packed => vec![None; ids.len()],
+            };
+            // PERF: a packed geometry's box takes a walk of its bytes, so
+            // only the rows looked at have theirs.
+            let packed = matches!(source, ScanBboxSource::Packed)
+                .then(|| Ok::<_, ExportError>(batch.column(batch_geometry_index(batch, geometry)?)))
+                .transpose()?;
+            let mut boxed = vec![packed.is_none(); ids.len()];
+            let mut open = false;
+            for (&(i, limit), found) in serve.iter().zip(&mut found) {
+                let t = &tiles[i];
+                let from = ids.partition_point(|&id| id < t.row);
+                let to = ids.partition_point(|&id| id <= t.last);
+                for k in from..to {
+                    if found.len() == limit {
+                        break;
+                    }
+                    if let (false, Some(column)) = (boxed[k], packed) {
+                        boxes[k] = file::packed_box_at(column.as_ref(), k, plane)?;
+                        boxed[k] = true;
+                    }
+                    if boxes[k].as_ref().is_some_and(|b| is_member(t, b)) {
+                        found.push(ids[k]);
+                    }
+                }
+                open |= found.len() < limit && ids.last().is_some_and(|&id| id < t.last);
+            }
+            Ok(if open {
+                ReadFlow::Continue
+            } else {
+                ReadFlow::Stop
+            })
+        })?;
+        Ok::<_, ExportError>(found)
+    };
+
+    let mut per_tile: Vec<Vec<u64>> = vec![Vec::new(); tiles.len()];
+    // Per tile still open, the runs it has left, and what later ones gave.
+    let mut left: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    let mut ahead: HashMap<(usize, usize), Vec<u64>> = HashMap::new();
+    for (i, t) in tiles.iter().enumerate() {
         if let Some(span) = p.sorted_span(t) {
-            let mut rows: Vec<u64> = span
+            per_tile[i] = span
                 .iter()
-                .filter(|(_, b)| b.as_ref().is_some_and(is_member))
+                .filter(|(_, b)| b.as_ref().is_some_and(|b| is_member(t, b)))
                 .take(sample_members)
                 .map(|&(row, _)| u64::from(row))
                 .collect();
-            rows.sort_unstable();
-            return Ok(rows);
+            per_tile[i].sort_unstable();
+            continue;
         }
-        let mut rows = Vec::new();
-        let groups = &groups[usize::from(t.band)];
-        reader.read_rows(
-            usize::from(t.band),
-            &groups_in_span(groups, (t.row, t.last)),
-            projection.as_deref(),
-            |batch, ids| {
-                let (from, to) = (
-                    ids.partition_point(|&id| id < t.row),
-                    ids.partition_point(|&id| id <= t.last),
-                );
-                let past = ids.last().is_some_and(|&id| id >= t.last);
-                if from == to {
-                    return Ok(if past {
-                        ReadFlow::Stop
-                    } else {
-                        ReadFlow::Continue
-                    });
+        let runs = &runs[usize::from(t.band)];
+        let last = |run: &&[file::GroupRows]| run.last().map_or(0, |g| g.reach);
+        let from = runs.partition_point(|run| last(run) < t.row);
+        let to = runs.partition_point(|run| run[0].first <= t.last);
+        left.push((i, from..to.max(from)));
+    }
+    loop {
+        left.retain_mut(|(i, runs)| {
+            while let Some(more) = ahead.remove(&(*i, runs.start)) {
+                let room = sample_members - per_tile[*i].len();
+                per_tile[*i].extend(more.into_iter().take(room));
+                runs.start += 1;
+            }
+            let open = runs.start < runs.end && per_tile[*i].len() < sample_members;
+            if !open {
+                for run in runs {
+                    ahead.remove(&(*i, run));
                 }
-                let bboxes: Vec<Option<TileBounds>> = match &source {
-                    // A malformed covering row (the scan then fell back
-                    // to geometry) is sampled as no member.
-                    ScanBboxSource::Covering { column, names } => {
-                        covering_rows(batch, column, names, plane)?
-                            .map(Option::flatten)
-                            .collect()
-                    }
-                    ScanBboxSource::Geometry => {
-                        let (sized, rows) =
-                            decode_batch_bboxes(batch, geometry, plane, &diagnostics)?;
-                        rows.unwrap_or(sized)
-                    }
-                    // PERF: a box is found by walking the geometry's bytes,
-                    // so only until the sample is full.
-                    ScanBboxSource::Packed => {
-                        let column = batch.column(batch_geometry_index(batch, geometry)?);
-                        for (k, &id) in ids.iter().enumerate().take(to).skip(from) {
-                            if rows.len() == sample_members {
-                                break;
-                            }
-                            let bbox = file::packed_box_at(column.as_ref(), k, plane)?;
-                            if bbox.as_ref().is_some_and(is_member) {
-                                rows.push(id);
-                            }
-                        }
-                        return Ok(if past || rows.len() == sample_members {
-                            ReadFlow::Stop
-                        } else {
-                            ReadFlow::Continue
-                        });
-                    }
-                };
-                let left = sample_members - rows.len();
-                rows.extend(
-                    (from..to)
-                        .filter(|&k| bboxes[k].as_ref().is_some_and(is_member))
-                        .map(|k| ids[k])
-                        .take(left),
-                );
-                Ok(if past || rows.len() == sample_members {
-                    ReadFlow::Stop
-                } else {
-                    ReadFlow::Continue
-                })
-            },
-        )?;
-        Ok(rows)
-    };
-    let per_tile = tiles
-        .par_iter()
-        .map(sample_tile)
-        .collect::<Result<Vec<_>, ExportError>>()?;
+            }
+            open
+        });
+        if left.is_empty() {
+            break;
+        }
+        let mut reads: BTreeMap<(usize, usize), Vec<(usize, usize)>> = left
+            .iter()
+            .map(|(i, runs)| ((usize::from(tiles[*i].band), runs.start), Vec::new()))
+            .collect();
+        for (i, runs) in &left {
+            let band = usize::from(tiles[*i].band);
+            for (&(_, run), serve) in reads.range_mut((band, runs.start)..(band, runs.end)) {
+                if !ahead.contains_key(&(*i, run)) {
+                    serve.push((*i, sample_members - per_tile[*i].len()));
+                }
+            }
+        }
+        let read = reads
+            .into_par_iter()
+            .map(|((level, run), serve)| Ok((run, read_run(level, run, &serve)?, serve)))
+            .collect::<Result<Vec<_>, ExportError>>()?;
+        for (run, found, serve) in read {
+            ahead.extend((serve.iter().zip(found)).map(|(&(i, _), rows)| ((i, run), rows)));
+        }
+    }
     let mut chosen = SampleRows::new();
     for (i, (t, rows)) in tiles.iter().zip(per_tile).enumerate() {
         let band = usize::from(t.band);

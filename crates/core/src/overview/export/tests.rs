@@ -3906,6 +3906,73 @@ fn price_samples_are_chunked_by_the_budget_to_the_same_floors() {
     assert_eq!(tight, roomy);
 }
 
+/// Tiles whose spans share row groups are sampled from one read of each, and
+/// each gets the rows it would get alone: its first, in order.
+#[test]
+fn a_shared_read_gives_each_tile_its_own_first_rows() {
+    // Two z2 tiles' rows mixed at random, and a third's only near the end.
+    let tile_of = |i: u32| match i.wrapping_mul(2_654_435_761) >> 16 {
+        _ if (5_200..5_300).contains(&i) => 2,
+        h => h % 7 / 6,
+    };
+    let at = [(45.0, 30.0), (135.0, 30.0), (45.0, -30.0)];
+    let geoms: Vec<_> = (0..6_000)
+        .map(|i| {
+            let (x, y) = at[tile_of(i) as usize];
+            Some(Geometry::Point(Point::new(x, y)))
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.parquet");
+    write_opt_batches(&path, &[geoms], Mode::Duplicating, 500);
+    let reader = OverviewFile::open(&path).unwrap();
+    assert!(reader.rows_of_groups(0).unwrap().len() >= 12);
+    let opts = ExportOptions::default();
+    let zooms = [2];
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
+    let rows = |tile| {
+        (0..6_000)
+            .filter(move |&i| tile_of(i) == tile)
+            .map(u64::from)
+    };
+    let tiles: Vec<_> = [(2, 1), (3, 1), (2, 2)]
+        .into_iter()
+        .zip(0..)
+        .map(|((x, y), tile)| valve_predict::SampleAt {
+            level: 0,
+            key: tile_key(x, y, 2),
+            band: 0,
+            row: rows(tile).next().unwrap(),
+            last: rows(tile).next_back().unwrap(),
+        })
+        .collect();
+    for sample in [1, 90, 900, 10_000] {
+        let chosen = valve_sample_rows(
+            &reader,
+            &cols.published,
+            plane(),
+            (&opts, &zooms),
+            &tiles,
+            sample,
+            &valve_predict::Scan::new(1),
+        )
+        .unwrap();
+        let mut found = vec![Vec::new(); tiles.len()];
+        for (_, of_group) in chosen.into_values() {
+            for ((_, tile), rows) in of_group {
+                found[tile].extend(rows);
+            }
+        }
+        for (tile, found) in (0..).zip(found) {
+            assert_eq!(
+                found,
+                rows(tile).take(sample).collect::<Vec<_>>(),
+                "{sample}"
+            );
+        }
+    }
+}
+
 /// `bounded` samples a fixed amount at once, however much memory the machine
 /// has, and always a tile.
 #[test]
