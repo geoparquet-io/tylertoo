@@ -793,7 +793,8 @@ pub(super) fn split_apart(
 }
 
 /// One pass over a run of rows that gives each tile of `serve` (its place in
-/// `tiles`, and the most rows it takes, ordered by its span's first row) the
+/// `tiles`, and the most rows it takes, at least one; ordered by its span's
+/// first row) the
 /// rows that are its members, in order, until it has its fill.
 ///
 /// PERF: each row looks up the tiles it reaches among the open ones, or is
@@ -812,8 +813,6 @@ pub(super) struct MemberRows<'a> {
     /// By key, the tiles that take a row now; and where their spans end.
     open: HashMap<u64, usize>,
     ends: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
-    /// The last row passed.
-    passed: Option<u64>,
 }
 
 impl<'a> MemberRows<'a> {
@@ -830,7 +829,6 @@ impl<'a> MemberRows<'a> {
             next: 0,
             open: HashMap::new(),
             ends: std::collections::BinaryHeap::new(),
-            passed: None,
         }
     }
 
@@ -839,19 +837,13 @@ impl<'a> MemberRows<'a> {
         !self.open.is_empty() || self.next < self.serve.len()
     }
 
-    /// Pass a batch of `ids`, ascending, that `box_of` boxes. The groups of a
-    /// kept overview interleave, so a batch may start before the last ended:
-    /// every tile's span is then looked at anew.
+    /// Pass a batch of `ids` that `box_of` boxes. The rows of a run ascend
+    /// across its batches too: the reader merges row groups that interleave.
     pub(super) fn take(
         &mut self,
         ids: &[u64],
         mut box_of: impl FnMut(usize) -> Result<Option<TileBounds>, ExportError>,
     ) -> Result<(), ExportError> {
-        if ids.first().copied() <= self.passed {
-            self.open.clear();
-            self.ends.clear();
-            self.next = 0;
-        }
         let (opts, zoom) = self.level;
         for (k, &id) in ids.iter().enumerate() {
             self.advance_to(id);
@@ -885,27 +877,23 @@ impl<'a> MemberRows<'a> {
             }
         }
         if let Some(&last) = ids.last() {
-            self.passed = Some(last);
             self.advance_to(last.saturating_add(1));
         }
         Ok(())
     }
 
-    /// Open the tiles whose span begins by row `id` and that want rows, and
-    /// close those whose span ended before it.
+    /// Open the tiles whose span begins by row `id`, and close those whose
+    /// span ended before it.
     fn advance_to(&mut self, id: u64) {
-        while let Some(&(i, limit)) = self.serve.get(self.next) {
+        while let Some(&(i, _)) = self.serve.get(self.next) {
             let t = &self.tiles[i];
-            // One that has its fill, from a batch before a step back, is done.
-            if self.found[self.next].len() < limit {
-                if id < t.row {
-                    break;
-                }
-                #[cfg(test)]
-                SAMPLE_TILES_OPENED.with(|n| n.set(n.get() + 1));
-                self.open.insert(t.key, self.next);
-                self.ends.push(std::cmp::Reverse((t.last, t.key)));
+            if id < t.row {
+                break;
             }
+            #[cfg(test)]
+            SAMPLE_TILES_OPENED.with(|n| n.set(n.get() + 1));
+            self.open.insert(t.key, self.next);
+            self.ends.push(std::cmp::Reverse((t.last, t.key)));
             self.next += 1;
         }
         while let Some(&std::cmp::Reverse((end, key))) = self.ends.peek() {

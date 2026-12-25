@@ -3966,7 +3966,6 @@ proptest::proptest! {
             (0.0f64..1.0, 0.0f64..1.0, 1usize..12, 0.0f64..1.0), 1..60,
         ),
         batch in 1usize..50,
-        turn in 0usize..200,
     ) {
         let opts = ExportOptions::default();
         let mut id = 0;
@@ -4003,12 +4002,8 @@ proptest::proptest! {
             valve_predict::SampleAt { level: 0, key, row, last }
         }).collect();
         let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
-        // A kept overview's row groups interleave: batches may step back.
-        let mut batches: Vec<_> = ids.chunks(batch).zip(boxes.chunks(batch)).collect();
-        let at = turn % batches.len();
-        batches.rotate_left(at);
         let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
-        for (ids, boxes) in &batches {
+        for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
             rows.take(ids, |k| Ok(boxes[k])).unwrap();
             let wants = tiles.iter().zip(&serve).zip(&rows.found).any(|((t, &(_, limit)), found)| {
                 found.len() < limit && *ids.last().unwrap() < t.last
@@ -4016,8 +4011,7 @@ proptest::proptest! {
             proptest::prop_assert_eq!(rows.wants_more(), wants);
         }
         for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(rows.found) {
-            let own: Vec<u64> = (batches.iter())
-                .flat_map(|(ids, boxes)| ids.iter().zip(*boxes))
+            let own: Vec<u64> = (ids.iter().zip(&boxes))
                 .filter(|&(id, _)| (t.row..=t.last).contains(id))
                 .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
                 .map(|(&id, _)| id)
