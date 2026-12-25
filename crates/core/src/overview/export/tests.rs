@@ -5886,7 +5886,7 @@ fn a_product_as_input_publishes_the_first_names() {
         };
         let by_count = ExportOptions {
             feature_order: FeatureOrder::Column {
-                name: "extent:e1".into(),
+                name: format!("{kind}:e1"),
                 descending: false,
             },
             ..Default::default()
@@ -5940,6 +5940,40 @@ fn a_product_as_input_publishes_the_first_names() {
     };
     let error = tiles_by(sorted, ExportOptions::default(), Some("level_")).unwrap_err();
     assert!(error.contains("--sort-key cannot use it"), "{error}");
+    // A cell zoom names its sums as the feature zooms name the column, and a
+    // column summed under both its names is two of one.
+    let cells = |columns: &[&str]| {
+        let sum = |column: &&str| crate::AccumulateSpec {
+            column: column.to_string(),
+            op: crate::AccumulateOp::Sum,
+        };
+        let options = super::super::tiles::TilesOptions {
+            convert: ConvertOptions {
+                accumulate: columns.iter().map(sum).collect(),
+                levels: super::super::convert::LevelPlan::ZoomRange {
+                    min_zoom: 2,
+                    max_zoom: 4,
+                },
+                ..convert.clone()
+            },
+            cell_bands: vec![super::super::cells::CellBand::new(
+                0,
+                1,
+                super::super::cells::CellSystem::Grid,
+            )],
+            layer_name: Some("x".into()),
+            ..Default::default()
+        };
+        let input = super::super::tiles::TilesInput::Path(path("ov"));
+        super::super::tiles::convert_to_pmtiles(&input, &path("tiles"), &options)
+            .map(|_| decoded_property_names(&path("tiles")))
+            .map_err(|e| e.to_string())
+    };
+    let names = cells(&["level_"]).unwrap();
+    assert!(names.contains(&"level".into()), "{names:?}");
+    assert!(!names.contains(&"level_".into()), "{names:?}");
+    let error = cells(&["level_", "level"]).unwrap_err();
+    assert!(error.contains("would name two columns"), "{error}");
     // The format's own columns filter nothing, whoever binds the filter.
     let own = ConvertOptions {
         filter: Some("input_row > 3".into()),

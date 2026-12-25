@@ -1197,7 +1197,16 @@ pub(super) fn with_first_names<'a>(
         return Ok(Cow::Borrowed(options));
     }
     let mut options = options.clone();
-    super::convert::rename_columns(&mut options.convert, &|name| first.get(name).cloned());
+    // A category's count column is named by the column and the category.
+    let counted = options.convert.cluster_categories.clone();
+    let first_name = |name: &str| {
+        first.get(name).cloned().or_else(|| {
+            let column = counted.as_deref()?;
+            let category = name.strip_prefix(column)?.strip_prefix(':')?;
+            Some(format!("{}:{category}", first.get(column)?))
+        })
+    };
+    super::convert::rename_columns(&mut options.convert, &first_name);
     let export = &mut options.export;
     let order = match &mut export.feature_order {
         FeatureOrder::Column { name, .. } => Some(name),
@@ -1208,8 +1217,8 @@ pub(super) fn with_first_names<'a>(
         .chain(order)
         .chain(&mut options.layer_column)
     {
-        if let Some(first) = first.get(name) {
-            name.clone_from(first);
+        if let Some(first) = first_name(name) {
+            *name = first;
         }
     }
     Ok(Cow::Owned(options))
@@ -1699,6 +1708,7 @@ fn convert_with_cells(
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
     let options = &*with_first_names(&source, options)?;
+    super::cells::check_rollup_columns(options.cell_rollup())?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
     let features = feature_zooms(&source, options)?;
     if options
