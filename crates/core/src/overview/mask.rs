@@ -18,7 +18,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 
 use super::config::ConfigError;
-use super::convert::{BboxQuery, ConvertError, WORLD_WIDTH_M};
+use super::convert::{BboxQuery, ConvertError, WORLD_WIDTH_M, WRAP_SLACK_M};
 use super::level::Crs;
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::tile::WEBMERC_HALF_M;
@@ -424,39 +424,46 @@ impl MaskIndex {
     pub(crate) fn intersects(&self, g: &Geometry<f64>, fbbox: &[f64; 4]) -> bool {
         let shifts = [0.0, WORLD_WIDTH_M, -WORLD_WIDTH_M];
         self.query.boxes().iter().zip(shifts).any(|(b, dx)| {
-            if !super::convert::bboxes_intersect(fbbox, b) {
-                return false;
-            }
-            // No mask edge reaches the feature's bbox: the box lies
-            // wholly inside or outside the mask, so one vertex decides.
-            let env = AABB::from_corners(
-                Point::new(fbbox[0] + dx, fbbox[1]),
-                Point::new(fbbox[2] + dx, fbbox[3]),
-            );
-            let near: Vec<&Line<f64>> = self
-                .edges
-                .locate_in_envelope_intersecting(&env)
-                .take(NEAR_EDGES_MAX + 1)
-                .collect();
-            if near.is_empty() {
-                use geo::CoordsIter;
-                return g.coords_iter().next().is_some_and(|c| {
-                    self.area.contains(&Coord {
-                        x: c.x + dx,
-                        y: c.y,
-                    })
-                });
-            }
-            let hit = Hit {
-                mask: self,
-                near: (near.len() <= NEAR_EDGES_MAX).then_some(near.as_slice()),
-            };
-            if dx == 0.0 {
-                hit.hits(g)
-            } else {
-                hit.hits(&g.translate(dx, 0.0))
-            }
+            super::convert::bboxes_intersect(fbbox, b)
+                && (self.intersects_at(g, fbbox, dx)
+                    || dx != 0.0
+                        && [-WRAP_SLACK_M, WRAP_SLACK_M]
+                            .iter()
+                            .any(|slack| self.intersects_at(g, fbbox, dx + slack)))
         })
+    }
+
+    /// Whether `g` (bbox `fbbox`), moved east by `dx`, intersects the mask.
+    fn intersects_at(&self, g: &Geometry<f64>, fbbox: &[f64; 4], dx: f64) -> bool {
+        // No mask edge reaches the feature's bbox: the box lies
+        // wholly inside or outside the mask, so one vertex decides.
+        let env = AABB::from_corners(
+            Point::new(fbbox[0] + dx, fbbox[1]),
+            Point::new(fbbox[2] + dx, fbbox[3]),
+        );
+        let near: Vec<&Line<f64>> = self
+            .edges
+            .locate_in_envelope_intersecting(&env)
+            .take(NEAR_EDGES_MAX + 1)
+            .collect();
+        if near.is_empty() {
+            use geo::CoordsIter;
+            return g.coords_iter().next().is_some_and(|c| {
+                self.area.contains(&Coord {
+                    x: c.x + dx,
+                    y: c.y,
+                })
+            });
+        }
+        let hit = Hit {
+            mask: self,
+            near: (near.len() <= NEAR_EDGES_MAX).then_some(near.as_slice()),
+        };
+        if dx == 0.0 {
+            hit.hits(g)
+        } else {
+            hit.hits(&g.translate(dx, 0.0))
+        }
     }
 }
 
@@ -668,6 +675,29 @@ mod tests {
         let x = 3.0 + WORLD_WIDTH_M;
         assert!(hit(&m, point!(x: x, y: 1.0).into()));
         assert!(!hit(&m, point!(x: x, y: 3.0).into()));
+    }
+
+    /// A point on the edge of a mask's wrapped copy, which the shift by a
+    /// world in metres rounds, still touches it.
+    #[test]
+    fn a_wrapped_mask_keeps_the_points_on_its_edges() {
+        for lng in 181..=360 {
+            let (east, _) = crate::world::lnglat_to_metres(f64::from(lng), 0.0);
+            let (west, _) = crate::world::lnglat_to_metres(f64::from(lng - 360), 0.0);
+            let on = |x: f64| -> Geometry<f64> { point!(x: x, y: 0.0).into() };
+            for (at, x) in [(west, east), (east, west)] {
+                let ring = |x0: f64, x1: f64| {
+                    MaskIndex::new(&MultiPolygon::new(vec![geo::Rect::new(
+                        (x0, -1e5),
+                        (x1, 1e5),
+                    )
+                    .to_polygon()]))
+                };
+                assert!(hit(&ring(at, at + 1e5), on(x)), "west edge at {lng}");
+                assert!(hit(&ring(at - 1e5, at), on(x)), "east edge at {lng}");
+                assert!(!hit(&ring(at + 1e-3, at + 1e5), on(x)), "1 mm off {lng}");
+            }
+        }
     }
 
     fn lnglat_mask(polygons: Vec<Polygon<f64>>) -> LoadedMask {

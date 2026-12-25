@@ -4659,6 +4659,10 @@ use crate::tile::WEBMERC_HALF_M;
 /// One world width in Web Mercator meters.
 pub(crate) const WORLD_WIDTH_M: f64 = 2.0 * WEBMERC_HALF_M;
 
+/// A shift by [`WORLD_WIDTH_M`] rounds by some 1e-8 m. A box shifted by it is
+/// wider by this on each side, so that what touches its edge still does.
+pub(crate) const WRAP_SLACK_M: f64 = 1e-6;
+
 /// A [`ConvertOptions::bbox`] query in Web Mercator meters, with its copies
 /// shifted one world width west and east (#643).
 ///
@@ -4668,7 +4672,8 @@ pub(crate) const WORLD_WIDTH_M: f64 = 2.0 * WEBMERC_HALF_M;
 /// boxes (`collect_wave`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BboxQuery {
-    /// The bbox as given, then shifted one world width west, then east.
+    /// The bbox as given, then shifted one world width west, then east, those
+    /// two wider by [`WRAP_SLACK_M`].
     boxes: [[f64; 4]; 3],
 }
 
@@ -4680,7 +4685,10 @@ impl BboxQuery {
 
     /// Build the query from a bbox already in meters (`--mask`, #826).
     pub(crate) fn in_mercator(base: [f64; 4]) -> Self {
-        let shift = |dx: f64| [base[0] + dx, base[1], base[2] + dx, base[3]];
+        let shift = |dx: f64| {
+            let (x0, x1) = (base[0] + dx - WRAP_SLACK_M, base[2] + dx + WRAP_SLACK_M);
+            [x0, base[1], x1, base[3]]
+        };
         Self {
             boxes: [base, shift(-WORLD_WIDTH_M), shift(WORLD_WIDTH_M)],
         }
@@ -15465,12 +15473,16 @@ mod tests {
     #[test]
     fn bbox_query_tests_the_box_and_its_world_width_copies() {
         let q = BboxQuery::in_mercator([-165.0, 15.0, -155.0, 25.0]);
+        let shifted = |dx: f64| {
+            let (x0, x1) = (-165.0 + dx - WRAP_SLACK_M, -155.0 + dx + WRAP_SLACK_M);
+            [x0, 15.0, x1, 25.0]
+        };
         assert_eq!(
             q.boxes(),
             &[
                 [-165.0, 15.0, -155.0, 25.0],
-                [-165.0 - WORLD_WIDTH_M, 15.0, -155.0 - WORLD_WIDTH_M, 25.0],
-                [-165.0 + WORLD_WIDTH_M, 15.0, -155.0 + WORLD_WIDTH_M, 25.0],
+                shifted(-WORLD_WIDTH_M),
+                shifted(WORLD_WIDTH_M),
             ]
         );
         let at = |x: f64| q.intersects(&[x, 20.0, x, 20.0]);
@@ -15481,16 +15493,31 @@ mod tests {
         assert!(!q.intersects(&[0.0, 20.0, 0.0, 20.0]), "elsewhere");
 
         let q = BboxQuery::new(&[-161.0, 9.0, -159.0, 11.0]);
-        let [base, west, east] = *q.boxes();
-        let world = 2.0 * WEBMERC_HALF_M;
+        let base = q.boxes()[0];
         assert_eq!(
             base,
             Crs::Epsg4326.bbox_to_mercator([-161.0, 9.0, -159.0, 11.0])
         );
-        assert_eq!(west, [base[0] - world, base[1], base[2] - world, base[3]]);
-        assert_eq!(east, [base[0] + world, base[1], base[2] + world, base[3]]);
         let (x, y) = crate::world::lnglat_to_metres(200.0, 10.0);
         assert!(q.intersects(&[x, y, x, y]));
+    }
+
+    /// A point on the edge of a wrapped copy, which the shift by a world in
+    /// metres rounds, still touches it.
+    #[test]
+    fn a_wrapped_bbox_keeps_the_points_on_its_edges() {
+        for lng in 181..=360 {
+            let lng = f64::from(lng);
+            for (x, at) in [(lng, lng - 360.0), (-lng, 360.0 - lng)] {
+                let (m, _) = crate::world::lnglat_to_metres(x, 0.0);
+                let on = [m, 0.0, m, 0.0];
+                for bbox in [[at, -5.0, at + 9.0, 5.0], [at - 9.0, -5.0, at, 5.0]] {
+                    assert!(BboxQuery::new(&bbox).intersects(&on), "{x} on {bbox:?}");
+                }
+                let past = [at + 1e-7, -5.0, at + 9.0, 5.0];
+                assert!(!BboxQuery::new(&past).intersects(&on), "{x} off {past:?}");
+            }
+        }
     }
 
     /// #553 review: an out-of-range exemplar's `row` is the row in the
