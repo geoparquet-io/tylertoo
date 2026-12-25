@@ -799,7 +799,7 @@ pub(super) struct MemberSpill {
     pub(super) writer: BufWriter<File>,
     pub(super) read: File,
     /// Keeps the anonymous temp file alive (unlinked on drop).
-    _temp: NamedTempFile,
+    pub(super) temp: NamedTempFile,
     pub(super) offset: u64,
     pub(super) segments: Vec<Vec<Vec<SpillSegment>>>,
 }
@@ -815,10 +815,16 @@ impl MemberSpill {
             names: SpillNames::default(),
             writer: BufWriter::new(temp.reopen()?),
             read: temp.reopen()?,
-            _temp: temp,
+            temp,
             offset: 0,
             segments: buckets.iter().map(|w| vec![Vec::new(); w.len()]).collect(),
         })
+    }
+
+    fn write_error(&self, e: std::io::Error) -> std::io::Error {
+        let dir = self.temp.path().parent().unwrap_or(Path::new("."));
+        let what = format!("cannot write a spill file in {}: {e}", dir.display());
+        std::io::Error::new(e.kind(), what)
     }
 }
 
@@ -1018,7 +1024,7 @@ impl MemberStore {
                 })
                 .collect();
             for (buf, n) in encoded {
-                spill.writer.write_all(&buf)?;
+                (spill.writer.write_all(&buf)).map_err(|e| spill.write_error(e))?;
                 spill.segments[level][wave].push(SpillSegment {
                     offset: spill.offset,
                     len: buf.len() as u64,
@@ -1059,7 +1065,7 @@ impl MemberStore {
             }
             let t_flush = Instant::now();
             if let Some(spill) = &mut self.spill {
-                spill.writer.flush()?;
+                spill.writer.flush().map_err(|e| spill.write_error(e))?;
             }
             self.flush_time += t_flush.elapsed();
         }

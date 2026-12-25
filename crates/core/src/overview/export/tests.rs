@@ -9778,6 +9778,22 @@ fn a_small_coarse_store_opens_no_spill_file() {
     }
 }
 
+/// A spill that cannot be written, as on a full disk, names its folder.
+#[test]
+fn a_failed_spill_write_names_the_spill_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let plans = [plan_with_members(4, &[10], 1)];
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, 1 << 20, Some(dir.path()));
+    store.push(0, 0, weighing(1)).unwrap();
+    store.flush_bucket(0, 0).unwrap();
+    let spill = store.spill.as_mut().unwrap();
+    let read_only = std::fs::File::open(spill.temp.path()).unwrap();
+    spill.writer = std::io::BufWriter::with_capacity(0, read_only);
+    store.push(0, 0, weighing(1)).unwrap();
+    let error = store.flush_bucket(0, 0).unwrap_err().to_string();
+    assert!(error.contains(&*dir.path().to_string_lossy()), "{error}");
+}
+
 /// #815: `bounded` plans a level that takes several waves in a quarter
 /// of the partition target, so each wave holds a quarter of the members;
 /// a one-wave level, and `auto`, keep the target.
