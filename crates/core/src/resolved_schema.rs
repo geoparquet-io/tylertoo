@@ -761,6 +761,25 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
     })
 }
 
+/// The columns `name` may mean, by the names they have in the data of
+/// `schema`, if none has that name and more than one differs from it only in
+/// case.
+pub(crate) fn ambiguous_columns(schema: &Schema, name: &str) -> Option<Vec<String>> {
+    let renames = schema_renames(schema);
+    let mut found = Vec::new();
+    for field in schema.fields() {
+        let source = renames.get(field.name()).unwrap_or(field.name());
+        if crate::overview::levels::is_own_column(field) {
+            continue;
+        } else if source == name || field.name() == name {
+            return None;
+        } else if source.eq_ignore_ascii_case(name) {
+            found.push(source.clone());
+        }
+    }
+    (found.len() > 1).then_some(found)
+}
+
 fn has_data_column(schema: &Schema, is: impl Fn(&str) -> bool) -> bool {
     (schema.fields().iter()).any(|f| is(f.name()) && !crate::overview::levels::is_own_column(f))
 }

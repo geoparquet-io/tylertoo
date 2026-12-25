@@ -38,7 +38,7 @@
 //! choosing one arbitrarily as a raw positive-fill union would.
 
 use super::{edge_box, ring_area2, ring_box, segments_cross_or_overlap, segments_meet, TileRing};
-use crate::box_pairs::{any_box_pair, strip_box_pairs};
+use crate::box_pairs::{any_box_pair, par_strip_box_pairs, strip_box_pairs, PAR_BOXES};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -404,7 +404,14 @@ enum Mode {
     Between,
 }
 
+/// Edges from which [`check`] sweeps on rayon's workers.
+const PAR_CHECK_EDGES: usize = 16 * PAR_BOXES;
+
 /// [`check_polygons`] in the given [`Mode`].
+#[expect(
+    clippy::disallowed_types,
+    reason = "#779: one sweep's early stop; no diagnostic globals"
+)]
 fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
     #[cfg(test)]
     CHECKS.with(|c| c.set(c.get() + 1));
@@ -457,10 +464,9 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
         );
     }
     let boxes: Vec<_> = edges.iter().map(|e| edge_box(e.a, e.b)).collect();
-    // Points where two different rings touch, with the edge of each that
-    // the touch was found on (lower ring first).
-    let mut touches: Vec<Touch> = Vec::new();
-    let mut visit = |i: usize, j: usize| -> Option<Defect> {
+    // The defect two edges make, else the point where two different rings
+    // touch, with the edge of each it was found on (lower ring first).
+    let visit = |i: usize, j: usize| -> Result<Option<Touch>, Defect> {
         let (ei, ej) = (edges[i], edges[j]);
         if between && ring_part[ei.ring as usize] == ring_part[ej.ring as usize] {
             // Each part alone is valid.
@@ -468,31 +474,49 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
             let n = rings[ei.ring as usize].len() as u32 - 1;
             let adjacent = (ei.pos + 1) % n == ej.pos || (ej.pos + 1) % n == ei.pos;
             if !adjacent && segments_meet((ei.a, ei.b), (ej.a, ej.b)) {
-                return Some(Defect::RingSelfTouch);
+                return Err(Defect::RingSelfTouch);
             }
         } else if segments_cross_or_overlap((ei.a, ei.b), (ej.a, ej.b)) {
-            return Some(crossing_defect(&ring_part, ei.ring, ej.ring));
+            return Err(crossing_defect(&ring_part, ei.ring, ej.ring));
         } else if let Some(p) = touch_point((ei.a, ei.b), (ej.a, ej.b)) {
             let (lo, hi) = if ei.ring < ej.ring {
                 (ei, ej)
             } else {
                 (ej, ei)
             };
-            touches.push(Touch { p, lo, hi });
+            return Ok(Some(Touch { p, lo, hi }));
         }
-        None
+        Ok(None)
     };
     // The strips find whether a defect exists; the touches below do not
     // depend on the order they were found in. Which defect is reported does,
     // so a feature with one is swept again in `any_box_pair`'s order.
+    let mut touches: Vec<Touch> = Vec::new();
     let mut defect = None;
-    if strip_box_pairs(&boxes, |i, j| {
-        defect = visit(i, j);
-        defect.is_some()
-    }) && mode == Mode::First
-    {
+    if boxes.len() < PAR_CHECK_EDGES {
+        strip_box_pairs(&boxes, |i, j| {
+            match visit(i, j) {
+                Ok(touch) => touches.extend(touch),
+                Err(d) => defect = Some(d),
+            }
+            defect.is_some()
+        });
+    } else {
+        let found = std::sync::OnceLock::new();
+        touches = par_strip_box_pairs(&boxes, |i, j| {
+            if found.get().is_some() {
+                return None;
+            }
+            visit(i, j).unwrap_or_else(|d| {
+                let _ = found.set(d);
+                None
+            })
+        });
+        defect = found.into_inner();
+    }
+    if defect.is_some() && mode == Mode::First {
         any_box_pair(&boxes, |i, j| {
-            defect = visit(i, j);
+            defect = visit(i, j).err();
             defect.is_some()
         });
     }
@@ -1066,6 +1090,20 @@ mod tests {
             .collect()
     }
 
+    fn one_worker<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
+        pool.build().unwrap().install(work)
+    }
+
+    /// Box pairs compared in `work`, on one worker so that its count is whole.
+    fn compared_in(work: impl FnOnce() + Send) -> u64 {
+        one_worker(|| {
+            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
+            work();
+            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get())
+        })
+    }
+
     /// #772: a merged feature spans the tile, so an x-only sweep paired each
     /// edge with every edge in its column (168 candidates per meeting pair on
     /// Moldova factor 0). The check's work must follow the pairs that meet.
@@ -1073,9 +1111,7 @@ mod tests {
     fn check_work_follows_meeting_pairs_not_shared_columns() {
         let parts = square_grid(20, 1000);
         let edges: u64 = 4 * 20 * 1000;
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        assert_eq!(check_polygons(&parts), Ok(()));
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
+        let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1090,9 +1126,7 @@ mod tests {
         let mut parts = square_grid(20, 1000);
         parts.push(vec![square(1, 1, 3, 3)]);
         let edges: u64 = 4 * (20 * 1000 + 1);
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        assert!(polygons_invalid(&parts));
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
+        let compared = compared_in(|| assert!(polygons_invalid(&parts)));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1114,9 +1148,7 @@ mod tests {
             })
             .collect();
         let edges: u64 = 4 * 20 * 1000;
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        assert_eq!(check_polygons(&parts), Ok(()));
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
+        let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
         assert!(
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
@@ -1517,6 +1549,53 @@ mod tests {
             .unwrap();
         let [valid, nested, _] = seen.into_inner();
         assert!(valid > 20 && nested > 20, "valid {valid} nested {nested}");
+    }
+
+    /// A feature large enough to be swept in parallel gets the serial
+    /// sweep's verdict: the first defect in x order, or none.
+    #[test]
+    fn a_large_feature_is_checked_as_in_series() {
+        use proptest::prelude::*;
+        let cells = 60;
+        let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+        assert!((cells * cells * 4) as usize >= PAR_CHECK_EDGES);
+        let boxed = (0..960, 0..960, 1..30, 1..30, any::<bool>());
+        let extra = proptest::collection::vec(boxed, 0..3);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&(extra, 8..=16), |(extra, side)| {
+                let mut parts = square_grid(0, 0);
+                for k in 0..cells * cells {
+                    // Corner touches where `side` fills the cell.
+                    let (x, y) = (k % cells * 32 + k / cells % 2 * 16, k / cells * 16);
+                    parts.push(vec![square(x, y, x + side, y + side)]);
+                }
+                for (x, y, w, h, bow) in extra {
+                    parts.push(vec![if bow {
+                        ring(&[(x, y), (x + w, y + h), (x + w, y), (x, y + 2 * h)])
+                    } else {
+                        square(x, y, x + w, y + h)
+                    }]);
+                }
+                let alone = parts
+                    .iter()
+                    .map(|p| check_polygons(&[p]))
+                    .find(|c| c.is_err());
+                let pairs = (0..parts.len()).any(|i| {
+                    (i.max((cells * cells) as usize)..parts.len())
+                        .any(|j| i != j && parts_cross(&parts[i], &parts[j]))
+                });
+                let verdict = check_polygons(&parts);
+                prop_assert_eq!(verdict.is_err(), alone.is_some() || pairs);
+                prop_assert_eq!(verdict, one_worker(|| check_polygons(&parts)));
+                seen.borrow_mut()
+                    .extend(verdict.err().map(|d| format!("{d:?}")));
+                Ok(())
+            })
+            .unwrap();
+        for defect in [Defect::RingSelfTouch, Defect::PartsOverlap] {
+            assert!(seen.borrow().contains(&format!("{defect:?}")));
+        }
     }
 
     /// A few vertices on a small grid, so that edges cross, overlap, touch
