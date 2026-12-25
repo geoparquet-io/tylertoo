@@ -738,18 +738,31 @@ pub(crate) fn first_names(schema: &Schema) -> HashMap<String, String> {
 
 /// The name the overview `schema` has for the column that is `name` in its
 /// data; `None` if that is `name` itself, or no column of it.
-pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
-    let is =
-        |f: &arrow_schema::Field| f.name() == name && !crate::overview::levels::is_own_column(f);
-    if schema.fields().iter().any(|f| is(f)) {
+pub(crate) fn exact_file_name(schema: &Schema, name: &str) -> Option<String> {
+    if has_data_column(schema, |n| n == name) {
         return None;
     }
-    // Of two names that differ only in case, one is not a first name.
-    let exact = (schema_renames(schema).into_iter())
-        .find(|(file, source)| source == name && schema.index_of(file).is_ok());
-    let any_case =
-        || (first_names(schema).into_iter()).find(|(_, first)| first.eq_ignore_ascii_case(name));
-    exact.or_else(any_case).map(|(file, _)| file)
+    (schema_renames(schema).into_iter())
+        .find(|(file, source)| source == name && schema.index_of(file).is_ok())
+        .map(|(file, _)| file)
+}
+
+/// [`exact_file_name`], else the one that differs only in case.
+pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
+    exact_file_name(schema, name).or_else(|| {
+        if has_data_column(schema, |n| n.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        let mut found = (schema_renames(schema).into_iter()).filter(|(file, source)| {
+            source.eq_ignore_ascii_case(name) && schema.index_of(file).is_ok()
+        });
+        let (file, _) = found.next()?;
+        found.next().is_none().then_some(file)
+    })
+}
+
+fn has_data_column(schema: &Schema, is: impl Fn(&str) -> bool) -> bool {
+    (schema.fields().iter()).any(|f| is(f.name()) && !crate::overview::levels::is_own_column(f))
 }
 
 fn primary_name(geo: &Value) -> Option<&str> {

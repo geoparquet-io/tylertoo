@@ -5925,26 +5925,30 @@ struct ReadProduct {
 
 impl ReadProduct {
     fn new() -> Self {
+        Self::of(&RENAMED)
+    }
+
+    /// Of a source with the `columns`: strings for an `extent` or a `kind`.
+    fn of(columns: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let ints = |name: &str| {
-            let values: arrow_array::Int64Array = (0..40).map(Some).collect();
-            let field = arrow_schema::Field::new(name, arrow_schema::DataType::Int64, true);
-            (field, Arc::new(values) as arrow_array::ArrayRef)
-        };
+        let ints: arrow_array::Int64Array = (0..40).map(Some).collect();
+        let kinds: StringArray = (0..40).map(|i| Some(format!("e{}", i % 3))).collect();
+        let (ints, kinds) = (Arc::new(ints), Arc::new(kinds));
         let geoms: Vec<_> = (0..40)
             .map(|i| Some(geo::Point::new(f64::from(i), 1.0).into()))
             .collect();
-        let kinds: StringArray = (0..40).map(|i| Some(format!("e{}", i % 3))).collect();
-        let mut columns = RENAMED.map(ints);
-        columns[0] = (
-            Field::new("extent", arrow_schema::DataType::Utf8, true),
-            Arc::new(kinds),
-        );
+        let column = |name: &&str| {
+            let values: arrow_array::ArrayRef = match name.to_lowercase().as_str() {
+                "extent" | "kind" => kinds.clone(),
+                _ => ints.clone(),
+            };
+            (Field::new(*name, values.data_type().clone(), true), values)
+        };
         super::super::testutil::write_input_columns(
             &dir.path().join("in"),
             &geoms,
             true,
-            columns.to_vec(),
+            columns.iter().map(column).collect(),
         );
         let convert = crate::ConvertOptions {
             levels: super::super::convert::LevelPlan::ZoomRange {
@@ -6197,6 +6201,132 @@ fn options_name_a_read_products_columns_either_way() {
         error.contains(r#""input_row" is not a column of the input"#),
         "{error}"
     );
+}
+
+/// An option finds a column of an overview by the spellings that find it on
+/// the source, with the same tiles and warnings, or on neither.
+#[test]
+fn an_option_ignores_case_on_an_overview_as_on_its_source() {
+    use super::super::{cells, ladder, tiles::TilesOptions};
+    use crate::{AccumulateOp, AccumulateSpec};
+
+    type Set = fn(&mut TilesOptions, &str, &str);
+    let options: [(&str, bool, Set); 15] = [
+        ("include", false, |o, n, _| {
+            o.convert.properties.include = Some(vec![n.into()]);
+        }),
+        ("exclude", true, |o, n, _| {
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("sort key", false, |o, n, _| {
+            o.convert.sort_key = Some(n.into());
+        }),
+        ("sort key, excluded", false, |o, n, _| {
+            o.convert.sort_key = Some(n.into());
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("class rank", false, |o, _, k| {
+            let ranks = vec![("e1".into(), 1.0)];
+            o.convert.class_ranking = crate::ClassRanking::new(k, ranks, None).ok();
+        }),
+        ("entry zoom", false, |o, n, _| {
+            o.convert.entry_zoom = Some(ladder::EntryZoomSpec {
+                column: n.into(),
+                kind: ladder::EntryZoomKind::DenseRank { step: 1 },
+            });
+        }),
+        ("filter", true, |o, n, _| {
+            o.convert.filter = Some(format!("{n} > 5"));
+        }),
+        ("filter, excluded", true, |o, n, _| {
+            o.convert.filter = Some(format!("{n} > 5"));
+            o.convert.properties.exclude = vec![n.into()];
+        }),
+        ("accumulate", false, |o, n, _| {
+            o.convert.cluster = true;
+            o.convert.accumulate = vec![AccumulateSpec::new(n, AccumulateOp::Sum)];
+        }),
+        ("accumulate, cells", false, |o, n, _| {
+            o.convert.accumulate = vec![AccumulateSpec::new(n, AccumulateOp::Sum)];
+            o.cell_bands = vec![cells::CellBand::new(0, 1, cells::CellSystem::Grid)];
+            o.convert.levels = super::super::convert::LevelPlan::ZoomRange {
+                min_zoom: 2,
+                max_zoom: 2,
+            };
+        }),
+        ("cluster categories", false, |o, _, k| {
+            o.convert.cluster = true;
+            o.convert.cluster_categories = Some(k.into());
+        }),
+        ("feature order", false, |o, n, _| {
+            o.export.feature_order = FeatureOrder::Column {
+                name: n.into(),
+                descending: false,
+            };
+        }),
+        ("feature id", false, |o, n, _| {
+            o.export.feature_id = Some(n.into());
+        }),
+        ("string property", false, |o, n, _| {
+            o.export.string_properties = vec![n.into()];
+        }),
+        ("layer column", true, |o, _, k| {
+            (o.layer_name, o.layer_column) = (None, Some(k.into()));
+        }),
+    ];
+    let one: &[&str] = &["level", "Extent", "rank", "kind"];
+    let twins: &[&str] = &["LEVEL", "level", "extent", "Extent", "rank", "kind"];
+    let mut differ = Vec::new();
+    for columns in [one, twins] {
+        let mut product = ReadProduct::of(columns);
+        product.convert.levels = super::super::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 2,
+        };
+        let run = |input: &str, set: Set, (name, kind): (&str, &str)| {
+            let mut options = TilesOptions {
+                convert: product.convert.clone(),
+                layer_name: Some("x".into()),
+                ..Default::default()
+            };
+            set(&mut options, name, kind);
+            let (input, to) = (product.path(input), product.path("tiles"));
+            let input = super::super::tiles::TilesInput::Path(input);
+            let report = super::super::tiles::convert_to_pmtiles(&input, &to, &options).ok()?;
+            let warnings = match report {
+                super::super::tiles::TilesOutcome::Converted(r) => r.convert.diagnostics,
+                _ => Vec::new(),
+            };
+            let warnings: Vec<_> = warnings
+                .iter()
+                .map(ToString::to_string)
+                // Of the source's own columns, not of an option.
+                .filter(|w| !w.contains("collides"))
+                .collect();
+            Some((decoded_property_names(&to), warnings))
+        };
+        for (option, any_case, set) in options {
+            for names in [
+                ("level", "Extent"),
+                ("LEVEL", "extent"),
+                ("Level", "EXTENT"),
+                ("rank", "kind"),
+                ("RANK", "KIND"),
+            ] {
+                let (source, overview) = (run("in", set, names), run("ov", set, names));
+                if source != overview {
+                    differ.push(format!("{option} {names:?}: {source:?}, {overview:?}"));
+                }
+                if names.0 == "RANK" {
+                    assert_eq!(source.is_some(), any_case, "{option}");
+                    let warned = source
+                        .is_some_and(|(_, w)| w.iter().any(|w| w.contains("nothing to drop")));
+                    assert_eq!(warned, option.contains("exclude") && any_case, "{option}");
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
 }
 
 /// The decoded parquet's property column names (everything `decode`

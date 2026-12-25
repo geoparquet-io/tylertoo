@@ -497,8 +497,7 @@ fn a_renamed_column_is_found_by_its_exact_name_first() {
     let named = |name| super::file_name(&schema, name);
     assert_eq!(named("level").as_deref(), Some("level_"));
     assert_eq!(named("LEVEL").as_deref(), Some("LEVEL__"));
-    // Neither: the one that publishes under it.
-    assert_eq!(named("Level").as_deref(), Some("LEVEL__"));
+    assert_eq!(named("Level"), None);
     assert_eq!(named("level_"), None);
 }
 

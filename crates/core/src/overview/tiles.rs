@@ -1221,7 +1221,7 @@ pub(super) fn with_first_names<'a>(
             })
         })
     };
-    super::convert::rename_columns(&mut options.convert, &first_name);
+    super::convert::rename_columns(&mut options.convert, &first_name, &first_name);
     let export = &mut options.export;
     let order = match &mut export.feature_order {
         FeatureOrder::Column { name, .. } => Some(name),
