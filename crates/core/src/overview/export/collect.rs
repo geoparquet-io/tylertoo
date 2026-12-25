@@ -149,20 +149,22 @@ pub(super) fn fill_level_store(
 pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 
 /// The most MiB of members the coarse levels' shared store takes, and what
-/// backs it: no more memory than `store_ram`, the store grant. With 512 MiB
-/// of its own, Moldova without simplification peaked at 2.7 to 4.0 GB where
-/// main peaks at 2.6, and a run under a memory limit held that on top of the
-/// level groups, priced at the same limit. `auto` and `speed` keep half of
-/// the grant once the store is filled, which spares a small file most of the
-/// spill. `bounded` takes the levels that fit the grant: with more, that
-/// Moldova export peaked a quarter above main's.
+/// backs it. `speed` keeps them all in RAM. The others hold no more than
+/// `store_ram`, the store grant: with 512 MiB of its own, Moldova without
+/// simplification peaked at 2.7 to 4.0 GB under `auto` where main peaks at
+/// 2.6, and a run under a memory limit held that on top of the level groups,
+/// priced at the same limit. `auto` keeps half of the grant once the store is
+/// filled, which spares a small file most of the spill. `bounded` takes the
+/// levels that fit the grant: with more, that Moldova export peaked a quarter
+/// above main's.
 pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize, StoreBacking) {
-    let (limit, resident) = match profile {
-        MemoryProfile::Bounded => (store_ram >> 20, 0),
-        MemoryProfile::Auto | MemoryProfile::Speed => (COARSE_MEMBERS_MIB, store_ram / 2),
+    let (limit, backing, resident) = match profile {
+        MemoryProfile::Bounded => (store_ram >> 20, SinkBacking::Spill, 0),
+        MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
+        MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
     };
     let backing = StoreBacking {
-        backing: SinkBacking::Spill,
+        backing,
         ram_budget: store_ram - resident,
         resident,
     };

@@ -376,17 +376,16 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
 }
 
 /// The coarse levels' store fits the store grant, which is all that is charged
-/// for it, under every profile.
+/// for it, but under `speed`, which spills nothing.
 #[test]
 fn the_coarse_store_holds_no_more_than_its_grant() {
-    for profile in [
-        MemoryProfile::Bounded,
-        MemoryProfile::Auto,
-        MemoryProfile::Speed,
-    ] {
+    for profile in [MemoryProfile::Bounded, MemoryProfile::Auto] {
         for store_ram in [0, 1, MEMBER_STORE_RAM_BUDGET] {
             let (_, backing) = coarse_backing(profile, store_ram);
+            assert!(matches!(backing.backing, SinkBacking::Spill));
             assert_eq!(backing.ram_budget + backing.resident, store_ram);
         }
     }
+    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1);
+    assert!(matches!(speed.backing, SinkBacking::Ram));
 }
