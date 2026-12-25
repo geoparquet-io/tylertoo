@@ -2293,7 +2293,7 @@ fn preflight_with_memory_limit(
     if matches!(overview, Some((_, Layout::Product))) {
         super::convert::settle_other_geometries(
             source,
-            &renames,
+            (input_schema, &renames),
             &mut other_geometries,
             diagnostics,
         )?;

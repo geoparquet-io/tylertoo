@@ -1042,6 +1042,7 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         let geo: serde_json::Value = serde_json::from_str(geo.value.as_deref().unwrap()).unwrap();
         let warns = (report.diagnostics.iter()).any(|d| d.to_string().contains("\"centre\""));
         assert_eq!(geo["columns"]["centre"].get("epoch"), None);
+        assert_eq!(geo["columns"]["centre"].get("orientation"), None);
         Ok::<_, String>((geo["columns"]["centre"].get("crs").cloned(), warns))
     };
     let with = |key: &str, value: serde_json::Value| {
@@ -1057,7 +1058,17 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         (plain.clone(), unknown.clone(), None),
         (with("crs", id(2154)), plain.clone(), None),
         (with("epoch", 2020.5.into()), plain.clone(), None),
-        // The other part does not say that it is a geometry.
+        // One part does not say that it is a geometry, and may be the first.
+        (
+            serde_json::Value::Null,
+            with("orientation", "counterclockwise".into()),
+            None,
+        ),
+        (
+            with("orientation", "counterclockwise".into()),
+            serde_json::Value::Null,
+            None,
+        ),
         (with("crs", id(2154)), serde_json::Value::Null, None),
         (
             with("crs", id(2154)),
@@ -1075,8 +1086,12 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         let want = declared.clone().unwrap_or(Some(serde_json::Value::Null));
         assert_eq!((crs, warns), (want, declared.is_none()), "{a} {b}");
     }
-    let err = run(with("edges", "spherical".into()), plain).unwrap_err();
-    assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+    let round = with("edges", "spherical".into());
+    let silent = serde_json::Value::Null;
+    for (a, b) in [(&round, &plain), (&round, &silent), (&silent, &round)] {
+        let err = run(a.clone(), b.clone()).unwrap_err();
+        assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+    }
 }
 
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the

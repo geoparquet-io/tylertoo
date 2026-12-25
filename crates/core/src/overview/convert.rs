@@ -6487,45 +6487,49 @@ pub(super) fn other_geometries(
 }
 
 /// Leave in `declared`, the first part's [`other_geometries`] under their names
-/// in the file, only what every part of `source` says: one declaration stands
-/// for the rows of all. `renames` has the (input, file) names that differ.
+/// in the file of `schema`, only what every part of `source` says: one
+/// declaration stands for the rows of all. A part that does not call the column
+/// a geometry says nothing of it. `renames` has the (input, file) names that
+/// differ.
 ///
 /// # Errors
 /// Edges that differ: a file cannot say that they are unknown.
 pub(super) fn settle_other_geometries(
     source: &ConvertSource,
-    renames: &[(String, String)],
-    declared: &mut [(String, serde_json::Value)],
+    (schema, renames): (&Schema, &[(String, String)]),
+    declared: &mut Vec<(String, serde_json::Value)>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ConvertError> {
-    if declared.is_empty() {
-        return Ok(());
-    }
     let parts = source.resolved_schemas()?;
     let said = parts.iter().map(|part| {
-        let primary = part
-            .geometry_name()
-            .and_then(|n| part.schema().index_of(n).ok());
+        let primary = part.geometry_name();
+        let primary = primary.and_then(|n| part.schema().index_of(n).ok());
         other_geometries(part.schema(), primary.unwrap_or(usize::MAX))
     });
-    let said: Vec<HashMap<_, _>> = said.map(|part| part.into_iter().collect()).collect();
+    let said: Vec<Vec<_>> = said.collect();
+    // The first part may be the one that says nothing.
+    for (input, entry) in said.iter().skip(1).flatten() {
+        let name = renames.iter().find(|(from, _)| from == input);
+        let name = name.map_or(input, |(_, to)| to);
+        let bytes = schema.field_with_name(name).is_ok_and(is_bytes);
+        if bytes && !declared.iter().any(|(n, _)| n == name) {
+            declared.push((name.clone(), entry.clone()));
+        }
+    }
     for (name, entry) in declared {
         let input = renames.iter().find(|(_, to)| to == name);
         let input = input.map_or(&*name, |(from, _)| from);
         let mut unknown = false;
-        for (i, other) in said.iter().enumerate().skip(1) {
-            // A part that does not call the column a geometry has no CRS for it.
-            let Some(other) = other.get(input) else {
-                unknown = true;
-                continue;
+        for (i, part) in said.iter().enumerate() {
+            let other = part.iter().find(|(n, _)| n == input).map(|(_, e)| e);
+            let get = |key| other.and_then(|o| o.get(key));
+            let edges = |v: Option<&serde_json::Value>| {
+                v.and_then(serde_json::Value::as_str) == Some("spherical")
             };
-            let edges = |v: &serde_json::Value| {
-                v.get("edges").and_then(|e| e.as_str()) == Some("spherical")
-            };
-            if edges(entry) != edges(other) {
+            if edges(entry.get("edges")) != edges(get("edges")) {
                 return Err(crate::input::InputError::IncompatiblePartition {
                     first: source.parts()[0].display_name(),
-                    offender: source.parts()[i].display_name(),
+                    offender: source.parts()[i.max(1)].display_name(),
                     detail: format!(
                         "geometry column {input:?} has different `edges` in its geo metadata \
                          (an overview file declares one kind of edges for all rows)"
@@ -6533,9 +6537,10 @@ pub(super) fn settle_other_geometries(
                 }
                 .into());
             }
-            unknown |= !same_crs(entry.get("crs"), other.get("crs"))
-                || entry.get("epoch") != other.get("epoch");
-            if entry.get("orientation") != other.get("orientation") {
+            unknown |= other.is_none()
+                || !same_crs(entry.get("crs"), get("crs"))
+                || entry.get("epoch") != get("epoch");
+            if entry.get("orientation") != get("orientation") {
                 entry.as_object_mut().map(|e| e.remove("orientation"));
             }
         }
