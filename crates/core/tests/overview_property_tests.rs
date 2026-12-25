@@ -228,7 +228,7 @@ proptest! {
     ///   entering sets are disjoint and their sizes sum to the input
     ///   row count (nothing dropped, nothing duplicated);
     /// - drawn counts are monotone non-decreasing with level and the
-    ///   finest (canonical) level contains every feature (spec §2.4).
+    ///   finest (canonical) level contains every feature (spec §2.3).
     #[test]
     fn assign_structural_invariants(
         feats in features(48),
@@ -327,7 +327,7 @@ proptest! {
     /// - a feature is never PROMOTED to a coarser level than cell-winner
     ///   assigned (the budget only defers);
     /// - every non-canonical level respects its budget ceiling;
-    /// - the canonical level keeps every feature (spec §2.4);
+    /// - the canonical level keeps every feature (spec §2.3);
     /// - `enabled = false` is a byte-for-byte identity;
     /// - the whole stage is deterministic.
     #[test]

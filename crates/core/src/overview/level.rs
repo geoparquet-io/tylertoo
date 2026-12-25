@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// Footer metadata key under which the overviews JSON object is stored.
 ///
-/// Per spec §3.1 / Q2 (approved): the incubation key is `geo:overviews`,
+/// Per spec §3.1: the incubation key is `geo:overviews`,
 /// designed for verbatim merger into the `geo` metadata via the official
 /// GeoParquet spec process. Implementations MUST keep it a single named
 /// constant so the eventual rename is a one-line change.
@@ -26,7 +26,7 @@ pub const WEBMERC_CIRCUMFERENCE_M: f64 = 40_075_016.69;
 /// Assumed tile-band reference for the GSD derivation (§5.2, ~4x a 256px tile).
 pub const GSD_TILE_BASE: f64 = 1024.0;
 
-/// The coordinates a file's geometry is stored in (spec Q3 / §7.1).
+/// The coordinates a file's geometry is stored in (spec §7.1).
 ///
 /// Convert computes in Web Mercator meters whatever the input stores (#870): each
 /// geometry goes through `Crs::geometry_to_mercator` as it is decoded.
@@ -69,7 +69,7 @@ impl Crs {
 /// an explicit tile-band `base` instead of the [`GSD_TILE_BASE`] default.
 ///
 /// `gsd(z, base) = 40_075_016.69 / base / 2^z`. The `base` is the cogp-rs
-/// CLI-configurable knob (spec Q6): a larger base yields smaller GSDs at every
+/// CLI-configurable knob (spec §5.2): a larger base yields smaller GSDs at every
 /// zoom (finer detail retained / less thinning), a smaller base yields larger
 /// GSDs (coarser / more thinning). See `docs/reference/tuning.md`.
 pub fn gsd_with_base(z: u8, base: f64) -> f64 {
@@ -165,7 +165,7 @@ pub struct Generalization {
     /// Engine identifier, e.g. `"tylertoo 0.6.0"`.
     pub engine: String,
     /// OPTIONAL GSD tile-band base used to derive per-level GSDs from zooms
-    /// (spec §5.2 / Q6; the cogp-rs `base` knob). Absent when the default
+    /// (spec §5.2; the cogp-rs `base` knob). Absent when the default
     /// [`GSD_TILE_BASE`] (1024) was used — the footer `levels[].gsd` already
     /// imply it — and present (a single named provenance value) only when a
     /// non-default `--gsd-base` was chosen. Readers MUST tolerate its absence.
@@ -185,7 +185,7 @@ pub struct Generalization {
     pub cascade: Option<bool>,
     /// OPTIONAL below-tolerance collapse disposition (§3.5, additive;
     /// informative; #279). `"point"` when sub-visibility polygons were
-    /// collapsed to representative points (`--collapse`, spec Q4 opt-in) or
+    /// collapsed to representative points (`--collapse`, spec §7.5) or
     /// `"square"` when they emitted area-dithered ~1×GSD placeholder squares
     /// (`--collapse-square`, tippecanoe tiny-polygon reduction). Absent when
     /// they were dropped (the default) or on files written before this field
@@ -282,7 +282,7 @@ pub struct Generalization {
     /// and every level finer than `z` is missing. A consumer MUST
     /// NOT treat such a file as a complete pyramid: tylertoo's export refuses
     /// to emit zooms past `z`, and the validator reports the file as not
-    /// conforming (§2.4 cannot hold). Absent on every complete file, which
+    /// conforming (§2.3 cannot hold). Absent on every complete file, which
     /// keeps their footers byte-identical to before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_ceiling: Option<u8>,

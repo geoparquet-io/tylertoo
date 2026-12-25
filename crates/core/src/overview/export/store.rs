@@ -262,6 +262,9 @@ pub(super) struct ExportWorkTally {
     /// Per one-level store fill: the members in flight and the units of the
     /// wave grant sized for them.
     pub(super) fill_grants: Vec<(usize, usize)>,
+    /// Per wave a level group collected: the bytes the gate charged it and
+    /// the bytes its members hold.
+    pub(super) wave_charges: Vec<(u64, u64)>,
     /// [`Pass2Knobs::stall_first_wave`].
     pub(super) stall_first_wave: bool,
     /// The most encoded waves a level group held unwritten at once.
@@ -475,13 +478,9 @@ pub(super) struct LevelRead {
     pub(super) profile: MemoryProfile,
 }
 
-/// Choose a multi-wave level's store backing under `budget` (#740): RAM
-/// when the level's planned members fit [`MemoryPhase::ExportCollect`]
-/// after the drain's widest wave, otherwise spill, keeping as many bytes
-/// resident as the grant covers and spilling only the remainder. Members
-/// are priced packed, and the wave's encoding tiles at what that adds. Spills whole when RAM or
-/// the member size is unknown. Returns the grants the level holds until
-/// its last wave is written.
+/// A multi-wave level's store backing (#740): what `budget` affords beside the
+/// drain's widest wave stays in RAM, nothing under `bounded`, and the rest
+/// spills. Returns the grants the level holds until its last wave is written.
 pub(super) fn level_read_backing(
     read: LevelRead,
     plan: &LevelPlan,
@@ -521,13 +520,11 @@ pub(super) fn level_read_backing(
         level_members,
         0,
     );
+    let room = (affordable as u64).saturating_mul(per_member);
     let affordable = if affordable == usize::MAX {
         "unlimited".to_string()
     } else {
-        format!(
-            "{} MiB",
-            (affordable as u64).saturating_mul(per_member) >> 20
-        )
+        format!("{} MiB", room >> 20)
     };
     log::debug!(target: LOG_TARGET,
         "[profile]     z{} level store grants: wave {} MiB ({wave_members} members), \
@@ -538,14 +535,20 @@ pub(super) fn level_read_backing(
         level.bytes() >> 20,
         (level_members as u64).saturating_mul(per_member) >> 20,
     );
-    let backing = if level.units >= level_members {
-        StoreBacking {
-            backing: SinkBacking::Ram,
-            ..spill
-        }
+    // Members can weigh more than their price, so a level that fits is still held to `room`.
+    let resident = if level.units >= level_members {
+        room
     } else {
-        let resident = usize::try_from(level.bytes()).unwrap_or(usize::MAX);
-        StoreBacking { resident, ..spill }
+        level.bytes()
+    };
+    let backing = StoreBacking {
+        backing: if read.profile == MemoryProfile::Speed {
+            SinkBacking::Ram
+        } else {
+            SinkBacking::Spill
+        },
+        resident: usize::try_from(resident).unwrap_or(usize::MAX),
+        ..spill
     };
     (backing, vec![wave, level])
 }
@@ -799,9 +802,33 @@ pub(super) struct MemberSpill {
     pub(super) writer: BufWriter<File>,
     pub(super) read: File,
     /// Keeps the anonymous temp file alive (unlinked on drop).
-    _temp: NamedTempFile,
+    pub(super) temp: NamedTempFile,
     pub(super) offset: u64,
     pub(super) segments: Vec<Vec<Vec<SpillSegment>>>,
+}
+
+impl MemberSpill {
+    /// An empty file with room for the segments of each of `buckets`.
+    fn open(
+        buckets: &[Vec<Vec<PackedMember>>],
+        spill_dir: Option<&Path>,
+    ) -> Result<Self, ExportError> {
+        let temp = spill_temp_file(spill_dir)?;
+        Ok(MemberSpill {
+            names: SpillNames::default(),
+            writer: BufWriter::new(temp.reopen()?),
+            read: temp.reopen()?,
+            temp,
+            offset: 0,
+            segments: buckets.iter().map(|w| vec![Vec::new(); w.len()]).collect(),
+        })
+    }
+
+    fn write_error(&self, e: std::io::Error) -> std::io::Error {
+        let dir = self.temp.path().parent().unwrap_or(Path::new("."));
+        let what = format!("cannot write a spill file in {}: {e}", dir.display());
+        std::io::Error::new(e.kind(), what)
+    }
 }
 
 /// One spill segment: `members` records at `(offset, len)` in the file.
@@ -832,8 +859,11 @@ pub(super) struct MemberStore {
     pub(super) bucket_bytes: Vec<Vec<usize>>,
     /// Total estimated bytes across all in-RAM buckets.
     pub(super) buffered_bytes: usize,
-    /// Present under spill backing only.
+    /// Whether buckets past the ceiling below spill.
+    pub(super) spills: bool,
+    /// The spill file and its place, opened by the first flush.
     pub(super) spill: Option<MemberSpill>,
+    pub(super) spill_dir: Option<PathBuf>,
     /// The in-RAM ceiling for not-yet-flushed buckets under spill backing.
     /// It starts at the run's [`MemoryPhase::ExportCollect`] grant (a model
     /// price, [`MEMBER_STORE_RAM_BUDGET`]) and, once the first
@@ -865,7 +895,7 @@ impl MemberStore {
         backing: SinkBacking,
         ram_budget: usize,
         spill_dir: Option<&Path>,
-    ) -> Result<Self, ExportError> {
+    ) -> Self {
         let shape: Vec<usize> = plans.iter().map(LevelPlan::wave_count).collect();
         let buckets = shape
             .iter()
@@ -873,37 +903,20 @@ impl MemberStore {
             .collect();
         let bucket_bytes = shape.iter().map(|&w| vec![0usize; w]).collect();
         let bucket_count = shape.iter().sum();
-        let spill = match backing {
-            SinkBacking::Ram => None,
-            SinkBacking::Spill => {
-                let temp = spill_temp_file(spill_dir)?;
-                let writer = BufWriter::new(temp.reopen()?);
-                let read = temp.reopen()?;
-                Some(MemberSpill {
-                    names: SpillNames::default(),
-                    writer,
-                    read,
-                    _temp: temp,
-                    offset: 0,
-                    segments: shape
-                        .iter()
-                        .map(|&w| (0..w).map(|_| Vec::new()).collect())
-                        .collect(),
-                })
-            }
-        };
-        Ok(MemberStore {
+        MemberStore {
             buckets,
             bucket_bytes,
             buffered_bytes: 0,
-            spill,
+            spills: matches!(backing, SinkBacking::Spill),
+            spill: None,
+            spill_dir: spill_dir.map(Path::to_path_buf),
             buffer: ram_budget,
             resident: 0,
             pushed_members: 0,
             pushed_bytes: 0,
             bucket_count,
             flush_time: Duration::ZERO,
-        })
+        }
     }
 
     /// Whether the store was filled for `level`.
@@ -950,7 +963,7 @@ impl MemberStore {
                 .saturating_mul(per_member);
             self.buffer = self.buffer.min(need);
         }
-        if self.spill.is_some() && self.buffered_bytes > self.ram_budget() {
+        if self.spills && self.buffered_bytes > self.ram_budget() {
             // Flush half of the fill buffer at a time, so a store with a
             // resident grant spills only what does not fit.
             self.flush_largest_until(self.ram_budget() - self.buffer / 2)?;
@@ -989,10 +1002,10 @@ impl MemberStore {
             return Ok(());
         }
         let t_flush = Instant::now();
-        let spill = self
-            .spill
-            .as_mut()
-            .expect("flush_bucket requires spill backing");
+        let spill = match &mut self.spill {
+            Some(spill) => spill,
+            none => none.insert(MemberSpill::open(&self.buckets, self.spill_dir.as_deref())?),
+        };
         for m in &members {
             spill.names.register(m.props.names());
         }
@@ -1014,7 +1027,7 @@ impl MemberStore {
                 })
                 .collect();
             for (buf, n) in encoded {
-                spill.writer.write_all(&buf)?;
+                (spill.writer.write_all(&buf)).map_err(|e| spill.write_error(e))?;
                 spill.segments[level][wave].push(SpillSegment {
                     offset: spill.offset,
                     len: buf.len() as u64,
@@ -1043,7 +1056,7 @@ impl MemberStore {
     /// every segment.
     pub(super) fn finish_fill(&mut self) -> Result<(), ExportError> {
         use std::io::Write;
-        if self.spill.is_some() {
+        if self.spills {
             if self.resident > 0 {
                 self.flush_largest_until(self.resident)?;
             } else {
@@ -1054,11 +1067,9 @@ impl MemberStore {
                 }
             }
             let t_flush = Instant::now();
-            self.spill
-                .as_mut()
-                .expect("spill checked above")
-                .writer
-                .flush()?;
+            if let Some(spill) = &mut self.spill {
+                spill.writer.flush().map_err(|e| spill.write_error(e))?;
+            }
             self.flush_time += t_flush.elapsed();
         }
         Ok(())

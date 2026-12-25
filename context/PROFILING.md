@@ -14,8 +14,8 @@ headroom that overlap.
 
 Feature count, vertices, properties, and emitted tiles determine memory
 needs. A country boundary alone gives no memory bound. Planet scale needs
-larger RAM or sharding. Spilling pass 2 does not spill pass 1 or the archive
-directory. The calculations below explain those limits.
+larger RAM or sharding. Export can spill its members; nothing spills pass 1
+or the archive directory. The calculations below explain those limits.
 
 ### Measured peaks
 
@@ -23,7 +23,8 @@ Peak resident memory of `tylertoo tiles` on three inputs, measured with
 `/usr/bin/time -v` on a 64-core aarch64 host with 123 GB of RAM, each run
 inside a 24 GB cgroup (`systemd-run -p MemoryMax=24G`), median of three
 runs. Input features is the input's row count. These are measurements;
-the arithmetic below is not.
+the arithmetic below is not. They were taken at 79b30fdd, with the engine
+that the feature-once format (#840) and the integer grid (#870) replaced.
 
 | Input | Profile | Input features | Peak RSS (GiB) |
 | --- | --- | ---: | ---: |
@@ -56,14 +57,12 @@ encodes get 25%. Each grant reduces what later phases can use. With
 The shares start at 1.92 GiB and 4.8 GiB; earlier grants reduce them.
 These are budget calculations, not a promise about total process memory.
 
-- `auto` sizes concurrency to the allowance and spills output when needed.
-- `bounded` spills output and caps readers at 4 and queues at 4 batches
-  per reader, and holds at most 4 batches in flight through pass 2. Row-group encodes start with at most 4. The buffered drain can
-  add encodes using released batch memory, limited by headroom below the
-  prior RSS peak and the thread count. The drain can also decode up to 4 spilled batches at once, funded by
-  `MemoryBudget::drain_widths` from existing grants: the encode grant above
-  its floor, then the finished read's.
-- `speed` takes the requested concurrency and keeps output in RAM.
+- `auto` sizes concurrency to the allowance. Export spills the members that
+  do not fit.
+- `bounded` caps the read at 4 readers and 4 batches per reader, pass 2 at 4
+  batches in flight, and the writer at 4 row-group encodes. Export scans with
+  one reader, reads a level with at most 4, and spills its member stores.
+- `speed` takes the requested concurrency and keeps export's members in RAM.
 
 All profiles retain minimum working units. A read or compute window needs
 at least one batch. The writer needs up to 4 encodes, pool permitting.
@@ -166,78 +165,38 @@ memory check. A user-set limit sets both ceilings and skips the memory check.
 Free memory can affect the result. Pass 1 decides once, and a saved `--plan`
 carries the decision for shards and replays.
 The guard prices each line at `56 + 16 × vertices` bytes. The chain stage
-needs further workspace and keeps per-level results. See
-[chain-stage memory](../docs/OVERVIEW_TUNING.md#chain-stage-memory).
+needs further workspace and keeps per-level results.
 `--no-coalesce-lines` removes that work but changes generalization.
 `--coalesce-max-level-rows` changes both guard limits and can change output.
 
-### Pass 2: batches, sink, and spill
+### Pass 2: batches and encodes
+
+Pass 2 reads the input once and writes each row once. It holds four things:
+the read-ahead, the window of batches it computes, the rows that wait for
+their row group to fill, and the row groups that encode. It keeps no level
+in memory and spills nothing.
 
 [`read.rs`](../crates/core/src/overview/read.rs) prices a decoded input row
 as `p = 2 × ceil(selected column bytes / selected rows) + 8 × columns`.
 It uses uncompressed footer bytes, or larger raw byte-array sizes.
-Generated integer count columns add 8 B each plus validity bits. A read
+Generated integer columns, such as the point count, add 8 B plus validity bits
+for each level. A read
 batch costs roughly `batch_rows × p`, capped at the reader's decoded-batch
 limit for admission. Each reader also holds its largest selected row group.
 The compute window prices a batch at `batch_rows × (1 + fanout) × p`.
-Here `fanout` counts planned output rows per input row across the active levels.
+Here `fanout` is the price of an output row over the price of an input row:
+1, plus the share of the generated columns.
 
-Let `B` count buffered output rows, excluding a streamed canonical level,
-`g` the mean encoded geometry bytes, and `I` the source row count. In
-[`memory.rs`](../crates/core/src/overview/memory.rs), the model prices an unshared sink
-at `B × p` when footer prices exist. Otherwise the row model is
-`256 + 2g` bytes in duplicating mode or `256 + 4g` in partitioning mode;
-without a geometry size the fallbacks are 8192 and 16384 B/row.
+The rows that wait are bounded by `GroupCap`
+([`levels/writer.rs`](../crates/core/src/overview/levels/writer.rs)): when
+32 MiB (`ROW_GROUP_BYTES`) wait in all unfilled row groups together, the
+largest group ends. The cap doubles where a file would otherwise pass
+Parquet's limit of 32,768 row groups. The writer reserves its share before the encodes are sized.
 
-For shared RAM batches, let `J = min(B, I)`. The estimate becomes:
-
-```
-min(B × p, J × (p + 256) + (B − J) × g + 16 × B)
-```
-
-If `g` is unknown, that term uses `p`. Levels share properties once per source batch. Each level keeps geometry
-positions and counts.
-This path needs duplicating mode, cascading simplification, no clustering,
-and more than one buffered level. Each level still adds memory.
-For example, `B = 20M`, `I = 10M`, `p = 1000`, `g = 100` gives
-`min(20 GB, 12.56 + 1 + 0.32 GB)` = 13.88 GB (12.93 GiB).
-
-[`pipeline.rs`](../crates/core/src/overview/pipeline.rs) compares that
-estimate with the allowance left after grants, and with 150% of it when
-footer prices exist (`FOOTER_PRICED_RAM_ADMIT_PERCENT`, #876): `p` uses the
-worst decoded ratio measured and `g` the input's full-resolution geometry.
-NZ parcels estimated 12.2 GiB for a sink that measured 4.8 GiB, and Mato
-Grosso 15.0 GiB for 4.3 GiB. A sink that does not fit is caught by the
-runtime check below. `auto` also spills
-partitioning output above 2 million buffered rows. During RAM buffering it measures
-Arrow bytes plus a 256 B floor per materialized row. The tuner counts shared source rows once; each level adds its own arrays. After each
-input batch the tuner switches once to spill when `held bytes + window ×
-largest input batch's bytes so far` passes its budget, or, from 1,024
-observed rows, when `held bytes + remaining planned rows × observed
-bytes/row` does. Arrow array accounting can
-count shared buffers more than once, so this remains a sizing estimate.
-
-`bounded` spills LZ4 IPC; an `auto` spill uses raw IPC. The cgroup page-cache
-reservation models spill at `0.4 × B × row price` for LZ4 and
-`1.0 × B × row price` for raw IPC. It reserves that cost before grants only
-when the spill fits the allowance. This ratio is a code constant, not a
-compression measurement for the current input. Each spilled level has a
-2-batch queue plus the batch its writer consumes. Those add roughly
-`3 × batch_rows × p × spilled_levels` bytes, plus the producer's current
-batch and IPC codec workspace. Put `--spill-dir` on real disk: tmpfs
-charges the spill itself to RAM.
-
-The initial row-group encode grant takes 25% of the remaining allowance,
-priced for Arrow rows and encoded chunks. One encode costs
-`5 × planned rows/group × output row price` in the model. A drain slot
-prices at least one WKB chunk of rows. During the buffered drain,
-`MemoryBudget::drain_encodes` can reuse memory the finished read and
-compute window held. Reuse stops at their grants or the RSS headroom
-below the prior peak. It adds only the slots that fit, up to the thread
-count. Before that, `MemoryBudget::drain_widths` funds up to 4 indexed
-spill decoders from the same grants. It prices each window at the largest
-spilled batch plus codec scratch, for the decoders and 2 more batches, plus
-the decoder stacks. These are admission estimates, not measured peaks.
+The row-group encodes take 25% of the remaining allowance. One encode costs
+`5 × planned bytes per row group` in the model (`ENCODE_COPIES`): the Arrow
+rows, the WKB built from them, the column writers' pages and the encoded
+chunks. These are admission estimates, not measured peaks.
 
 ### Export: tile counts and active members
 
@@ -251,21 +210,29 @@ can coexist. At 80 million occupied tiles, payload alone is
 peak. The full map rate depends on occupancy and allocator overhead.
 Neither profile spills these maps.
 
-For active clipped members, the current admission model is
-`q = 2 × stored bytes/row + 224 + 120 × published properties`.
-The default merge valve adds 400 B/member to wave, group, and store sizing.
-For a 100-byte stored row with four properties, `q = 904` B and the
-merge fit price is 1304 B/member. A million active members then price at
-1.30 GB (1.21 GiB), before separately charged caches and reader buffers.
-These constants model geometry and property values alongside encoding and
-valve workspace. They are not fixed struct widths. The property price was
-208 B before packed rows (#874); a row's properties are now one shared byte
-buffer, and each property measured 80–110 B; 120 B is the smallest round value
-that covers every measured shape with properties (four numeric set it), not
-the buffer's size.
+For clipped members, `MemberPrice`
+([`plan.rs`](../crates/core/src/overview/export/plan.rs)) has two parts,
+because a member waits with its geometry packed and only the tiles that encode
+unpack theirs:
 
-The spill fill buffer charges a member its struct, 16 B per coordinate, and
-its packed row's bytes. Each spilled member carries its row bytes verbatim
+```
+held     = stored bytes/row + 224 + 24 × published properties
+encoding = 2 × stored bytes/row + 224 + 120 × published properties
+```
+
+The default merge valve adds 400 B to `encoding`. About one tile per core
+encodes at once, and a worker that waits inside a tile can start another. So a wave is priced at `held` for all its members and at
+`encoding` for those of its densest tiles, one per core plus a quarter. For a
+100-byte stored row with four properties, `held` = 420 B and `encoding` =
+1304 B with the merge valve. A million members then cost 0.42 GB while they
+wait, plus 884 B for each one in a tile that encodes, before separately
+charged caches and reader buffers. These constants are fitted, not struct
+widths. A row's properties are one shared byte buffer, and each property
+measured 80–110 B while its tile encodes; 120 B is the smallest round value
+that covers every measured shape with properties.
+
+The spill fill buffer charges a member its struct, its packed geometry, and
+its packed row's bytes. Each spilled member carries these bytes verbatim
 and a table index; the schema tables stay in RAM beside the file and are
 small (one per distinct published column set).
 
@@ -273,7 +240,9 @@ Export collection and encoding use shares equivalent to half the probed
 memory without prior charges (`0.60 × 5/6 = 0.50`). Earlier grants
 reduce later ones. `auto` narrows waves and keeps only the level-store
 members that fit; `bounded` spills stores and uses its minimum wave shape.
-`speed` keeps members in RAM. Spill fill buffers start from a 128 MiB
+`speed` keeps members in RAM. The coarse levels share one store, sized as
+[the architecture notes](ARCHITECTURE.md#shared-read-of-the-coarse-levels)
+describe. Spill fill buffers start from a 128 MiB
 model and adjust to measured segment sizes. One tile is never split across
 partitions. The single-tile check uses a separate OOM probe. It checks
 `MemAvailable` and the hard cgroup limit, excluding `memory.high`. It refuses a tile above that
@@ -322,8 +291,6 @@ floor alone needs 49–62 GiB. Plan a larger host for the full-input coarse
 job, then size the shards separately. Do not treat 64 GiB as a planet
 budget or the historical 192 GiB failure as a new measured requirement.
 The planet-scale figures here are arithmetic, not measured peaks.
-For scheduler cache accounting, see
-[the scaling guide](../docs/guides/scaling.md#reading-a-jobs-maxrss).
 
 ### Design notes after 1.0
 
@@ -414,40 +381,36 @@ a write failure only logs — it never fails the conversion (see
     }
   },
   "pass2": {
-    "rows": 1000,                   // OUTPUT rows written across every level
+    "rows": 1000,                   // features drawn, summed over the levels
     "rows_per_sec": 43789.5,
-    "stage_secs": {                 // pass-2 stage breakdown, in seconds —
-      "read": 0.00237,              // folded across every level, including
-      "decode": 0.00251,            // the finest (#517): a fixed set of
-      "simplify": 0.00003,          // stages run in parallel across levels
-      "build": 0.00177,             // under the pipelined engine, so these
-      "drain": 0.0,                 // are core-seconds that can exceed
-      "spill_write": 0.0            // phase_walls.pass2's wall time
+    "stage_secs": {                 // pass-2 stage breakdown, in seconds:
+      "read": 0.00237,              // core-seconds, which can exceed
+      "decode": 0.00251,            // phase_walls.pass2's wall time
+      "simplify": 0.00003,
+      "build": 0.00177              // packing and building the output rows
     },
+    "writer_busy_secs": 0.0004,     // #810: the consumer's time in the writer
     "identical_steps": {            // cascade-fold steps that reused the
       "shared": 1632,               // previous level's geometry (#499);
-      "total": 26909,               // 0/0 when the fold never ran: a Serial
-                                    // run, or a single-level ladder
+      "total": 26909,               // 0/0 when the fold never ran:
+                                    // --no-cascade, or a single-level ladder
       "ratio": 0.0606
     },
-    "sink": {                       // #626, #852: accounted retained bytes
-      "bytes_per_row": 1872,        // per buffered output row; source rows
-                                    // shared across levels counted once,
-                                    // with a 256 B/materialized-row floor;
-                                    // null when nothing was buffered
-      "sampled_rows": 65536,        // buffered rows measured: every one
-                                    // of the pass
-      "projected_bytes": 12275712,  // bytes buffered + rows still planned
-                                    // x bytes_per_row; at the end of the
-                                    // pass, what was actually buffered
-      "budget_bytes": 34359738368,  // allowance left after earlier grants;
-                                    // 0 unless auto starts with RAM sinks
-      "downgraded_to_spill": false  // auto flipped the RAM sinks to spill
-    },                              // mid-pass because the projection
-                                    // passed the budget
-    "windows": {                    // #494: input batches the pass-2
-      "batches": 156,               // consumers took, summed over both
-                                    // reads (buffered levels + finest)
+    "budget": {                     // the memory ledger during pass 2
+      "limit_bytes": 34359738368,   // the probed figure and where it is from
+      "limit_source": "available memory (MemAvailable)",
+      "granted": {                  // bytes granted to each phase
+        "read-ahead": …,
+        "pass-2 compute": …,
+        "pass-2 encode": …
+      },
+      "reserved": { "writer": … },  // rows waiting for their row group
+      "total_granted": …,
+      "total_reserved": …,
+      "remaining": …
+    },
+    "windows": {                    // #494: input batches pass 2 took
+      "batches": 156,
       "windows": 31,                // how many windows they ran in
       "max_window": 8,              // the widest one: at most
                                     // in_flight / 2; stuck at 1 means
@@ -472,8 +435,8 @@ a write failure only logs — it never fails the conversion (see
     "failed_requests": 0,
     "unstaged_bytes": 0
   },
-  "levels": [                       // per WRITTEN level, writer order
-    { "rows": 1000, "spill_bytes": 0 }
+  "levels": [                       // per WRITTEN level, writer order:
+    { "rows": 1000 }                // the features it draws
   ],
   "peak_rss_mib": 29.28,            // BOUNDARY-sampled peak (see below); null
                                     // if RSS sampling is unavailable
@@ -523,9 +486,7 @@ a write failure only logs — it never fails the conversion (see
 }
 ```
 
-### `pass2.sink` and `pass1_memory_preflight` (#626, #543)
-
-These two are the memory-sizing pair, and they bracket the run.
+### `pass1_memory_preflight` (#543)
 
 `pass1_memory_preflight` is decided **before any data page is read**, from
 footer row counts and the selected assignment path: `rows × bytes_per_row`
@@ -535,28 +496,6 @@ path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 3.3. The dump records
 `bytes_per_row`. A `warned` verdict on a job that then died is the single most useful line in
 this dump. `not_checked` means a
 `--plan` replay, which builds no feature table.
-
-`pass2.sink` is decided **during** pass 2, by measurement rather than model.
-`bytes_per_row` averages retained bytes over all buffered output rows.
-Owned batches contribute their Arrow array bytes plus a 256-byte floor
-per row. Shared batches count their source rows once, including that floor,
-and add each level's own geometry positions and count arrays.
-See the [sink model](#pass-2-batches-sink-and-spill) for the sharing conditions. Before
-#626 `auto` charged a flat 4 KiB/row for the property columns without ever
-looking at them. Now, after each input batch, `auto` projects the bytes
-already buffered plus the rows still to come at the rate so far; when that
-passes `budget_bytes` it flushes the RAM sinks into spill files once mid-pass
-and `downgraded_to_spill` records it. The check runs for the whole pass, so a
-spatially sorted input with a sparse head and a dense tail is caught as the
-tail is buffered — at the latest when the bytes actually buffered reach the
-budget. Two known biases, both toward spilling early:
-`RecordBatch::get_array_memory_size` reports allocated capacity rather than
-live bytes, and it includes each array's fixed struct overhead, which a
-coarse level's few-row batches spread over few rows. Both are real RAM while
-the batches are held, so neither is subtracted.
-
-See `docs/guides/scaling.md` (*Sizing the coarse job's memory*) for how to turn `bytes_per_row`
-into a box size.
 
 ### `pass0` (#788)
 
@@ -623,7 +562,7 @@ boundary sample behind `peak_rss_mib`. It reports:
 A spike shorter than `interval_ms` that falls between two samples is still
 missed, so `true_peak_mib` is a lower bound on the real high-water mark,
 tighter than `peak_rss_mib`. Use it for sizing line-heavy or long-running
-jobs (#543's preflight guidance and the memory-envelope docs).
+jobs (#543's preflight guidance and the memory envelope above).
 `peak_rss_mib` stays for existing consumers of the field. `rss_sampler` is
 `null` only when profiling was off, which cannot happen for a line this
 dump actually wrote (the whole dump is a no-op then).
@@ -691,8 +630,8 @@ was on a cgroup v1 host, where `phase_cgroup` is `{}`, so the example shows
 
 Reading `memory.stat` makes the kernel flush per-CPU statistics, so
 `phase_cgroup` is taken only at phase boundaries, not on every tick.
-`docs/guides/scaling.md` (*Reading a job's MaxRSS*)
-walks an operator through putting these fields together.
+The sizing advice for users is in
+[the tuning reference](../docs/reference/tuning.md#memory).
 
 The four `phase_walls` phases are **disjoint** windows of one conversion, so
 `pass1 + assign + pass2 + writer_finish <= total` always holds; the
@@ -717,8 +656,6 @@ asserts the partition.
 > reader — the latter is now a bare `File::open` over already-parsed footer
 > metadata (#536 stopped re-parsing the footer per segment, ~5.5 s of CPU on
 > the Brazil fixture), so it is negligible rather than merely uncounted.
-> `pass2.stage_secs.spill_write` likewise moved off the consumer thread onto
-> each level's spill writer and is folded in when that thread is joined.
 
 > **`pass2.stage_secs.{decode,simplify,build}` grew in the #494 window
 > change, and that is not a regression.** Each stage times one batch's
@@ -732,12 +669,9 @@ asserts the partition.
 `pass1.stage_secs` and `pass2.stage_secs` are independent stage splits —
 they do not need to sum to their phase's `rows_per_sec` denominator or to
 `phase_walls`, since stages overlap across a producer/consumer pipeline
-(read/decode/simplify/build run on a reader thread while the writer thread
-drains finished batches). A stage split that sums to (near) zero while
-`rows` and `phase_walls` are non-zero is a bug, not a fast run — that
-inconsistency is exactly what shipped as #517 (the finest level's own
-stage timers were dropped) and is now covered by
-`crates/cli/tests/profile_json_dump.rs::profile_json_written_and_parses`.
+(the read and the compute run at the same time). A stage split that sums to
+(near) zero while `rows` and `phase_walls` are non-zero is a bug, not a fast
+run (#517); `profile_json_written_and_parses` covers it.
 
 ### Early warning
 
@@ -756,9 +690,9 @@ a run that wrote no line.
 
 ### What the dump does not contain
 
-The `[profile]` debug log carries a few per-level numbers the JSON only
-has as totals (for example each streamed level's `writer_busy`). Where the
-log and the dump disagree in shape like this, the log is the finer-grained
+The `[profile]` debug log carries numbers the JSON only has as totals, for
+example each export wave's rows read, members, tiles and collect time. Where
+the log and the dump differ like this, the log is the finer-grained
 view and the JSON is the stable, parseable one; only the JSON is covered by
 tests.
 
@@ -820,8 +754,8 @@ How to read them:
 
 Serial-path attribution:
 
-- **`pass2.writer_busy_secs`**: the streamed finest level's writer thread,
-  busy rather than waiting on the producer (`total - recv_wait`).
+- **`pass2.writer_busy_secs`**: the time the consumer thread spends in
+  `LevelsWriter::write`, which takes the output rows in input order.
 - **`export.serial_secs`** `{spool_write, finalize, group_commit_wait}`:
   the single-threaded tile append, `writer.finalize`, and the time threads
   waited to lock a concurrent level group's ordered write (#647).
@@ -930,9 +864,7 @@ ended (64-core Neoverse-V1 host, figures from the PR or commit named):
   accumulates one level at a time to hold memory down (94ddbffe). `pre-pass2`
   (≤0.2% of wall) and `writer.finish` (≤0.9%) stay serial, as do the
   group-commit lock wait (≤1.5%) and process-exit teardown (under 2% each):
-  each sits below #818's 2% bar. Bounded pass 2's spill drain is wider
-  (#818, 18c0e05f) and decodes up to 4 spilled batches at once (#878,
-  9928955e); the rest of the drain is #791.
+  each sits below #818's 2% bar.
 
 Measured on 2026-11-12 on the same host at origin/main a0916f04.
 These limits stay as they are:
@@ -981,33 +913,44 @@ missing export line after a failed run is expected, not a profiling bug.
   "output": "out.pmtiles",         // the archive written
   "layer": "features",             // the MVT layer name
   "export": {
-    "mode": "partitioning",        // the overview file's mode, or "duplicating"
     "phase_walls": {               // DISJOINT WALL-clock windows, run order
       "scan": 0.041,               // level scan + range restriction + planning
-      "fill": 1.92,                // partitioning single-read fill; 0.0 in
-                                   // duplicating mode (see below)
+      "probe": 0.0,                // variable depth only; overlaps `levels`
       "levels": 2.87,              // every level's wave loop + checkpoints
       "finalize": 0.08,            // writer.finalize(): mostly the archive's
                                    // last fdatasync, of what background
                                    // writeback has not yet written
-      "total": 4.95                // the whole export
+      "total": 3.03                // the whole export
     },
     "stage_secs": {                // CORE-SECONDS (see the callout below)
       "band_read": 0.62,
       "decode": 0.91,
       "clip": 1.55,
       "encode": 2.23,
-      "spill_write": 0.0,          // partitioning mode only; 0.0 otherwise
-      "spill_read": 0.0,           // partitioning mode only; 0.0 otherwise
+      "spill_write": 0.0,          // 0.0 when no member store spilled
+      "spill_read": 0.0,
       "spool_write": 0.0028,
       "checkpoint": 0.0,
       "scan_read": 0.011,          // the level scan's split (#730); see
       "scan_decode": 0.009,        // "Stages" below
-      "scan_size": 0.017
+      "scan_size": 0.017,
+      "fill_union": 0.0,           // the coverage fill (#750); 0.0 when off
+      "fill_simplify": 0.0,
+      "fill_squares": 0.0,
+      "fill_seed": 0.0,
+      "fill_encode": 0.0           // part of `encode`
     },
+    "serial_secs": {               // #810: the serial path
+      "spool_write": 0.0028,
+      "finalize": 0.08,
+      "group_commit_wait": 0.0
+    },
+    "serial_share": 0.027,         // (spool_write + finalize) / total
     "per_zoom": [                  // one entry per exported zoom, coarse -> fine
-      { "zoom": 1, "wall_secs": 0.012, "tiles": 1, "features": 40, "bytes": 4372 },
-      { "zoom": 10, "wall_secs": 2.41, "tiles": 524, "features": 26839, "bytes": 4049886 }
+      { "zoom": 1, "wall_secs": 0.012, "tiles": 1, "features": 40, "bytes": 4372,
+        "wave_width": 1, "spill_bytes": 0 },
+      { "zoom": 10, "wall_secs": 2.41, "tiles": 524, "features": 26839,
+        "bytes": 4049886, "wave_width": 12, "spill_bytes": 0 }
       // ...
     ],
     "waves_total": 10,             // sum of every level's wave-loop iterations
@@ -1016,10 +959,9 @@ missing export line after a failed run is expected, not a profiling bug.
     "peak_rss_mib": 812.4,         // BOUNDARY-sampled peak (see below); null if unavailable
     "rss_sampler": {                // #571: the CONTINUOUS background sampler
       "interval_ms": 250,
-      "true_peak_mib": 940.7,      // max over EVERY sample of the export
+      "true_peak_mib": 880.2,      // max over EVERY sample of the export
       "phase_peaks_mib": {         // max RSS while each phase was current
         "scan": 210.5,
-        "fill": 940.7,             // absent in duplicating mode (no fill)
         "levels": 880.2,
         "finalize": 815.0
       },
@@ -1033,42 +975,36 @@ missing export line after a failed run is expected, not a profiling bug.
 }
 ```
 
-**Phase walls.** The four `export.phase_walls` phases are disjoint wall-clock
-windows, so `scan + fill + levels + finalize <= total` always holds. The
-remainder of `total` is the open/validation/writer setup before the scan.
-`fill` is the partitioning-mode single-read fill (`fill_member_store`, #235),
-which reads, decodes, and clips every band up front. In duplicating mode
-there is no fill (`fill` is exactly 0.0) and the same work happens per wave
-inside `levels`. Use `export.mode` to tell which case you are looking at.
+**Phase walls.** `scan`, `levels` and `finalize` are disjoint wall-clock
+windows, so `scan + levels + finalize <= total` always holds. The remainder of
+`total` is the open/validation/writer setup before the scan. `probe` is the
+variable-depth probe, which runs inside `levels`.
 
 **Stages** (`crates/core/src/overview/export/`). Each timer's `Instant`
 window is taken inside the innermost per-item closure (one geometry, one
 tile), never around a whole parallel section:
 
-- `band_read`: reading overview rows. It covers opening the Parquet
-  reader (footer/page-index setup, once per band in partitioning mode and
-  once per wave in duplicating mode) plus every
-  `ParquetRecordBatchReader::next()` call (read + Arrow decode). In both
-  modes it is charged on a dedicated producer thread that reads ahead of
-  the decode/clip consumer: the fill's producer in `fill_member_store`
-  (partitioning), or each wave's producer in `process_wave` (duplicating,
-  #535). The producer's blocking `tx.send` is excluded. The level scan's
-  own read is `scan_read`, not `band_read`.
-- `decode`: everything per batch around the clip that is not the clip. That
-  means the GeoArrow → `geo::Geometry` decode, the EPSG:3857 → 4326
-  reprojection (timed per geometry), property extraction, and per-row member
-  materialization and routing into partition buckets or the `MemberStore`.
-  A spill flush triggered while routing is subtracted out and charged to
-  `spill_write`.
+- `band_read`: reading overview rows, in the readers' core-seconds. It covers
+  opening the Parquet reader and every
+  `ParquetRecordBatchReader::next()` call (read + Arrow decode). The readers
+  of a level, or of the coarse levels' shared read (`fill_coarse_levels`),
+  read ahead of the clip on threads of their own. The blocking `tx.send` is
+  excluded. The level scan's own read is `scan_read`, not `band_read`.
+- `decode`: everything per batch around the clip that is not the clip: the
+  unpacking of each geometry from the grid, property extraction, and per-row
+  member materialization and routing into partition buckets or the
+  `MemberStore`. A spill flush triggered while routing is subtracted out and
+  charged to `spill_write`.
 - `clip`: `feature_tile_members` (the recursive quadtree clip cascade),
   timed per geometry inside its `par_iter`.
 - `encode`: per-tile MVT encode (including the oversized-tile valve),
   content hash and gzip, timed per tile inside `encode_members`. The
   per-tile member sort before it is not counted.
-- `spill_write`: partitioning mode only. Serializing and writing
-  `MemberStore` spill segments during the fill and its final flush.
-- `spill_read`: partitioning mode only. `MemberStore::take_wave`, which
-  reads and decodes a wave's spilled segments back (~0 under RAM backing).
+- `spill_write`: serializing and writing `MemberStore` spill segments during
+  a store fill and its final flush. The store is one level's own, or the one
+  the coarse levels share.
+- `spill_read`: `MemberStore::take_wave`, which reads and decodes a wave's
+  spilled segments back (~0 under RAM backing).
 - `spool_write`: the serial `writer.add_tile_precompressed` calls in
   `export_level`'s per-wave write loop.
 - `checkpoint`: `writer.checkpoint(...)` calls (the throttled #229/#459
@@ -1079,8 +1015,8 @@ tile), never around a whole parallel section:
 - `scan_read`, `scan_decode`, `scan_size` (#730): the level scan
   (`scan_all_levels`) inside `phase_walls.scan`. `scan_read` is its
   producer thread's reader opens and `next()` calls, like `band_read`.
-  `scan_decode` is getting each batch's per-feature bboxes, from the bbox
-  covering or, without one, by decoding the geometry. `scan_size` is
+  `scan_decode` walks each feature's bbox from its packed bytes
+  (`packed_boxes`). `scan_size` is
   `size_bboxes`, which turns those bboxes into per-tile member counts.
   **These two are wall windows on the scan's single consumer thread, not
   core-seconds**: the rayon-parallel work inside one counts once. The read
@@ -1095,24 +1031,20 @@ tile), never around a whole parallel section:
 > waits, rayon scheduling) is uncounted rather than mis-attributed, so the
 > stages are not expected to sum to any `phase_walls` entry.
 >
-> **Where stages overlap in wall time:** in both modes the producer
-> thread's `band_read` runs concurrently with the consumer's
-> `decode`/`clip` — in the partitioning-mode fill, and in every
-> duplicating-mode wave (#535). The consumer's time parked in `rx.iter()`
-> waiting for the next batch is uncounted. So `band_read + decode + clip`
-> can exceed `phase_walls.fill` (partitioning) or the `per_zoom[].wall_secs`
-> / `phase_walls.levels` it ran in (duplicating) even before parallelism is
-> counted, and a small `band_read` next to a large `fill` or level wall
-> means the work was CPU-bound, not I/O-bound. The level scan overlaps its
+> **Where stages overlap in wall time:** the readers' `band_read` runs
+> at the same time as the consumer's `decode`/`clip`. The consumer's time
+> parked waiting for the next batch is uncounted. So `band_read + decode +
+> clip` can exceed the `per_zoom[].wall_secs` / `phase_walls.levels` it ran in
+> even before parallelism is counted, and a small `band_read` next to a large
+> level wall means the work was CPU-bound, not I/O-bound. The level scan overlaps its
 > read the same way. The per-wave `[profile]` debug log's `collect=` value
 > is the wave's read + decode + clip wall, so it includes the consumer's
 > wait on the producer.
 
 `export.per_zoom[].wall_secs` is the wall time of that zoom's wave loop in
-`export_level`. It **excludes the partitioning-mode fill** (which does the
-band reads, decode, and clip for every level up front, in
-`phase_walls.fill`) and the checkpoint after the level. In duplicating mode
-it includes the per-wave reads and clip.
+`export_level`. It includes the level's own reads and clip. It excludes the
+shared read of the coarse levels, which runs before the first level, and the
+checkpoint after the level.
 
 A zoom in a concurrent level group (#647) reports the time from the start
 of its own collect to the end of its own write. This includes any wait for
@@ -1130,7 +1062,7 @@ can exceed the archive's size. Raw pre-gzip MVT sizes do not enter this
 figure.
 
 `export.peak_rss_mib` is the peak of RSS samples taken at the export's phase
-boundaries: after the scan, after the fill, after each level, and at
+boundaries: after the scan, after each level, and at
 finalize. Because it only samples those points, it can miss the true
 high-water mark; it is `null` where the platform cannot report RSS.
 
@@ -1138,9 +1070,8 @@ high-water mark; it is `null` where the platform cannot report RSS.
 the export-side counterpart of convert's `rss_sampler` (see that section
 above for how it differs from `peak_rss_mib`). Its thread runs from the start
 of the level scan through `finalize`, and it reports `true_peak_mib` plus
-`phase_peaks_mib` keyed by `scan` / `fill` / `levels` / `finalize`, the same
-names as `export.phase_walls`. In duplicating mode the fill never runs, so
-`phase_peaks_mib` has no `fill` key. It is spawned only when profiling is
+`phase_peaks_mib` keyed by `scan` / `levels` / `finalize`, the same
+names as `export.phase_walls`. It is spawned only when profiling is
 on; `null` otherwise (which cannot happen for a line this dump actually
 wrote). It carries the #627 fields too (`true_anon_peak_mib`,
 `phase_anon_peaks_mib`, `phase_rss_breakdown`, `phase_cgroup`), with the same
@@ -1153,21 +1084,19 @@ sampler's closing snapshot is what gives it an entry.
 (`resolve_and_log_partition_wave`'s return, `auto` or an explicit
 `--partition-wave`), a single scalar for the whole export.
 `memory_safe_wave_members` and `cut_waves` (#311, #876) can narrow a level's
-waves below it, each by the members it holds. The dump does not carry that per-level detail
-yet.
+waves below it, each by the members it holds. `per_zoom[].wave_width` is the
+width a level ran at.
 
 `crates/cli/tests/profile_json_dump.rs` covers this section:
 
-- `profile_json_written_and_parses` runs `tiles` (duplicating mode). It
+- `profile_json_written_and_parses` runs `tiles`. It
   asserts that both lines share one `run_id` and have the right `phase`, and
   that `per_zoom` matches `--report`'s zooms, tile totals and feature totals.
   It also checks that `band_read`, `decode`, `clip`, `encode` and
   `spool_write` are each positive and that the phase walls fit inside
   `total`.
-- `profile_json_export_line_partitioning_mode` runs `overview --mode
-  partitioning` followed by `export-pmtiles` as separate processes. It
-  asserts distinct `run_id`s, `mode: "partitioning"`, a positive
-  `phase_walls.fill`, and positive stages.
+- `profile_json_saturation_fields_on_a_committed_fixture` checks the
+  per-phase saturation fields, `serial_secs` and `serial_share`.
 
 #### Two JSONL lines for one `tiles` run
 
@@ -1182,7 +1111,7 @@ interleave. Each line is written with a single append-mode `write_all`, so
 concurrent writers do not tear each other's lines.
 
 Two lines are a deliberate choice. Convert's line is written the moment
-`convert_streaming_strategy` returns, before `tiles` even calls
+`run_stages` finishes, before `tiles` even calls
 `export_pmtiles`, because convert has no idea export is coming next.
 Merging the two into one object would mean either:
 
@@ -1225,13 +1154,13 @@ where known `zoom`, `level` (the export's level index), `wave` and `part`
 | `ev` | When | Fields |
 |---|---|---|
 | `start`, `end` | export start and end | `pid`, `threads` (pool size), `unix_secs`; `start` also has `mono_ns`, the `CLOCK_MONOTONIC` time for lining the trace up with `perf record -k CLOCK_MONOTONIC` (Linux only, 0 elsewhere) |
-| `phase` | the profile's phase changes (`fill`, `levels`, `finalize`) | `phase` |
+| `phase` | the profile's phase changes (`levels`, `finalize`) | `phase` |
 | `occ` | every 50 ms | `busy` |
 | `tile` | each tile encode (`encode_group`) | `members`, `vertices`, `passes`, `merged`, `raw_bytes` (0: an empty carrier, not written), `stolen_ns`, `foreign_ns` |
 | `pass` | each size-valve encode | `kind` (`merge`, `drop`, `halve`, `drop_merged`, `fill`), `pass`, `threshold` (merge gap, features kept, or extent), `groups` (features encoded), `merged`, `raw_bytes`, `gzip_bytes` (`null` with no compressed cap), `core_ns` and `wall_ns` per stage, `union_hits`, `union_misses`, `repaired`, `largest_component_vertices` |
 | `wait` | written at the end, per thread, tile (or zoom) and site | `site`, `calls`, `wall_ns`, `max_wall_ns`, `bodies`, `core_ns` |
 | `wave` | a group wave's `stage`: `collected`, `spawned`, `started`, `encoded`, `written` | `level`, `zoom`, `wave`, `members`, `partitions` |
-| `admit_wait`, `window_wait`, `drain_wait` | the collect waits on the in-flight cap, the two-wave window, the gate draining before a late store fill | wave fields, `held`, `cap` |
+| `admit_wait`, `window_wait`, `drain_wait` | the collect waits on the in-flight cap, the one-wave encode-ahead window (`bounded` only), the gate draining before a late store fill | wave fields, `held`, `cap` |
 | `commit_wait` | an encoded wave waiting for earlier waves' writes | wave fields, `queued` (its share of the cap) |
 | `group`, `serial_level` | a level group, and a level on the serial `export_level` path | `levels`, `zooms`, `cap`; `level`, `zoom`, `waves`, `members` |
 | `fill` | a level's one-level store fill, the coverage fill | `kind` (`level_store`, `coverage`), `level`, `zoom`, `early` |
@@ -1263,8 +1192,8 @@ How to read them:
   there would cost more than the work.
 - **Not traced**: the variable-depth probe's tiles (`probe_wave`) have no
   `tile` events, and the merge's joint-valve tiles have no level or wave.
-  The single-read store fill before the levels is a `phase`, not a `fill`
-  span. The variable-depth levels run the same group schedule and emit the
+  The shared read of the coarse levels runs inside the `levels` phase and has
+  no `fill` span. The variable-depth levels run the same group schedule and emit the
   same scheduler events.
 
 `benchmarks/tile_trace.py` prints, per zoom, the wall, the longest tiles

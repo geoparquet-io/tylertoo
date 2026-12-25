@@ -31,7 +31,7 @@
 //! cell. A feature that never wins a cell (e.g. a small line gated out until
 //! the finest level, or one always out-competed) is assigned the **finest**
 //! level, guaranteeing every feature is present at the canonical level (spec
-//! §2.4).
+//! §2.3).
 //!
 //! # Memory
 //!
@@ -1843,7 +1843,7 @@ pub fn assign_levels_bounded(
     let finest = num_levels - 1;
 
     // Start every feature at the finest level: a feature that never wins a
-    // coarser cell falls through to the canonical (finest) level (spec §2.4).
+    // coarser cell falls through to the canonical (finest) level (spec §2.3).
     let mut min_levels: Vec<u8> = vec![finest; features.len()];
 
     // Attribute-driven entry levels (#364) are authoritative: they replace the
@@ -1990,7 +1990,7 @@ pub fn assign_levels_bounded(
 // Admission is greedy coarse→fine and a feature, once admitted, is never
 // dropped at a finer level (its `min_level` is the level it was admitted at).
 // This keeps every level a superset of the coarser ones and — because the finest level admits
-// every remaining feature — the canonical level is never thinned (spec §2.4).
+// every remaining feature — the canonical level is never thinned (spec §2.3).
 
 /// Super-cell edge length for spatial-fairness budget allocation, as a multiple of the level GSD.
 ///
@@ -4018,7 +4018,7 @@ mod tests {
 
     #[test]
     fn every_feature_is_drawn_at_the_finest_level() {
-        // Canonical fidelity (spec §2.4): all features appear at the finest
+        // Canonical fidelity (spec §2.3): all features appear at the finest
         // level.
         let feats: Vec<AssignFeature> = (0..15)
             .map(|i| poly(i, 0.0, 0.0, 30_000.0, 30_000.0))
@@ -4327,7 +4327,7 @@ mod tests {
     #[test]
     fn budget_canonical_never_dropped() {
         // Whatever the budget does at coarse levels, the finest level keeps every
-        // feature (spec §2.4 canonical fidelity).
+        // feature (spec §2.3 canonical fidelity).
         let n = 4000usize;
         let num_levels = 5u8;
         let finest = num_levels - 1;

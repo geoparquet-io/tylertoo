@@ -84,7 +84,7 @@ struct Cli {
 enum Command {
     /// Generate PMTiles vector tiles from GeoParquet (the default command).
     Tiles(Box<TilesArgs>),
-    /// Build a multi-resolution overview GeoParquet file.
+    /// Build an overview GeoParquet file: each feature once, with its geometry at every zoom.
     Overview(Box<OverviewArgs>),
     /// Check a GeoParquet overview file against the overviews spec.
     Validate(ValidateArgs),

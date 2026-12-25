@@ -50,7 +50,7 @@ def site() -> Path:
         ("reference/cli/index.html", "export-pmtiles"),
         ("reference/python/index.html", "export_pmtiles"),
         ("reference/tuning/index.html", "memory"),
-        ("spec/overviews/index.html", "canonical_level"),
+        ("spec/overviews/index.html", "input_row"),
     ],
 )
 def test_page_renders(site: Path, page: str, marker: str) -> None:

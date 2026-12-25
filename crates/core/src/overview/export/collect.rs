@@ -111,7 +111,7 @@ pub(super) fn fill_level_store(
         backing.backing,
         backing.ram_budget,
         ctx.opts.spill_dir.as_deref(),
-    )?;
+    );
     store.resident = backing.resident;
     let rows_read = collect_into(
         ctx,
@@ -159,7 +159,12 @@ pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 /// above main's.
 pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize, StoreBacking) {
     let (limit, backing, resident) = match profile {
-        MemoryProfile::Bounded => (store_ram >> 20, SinkBacking::Spill, 0),
+        // Reading a spill back takes as much.
+        MemoryProfile::Bounded => (
+            store_ram >> 20,
+            SinkBacking::Spill,
+            (store_ram / 2).min(SPILL_READ_GROUP_BYTES as usize),
+        ),
         MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
         MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
     };
@@ -216,7 +221,7 @@ pub(super) fn fill_coarse_levels(
         backing.backing,
         backing.ram_budget,
         first.options.spill_dir.as_deref(),
-    )?;
+    );
     store.resident = backing.resident;
     let ctxs: Vec<LevelCtx<'_>> = levels.iter().map(|l| l.level_ctx(timers)).collect();
     let mut tr = FinishTrace::default();
@@ -1824,8 +1829,6 @@ pub(super) fn copy_tile_members(
 
 /// The edge buffer at `zoom` in world units, `tile width * buffer px / 256`
 /// on both axes, as tippecanoe buffers a tile.
-/// TODO(docs): drop the per-axis buffer divergence from
-/// `context/ARCHITECTURE.md`; the y buffer was `buffer px * sec(lat)`.
 ///
 /// Tile MEMBERSHIP must be computed from the buffer-expanded bbox, not the bare
 /// one: a feature lying outside a tile but inside its buffer still has to reach

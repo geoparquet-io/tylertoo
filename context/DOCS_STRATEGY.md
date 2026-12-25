@@ -668,7 +668,7 @@ another agent owns it, so these rows brief that agent.
 |---|---|
 | Brazil FTW bench table, `bench:brazil-ftw-2025/brazil-table` (scaling 7-14) | Dropped: `benchmarks.md` owns the numbers. Remove the `brazil-table` renderer and `brazil_table()` from `scripts/gen_bench_docs.py`, and `"brazil-ftw-2025"` from `scripts/ci/tests/test_gen_bench_docs.py:24`. Keep the JSON unless the benchmarks section drops it |
 | Coarse-job budget: rows x 42 B x 3.3, warn vs fail, `TYLERTOO_SKIP_MEMORY_PREFLIGHT`, off-Linux, `--plan` skips it (scaling 499-544) | **T, new `### Memory sizing` under "Performance profiles"**, anchor `#memory-sizing`, the new `MEMORY_SIZING_DOC` target. Fold in `OVERVIEW_TUNING.md:2108-2121` |
-| Wide schemas (`pass2.sink.bytes_per_row`, `--plan-only`); line-coalescing extra (`--coalesce-max-level-rows` x 512 B, chain at 16-29x); size from `true_peak_mib`, not `MaxRSS` (scaling 546-580) | T `#memory-sizing`, 5 lines |
+| Wide schemas (`--plan-only`); line-coalescing extra (`--coalesce-max-level-rows` x 512 B, chain at 16-29x); size from `true_peak_mib`, not `MaxRSS` (scaling 546-580) | T `#memory-sizing`, 5 lines |
 | "Reading a job's MaxRSS" in full (scaling 582-682) | `context/PROFILING.md`, new `## Reading a job's MaxRSS`, moved as is. PROFILING already points to it 3 times |
 | tmpfs `/tmp` is charged to the cgroup, so use real disk for `--spill-dir`/`TMPDIR`, plus the slow-volume advice from #923 (scaling 125-127, 238-247); `--memory-limit` replaces the cgroup check, so export only warns about an oversized tile (137-141); one tile too big for memory, the error and its three remedies (284-307) | T `#memory-sizing`, 9 lines |
 | Interrupted exports: `.partial` checkpoint, `.partial.prev` (scaling 309-318) | T `### Paths and output replacement`, 3 lines |
@@ -1120,7 +1120,7 @@ so `--collapse`, `--collapse-square`, and `--no-collapse` are three options.
 
 | # | Knob | Owner field | Default | CLI flag | Python | Cmds | Meaning | Page § | Match |
 |---|---|---|---|---|---|---|---|---|---|
-| E1 | simplify factor | `SimplifyOptions.factor` ov/simplify.rs:148 | 1.0 simplify.rs:75 | `--simplify-factor` (hidden) | `simplify_factor` (`None`) | T O / ov cv | RDP tolerance × GSD; duplicating only | 757 | ✓ |
+| E1 | simplify factor | `SimplifyOptions.factor` ov/simplify.rs:160 | `None`: 1.0 for lines simplify.rs:74, 0.5 for polygons :79 | `--simplify-factor` (hidden) | `simplify_factor` (`None`) | T O / ov cv | RDP tolerance × GSD; every level but the finest | 757 | ✓ |
 | E2 | cascade | simplify.rs:170 | `true` :201 | `--no-cascade` | `cascade` | T O / ov cv | Simplify each level from the finer one | 785 | ✓ |
 | E3 | shared nodes (convert) | `SimplifyOptions.shared_nodes` simplify.rs:186 | `false` :202 | `--no-simplification-of-shared-nodes` | `no_simplification_of_shared_nodes` | T O / ov cv | Pin shared-border junctions; same simplification each side | 113 | not audited |
 | E4 | collapse to point | `ConvertSyntax.collapse` kw.rs:608 → `SimplifyOptions.collapse` simplify.rs:153 | mode `Auto` simplify.rs:200 (= Square; Point under a ladder, :107-125) | `--collapse` | `collapse` | T O / ov cv | Small polygons become points | 757 | ✓ |
@@ -1222,7 +1222,7 @@ so `--collapse`, `--collapse-square`, and `--no-collapse` are three options.
 
 | Variable | Read at | Default | Kind | On page |
 |---|---|---|---|---|
-| `TYLERTOO_AUTO_MEM_LIMIT_BYTES` | ov/pipeline.rs:316 | unset (detected) | user | 2305 |
+| `TYLERTOO_AUTO_MEM_LIMIT_BYTES` | ov/memory_limit.rs:115 | unset (detected) | user | 2305 |
 | `RAYON_NUM_THREADS` | ov/convert.rs:1153 | unset | user | via help |
 | `TYLERTOO_SKIP_MEMORY_PREFLIGHT` | ov/convert.rs:5529 | unset | user (escape hatch named in the error) | 210 |
 | `TYLERTOO_HTTP_<KEY>` | crates/core/src/input.rs:2261 | unset | user (remote client options) | 2524 |
