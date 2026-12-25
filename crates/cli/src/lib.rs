@@ -1165,9 +1165,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             );
             if self.verbose {
                 say!(
-                    "Overview: {} input features → {} rows across {} levels in {:.2}s",
+                    "Overview: {} input features → {} drawn across {} levels in {:.2}s",
                     format_number(c.input_features as u64),
-                    format_number(c.total_rows as u64),
+                    format_number(c.drawn_features as u64),
                     c.levels.len(),
                     c.duration_secs
                 );
@@ -1285,12 +1285,13 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         .map(|z| format!("z{z}"))
         .collect();
     if !empty_zooms.is_empty() {
-        // With placeholder squares on, the level was empty because there was
-        // less than one placeholder of area in it. Otherwise point at the
+        // With placeholder squares on, the level was empty because no patch
+        // added up to a placeholder of area (accumulate.rs). Otherwise point at the
         // generalization, and at `--no-collapse` only when it was given.
         if squares {
             say!(
-                "  {} declared but empty: less than one placeholder of area there",
+                "  {} declared but empty: too little polygon area in any one spot to draw a \
+                 placeholder there",
                 empty_zooms.join(", ")
             );
         } else {
@@ -1403,9 +1404,9 @@ fn run_overview(args: OverviewArgs) -> Result<()> {
         output.file_name().unwrap_or_default().to_string_lossy()
     );
     say!(
-        "  {} input features → {} rows across {} levels in {:.2}s",
+        "  {} input features → {} drawn across {} levels in {:.2}s",
         format_number(report.input_features as u64),
-        format_number(report.total_rows as u64),
+        format_number(report.drawn_features as u64),
         report.levels.len(),
         report.duration_secs
     );
@@ -3615,7 +3616,7 @@ mod tests {
             .unwrap()
     }
 
-    /// #745: the empty-zoom hint blames "less than one placeholder" only when
+    /// #745: the empty-zoom hint blames "too little polygon area" only when
     /// squares are actually made: not under a ladder's points, `--collapse`
     /// or `--no-collapse`.
     #[test]

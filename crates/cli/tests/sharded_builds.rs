@@ -361,7 +361,7 @@ fn a_shard_over_a_plan_with_coalesced_lines_builds() {
 /// and that the plan it writes is still one a data shard accepts.
 #[test]
 fn a_coarse_job_builds_only_the_levels_below_the_pivot() {
-    /// "... → N rows across L levels in ..." from `tiles --verbose`.
+    /// "... → N drawn across L levels in ..." from `tiles --verbose`.
     fn levels_built(out: &str) -> usize {
         out.split_whitespace()
             .zip(out.split_whitespace().skip(1))

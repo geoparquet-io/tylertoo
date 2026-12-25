@@ -175,6 +175,14 @@ proptest! {
         prop_assert!(tiles(&at("whole")) == tiles(&at("merged")), "the archives differ");
 
         if keep {
+            for part in (0..shards).filter(|i| converted[i + 1]) {
+                let part = at(&format!("shard{part}.parquet"));
+                let report = super::check::validate_file(part).unwrap();
+                prop_assert!(report.is_valid(), "{:?}", report.checks);
+                let points = report.checks.iter().find(|c| c.name == "cluster_sum_invariant");
+                prop_assert_eq!(points.is_some(), cluster);
+                prop_assert!(points.is_none_or(|c| c.message.starts_with("not applicable")));
+            }
             let whole = rows(&at("whole.parquet"));
             for (part, _) in parts.iter().zip(converted).filter(|(_, c)| *c) {
                 let part = rows(&part.with_extension("parquet"));

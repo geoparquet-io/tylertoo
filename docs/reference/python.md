@@ -786,7 +786,7 @@ class OverviewReport(TypedDict):
     levels: list[LevelReport]
     skipped_empty_levels: list[SkippedLevel]
     input_features: int
-    total_rows: int
+    drawn_features: int
     total_vertices: int
     total_compressed_bytes: int
     row_groups_total: int

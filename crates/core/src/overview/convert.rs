@@ -2087,8 +2087,8 @@ pub struct ConvertReport {
     pub skipped_empty_levels: Vec<SkippedLevelReport>,
     /// Number of source features read from the input.
     pub input_features: usize,
-    /// Total rows written across all levels.
-    pub total_rows: usize,
+    /// Features drawn, summed over the levels. The file holds each row once.
+    pub drawn_features: usize,
     /// Total vertices written across all levels.
     pub total_vertices: usize,
     /// Total compressed output size (bytes) across all levels.
@@ -7772,6 +7772,7 @@ pub(super) fn build_generalization(
         // #541: set by the streaming pipeline only when a zoom ceiling
         // actually truncated the level plan (see `Generalization::zoom_ceiling`).
         zoom_ceiling: None,
+        source_subset: options.shard.is_some(),
     }
 }
 
@@ -12943,10 +12944,10 @@ mod tests {
         // The budget removes mid-level features that cell-winner alone retained:
         // the on-budget run writes strictly fewer total rows than the off run.
         assert!(
-            on.total_rows < off.total_rows,
+            on.drawn_features < off.drawn_features,
             "density budget should thin mid levels: on={} off={}",
-            on.total_rows,
-            off.total_rows
+            on.drawn_features,
+            off.drawn_features
         );
         // Counts remain monotone non-decreasing coarse→fine under the budget.
         for w in on.levels.windows(2) {
@@ -12987,7 +12988,7 @@ mod tests {
 
         // Reports agree on everything but duration.
         assert_eq!(mem.input_features, strm.input_features);
-        assert_eq!(mem.total_rows, strm.total_rows);
+        assert_eq!(mem.drawn_features, strm.drawn_features);
         assert_eq!(mem.total_vertices, strm.total_vertices);
         assert_eq!(mem.levels.len(), strm.levels.len());
         for (a, b) in mem.levels.iter().zip(&strm.levels) {
@@ -15868,7 +15869,7 @@ mod tests {
                 convert_to_overviews_source(&source, tout_remote.path(), &opts).unwrap();
 
             assert_eq!(report_remote.input_features, report_local.input_features);
-            assert_eq!(report_remote.total_rows, report_local.total_rows);
+            assert_eq!(report_remote.drawn_features, report_local.drawn_features);
             assert_eq!(
                 read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
                 read_all_ids(&Levels::open(tout_local.path()).unwrap()),
@@ -16511,7 +16512,7 @@ mod tests {
             assert_eq!(report.levels[0].level, 0);
             assert_eq!(report.levels[0].zoom, Some(4));
             assert_eq!(report.levels[0].feature_count, geoms.len());
-            assert_eq!(report.total_rows, geoms.len());
+            assert_eq!(report.drawn_features, geoms.len());
 
             // The skipped planned levels are recorded coarse→fine with their
             // planned zoom and a positive GSD.
