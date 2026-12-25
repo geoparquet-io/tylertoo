@@ -2502,6 +2502,74 @@ fn property_selection_honours_the_declared_covering() {
     );
 }
 
+/// A covering or a geometry column under a name the format takes is renamed,
+/// then not stored: no file may record a rename of a column it lacks.
+#[test]
+fn a_renamed_covering_or_geometry_column_converts() {
+    use arrow_array::{Array, ArrayRef, Float64Array, StructArray};
+    use tylertoo_core::internal::overview::tiles::{convert_to_pmtiles, TilesInput, TilesOptions};
+
+    for (geometry, covering) in [("geometry", "extent"), ("extent", "bbox")] {
+        let at = |i: usize| (-60.0 + i as f64 * 20.0, -30.0 + i as f64 * 12.0);
+        let wkb = (0..4).map(|i| {
+            let (x, y) = at(i);
+            let head = [&[1u8][..], &1u32.to_le_bytes()].concat();
+            [&head[..], &x.to_le_bytes(), &y.to_le_bytes()].concat()
+        });
+        let bound = |name: &str, axis: fn((f64, f64)) -> f64| {
+            let values = Float64Array::from_iter_values((0..4).map(|i| axis(at(i))));
+            let field = Arc::new(Field::new(name, DataType::Float64, true));
+            (field, Arc::new(values) as ArrayRef)
+        };
+        let boxes = StructArray::from(vec![
+            bound("xmin", |p| p.0),
+            bound("ymin", |p| p.1),
+            bound("xmax", |p| p.0),
+            bound("ymax", |p| p.1),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(geometry, DataType::Binary, true),
+            Field::new(covering, boxes.data_type().clone(), true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3])),
+            Arc::new(BinaryArray::from_iter_values(wkb)),
+            Arc::new(boxes),
+        ];
+        let path = |side: &str| serde_json::json!([covering, side]);
+        let geo = serde_json::json!({
+            "version": "1.1.0", "primary_column": geometry,
+            "columns": {geometry: {"encoding": "WKB", "geometry_types": ["Point"],
+                "covering": {"bbox": {"xmin": path("xmin"), "ymin": path("ymin"),
+                    "xmax": path("xmax"), "ymax": path("ymax")}}}}
+        });
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = ArrowWriter::try_new(tin.reopen().unwrap(), schema.clone(), None).unwrap();
+        writer
+            .write(&RecordBatch::try_new(schema, columns).unwrap())
+            .unwrap();
+        writer.append_key_value_metadata(KeyValue::new("geo".to_string(), geo.to_string()));
+        writer.close().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let overview = dir.path().join("o.parquet");
+        convert_to_overviews(tin.path(), &overview, &opts()).unwrap();
+        let report = validate_file(&overview).unwrap();
+        assert!(report.is_valid(), "{geometry}, {covering}: {report:?}");
+        let exported = dir.path().join("e.pmtiles");
+        export_pmtiles(&overview, &exported, &ExportOptions::default()).unwrap();
+        assert_eq!(archive_layer_fields(&exported), ["id"]);
+
+        let tiles = dir.path().join("t.pmtiles");
+        let input = TilesInput::Path(tin.path().to_path_buf());
+        let mut options = TilesOptions::default();
+        options.convert.levels = opts().levels;
+        convert_to_pmtiles(&input, &tiles, &options).unwrap();
+        assert_eq!(archive_layer_fields(&tiles), ["id"]);
+    }
+}
+
 /// A `ConvertSource` is single-use once a selection has been applied: the
 /// projection lives on the source, so a second conversion through it — with
 /// any selection, the default included — must be refused rather than

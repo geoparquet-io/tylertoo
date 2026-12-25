@@ -201,7 +201,7 @@ impl LevelsWriter {
         source_schema: &SchemaRef,
         options: LevelsWriterOptions,
     ) -> Result<Self, WriterError> {
-        let meta = LevelsMeta::new(
+        let mut meta = LevelsMeta::new(
             options.grid,
             options.levels.clone(),
             options.generalization.clone(),
@@ -241,6 +241,14 @@ impl LevelsWriter {
             .iter()
             .map(|&i| source_schema.fields()[i].clone())
             .collect();
+        // A renamed geometry or covering that is not kept has no rename here.
+        if let Some(generalization) = &mut meta.generalization {
+            let renames = generalization.renamed_columns.take().map(|mut renames| {
+                renames.retain(|output, _| fields.iter().any(|f| f.name() == output));
+                renames
+            });
+            generalization.renamed_columns = renames.filter(|r| !r.is_empty());
+        }
         fields.extend(
             meta.own_fields(&options.attributes)
                 .into_iter()

@@ -1475,10 +1475,10 @@ fn with_footer(
     out
 }
 
-/// A rename of a column the file lacks is refused by `check` and by the
-/// reader; two of one source name, or onto a published one, are allowed.
+/// `check` refuses a rename of a column the file lacks; two of one source
+/// name, or onto a published one, are allowed.
 #[test]
-fn rename_provenance_is_checked_by_check_and_open() {
+fn rename_provenance_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("levels.parquet");
     write(&path, options(Layout::Product), 700);
@@ -1500,10 +1500,6 @@ fn rename_provenance_is_checked_by_check_and_open() {
         let report = crate::overview::check::validate_file(copy.path()).unwrap();
         let passed = report.check_passed("renamed_columns");
         assert_eq!(passed, Some(sound), "{renames}: {report:?}");
-        match LevelsReader::open(copy.path()) {
-            Ok(_) => assert!(sound, "{renames}"),
-            Err(e) => assert!(!sound && e.to_string().contains("renamed_columns"), "{e}"),
-        }
     }
 }
 

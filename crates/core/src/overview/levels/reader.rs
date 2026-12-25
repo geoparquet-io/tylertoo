@@ -71,9 +71,6 @@ impl LevelsReader {
             .map_err(|e| wrong(e.to_string()))?;
         let resolved = ResolvedSchema::from_parquet(metadata.schema(), metadata.metadata())
             .map_err(|e| wrong(e.to_string()))?;
-        resolved
-            .validate_renames()
-            .map_err(|e| wrong(format!("renamed_columns: {e}")))?;
         let (schema, roots) = published(&footer, &resolved);
         let ordered = in_order(&footer.groups);
         let mut selections = match ordered {
