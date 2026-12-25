@@ -1424,7 +1424,7 @@ Do section 4's work list first, because the guide links to the regenerated `cli.
 4. Add the `<!-- check:filter -->` block and its core parser test. Write the test first.
 5. Delete `docs/OVERVIEW_TUNING.md` and update `mkdocs.yml:86` and every inbound link: the URLs in section 4's Cut list;
    `docs/guides/tippecanoe.md`, `examples/*/README.md`, `CONTRIBUTING.md`, and
-   `context/{ARCHITECTURE,PROFILING,GEO_OVERVIEWS_ONEPAGER}.md`; `crates/core/src/diagnostics.rs:519`; the comments at
+   `context/{ARCHITECTURE,PROFILING}.md`; `crates/core/src/diagnostics.rs:519`; the comments at
    `ov/level.rs:79`, `ov/stream.rs:5625`, `ov/filter.rs:1920`, `ov/coalesce.rs:102, 134`, `ov/convert.rs:1901`,
    `crates/core/src/shard.rs:118`, `crates/core/tests/overview_hostile.rs:969`,
    `crates/cli/tests/thread_count_determinism.rs:33`, and `crates/python/tests/test_properties.py:4`; and
