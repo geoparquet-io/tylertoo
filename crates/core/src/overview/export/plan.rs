@@ -120,13 +120,11 @@ pub(super) const DEFAULT_PARTITION_TARGET: usize = 32_768;
 /// of 4, quiet host).
 pub(super) const BOUNDED_MULTI_WAVE_TARGET_PERCENT: usize = 25;
 
-/// How far past its largest wave, in permille, a level group's members in
-/// flight may run, so the next wave or level is collected and starts
-/// encoding while the last partitions before it finish (#815). A bounded
-/// multi-wave level is planned with this slack priced in ([`plan_level`]),
-/// so the overlap stays inside the collect grant; under `auto` and `speed`
-/// every group takes it, within the members [`MemoryPhase::ExportCollect`]
-/// affords ([`level_group_member_cap`]). Slack 0, 12.5% and 50% gave the
+/// How far past its largest wave, in permille, a `bounded` level group's
+/// members in flight may run, so the next wave is collected and starts
+/// encoding while the last partitions before it finish (#815). A multi-wave
+/// level is planned with this slack priced in ([`plan_level`]), so the
+/// overlap stays inside the collect grant. Slack 0, 12.5% and 50% gave the
 /// same NZ wall; this is the middle.
 pub(super) const WAVE_SLACK_PERMILLE: usize = 125;
 
@@ -247,17 +245,18 @@ const HELD_PROPERTY_BYTES: u64 = 24;
 /// per fixture, inputs allocated before profiling) on both 5-vertex squares
 /// and 40-vertex jittered-radius rings, including each ring's closing vertex.
 /// #908 added the part-join cache, the lock-free union-find and per-part
-/// validity flags (about 20 B/member on vertex-heavy, highest of three runs):
+/// validity flags (about 20 B/member on vertex-heavy, highest of three runs).
+/// Refit 2026-12 (#870), once no pass copied the merged polygons:
 ///
 /// | fixture | peak live bytes | bytes/member |
 /// |---|---|---|
-/// | squares | 26,829,040 | 268.29 |
-/// | vertex-heavy | 58,584,390 | 585.84 |
+/// | squares | 24,026,912 | 240.27 |
+/// | vertex-heavy | 59,146,578 | 591.47 |
 ///
 /// With the separately charged 8 MiB gzip cache, 400 B/member estimates
-/// 48,388,608 B: measured/estimated is 0.55× and 1.21× respectively. Refit
+/// 48,388,608 B: measured/estimated is 0.50× and 1.22× respectively. Refit
 /// with the process-isolated `valve_encode_peak_live_bytes_matches_price`
-/// ledgers; their 0.5–1.25× bound guards both underpricing and waste
+/// ledgers; their 0.45–1.25× bound guards both underpricing and waste
 /// returning. Drop/unlimited add nothing.
 pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
 
@@ -436,13 +435,23 @@ pub(super) fn memory_safe_wave_members(
     member.map_or(usize::MAX, |m| m.affordable(encoding, profile, budget))
 }
 
+/// Packed member bytes a level group holds in flight per wave slot under
+/// `auto` and `speed`, so they follow the cores as the wave width does
+/// ([`level_group_member_cap`]). 0, 64, 128 and 256 MiB took NZ parcels
+/// 47.8, 41.8, 42.2 and 41.3 s and Mato Grosso fields 34.3, 31.8, 32.3 and
+/// 31.8 s on 16 cores (0: one full wave, as before).
+pub(super) const GROUP_SLOT_BYTES: u64 = 64 << 20;
+
 /// The most members one concurrent level group (#647) may hold at once.
 ///
-/// A serial export holds at most one wave of partitions. One full wave at
-/// the ceiling width, each partition at the planned target, is
-/// `ceiling × partition_target` members, so a group's collected members
-/// stay within what the serial loop already budgets for. When the member
-/// size is known, the cap also narrows to the members
+/// A serial export holds at most one wave of partitions: at the ceiling
+/// width, each partition at the planned target, `ceiling × partition_target`
+/// members. That is `bounded`'s cap. A partition holds at least its target,
+/// so a full wave alone passes it, and the wave behind would wait until the
+/// slowest tile of the one before encodes. `auto` and `speed` therefore hold
+/// [`GROUP_SLOT_BYTES`] of packed members a slot when that is more.
+///
+/// When the member size is known, the cap also narrows to the members
 /// [`MemoryPhase::ExportCollect`] can afford under `profile`, the same estimate
 /// [`memory_safe_wave_members`] uses; under `speed` it does not narrow.
 ///
@@ -464,7 +473,13 @@ pub(super) fn level_group_member_cap(
     let (Some(member), Some(budget)) = (member, budget) else {
         return wave_cap;
     };
-    wave_cap.min(member.affordable(encoding, profile, budget))
+    let packed = match profile {
+        MemoryProfile::Bounded => 0,
+        _ => (ceiling_wave as u64).saturating_mul(GROUP_SLOT_BYTES) / member.held.max(1),
+    };
+    wave_cap
+        .max(usize::try_from(packed).unwrap_or(usize::MAX))
+        .min(member.affordable(encoding, profile, budget))
 }
 
 /// The error for a level whose densest tile cannot fit in `limit` even when

@@ -151,6 +151,12 @@ impl Grid {
         (self.index(c.x), self.index(-c.y))
     }
 
+    /// Whether a cell index is one [`Self::cell`] gives.
+    #[inline(always)]
+    fn holds(self, i: i64) -> bool {
+        (self.half() - CELL_LIMIT..=self.half() + CELL_LIMIT).contains(&i)
+    }
+
     /// Runs for every vertex decoded and packed. The cast saturates.
     #[inline(always)]
     fn index(self, v: f64) -> i64 {
@@ -392,12 +398,16 @@ impl Unpacker<'_> {
     /// The next cell index on one axis, `at` being the last.
     #[inline(always)]
     fn step(&mut self, at: i64) -> Result<i64, GridError> {
-        let z = self.varint()?;
-        let d = (z >> 1) as i64 ^ -((z & 1) as i64);
-        let half = self.grid.half();
-        at.checked_add(d)
-            .filter(|i| (half - CELL_LIMIT..=half + CELL_LIMIT).contains(i))
+        at.checked_add(self.delta()?)
+            .filter(|&i| self.grid.holds(i))
             .ok_or(GridError::OutOfRange)
+    }
+
+    /// A zigzag varint.
+    #[inline(always)]
+    fn delta(&mut self) -> Result<i64, GridError> {
+        let z = self.varint()?;
+        Ok((z >> 1) as i64 ^ -((z & 1) as i64))
     }
 
     #[inline(always)]
@@ -434,16 +444,21 @@ impl Unpacker<'_> {
             }
             u.next()?;
             let first = u.at;
-            let (x, y) = first;
+            let (mut x, mut y) = first;
             let [mut x0, mut y0, mut x1, mut y1] = walked.0.unwrap_or([x, y, x, y]);
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            // PERF: the box says whether a vertex was off the grid, so the
+            // steps need no check: a sum that saturates is off it.
             for _ in 1..n {
-                let before = u.at;
-                u.next()?;
-                let (x, y) = u.at;
-                walked.1 |= u.at == before;
+                let (dx, dy) = (u.delta()?, u.delta()?);
+                (x, y) = (x.saturating_add(dx), y.saturating_add(dy));
+                walked.1 |= (dx | dy) == 0;
                 (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
             }
+            if [x0, y0, x1, y1].iter().any(|&i| !u.grid.holds(i)) {
+                return Err(GridError::OutOfRange);
+            }
+            u.at = (x, y);
             walked.0 = Some([x0, y0, x1, y1]);
             walked.1 |= ring && n > 1 && u.at == first;
             Ok(())

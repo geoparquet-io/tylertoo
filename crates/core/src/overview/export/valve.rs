@@ -167,9 +167,9 @@ pub(super) fn valve_merges(opts: &ExportOptions) -> bool {
 /// polygons collapsed to centroid points, the #259 dot-fill recipe), where
 /// the two date-line copies of one point count as one ([`draws_one_point`]).
 pub(super) fn is_point_like<M: TileFeature>(members: &[M]) -> bool {
-    members.iter().all(|m| match m.geometry() {
+    members.iter().all(|m| match m.own_geometry() {
         Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), WORLD),
-        g => g.coords_count() <= 1,
+        _ => m.coords_count() <= 1,
     })
 }
 
@@ -486,9 +486,8 @@ pub(super) fn merge_to_fit(
         q.next_pass();
         let q = &*q;
         build_tile_layers_with(gzip_cache, layers, feats, opts, fill, |m| {
-            q.encode(&m.members, diagnostics).unwrap_or_else(|| {
-                EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
-            })
+            q.encode(&m.members, diagnostics)
+                .unwrap_or_else(|| m.encode(tb, opts.extent, diagnostics))
         })
     };
     // Most tiles fit at once, with nothing to merge and no gap to read.
@@ -680,9 +679,12 @@ pub(super) fn reduce_merged_to_fit(
     let mut fit = tile_fit(&mut out, opts).unwrap_or(f64::INFINITY);
     // A coarser grid only moves points; a point tile is dropped as the drop
     // valve drops it.
-    let points_only = kept
-        .iter()
-        .all(|m| matches!(m.geometry(), Geometry::Point(_) | Geometry::MultiPoint(_)));
+    let points_only = kept.iter().all(|m| {
+        matches!(
+            m.own_geometry(),
+            Geometry::Point(_) | Geometry::MultiPoint(_)
+        )
+    });
     while fit < 1.0 && reduced.extent > MIN_VALVE_EXTENT && !points_only {
         reduced.extent = (reduced.extent >> 1).max(MIN_VALVE_EXTENT);
         tally.passes += 1;
@@ -804,7 +806,7 @@ pub(super) fn select_kept_members<M: TileFeature>(members: &[M], keep: usize) ->
     if is_point_like(members) {
         select_kept_by_rank(members, keep, TileFeature::rank)
     } else {
-        select_kept_by_size(members, keep, |m| m.geometry().coords_count())
+        select_kept_by_size(members, keep, TileFeature::coords_count)
     }
 }
 

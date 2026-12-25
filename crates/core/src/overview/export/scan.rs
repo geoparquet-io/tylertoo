@@ -574,6 +574,23 @@ pub(super) fn shed_over_budget(
     }
 }
 
+/// The most the members of a chunk of sampled tiles are priced at under
+/// `bounded`. On NZ parcels, 1,264 tiles at once peaked at 2.4 GB, twice the
+/// rest of the export; ten chunks take 1.5 s of 90 more.
+const BOUNDED_SAMPLE_BYTES: u64 = 1 << 30;
+
+/// How many tiles, whose samples cost `price` each, to sample at once.
+pub(super) fn tiles_a_chunk(profile: MemoryProfile, budget: &MemoryBudget, price: Price) -> usize {
+    let affordable = budget.affordable(profile, MemoryPhase::ExportCollect, price);
+    match profile {
+        MemoryProfile::Bounded => {
+            let most = usize::try_from(BOUNDED_SAMPLE_BYTES / price.bytes.max(1));
+            affordable.min(most.unwrap_or(usize::MAX).max(1))
+        }
+        MemoryProfile::Auto | MemoryProfile::Speed => affordable,
+    }
+}
+
 /// #768 `--valve-scope smooth|zoom`: each tile's predicted need, priced by
 /// real encodes of samples of its own members, and the floors they put on
 /// the tiles ([`valve_predict::Scan::floors`]).
@@ -592,15 +609,16 @@ fn predict_floors(
     // Every tile that can be over is priced by a small sample of its own
     // members; those it puts near a cap, by a larger one. Tiles are sampled
     // a chunk at a time, in `(level, key)` order, each chunk's members freed
-    // once encoded: as many tiles as the export's share of the budget holds.
+    // once encoded: as many tiles as [`tiles_a_chunk`] allows.
     let sample =
         |tiles: &[valve_predict::SampleAt],
          members: usize,
          rows: &dyn Fn(&[valve_predict::SampleAt]) -> Result<SampleRows, ExportError>| {
             let price = Price::model(member.saturating_mul(members as u64));
-            let chunk = budget.affordable(options.profile, MemoryPhase::ExportCollect, price);
+            let chunk = tiles_a_chunk(options.profile, budget, price);
             // #919: a row sampled by tiles in several chunks is clipped once
-            // a chunk, so a tight budget can still make this slow; say so.
+            // a chunk, so a tight budget, or `bounded`'s cap on a chunk, can
+            // still make this slow; say so.
             log::info!(
                 "[export] valve predictor: pricing {} tiles by samples of {members} members, in {} chunks (--valve-scope tile skips this)",
                 tiles.len(),
@@ -785,14 +803,18 @@ fn valve_sample_rows(
                     });
                 }
                 let geometry = batch_geometry_index(batch, published.geometry.as_deref())?;
-                let bboxes = file::packed_boxes(batch.column(geometry).as_ref(), plane)?;
-                let left = sample_members - rows.len();
-                rows.extend(
-                    (from..to)
-                        .filter(|&k| bboxes[k].as_ref().is_some_and(is_member))
-                        .map(|k| ids[k])
-                        .take(left),
-                );
+                let column = batch.column(geometry);
+                // PERF: a box is found by walking the geometry's bytes, so
+                // only until the sample is full.
+                for (k, &id) in ids.iter().enumerate().take(to).skip(from) {
+                    if rows.len() == sample_members {
+                        break;
+                    }
+                    let bbox = file::packed_box_at(column.as_ref(), k, plane)?;
+                    if bbox.as_ref().is_some_and(is_member) {
+                        rows.push(id);
+                    }
+                }
                 Ok(if past || rows.len() == sample_members {
                     ReadFlow::Stop
                 } else {
