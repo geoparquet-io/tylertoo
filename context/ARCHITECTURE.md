@@ -31,10 +31,10 @@ parallelism owners in #818. `AGENTS.md` lists the current owners.
 The legacy per-tile pipeline (`crates/core/src/pipeline.rs`, `Converter`, the streaming
 external-sort/bucketed tiler and its quality features) was **removed**. The
 overview pipeline (`overview convert` → `export-pmtiles`) supersedes it for
-the project's core workflow: it is faster (Moldova full pipeline < 2 min),
-memory-bounded (convert ~0.4 GB for a z0–6 pyramid, ~1.4 GB for z0–14; export ~0.89 GB), and carries the quality
-ladder (ranking, density budget, clustering, coalescing) the tile path never
-got. See `context/TILE_SIMPLIFY_POSTMORTEM.md` for why the tile-path quality
+the project's core workflow: it is memory-bounded,
+and carries the quality ladder (ranking, density budget, clustering,
+coalescing) the tile path never got. See
+`context/TILE_SIMPLIFY_POSTMORTEM.md` for why the tile-path quality
 work had already been excised.
 
 What survives:
@@ -162,9 +162,7 @@ shared setting function lives in `tylertoo-cli`, where Python can call it;
 core does not configure the allocator. A guard holds the setting for the
 duration of each `bounded` call and restores it when the last live `bounded`
 call ends; overlapping calls on other threads share it meanwhile.
-Overture segments z0–14 peak RSS fell from 3.5 to 2.8 GiB while wall time
-rose from 41 to 49 s; Moldova z12 fell from 2.0 to 1.6 GiB while wall time
-rose from 4.3 to 5.8 s.
+It lowers peak RSS and raises wall time.
 
 `auto` is a third shape, not a router between the other two. Before #788 it
 copied `speed` for the read-ahead depth cap and the encode count. A first
@@ -276,8 +274,7 @@ grid (see [The geometry plane](#the-geometry-plane)).
    count *is* its surviving chain count, and the level plan needs that count
    before pass 2 starts (an empty level is omitted, §7.3) — so pass 2
    consuming those tables replaces a
-   second full run of the whole stage. On a 1.5M-line fixture the count-only
-   pass alone was 53 s of a 79 s run.
+   second full run of the whole stage.
    Tables for levels a zoom ceiling will not materialize are
    dropped rather than carried, unless a plan is being saved: the plan
    carries every level's table, not the line scratch they came from (#546),
@@ -682,9 +679,8 @@ separate the levels.
 Every other level reads by itself, with `cores / 4` readers up to
 `LEVEL_READERS_MAX` (8), twice convert's limit, because such a read decodes
 many rows for each one it keeps. `bounded` uses at most 4
-(`READ_WORKERS_BOUNDED_MAX`), and one for the scan. With one reader per level,
-a level of 3.7M segments left 15 of 16 cores waiting; four readers took two thirds of the time
-at the same peak.
+(`READ_WORKERS_BOUNDED_MAX`), and one for the scan. A single reader per level
+leaves the other cores waiting (1d734e60).
 
 **Property rows are packed bytes (#874).** Each source row's properties
 live in one immutable byte buffer, `PackedProps` in
@@ -762,9 +758,8 @@ spread rather than clumped in one corner.
 #### Concurrent level groups (#647)
 
 A coarse level has one partition and at most a few hundred tiles, so
-on madagascar-adm4 z3–z10 ran one after another at 1.1–1.7 of 4 cores, about a
-third of the export wall. `plan_level_groups` joins consecutive levels into
-groups whose waves overlap. A gate (`InFlight`, #817) bounds the members a
+coarse levels that run one after another leave most cores idle. `plan_level_groups`
+joins consecutive levels into groups whose waves overlap. A gate (`InFlight`, #817) bounds the members a
 group holds, and admits a wave past the cap only when nothing else is held.
 
 **The cap under `auto` and `speed`** (`level_group_member_cap`) is the larger
@@ -773,16 +768,10 @@ members per wave slot (`GROUP_SLOT_BYTES`), narrowed to what the memory grant
 affords. Waves of several levels overlap freely up to it, so later waves encode
 while the last giant tiles before them finish. The bytes of a member are what
 the shared read of the coarse levels measured, or half the footers' estimate.
-Medians of 3 to 5 runs on 16 cores, for NZ parcels (307 B a member) and Moldova
-parcels at `--simplify-factor 0` (800 B):
-
-| MiB a slot | NZ | Moldova |
-| --- | --- | --- |
-| one full wave | 50.7 s, 2.8 GB | 15.1 s, 2.7 GB |
-| 24 | 42.5 s, 2.9 GB | 17.4 s, 2.6 GB |
-| 32 | 39.3 s, 3.3 GB | 15.0 s, 2.7 GB |
-| 40 | 39.8 s, 3.5 GB | 12.9 s, 2.6 GB |
-| 48 | 39.2 s, 3.4 GB | 12.7 s, 3.4 GB |
+The figure is a balance (b240be6f). With less room, NZ parcels' waves wait for
+the slowest tile of the wave before. With more, Moldova parcels at
+`--simplify-factor 0`, whose members are over twice as heavy, peak higher than
+with one full wave.
 
 A coarse wave that stalls on a slow partition does not hold back the finer
 levels: they encode, and their tiles wait in `GroupCommit` for its
@@ -831,10 +820,9 @@ tile holds at least `PARALLEL_ENCODE_MIN_COORDS` (4,096) vertices over two or
 more members. A coarse zoom has a few very large tiles (one z3 tile on
 madagascar-adm4 is 489 KB), and the per-tile parallel section otherwise ran
 each one on a single thread. The threshold counts vertices because the
-encode cost follows them, so a tile of a few large polygons qualifies. On an
-idle 16-core pool the parallel encode broke even at about 500–1,000
-vertices and ran 1.4–3.5× faster at 4,096. The geometry encode is pure per
-member. Tag interning stays serial in member order, so the key and value
+encode cost follows them, so a tile of a few large polygons qualifies.
+It is well above the size where the parallel encode breaks even. The
+geometry encode is pure per member. Tag interning stays serial in member order, so the key and value
 tables, and so the bytes, do not change. The gzip of one tile stays
 single-threaded, because a parallel deflate would change the compressed
 bytes.
@@ -847,7 +835,7 @@ per-tile parallel section, so they are nested rayon calls. A nested
 it, and a worker holding a stolen piece can do the same. Either way, the
 map ends only after an unrelated job, often another tile's whole encode,
 finishes. Traced on Moldova at `--simplify-factor 0`, the longest tiles
-spent 85–95% of their wall in that wait.
+spent most of their wall time in that wait.
 
 Both sites call `owner_map` (`crates/core/src/owner_map.rs`) instead. The
 calling thread claims short batches from a shared counter, and the helpers
@@ -855,9 +843,7 @@ it spawns onto the same pool claim from that counter too. When none are
 left, the caller blocks on a condvar until the batches already claimed
 finish. It never runs other rayon jobs while it waits. A helper that
 starts after the map closed finds nothing to claim and returns. Results
-keep input order, so tile bytes are unchanged. On Moldova
-`--simplify-factor 0` the worst tile fell from 7.2 s to 2.35 s and the
-whole run from 10.3 s to 8.5 s. The closure is borrowed, so the helpers
+keep input order, so tile bytes are unchanged. The closure is borrowed, so the helpers
 reach it through a lifetime-erased pointer (`unsafe`). The caller closes
 admission and drains claimed batches before the closure can drop, on
 return and on unwind. `rayon::scope` cannot replace this, because the
@@ -865,8 +851,8 @@ scope's end also waits by running other rayon jobs.
 
 The store fill gathers read batches into groups before it clips them. A group
 can be 4x #817's (2,048 rows per pool thread, 4 batch
-byte caps), as fewer joins and ordered finishes took FTW Brazil MT's export
-7.7% faster for +0.25 GB peak RSS. `speed` takes that size. `auto` starts at
+byte caps), which means fewer joins and ordered finishes but
+more memory. `speed` takes that size. `auto` starts at
 #817's and grows one step per finished group while two groups at the next
 size fit its read share, priced at the bytes per row the last group
 measured: its Arrow batches plus its clipped members.
@@ -958,7 +944,8 @@ draws, `extent` equals what the packed geometries span, every geometry
 decodes, and the footer's feature counts are right. With clustering or
 coalescing it also checks the count columns: at least 1 where a row draws, 1 at
 the finest level, categories that sum to `point_count`, and the same total of
-points at every level (§12.1, §13).
+points at every level (§12.1, §12.2, §13.2). The total is not checked for a
+partial file or a shard file.
 
 ### Sharded builds (`shard.rs`, `tiles --shard`, #498)
 
@@ -1044,7 +1031,7 @@ hold most rows and little is saved.
 **The capped file describes itself** (#541 review). When the ceiling truncates
 the plan, the footer records `generalization.zoom_ceiling`; the validator
 reports the file as non-conforming (`complete_pyramid`: its finest level is an
-ordinary simplified one, so §2.4 cannot hold), and `export_pmtiles` refuses it unless its
+ordinary simplified one, so §2.3 does not hold), and `export_pmtiles` refuses it unless its
 own ceiling is at or coarser than the recorded one. A `--keep-overview` of a
 coarse job therefore cannot pass for a complete pyramid. A ceiling that leaves
 nothing to write returns `ConvertError::NothingAtOrBelowCeiling` (after any
@@ -1678,16 +1665,15 @@ section above). One `open`+`write` per checkpoint interval, not per tile.
 **Background writeback.** On Linux, a tail-layout writer also runs one thread that
 `fdatasync`s `<output>.partial` each time another 8 MiB of tiles reaches the
 file, so the kernel writes the archive while export still computes. Without
-it, `finalize`'s sync waited on the whole archive's dirty pages at the end:
-0.47 s of a 4 s `lines` run, 1.25 s of 6.1 s on `wideprops`, 2-9 s on `brmt`.
-With it that sync takes about 0.01-0.1 s. Durability is unchanged: the
+it, `finalize`'s sync waited on the whole archive's dirty pages at the end
+(ea145e7c). Durability is unchanged: the
 thread stops before every assembly (a checkpoint restarts it), and the tail
 sync and then the prefix sync still run in that order. Its first sync error
 fails that checkpoint or `finalize` and stays latched for every later one,
 because a writeback error reported to its descriptor might not reach the
 assembly's own sync. A `sync_file_range` on the appending thread was
-measured too: it blocked that serial thread in block-layer throttling for
-0.2-1.2 s. On other platforms there is no thread and finalize syncs as before:
+measured too: it blocked that serial thread in block-layer throttling.
+On other platforms there is no thread and finalize syncs as before:
 macOS `sync_data` is `F_FULLFSYNC` and Windows' is `FlushFileBuffers`, full
 drive-cache flushes too costly every 8 MiB, and the gain was only measured
 on Linux. The thread only saves time, so if it cannot start (spawn or
@@ -1934,9 +1920,9 @@ including above the aggregate square-count peak.
 Archives do not mark placeholder provenance or canonical parts, so this is
 an observable feature-cohort check, not a proof of every part's dither.
 It requires source-unique ids. At the e2e matrix's default GSD base 1024 and
-extent 4096, placeholders are squares four tile units across (five allowing
-quantization) at every latitude and for every input CRS, because their side is
-measured in Web Mercator. Large source squares
+extent 4096, placeholders are squares four tile units across at every latitude and
+for every input CRS, because their side is measured in Web Mercator. The check
+accepts one unit more. Large source squares
 and features with larger instances are ineligible. An expected decay check
 fails if no cohort reaches 32 features with a three-zoom comparison,
 including when extent or GSD settings make placeholders unrecognizable.

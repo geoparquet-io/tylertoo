@@ -17,8 +17,7 @@ in the tree.
 Verbatim storage of an antimeridian-crossing geometry **does** degrade
 every downstream stage — level assignment, bbox pruning, and export —
 but by exactly the mechanism the spec already anticipates: §7.2 makes
-pre-splitting a **producer (input data) responsibility** and the
-spec says a validator SHOULD warn on world-spanning bboxes. The failures are
+pre-splitting a **producer (input data) responsibility**. The failures are
 quality/size degradations, not crashes or corruption. **Recommendation:
 do not add splitting to the pipeline.** Keep the verbatim contract,
 rely on spec §7.2, and upgrade the user-facing surface (convert-time
@@ -150,8 +149,8 @@ but so does everything in between.
 
 The `bbox` covering and the `extent` column hold the same inflated bbox, so every
 viewport query at the feature's latitude fetches its row group — the
-exact failure mode spec §7.2 names ("a feature whose bbox spans ~360°
-of longitude defeats the covering index"). Consistent with F1–F3; no
+exact failure mode spec §7.2 names: a geometry whose bounding box spans about
+360 degrees defeats pruning, in the covering and in `extent`. Consistent with F1–F3; no
 new pin needed beyond the bbox pin (F1).
 
 ## Decision
@@ -159,9 +158,9 @@ new pin needed beyond the bbox pin (F1).
 ### (a) Is splitting warranted in tylertoo? **No.**
 
 - The degradations are real (F2/F3) but they are **input-data defects
-  under the spec's own contract**: §7.2 already says geometries MUST NOT
-  cross the antimeridian in a way that defeats bbox pruning and that
-  *producers SHOULD split before writing*. GeoParquet upstream takes the
+  under the spec's own contract**: §7.2 already says that *producers
+  SHOULD split* geometry that crosses the antimeridian *before they convert
+  it*. GeoParquet upstream takes the
   same stance (RFC 7946 §3.1.9-style splitting is the data author's
   job). Silently mutating geometry inside a converter whose core
   contract is "verbatim" would be a bigger correctness risk than the
@@ -170,8 +169,8 @@ new pin needed beyond the bbox pin (F1).
   `antimeridian` libraries).
 - No field evidence of real-world breakage has been presented; the
   ticket's bar for reopening the verbatim contract ("evidence of a real
-  downstream failure") is met only by synthetic fixtures that are
-  already spec-non-conformant inputs.
+  downstream failure") is met only by synthetic fixtures that
+  ignore that advice.
 - The cheap, contract-preserving improvement instead: **warn at convert
   time** when a feature bbox spans > 180° of longitude. **Implemented**
   alongside this memo: `bbox_antimeridian_suspect` in `overview/convert.rs`,
@@ -191,9 +190,8 @@ and breaks round-trip fidelity with the source GeoParquet.
 
 ### (c) Should the spec say more? **No — it already says the right thing.**
 
-`context/OVERVIEWS_SPEC.md` §7.2 (normative: inputs MUST NOT cross in a
-pruning-defeating way; producers SHOULD pre-split) plus the §6.2
-validator SHOULD-warn is exactly the "reader's/producer's problem"
+`context/OVERVIEWS_SPEC.md` §7.2 (crossing geometry defeats pruning;
+producers SHOULD pre-split) is exactly the "reader's/producer's problem"
 stance consistent with GeoParquet upstream. Adding converter-side
 normative text would contradict the verbatim contract. No spec change.
 
