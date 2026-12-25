@@ -678,10 +678,11 @@ fn extent_column(extents: &[Option<[i64; 4]>]) -> StructArray {
 
 /// The rows of `rows` at `taken`, which ascends and is not empty. A run of
 /// rows shares the batch's buffers: nearly every batch of a working file is
-/// cut in two by the end of a row group.
+/// cut in two by the end of a row group. Not a run under a quarter of the
+/// batch, which would hold the rest of it, uncounted, until its group fills.
 pub(super) fn rows_at(rows: &RecordBatch, taken: Vec<u32>) -> Result<RecordBatch, ArrowError> {
     let (first, last) = (taken[0] as usize, taken[taken.len() - 1] as usize);
-    if last - first + 1 == taken.len() {
+    if last - first + 1 == taken.len() && taken.len() >= rows.num_rows() / 4 {
         return Ok(rows.slice(first, taken.len()));
     }
     arrow_select::take::take_record_batch(rows, &UInt32Array::from(taken))

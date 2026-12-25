@@ -1331,8 +1331,10 @@ fn a_merge_builds_ahead_only_as_wide_as_its_read() {
     assert_eq!(ahead(16, MemoryProfile::Speed), 8);
 }
 
-/// A row group mostly ends inside a batch. The run of rows on either side
-/// keeps the batch's buffers; only scattered rows are copied.
+/// A row group mostly ends inside a batch. A long run of rows on either side
+/// keeps the batch's buffers. A short one, such as a coarse level's in the
+/// product, is copied, or it would hold the whole batch until its row group
+/// fills; so are scattered rows.
 #[test]
 fn a_run_of_rows_is_not_copied() {
     let rows = batch(0..100).rows;
@@ -1347,9 +1349,15 @@ fn a_run_of_rows_is_not_copied() {
         };
         (ids(&rows).contains(&ids(&out).start), out)
     };
-    for (from, to) in [(0, 100), (0, 40), (40, 100), (99, 100)] {
+    for (from, to, share) in [
+        (0, 100, true),
+        (0, 25, true),
+        (40, 100, true),
+        (0, 24, false),
+        (99, 100, false),
+    ] {
         let (shared, out) = shares((from..to).collect());
-        assert!(shared, "{from}..{to} was copied");
+        assert_eq!(shared, share, "{from}..{to}");
         assert_eq!(out, rows.slice(from as usize, (to - from) as usize));
     }
     let taken = vec![1, 2, 4];
