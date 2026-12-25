@@ -29,7 +29,7 @@ use super::super::writer::{
     wkb_encode_chunk, OverviewCodec, RowGroupSizePolicy, WriterError,
 };
 use super::{attribute_column, reserved_columns, FileLevel, LevelsMeta, MetaError, LEVELS_COLUMN};
-use crate::resolved_schema::{ResolvedSchema, SOURCE_SUBSET_KEY};
+use crate::resolved_schema::ResolvedSchema;
 use crate::wkb_column::check_wkb_column;
 use crate::world::Grid;
 
@@ -63,8 +63,6 @@ pub(in crate::overview) struct LevelsWriterOptions {
     /// The other geometry columns whose source says their CRS is not known,
     /// where declaring none would claim lon/lat.
     pub unknown_crs: Vec<String>,
-    /// [`super::super::writer::OverviewWriterOptions::source_is_subset`].
-    pub source_is_subset: bool,
     /// Row groups that may encode at once.
     pub encode_concurrency: usize,
     /// How [`GroupCap::rows`] varies by level in the product, whose groups
@@ -364,7 +362,7 @@ impl LevelsWriter {
         source_schema: &SchemaRef,
         options: LevelsWriterOptions,
     ) -> Result<Self, WriterError> {
-        let meta = LevelsMeta::new(
+        let mut meta = LevelsMeta::new(
             options.grid,
             options.levels.clone(),
             options.generalization.clone(),
@@ -404,17 +402,21 @@ impl LevelsWriter {
             .iter()
             .map(|&i| source_schema.fields()[i].clone())
             .collect();
+        // A renamed geometry or covering that is not kept has no rename here.
+        if let Some(generalization) = &mut meta.generalization {
+            let renames = generalization.renamed_columns.take().map(|mut renames| {
+                renames.retain(|output, _| fields.iter().any(|f| f.name() == output));
+                renames
+            });
+            generalization.renamed_columns = renames.filter(|r| !r.is_empty());
+        }
         fields.extend(
             meta.own_fields(&options.attributes)
                 .into_iter()
                 .map(Arc::new),
         );
         let mut metadata = source_schema.metadata().clone();
-        metadata.retain(|k, _| {
-            k != SOURCE_SUBSET_KEY
-                && k != OVERVIEWS_KEY
-                && k != crate::resolved_schema::RESOLVED_SCHEMA_KEY
-        });
+        metadata.remove(OVERVIEWS_KEY);
         let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
         let file_schema = if product {
             GeoParquetRecordBatchEncoder::try_new(
@@ -694,9 +696,6 @@ impl LevelsWriter {
                 }
             }
             put("geo", geo_metadata_json_deterministic(geo)?);
-        }
-        if self.options.source_is_subset {
-            put(SOURCE_SUBSET_KEY, "true".to_string());
         }
         put(OVERVIEWS_KEY, serde_json::to_string(&self.meta)?);
         self.writer.close()?;

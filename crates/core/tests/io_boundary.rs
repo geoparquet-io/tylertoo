@@ -31,7 +31,7 @@ fn issue_683_crafted_arrow_schema_is_an_error_on_every_open() {
     let path = corpus("overview_file", "seed-issue-683-arrow-schema.parquet");
     let err = read_all(&path).unwrap_err();
     assert!(err.contains("panicked"), "input open: {err}");
-    let err = tylertoo_core::internal::overview::reader::OverviewReader::open(&path)
+    let err = tylertoo_core::export_pmtiles(&path, "unwritten.pmtiles", &Default::default())
         .unwrap_err()
         .to_string();
     assert!(err.contains("panicked"), "overview reader: {err}");

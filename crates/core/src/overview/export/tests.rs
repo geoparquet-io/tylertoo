@@ -192,7 +192,6 @@ pub(super) fn write_levels(
             full_column_stats: false,
             primary_column: Some("geometry".into()),
             unknown_crs: Vec::new(),
-            source_is_subset: false,
             encode_concurrency: 1,
             row_group_size_policy: RowGroupSizePolicy::Constant,
             row_group: GroupCap {
@@ -5247,8 +5246,7 @@ fn two_renames_onto_one_source_name_restore_at_most_one() {
     assert_eq!(names, vec!["level", "level__"]);
 }
 
-/// No provenance (a file written before #359, or a run that renamed
-/// nothing) publishes every column under its schema name.
+/// No provenance (a run that renamed nothing) publishes every column under its schema name.
 #[test]
 fn absent_rename_provenance_publishes_schema_names() {
     use arrow_schema::Field;
@@ -7178,8 +7176,7 @@ fn a_drop_floor_keeps_its_share_of_gapped_rows() {
     );
 }
 
-/// #768: an overview written before the convert marked its `input_row`
-/// column has none of its own, so a column of that name is the user's: a
+/// #768: an unmarked `input_row` column is the user's: a
 /// property, published, never a rank. Only the marked column ranks.
 #[test]
 fn only_the_converts_marked_input_row_column_is_a_rank() {
@@ -10485,7 +10482,7 @@ fn a_sharded_tile_buffer_is_governed_by_the_universal_cap() {
     .unwrap();
 }
 
-/// #371, end to end: an overview file written before the ceiling existed
+/// #371, end to end: another writer's overview file
 /// can record an out-of-range zoom in its level metadata. Nothing derives
 /// that zoom, so the GSD check never sees it — the export itself has to
 /// refuse the file rather than write an archive whose z33 tile ids are
@@ -10495,7 +10492,6 @@ fn export_rejects_a_level_whose_recorded_zoom_is_above_the_ceiling() {
     let a = Geometry::Point(Point::new(-120.0, 40.0));
     let schema = Arc::new(source_schema());
     let file = Levels {
-        // What an older tylertoo would happily have written.
         levels: vec![(gsd(2), Some(2)), (gsd(4), Some(33))],
         ..Levels::every_other(2)
     };

@@ -14,10 +14,7 @@ mod untrusted;
 mod writer;
 
 pub use input::RemoteObjectMeta;
-pub use ipc::{
-    IpcCompression, IpcFileWriter, IpcIndexedReader, IpcStreamReader, IpcStreamWriter,
-    IPC_CODEC_SCRATCH_BYTES,
-};
+pub use ipc::IpcFileWriter;
 pub use untrusted::{
     byte_array_limit, check_byte_array_ceiling, concat_delivered, concat_prefix_rows,
     decode_footer, decoded_batch_limit, decoded_input_bytes, input_error, interleave_delivered,

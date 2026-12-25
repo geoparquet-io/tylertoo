@@ -142,7 +142,7 @@ pub(super) fn read_level_features(
 }
 
 /// The index of the overview file's geometry column in the file's schema
-/// ([`OverviewReader::schema`], which carries the footer's `geo` key).
+/// ([`LevelsReader::schema`], which carries the footer's `geo` key).
 ///
 /// Resolved exactly as convert resolves its input and as
 /// [`crate::resolved_schema::ResolvedSchema::geometry_name`] resolves the footer for
@@ -213,7 +213,7 @@ pub(super) fn batch_geometry_index(
 pub(super) struct PublishedNames {
     /// Schema field name → published key, for the columns that differ.
     /// Empty for the identity mapping, which is the overwhelmingly common
-    /// case (nothing collided, or the file predates the provenance).
+    /// case (nothing collided).
     pub(super) restored: HashMap<String, String>,
     /// Schema field names that are not exported at all (#379).
     pub(super) suppressed: HashSet<String>,
@@ -289,8 +289,8 @@ impl PublishedNames {
             // row-group statistic only sees the levels this file holds, so a
             // zoom-capped coarse job (whose merges all happen finer than the
             // ceiling) would withhold a column the monolithic build publishes,
-            // and the two builds' coarse tiles would differ. Files written
-            // before the flag existed fall back to the statistic.
+            // and the two builds' coarse tiles would differ. A footer
+            // without the flag falls back to the statistic.
             let never_merged = match c.merged {
                 Some(merged) => !merged,
                 None => reader.is_one_everywhere(column),

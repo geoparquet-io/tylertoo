@@ -600,9 +600,7 @@ fn staged_metadata(source: &ConvertSource) -> Result<Vec<tylertoo_io::KeyValue>,
         .key_value_metadata()?
         .unwrap_or_default()
         .into_iter()
-        .filter(|kv| {
-            kv.key != "ARROW:schema" && kv.key != crate::resolved_schema::RESOLVED_SCHEMA_KEY
-        })
+        .filter(|kv| kv.key != "ARROW:schema")
         .collect();
     let resolved = source.resolved_schema()?;
     let crs = resolved.crs_info();
@@ -1377,18 +1375,7 @@ mod tests {
         let no_column = r#"{"version":"2.0.0","columns":{}}"#.to_string();
         for geo in [None, Some(no_column)] {
             let geo: Vec<(&str, String)> = geo.into_iter().map(|g| ("geo", g)).collect();
-            // Written twice: the descriptor describes the file as first written.
             write_native_input(&input, "EPSG:3857", &rows, &geo);
-            let descriptor = TilesInput::Path(input.clone())
-                .source()
-                .unwrap()
-                .resolved_schema()
-                .unwrap()
-                .footer_json()
-                .unwrap();
-            let mut metadata = geo.clone();
-            metadata.push((crate::resolved_schema::RESOLVED_SCHEMA_KEY, descriptor));
-            write_native_input(&input, "EPSG:3857", &rows, &metadata);
 
             let out = dir.path().join("o.pmtiles");
             let mut options = options("crop");

@@ -38,6 +38,9 @@ pub(in crate::overview) fn validate(
         ),
     );
     match resolved.primary_column() {
+        Some(_) if resolved.version().is_none() => {
+            report.fail("source_geometry", "the 'geo' footer key names no version");
+        }
         Some(name) if resolved.covering().is_some() => report.pass(
             "source_geometry",
             format!("source geometry {name:?} with its bbox covering"),
@@ -47,6 +50,15 @@ pub(in crate::overview) fn validate(
             "source_geometry",
             "no 'geo' footer key names the source geometry",
         ),
+    }
+    if !resolved.renames().is_empty() {
+        match resolved.validate_renames() {
+            Ok(()) => report.pass(
+                "renamed_columns",
+                "every rename maps real output and source columns",
+            ),
+            Err(message) => report.fail("renamed_columns", message),
+        }
     }
     let mixed = footer
         .groups

@@ -1275,7 +1275,7 @@ pub enum ExportError {
     /// on its levels, so the exporter derives one from the GSD, and that
     /// derivation used to clamp to `u8::MAX` — a `--gsd 0.000005` exported at
     /// z255 regardless of `--max-zoom`. And a recorded `zoom` out of range,
-    /// which an overview file written before the ceiling existed can carry.
+    /// which another writer's overview file can carry.
     /// Either way the level is named along with the zoom it resolves to.
     #[error(
         "overview level {level} (gsd {gsd} m) resolves to zoom {implied} — above the \

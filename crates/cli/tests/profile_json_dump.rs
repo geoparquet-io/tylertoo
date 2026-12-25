@@ -1360,3 +1360,16 @@ fn tile_trace_has_one_tile_event_per_written_tile_and_changes_no_byte() {
         }
     }
 }
+
+/// #938: pass 2 prices its window at the rows the input has, not at a full
+/// read batch of them. These 3 rows decode to about 3 MB each.
+#[test]
+fn a_window_over_few_heavy_rows_is_priced_at_those_rows() {
+    let Some(input) = fixture::realdata("fieldmaps-boundaries.parquet") else {
+        return;
+    };
+    let (_dir, _, convert, _) = run_tiles_with_profile(&input, "0", "3", Some("4"), &[]);
+    let granted = &convert["pass2"]["budget"]["granted"]["pass-2 compute"];
+    let bytes = granted.as_u64().unwrap();
+    assert!((1..40_000_000).contains(&bytes), "{convert}");
+}

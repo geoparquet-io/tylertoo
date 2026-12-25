@@ -88,16 +88,6 @@ fn covering_fast_path_requires_footer_statistics_in_crs_range() {
             accepted,
             "{values:?}, {statistics}, {crs}"
         );
-        // A serialized descriptor cannot bypass validation of the actual footer.
-        let persisted = with_descriptor(&md, resolved.footer_json().unwrap());
-        assert_eq!(
-            ResolvedSchema::auto_zoom_covering(
-                [&ResolvedSchema::from_metadata(&persisted).unwrap()],
-                &Diagnostics::silent()
-            )
-            .is_some(),
-            accepted
-        );
     }
 }
 
@@ -212,10 +202,6 @@ fn native_metadata(crs: Option<&str>) -> ParquetMetaData {
     ParquetMetaData::new(FileMetaData::new(2, 0, None, None, schema, None), vec![])
 }
 
-fn with_descriptor(md: &ParquetMetaData, json: String) -> ParquetMetaData {
-    with_kv(md, RESOLVED_SCHEMA_KEY, json)
-}
-
 fn with_kv(md: &ParquetMetaData, key: &str, json: String) -> ParquetMetaData {
     let file = md.file_metadata();
     let mut kv = file.key_value_metadata().cloned().unwrap_or_default();
@@ -250,17 +236,6 @@ fn native_logical_type_resolves_shape_and_crs_without_geo_key() {
         assert_eq!(descriptor.crs(), expected);
         assert!(!descriptor.crs_info().assumed_wgs84);
     }
-}
-
-#[test]
-fn persisted_descriptor_cannot_change_the_declared_crs() {
-    let md = native_metadata(Some("EPSG:3857"));
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["crs"]["identifier"] = Value::String("EPSG:4326".into());
-    json["crs"]["is_wgs84"] = Value::Bool(true);
-    let tampered = with_descriptor(&md, json.to_string());
-    assert!(ResolvedSchema::from_metadata(&tampered).is_err());
 }
 
 #[test]
@@ -330,25 +305,7 @@ fn the_primary_column_wins_over_the_name_geometry() {
 }
 
 #[test]
-fn persisted_descriptor_round_trips_and_checks_indices() {
-    let md = native_metadata(None);
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let json = descriptor.footer_json().unwrap();
-    assert_eq!(
-        ResolvedSchema::from_metadata(&with_descriptor(&md, json.clone()))
-            .unwrap()
-            .geometry_name(),
-        Some("SHAPE")
-    );
-    let mut json: Value = serde_json::from_str(&json).unwrap();
-    json["geometry_index"] = Value::from(99);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-    json["geometry_name"] = Value::Null;
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-}
-
-#[test]
-fn persisted_descriptor_round_trips_a_resolved_primary_fallback() {
+fn a_primary_column_the_file_lacks_falls_back_to_its_geometry() {
     let md = native_metadata(None);
     let file = md.file_metadata();
     let geo = serde_json::json!({
@@ -369,55 +326,6 @@ fn persisted_descriptor_round_trips_a_resolved_primary_fallback() {
     let resolved = ResolvedSchema::from_metadata(&md).unwrap();
     assert_eq!(resolved.primary_column(), Some("missing"));
     assert_eq!(resolved.geometry_name(), Some("SHAPE"));
-    let json = resolved.footer_json().unwrap();
-    let restored = ResolvedSchema::from_metadata(&with_descriptor(&md, json.clone())).unwrap();
-    assert_eq!(restored.footer_json().unwrap(), json);
-}
-
-#[test]
-fn persisted_descriptor_rejects_each_altered_fact() {
-    let md = native_metadata(None);
-    let resolved = ResolvedSchema::from_metadata(&md).unwrap();
-    let json: Value = serde_json::from_str(&resolved.footer_json().unwrap()).unwrap();
-    for (field, value) in [
-        ("descriptor_version", serde_json::json!(2)),
-        ("fields", serde_json::json!([])),
-        ("geometry_index", serde_json::json!(99)),
-        ("geometry_name", serde_json::json!("other")),
-        ("primary_column", serde_json::json!("other")),
-        ("geometry_columns", serde_json::json!([])),
-        ("properties", serde_json::json!([99])),
-        ("version", serde_json::json!("9.0.0")),
-        ("renames", serde_json::json!({"other": "SHAPE"})),
-        ("geo_json", serde_json::json!("null")),
-        ("source_is_subset", serde_json::json!(true)),
-    ] {
-        let mut altered = json.clone();
-        altered[field] = value;
-        let restored = ResolvedSchema::from_metadata(&with_descriptor(&md, altered.to_string()));
-        assert!(restored.is_err(), "accepted altered {field}");
-    }
-}
-
-#[test]
-fn persisted_descriptor_cannot_hide_properties() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/invariants/shape-column.parquet");
-    let md = tylertoo_io::read_parquet_metadata(&std::fs::File::open(path).unwrap()).unwrap();
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    assert!(!descriptor.properties().is_empty());
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["properties"] = serde_json::json!([]);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-}
-
-#[test]
-fn persisted_descriptor_cannot_claim_a_spatial_subset() {
-    let md = native_metadata(None);
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["source_is_subset"] = Value::Bool(true);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
 }
 
 #[test]
