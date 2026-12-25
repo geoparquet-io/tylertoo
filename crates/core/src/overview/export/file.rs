@@ -32,9 +32,19 @@ impl OverviewFile {
         let path = path.as_ref();
         let reader = LevelsReader::open(path)?;
         let file = reader.meta();
-        let levels: Vec<usize> = (0..file.levels.len())
-            .filter(|&k| file.levels[k].features > 0)
-            .collect();
+        let (levels, empty): (Vec<usize>, Vec<usize>) =
+            (0..file.levels.len()).partition(|&k| file.levels[k].features > 0);
+        // A level of no features has no tiles, so its count must be right.
+        for k in empty {
+            let drawn = reader.draws_any(k);
+            if drawn.map_err(|e| ReaderError::Conformance(e.to_string()))? {
+                return Err(ReaderError::Conformance(format!(
+                    "{}: level {} says it draws no feature, but draws some",
+                    path.display(),
+                    file.levels[k].index
+                )));
+            }
+        }
         if levels.is_empty() {
             return Err(ReaderError::Conformance(format!(
                 "{}: no level draws anything",
