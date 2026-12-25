@@ -2496,7 +2496,7 @@ pub(super) fn build_fill_map(
                 level_idx,
                 &reader.row_groups(level_idx, None),
                 Some(&[root]),
-                super::ReadPass::Build,
+                super::ReadPass::Level,
                 super::BAND_READ_AHEAD_BATCHES,
                 |batch, _| {
                     // A closed channel is the consumer's error: stop cleanly.

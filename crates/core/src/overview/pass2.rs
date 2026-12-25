@@ -24,7 +24,7 @@ use super::convert::{
 use super::entry::{Draw, RowLevels};
 use super::junction::JunctionNodes;
 use super::level::Crs;
-use super::levels::writer::{LevelsBatch, LevelsWriter};
+use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
 use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
 use super::read::ReadFlow;
 use super::simplify::{
@@ -241,8 +241,9 @@ impl RowPass<'_> {
         &self,
         batch: &RecordBatch,
         row_offset: usize,
+        shaper: &RowShaper,
         timers: &Pass2Timers,
-    ) -> Result<Option<(LevelsBatch, Vec<usize>)>, ConvertError> {
+    ) -> Result<Option<(ShapedRows, Vec<usize>)>, ConvertError> {
         let t_decode = Instant::now();
         // Rows that draw, those that draw their own geometry, and where each
         // of the first is among the second.
@@ -311,13 +312,13 @@ impl RowPass<'_> {
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
             .collect();
-        let out = LevelsBatch {
+        let out = shaper.shape(LevelsBatch {
             rows,
             input_rows,
             geometry,
             attributes,
             extents: drawn.iter().map(|d| d.extent).collect(),
-        };
+        })?;
         Pass2Timers::add(&timers.build, t_build);
         Ok(Some((out, vertices)))
     }
@@ -331,6 +332,7 @@ impl RowPass<'_> {
         timers: &Pass2Timers,
     ) -> Result<Vec<usize>, ConvertError> {
         let (read_depth, _) = split_in_flight(read.in_flight);
+        let shaper = writer.shaper();
         let mut vertices = vec![0; self.levels.len()];
         let mut last_progress = Instant::now();
         scoped_pipe(
@@ -354,7 +356,9 @@ impl RowPass<'_> {
                 let stats = for_each_window(
                     &rx,
                     read.window,
-                    |(batch, offset): &(RecordBatch, usize)| self.process(batch, *offset, timers),
+                    |(batch, offset): &(RecordBatch, usize)| {
+                        self.process(batch, *offset, &shaper, timers)
+                    },
                     |(batch, offset), out| {
                         if let Some((rows, drawn)) = out {
                             for (total, n) in vertices.iter_mut().zip(drawn) {

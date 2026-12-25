@@ -233,8 +233,9 @@ pub(super) fn write_levels(
             })
             .collect();
         let n = batch.num_rows();
-        writer
-            .write(LevelsBatch {
+        let rows = writer
+            .shaper()
+            .shape(LevelsBatch {
                 input_rows: (next..next + n as u64).collect(),
                 geometry: (0..levels)
                     .map(|l| match l == k {
@@ -251,6 +252,7 @@ pub(super) fn write_levels(
                 rows: batch,
             })
             .unwrap();
+        writer.write(rows).unwrap();
         next += n as u64;
     }
     writer.finish().unwrap();

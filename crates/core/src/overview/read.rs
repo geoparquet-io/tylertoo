@@ -54,6 +54,8 @@ pub(super) enum ReadPass {
     Scan,
     /// Pass 2's level build: per-batch simplification across every level.
     Build,
+    /// Export's read of a level's rows, spread over a file in input order.
+    Level,
 }
 
 /// Whether [`read_in_order`]'s consumer wants more batches.

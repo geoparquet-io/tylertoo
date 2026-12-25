@@ -86,7 +86,8 @@ pub(super) fn plan_level_groups(
 ///
 /// TODO(docs): `context/ARCHITECTURE.md` still gives every profile the slack
 /// cap and the one-wave window, and `context/PROFILING.md` lists
-/// `window_wait` without saying it is `bounded` only.
+/// `window_wait` without saying it is `bounded` only. The former's early-fill
+/// paragraph is stale too: see [`GroupGate::early_fill_grant`].
 pub(super) fn group_schedule(
     member_cap: usize,
     plans: &[LevelPlan],
