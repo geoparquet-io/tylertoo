@@ -1,5 +1,5 @@
 //! What opening an overview file can fail with. The reader is
-//! [`super::levels::reader`].
+//! `super::levels::reader`.
 
 /// Errors produced when opening or reading an overview file.
 #[derive(Debug, thiserror::Error)]

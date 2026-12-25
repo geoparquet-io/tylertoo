@@ -165,7 +165,7 @@ def test_a_removed_option_is_refused_by_name(
     """Whatever its value and whatever else is set: before anything is read."""
     with (
         tempfile.TemporaryDirectory() as tmp,
-        pytest.raises(tylertoo.ConfigError, match="was removed.*Drop the option") as e,
+        pytest.raises(tylertoo.ConfigError, match=r"was removed.*Drop the option") as e,
     ):
         function(MISSING, str(Path(tmp) / "out"), **others, **removed)
     assert any(str(e.value).startswith(name) for name in removed)
@@ -175,11 +175,9 @@ def test_a_removed_option_is_refused_by_name(
 @given(others=_OTHERS)
 def test_what_remains_never_mentions_a_removed_option(others: dict[str, Any]) -> None:
     """Without them, the same calls get as far as the missing input."""
-    with tempfile.TemporaryDirectory() as tmp:
-        try:
-            tylertoo.overview(MISSING, str(Path(tmp) / "out.parquet"), **others)
-        except Exception as exc:
-            assert not isinstance(exc, tylertoo.ConfigError), exc
-            assert "removed" not in str(exc)
-        else:
-            raise AssertionError("the input is missing, so something must fail")
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(RuntimeError, match="cannot open") as e,
+    ):
+        tylertoo.overview(MISSING, str(Path(tmp) / "out.parquet"), **others)
+    assert "removed" not in str(e.value)

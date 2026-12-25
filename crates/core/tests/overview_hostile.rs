@@ -457,26 +457,31 @@ fn hostile_wkb_in_a_second_geometry_column_is_copied() {
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            let tout = tempfile::NamedTempFile::new().unwrap();
-            pool.install(|| convert_to_overviews(tin.path(), tout.path(), &opts()))
-                .unwrap_or_else(|e| panic!("{name}, threads={threads}: {e}"));
-            let out = open_parquet(std::fs::File::open(tout.path()).unwrap()).unwrap();
-            let mut copied = Vec::new();
-            for batch in out.build().unwrap() {
-                let batch = batch.unwrap();
-                let column = batch.column_by_name("centroid").expect("kept");
-                copied.extend(
-                    column
-                        .as_binary::<i32>()
-                        .iter()
-                        .map(|v| v.unwrap().to_vec()),
+            // The second run reads the first one's file (#840).
+            let outs = [(); 2].map(|()| tempfile::NamedTempFile::new().unwrap());
+            for (input, tout) in [(&tin, &outs[0]), (&outs[0], &outs[1])] {
+                pool.install(|| convert_to_overviews(input.path(), tout.path(), &opts()))
+                    .unwrap_or_else(|e| panic!("{name}, threads={threads}: {e}"));
+                let report = validate_file(tout.path()).unwrap();
+                assert!(report.is_valid(), "{name}, threads={threads}: {report:?}");
+                let out = open_parquet(std::fs::File::open(tout.path()).unwrap()).unwrap();
+                let mut copied = Vec::new();
+                for batch in out.build().unwrap() {
+                    let batch = batch.unwrap();
+                    let column = batch.column_by_name("centroid").expect("kept");
+                    copied.extend(
+                        column
+                            .as_binary::<i32>()
+                            .iter()
+                            .map(|v| v.unwrap().to_vec()),
+                    );
+                }
+                assert_eq!(copied.len(), 3, "{name}, threads={threads}");
+                assert!(
+                    second.iter().all(|v| copied.iter().any(|c| c == v)),
+                    "{name}, threads={threads}"
                 );
             }
-            assert_eq!(copied.len(), 3, "{name}, threads={threads}");
-            assert!(
-                second.iter().all(|v| copied.iter().any(|c| c == v)),
-                "{name}, threads={threads}"
-            );
         }
     }
 }

@@ -1,5 +1,5 @@
 //! What an overview file's writer needs beside its layout
-//! ([`super::levels::writer`]): the options' types, the reserved column
+//! (`super::levels::writer`): the options' types, the reserved column
 //! names, and the parallel WKB and Parquet encodes with their `geo` footer.
 
 use std::panic::AssertUnwindSafe;

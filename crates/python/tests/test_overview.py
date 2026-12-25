@@ -1008,7 +1008,9 @@ def test_export_pmtiles_coverage_fill_reaches_the_export():
 
 
 @needs_buildings
-@pytest.mark.parametrize("command", ["convert", "overview", "pyramid", "export_pmtiles"])
+@pytest.mark.parametrize(
+    "command", ["convert", "overview", "pyramid", "export_pmtiles"]
+)
 def test_an_overview_of_the_older_format_is_refused_with_what_to_do(tmp_path, command):
     """#840: such a file repeats each feature once per level."""
     old = tmp_path / "old.parquet"
@@ -1027,8 +1029,9 @@ def test_an_overview_of_the_older_format_is_refused_with_what_to_do(tmp_path, co
     )
     source: Any = [f"0-4:{old}"] if command == "pyramid" else str(old)
     out = tmp_path / "out"
-    with pytest.raises(Exception, match="0.2.0 is older.*convert the source again"):
+    with pytest.raises(Exception, match=r"0\.2\.0 is older.*convert the source again"):
         getattr(tylertoo, command)(source, str(out))
     assert not out.exists()
-    failed = [c["message"] for c in tylertoo.validate(str(old))["checks"] if not c["passed"]]
-    assert len(failed) == 1 and "convert the source again" in failed[0]
+    checks = tylertoo.validate(str(old))["checks"]
+    (failed,) = [c["message"] for c in checks if not c["passed"]]
+    assert "convert the source again" in failed
