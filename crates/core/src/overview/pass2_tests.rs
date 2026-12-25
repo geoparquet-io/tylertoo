@@ -546,8 +546,11 @@ fn an_option_means_the_column_it_spells() {
         column("level", |i| if i < 5 { 9.0 } else { 1.0 }),
     ];
     super::testutil::write_input_columns(&input, &geoms, true, columns);
-    convert_to_overviews_shape(&input, &out, &zooms(0, 6), once(Layout::Product)).unwrap();
-    for source in [&input, &out] {
+    let again = dir.path().join("again");
+    for (from, to) in [(&input, &out), (&out, &again)] {
+        convert_to_overviews_shape(from, to, &zooms(0, 6), once(Layout::Product)).unwrap();
+    }
+    for source in [&input, &out, &again] {
         let kept = |filter: &str| {
             let options = ConvertOptions {
                 filter: Some(filter.into()),
