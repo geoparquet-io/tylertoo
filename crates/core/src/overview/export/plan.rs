@@ -268,8 +268,8 @@ pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
 pub(super) struct MemberPrice {
     pub(super) held: u64,
     pub(super) encode: u64,
-    /// What the packed member likely weighs, `held` being the safe side.
-    pub(super) packed: u64,
+    /// What members were measured to weigh, 0 before that.
+    pub(super) measured: u64,
 }
 
 impl MemberPrice {
@@ -300,8 +300,7 @@ impl MemberPrice {
         Self {
             held,
             encode: encoding.saturating_sub(held),
-            // The footers' estimate was 2 to 2.4 times a parcel member.
-            packed: held / 2,
+            measured: 0,
         }
     }
 
@@ -316,7 +315,7 @@ impl MemberPrice {
             encode: self
                 .encode
                 .saturating_add(extra * (MEMBER_MEMORY_INFLATION - 1)),
-            packed: self.packed.max(measured.unwrap_or(0)),
+            measured: self.measured.max(measured.unwrap_or(0)),
         }
     }
 
@@ -326,7 +325,7 @@ impl MemberPrice {
         Self {
             held,
             encode: 0,
-            packed: held / 2,
+            measured: 0,
         }
     }
 
@@ -473,15 +472,16 @@ pub(super) fn memory_safe_wave_members(
 /// | 48 | 39.2 s, 3.4 GB | 12.7 s, 3.4 GB |
 pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
 
-/// The packed bytes a member of the level groups holds: what the coarse
-/// levels' shared read measured, or else the price's.
+/// The packed bytes a member of the level groups holds: what the coarse levels'
+/// shared read measured, or else half the price, which was 2 to 2.4 times that
+/// on parcels; never less than the finest level's sample.
 pub(super) fn held_member_bytes(
     store: Option<&MemberStore>,
     member: Option<MemberPrice>,
 ) -> Option<u64> {
-    store
-        .and_then(MemberStore::mean_member_bytes)
-        .or(member.map(|m| m.packed))
+    let coarse = store.and_then(MemberStore::mean_member_bytes);
+    let sampled = member.map_or(0, |m| m.measured);
+    (coarse.or(member.map(|m| m.held / 2))).map(|bytes| bytes.max(sampled))
 }
 
 /// The most members one concurrent level group (#647) may hold at once.
