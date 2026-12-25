@@ -1738,3 +1738,25 @@ fn check_wants_the_count_columns_its_footer_names() {
     let categories = of_counts("cluster_category_counts", (POINTS, 0), same, values);
     fails(categories, "\"kind:z\"");
 }
+
+/// A run that fails, before or in `finish`, leaves the file that was there
+/// and nothing of its own.
+#[test]
+fn a_failed_write_leaves_the_file_that_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let before = std::fs::read(&path).unwrap();
+    let started = |rows| {
+        let mut writer =
+            LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
+        put(&mut writer, batch(rows)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "while it is written");
+        writer
+    };
+    drop(started(0..1_000));
+    // Row 5 draws nowhere, so every level is empty.
+    assert!(started(5..6).finish().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
