@@ -63,6 +63,15 @@ pub(crate) fn any_box_pair<T: SweepCoord>(
 /// Boxes per horizontal strip in [`strip_box_pairs`].
 const STRIP_BOXES: usize = 256;
 
+/// Boxes from which [`par_strip_box_pairs`], and the checks a caller makes on
+/// each box before it, run on rayon's workers.
+///
+/// Below it the work is microseconds, and a fork costs far more than its
+/// overhead: a caller waiting for its stolen half picks up any other job, a
+/// whole tile's encode included, and its own tile waits for that. On NZ
+/// parcels, 64 cores, a 12,000-member z3 tile waited 20 s so.
+pub(crate) const PAR_BOXES: usize = 2 * STRIP_BOXES;
+
 /// Most strips [`strip_box_pairs`] cuts the boxes' y range into.
 const MAX_STRIPS: usize = 1024;
 
@@ -110,7 +119,7 @@ pub(crate) fn par_strip_box_pairs<T: Send>(
         });
         out
     };
-    if boxes.len() < 2 * STRIP_BOXES {
+    if boxes.len() < PAR_BOXES {
         return collect(&|hit| any_box_pair(boxes, hit));
     }
     crate::tile_trace::wait("box_pairs", |site| match Strips::cut(boxes) {

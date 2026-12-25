@@ -71,58 +71,47 @@ pub(super) fn plan_level_groups(
 }
 
 /// The level groups `plans` export in ([`plan_level_groups`]) and how each
-/// runs. Its members in flight are capped at `member_cap`, bounded by the
-/// largest wave of any level but never below [`PARTITION_WAVE_MIN`]
-/// partitions of `partition_target` (the narrowest full wave the serial loop
-/// holds), so a small export's levels all overlap. Collected members wait,
-/// valve and MVT workspace included, until their level encodes, so members
-/// in flight past the largest wave raise the export's peak above the serial
-/// loop's, here by at most the slack below. The cap bounds members in
-/// flight, not the group, so a group whose encodes keep up still overlaps
-/// every level.
+/// runs. `auto` and `speed` hold up to `member_cap` members in flight,
+/// encoded tiles not yet written included ([`InFlight::queued_share`]): the
+/// members that wait let later waves and levels encode while the last giant
+/// tiles before them finish.
 ///
-/// Under `auto` and `speed` the cap adds [`WAVE_SLACK_PERMILLE`] to the
-/// largest wave, within `member_cap`: the next level is admitted once the
-/// members before it have at most the slack left, so their last tiles no
-/// longer idle the pool. With the finest level in the group
-/// ([`plan_level_groups`]) its collect overlaps the coarser levels' last
-/// encodes: 3–11% less levels wall for up to 4% (59–116 MiB) more peak
-/// RSS on moldova, lines, wideprops and brmt.
+/// `bounded` keeps the serial loop's peak. A group that holds a multi-wave
+/// level caps at the export's largest wave plus [`WAVE_SLACK_PERMILLE`],
+/// which its plan priced in (#815), and encodes one wave ahead of the write
+/// (#817). A group of single-wave levels caps at the largest of them, never
+/// below [`PARTITION_WAVE_MIN`] partitions of `partition_target` (the
+/// narrowest full wave the serial loop holds), so a small export's levels
+/// still overlap. A `member_cap` of 0 is the serial schedule.
 ///
-/// A multi-wave level's waves overlap (#817). Under `bounded` a group that
-/// holds one caps at the largest wave plus the slack, with no
-/// [`PARTITION_WAVE_MIN`] floor, which its plan priced in (#815). A group of
-/// single-wave levels keeps the floor and no slack, so a small export's
-/// levels still overlap and bounded's peak does not rise. A `member_cap` of
-/// 0 is the serial schedule.
+/// TODO(docs): `context/ARCHITECTURE.md` still gives every profile the slack
+/// cap and the one-wave window, and `context/PROFILING.md` lists
+/// `window_wait` without saying it is `bounded` only.
 pub(super) fn group_schedule(
     member_cap: usize,
     plans: &[LevelPlan],
     partition_target: usize,
     profile: MemoryProfile,
 ) -> (Vec<std::ops::Range<usize>>, GroupGate) {
-    let largest_wave = plans
-        .iter()
-        .flat_map(|plan| {
-            plan.waves()
-                .map(|wave| wave.iter().map(|p| p.members).sum::<usize>())
-        })
-        .max()
-        .unwrap_or(0);
-    // Bounded keeps the serial loop's peak: no slack past its largest
-    // single-wave level and no group past the member cap.
     let overlap = profile != MemoryProfile::Bounded;
-    let floored = largest_wave.max(partition_target.saturating_mul(PARTITION_WAVE_MIN));
-    let single_wave_cap = member_cap.min(if overlap {
-        with_wave_slack(floored)
+    let (cap, single_wave_cap) = if overlap {
+        (member_cap, member_cap)
     } else {
-        floored
-    });
-    // Bounded's multi-wave levels plan at a quarter target, so the floor
-    // would let a guard-narrowed level's waves past what was priced.
-    let cap = match profile {
-        MemoryProfile::Bounded => member_cap.min(with_wave_slack(largest_wave)),
-        _ => single_wave_cap,
+        let largest_wave = plans
+            .iter()
+            .flat_map(|plan| {
+                plan.waves()
+                    .map(|wave| wave.iter().map(|p| p.members).sum::<usize>())
+            })
+            .max()
+            .unwrap_or(0);
+        // Multi-wave levels plan at a quarter target, so the floor would let
+        // a guard-narrowed level's waves past what was priced.
+        let floored = largest_wave.max(partition_target.saturating_mul(PARTITION_WAVE_MIN));
+        (
+            member_cap.min(with_wave_slack(largest_wave)),
+            member_cap.min(floored),
+        )
     };
     let gate = GroupGate {
         cap,
@@ -956,10 +945,10 @@ pub(super) fn injected_fault(
 /// pool until the next wave is read (#817).
 ///
 /// [`InFlight`] bounds the members collected and not yet encoded, and under
-/// `auto` and `speed` the encoded tiles still waiting to be written. A wave
-/// of a multi-wave level also waits until every wave but the one before it
-/// is written, so at most two of its waves' tiles wait on a slower coarser
-/// one; under `bounded` a group's single-wave levels are bounded by the
+/// `auto` and `speed` the encoded tiles still waiting to be written. Under
+/// `bounded` a wave of a multi-wave level instead waits until every wave but
+/// the one before it is written, so at most two of its waves' tiles wait on a
+/// slower coarser one, and a group's single-wave levels are bounded by the
 /// group's sum.
 ///
 /// A multi-wave level's one-level store fills as soon as the collect
@@ -1061,25 +1050,24 @@ pub(super) fn export_level_group(
                     Ok(t_fill.elapsed().as_secs_f64())
                 };
                 // Under `auto` and `speed` the store fills at once, while the
-                // levels before it still encode: the gate keeps their members
-                // and this level's waves within its cap together, so the
-                // store's wave grant is the cap, not this level's widest wave.
-                // A wave the gate let past the cap because nothing else was
-                // held can still be in flight: the grant then covers it, and
-                // no wave of this level is admitted until it is released.
+                // levels before it still encode.
                 let fill_start = Instant::now();
                 let fill_secs = if early {
-                    fill(gate.cap.max(in_flight.held()))?
+                    fill(gate.early_fill_grant(in_flight.held(), level.plan))?
                 } else {
                     0.0
                 };
                 if multi_wave {
-                    gate_wait(("window_wait", level, w), &in_flight, || {
-                        in_flight.wait_until(|| {
-                            let c = lock_commit(&commit, &timers);
-                            c.error.is_some() || c.written + 1 >= unit
+                    if !gate.overlap {
+                        // `bounded` does not charge the tiles queued for the
+                        // write, so it stays one wave ahead of it.
+                        gate_wait(("window_wait", level, w), &in_flight, || {
+                            in_flight.wait_until(|| {
+                                let c = lock_commit(&commit, &timers);
+                                c.error.is_some() || c.written + 1 >= unit
+                            });
                         });
-                    });
+                    }
                     if lock_commit(&commit, &timers).error.is_some() {
                         break 'levels;
                     }
@@ -1144,7 +1132,8 @@ pub(super) fn export_level_group(
                         }
                         #[cfg(test)]
                         if (i, w) == (0, 0) {
-                            stall_first_wave(level.work, commit, levels.len());
+                            let waves = levels.iter().map(|l| level_waves(l.plan)).sum();
+                            stall_first_wave(level.work, commit, waves);
                         }
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let t_encode = Instant::now();
@@ -1230,7 +1219,7 @@ pub(super) fn hold_for_fill(work: &Mutex<ExportWorkTally>, next: usize) {
 }
 
 /// [`Pass2Knobs::stall_first_wave`]: wait up to 2 s for every later wave of
-/// a group of `waves` single-wave levels to wait on this one.
+/// a group of `waves` waves to wait on this one.
 #[cfg(test)]
 pub(super) fn stall_first_wave(
     work: &Mutex<ExportWorkTally>,
@@ -1335,11 +1324,21 @@ pub(super) struct GroupGate {
     pub(super) single_wave_cap: usize,
     pub(super) waves: bool,
     /// `auto` and `speed`: fill a multi-wave level's one-level store before
-    /// waiting for the levels before it, its wave grant sized at `cap`, or at
-    /// the members still in flight when an oversized wave holds more; and
+    /// waiting for the levels before it ([`Self::early_fill_grant`]); and
     /// keep each encoded wave's share of the cap until it is written
     /// ([`EncodedWave::queued`]).
     pub(super) overlap: bool,
+}
+
+impl GroupGate {
+    /// The members an early fill of `plan`'s store leaves room for: what the
+    /// gate lets its waves and the `held` members in flight hold together.
+    /// A wave the gate let past the cap because nothing else was held is
+    /// covered too; no wave of `plan` is admitted until it is released.
+    fn early_fill_grant(self, held: usize, plan: &LevelPlan) -> usize {
+        let own: usize = plan.partitions.iter().map(|p| p.members).sum();
+        self.cap.min(held.saturating_add(own)).max(held)
+    }
 }
 
 /// The waves `plan` exports in, at least one: an empty level writes its

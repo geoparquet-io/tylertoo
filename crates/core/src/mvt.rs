@@ -19,7 +19,7 @@ use geo::{
 };
 
 use crate::{
-    box_pairs::{par_strip_box_pairs, strip_box_pairs},
+    box_pairs::{par_strip_box_pairs, strip_box_pairs, PAR_BOXES},
     tile::TileBounds,
     vector_tile::{
         tile::{Feature, GeomType, Layer, Value},
@@ -554,8 +554,12 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
     crate::valve_counter::note(|c| c.part_sweeps += 1);
     let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p[0])).collect();
     // Each part checked alone once, not once per pair it is in.
-    let clean: Vec<bool> = {
+    let clean: Vec<bool> = if parts.len() < PAR_BOXES {
+        parts.iter().map(|p| part_clean(p)).collect()
+    } else {
         use rayon::prelude::*;
+        #[cfg(test)]
+        crate::valve_counter::note(|c| c.forked_part_checks += 1);
         crate::tile_trace::wait("part_clean", |site| {
             parts
                 .par_iter()
@@ -1190,10 +1194,12 @@ impl QuantizedPolygons {
         let hit = |&(i, j, g, h, slot): &(usize, usize, usize, usize, u32)| {
             self.interact(g, h, slot).then_some((i, j))
         };
-        if todo.len() >= 256 {
+        // Most tests are answered from the cache, in tens of nanoseconds, so
+        // a fork pays only for many (see [`PAR_BOXES`]).
+        if todo.len() >= 16 * PAR_BOXES {
             use rayon::prelude::*;
-            // #876: timed as a wall only; most tests are answered from
-            // the cache in less time than a timed body costs.
+            // #876: timed as a wall only; most tests cost less than a timed
+            // body does.
             crate::tile_trace::wait("pairs_within", |_| {
                 todo.par_iter().filter_map(hit).collect()
             })
@@ -2316,6 +2322,25 @@ mod tests {
                 > 100
         );
         assert_eq!(got, expected);
+    }
+
+    /// A small feature's parts are checked where the caller runs: a fork
+    /// for a few microseconds' work lets the caller, while it waits, pick up
+    /// a whole other tile.
+    #[test]
+    fn only_a_large_feature_forks_its_part_checks() {
+        let parts = |n: i32| -> Vec<Vec<TileRing>> {
+            (0..n)
+                .map(|i| {
+                    let (x, y) = (10 * (i % 64), 10 * (i / 64));
+                    vec![vec![(x, y), (x + 5, y), (x + 5, y + 5), (x, y + 5), (x, y)]]
+                })
+                .collect()
+        };
+        for (n, forks) in [(2, 0), (511, 0), (512, 1)] {
+            let (_, counts) = crate::valve_counter::measure(|| joining_pairs(&parts(n)));
+            assert_eq!(counts.forked_part_checks, forks, "{n} parts");
+        }
     }
 
     /// #908: a dense tile re-encodes the same merged groups on later
