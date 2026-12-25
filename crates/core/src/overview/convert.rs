@@ -3840,18 +3840,26 @@ pub(super) fn with_file_names(
     options: &ConvertOptions,
 ) -> Result<ConvertOptions, ConvertError> {
     let schema = source.file_schema()?;
-    let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
     let mut options = options.clone();
-    rename_columns(&mut options, &named);
+    rename_columns(
+        &mut options,
+        &|name| crate::resolved_schema::file_name(&schema, name),
+        &|name| crate::resolved_schema::exact_file_name(&schema, name),
+    );
     Ok(options)
 }
 
-/// [`rename_option_columns`], and the property selection's.
-pub(super) fn rename_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+/// [`rename_option_columns`], and the property selection's, which on a source
+/// have to be exact.
+pub(super) fn rename_columns(
+    options: &mut ConvertOptions,
+    new: &dyn Fn(&str) -> Option<String>,
+    new_property: &dyn Fn(&str) -> Option<String>,
+) {
     rename_option_columns(options, new);
     let selection = &mut options.properties;
     for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
-        if let Some(new) = new(name) {
+        if let Some(new) = new_property(name) {
             *name = new;
         }
     }
@@ -7323,13 +7331,16 @@ pub(super) fn resolve_reserved_column_collisions(
     (schema, renames)
 }
 
-/// The entry of `renames` that an option's `name` means: its own, else one
+/// The entry of `renames` that an option's `name` means: its own, else the one
 /// that differs only in case.
 pub(super) fn rename_of<'a>(
     renames: &'a [(String, String)],
     name: &str,
 ) -> Option<&'a (String, String)> {
-    let any_case = || (renames.iter()).find(|(old, _)| name.eq_ignore_ascii_case(old));
+    let any_case = || {
+        let mut found = (renames.iter()).filter(|(old, _)| name.eq_ignore_ascii_case(old));
+        found.next().filter(|_| found.next().is_none())
+    };
     (renames.iter())
         .find(|(old, _)| name == old)
         .or_else(any_case)
