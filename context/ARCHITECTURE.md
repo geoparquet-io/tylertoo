@@ -838,7 +838,7 @@ map ends only after an unrelated job, often another tile's whole encode,
 finishes. Traced on Moldova at `--simplify-factor 0`, the longest tiles
 spent most of their wall time in that wait.
 
-Every in-tile map calls `owner_map` (`crates/core/src/owner_map.rs`) instead. The
+Every map inside a tile layer calls `owner_map` (`crates/core/src/owner_map.rs`) instead. The
 calling thread claims short batches from a shared counter, and the helpers
 it spawns onto the same pool claim from that counter too. When none are
 left, the caller blocks on a condvar until the batches already claimed
