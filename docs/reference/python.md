@@ -149,6 +149,9 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `include_properties`: Keep only these property columns and skip reading the rest. Columns other options read, such as `sort_key`, must stay in the list. `[]` keeps none.
 * `exclude_properties`: Drop these property columns. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property column, writing geometry only. `include_properties` overrides it.
+
+#### Output, filtering, and memory
+
 * `row_group_size`: Maximum rows per output row group.
 * `row_group_size_policy`: `"constant"`, or `"zoom-scaled"` to double the row-group cap per zoom coarser than the finest.
 * `full_column_stats`: Keep Parquet statistics for every column.

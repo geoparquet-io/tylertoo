@@ -131,6 +131,20 @@ pub(super) fn deserialize<T: Serialize + DeserializeOwned>(
     })
 }
 
+/// Refuse a conversion keyword that an earlier release took, by name.
+///
+/// # Errors
+/// `values` holds one.
+pub fn refuse_removed(values: &Map<String, Value>) -> Result<(), ConfigError> {
+    match ["mode", "cogp_compat"]
+        .into_iter()
+        .find(|name| values.contains_key(*name))
+    {
+        Some(option) => Err(ConfigError::OptionRemoved { option }),
+        None => Ok(()),
+    }
+}
+
 /// Parse convert syntax, then deserialize ordinary keywords into core options.
 ///
 /// # Panics
@@ -145,12 +159,6 @@ pub fn convert(
     let verbatim = take::<bool>(&mut values, "verbatim")?;
     let preset: Option<super::Preset> = take(&mut values, "preset")?;
     base = super::Preset::convert(preset, base);
-    if let Some(option) = ["mode", "cogp_compat"]
-        .into_iter()
-        .find(|name| values.contains_key(*name))
-    {
-        return Err(ConfigError::OptionRemoved { option }.into());
-    }
     if let Some(cluster) = values.get("cluster") {
         base.cluster = serde_json::from_value(cluster.clone()).map_err(|e| error("cluster", e))?;
     }

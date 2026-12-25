@@ -816,7 +816,7 @@ pub struct AssignConfig {
     /// `diag >= polygon_visibility·gsd(z)`.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Thinning & visibility"))]
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().polygon_visibility))]
-    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. Rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
     pub polygon_visibility: f64,
     /// Whether larger or smaller `sort_key` wins.
     #[serde(

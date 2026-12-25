@@ -619,8 +619,8 @@ pub struct OverviewArgs {
     pub mode: Option<String>,
 
     /// Removed, as `mode`.
-    #[arg(long, num_args = 0..=1, default_missing_value = "", hide = true)]
-    pub cogp_compat: Option<String>,
+    #[arg(long, hide = true)]
+    pub cogp_compat: bool,
 
     /// Minimum (coarsest) Web Mercator zoom.
     #[arg(long, default_value_t = default_zooms(&ConvertOptions::default()).0)]
@@ -924,8 +924,11 @@ pub fn parse_tile_range(
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn overview_options(args: &OverviewArgs) -> Result<ConvertOptions, ConvertError> {
-    for (option, given) in [("--mode", &args.mode), ("--cogp-compat", &args.cogp_compat)] {
-        if given.is_some() {
+    for (option, given) in [
+        ("--mode", args.mode.is_some()),
+        ("--cogp-compat", args.cogp_compat),
+    ] {
+        if given {
             return Err(ConfigError::OptionRemoved { option }.into());
         }
     }

@@ -464,7 +464,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-line-thinning"></a>`--line-thinning <LINE_THINNING>` | `line_thinning` | Line thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer lines. Default: `0`. |
 | <a id="option-polygon-thinning"></a>`--polygon-thinning <POLYGON_THINNING>` | `polygon_thinning` | Polygon thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer polygons and can remove a polygon whose center falls in a larger neighbor's cell. Default: `0`. |
 | <a id="option-line-visibility"></a>`--line-visibility <LINE_VISIBILITY>` | `line_visibility` | Drop lines whose bbox diagonal is shorter than this many GSDs at a level. Default: `12`. |
-| <a id="option-polygon-visibility"></a>`--polygon-visibility <POLYGON_VISIBILITY>` | `polygon_visibility` | Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area. Default: `2`. |
+| <a id="option-polygon-visibility"></a>`--polygon-visibility <POLYGON_VISIBILITY>` | `polygon_visibility` | Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. Rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area. Default: `2`. |
 | <a id="option-verbatim"></a>`--verbatim` | `verbatim` | Disable thinning, simplification, and density reduction for pre-aggregated or pre-levelled input. Explicit tuning flags override these defaults. |
 
 ### Ranking

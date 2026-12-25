@@ -160,6 +160,9 @@ fn overview_says_that_mode_and_cogp_compat_were_removed() {
         assert!(stderr.contains("Drop the option"), "{stderr}");
         assert!(!output.exists());
     }
+    // A flag without a value takes none of the positional arguments.
+    let (code, stderr) = run_code(&["overview", "--cogp-compat", "in.parquet", "o.parquet"]);
+    assert_refused(code, &stderr, "--cogp-compat was removed", "before INPUT");
 }
 
 /// `export-pmtiles` and `pyramid` surface the same export rules, from the
