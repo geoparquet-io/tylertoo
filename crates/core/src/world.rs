@@ -61,10 +61,15 @@ pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {
 /// can give.
 #[inline]
 pub fn from_metres(x: f64, y: f64) -> Coord<f64> {
-    let max = mercator_y(MAX_LAT) * HALF_WORLD;
+    let mut y = y / WEBMERC_HALF_M * HALF_WORLD;
+    // PERF: the limit costs a projection, and lies outside the world.
+    if y.abs() > HALF_WORLD {
+        let max = mercator_y(MAX_LAT) * HALF_WORLD;
+        y = y.clamp(-max, max);
+    }
     Coord {
         x: x / WEBMERC_HALF_M * HALF_WORLD,
-        y: (y / WEBMERC_HALF_M * HALF_WORLD).clamp(-max, max),
+        y,
     }
 }
 
@@ -189,12 +194,27 @@ impl Grid {
     /// cell centres comes back from [`Self::unpack`] bit for bit, except a
     /// ring of one vertex, which comes back closed by itself.
     pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
-        Packer {
+        self.pack_from(buf, g, |c| c);
+    }
+
+    /// [`Self::pack`] of `g` with each position moved by `to_world`, which
+    /// keeps the order on each axis. The cells spanned, as [`Self::span`]
+    /// gives them; `None` when `g` has no vertex.
+    pub(crate) fn pack_from(
+        self,
+        buf: &mut Vec<u8>,
+        g: &Geometry<f64>,
+        to_world: impl Fn(Coord<f64>) -> Coord<f64>,
+    ) -> Option<[i64; 4]> {
+        let mut p = Packer {
             grid: self,
             buf,
             at: (0, 0),
-        }
-        .geometry(g);
+            to_world,
+            span: [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
+        };
+        p.geometry(g);
+        (p.span[0] <= p.span[2]).then_some(p.span)
     }
 
     /// The geometry `bytes` holds, whole.
@@ -218,7 +238,8 @@ impl Grid {
 
     /// The cells the vertices of the geometry `bytes` holds span, `[xmin,
     /// ymin, xmax, ymax]` inclusive; `None` when it has none. It builds
-    /// nothing, and fails where [`Self::unpack`] does.
+    /// nothing, and fails if [`Self::unpack`] does. Of two faults in one line
+    /// it may name the other.
     ///
     /// # Errors
     ///
@@ -279,13 +300,16 @@ pub enum GridError {
     TrailingBytes(usize),
 }
 
-struct Packer<'a> {
+struct Packer<'a, F> {
     grid: Grid,
     buf: &'a mut Vec<u8>,
     at: (i64, i64),
+    to_world: F,
+    /// `[xmin, ymin, xmax, ymax]` of the cells packed.
+    span: [i64; 4],
 }
 
-impl Packer<'_> {
+impl<F: Fn(Coord<f64>) -> Coord<f64>> Packer<'_, F> {
     fn count(&mut self, n: usize) {
         encode_varint(n as u64, self.buf);
     }
@@ -293,7 +317,9 @@ impl Packer<'_> {
     fn coords<'c>(&mut self, coords: impl IntoIterator<Item = &'c Coord<f64>>) {
         let zigzag = |d: i64| ((d << 1) ^ (d >> 63)) as u64;
         for c in coords {
-            let (x, y) = self.grid.cell(*c);
+            let (x, y) = self.grid.cell((self.to_world)(*c));
+            let [x0, y0, x1, y1] = self.span;
+            self.span = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
             encode_varint(zigzag(x - self.at.0), self.buf);
             encode_varint(zigzag(y - self.at.1), self.buf);
             self.at = (x, y);
@@ -579,7 +605,7 @@ pub fn fuzz_unpack(bytes: &[u8]) -> Result<(), GridError> {
     let (&e, bytes) = bytes.split_first().ok_or(GridError::Varint)?;
     let grid = Grid::for_tiles(e % 32, 4096);
     let g = grid.unpack(bytes);
-    assert_eq!(grid.span(bytes).err(), g.as_ref().err().cloned());
+    assert_eq!(grid.span(bytes).is_err(), g.is_err());
     let g = g?;
     let mut again = Vec::new();
     grid.pack(&mut again, &g);
@@ -822,6 +848,13 @@ mod tests {
         assert_eq!(huge(&[4]), Err(GridError::Count(u64::MAX)));
         assert_eq!(huge(&[7]), Err(GridError::Varint));
         assert_eq!(huge(&[0]), Err(GridError::OutOfRange));
+        // Off the grid at a line's second vertex, and cut short there.
+        let mut off = vec![2, 2, 0, 0];
+        encode_varint(u64::MAX, &mut off);
+        assert_eq!(grid.unpack(&off), Err(GridError::OutOfRange));
+        assert!(grid.span(&off).is_err());
+        off.push(0);
+        assert_eq!(grid.span(&off), Err(GridError::OutOfRange));
         assert_eq!(grid.unpack(&[3, 0]), Err(GridError::Count(0)));
         assert_eq!(grid.unpack(&[]), Err(GridError::Varint));
         assert_eq!(grid.unpack(&[10]), Err(GridError::Kind(10)));
