@@ -156,8 +156,14 @@ pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 /// priced at the same limit. `auto` keeps half of the grant once the store is
 /// filled, which spares a small file most of the spill. `bounded` takes the
 /// levels that fit the grant: with more, that Moldova export peaked a quarter
-/// above main's.
-pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize, StoreBacking) {
+/// above main's. `auto` takes every level it may where each would read alone
+/// (`one_reader`): on segments at 1 GiB two levels waited 3 and 4 s for theirs,
+/// and 1.4 s for their share of this read. With three readers it saves nothing.
+pub(super) fn coarse_backing(
+    profile: MemoryProfile,
+    store_ram: usize,
+    one_reader: bool,
+) -> (usize, StoreBacking) {
     let (limit, backing, resident) = match profile {
         // Reading a spill back takes as much.
         MemoryProfile::Bounded => (
@@ -165,6 +171,7 @@ pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize
             SinkBacking::Spill,
             (store_ram / 2).min(SPILL_READ_GROUP_BYTES as usize),
         ),
+        MemoryProfile::Auto if one_reader => (usize::MAX, SinkBacking::Spill, store_ram / 2),
         MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
         MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
     };
@@ -184,7 +191,7 @@ pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: usi
     let (mut coarse, mut held, mut drawing) = (0, 0, 0);
     for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
         let with = held + member.held.saturating_mul(members(plan) as u64);
-        if with > (limit as u64) << 20 {
+        if with > (limit as u64).saturating_mul(1 << 20) {
             break;
         }
         // A level with no members is read only on the way to a finer one: a
@@ -859,6 +866,17 @@ pub(super) fn band_tuning(
         .price(level, selected, projection)
         .map_err(read_error)?;
     Ok(tuning_at(band, pass, footer))
+}
+
+/// Whether the budget leaves the read of `level` one reader, on any number of
+/// cores.
+pub(super) fn reads_with_one(band: BandRead<'_>, level: usize) -> Result<bool, ExportError> {
+    let groups = band.file.row_groups(level, None);
+    let tuning = ReadTuning {
+        workers: 2,
+        ..band_tuning(band, level, &groups, None, ReadPass::Level)?
+    };
+    Ok(resolved_readers(tuning) == 1)
 }
 
 /// How to read for `pass` at the price `footer`.

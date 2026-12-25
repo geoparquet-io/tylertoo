@@ -118,11 +118,12 @@ use super::{
     levels::LevelsMeta,
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
     memory_limit::{
-        available_memory_bytes, probe_oom_memory_limit, MemoryLimit, MemoryLimitSource,
+        available_memory_bytes, memory_limit_in_force, probe_oom_memory_limit, MemoryLimit,
+        MemoryLimitSource,
     },
     pipe::scoped_pipe,
     properties::PropertySelection,
-    read::{footer_price, read_in_order_capped, ReadFlow, ReadPass, ReadTuning},
+    read::{footer_price, read_in_order_capped, resolved_readers, ReadFlow, ReadPass, ReadTuning},
     reader::ReaderError,
     stream::{
         add_nanos, preflight_profile_json_path, profile_json_target, sample_rss_peak,
@@ -2461,7 +2462,10 @@ fn export_pmtiles_validated(
     if let Some(member) =
         member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
     {
-        let (limit, backing) = coarse_backing(options.profile, store_ram);
+        let one_reader = plans.len() > 1
+            && memory_limit_in_force(None)
+            && reads_with_one(template.band, plans.len() - 2)?;
+        let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader);
         let coarse = coarse_levels(&plans, member, limit);
         if coarse > 0 {
             store = Some(fill_coarse_levels(

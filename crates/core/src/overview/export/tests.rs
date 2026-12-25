@@ -3754,6 +3754,12 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
             super::super::read::last_read_workers()
         });
         assert_eq!(readers > 1, several, "{profile:?}: {readers} reader(s)");
+        assert!(!reads_with_one(band, 0).unwrap(), "{profile:?}");
+        let tight = BandRead {
+            budget: MemoryBudget::with_available(Some(1 << 20)),
+            ..band
+        };
+        assert!(reads_with_one(tight, 0).unwrap(), "{profile:?}");
     }
 }
 
@@ -10022,7 +10028,7 @@ fn member_store_spill_lives_under_spill_dir() {
 fn a_small_coarse_store_opens_no_spill_file() {
     let plans = [plan_with_members(4, &[10], 1)];
     for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
-        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET);
+        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET, false);
         let missing = Some(Path::new("/nonexistent"));
         let mut store = MemberStore::new(&plans, backing.backing, backing.ram_budget, missing);
         store.resident = backing.resident;

@@ -2,66 +2,88 @@ use tylertoo_core::MemoryProfile;
 
 /// Apply the frontend allocator policy for the lifetime of the returned guard.
 ///
-/// Bounded trades throughput for immediate page purging while any Bounded
-/// guard is alive; the last one dropped restores the prior setting, so a
-/// later Auto or Speed Python call runs at full speed. Overlapping calls on
-/// different threads share the setting while any Bounded call runs. Builds
-/// using the system allocator or dhat do nothing.
+/// How long mimalloc keeps freed pages: not at all under `bounded`, 100 ms
+/// under a memory limit, else its own 1 s. While guards overlap, the shortest
+/// delay holds; the last one dropped restores the prior setting. Builds using
+/// the system allocator or dhat do nothing.
+///
+/// PERF (#870): at `--memory-limit 1G` a segments export held 1.1 GB for 0.3
+/// live, all of it freed within the last second. 100 ms holds 0.9 GB; purging
+/// at once costs a quarter more time.
 #[must_use = "the purge setting is restored when the guard drops"]
-pub fn apply_memory_profile_allocator(profile: MemoryProfile) -> AllocatorGuard {
-    let active = purges_immediately(profile);
-    if active {
-        lock().enter(backend::get, backend::set);
+pub fn apply_memory_profile_allocator(
+    profile: MemoryProfile,
+    memory_limit: Option<usize>,
+) -> AllocatorGuard {
+    let limited = tylertoo_core::internal::memory_limit_in_force(memory_limit);
+    let delay = purge_delay(profile, limited);
+    if let Some(delay) = delay {
+        lock().enter(delay, backend::get, backend::set);
+        // Pages freed so far wait out the delay before, and hold up later ones.
+        backend::purge();
     }
-    AllocatorGuard { active }
+    AllocatorGuard { delay }
 }
 
-/// Holds the Bounded purge setting; restores it on drop, even on panic.
+/// Holds a purge delay; restores the one before on drop, even on panic.
 pub struct AllocatorGuard {
-    active: bool,
+    delay: Option<i64>,
 }
 
 impl Drop for AllocatorGuard {
     fn drop(&mut self) {
-        if self.active {
-            lock().exit(backend::set);
+        if let Some(delay) = self.delay {
+            lock().exit(delay, backend::set);
         }
     }
 }
 
-/// The policy decision, compiled in every configuration so `--all-features`
-/// (dhat) CI still tests it.
-fn purges_immediately(profile: MemoryProfile) -> bool {
-    profile == MemoryProfile::Bounded
+/// The policy decision in milliseconds, compiled in every configuration so
+/// `--all-features` (dhat) CI still tests it.
+fn purge_delay(profile: MemoryProfile, limited: bool) -> Option<i64> {
+    if profile == MemoryProfile::Bounded {
+        return Some(0);
+    }
+    limited.then_some(100)
 }
 
-/// Count of live Bounded guards and the setting to restore after the last.
+/// The delays of the live guards, and the setting to restore after the last.
 struct Scope {
-    depth: usize,
+    live: Vec<i64>,
     saved: i64,
 }
 
 impl Scope {
-    /// First guard in: remember the current delay and set it to 0.
-    fn enter(&mut self, get: impl FnOnce() -> i64, set: impl FnOnce(i64)) {
-        if self.depth == 0 {
+    fn enter(&mut self, delay: i64, get: impl FnOnce() -> i64, set: impl FnOnce(i64)) {
+        if self.live.is_empty() {
             self.saved = get();
-            set(0);
         }
-        self.depth += 1;
+        self.live.push(delay);
+        set(self.delay());
     }
 
-    /// Last guard out: restore the remembered delay.
-    fn exit(&mut self, set: impl FnOnce(i64)) {
-        self.depth -= 1;
-        if self.depth == 0 {
-            set(self.saved);
+    fn exit(&mut self, delay: i64, set: impl FnOnce(i64)) {
+        if let Some(i) = self.live.iter().position(|&d| d == delay) {
+            self.live.swap_remove(i);
         }
+        set(self.delay());
+    }
+
+    /// The shortest of the live delays and the saved one. A negative one
+    /// never purges.
+    fn delay(&self) -> i64 {
+        let saved = (self.live.is_empty() || self.saved >= 0).then_some(self.saved);
+        (self.live.iter().copied().chain(saved))
+            .min()
+            .unwrap_or(self.saved)
     }
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Scope> {
-    static SCOPE: std::sync::Mutex<Scope> = std::sync::Mutex::new(Scope { depth: 0, saved: 0 });
+    static SCOPE: std::sync::Mutex<Scope> = std::sync::Mutex::new(Scope {
+        live: Vec::new(),
+        saved: 0,
+    });
     // The state stays consistent across a panic, so a poisoned lock is usable.
     SCOPE
         .lock()
@@ -76,9 +98,15 @@ mod backend {
     // Retain mimalloc's native link edge in library consumers too.
     use mimalloc as _;
     extern "C" {
+        fn mi_collect(force: bool);
         fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
         fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     }
+    pub(super) fn purge() {
+        // SAFETY: a call into mimalloc's own state; no pointers.
+        unsafe { mi_collect(true) };
+    }
+
     // libmimalloc-sys 0.1.49, c_src/mimalloc/{v2,v3}/include/mimalloc.h:
     // mi_option_purge_delay = 15. Local bindings avoid `extended`'s cty dep.
     const PURGE_DELAY: std::ffi::c_int = 15;
@@ -102,6 +130,7 @@ mod backend {
         0
     }
     pub(super) fn set(_: i64) {}
+    pub(super) fn purge() {}
 }
 
 #[cfg(test)]
@@ -110,28 +139,48 @@ mod policy_tests {
     use std::cell::Cell;
 
     #[test]
-    fn only_bounded_purges_immediately() {
-        assert!(purges_immediately(MemoryProfile::Bounded));
-        assert!(!purges_immediately(MemoryProfile::Auto));
-        assert!(!purges_immediately(MemoryProfile::Speed));
+    fn bounded_purges_at_once_and_a_limit_soon() {
+        use MemoryProfile::{Auto, Bounded, Speed};
+        for limited in [false, true] {
+            assert_eq!(purge_delay(Bounded, limited), Some(0));
+            for profile in [Auto, Speed] {
+                assert_eq!(purge_delay(profile, limited), limited.then_some(100));
+            }
+        }
+    }
+
+    /// The delay in force after each step, over a prior setting.
+    fn run(prior: i64, steps: &[(char, i64)]) -> Vec<i64> {
+        let delay = Cell::new(prior);
+        let mut scope = Scope {
+            live: Vec::new(),
+            saved: 0,
+        };
+        (steps.iter())
+            .map(|&(step, d)| {
+                match step {
+                    '+' => scope.enter(d, || delay.get(), |v| delay.set(v)),
+                    _ => scope.exit(d, |v| delay.set(v)),
+                }
+                delay.get()
+            })
+            .collect()
     }
 
     #[test]
-    fn overlapping_scopes_restore_after_the_last_exit() {
-        let delay = Cell::new(1000);
-        let mut scope = Scope { depth: 0, saved: 0 };
-        scope.enter(|| delay.get(), |v| delay.set(v));
-        assert_eq!(delay.get(), 0);
-        // A nested or overlapping entry must not save the already-zero value.
-        scope.enter(|| delay.get(), |v| delay.set(v));
-        scope.exit(|v| delay.set(v));
-        assert_eq!(delay.get(), 0, "one guard is still alive");
-        scope.exit(|v| delay.set(v));
-        assert_eq!(delay.get(), 1000);
-        // Reusable after a full cycle.
-        scope.enter(|| delay.get(), |v| delay.set(v));
-        scope.exit(|v| delay.set(v));
-        assert_eq!(delay.get(), 1000);
+    fn overlapping_scopes_hold_the_shortest_delay_and_restore_the_first() {
+        // In any order of exits, and again after a full cycle.
+        let steps = [('+', 100), ('+', 0), ('+', 0), ('-', 0), ('-', 100)];
+        let steps = [
+            &steps[..],
+            &[('-', 0), ('+', 0), ('+', 100), ('-', 0), ('-', 100)],
+        ]
+        .concat();
+        let held = [100, 0, 0, 0, 0, 1000, 0, 0, 100, 1000];
+        assert_eq!(run(1000, &steps), held);
+        // The user's own shorter delay stays; never purging does not.
+        assert_eq!(run(10, &[('+', 100), ('-', 100)]), [10, 10]);
+        assert_eq!(run(-1, &[('+', 100), ('-', 100)]), [100, -1]);
     }
 }
 
@@ -144,21 +193,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_guard_purges_then_restores_the_real_option() {
+    fn guards_set_then_restore_the_real_option() {
         // One test owns this process-global option.
         let before = backend::get();
         // Set the bundled default explicitly so an environment override cannot
         // mask a missing Bounded write (e.g. MIMALLOC_PURGE_DELAY=0).
         backend::set(1000);
-        drop(apply_memory_profile_allocator(MemoryProfile::Auto));
+        drop(apply_memory_profile_allocator(MemoryProfile::Auto, None));
         assert_eq!(backend::get(), 1000);
         {
-            let _outer = apply_memory_profile_allocator(MemoryProfile::Bounded);
+            let _outer = apply_memory_profile_allocator(MemoryProfile::Bounded, None);
             assert_eq!(backend::get(), 0);
-            drop(apply_memory_profile_allocator(MemoryProfile::Bounded));
+            drop(apply_memory_profile_allocator(MemoryProfile::Bounded, None));
             assert_eq!(backend::get(), 0, "outer guard still alive");
-            drop(apply_memory_profile_allocator(MemoryProfile::Speed));
-            assert_eq!(backend::get(), 0, "Speed leaves a live Bounded alone");
+            drop(apply_memory_profile_allocator(
+                MemoryProfile::Speed,
+                Some(1 << 30),
+            ));
+            assert_eq!(backend::get(), 0, "a limit leaves a live Bounded alone");
+        }
+        assert_eq!(backend::get(), 1000);
+        {
+            let _limited = apply_memory_profile_allocator(MemoryProfile::Auto, Some(1 << 30));
+            assert_eq!(backend::get(), 100);
         }
         assert_eq!(backend::get(), 1000);
         backend::set(before);

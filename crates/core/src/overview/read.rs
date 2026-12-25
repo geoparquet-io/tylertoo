@@ -335,6 +335,11 @@ fn resolve_read_shape(tuning: ReadTuning) -> ReadShape {
     }
 }
 
+/// How many readers a read with `tuning` runs.
+pub(super) fn resolved_readers(tuning: ReadTuning) -> usize {
+    resolve_read_shape(tuning).workers
+}
+
 impl ReadShape {
     /// This shape with its depth held to `max_depth` (never below
     /// [`READ_AHEAD_MIN_BATCHES`]) and its segments to what that queue holds,
