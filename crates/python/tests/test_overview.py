@@ -141,14 +141,6 @@ class TestOverviewApi:
         with pytest.raises(TypeError):
             tylertoo.overview()  # type: ignore[call-arg]
 
-    def test_overview_invalid_mode(self):
-        with pytest.raises(tylertoo.ConfigError, match=r"mode.*bogus"):
-            tylertoo.overview(
-                "/nonexistent.parquet",
-                "/tmp/out.parquet",
-                mode="bogus",  # type: ignore[arg-type]
-            )
-
     def test_overview_invalid_sort_direction(self):
         with pytest.raises(ValueError, match="sort_direction"):
             tylertoo.overview(
@@ -208,15 +200,6 @@ class TestOverviewApi:
                 "/tmp/out.parquet",
                 cluster=True,
                 accumulate_attributes={"population": "median"},  # type: ignore[dict-item]
-            )
-
-    def test_overview_cluster_requires_duplicating(self):
-        with pytest.raises(ValueError, match="duplicating"):
-            tylertoo.overview(
-                "/nonexistent.parquet",
-                "/tmp/out.parquet",
-                mode="partitioning",
-                cluster=True,
             )
 
     @needs_buildings
@@ -317,7 +300,7 @@ class TestOverviewIntegration:
         with tempfile.TemporaryDirectory() as tmpdir:
             out, report = self._overview(tmpdir)
 
-            assert report["mode"] == "duplicating"
+            assert "mode" not in report
             assert report["input_features"] > 0
             assert report["total_rows"] >= report["input_features"]
             assert report["duration_secs"] > 0
@@ -435,14 +418,6 @@ class TestOverviewIntegration:
             assert report["levels"][-1]["gsd"] == pytest.approx(
                 40075016.685578488 / 512.0 / 2**3
             )
-
-    def test_overview_partitioning_mode(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out, report = self._overview(tmpdir, mode="partitioning", max_zoom=4)
-            assert report["mode"] == "partitioning"
-            # Partitioning: each feature appears exactly once.
-            assert report["total_rows"] == report["input_features"]
-            assert tylertoo.validate(str(out))["valid"] is True
 
     def test_overview_thinning_and_visibility_knobs(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -597,13 +572,6 @@ class TestOverviewIntegration:
             )
             assert tylertoo.validate(str(out))["valid"] is True
 
-    def test_overview_cogp_compat(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out, _ = self._overview(
-                tmpdir, mode="partitioning", max_zoom=4, cogp_compat=True
-            )
-            assert tylertoo.validate(str(out))["valid"] is True
-
 
 @needs_roads
 class TestOverviewClassRankIntegration:
@@ -694,7 +662,7 @@ class TestExportPmtilesIntegration:
             assert pm.exists()
             assert pm.stat().st_size > 0
             assert set(report) == set(tylertoo.ExportReport.__annotations__)
-            assert report["mode"] == "duplicating"
+            assert "mode" not in report
             assert report["min_zoom"] == 11
             assert report["max_zoom"] == 14
             assert report["total_tiles"] > 0

@@ -357,7 +357,6 @@ pub(super) struct ExportProfile {
 pub(super) struct ExportProfileTarget<'a> {
     pub(super) output: &'a Path,
     pub(super) layer_name: &'a str,
-    pub(super) mode: &'a str,
     pub(super) partition_wave_width: usize,
     /// Start of the whole export: `phase_walls.total` is elapsed from here.
     pub(super) start: Instant,
@@ -376,7 +375,6 @@ impl ExportProfile {
             ExportProfileJsonInputs {
                 output: target.output,
                 layer_name: target.layer_name,
-                mode: target.mode,
                 phase_walls: self.walls,
                 total_secs: target.start.elapsed().as_secs_f64(),
                 stage_secs: self.timers.stage_secs(),

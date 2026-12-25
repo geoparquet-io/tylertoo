@@ -163,7 +163,7 @@ impl RawSinkSize {
             .filter(|_| rows > 0)
             .map(|bytes| bytes.div_ceil(rows));
         let sink = MemoryBudget::with_available(None).sink_estimate(
-            options.mode,
+            Mode::Duplicating,
             usize::try_from(rows).unwrap_or(usize::MAX),
             avg_geometry,
             None,
@@ -287,7 +287,7 @@ impl DiskFootprint {
                 (0, raw.bytes(1, 1).saturating_add(drawn))
             } else {
                 let copies = |n: usize| {
-                    if matches!(options.mode, Mode::Partitioning) {
+                    if matches!(Mode::Duplicating, Mode::Partitioning) {
                         usize::from(n > 0)
                     } else {
                         n
@@ -404,7 +404,7 @@ impl DiskFootprint {
             .collect();
         let members = if !matches!(options.profile, MemoryProfile::Bounded) {
             0
-        } else if matches!(options.mode, Mode::Partitioning) {
+        } else if matches!(Mode::Duplicating, Mode::Partitioning) {
             sum(&member_levels)
         } else {
             member_levels.iter().copied().max().unwrap_or(0)
@@ -830,9 +830,8 @@ mod tests {
         );
         let source = ConvertSource::resolve_path(&input).unwrap();
         let archive = dir.path().join("out.pmtiles");
-        let member_spill = |mode, profile| {
+        let member_spill = |profile| {
             let options = ConvertOptions {
-                mode,
                 profile,
                 ..ConvertOptions::default()
             };
@@ -851,17 +850,13 @@ mod tests {
             .find(|c| c.name == "export member spill")
             .map(|c| (c.bytes, *c.phases.last().unwrap(), c.phases[0]))
         };
-        // Partitioning spills every level's members; duplicating, the largest level's.
+        // The largest level's members.
         assert_eq!(
-            member_spill(Mode::Partitioning, MemoryProfile::Bounded),
-            Some((41_000 * 1_600 * 3, 41_000 * 1_600 * 3, 0))
-        );
-        assert_eq!(
-            member_spill(Mode::Duplicating, MemoryProfile::Bounded),
+            member_spill(MemoryProfile::Bounded),
             Some((40_000 * 1_600 * 3, 40_000 * 1_600 * 3, 0))
         );
-        assert_eq!(member_spill(Mode::Partitioning, MemoryProfile::Auto), None);
-        assert_eq!(member_spill(Mode::Partitioning, MemoryProfile::Speed), None);
+        assert_eq!(member_spill(MemoryProfile::Auto), None);
+        assert_eq!(member_spill(MemoryProfile::Speed), None);
     }
 
     #[test]

@@ -10,7 +10,6 @@ type ConvertTuningArgs = ConvertArgs;
 use super::SizeCap;
 use crate::overview::convert::{ConvertError, ConvertOptions, LevelPlan};
 use crate::overview::export::ExportOptions;
-use crate::overview::level::Mode;
 use serde_json::{Map, Value};
 
 /// Why a suffixed size did not parse: only the overflow branch should
@@ -319,16 +318,12 @@ impl<const FULL: bool> ConvertArgs<FULL> {
     /// Panics only if clap supplied values incompatible with the core override types.
     pub fn build_convert_options(
         &self,
-        mode: Mode,
         levels: LevelPlan,
         bbox: Option<[f64; 4]>,
-        cogp_compat: bool,
     ) -> Result<ConvertOptions, ConvertError> {
         let mut options = self.options.clone();
-        options.mode = mode;
         options.levels = levels;
         options.bbox = bbox;
-        options.cogp_compat_key = cogp_compat;
         let mut explicit = Map::new();
         for id in self.matches.ids() {
             if let Ok(Some(value)) = self.matches.try_get_one::<f64>(id.as_str()) {
@@ -618,6 +613,15 @@ pub struct OverviewArgs {
     #[arg(long, value_name = "PATH")]
     pub files_from: Option<PathBuf>,
 
+    /// Removed with the level-banded file (#840); accepted so the error can
+    /// say so instead of clap's generic message.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", hide = true)]
+    pub mode: Option<String>,
+
+    /// Removed, as `mode`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", hide = true)]
+    pub cogp_compat: Option<String>,
+
     /// Minimum (coarsest) Web Mercator zoom.
     #[arg(long, default_value_t = default_zooms(&ConvertOptions::default()).0)]
     pub min_zoom: u8,
@@ -625,9 +629,8 @@ pub struct OverviewArgs {
     /// Maximum (finest) Web Mercator zoom, or `auto` to choose it from a
     /// sample of the input. `auto` goes to z10 or deeper, up to z16, so that
     /// coordinates and shapes are drawn accurately. Deeper zooms can multiply
-    /// the archive size; `auto:14` caps the choice at z14. With
-    /// `--mode partitioning`, `auto` stops at the zoom that separates features,
-    /// which can be coarser than z10. Ignored with `--gsd`.
+    /// the archive size; `auto:14` caps the choice at z14.
+    /// Ignored with `--gsd`.
     #[arg(long, default_value_t = MaxZoom::Fixed(default_zooms(&ConvertOptions::default()).1))]
     pub max_zoom: MaxZoom,
 
@@ -865,8 +868,6 @@ pub fn tiles_export_defaults(args: &TilesArgs) -> ExportOptions {
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
-    use crate::overview::level::Mode;
-
     let max_zoom = args.max_zoom.unwrap_or(MaxZoom::Auto);
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
@@ -874,11 +875,9 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
         max_zoom,
         args.tuning.options.bbox,
     )?;
-    // Overviews for PMTiles are always duplicating (partitioning can't be
-    // exported to per-tile MVT).
     let mut convert = args
         .tuning
-        .build_convert_options(Mode::Duplicating, levels, bbox, false)
+        .build_convert_options(levels, bbox)
         .map_err(TilesError::Convert)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
     convert.auto_max_zoom = max_zoom.is_auto();
@@ -925,18 +924,18 @@ pub fn parse_tile_range(
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn overview_options(args: &OverviewArgs) -> Result<ConvertOptions, ConvertError> {
+    for (option, given) in [("--mode", &args.mode), ("--cogp-compat", &args.cogp_compat)] {
+        if given.is_some() {
+            return Err(ConfigError::OptionRemoved { option }.into());
+        }
+    }
     let (levels, bbox) = level_plan(
         args.gsd.as_deref(),
         args.min_zoom,
         args.max_zoom,
         args.tuning.options.bbox,
     )?;
-    let mut options = args.tuning.build_convert_options(
-        args.tuning.options.mode,
-        levels,
-        bbox,
-        args.tuning.options.cogp_compat_key,
-    )?;
+    let mut options = args.tuning.build_convert_options(levels, bbox)?;
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
     options.auto_max_zoom = args.max_zoom.is_auto();
     Ok(options)

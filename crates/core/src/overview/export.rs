@@ -1149,8 +1149,6 @@ pub struct ExportReport {
     pub source_losses: crate::diagnostics::SourceLosses,
     /// Aggregated diagnostics for this export only.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// Level materialization mode of the source overview file.
-    pub mode: String,
     /// The declared minimum zoom (coarsest level's zoom unless widened by
     /// [`ExportOptions::min_zoom`]) — what the CLI prints as the export's
     /// zoom range and what `vector_layers[].minzoom` advertises. The PMTiles
@@ -2696,12 +2694,10 @@ fn export_pmtiles_validated(
     // findings into the profile `emit` is about to write.
     progress.finish_rss_sampler();
 
-    let mode = format!("{:?}", reader.mode()).to_lowercase();
     progress.profile.emit(
         &ExportProfileTarget {
             output: output_path.as_ref(),
             layer_name: &options.layer_name,
-            mode: &mode,
             partition_wave_width: ceiling_wave,
             start,
         },
@@ -2737,7 +2733,6 @@ fn export_pmtiles_validated(
                 .collect(),
         },
         report: ExportReport::from_zooms(
-            mode,
             (min_zoom, max_zoom),
             zooms,
             skipped_property_columns,
@@ -2844,7 +2839,6 @@ impl ExportReport {
     /// Pulled out of `export_pmtiles_run` to keep it under clippy's
     /// function-length ceiling.
     fn from_zooms(
-        mode: String,
         (min_zoom, max_zoom): (u8, u8),
         zooms: Vec<ZoomReport>,
         skipped_property_columns: Vec<SkippedPropertyColumn>,
@@ -2853,7 +2847,6 @@ impl ExportReport {
         Self {
             diagnostics: Vec::new(),
             source_losses: Default::default(),
-            mode,
             min_zoom,
             max_zoom,
             total_tiles: zooms.iter().map(|z| z.tile_count).sum(),

@@ -75,7 +75,10 @@ fn tile_memory_message_reports_its_estimate_and_remedies() {
 use crate::{
     mvt::{command_decode, zigzag_decode},
     overview::{
+        convert::convert_to_overviews_strategy,
         level::{gsd, ClusteringProvenance, CoalescingProvenance, Generalization, Level, Mode},
+        levels::writer::Layout,
+        stream::Pass2Strategy,
         writer::{LevelSpec, LevelWriteOutcome, OverviewWriter, OverviewWriterOptions},
     },
     vector_tile::{tile::GeomType, Tile},
@@ -3328,47 +3331,6 @@ fn write_wkb_input(path: &Path, geoms: &[Geometry<f64>], kind: &str) {
     w.close().unwrap();
 }
 
-/// `src`'s overview with the rows of each level in another order.
-fn permute_levels(src: &Path, dst: &Path) {
-    let reader = OverviewReader::open(src).unwrap();
-    let probe = tylertoo_io::open_parquet(File::open(src).unwrap()).unwrap();
-    let schema = probe.schema().clone();
-    let kvs = probe.metadata().file_metadata().key_value_metadata();
-    let kvs = kvs.cloned().unwrap_or_default();
-    let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(
-        File::create(dst).unwrap(),
-        schema.clone(),
-        None,
-    )
-    .unwrap();
-    for level in 0..reader.num_levels() {
-        let batches: Vec<RecordBatch> = tylertoo_io::open_parquet(File::open(src).unwrap())
-            .unwrap()
-            .with_row_groups(reader.band(level).unwrap())
-            .build()
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let rows = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
-        let mut order: Vec<u64> = (0..rows.num_rows() as u64).collect();
-        order.sort_by_key(|r| r.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let rows =
-            arrow_select::take::take_record_batch(&rows, &arrow_array::UInt64Array::from(order))
-                .unwrap();
-        let mut at = 0;
-        for rg in reader.band(level).unwrap() {
-            let n = reader.parquet_metadata().row_group(rg).num_rows() as usize;
-            writer.write(&rows.slice(at, n)).unwrap();
-            writer.flush().unwrap();
-            at += n;
-        }
-    }
-    for kv in kvs.into_iter().filter(|kv| kv.key != "ARROW:schema") {
-        writer.append_key_value_metadata(kv);
-    }
-    writer.close().unwrap();
-}
-
 /// #870: a tile's gaps, its floor and price samples, and the rows its
 /// `--feature-id` losses are counted under follow the input's order, not the
 /// overview file's. So a file whose rows were regrouped exports to the same
@@ -3391,19 +3353,21 @@ fn a_permuted_overview_exports_the_same_archive_and_losses() {
         dir.path().join("permuted.parquet"),
     );
     write_wkb_input(&input, &squares, "Polygon");
-    // A feature-once file's rows have one order, so only a level-banded one
-    // can be regrouped.
-    let mode = Mode::Partitioning;
     for scope in [ValveScope::Smooth, ValveScope::Tile] {
-        let mut convert = crate::overview::convert::ConvertOptions::default().with_levels(
+        let convert = crate::overview::convert::ConvertOptions::default().with_levels(
             crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 5,
                 max_zoom: 8,
             },
         );
-        convert.mode = mode;
-        crate::overview::convert::convert_to_overviews(&input, &ordered, &convert).unwrap();
-        permute_levels(&ordered, &permuted);
+        // The product groups its rows by their coarsest level.
+        for (path, layout) in [(&ordered, Layout::Working), (&permuted, Layout::Product)] {
+            let strategy = Pass2Strategy::RowsOnce {
+                layout,
+                extent: 4096,
+            };
+            convert_to_overviews_strategy(&input, path, &convert, strategy).unwrap();
+        }
         let opts = ExportOptions {
             feature_id: Some("id".into()),
             tile_size_limit: Some(12 * 1024),

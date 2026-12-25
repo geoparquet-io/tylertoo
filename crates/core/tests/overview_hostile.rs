@@ -43,7 +43,6 @@ use tylertoo_core::internal::overview::convert::{
     convert_to_overviews, ConvertError, ConvertOptions, InvalidOption, LevelPlan,
 };
 use tylertoo_core::internal::overview::export::{export_pmtiles, ExportError, ExportOptions};
-use tylertoo_core::internal::overview::level::Mode;
 use tylertoo_core::internal::overview::reader::{OverviewReader, ReaderError};
 use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions};
 
@@ -177,13 +176,6 @@ fn make_valid_overview(out: &Path) {
     convert_to_overviews(tin.path(), out, &opts()).unwrap();
 }
 
-/// One in the level-banded format, which partitioning still writes (#840).
-fn make_banded_overview(out: &Path) {
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    write_input(tin.path(), &spread_points(6), true, None);
-    convert_to_overviews(tin.path(), out, &opts().with_mode(Mode::Partitioning)).unwrap();
-}
-
 // ============================================================================
 // Class 1: empty file (0 rows) / all-null geometry column
 // ============================================================================
@@ -272,92 +264,6 @@ fn mercator(g: &Geometry<f64>) -> Geometry<f64> {
 // ============================================================================
 // Class 2: invalid / degenerate source geometries
 // ============================================================================
-
-/// #707, end to end: an overview file with one `+inf` vertex in a polygon
-/// exports without a panic, and the left-out feature is counted rather than
-/// vanishing from every tile in silence.
-#[test]
-fn export_counts_a_non_finite_overview_vertex() {
-    let dir = tempfile::tempdir().unwrap();
-    let valid = dir.path().join("valid.parquet");
-    make_banded_overview(&valid);
-
-    // Rewrite the overview row group by row group (the level bands must
-    // keep their row groups), with row 0's geometry replaced by a square
-    // carrying one infinite vertex.
-    let mut hostile_wkb = vec![1u8, 3, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0];
-    for (x, y) in [
-        (0.0f64, 0.0f64),
-        (1.0, 0.0),
-        (f64::INFINITY, 1.0),
-        (0.0, 1.0),
-        (0.0, 0.0),
-    ] {
-        hostile_wkb.extend_from_slice(&x.to_le_bytes());
-        hostile_wkb.extend_from_slice(&y.to_le_bytes());
-    }
-    let hostile = dir.path().join("hostile.parquet");
-    let open = || open_parquet(std::fs::File::open(&valid).unwrap());
-    let probe = open().unwrap();
-    let schema = probe.schema().clone();
-    let kvs = probe
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .unwrap()
-        .clone();
-    let geom_idx = schema.index_of("geometry").unwrap();
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(&hostile).unwrap(),
-        schema.clone(),
-        None,
-    )
-    .unwrap();
-    let mut first = true;
-    for rg in 0..probe.metadata().num_row_groups() {
-        for batch in open().unwrap().with_row_groups(vec![rg]).build().unwrap() {
-            let mut batch = batch.unwrap();
-            if std::mem::take(&mut first) {
-                let geoms = batch
-                    .column(geom_idx)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap();
-                let values: Vec<Option<&[u8]>> = (0..batch.num_rows())
-                    .map(|i| {
-                        Some(if i == 0 {
-                            &hostile_wkb[..]
-                        } else {
-                            geoms.value(i)
-                        })
-                    })
-                    .collect();
-                let mut columns = batch.columns().to_vec();
-                columns[geom_idx] = Arc::new(BinaryArray::from(values));
-                batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
-            }
-            writer.write(&batch).unwrap();
-        }
-        writer.flush().unwrap();
-    }
-    for kv in kvs {
-        if kv.key != "ARROW:schema" {
-            writer.append_key_value_metadata(kv);
-        }
-    }
-    writer.close().unwrap();
-
-    let report = export_pmtiles(
-        &hostile,
-        dir.path().join("out.pmtiles"),
-        &ExportOptions::default(),
-    )
-    .unwrap();
-    assert!(
-        report.diagnostics.iter().any(|d| matches!(d, tylertoo_core::internal::diagnostics::Diagnostic::NonFiniteGeometry { count, .. } if *count > 0)),
-        "the non-finite feature is counted"
-    );
-}
 
 #[test]
 fn nonfinite_coordinate_rows_skipped() {
@@ -1449,17 +1355,13 @@ fn zero_thinning_is_the_off_switch_not_an_error() {
 /// beyond the ladder into unrelated configuration.
 #[test]
 fn verbatim_is_recognizable_and_leaves_other_options_alone() {
-    let base = opts()
-        .with_mode(Mode::Duplicating)
-        .with_max_row_group_size(1234)
-        .with_cluster(true);
+    let base = opts().with_max_row_group_size(1234).with_cluster(true);
     assert!(!base.clone().is_verbatim());
 
     let v = base.clone().verbatim();
     assert!(v.is_verbatim());
     assert_eq!(v.max_row_group_size, 1234, "layout knobs are untouched");
     assert!(v.cluster, "an explicit --cluster is the caller's call");
-    assert_eq!(v.mode, base.mode);
     assert_eq!(v.levels, base.levels);
 }
 
@@ -2057,7 +1959,7 @@ fn empty_coarse_levels_omitted_with_clustering() {
 #[test]
 fn export_names_an_overview_file_without_geometry() {
     let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_banded_overview(tovr.path());
+    make_valid_overview(tovr.path());
     let open = || open_parquet(std::fs::File::open(tovr.path()).unwrap()).unwrap();
     let source = open();
     let kvs = source
@@ -2068,11 +1970,10 @@ fn export_names_an_overview_file_without_geometry() {
         .clone();
     let row_groups = source.metadata().num_row_groups();
     let keep: Vec<usize> = (0..source.schema().fields().len())
-        .filter(|&i| !source.schema().field(i).name().contains("geom"))
+        .filter(|&i| source.schema().field(i).name() != "levels")
         .collect();
     let schema = Arc::new(source.schema().project(&keep).unwrap());
 
-    // Row group by row group, so the `geo:overviews` bands still line up.
     let tbad = tempfile::NamedTempFile::new().unwrap();
     let mut writer =
         ArrowWriter::try_new(std::fs::File::create(tbad.path()).unwrap(), schema, None).unwrap();
@@ -2130,53 +2031,20 @@ fn export_truncated_file_errors() {
 
 #[test]
 fn export_footer_data_mismatch_errors() {
-    // Footer declares level bands that do not match the file's actual row
-    // groups: the reader must reject the file on open instead of reading
-    // wrong bands (or allocating from hostile row_group_end values).
+    // Footer declares levels that the rows do not have: the reader must
+    // reject the file on open instead of reading others.
     let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_banded_overview(tovr.path());
+    make_valid_overview(tovr.path());
 
-    // Out-of-range row_group_end.
     let tbad = tempfile::NamedTempFile::new().unwrap();
     rewrite_with_tampered_footer(tovr.path(), tbad.path(), |v| {
         let levels = v["levels"].as_array_mut().unwrap();
         let last = levels.len() - 1;
-        levels[last]["row_group_end"] = serde_json::json!(999);
+        levels[last]["index"] = serde_json::json!(200);
     });
     let tout = tempfile::NamedTempFile::new().unwrap();
     let err = export_pmtiles(tbad.path(), tout.path(), &ExportOptions::default()).unwrap_err();
     assert!(matches!(err, ExportError::Reader(_)), "got: {err}");
-}
-
-#[test]
-fn reader_rejects_negative_row_group_end() {
-    // A negative row_group_end would wrap through `as usize` into a huge band
-    // range; the reader must reject it at open.
-    let tovr = tempfile::NamedTempFile::new().unwrap();
-    make_banded_overview(tovr.path());
-
-    let tbad = tempfile::NamedTempFile::new().unwrap();
-    rewrite_with_tampered_footer(tovr.path(), tbad.path(), |v| {
-        v["levels"][0]["row_group_end"] = serde_json::json!(-1);
-    });
-    let err = OverviewReader::open(tbad.path()).unwrap_err();
-    assert!(
-        !matches!(err, ReaderError::MissingOverviewsKey { .. }),
-        "wrong rejection: {err}"
-    );
-}
-
-#[test]
-fn export_partitioning_mode_file_works() {
-    // Partitioning-mode overview files are a supported export source.
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    let tovr = tempfile::NamedTempFile::new().unwrap();
-    let tout = tempfile::NamedTempFile::new().unwrap();
-    write_input(tin.path(), &spread_points(6), true, None);
-    let o = opts().with_mode(Mode::Partitioning);
-    convert_to_overviews(tin.path(), tovr.path(), &o).unwrap();
-    let report = export_pmtiles(tovr.path(), tout.path(), &ExportOptions::default()).unwrap();
-    assert!(report.total_tiles > 0);
 }
 
 // ============================================================================
@@ -2884,44 +2752,6 @@ fn tiny_polygon_accumulator_stays_out_of_point_bands() {
             rows.iter().any(|(_, g)| matches!(g, Geometry::Point(_))),
             "z{zoom}: point band carries no points"
         );
-    }
-}
-
-/// In partitioning mode every level is verbatim: neither the accumulator
-/// nor the dither runs, so `--collapse-square` is accepted and changes
-/// nothing — the feature-once contract holds (a carrier would be a second
-/// appearance) and no placeholder square appears anywhere.
-#[test]
-fn tiny_polygon_accumulator_is_inert_in_partitioning_mode() {
-    use geo::Area;
-
-    let tin = tempfile::NamedTempFile::new().unwrap();
-    let fields = field_block();
-    write_input(tin.path(), &fields, true, None);
-
-    let tout = tempfile::NamedTempFile::new().unwrap();
-    let o = opts()
-        .with_mode(Mode::Partitioning)
-        .with_simplify(SimplifyOptions::default().with_collapse(CollapseMode::Square));
-    let report = convert_to_overviews(tin.path(), tout.path(), &o).unwrap();
-    let total: usize = report.levels.iter().map(|l| l.feature_count).sum();
-    assert_eq!(
-        total,
-        fields.len(),
-        "feature-once broken (a carrier square appeared)"
-    );
-    for li in 0..report.levels.len() {
-        for (id, g) in read_level_ids_geoms(tout.path(), li) {
-            let area = match &g {
-                Geometry::Polygon(p) => p.unsigned_area(),
-                _ => panic!("row {id} is not a polygon"),
-            };
-            let field = mercator(fields[id as usize].as_ref().unwrap()).unsigned_area();
-            assert!(
-                (area - field).abs() < field * 1e-6,
-                "row {id} has area {area:e}, not a verbatim field ({field:e})"
-            );
-        }
     }
 }
 

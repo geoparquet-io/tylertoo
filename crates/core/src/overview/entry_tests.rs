@@ -92,7 +92,6 @@ fn tables(input: &Path, options: &ConvertOptions) -> Tables {
             planned: &planned,
             kept,
             finest: t.finest,
-            options: &front.preflight.options,
         },
     )
     .unwrap();

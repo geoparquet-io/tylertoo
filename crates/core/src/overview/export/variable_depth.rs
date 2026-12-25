@@ -75,8 +75,6 @@ pub(crate) fn check_options(options: &ExportOptions) -> Result<(), ConfigError> 
 pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(), ConfigError> {
     let conflict = if sharded {
         Some("--shard (a sharded build)")
-    } else if convert.mode == Mode::Partitioning {
-        Some("--mode partitioning")
     } else if convert.assign.polygon_thinning > 0.0 {
         Some("--polygon-thinning above 0")
     } else if convert.assign.line_thinning > UNRECORDED_LINE_THINNING {
@@ -1441,13 +1439,6 @@ mod tests {
     fn file_conflicts_fail_before_output() {
         let dir = tempfile::tempdir().unwrap();
         for (convert, needle) in [
-            (
-                ConvertOptions {
-                    mode: Mode::Partitioning,
-                    ..ConvertOptions::default()
-                },
-                "partitioning",
-            ),
             (
                 ConvertOptions {
                     zoom_ceiling: Some(3),

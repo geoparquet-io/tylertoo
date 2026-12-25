@@ -47,7 +47,6 @@ OVERVIEW_GROUPS = {
     "cluster": "Clustering",
     "coalesce_lines": "Line coalescing",
     "include_properties": "Properties",
-    "cogp_compat": "Output, filtering, and memory",
 }
 
 # Report types, outermost first.

@@ -2499,7 +2499,6 @@ mod spill_tests {
             vec![(Field::new("payload", DataType::Utf8, false), payload)],
         );
         let options = crate::overview::convert::ConvertOptions {
-            mode: Mode::Duplicating,
             levels: crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -2724,7 +2723,6 @@ mod spill_tests {
         crate::overview::testutil::write_input(tin.path(), &geoms, true, None);
         let tout = tempfile::NamedTempFile::new().unwrap();
         let options = crate::overview::convert::ConvertOptions {
-            mode: Mode::Duplicating,
             levels: crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -2772,7 +2770,6 @@ mod spill_tests {
         let sharing = |min_zoom, max_zoom| {
             let tout = tempfile::NamedTempFile::new().unwrap();
             let options = crate::overview::convert::ConvertOptions {
-                mode: Mode::Duplicating,
                 levels: crate::overview::convert::LevelPlan::ZoomRange { min_zoom, max_zoom },
                 profile: MemoryProfile::Speed,
                 ..Default::default()
@@ -2808,7 +2805,6 @@ mod spill_tests {
         crate::overview::testutil::write_input(tin.path(), &geoms, true, None);
         let tout = tempfile::NamedTempFile::new().unwrap();
         let options = crate::overview::convert::ConvertOptions {
-            mode: Mode::Duplicating,
             levels: crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 2,
                 max_zoom: 8,
@@ -3035,7 +3031,7 @@ mod spill_tests {
             buffered,
             &vec![
                 MemoryBudget::with_available(None).output_row_bytes(
-                    options.mode,
+                    Mode::Duplicating,
                     None,
                     Some(row_bytes),
                 );
@@ -4460,7 +4456,7 @@ mod sink_sample_tests {
                 ..Default::default()
             };
             let average = MemoryBudget::with_available(None).output_row_bytes(
-                options.mode,
+                Mode::Duplicating,
                 None,
                 Some(footer.row_bytes),
             );

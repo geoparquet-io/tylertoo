@@ -1347,7 +1347,7 @@ mod error_classes {
         Python::attach(|py| {
             let err = pyramid_error_to_py(PyramidError::band_convert(
                 "a",
-                ConvertError::VerbatimPartitioningUnsupported,
+                ConvertError::AccumulateWithoutCluster,
             ));
             assert!(err.get_type(py).is(py.get_type::<ConfigError>()), "{err}");
         });

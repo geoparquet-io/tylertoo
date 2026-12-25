@@ -128,3 +128,58 @@ def test_accepted_extent_builds_an_archive(extent: int) -> None:
         report = tylertoo.export_pmtiles(str(ovr), str(pm), extent=extent)
         assert report["total_tiles"] > 0
         assert pm.read_bytes()[:8] == b"PMTiles\x03"
+
+
+# #840: the options that chose the level-banded overview file.
+_REMOVED = st.dictionaries(
+    st.sampled_from(["mode", "cogp_compat"]),
+    st.one_of(
+        st.sampled_from(["duplicating", "partitioning"]),
+        st.booleans(),
+        st.none(),
+        st.text(max_size=8),
+    ),
+    min_size=1,
+)
+_OTHERS = st.fixed_dictionaries(
+    {},
+    optional={
+        "cluster": st.booleans(),
+        "verbatim": st.booleans(),
+        "coalesce_lines": st.booleans(),
+        "simplify_factor": st.floats(min_value=0, max_value=4),
+        "row_group_size": st.integers(min_value=1, max_value=10_000),
+    },
+)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    function=st.sampled_from([tylertoo.overview, tylertoo.convert]),
+    removed=_REMOVED,
+    others=_OTHERS,
+)
+def test_a_removed_option_is_refused_by_name(
+    function: Callable[..., Any], removed: dict[str, Any], others: dict[str, Any]
+) -> None:
+    """Whatever its value and whatever else is set: before anything is read."""
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(tylertoo.ConfigError, match="was removed.*Drop the option") as e,
+    ):
+        function(MISSING, str(Path(tmp) / "out"), **others, **removed)
+    assert any(str(e.value).startswith(name) for name in removed)
+
+
+@settings(max_examples=40, deadline=None)
+@given(others=_OTHERS)
+def test_what_remains_never_mentions_a_removed_option(others: dict[str, Any]) -> None:
+    """Without them, the same calls get as far as the missing input."""
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            tylertoo.overview(MISSING, str(Path(tmp) / "out.parquet"), **others)
+        except Exception as exc:
+            assert not isinstance(exc, tylertoo.ConfigError), exc
+            assert "removed" not in str(exc)
+        else:
+            raise AssertionError("the input is missing, so something must fail")

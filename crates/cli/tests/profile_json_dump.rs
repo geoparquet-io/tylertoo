@@ -783,9 +783,8 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             .as_f64()
             .unwrap_or_else(|| panic!("export.stage_secs.{name} must be a number: {export_value}"))
     };
-    // `tiles` exports a duplicating-mode overview, so every stage of the
-    // per-wave path runs; the partitioning-only ones (`spill_*`) are present
-    // but 0 here — see `profile_json_export_line_partitioning_mode`.
+    // Every stage of the per-wave path runs; whether members spill depends
+    // on free memory.
     // The level scan's own stages (#730) run on every export.
     for name in [
         "band_read",
@@ -808,7 +807,6 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             "export.stage_secs.{name} must be a non-negative number: {export_value}"
         );
     }
-    assert_eq!(export["mode"], "duplicating", "{export_value}");
     check_export_phase_walls(export_value);
     // `checkpoint` is legitimately 0.0 on a short run that never crosses
     // `CHECKPOINT_INTERVAL` (this fixture's z0..z6 export is far too fast to),
@@ -965,121 +963,6 @@ fn check_export_phase_walls(export_value: &serde_json::Value) -> &serde_json::Va
          ({sum:.6}s) exceeds total ({total:.6}s): {export_value}"
     );
     walls
-}
-
-/// #535 review: the partitioning-mode export path — the single-read fill
-/// (`fill_member_store` / `fanout_batch_members`) and the per-wave drain from
-/// the member store (`encode_wave_from_store`) — which `tiles` never takes
-/// (it always converts in duplicating mode). Two-step by hand: `overview
-/// --mode partitioning`, then a separate `export-pmtiles` process, both
-/// appending to the same `TYLERTOO_PROFILE_JSON`.
-#[test]
-fn profile_json_export_line_partitioning_mode() {
-    let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
-        return;
-    };
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let overview = dir.path().join("overview.parquet");
-    let out = dir.path().join("out.pmtiles");
-    let profile_json = dir.path().join("profile.jsonl");
-    for args in [
-        vec![
-            "overview",
-            fixture.to_str().unwrap(),
-            overview.to_str().unwrap(),
-            "--mode",
-            "partitioning",
-            "--min-zoom",
-            "0",
-            "--max-zoom",
-            "12",
-        ],
-        vec![
-            "export-pmtiles",
-            overview.to_str().unwrap(),
-            out.to_str().unwrap(),
-        ],
-    ] {
-        let output = Command::new(tylertoo_bin())
-            .args(&args)
-            .env("TYLERTOO_PROFILE_JSON", &profile_json)
-            .output()
-            .expect("run tylertoo");
-        assert!(
-            output.status.success(),
-            "{} exited with {}: {}",
-            args[0],
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let contents = std::fs::read_to_string(&profile_json).expect("read TYLERTOO_PROFILE_JSON");
-    let lines: Vec<serde_json::Value> = contents
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("every profile line must be valid JSON"))
-        .collect();
-    let of_phase = |phase: &str| -> Vec<&serde_json::Value> {
-        lines.iter().filter(|v| v["phase"] == phase).collect()
-    };
-    let (converts, exports) = (of_phase("convert"), of_phase("export"));
-    assert_eq!(
-        (lines.len(), converts.len(), exports.len()),
-        (2, 1, 1),
-        "overview + export-pmtiles must write exactly one convert and one export line: {contents}"
-    );
-    let export_value = exports[0];
-    // Two processes, two runs: `run_id` must tell them apart.
-    assert_ne!(
-        converts[0]["run_id"], export_value["run_id"],
-        "separate processes must get distinct run_ids: {contents}"
-    );
-    assert!(
-        export_value["run_id"]
-            .as_str()
-            .is_some_and(|r| !r.is_empty()),
-        "export line must carry a run_id: {export_value}"
-    );
-
-    let export = &export_value["export"];
-    assert_eq!(export["mode"], "partitioning", "{export_value}");
-    let stage = |name: &str| -> f64 {
-        export["stage_secs"][name]
-            .as_f64()
-            .unwrap_or_else(|| panic!("export.stage_secs.{name} must be a number: {export_value}"))
-    };
-    for name in [
-        "band_read",
-        "decode",
-        "clip",
-        "encode",
-        "spool_write",
-        "scan_read",
-        "scan_decode",
-        "scan_size",
-    ] {
-        assert!(
-            stage(name) > 0.0,
-            "export.stage_secs.{name} must be > 0 on the partitioning path: {export_value}"
-        );
-    }
-    assert!(stage("spill_read") >= 0.0 && stage("spill_write") >= 0.0);
-    let walls = check_export_phase_walls(export_value);
-    assert!(
-        walls["fill"].as_f64().is_some_and(|f| f > 0.0),
-        "phase_walls.fill must be > 0: the single-read fill must have run: {export_value}"
-    );
-    assert!(
-        export["per_zoom"].as_array().is_some_and(|z| z.len() > 1),
-        "this test needs a multi-level export: {export_value}"
-    );
-    check_rss_sampler(
-        export_value,
-        export,
-        &["scan", "fill", "levels", "finalize"],
-    );
-    check_rss_sampler(converts[0], converts[0], &CONVERT_PHASES);
 }
 
 /// #571 review: a `--plan` convert runs no pass 1 and no assignment; the

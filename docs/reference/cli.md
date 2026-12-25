@@ -135,12 +135,10 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | `--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | `--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--mode partitioning`, `auto` stops at the zoom that separates features, which can be coarser than z10. Ignored with `--gsd`. Default: `6`. |
+| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
-| <a id="option-mode"></a>`--mode <MODE>` | `mode` | Level layout: `duplicating` writes each level in full, and `partitioning` writes each feature once, at its coarsest level. Default: `duplicating`. Possible values: `duplicating`, `partitioning`. |
-| <a id="option-cogp-compat"></a>`--cogp-compat` | `cogp_compat` | Write the third-party `cogp` footer key for readers of that overview format. Partitioning mode only. |
 
 Also accepts all [shared conversion options](#shared-conversion-options).
 
@@ -485,12 +483,12 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get 1 and polygons 0.5. |
+| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD. Lower values keep more vertices. Unset, lines get 1 and polygons 0.5. |
 | <a id="option-no-cascade"></a>`--no-cascade` | `cascade=False` | Simplify each level from the source instead of from the next finer level. Slower, but each level stays within its own tolerance of the source. |
 | `--no-simplification-of-shared-nodes` | `no_simplification_of_shared_nodes` | Keep the vertices where shared polygon borders meet, end, or branch, and simplify every shared stretch between them the same way in each polygon, so neighbours share their simplified borders instead of opening slivers. Costs time, memory and archive bytes on dense coverages. Like tippecanoe's -pn. |
 | <a id="option-gsd-base"></a>`--gsd-base <F>` | `gsd_base` | Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of 40075016.69 meters. No effect with `--gsd`. Default: `1024`. |
 | <a id="option-collapse"></a>`--collapse` | `collapse` | Replace polygons too small for a level with a point instead of the default placeholder square. Fill styles ignore points; add a circle layer. |
-| <a id="option-collapse-square"></a>`--collapse-square` | `collapse_square` | Replace polygons too small for a level, and those thinned out at coarse levels, with small placeholder squares marking their area. This is the default in duplicating mode; output remains Polygon. |
+| <a id="option-collapse-square"></a>`--collapse-square` | `collapse_square` | Replace polygons too small for a level, and those thinned out at coarse levels, with small placeholder squares marking their area. This is the default; output remains Polygon. |
 | <a id="option-no-collapse"></a>`--no-collapse` | `no_collapse` | Drop polygons too small for a level instead of replacing them with placeholder squares: smaller files, but a polygon coverage shows holes at coarse zooms (the default before #745). |
 | <a id="option-representation"></a>`--representation <SPEC>` | `representation` | Polygon representation by zoom band: comma-separated `LO-HI:KIND`, where `KIND` is `geom`, `point`, or `square`. Ranges are inclusive. Band rules: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#collapse-and-representation>. |
 
@@ -531,7 +529,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Duplicating mode only. Reserves `level`, `input_row`, and `point_count`; input columns with these names are renamed by appending underscores until unique. |
+| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Reserves `level`, `input_row`, and `point_count`; input columns with these names are renamed by appending underscores until unique. |
 | `--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column over each cluster as `COL:OP`, where `OP` is `sum`, `max`, `min`, or `mean` (repeatable). Requires `--cluster`. |
 | `--cluster-categories <COL>` | `cluster_categories` | Count a string column's values per cluster in `COL:value` columns (up to 100 values plus `other`, requires `--cluster`). |
 

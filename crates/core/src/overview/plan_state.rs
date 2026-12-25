@@ -917,7 +917,6 @@ fn options_digest(o: &ConvertOptions) -> BTreeMap<String, String> {
     let mut put = |k: &str, v: String| {
         m.insert(k.to_string(), v);
     };
-    put("mode", format!("{:?}", o.mode));
     put("levels", format!("{:?}", o.levels));
     put("gsd_base", format!("{:?}", o.gsd_base));
     put("assign", format!("{:?}", o.assign));
@@ -2412,7 +2411,7 @@ mod tests {
     fn tiny_fingerprint() -> Fingerprint {
         Fingerprint {
             tylertoo_version: env!("CARGO_PKG_VERSION").to_string(),
-            options: BTreeMap::from([("mode".to_string(), "Duplicating".to_string())]),
+            options: BTreeMap::from([("cluster".to_string(), "false".to_string())]),
             inputs: vec![InputFingerprint {
                 path: "/tmp/in.parquet".to_string(),
                 byte_len: Some(1234),
@@ -2976,13 +2975,10 @@ mod tests {
         let mut changed = tiny_fingerprint();
         changed
             .options
-            .insert("mode".to_string(), "Partitioning".to_string());
+            .insert("cluster".to_string(), "true".to_string());
         let err = touched_err(&saved, &changed);
-        assert!(err.contains("option mode"), "names the field: {err}");
-        assert!(
-            err.contains("Duplicating") && err.contains("Partitioning"),
-            "{err}"
-        );
+        assert!(err.contains("option cluster"), "names the field: {err}");
+        assert!(err.contains("false") && err.contains("true"), "{err}");
 
         // A knob that did not exist when the plan was saved is also caught.
         let mut extra = tiny_fingerprint();
@@ -3967,7 +3963,6 @@ mod tests {
             read_batch_size: 999,
             in_flight_batches: 3,
             full_column_stats: true,
-            cogp_compat_key: true,
             spill_dir: Some(std::path::PathBuf::from("/tmp/elsewhere")),
             ..base.clone()
         };

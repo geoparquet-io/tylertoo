@@ -155,7 +155,7 @@ pub struct SimplifyOptions {
             help_heading = "Generalization"
         )
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD. Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "SIMPLIFY_FACTOR"))]
     pub factor: Option<f64>,
     /// Disposition of polygons that collapse below the visibility gate
@@ -184,7 +184,7 @@ pub struct SimplifyOptions {
     /// dataset's junction vertices and every level cuts each polygon ring at
     /// them, simplifying each stretch between two in one canonical
     /// direction, so a border two polygons share comes out the same in both.
-    /// Only in duplicating mode with a factor above 0. tippecanoe's `-pn`
+    /// Only with a factor above 0. tippecanoe's `-pn`
     /// (`--no-simplification-of-shared-nodes`), also opt-in there.
     #[serde(rename = "no_simplification_of_shared_nodes")]
     #[cfg_attr(

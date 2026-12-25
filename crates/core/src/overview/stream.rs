@@ -221,7 +221,6 @@ struct CoalescePlan<'a> {
     planned: &'a [EmitLevel],
     kept: usize,
     finest: usize,
-    options: &'a ConvertOptions,
 }
 
 struct CoalesceCountPlan<'a> {
@@ -275,12 +274,7 @@ pub(crate) enum Pass2Strategy {
 impl Pass2Strategy {
     /// How a run writes its overview: once a row, for tiles of `extent`
     /// units, and sorted for other readers if the file is `kept`.
-    pub(crate) fn of(options: &ConvertOptions, kept: bool, extent: u32) -> Self {
-        // Partitioning goes, with the engine it needs, once feature-once has
-        // replaced both (#840).
-        if options.mode == Mode::Partitioning {
-            return Self::Pipelined;
-        }
+    pub(crate) fn of(kept: bool, extent: u32) -> Self {
         let layout = if kept {
             Layout::Product
         } else {
@@ -290,8 +284,8 @@ impl Pass2Strategy {
     }
 
     /// An overview written for its own sake, whatever will tile it.
-    pub(crate) fn product(options: &ConvertOptions) -> Self {
-        Self::of(options, true, super::export::DEFAULT_EXTENT)
+    pub(crate) fn product() -> Self {
+        Self::of(true, super::export::DEFAULT_EXTENT)
     }
 }
 
@@ -1189,12 +1183,11 @@ fn build_writer_options_with_ceiling(
         ranking_provenance,
         renames,
     } = inputs;
-    let mut writer_opts = OverviewWriterOptions::new(options.mode, writer_levels);
+    let mut writer_opts = OverviewWriterOptions::new(Mode::Duplicating, writer_levels);
     writer_opts.max_row_group_size = options.max_row_group_size;
     writer_opts.row_group_size_policy = options.row_group_size_policy;
     writer_opts.full_column_stats = options.full_column_stats;
     writer_opts.source_is_subset = options.shard.is_some();
-    writer_opts.cogp_compat_key = options.cogp_compat_key;
     writer_opts.codec = options.overview_codec;
     writer_opts.generalization = Some(build_generalization(
         emitted_gsds,
@@ -1433,12 +1426,11 @@ fn build_carriers(
 /// `--representation` square band. The simplify factor plays no part: the
 /// placeholder is one GSD wide whatever it is (#745).
 fn accumulator_requested(options: &ConvertOptions) -> bool {
-    matches!(options.mode, Mode::Duplicating)
-        && (options.simplify.collapse.is_square()
-            || options
-                .representation
-                .iter()
-                .any(|b| b.repr == Representation::Square))
+    options.simplify.collapse.is_square()
+        || options
+            .representation
+            .iter()
+            .any(|b| b.repr == Representation::Square)
 }
 
 /// Cascading (#218): per level, the fine→coarse GSD chain from the finest
@@ -1463,7 +1455,7 @@ fn build_cascade_chains(
     emitted
         .iter()
         .map(|e| {
-            let verbatim = matches!(options.mode, Mode::Partitioning) || e.orig as usize == finest;
+            let verbatim = e.orig as usize == finest;
             if !duplicating || verbatim {
                 return Vec::new();
             }
@@ -1523,8 +1515,7 @@ fn build_level_ctxs<'a>(
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let verbatim =
-                matches!(options.mode, Mode::Partitioning) || e.orig as usize == inputs.finest;
+            let verbatim = e.orig as usize == inputs.finest;
             LevelStreamCtx {
                 diagnostics: inputs.diagnostics,
                 source_schema: inputs.source_schema,
@@ -1569,21 +1560,16 @@ type LevelStat = (LevelWriteOutcome, usize, usize, u64);
 /// Rows pass 2 buffers: every emitted level but a finest level it streams
 /// (verbatim: partitioning, or the canonical finest level). The same rule
 /// `run_pass2_levels` reads off the level contexts.
-fn buffered_rows(emitted: &[EmitLevel], finest: usize, options: &ConvertOptions) -> usize {
-    buffered_levels(emitted, finest, options)
+fn buffered_rows(emitted: &[EmitLevel], finest: usize) -> usize {
+    buffered_levels(emitted, finest)
         .iter()
         .map(|e| e.hint)
         .sum()
 }
 
 /// The emitted levels pass 2 buffers ([`buffered_rows`]).
-fn buffered_levels<'a>(
-    emitted: &'a [EmitLevel],
-    finest: usize,
-    options: &ConvertOptions,
-) -> &'a [EmitLevel] {
-    let streams_last = matches!(options.mode, Mode::Partitioning)
-        || emitted.last().is_some_and(|e| e.orig as usize == finest);
+fn buffered_levels(emitted: &[EmitLevel], finest: usize) -> &[EmitLevel] {
+    let streams_last = emitted.last().is_some_and(|e| e.orig as usize == finest);
     let buffered = if streams_last {
         emitted.len().saturating_sub(1)
     } else {
@@ -1601,11 +1587,7 @@ fn shared_sink_rows(
     buffered: &[EmitLevel],
     input_rows: usize,
 ) -> Option<usize> {
-    (matches!(options.mode, Mode::Duplicating)
-        && options.simplify.cascade
-        && !options.cluster
-        && buffered.len() > 1)
-        .then_some(input_rows)
+    (options.simplify.cascade && !options.cluster && buffered.len() > 1).then_some(input_rows)
 }
 
 /// What [`reserve_spill_cache`] sizes the spill from.
@@ -1673,18 +1655,14 @@ fn reserve_spill_cache(
         avg_geom_bytes,
         output_row_bytes,
     } = plan;
-    let buffered_rows = buffered_rows(emitted, finest, options);
+    let buffered_rows = buffered_rows(emitted, finest);
     let spills = matches!(
         pipeline::sink_backing(
             budget,
             options.profile,
-            options.mode,
+            Mode::Duplicating,
             buffered_rows,
-            shared_sink_rows(
-                options,
-                buffered_levels(emitted, finest, options),
-                input_rows
-            ),
+            shared_sink_rows(options, buffered_levels(emitted, finest), input_rows),
             avg_geom_bytes,
             row_bytes,
         ),
@@ -2228,7 +2206,6 @@ fn pass2_coalesce(
         planned,
         kept,
         finest,
-        options,
     } = inputs;
     let Some(build) = prebuilt else {
         return Ok(((0..kept).map(|_| None).collect(), false));
@@ -2238,7 +2215,7 @@ fn pass2_coalesce(
         .iter()
         .map(|e| {
             let level = e.orig as usize;
-            if matches!(options.mode, Mode::Partitioning) || level >= finest {
+            if level >= finest {
                 return Ok(None);
             }
             by_level
@@ -2308,12 +2285,18 @@ fn create_level_writer(
     let encodes = budget.encode_concurrency(
         options.profile,
         rayon::current_num_threads(),
-        encode_price(&writer_opts, &level_row_counts, options.mode, row_bytes, 1),
+        encode_price(
+            &writer_opts,
+            &level_row_counts,
+            Mode::Duplicating,
+            row_bytes,
+            1,
+        ),
     );
     let drain_slot_bytes = encode_price(
         &writer_opts,
         &level_row_counts,
-        options.mode,
+        Mode::Duplicating,
         row_bytes,
         super::writer::WKB_ENCODE_CHUNK_ROWS as u64,
     )
@@ -2809,7 +2792,7 @@ fn resolve_winner_tables(
 }
 
 /// Per-level row counts from the per-level winner histogram (`hist`): made
-/// cumulative in duplicating mode, plus each level's carriers, plus the
+/// cumulative, plus each level's carriers, plus the
 /// coalesced chain counts (which also builds the chain tables, #570). Shared
 /// by the table and the streamed (#928) assignment.
 fn level_counts(
@@ -2823,16 +2806,13 @@ fn level_counts(
     let memory = *ctx.budget;
     let options = ctx.config.options();
     let diagnostics = ctx.diagnostics;
-    let mut counts: Vec<usize> = match options.mode {
-        Mode::Duplicating => hist
-            .iter()
-            .scan(0usize, |acc, &c| {
-                *acc += c;
-                Some(*acc)
-            })
-            .collect(),
-        Mode::Partitioning => hist,
-    };
+    let mut counts: Vec<usize> = hist
+        .iter()
+        .scan(0usize, |acc, &c| {
+            *acc += c;
+            Some(*acc)
+        })
+        .collect();
     // #384: carriers are members of their level only (not of finer ones —
     // there the feature is either a real member already or absent).
     for (count, level_carriers) in counts.iter_mut().zip(carriers) {
@@ -2840,7 +2820,6 @@ fn level_counts(
     }
     let mut coalesce_build = None;
     if let Some(scratch) = coalesce_scratch {
-        // Duplicating only (partitioning + coalescing is rejected upstream).
         let (chain_counts, build) =
             coalesce_level_counts(memory, &scratch, level_specs, options, diagnostics);
         for (count, chains) in counts.iter_mut().zip(chain_counts) {
@@ -4135,12 +4114,11 @@ pub(crate) fn run_stages(
             planned: &planned,
             kept,
             finest: base,
-            options,
         },
     )?;
 
     let avg_geom_bytes = (num_rows > 0).then(|| geom_bytes / num_rows as u64);
-    let output_row_bytes = budget.output_row_bytes(options.mode, avg_geom_bytes, row_bytes);
+    let output_row_bytes = budget.output_row_bytes(Mode::Duplicating, avg_geom_bytes, row_bytes);
     let spill_reservation = reserve_spill_cache(
         &mut budget,
         options,
@@ -4186,16 +4164,16 @@ pub(crate) fn run_stages(
     let backing = pipeline::resolve_backing(
         budget,
         options.profile,
-        options.mode,
-        buffered_rows(emitted, finest, options),
-        shared_sink_rows(options, buffered_levels(emitted, finest, options), num_rows),
+        Mode::Duplicating,
+        buffered_rows(emitted, finest),
+        shared_sink_rows(options, buffered_levels(emitted, finest), num_rows),
         (num_rows > 0).then(|| geom_bytes / num_rows as u64),
         row_bytes,
     );
     // shortcut: a mid-pass Auto Ram->Spill downgrade is not priced here; the
     // downgrade re-measures at run time. Price it if a full disk is ever reported.
     let spilling_levels = if matches!(backing, pipeline::SinkBacking::Spill) {
-        buffered_levels(emitted, finest, options).len()
+        buffered_levels(emitted, finest).len()
     } else {
         0
     };
@@ -4226,11 +4204,10 @@ pub(crate) fn run_stages(
     rss.log_phase_then_enter("pre-pass2 (winner tables freed)", "pass2 (output sink)");
     let t_pass2 = Instant::now();
 
-    let duplicating = matches!(options.mode, Mode::Duplicating);
     // Built over the WHOLE planned ladder: a coarse level's cascade chain is
     // the GSD sequence from the finest planned level down to it, and dropping
     // the unmaterialized steps would change the geometry it folds to.
-    let cascade_chains = build_cascade_chains(&planned, (base, finest), duplicating, options);
+    let cascade_chains = build_cascade_chains(&planned, (base, finest), true, options);
     let cascade_chains = &cascade_chains[..kept];
     let ctxs = build_level_ctxs(
         emitted,
@@ -4251,7 +4228,7 @@ pub(crate) fn run_stages(
             carriers: &carriers,
             crs,
             finest,
-            duplicating,
+            duplicating: true,
             pins: junctions.as_ref(),
         },
     );
@@ -4375,7 +4352,6 @@ pub(crate) fn run_stages(
     );
 
     build_report(ConvertReportInputs {
-        options,
         source,
         level_reports,
         skipped,
@@ -4482,7 +4458,6 @@ fn run_rows_once(
             planned: &planned,
             kept,
             finest: base,
-            options,
         },
     )?;
     // Over the WHOLE planned ladder: a level folds through every finer one's
@@ -4541,7 +4516,7 @@ fn run_rows_once(
     let attributes = pass.attribute_fields().len();
     let priced = |columns: usize| {
         let row = footer.map(|f| f.with_generated_int64_columns(columns).row_bytes);
-        budget.output_row_bytes(options.mode, avg_geom_bytes, row)
+        budget.output_row_bytes(Mode::Duplicating, avg_geom_bytes, row)
     };
     let price = priced(attributes * emitted.len());
     let drawn_price = priced(attributes);
@@ -4665,7 +4640,6 @@ fn run_rows_once(
         diagnostics,
     );
     build_report(ConvertReportInputs {
-        options,
         source,
         total_rows,
         total_vertices: level_reports.iter().map(|l| l.vertex_count).sum(),
@@ -4883,7 +4857,6 @@ fn report_levels_once(
 /// assembly needs, grouped for the same reason as [`ProfileJsonContext`]:
 /// keeps the caller under clippy's function-length ceiling.
 struct ConvertReportInputs<'a> {
-    options: &'a ConvertOptions,
     source: &'a ConvertSource,
     level_reports: Vec<LevelReport>,
     skipped: Vec<SkippedLevelReport>,
@@ -4907,7 +4880,6 @@ fn build_report(inputs: ConvertReportInputs<'_>) -> ConvertReport {
         diagnostics: Vec::new(),
         source_losses: Default::default(),
         source_row_ranges: Vec::new(),
-        mode: inputs.options.mode,
         levels: inputs.level_reports,
         skipped_empty_levels: inputs.skipped,
         input_features: inputs.num_features,
@@ -5749,9 +5721,6 @@ pub(super) struct ExportProfileJsonInputs<'a> {
     /// The archive this export wrote.
     pub(super) output: &'a Path,
     pub(super) layer_name: &'a str,
-    /// The overview file's materialization mode (`"partitioning"` /
-    /// `"duplicating"`), which decides whether `phase_walls.fill` is used.
-    pub(super) mode: &'a str,
     pub(super) phase_walls: ExportPhaseWalls,
     pub(super) total_secs: f64,
     pub(super) stage_secs: ExportStageSecs,
@@ -5815,7 +5784,6 @@ pub(super) fn write_export_profile_json(
         "output": inputs.output.display().to_string(),
         "layer": inputs.layer_name,
         "export": {
-            "mode": inputs.mode,
             "phase_walls": {
                 "scan": walls.scan,
                 "probe": walls.probe,
@@ -7108,10 +7076,10 @@ fn merge_pass1_chunks(
 }
 
 /// #802: whether pass 1 collects the shared-border pins: asked for, and
-/// polygons simplify (duplicating mode, `--simplify-factor` > 0).
+/// polygons simplify (`--simplify-factor` > 0).
 fn wants_pins(options: &ConvertOptions) -> bool {
     let s = &options.simplify;
-    s.shared_nodes && s.factor_for(true) > 0.0 && options.mode == Mode::Duplicating
+    s.shared_nodes && s.factor_for(true) > 0.0
 }
 
 /// #802: [`super::junction::absorb`] beside the feature table, in the
@@ -9276,11 +9244,6 @@ pub(super) mod tests {
         pinned.simplify.shared_nodes = true;
         assert!(pins(pinned.clone()) > 0);
         assert_eq!(pins(ConvertOptions::default()), 0, "off by default");
-        let partitioning = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..pinned.clone()
-        };
-        assert_eq!(pins(partitioning), 0);
         let mut unsimplified = pinned;
         unsimplified.simplify.factor = Some(0.0);
         assert_eq!(pins(unsimplified), 0);
@@ -11396,7 +11359,6 @@ pub(super) mod tests {
 
         let source = ConvertSource::resolve_path(input).unwrap();
         let options = ConvertOptions {
-            mode: Mode::Duplicating,
             // Plain columns only: no cluster / coalesce columns to append, so
             // the level context below is the minimal one.
             cluster: false,
@@ -11583,7 +11545,6 @@ pub(super) mod tests {
                 let tin = tempfile::NamedTempFile::new().unwrap();
                 write_input(tin.path(), &point_geoms(3000), true, None);
                 let options = ConvertOptions {
-                    mode: Mode::Duplicating,
                     levels: LevelPlan::ZoomRange {
                         min_zoom: 2,
                         max_zoom: 8,
@@ -11916,7 +11877,6 @@ pub(super) mod tests {
         areas: Vec<f32>,
     ) -> Vec<CarrierRows> {
         let options = ConvertOptions {
-            mode: Mode::Duplicating,
             simplify: SimplifyOptions {
                 factor: Some(factor),
                 collapse: CollapseMode::Square,
@@ -12490,10 +12450,6 @@ pub(super) mod tests {
             levels: LevelPlan::Gsds(vec![9000.0, 3100.0, 1700.0, 400.0, 130.0, 61.0, 10.0]),
             ..base.clone()
         };
-        let partitioning = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..base.clone()
-        };
         let mut no_budget = base.clone();
         no_budget.density.enabled = false;
         let plan_kinds = ConvertOptions {
@@ -12508,7 +12464,6 @@ pub(super) mod tests {
             ("square band", square_band),
             ("floored residual", floored),
             ("explicit non-halving --gsd", explicit),
-            ("partitioning", partitioning),
             ("no density budget", no_budget),
             ("kinds for --save-plan", plan_kinds),
             ("coarser line cells", coarse_lines),
@@ -12553,10 +12508,9 @@ pub(super) mod tests {
                     .any(|&l| l != UNASSIGNED_LEVEL && l > 0),
                 "{name}: some row must lose a coarse level"
             );
-            assert_eq!(
+            assert!(
                 reference.carriers.iter().any(|c| !c.is_empty()),
-                name != "partitioning",
-                "{name}: carriers only where the accumulator runs"
+                "{name}: no carriers"
             );
             for &chunk_rows in chunkings {
                 let (streamed, kept) =
@@ -13085,7 +13039,6 @@ pub(super) mod tests {
                 planned: &planned,
                 kept: planned.len(),
                 finest,
-                options: &ConvertOptions::default(),
             },
         )
         .unwrap();
@@ -13110,7 +13063,6 @@ pub(super) mod tests {
                 planned: &planned,
                 kept: planned.len(),
                 finest: 1,
-                options: &ConvertOptions::default(),
             },
         )
         .unwrap();
@@ -13135,7 +13087,6 @@ pub(super) mod tests {
                 planned: &planned,
                 kept: planned.len(),
                 finest: 2,
-                options: &ConvertOptions::default(),
             },
         )
         .unwrap_err()
@@ -13581,7 +13532,7 @@ pub(super) mod tests {
             .collect();
         let options = ConvertOptions::default();
         let shared = |emitted: &[EmitLevel], finest: usize, options: &ConvertOptions| {
-            shared_sink_rows(options, buffered_levels(emitted, finest, options), 5)
+            shared_sink_rows(options, buffered_levels(emitted, finest), 5)
         };
         // Three levels, the finest streamed: two buffered levels share.
         assert_eq!(shared(&levels, 2, &options), Some(5));

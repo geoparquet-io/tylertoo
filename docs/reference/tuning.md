@@ -18,9 +18,6 @@ The build selects input rows, chooses features for each level, simplifies
 geometry, and exports tiles. Selection changes which features can appear.
 Simplification changes their shapes. The export size valve can change both.
 
-For reusable overview files, [`--mode`](cli.md#option-mode) selects complete, duplicating levels or
-partitioning levels in which each feature appears once. Partitioning preserves
-source geometry and does not support the same generalization choices.
 See the [overview specification](../spec/overviews.md).
 
 ## Complete tiles or small tiles
@@ -305,8 +302,7 @@ For reusable overviews, [`--row-group-size`](cli.md#option-row-group-size) sets 
 [`--row-group-size-policy`](cli.md#option-row-group-size-policy) can increase it toward coarse levels. Larger groups
 can reduce requests for broad queries but read more data for small viewports.
 [`--full-column-stats`](cli.md#option-full-column-stats) keeps statistics on large columns when clients need
-property filtering. [`--cogp-compat`](cli.md#option-cogp-compat) adds a third-party footer key for
-partitioning output.
+property filtering.
 
 The [sweep history](https://github.com/geoparquet-io/tylertoo/blob/main/corpus/SWEEPS.md)
 records how maintainers chose the shipped settings.

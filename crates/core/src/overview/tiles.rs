@@ -1444,7 +1444,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
 
-    let strategy = intermediate_strategy(&convert_options, options);
+    let strategy = intermediate_strategy(options);
 
     // Shared disk-footprint preflight: warn about staging on each destination
     // volume; log spill and intermediate projections at info level. Logged here
@@ -2124,15 +2124,8 @@ fn selected_convert(options: &TilesOptions) -> Cow<'_, ConvertOptions> {
 }
 
 /// How the intermediate is written: sorted for other readers if it is kept.
-fn intermediate_strategy(
-    convert: &ConvertOptions,
-    options: &TilesOptions,
-) -> super::stream::Pass2Strategy {
-    super::stream::Pass2Strategy::of(
-        convert,
-        options.keep_overview.is_some(),
-        options.export.extent,
-    )
+fn intermediate_strategy(options: &TilesOptions) -> super::stream::Pass2Strategy {
+    super::stream::Pass2Strategy::of(options.keep_overview.is_some(), options.export.extent)
 }
 
 /// [`intermediate_space_preflight`] on an open source, reading `selection`.
@@ -2154,7 +2147,7 @@ pub(super) fn space_preflight(
         &convert,
         Some((
             &dir.join("overview.parquet"),
-            intermediate_strategy(&convert, options),
+            intermediate_strategy(options),
         )),
     )
     .ok()?;
