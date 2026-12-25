@@ -13,7 +13,7 @@
 //! with a world-space tolerance derived from the level's GSD (ground sample
 //! distance, meters). This module therefore *extracts and adapts* the
 //! algorithms from `crate::simplify` (the RDP call itself — originally
-//! `geo`'s [`geo::Simplify`], now the output-identical iterative
+//! `geo`'s [`geo::Simplify`], now the iterative
 //! `rdp_coords`, #575 — plus the ring-validity/degenerate guards) but
 //! couples to none of its tile-space entry points.
 //!
@@ -1040,7 +1040,7 @@ impl<'p> CascadeFold<'p> {
 // Internal helpers (world-space, tile-free).
 //
 // These adapt the algorithms from `crate::simplify` — the RDP call itself
-// (`rdp_coords`, output-identical to `geo`'s `Simplify` but iterative,
+// (`rdp_coords`, `geo`'s `Simplify` but for near ties, and iterative,
 // #575), the ring-closure/degenerate guards, and the multi
 // dispatch — but run directly on Web Mercator coordinates with a world-space
 // tolerance instead of transforming into tile-local pixel space.
@@ -3684,9 +3684,6 @@ mod rdp_tests {
     use geo::{Coord, Simplify};
     use std::time::Instant;
 
-    /// The #575 shape: a regular zigzag of amplitude `amp`, the worst case for
-    /// RDP's split depth (the farthest vertex is always next to an end, so
-    /// every split peels off one vertex — O(n) deep, O(n²) work).
     /// `geo`'s recursive RDP with [`rdp_coords`]' distance and tie rule.
     fn recursive_rdp(coords: &[Coord<f64>], epsilon: f64, min: usize) -> Vec<Coord<f64>> {
         fn split(c: &[Coord<f64>], epsilon: f64, min: usize, len: &mut usize) -> Vec<Coord<f64>> {
@@ -3743,6 +3740,9 @@ mod rdp_tests {
         assert_eq!(run(8.0, 8.0 + bit), run(8.0, 8.0));
     }
 
+    /// The #575 shape: a regular zigzag of amplitude `amp`, the worst case for
+    /// RDP's split depth (the farthest vertex is always next to an end, so
+    /// every split peels off one vertex — O(n) deep, O(n²) work).
     fn zigzag(n: usize, amp: f64, step: f64) -> LineString<f64> {
         LineString::new(
             (0..n)
@@ -3776,8 +3776,8 @@ mod rdp_tests {
         )
     }
 
-    /// The contract [`rdp_coords`] rests on: identical output to `geo`'s
-    /// recursive RDP, over shapes that exercise culling, the `INITIAL_MIN`
+    /// The contract [`rdp_coords`] rests on: the output of `geo`'s
+    /// recursion under its tie rule, over shapes that exercise culling, the `INITIAL_MIN`
     /// floor, and the pathological split depth.
     #[test]
     fn rdp_matches_the_recursion_on_lines() {

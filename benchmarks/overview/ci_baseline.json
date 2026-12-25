@@ -10,69 +10,69 @@
           "vertex_count": 2175
         },
         {
-          "feature_count": 1655,
+          "feature_count": 1652,
           "level": 1,
-          "vertex_count": 8214
+          "vertex_count": 8199
         },
         {
-          "feature_count": 4934,
+          "feature_count": 4933,
           "level": 2,
-          "vertex_count": 24554
+          "vertex_count": 24543
         },
         {
-          "feature_count": 10465,
+          "feature_count": 10468,
           "level": 3,
-          "vertex_count": 55007
+          "vertex_count": 55008
         },
         {
-          "feature_count": 15040,
+          "feature_count": 15042,
           "level": 4,
-          "vertex_count": 91016
+          "vertex_count": 90991
         },
         {
-          "feature_count": 16652,
+          "feature_count": 16651,
           "level": 5,
-          "vertex_count": 129504
+          "vertex_count": 129506
         },
         {
           "feature_count": 17188,
           "level": 6,
-          "vertex_count": 178519
+          "vertex_count": 178573
         },
         {
           "feature_count": 17399,
           "level": 7,
-          "vertex_count": 241725
+          "vertex_count": 241709
         },
         {
           "feature_count": 17461,
           "level": 8,
-          "vertex_count": 326079
+          "vertex_count": 326118
         },
         {
           "feature_count": 17465,
           "level": 9,
-          "vertex_count": 438133
+          "vertex_count": 438120
         },
         {
           "feature_count": 17465,
           "level": 10,
-          "vertex_count": 579493
+          "vertex_count": 579489
         },
         {
           "feature_count": 17465,
           "level": 11,
-          "vertex_count": 735824
+          "vertex_count": 735812
         },
         {
           "feature_count": 17465,
           "level": 12,
-          "vertex_count": 882575
+          "vertex_count": 882581
         },
         {
           "feature_count": 17465,
           "level": 13,
-          "vertex_count": 1007784
+          "vertex_count": 1007785
         },
         {
           "feature_count": 17465,
@@ -80,10 +80,10 @@
           "vertex_count": 1749880
         }
       ],
-      "total_vertices": 6450482
+      "total_vertices": 6450489
     },
     "export": {
-      "archive_bytes": 122038858,
+      "archive_bytes": 122039297,
       "decoded_features_total": 580889,
       "total_tile_features": 580889,
       "total_tiles": 152988,
@@ -95,21 +95,21 @@
           "zoom": 0
         },
         {
-          "decoded_features": 1654,
+          "decoded_features": 1651,
           "tile_count": 1,
-          "tile_feature_count": 1654,
+          "tile_feature_count": 1651,
           "zoom": 1
         },
         {
-          "decoded_features": 4934,
+          "decoded_features": 4933,
           "tile_count": 1,
-          "tile_feature_count": 4934,
+          "tile_feature_count": 4933,
           "zoom": 2
         },
         {
-          "decoded_features": 12788,
+          "decoded_features": 12792,
           "tile_count": 2,
-          "tile_feature_count": 12788,
+          "tile_feature_count": 12792,
           "zoom": 3
         },
         {
@@ -309,12 +309,12 @@
         {
           "feature_count": 293,
           "level": 3,
-          "vertex_count": 1478
+          "vertex_count": 1477
         },
         {
           "feature_count": 611,
           "level": 4,
-          "vertex_count": 3255
+          "vertex_count": 3256
         },
         {
           "feature_count": 831,
@@ -324,7 +324,7 @@
         {
           "feature_count": 989,
           "level": 6,
-          "vertex_count": 6278
+          "vertex_count": 6275
         },
         {
           "feature_count": 1000,
@@ -332,10 +332,10 @@
           "vertex_count": 6945
         }
       ],
-      "total_vertices": 23322
+      "total_vertices": 23319
     },
     "export": {
-      "archive_bytes": 146653,
+      "archive_bytes": 146649,
       "decoded_features_total": 3996,
       "total_tile_features": 3996,
       "total_tiles": 86,

@@ -1290,13 +1290,16 @@ path was already snapping every line vertex to that grid; the new one lands
 on the adjacent cell. That is four to five orders of magnitude below one MVT
 unit at z14 (≈5.4e-6 °), so a quantized tile coordinate can only move on an
 exact rounding tie. An end-to-end A/B (main vs this branch, `tiles` over `road-detections.parquet`, z0–z14, 78 tiles) produced byte-identical archives. The sweep digests in `line_clip_pinned.rs` were
-re-pinned to the new engine for this reason; the counts did not change. The
-counts are pinned on every platform; the bit-exact digest only on Linux,
-because tile bounds come from `sinh().atan()` and libm differs by an ulp
-across platforms, which reaches the clipped intersections (macOS produced a
-different z14 digest with identical counts). A grid-rounded digest was
-rejected: over ~12k coordinates a 1-ulp shift straddles a rounding boundary
-often enough to flake.
+re-pinned to the new engine for this reason; the counts did not change.
+
+**One result on every platform (#870).** The last bit of std's `asinh`,
+`hypot` and the like depends on the C library, so clippy bans them and core
+calls the `libm` crate. Three dependencies still call std: `proj4rs`, on input
+in a CRS other than EPSG:4326 and EPSG:3857; `a5`, under `--band Z:a5`; and
+`geo`, for the centroid of a line or a zero-area polygon and the distance to a
+mask edge. Their last bit matters only in an exact tie: a vertex or centroid on
+the edge of a grid cell, or a feature exactly 1e-6 m from a mask edge across
+the antimeridian.
 
 **Input guard:** i_float 5's adapter panics ("Invalid adapter bounds") when
 the subject's extent is non-finite or a coordinate magnitude exceeds its

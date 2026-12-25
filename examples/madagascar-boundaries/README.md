@@ -90,9 +90,9 @@ tylertoo overview fieldmaps-madagascar-adm4-hilbert.parquet preview-ov.parquet \
     6        611.50         860       5,406  29.19 KiB
     7        305.75         932       7,598  41.55 KiB
     8        152.87         942      10,196  54.65 KiB
-    9         76.44         943      13,415  69.82 KiB
-   10         38.22         943      17,435  87.63 KiB
-   11         19.11         943      22,359  108.19 KiB
+    9         76.44         943      13,415  69.81 KiB
+   10         38.22         943      17,435  87.64 KiB
+   11         19.11         943      22,360  108.19 KiB
    12          9.55         943      58,321  238.70 KiB
 ...
 ```
@@ -128,15 +128,15 @@ tylertoo validate madagascar-ov.parquet
 ✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → madagascar-ov.parquet
   17,465 input features → 135,724 drawn across 10 levels in 0.30s
   lvl        gsd(m)    features    vertices         bytes
-    0      19567.88       1,655       8,214  19.82 KiB
-    1       9783.94       4,934      24,554  83.56 KiB
-    2       4891.97      10,465      55,008  246.37 KiB
-    3       2445.98      15,040      91,017  485.34 KiB
-    4       1222.99      16,652     129,505  720.40 KiB
-    5        611.50      17,188     178,518  989.28 KiB
-    6        305.75      17,399     241,727  1.29 MiB
-    7        152.87      17,461     326,089  1.70 MiB
-    8         76.44      17,465     438,543  2.22 MiB
+    0      19567.88       1,652       8,199  19.77 KiB
+    1       9783.94       4,933      24,543  83.50 KiB
+    2       4891.97      10,468      55,009  246.34 KiB
+    3       2445.98      15,042      90,992  485.23 KiB
+    4       1222.99      16,651     129,506  720.42 KiB
+    5        611.50      17,188     178,573  989.43 KiB
+    6        305.75      17,399     241,714  1.29 MiB
+    7        152.87      17,461     326,133  1.70 MiB
+    8         76.44      17,465     438,520  2.22 MiB
     9         38.22      17,465   1,749,880  6.99 MiB
 ...
 Validating madagascar-ov.parquet
@@ -169,7 +169,7 @@ tylertoo stats madagascar.pmtiles
 ```text
 Exporting madagascar-ov.parquet → madagascar.pmtiles
   zooms z1..z10
-  z1  (level 0):       1 tiles,      1654 features, 1 collapsed at extent
+  z1  (level 0):       1 tiles,      1651 features, 1 collapsed at extent
 ...
   z4  (level 3):       4 tiles,     15494 features, 1 oversized, 24 collapsed at extent
   z5  (level 4):       4 tiles,     14772 features, 1 oversized, 9 collapsed at extent
@@ -179,13 +179,13 @@ Exporting madagascar-ov.parquet → madagascar.pmtiles
 ✓ 751 tiles, 155945 features, 2 oversized tiles in 0.34s
 ...
  z  tiles      total     mean      p50      p99      max
- 1      1     74,673   74,673   74,673   74,673   74,673
+ 1      1     74,550   74,550   74,550   74,550   74,550
 ...
 10    524  3,792,268    7,237    5,812   26,520   84,063
 
 Largest 10 tile(s):
 z   x   y    bytes
-6  40  35  434,894
+6  40  35  434,900
 ...
 ```
 
