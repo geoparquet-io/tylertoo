@@ -256,7 +256,7 @@ impl DiskFootprint {
         // Coarse levels draw the largest features, and unsimplified ones keep
         // every vertex, so the average feature is too small a price for them.
         let geometry = if options.simplify.factor == Some(0.0) {
-            raw.geometry.saturating_mul(level_rows.len() as u64)
+            bytes(rows, geometry).saturating_mul(level_rows.len() as u64)
         } else {
             bytes(drawn, geometry)
         };
@@ -527,6 +527,18 @@ mod tests {
             profile: MemoryProfile::Bounded,
             ..Default::default()
         };
+        let unsimplified = options
+            .clone()
+            .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0)));
+        // A filter kept 10 rows of the input, and every level draws them all.
+        let filtered = |options: &ConvertOptions| {
+            let out = (dir.path().join("out.parquet"), None);
+            let drawn = (&[10, 10][..], 400, 100);
+            let disk =
+                DiskFootprint::rows_once(&source, None, options, (&out.0, out.1), (10, 1), drawn);
+            part(&disk.unwrap(), "intermediate overview")
+        };
+        assert_eq!(filtered(&unsimplified), filtered(&options));
         let priced = |level_rows: &[usize], archive: Option<&Path>| {
             let out = dir.path().join("out.parquet");
             let disk = DiskFootprint::rows_once(
