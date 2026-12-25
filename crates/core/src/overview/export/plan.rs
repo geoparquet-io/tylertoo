@@ -301,6 +301,20 @@ impl MemberPrice {
         }
     }
 
+    /// This price for members `measured` bytes each, when that is more: it is
+    /// the finest level's mean, and the coarse levels' features are larger
+    /// when nothing is simplified. The extra is geometry, which costs as much
+    /// again while the tile encodes ([`MEMBER_MEMORY_INFLATION`]).
+    pub(super) fn at_least(self, measured: Option<u64>) -> Self {
+        let extra = measured.map_or(0, |m| m.saturating_sub(self.held));
+        Self {
+            held: self.held.saturating_add(extra),
+            encode: self
+                .encode
+                .saturating_add(extra * (MEMBER_MEMORY_INFLATION - 1)),
+        }
+    }
+
     /// Test-support: a member that costs the same whether or not it encodes.
     #[cfg(test)]
     pub(super) fn flat(held: u64) -> Self {

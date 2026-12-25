@@ -2338,16 +2338,11 @@ fn export_pmtiles_validated(
     // #647: consecutive small levels run as one concurrent group. On `auto`
     // the cap sizes from the same RAM budget as the #311 per-level guard.
     // An explicit wave sizes the cap from its width alone, as #311 does.
-    // What the budget
-    // affords is asked before the store's grant below, like every other plan
-    // decision; the cap itself waits for the coarse levels' measured members.
+    // What the budget affords is asked of it as it is before the store's
+    // grant below, like every other plan decision; the cap itself waits for
+    // the coarse levels' measured members.
     let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
-    let affordable = memory_safe_wave_members(
-        member.filter(|_| auto_wave),
-        encoding,
-        options.profile,
-        budget,
-    );
+    let ungranted = *budget;
     // The not-yet-flushed buffer of whichever member store runs: the coarse
     // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
@@ -2462,35 +2457,15 @@ fn export_pmtiles_validated(
     // The coarse levels of a file in input order share one read. Not with a
     // tile range, whose reads skip most row groups, nor with variable depth,
     // which plans its finer levels as it goes.
-    let mut coarse_grant = None;
     if let Some(member) = member.filter(|_| {
         level_read.is_some()
             && reader.shares_reads()
             && options.tile_range.is_none()
             && !options.variable_depth
     }) {
-        // `bounded` is granted nothing, so it takes the levels that fit the
-        // store's buffer: with more, a Moldova export without simplification
-        // peaked a quarter above main's.
-        let limit = match options.profile {
-            MemoryProfile::Bounded => store_ram >> 20,
-            MemoryProfile::Auto | MemoryProfile::Speed => COARSE_MEMBERS_MIB,
-        };
-        let (coarse, members_mib) = coarse_levels(&plans, member, limit);
+        let (limit, backing) = coarse_backing(options.profile, store_ram);
+        let coarse = coarse_levels(&plans, member, limit);
         if coarse > 0 {
-            let grant = budget.fit(
-                options.profile,
-                MemoryPhase::ExportCollect,
-                Price::model(1 << 20),
-                members_mib,
-                0,
-            );
-            let backing = StoreBacking {
-                backing: SinkBacking::Spill,
-                ram_budget: store_ram,
-                resident: usize::try_from(grant.bytes()).unwrap_or(usize::MAX),
-            };
-            coarse_grant = Some(grant);
             store = Some(fill_coarse_levels(
                 &levels[..coarse],
                 &plans[..coarse],
@@ -2502,10 +2477,18 @@ fn export_pmtiles_validated(
     }
     // `concurrent_levels: false` (cap 0) is the serial test oracle.
     let group_cap = if knobs.concurrent_levels {
+        let member = member.filter(|_| auto_wave);
+        let measured = store.as_ref().and_then(MemberStore::mean_member_bytes);
+        let affordable = memory_safe_wave_members(
+            member.map(|m| m.at_least(measured)),
+            encoding,
+            options.profile,
+            &ungranted,
+        );
         level_group_member_cap(
             ceiling_wave,
             partition_target,
-            held_member_bytes(store.as_ref(), member).filter(|_| auto_wave),
+            member.and_then(|_| held_member_bytes(store.as_ref(), member)),
             affordable,
             options.profile,
         )
@@ -2570,9 +2553,6 @@ fn export_pmtiles_validated(
 
     budget.release(store_grant);
     budget.release(gzip_grant);
-    if let Some(grant) = coarse_grant {
-        budget.release(grant);
-    }
     progress.profile.walls.levels = t_levels.elapsed().as_secs_f64();
     progress.enter_phase("finalize");
 
