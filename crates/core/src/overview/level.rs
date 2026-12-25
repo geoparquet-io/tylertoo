@@ -5,7 +5,7 @@
 //! mapping (§5.2).
 //!
 //! [`Generalization`] records how a file's levels were made. The footer
-//! object it is part of is [`super::levels`]'s.
+//! object it is part of is `super::levels`'s.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +29,7 @@ pub const GSD_TILE_BASE: f64 = 1024.0;
 /// The coordinates a file's geometry is stored in (spec Q3 / §7.1).
 ///
 /// Convert computes in Web Mercator meters whatever the input stores (#870): each
-/// geometry goes through [`Crs::geometry_to_mercator`] as it is decoded.
+/// geometry goes through `Crs::geometry_to_mercator` as it is decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Crs {
