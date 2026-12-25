@@ -858,8 +858,6 @@ mod tests {
         assert_eq!(Grid::from_exponent(49), None);
     }
 
-    /// Index 0 is the north-west corner; the far edge is in the last cell,
-    /// and what lies past it keeps its own.
     /// The same bits on every platform (#870): std's `asinh` calls the C
     /// library, whose last bit differs between glibc 2.39 and 2.43.
     #[test]
@@ -883,6 +881,8 @@ mod tests {
         }
     }
 
+    /// Index 0 is the north-west corner; the far edge is in the last cell,
+    /// and what lies past it keeps its own.
     #[test]
     fn cells_count_from_the_north_west_corner() {
         let grid = Grid::for_tiles(14, 4096);
