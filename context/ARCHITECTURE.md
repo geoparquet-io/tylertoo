@@ -669,7 +669,7 @@ of the file. The profile decides what backs the store (`coarse_backing`):
 | Profile | Members | Held in |
 | --- | --- | --- |
 | `speed` | up to 512 MiB | RAM |
-| `auto` | up to 512 MiB; under a memory limit, every level but the finest | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
+| `auto` | up to 512 MiB; under a memory limit that leaves a level's own read one reader, every level but the finest | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
 | `bounded` | up to the store grant | the store grant, up to 32 MiB of it kept resident; the rest spills |
 
 With a tile range (`--tile-range`, data shards), the read skips the row groups

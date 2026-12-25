@@ -404,14 +404,14 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     assert_eq!(coarse(&[]), 0);
 }
 
-/// Under a memory limit `auto` shares every level but the finest, however
-/// heavy. `bounded` keeps to its grant.
+/// Where a level would read alone, `auto` shares every level but the finest,
+/// however heavy. `bounded` keeps to its grant.
 #[test]
-fn a_memory_limit_shares_all_but_the_finest_level() {
+fn levels_with_one_reader_share_all_but_the_finest() {
     let member = MemberPrice::flat(1 << 20);
     let plans: Vec<_> = [1, 2, 9_000_000, 4].map(plan_of_members).into();
-    let coarse = |profile, limited| {
-        let (limit, _) = coarse_backing(profile, 64 << 20, limited);
+    let coarse = |profile, one_reader| {
+        let (limit, _) = coarse_backing(profile, 64 << 20, one_reader);
         coarse_levels(&plans, member, limit)
     };
     assert_eq!(coarse(MemoryProfile::Auto, true), 3);

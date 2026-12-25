@@ -3754,6 +3754,12 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
             super::super::read::last_read_workers()
         });
         assert_eq!(readers > 1, several, "{profile:?}: {readers} reader(s)");
+        assert_eq!(reads_with_one(band, 0).unwrap(), !several, "{profile:?}");
+        let tight = BandRead {
+            budget: MemoryBudget::with_available(Some(1 << 20)),
+            ..band
+        };
+        assert!(reads_with_one(tight, 0).unwrap(), "{profile:?}");
     }
 }
 
