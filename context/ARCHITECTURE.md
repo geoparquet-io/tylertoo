@@ -669,7 +669,7 @@ of the file. The profile decides what backs the store (`coarse_backing`):
 | --- | --- | --- |
 | `speed` | up to 512 MiB | RAM |
 | `auto` | up to 512 MiB | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
-| `bounded` | up to the store grant | disk, through the grant as fill buffer |
+| `bounded` | up to the store grant | the store grant, up to 32 MiB of it kept resident; the rest spills |
 
 With a tile range (`--tile-range`, data shards), the read skips the row groups
 outside the range, and only levels with tiles in the range count toward the
@@ -768,7 +768,7 @@ of one full wave (`ceiling × partition_target` members) and 40 MiB of packed
 members per wave slot (`GROUP_SLOT_BYTES`), narrowed to what the memory grant
 affords. Waves of several levels overlap freely up to it, so later waves encode
 while the last giant tiles before them finish. The bytes of a member are what
-the shared read of the coarse levels measured, or half the footers' estimate.
+the shared read of the coarse levels measured, or the price's estimate.
 The figure is a balance (b240be6f). With less room, NZ parcels' waves wait for
 the slowest tile of the wave before. With more, Moldova parcels at
 `--simplify-factor 0`, whose members are over twice as heavy, peak higher than

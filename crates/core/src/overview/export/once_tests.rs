@@ -371,6 +371,7 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     let member = MemberPrice {
         held: 1 << 20,
         encode: 0,
+        measured: 0,
     };
     let plans = |members: &[usize]| -> Vec<LevelPlan> {
         let level = |&members: &usize| LevelPlan {
