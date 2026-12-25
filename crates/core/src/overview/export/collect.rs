@@ -158,12 +158,16 @@ pub(super) fn coarse_levels(
 ) -> (usize, usize) {
     let members = |plan: &LevelPlan| plan.partitions.iter().map(|p| p.members).sum::<usize>();
     let (mut coarse, mut held) = (0, 0);
-    for plan in &plans[..plans.len().saturating_sub(1)] {
+    for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
         let with = held + member.held.saturating_mul(members(plan) as u64);
         if with > (limit as u64) << 20 {
             break;
         }
-        (coarse, held) = (coarse + 1, with);
+        // A level with no members is read only on the way to a finer one: a
+        // coarse shard plans none past its split.
+        if with > held {
+            (coarse, held) = (level + 1, with);
+        }
     }
     if coarse < 2 || held == 0 {
         return (0, 0);

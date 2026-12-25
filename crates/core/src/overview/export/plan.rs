@@ -437,10 +437,32 @@ pub(super) fn memory_safe_wave_members(
 
 /// Packed member bytes a level group holds in flight per wave slot under
 /// `auto` and `speed`, so they follow the cores as the wave width does
-/// ([`level_group_member_cap`]). 0, 64, 128 and 256 MiB took NZ parcels
-/// 47.8, 41.8, 42.2 and 41.3 s and Mato Grosso fields 34.3, 31.8, 32.3 and
-/// 31.8 s on 16 cores (0: one full wave, as before).
-pub(super) const GROUP_SLOT_BYTES: u64 = 64 << 20;
+/// ([`level_group_member_cap`]). Medians of 3 to 5 runs on 16 cores, for NZ
+/// parcels (307 B a member) and for Moldova parcels without simplification
+/// (800 B, main's peak 2.6 GB):
+///
+/// | MiB a slot | NZ | Moldova |
+/// |---|---|---|
+/// | one full wave | 50.7 s, 2.8 GB | 15.1 s, 2.7 GB |
+/// | 24 | 42.5 s, 2.9 GB | 17.4 s, 2.6 GB |
+/// | 32 | 39.3 s, 3.3 GB | 15.0 s, 2.7 GB |
+/// | 40 | 39.8 s, 3.5 GB | 12.9 s, 2.6 GB |
+/// | 48 | 39.2 s, 3.4 GB | 12.7 s, 3.4 GB |
+pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
+
+/// The packed bytes a member of the level groups holds: what the coarse
+/// levels' shared read measured, or else half the footers' estimate, which
+/// was 2 to 2.4 times what that read measured on parcels. On Overture
+/// segments, with 20 properties, it is 1.3 times a member, so half of it lets
+/// in half as much again as a slot is priced at.
+pub(super) fn held_member_bytes(
+    store: Option<&MemberStore>,
+    member: Option<MemberPrice>,
+) -> Option<u64> {
+    store
+        .and_then(MemberStore::mean_member_bytes)
+        .or(member.map(|m| m.held / 2))
+}
 
 /// The most members one concurrent level group (#647) may hold at once.
 ///
@@ -449,11 +471,9 @@ pub(super) const GROUP_SLOT_BYTES: u64 = 64 << 20;
 /// members. That is `bounded`'s cap. A partition holds at least its target,
 /// so a full wave alone passes it, and the wave behind would wait until the
 /// slowest tile of the one before encodes. `auto` and `speed` therefore hold
-/// [`GROUP_SLOT_BYTES`] of packed members a slot when that is more.
-///
-/// When the member size is known, the cap also narrows to the members
-/// [`MemoryPhase::ExportCollect`] can afford under `profile`, the same estimate
-/// [`memory_safe_wave_members`] uses; under `speed` it does not narrow.
+/// [`GROUP_SLOT_BYTES`] of packed members a slot, at `held` bytes each
+/// ([`held_member_bytes`]), when that is more. `affordable` narrows either
+/// ([`memory_safe_wave_members`]).
 ///
 /// The cap counts members only. A group can also hold the encoded tiles of
 /// a level that finished before a coarser one, until [`GroupCommit`] writes
@@ -464,22 +484,20 @@ pub(super) const GROUP_SLOT_BYTES: u64 = 64 << 20;
 pub(super) fn level_group_member_cap(
     ceiling_wave: usize,
     partition_target: usize,
-    member: Option<MemberPrice>,
-    encoding: usize,
+    held: Option<u64>,
+    affordable: usize,
     profile: MemoryProfile,
-    budget: Option<&MemoryBudget>,
 ) -> usize {
-    let wave_cap = ceiling_wave.saturating_mul(partition_target);
-    let (Some(member), Some(budget)) = (member, budget) else {
-        return wave_cap;
+    let packed = match held {
+        Some(held) if profile != MemoryProfile::Bounded => {
+            (ceiling_wave as u64).saturating_mul(GROUP_SLOT_BYTES) / held.max(1)
+        }
+        _ => 0,
     };
-    let packed = match profile {
-        MemoryProfile::Bounded => 0,
-        _ => (ceiling_wave as u64).saturating_mul(GROUP_SLOT_BYTES) / member.held.max(1),
-    };
-    wave_cap
+    ceiling_wave
+        .saturating_mul(partition_target)
         .max(usize::try_from(packed).unwrap_or(usize::MAX))
-        .min(member.affordable(encoding, profile, budget))
+        .min(affordable)
 }
 
 /// The error for a level whose densest tile cannot fit in `limit` even when

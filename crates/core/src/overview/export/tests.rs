@@ -2018,50 +2018,36 @@ fn early_fill_grant_covers_an_oversized_preceding_wave() {
 /// uses when the member size and RAM are both known.
 #[test]
 fn level_group_member_cap_respects_the_wave_ram_budget() {
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * MIB;
-    let price = |bytes| Some(MemberPrice::flat(bytes));
-    // Unknown member size or RAM: the wave-shaped cap alone.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            None,
-            0,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
-        6 * 32_768
-    );
-    assert_eq!(
-        level_group_member_cap(6, 32_768, price(600), 0, MemoryProfile::Auto, None),
-        6 * 32_768
-    );
-    // Roomy RAM: a fixed number of packed bytes a slot, so cheap members
-    // leave room for the waves behind the one that encodes. Members too
-    // heavy for that keep the wave-shaped cap, and `bounded` always does.
-    let roomy = MemoryBudget::with_available(Some(256 * GIB));
+    const GIB: u64 = 1024 * 1024 * 1024;
     let cap =
-        |bytes, profile| level_group_member_cap(16, 32_768, price(bytes), 0, profile, Some(&roomy));
+        |held, affordable, profile| level_group_member_cap(16, 32_768, held, affordable, profile);
+    let wave = 16 * 32_768;
     for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+        // Unknown member size: the wave-shaped cap alone.
+        assert_eq!(cap(None, usize::MAX, profile), wave, "{profile:?}");
+        // A fixed number of packed bytes a slot, so cheap members leave room
+        // for the waves behind the one that encodes. Members too heavy for
+        // that keep the wave-shaped cap, and `bounded` always does.
         assert_eq!(
-            cap(1024, profile) as u64,
-            16 * GROUP_SLOT_BYTES / 1024,
+            cap(Some(300), usize::MAX, profile) as u64,
+            16 * GROUP_SLOT_BYTES / 300,
             "{profile:?}"
         );
-        assert_eq!(cap(16 * 1024, profile), 16 * 32_768, "{profile:?}");
+        assert_eq!(cap(Some(2_000), usize::MAX, profile), wave, "{profile:?}");
+        // An unmeasured member keeps room past one wave too: NZ parcels'
+        // estimate.
+        let estimate = held_member_bytes(None, Some(MemberPrice::flat(1_022)));
+        assert!(cap(estimate, usize::MAX, profile) > 2 * wave, "{profile:?}");
     }
-    assert_eq!(cap(1024, MemoryProfile::Bounded), 16 * 32_768);
-    // Tight RAM narrows it: 1 GiB × 0.5 / 2000 B resident = 268_435.
+    assert_eq!(cap(Some(300), usize::MAX, MemoryProfile::Bounded), wave);
+    // Tight RAM narrows it: 1 GiB x 0.5 / 2000 B resident = 268_435.
+    let tight = MemoryBudget::with_available(Some(GIB));
+    let affordable = |bytes| {
+        let price = Some(MemberPrice::flat(bytes));
+        memory_safe_wave_members(price, 0, MemoryProfile::Auto, &tight)
+    };
     assert_eq!(
-        level_group_member_cap(
-            16,
-            32_768,
-            price(2000),
-            0,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
+        cap(Some(2000), affordable(2000), MemoryProfile::Auto),
         (GIB / 2 / 2000) as usize
     );
 }
@@ -3847,7 +3833,7 @@ fn spans_that_do_not_meet_are_sampled_apart() {
         [vec![1, 2, 3], vec![4], vec![0]]
     );
     // One group is decoded whole however few of its rows are wanted.
-    assert_eq!(sets(&[group(0)]), [vec![0, 1, 2, 3, 4]]);
+    assert_eq!(sets(&[group(0)]), [vec![1, 2, 3, 4, 0]]);
 }
 
 /// Tiles whose spans share row groups are sampled from one read of each, and
@@ -3911,6 +3897,127 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
                 rows(tile).take(sample).collect::<Vec<_>>(),
                 "{sample}"
             );
+        }
+    }
+}
+
+/// Rows in no order at all put every tile's span over the whole input. A row
+/// is then tested against the tiles it reaches, not against every open one.
+#[test]
+fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
+    let opts = ExportOptions::default();
+    let (rows, zoom) = (4_000u64, 5);
+    // The golden ratio's steps: points spread over the world in no order.
+    let at = |i: u64, step: f64| (i as f64 * step).fract() * 2.0 - 1.0;
+    let boxes: Vec<_> = (0..rows)
+        .map(|i| {
+            let (x, y) = (at(i, 0.754_877_666) * 170.0, at(i, 0.569_840_291) * 80.0);
+            boxed(x, y, x, y)
+        })
+        .collect();
+    let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (id, b) in (0..).zip(&boxes) {
+        for_each_member_key(b, zoom, &opts, |key| {
+            members.entry(key).or_default().push(id)
+        });
+    }
+    let tiles: Vec<_> = members
+        .keys()
+        .map(|&key| valve_predict::SampleAt {
+            level: 0,
+            key,
+            row: 0,
+            last: rows - 1,
+        })
+        .collect();
+    assert!(tiles.len() > 500, "{}", tiles.len());
+    let serve: Vec<_> = (0..tiles.len()).map(|i| (i, usize::MAX)).collect();
+    let mut taken = MemberRows::new(&tiles, &serve, (&opts, zoom));
+    let ids: Vec<u64> = (0..rows).collect();
+    let before = SAMPLE_TILE_TESTS.with(std::cell::Cell::get);
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get);
+    for (ids, boxes) in ids.chunks(100).zip(boxes.chunks(100)) {
+        taken.take(ids, |k| Ok(Some(boxes[k]))).unwrap();
+    }
+    // Once each, not once a batch.
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get) - opened;
+    assert_eq!(opened, tiles.len());
+    let tests = SAMPLE_TILE_TESTS.with(std::cell::Cell::get) - before;
+    assert_eq!(taken.found, members.into_values().collect::<Vec<_>>());
+    // A buffered point reaches four tiles at most.
+    assert!(tests <= 4 * rows as usize, "{tests} tests of {rows} rows");
+}
+
+proptest::proptest! {
+    /// Each tile takes the first of its members in its span, whatever the
+    /// rows' sizes and order, the tiles sharing them and the batches they come
+    /// in, and the read goes on exactly while one of them wants more.
+    #[test]
+    fn a_tile_takes_its_first_members_in_its_span(
+        zoom in 0u8..7,
+        rows in proptest::collection::vec(
+            (1u64..4, proptest::option::weighted(0.95, (
+                -190.0f64..190.0, -88.0f64..88.0, 0.0f64..1.0, 0.0f64..1.0,
+            ))),
+            1..120,
+        ),
+        extra in proptest::collection::vec(proptest::prelude::any::<u32>(), 0..8),
+        picks in proptest::collection::vec(
+            (0.0f64..1.0, 0.0f64..1.0, 1usize..12, 0.0f64..1.0), 1..60,
+        ),
+        batch in 1usize..50,
+    ) {
+        let opts = ExportOptions::default();
+        let mut id = 0;
+        let (ids, boxes): (Vec<u64>, Vec<Option<TileBounds>>) = rows
+            .iter()
+            .map(|&(gap, b)| {
+                id += gap;
+                // Mostly small, some as wide as the world.
+                let size = |s: f64| 360.0 * s.powi(12);
+                (id, b.map(|(x, y, w, h)| {
+                    boxed(x, y, x + size(w), (y + size(h)).min(89.0))
+                }))
+            })
+            .unzip();
+        // Tiles that the rows reach, and some they may not.
+        let mut keys = std::collections::BTreeSet::new();
+        for b in boxes.iter().flatten() {
+            for_each_member_key(b, zoom, &opts, |key| {
+                if keys.len() < 200 {
+                    keys.insert(key);
+                }
+            });
+        }
+        keys.extend(extra.iter().map(|x| {
+            let side = 1 << zoom;
+            tile_key(x % side, (x >> 8) % side, zoom)
+        }));
+        let mut picks: Vec<_> = picks.iter().zip(&keys).map(|(&(a, b, limit, _), &key)| {
+            let at = |f: f64| (f * (id + 2) as f64) as u64;
+            (at(a.min(b)), at(a.max(b)), limit, key)
+        }).collect();
+        picks.sort_unstable();
+        let tiles: Vec<_> = picks.iter().map(|&(row, last, _, key)| {
+            valve_predict::SampleAt { level: 0, key, row, last }
+        }).collect();
+        let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
+        let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
+        for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
+            rows.take(ids, |k| Ok(boxes[k])).unwrap();
+            let wants = tiles.iter().zip(&serve).zip(&rows.found).any(|((t, &(_, limit)), found)| {
+                found.len() < limit && *ids.last().unwrap() < t.last
+            });
+            proptest::prop_assert_eq!(rows.wants_more(), wants);
+        }
+        for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(rows.found) {
+            let own: Vec<u64> = (ids.iter().zip(&boxes))
+                .filter(|&(id, _)| (t.row..=t.last).contains(id))
+                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
+                .map(|(&id, _)| id)
+                .take(limit)
+                .collect();
+            proptest::prop_assert_eq!(found, own, "{:?}", t);
         }
     }
 }
@@ -9750,6 +9857,16 @@ fn member_store_buffer_is_priced_from_measured_members() {
     }
     assert!(store.buffer < MEMBER_STORE_RAM_BUDGET);
     assert!(store.spilled_bytes() > 0, "a full buffer must spill");
+    // The level groups hold members at that measured size too, and at the
+    // footers' estimate before anything is measured.
+    let priced = Some(MemberPrice::flat(9_999));
+    assert_eq!(
+        held_member_bytes(Some(&store), priced),
+        Some(per_member as u64)
+    );
+    let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None).unwrap();
+    assert_eq!(held_member_bytes(Some(&empty), priced), Some(4_999));
+    assert_eq!(held_member_bytes(None, None), None);
     store.finish_fill().unwrap();
     let mut seen = 0;
     for wave in 0..3 {

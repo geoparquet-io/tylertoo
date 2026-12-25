@@ -1028,6 +1028,13 @@ impl MemberStore {
         Ok(())
     }
 
+    /// The mean packed bytes of the members pushed so far.
+    pub(super) fn mean_member_bytes(&self) -> Option<u64> {
+        self.pushed_bytes
+            .checked_div(self.pushed_members)
+            .map(|b| b as u64)
+    }
+
     /// Finish the fill phase. Under spill backing the buckets above the
     /// store's resident grant are flushed, the largest first, and with no
     /// grant every bucket is (the store was chosen *because* the buffered
