@@ -58,8 +58,8 @@
 use std::sync::Arc;
 
 use geo::{
-    Area, BoundingRect, Centroid, Distance, Geometry, LineString, MultiLineString, MultiPolygon,
-    Point, Polygon, Rect,
+    Area, BoundingRect, Centroid, Geometry, LineString, MultiLineString, MultiPolygon, Point,
+    Polygon, Rect,
 };
 
 use super::junction::JunctionNodes;
@@ -1097,9 +1097,8 @@ thread_local! {
 ///
 /// - the farthest-vertex scan runs over the same half-open interior range and
 ///   keeps the LAST maximum (`>=`), seeded at distance `0.0`;
-/// - distances come from **`geo`'s own** point-to-segment
-///   `Euclidean.distance`, so no comparison can land differently through a
-///   re-derived formula;
+/// - distances are `geo`'s point-to-segment `Euclidean.distance`, bit for bit
+///   ([`segment_distance`]), so no comparison can land differently;
 /// - the `> epsilon` split test is strict, as there;
 /// - `initial_min` reproduces geo's `INITIAL_MIN` floor, including that it is
 ///   threaded through a single running length in depth-first, left-to-right
@@ -1149,13 +1148,13 @@ fn rdp_coords(
             let (visits, pushes) = work.get();
             work.set((visits + (b - a - 1) as u64, pushes));
         });
-        let chord = geo::Line::new(coords[a], coords[b]);
+        let distance = segment_distance(coords[a], coords[b]);
         // Seeded exactly as geo's fold: index `a` ("local 0"), distance 0.
         let mut farthest = a;
         let mut farthest_dist = 0.0_f64;
         // `take(b).skip(a + 1)`: geo's own interior range, ascending.
         for (i, c) in coords.iter().enumerate().take(b).skip(a + 1) {
-            let d = geo::Euclidean.distance(*c, &chord);
+            let d = distance(*c);
             if d >= farthest_dist {
                 farthest = i;
                 farthest_dist = d;
@@ -1199,6 +1198,32 @@ fn rdp_coords(
             .map(|(c, _)| *c),
     );
     out
+}
+
+/// `geo`'s `Euclidean.distance` from a point to the segment `start`-`end`, the
+/// same operations in the same order, so the same bits. PERF: the segment's
+/// length, a `hypot`, is taken once and not for every point.
+fn segment_distance(
+    start: geo::Coord<f64>,
+    end: geo::Coord<f64>,
+) -> impl Fn(geo::Coord<f64>) -> f64 {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    let (d_squared, length) = (dx * dx + dy * dy, dx.hypot(dy));
+    let to = |p: geo::Coord<f64>, q: geo::Coord<f64>| (q.x - p.x).hypot(q.y - p.y);
+    move |p| {
+        if start == end {
+            return to(p, start);
+        }
+        let r = ((p.x - start.x) * dx + (p.y - start.y) * dy) / d_squared;
+        if r <= 0.0 {
+            return to(p, start);
+        }
+        if r >= 1.0 {
+            return to(p, end);
+        }
+        let s = ((start.y - p.y) * dx - (start.x - p.x) * dy) / d_squared;
+        s.abs() * length
+    }
 }
 
 /// [`rdp_coords`] over a LineString — the drop-in for `geo`'s
@@ -1442,6 +1467,15 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
     holes_valid(p)
 }
 
+/// How the edges of two rings with area meet, for [`holes_valid`].
+#[derive(Clone, Copy, PartialEq)]
+enum Meet {
+    Apart,
+    Touch,
+    /// Two edges cross inside both, and neither ring has a spike.
+    Cross,
+}
+
 /// geo 0.33's hole checks for a polygon whose rings passed: each hole lies
 /// inside the exterior touching it at points only, and no two holes overlap
 /// in an area or touch along a line.
@@ -1450,8 +1484,10 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
 /// edges meets, by the exact predicate), the `relate` matrix is decided by
 /// whether one ring's vertex lies inside the other: a hole inside the
 /// exterior is contained with no shared boundary, and two holes neither of
-/// which holds the other's vertex are disjoint. Every other case runs geo's
-/// `relate` exactly as geo does.
+/// which holds the other's vertex are disjoint. When two edges cross inside
+/// both, and neither ring has a spike, each ring has area on both sides of the
+/// other: the polygon is invalid. Every other case runs geo's `relate` exactly
+/// as geo does.
 fn holes_valid(p: &Polygon<f64>) -> bool {
     use geo::coordinate_position::{coord_pos_relative_to_ring, CoordPos};
     use geo::dimensions::Dimensions;
@@ -1460,17 +1496,39 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
     if p.interiors().iter().all(|r| r.0.is_empty()) {
         return true;
     }
-    // Whether some edge of `a` meets some edge of `b` (whose box is `b_box`):
-    // the edges of `a` that reach `b_box`, then all of `b`'s, paired across
-    // the two rings by the crate's one box-pair sweep.
-    let touch = |a: &LineString<f64>, b: &LineString<f64>, b_box: Rect<f64>| {
+    // A ring that turns back on itself nowhere: such a spike passes geo's ring
+    // checks, and may cross another ring with no area in common.
+    let no_spike = |r: &LineString<f64>| {
+        let n = r.0.len() - 1;
+        (0..n).all(|i| {
+            let (a, b, c) = (r.0[i], r.0[i + 1], r.0[(i + 2) % n.max(1)]);
+            a != b
+                && (RobustKernel::orient2d(a, b, c) != Orientation::Collinear
+                    || (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) > 0.0)
+        })
+    };
+    let crosses = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
+        let sides = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
+            let side = |q| RobustKernel::orient2d(l.start, l.end, q);
+            matches!(
+                (side(m.start), side(m.end)),
+                (Orientation::Clockwise, Orientation::CounterClockwise)
+                    | (Orientation::CounterClockwise, Orientation::Clockwise)
+            )
+        };
+        sides(l, m) && sides(m, l)
+    };
+    // How the edges of `a` and `b` (whose box is `b_box`) meet: the edges of
+    // `a` that reach `b_box`, then all of `b`'s, paired across the two rings
+    // by the crate's one box-pair sweep.
+    let meet = |a: &LineString<f64>, b: &LineString<f64>, b_box: Rect<f64>| {
         let mut lines: Vec<geo::Line<f64>> = a
             .lines()
             .filter(|l| l.bounding_rect().intersects(&b_box))
             .collect();
         let from_a = lines.len();
         if from_a == 0 {
-            return false;
+            return Meet::Apart;
         }
         lines.extend(b.lines());
         let boxes: Vec<_> = lines
@@ -1480,13 +1538,23 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
                 (r.min().x, r.min().y, r.max().x, r.max().y)
             })
             .collect();
-        crate::box_pairs::any_box_pair(&boxes, |i, j| {
+        let mut touch = false;
+        let cross = crate::box_pairs::any_box_pair(&boxes, |i, j| {
             (i < from_a) != (j < from_a) && {
                 let (l, m) = if i < from_a { (i, j) } else { (j, i) };
                 count_validity_work(false);
-                lines[l].intersects(&lines[m])
+                let met = lines[l].intersects(&lines[m]);
+                touch |= met;
+                met && crosses(&lines[l], &lines[m])
             }
-        })
+        });
+        if cross && no_spike(a) && no_spike(b) {
+            Meet::Cross
+        } else if touch {
+            Meet::Touch
+        } else {
+            Meet::Apart
+        }
     };
     // Some vertex off the line through the first two: the ring has area.
     let has_area = |r: &LineString<f64>| {
@@ -1504,7 +1572,15 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
             continue;
         };
         let hole_area = has_area(hole);
-        if exterior_area && hole_area && !touch(p.exterior(), hole, hole_box) {
+        let met = if exterior_area && hole_area {
+            meet(p.exterior(), hole, hole_box)
+        } else {
+            Meet::Touch
+        };
+        if met == Meet::Cross {
+            return false;
+        }
+        if met == Meet::Apart {
             if coord_pos_relative_to_ring(hole.0[0], p.exterior()) != CoordPos::Inside {
                 return false;
             }
@@ -1526,12 +1602,20 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
             let Some(other_box) = *other_box else {
                 continue;
             };
-            if !hole_box.intersects(&other_box)
-                || (hole_area
-                    && has_area(other)
-                    && !touch(hole, other, other_box)
-                    && coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
-                    && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside)
+            if !hole_box.intersects(&other_box) {
+                continue;
+            }
+            let met = if hole_area && has_area(other) {
+                meet(hole, other, other_box)
+            } else {
+                Meet::Touch
+            };
+            if met == Meet::Cross {
+                return false;
+            }
+            if met == Meet::Apart
+                && coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
+                && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside
             {
                 continue;
             }
@@ -4481,6 +4565,78 @@ mod validity_tests {
         assert_eq!(valid, touching.is_valid());
         assert!(!valid);
         assert_eq!(relates, 1);
+    }
+
+    #[test]
+    fn segment_distance_is_geos_bit_for_bit() {
+        use geo::Distance;
+        let mut r = Lcg(41);
+        for i in 0..200_000 {
+            // Small integers, so points on, before and past the segment and
+            // segments of no length are common; then uneven ones.
+            let k = if i % 2 == 0 { 1.0 } else { 1.0 / 7.3 };
+            let mut c = || geo::Coord {
+                x: (r.next(9) - 4.0) * k,
+                y: (r.next(9) - 4.0) * k,
+            };
+            let (p, a, b) = (c(), c(), c());
+            let want: f64 = geo::Euclidean.distance(p, &geo::Line::new(a, b));
+            assert_eq!(segment_distance(a, b)(p).to_bits(), want.to_bits());
+        }
+    }
+
+    /// Holes that cross each other or the exterior are invalid without a
+    /// `relate`, but a spike may cross a ring and take no area from it.
+    #[test]
+    fn crossing_holes_need_no_relate_unless_a_ring_has_a_spike() {
+        let ring = |c: &[(f64, f64)]| LineString::from(c.to_vec());
+        let outer = || square(0.0, 0.0, 100.0);
+        for holes in [
+            vec![square(-5.0, 20.0, 10.0)],
+            vec![square(20.0, 20.0, 10.0), square(25.0, 25.0, 10.0)],
+        ] {
+            let p = Polygon::new(outer(), holes);
+            let (valid, (_, relates)) = validate_counted(&p);
+            assert_eq!((valid, relates), (false, 0));
+            assert!(!p.is_valid());
+        }
+        let spiked = ring(&[
+            (20.0, 20.0),
+            (30.0, 20.0),
+            (30.0, 25.0),
+            (45.0, 25.0),
+            (30.0, 25.0),
+            (30.0, 30.0),
+            (20.0, 30.0),
+            (20.0, 20.0),
+        ]);
+        let p = Polygon::new(
+            outer(),
+            vec![spiked, square(40.0, 20.0, 3.0), square(35.0, 20.0, 9.0)],
+        );
+        assert_eq!(polygon_is_valid(&p), p.is_valid());
+
+        let mut r = Lcg(977);
+        let mut valid = 0;
+        for _ in 0..30_000 {
+            let mut corner = || (r.next(24) - 1.0, r.next(24) - 1.0);
+            let holes = (0..2)
+                .map(|_| {
+                    let (a, b, c, tip) = (corner(), corner(), corner(), corner());
+                    // Half of the rings turn back at `tip`.
+                    if (tip.0 + tip.1) % 2.0 == 0.0 {
+                        ring(&[a, b, c, a])
+                    } else {
+                        ring(&[a, b, tip, b, c, a])
+                    }
+                })
+                .collect();
+            let p = Polygon::new(square(0.0, 0.0, 20.0), holes);
+            let want = p.is_valid();
+            valid += usize::from(want);
+            assert_eq!(polygon_is_valid(&p), want, "{p:?}");
+        }
+        assert!(valid > 100, "{valid}");
     }
 
     #[test]

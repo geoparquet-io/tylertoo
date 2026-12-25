@@ -979,7 +979,7 @@ fn predict_floors(
     // Every tile that can be over is priced by a small sample of its own
     // members; those it puts near a cap, by a larger one. Tiles are sampled
     // a chunk at a time, in `(level, key)` order, each chunk's members freed
-    // once encoded: as many tiles as the export's share of the budget holds.
+    // once encoded: as many tiles as [`tiles_a_chunk`] allows.
     let sample =
         |tiles: &[valve_predict::SampleAt],
          members: usize,
@@ -987,7 +987,8 @@ fn predict_floors(
             let price = Price::model(member.saturating_mul(members as u64));
             let chunk = tiles_a_chunk(options.profile, budget, price);
             // #919: a row sampled by tiles in several chunks is clipped once
-            // a chunk, so a tight budget can still make this slow; say so.
+            // a chunk, so a tight budget, or `bounded`'s cap on a chunk, can
+            // still make this slow; say so.
             log::info!(
                 "[export] valve predictor: pricing {} tiles by samples of {members} members, in {} chunks (--valve-scope tile skips this)",
                 tiles.len(),
