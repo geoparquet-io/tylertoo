@@ -11823,6 +11823,27 @@ fn coverage_fill_is_lifted_to_every_coarser_level() {
     }
 }
 
+/// #870: without simplification the coarse levels' members are larger than
+/// the finest level's mean, which prices them. A measured member raises the
+/// price, waiting and encoding, and never lowers it.
+#[test]
+fn a_measured_member_raises_its_price_and_never_lowers_it() {
+    let price = MemberPrice {
+        held: 615,
+        encode: 1_295,
+    };
+    let dearer = MemberPrice {
+        held: 800,
+        encode: 1_480,
+    };
+    assert_eq!(price.at_least(Some(800)), dearer);
+    assert_eq!(price.at_least(Some(255)), price);
+    assert_eq!(price.at_least(None), price);
+    let budget = MemoryBudget::with_available(Some(1 << 30));
+    let cap = |p| memory_safe_wave_members(Some(p), 0, MemoryProfile::Auto, &budget);
+    assert!(cap(dearer) < cap(price));
+}
+
 /// A level store backing the caller forced is used as is, and the
 /// budget grants it nothing.
 #[test]

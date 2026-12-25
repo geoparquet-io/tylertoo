@@ -343,8 +343,7 @@ fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
     assert_eq!(held((1001, 1002)), [0; 0]);
 }
 
-/// The coarse levels read at once are those that fit, and are granted what
-/// they are priced at, not the most they may take.
+/// The coarse levels read at once are those that fit.
 #[test]
 fn coarse_levels_stop_at_the_limit_and_the_finest() {
     let member = MemberPrice {
@@ -366,12 +365,27 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
         members.iter().map(level).collect()
     };
     let coarse = |members: &[usize]| coarse_levels(&plans(members), member, 100);
-    assert_eq!(coarse(&[1, 2, 3, 4]), (3, 6));
-    assert_eq!(coarse(&[1, 2, 100, 4]), (2, 3));
-    assert_eq!(coarse(&[1, 100, 3]), (0, 0), "one level saves nothing");
-    assert_eq!(coarse(&[0, 0, 5]), (0, 0));
+    assert_eq!(coarse(&[1, 2, 3, 4]), 3);
+    assert_eq!(coarse(&[1, 2, 100, 4]), 2);
+    assert_eq!(coarse(&[1, 100, 3]), 0, "one level saves nothing");
+    assert_eq!(coarse(&[0, 0, 5]), 0);
     // A coarse shard plans no tile below its split: those levels are not read.
-    assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), (3, 6));
-    assert_eq!(coarse(&[1, 0, 2, 0, 0]), (3, 3));
-    assert_eq!(coarse(&[]), (0, 0));
+    assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), 3);
+    assert_eq!(coarse(&[1, 0, 2, 0, 0]), 3);
+    assert_eq!(coarse(&[]), 0);
+}
+
+/// The coarse levels' store fits the store grant, which is all that is charged
+/// for it, but under `speed`, which spills nothing.
+#[test]
+fn the_coarse_store_holds_no_more_than_its_grant() {
+    for profile in [MemoryProfile::Bounded, MemoryProfile::Auto] {
+        for store_ram in [0, 1, MEMBER_STORE_RAM_BUDGET] {
+            let (_, backing) = coarse_backing(profile, store_ram);
+            assert!(matches!(backing.backing, SinkBacking::Spill));
+            assert_eq!(backing.ram_budget + backing.resident, store_ram);
+        }
+    }
+    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1);
+    assert!(matches!(speed.backing, SinkBacking::Ram));
 }
