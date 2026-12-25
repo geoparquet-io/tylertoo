@@ -3037,6 +3037,42 @@ mod tests {
         }
     }
 
+    /// A name only the temporary overview has is not worth a warning; one the
+    /// tiles or a kept overview shows is.
+    #[test]
+    fn a_rename_is_reported_only_where_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let geoms = [Some(Geometry::Point(Point::new(0.5, 0.5)))];
+        let warned = |columns: &[&str], keep: bool| {
+            let input = dir.path().join("in.parquet");
+            let extra = columns.iter().map(|&column| {
+                let field = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
+                let values = arrow_array::StringArray::from(vec!["a"]);
+                (field, std::sync::Arc::new(values) as arrow_array::ArrayRef)
+            });
+            crate::overview::testutil::write_input_columns(&input, &geoms, false, extra.collect());
+            let mut options = zoomed_options(0, 1);
+            options.convert.cluster = true;
+            options.keep_overview = keep.then(|| dir.path().join("kept.parquet"));
+            let output = dir.path().join("out.pmtiles");
+            let run = convert_to_pmtiles(&TilesInput::Path(input), &output, &options).unwrap();
+            let TilesOutcome::Converted(report) = run else {
+                panic!("tiles written")
+            };
+            format!("{:?}", report.convert.diagnostics).contains("reserved overview column")
+        };
+        for (columns, temporary) in [
+            (&["extent"][..], false),
+            (&["level"], false),
+            // Only one can have its name back.
+            (&["level", "LEVEL"], true),
+            (&["point_count"], true),
+        ] {
+            assert_eq!(warned(columns, false), temporary, "{columns:?}");
+            assert!(warned(columns, true), "{columns:?}");
+        }
+    }
+
     /// #949 review: with cells and no `--cluster`, only the cells hold the
     /// `COL:value` counts, so a label the data lacks is theirs to refuse.
     #[test]

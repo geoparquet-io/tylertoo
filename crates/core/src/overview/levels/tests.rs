@@ -15,7 +15,7 @@ use super::super::read::{read_in_order, ReadFlow, ReadTuning};
 use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
-use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
+use super::writer::{rows_at, GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
 use super::*;
 use crate::input_set::{ConvertSource, RowGroupSelection};
 use crate::MemoryProfile;
@@ -173,12 +173,15 @@ fn options(layout: Layout) -> LevelsWriterOptions {
     }
 }
 
+fn put(writer: &mut LevelsWriter, batch: LevelsBatch) -> Result<(), WriterError> {
+    let rows = writer.shaper().shape(batch)?;
+    writer.write(rows)
+}
+
 fn write(path: &Path, options: LevelsWriterOptions, step: usize) -> super::writer::Written {
     let mut writer = LevelsWriter::create(path, &source_schema(), options).unwrap();
     for start in (0..ROWS).step_by(step) {
-        writer
-            .write(batch(start..(start + step).min(ROWS)))
-            .unwrap();
+        put(&mut writer, batch(start..(start + step).min(ROWS))).unwrap();
     }
     writer.finish().unwrap()
 }
@@ -449,7 +452,7 @@ fn a_group_built_from_single_rows_is_sound() {
     for i in 0..1000 {
         let mut one = batch(i..i + 1);
         one.rows = one.rows.project(&plain).unwrap();
-        w.write(one).unwrap();
+        put(&mut w, one).unwrap();
     }
     assert_eq!(w.finish().unwrap().rows, 1000);
     assert_eq!(failures(&path), []);
@@ -758,7 +761,7 @@ fn merged_lists_of_narrow_dictionaries_split() {
         let mut columns = b.rows.columns().to_vec();
         columns[4] = lists(start..start + 20);
         b.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
-        w.write(b).unwrap();
+        put(&mut w, b).unwrap();
     }
     w.finish().unwrap();
     let reader = LevelsReader::open(&path).unwrap();
@@ -791,11 +794,11 @@ fn the_writer_refuses_what_it_cannot_store() {
     let started =
         || LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
     let mut w = started();
-    w.write(batch(10..20)).unwrap();
-    let e = w.write(batch(19..30)).unwrap_err().to_string();
+    put(&mut w, batch(10..20)).unwrap();
+    let e = put(&mut w, batch(19..30)).unwrap_err().to_string();
     assert!(e.contains("input row 38 came out of order"), "{e}");
     assert!(
-        w.write(batch(30..40)).is_err(),
+        put(&mut w, batch(30..40)).is_err(),
         "a failed writer stays failed"
     );
     assert!(w.finish().is_err());
@@ -803,15 +806,18 @@ fn the_writer_refuses_what_it_cannot_store() {
     let mut w = started();
     let mut wrong = batch(0..10);
     wrong.extents[0] = None;
-    assert!(w.write(wrong).unwrap_err().to_string().contains("extent"));
+    assert!(put(&mut w, wrong)
+        .unwrap_err()
+        .to_string()
+        .contains("extent"));
     let mut w = started();
     let mut wrong = batch(0..10);
     wrong.geometry.pop();
-    assert!(w.write(wrong).is_err());
+    assert!(put(&mut w, wrong).is_err());
 
     // Row 5 draws nowhere.
     let mut w = started();
-    w.write(batch(5..6)).unwrap();
+    put(&mut w, batch(5..6)).unwrap();
     assert!(matches!(
         w.finish(),
         Err(WriterError::AllLevelsEmpty { expected: 3 })
@@ -832,7 +838,7 @@ fn bytes_under_a_null_are_not_written() {
     b.geometry[2] = BinaryArray::new(all_offsets, all_values, b.geometry[2].nulls().cloned());
     drop(offsets);
     let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
-    w.write(b).unwrap();
+    put(&mut w, b).unwrap();
     assert_eq!(w.finish().unwrap().drawn[2], 8);
     let reader = LevelsReader::open(&path).unwrap();
     let rows: usize = read(&reader, 2, &reader.row_groups(2, None), &[], 1)
@@ -858,7 +864,7 @@ fn a_constant_attribute_is_known_without_reading() {
         .map(|_| Arc::new(Int32Array::from(vec![1; 50])) as ArrayRef)
         .collect();
     let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
-    w.write(b).unwrap();
+    put(&mut w, b).unwrap();
     w.finish().unwrap();
     let reader = LevelsReader::open(&path).unwrap();
     assert_eq!(reader.attribute_constant("point_count"), Some(1));
@@ -1211,20 +1217,23 @@ fn check_case(case: &Case) {
         let range = start..(start + step).min(rows.len());
         start = range.end;
         let these = &rows[range.clone()];
-        w.write(LevelsBatch {
-            input_rows: these.iter().map(|r| r.0).collect(),
-            geometry: (0..case.levels)
-                .map(|l| these.iter().map(|r| r.1[l].blob()).collect())
-                .collect(),
-            attributes: vec![(0..case.levels)
-                .map(|l| {
-                    let values = these.iter().map(|r| r.0 as i64 * 10 + l as i64);
-                    Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
-                })
-                .collect()],
-            extents: these.iter().map(|r| hull(r.1)).collect(),
-            ..batch(range)
-        })
+        put(
+            &mut w,
+            LevelsBatch {
+                input_rows: these.iter().map(|r| r.0).collect(),
+                geometry: (0..case.levels)
+                    .map(|l| these.iter().map(|r| r.1[l].blob()).collect())
+                    .collect(),
+                attributes: vec![(0..case.levels)
+                    .map(|l| {
+                        let values = these.iter().map(|r| r.0 as i64 * 10 + l as i64);
+                        Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
+                    })
+                    .collect()],
+                extents: these.iter().map(|r| hull(r.1)).collect(),
+                ..batch(range)
+            },
+        )
         .unwrap();
     }
     let drawn: Vec<u64> = (0..case.levels)
@@ -1334,7 +1343,8 @@ fn a_panic_in_an_encode_surfaces_and_poisons_the_writer() {
         std::fs::write(&out, b"an earlier run's").unwrap();
         let mut writer = LevelsWriter::create(&out, &source_schema(), options(layout)).unwrap();
         writer.panic_in_encode = true;
-        let mut results = (0..ROWS).map(|i| writer.write(batch(i..i + 1)));
+        let shaper = writer.shaper();
+        let mut results = (0..ROWS).map(|i| writer.write(shaper.shape(batch(i..i + 1)).unwrap()));
         let err = results.find_map(Result::err).expect("a panic").to_string();
         assert!(
             err.contains("overview row group 0 encode") && err.contains("injected encode panic"),
@@ -1422,7 +1432,8 @@ fn a_stale_source_covering_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("levels.parquet");
     let mut writer = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
-    writer.write(batch).unwrap();
+    let shaped = writer.shaper().shape(batch).unwrap();
+    writer.write(shaped).unwrap();
     writer.finish().unwrap();
 
     let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
@@ -1520,4 +1531,63 @@ fn check_fails_a_geo_version_that_is_a_number() {
     let failed = failures(copy(1.1.into()).path());
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].0, "source_geometry");
+}
+
+/// A row group mostly ends inside a batch. A long run of rows on either side
+/// keeps the batch's buffers. A short one, such as a coarse level's in the
+/// product, is copied, or it would hold the whole batch until its row group
+/// fills; so are scattered rows.
+#[test]
+fn a_run_of_rows_is_not_copied() {
+    let rows = batch(0..100).rows;
+    let shares = |taken: Vec<u32>| {
+        let out = rows_at(&rows, taken).unwrap();
+        let ids = |b: &RecordBatch| {
+            b.column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+                .as_ptr_range()
+        };
+        (ids(&rows).contains(&ids(&out).start), out)
+    };
+    for (from, to, share) in [
+        (0, 100, true),
+        (0, 25, true),
+        (40, 100, true),
+        (0, 24, false),
+        (99, 100, false),
+    ] {
+        let (shared, out) = shares((from..to).collect());
+        assert_eq!(shared, share, "{from}..{to}");
+        assert_eq!(out, rows.slice(from as usize, (to - from) as usize));
+    }
+    let taken = vec![1, 2, 4];
+    let (shared, out) = shares(taken.clone());
+    assert!(!shared);
+    let want = arrow_select::take::take_record_batch(&rows, &arrow_array::UInt32Array::from(taken))
+        .unwrap();
+    assert_eq!(out, want);
+}
+
+/// Pass 2 shapes a window's batches side by side: the file depends only on
+/// the order they are written in, and that order is still checked.
+#[test]
+fn batches_shaped_out_of_order_make_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for layout in [Layout::Working, Layout::Product] {
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        let want = write(&one, options(layout), 30);
+        let mut w = LevelsWriter::create(&two, &source_schema(), options(layout)).unwrap();
+        let shaper = w.shaper();
+        let starts: Vec<usize> = (0..ROWS).step_by(30).collect();
+        let shaped: Vec<_> = (starts.iter().rev())
+            .map(|&s| shaper.shape(batch(s..(s + 30).min(ROWS))).unwrap())
+            .collect();
+        for rows in shaped.into_iter().rev() {
+            w.write(rows).unwrap();
+        }
+        assert_eq!(w.finish().unwrap(), want);
+        assert!(std::fs::read(&one).unwrap() == std::fs::read(&two).unwrap());
+    }
 }

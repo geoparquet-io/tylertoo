@@ -1347,6 +1347,15 @@ pub const READ_WORKERS_AUTO: usize = 0;
 /// resident batches rather than throughput.
 pub const READ_WORKERS_MAX: usize = 4;
 
+/// Ceiling on export's auto-sized level readers ([`ReadPass::Level`]).
+///
+/// Twice pass 2's (#870): a feature-once file keeps a level's rows spread
+/// over all of it, so a level read decodes many rows for each it keeps, and
+/// the encode waits for it. On 64 cores, 4 -> 8 readers took 2.8M whole-file
+/// segments from 13.9 to 12.1 s; 16 were no faster and held a fifth more on
+/// other lines. The convert passes gained nothing from 8.
+const LEVEL_READERS_MAX: usize = 2 * READ_WORKERS_MAX;
+
 /// Hard ceiling on an EXPLICIT `read_workers` value (the auto path has its own,
 /// much lower, [`READ_WORKERS_MAX`]).
 ///
@@ -1412,6 +1421,7 @@ pub(super) fn resolve_read_workers_with_cores(
     match pass {
         ReadPass::Scan => (cores / 2).max(cores.min(2)).clamp(1, READ_WORKERS_MAX),
         ReadPass::Build => (cores / 4).clamp(1, READ_WORKERS_MAX),
+        ReadPass::Level => (cores / 4).clamp(1, LEVEL_READERS_MAX),
     }
 }
 
@@ -6938,11 +6948,7 @@ pub(crate) fn predicted_overview(
     let mut options = options.clone();
     options.coalesce_lines &= coalescing_inert(&options).is_none();
     let input = resolved.transformed(input_schema, &[]);
-    let (schema, renames) = resolve_reserved_column_collisions(
-        &input,
-        &mut options,
-        &crate::diagnostics::Diagnostics::silent(),
-    );
+    let (schema, renames) = resolve_reserved_column_collisions(&input, &mut options);
     let renamed = input.transformed(schema, &renames);
     let Some(geom_idx) = renamed.geometry_index() else {
         return Ok(None);
@@ -7010,6 +7016,33 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
     taken.then_some("levels_*")
 }
 
+/// Warn of each of the `renames` that the run's output shows. The overview of
+/// a `temporary` run is gone at its end, and its tiles name a column as the
+/// input does, unless a count of ours or a second column has that name.
+pub(super) fn warn_renames(
+    renames: &[(String, String)],
+    options: &ConvertOptions,
+    temporary: bool,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    for (old, new) in renames {
+        let Some(reserved) = reserved_as(options, old) else {
+            continue;
+        };
+        let shared = || renames.iter().filter(|(o, _)| o.eq_ignore_ascii_case(old));
+        let shown = [POINT_COUNT_COLUMN, COALESCED_COUNT_COLUMN].contains(&reserved)
+            || shared().count() > 1;
+        if temporary && !shown {
+            continue;
+        }
+        diagnostics.warn(format!(
+            "input column {old:?} collides with the reserved overview column \
+             {reserved:?}; renaming the input column to {new:?} in \
+             the output (the reserved {reserved:?} column is authoritative)"
+        ));
+    }
+}
+
 /// Rename any input column that collides (case-insensitively) with a reserved
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
@@ -7025,13 +7058,13 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
 /// positionally) stays valid against the raw input. Any by-name option that
 /// referenced a renamed column (`sort_key`, `class_ranking.column`,
 /// `accumulate[].column`) is rewritten in `options` to the new name so it still
-/// resolves. Each rename is recorded in the diagnostics sink.
+/// resolves.
 ///
 /// Returns the rewritten schema and the applied `(old, new)` renames.
+/// [`warn_renames`] reports them.
 pub(super) fn resolve_reserved_column_collisions(
     descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &mut ConvertOptions,
-    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (SchemaRef, Vec<(String, String)>) {
     let input_schema = descriptor.schema();
     let match_reserved = |name: &str| reserved_as(options, name);
@@ -7065,11 +7098,6 @@ pub(super) fn resolve_reserved_column_collisions(
             candidate.push('_');
         }
         taken.insert(candidate.to_ascii_lowercase());
-        diagnostics.warn(format!(
-            "input column {name:?} collides with the reserved overview column \
-             {reserved_name:?}; renaming the input column to {candidate:?} in \
-             the output (the reserved {reserved_name:?} column is authoritative)"
-        ));
         renames.push((name.to_string(), candidate.clone()));
         new_fields.push(Arc::new(
             Field::new(candidate, field.data_type().clone(), field.is_nullable())
@@ -12262,7 +12290,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames, vec![("level".to_string(), "level__".to_string())]);
         let names: Vec<_> = out.fields().iter().map(|f| f.name().clone()).collect();
@@ -12284,7 +12311,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(opts.sort_key.as_deref(), Some("level_"));
@@ -12386,7 +12412,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(
@@ -12407,7 +12432,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(renames.is_empty());
         assert_eq!(out, schema);
@@ -12430,7 +12454,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut off,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(
             renames.is_empty(),
@@ -12444,7 +12467,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut on,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(
             renames,
@@ -13216,6 +13238,12 @@ mod tests {
             assert!(auto(ReadPass::Scan, cores) >= auto(ReadPass::Build, cores));
             assert!(auto(ReadPass::Scan, cores) <= READ_WORKERS_MAX.max(cores));
         }
+        // Export's level reads take the quarter too, up to a higher ceiling:
+        // on 64 cores four readers left whole-file segments' levels waiting.
+        assert_eq!(
+            [1, 4, 16, 31, 32, 64].map(|cores| auto(ReadPass::Level, cores)),
+            [1, 1, 4, 7, 8, 8]
+        );
         // An explicit count applies to both passes.
         for pass in [ReadPass::Scan, ReadPass::Build] {
             assert_eq!(resolve_read_workers_with_cores(pass, 3, 4), 3);

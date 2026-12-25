@@ -2215,7 +2215,7 @@ fn preflight(
     source: &ConvertSource,
     options: &ConvertOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Layout)>,
 ) -> Result<Preflight, ConvertError> {
     // Probe once for this conversion; every phase borrows the resulting budget.
     preflight_with_memory_limit(
@@ -2236,7 +2236,7 @@ fn preflight_with_memory_limit(
     memory_limit: Option<super::memory_limit::MemoryLimit>,
     skip_memory_preflight: bool,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Layout)>,
 ) -> Result<Preflight, ConvertError> {
     diagnostics.set_accounting_spill_dir(options.spill_dir.as_deref());
     diagnostics
@@ -2266,8 +2266,9 @@ fn preflight_with_memory_limit(
     // affects the footer statistics either pruning path reads. See the
     // full #288 rationale on the block below.
     let mut resolved = options.clone();
-    let (input_schema, renames) =
-        resolve_reserved_column_collisions(&descriptor, &mut resolved, diagnostics);
+    let (input_schema, renames) = resolve_reserved_column_collisions(&descriptor, &mut resolved);
+    let temporary = matches!(overview, Some((_, Layout::Working)));
+    super::convert::warn_renames(&renames, options, temporary, diagnostics);
     let descriptor = descriptor.transformed(input_schema, &renames);
     let input_schema = descriptor.schema();
     let options = &resolved;
@@ -2408,7 +2409,7 @@ fn preflight_with_memory_limit(
         source,
         selected_row_groups.as_ref(),
         options,
-        overview,
+        overview.map(|(path, _)| path),
     )?
     .warning(super::disk::CORE_REMEDIES)
     {
@@ -2559,7 +2560,7 @@ fn run_front_half(
     options: &ConvertOptions,
     rss: &mut RssTracker,
     diagnostics: &crate::diagnostics::Diagnostics,
-    overview: Option<&Path>,
+    overview: Option<(&Path, Layout)>,
 ) -> Result<FrontHalf, ConvertError> {
     // A numeric sort key and a categorical class ranking would both drive
     // `AssignFeature::sort_key` (Q1); refused before the input is opened.
@@ -3194,7 +3195,7 @@ pub(crate) fn run_stages(
         config.options(),
         &mut rss,
         diagnostics,
-        Some(output_path),
+        Some((output_path, shape.layout)),
     )?;
     #[cfg(test)]
     let reader: &dyn BatchSource = memory.as_ref().map_or(source as &dyn BatchSource, |m| m);
