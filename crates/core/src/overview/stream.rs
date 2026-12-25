@@ -3328,9 +3328,10 @@ pub(crate) fn run_stages(
         source,
         preflight.selected_row_groups.as_ref(),
         options,
-        (output_path, archive),
+        (output_path, archive, shape.layout),
         (rows, price),
-        (&level_rows, drawn_price, &plan.geometry_sizes),
+        (&level_rows, drawn_price),
+        (&plan.geometry_sizes, avg_geom_bytes.unwrap_or(0)),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
         diagnostics.disk_shortage(message);

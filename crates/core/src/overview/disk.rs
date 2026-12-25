@@ -7,11 +7,17 @@ use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::convert::{ConvertError, ConvertOptions};
 use super::level::MemoryProfile;
+use super::levels::writer::Layout;
 use super::memory::MemoryBudget;
 use super::stream::select_row_groups_streaming;
 use super::tiles::SpaceRemedies;
 
 const MARGIN_DENOM: u64 = 20;
+/// A vertex in the source geometry: two doubles.
+const SOURCE_VERTEX_BYTES: f64 = 16.0;
+/// A packed one ([`crate::world`]): two varints of the step from the vertex
+/// before it, 4 bytes each on a z14 grid whatever the step.
+const PACKED_VERTEX_BYTES: f64 = 8.0;
 
 /// The kept features and their vertices, by the power of two of a feature's
 /// vertex count (#840): a level's geometry is priced from it, in constant
@@ -41,7 +47,7 @@ impl GeometrySizes {
         }
     }
 
-    /// The raw bytes of the `features` largest: coarse levels draw those, and
+    /// The vertices of the `features` largest: coarse levels draw those, and
     /// simplification only shrinks them.
     fn largest(&self, features: usize) -> u64 {
         let mut left = features as u64;
@@ -50,9 +56,10 @@ impl GeometrySizes {
             left -= taken;
             taken.saturating_mul(vertices.div_ceil(count.max(1)))
         });
-        vertices.fold(0, u64::saturating_add).saturating_mul(16)
+        vertices.fold(0, u64::saturating_add)
     }
 }
+
 // shortcut: empirical export allowance, not a fanout/codec bound; upgrade
 // at the export owner if remeasurement underprices archive/member spill.
 // Charge the archive destination while the intermediate remains. Half an estimated
@@ -261,22 +268,25 @@ impl DiskFootprint {
         Ok(footprint)
     }
 
-    /// The footprint after the assignment, from the rows it kept. The file
-    /// holds `rows` rows of `price` bytes, and for each level the geometry of
-    /// its `level_rows` at most; the archive and the export's members grow
-    /// with the level rows, at `drawn_price`. Fully staged input already occupies
-    /// disk, so the probe's free bytes account for it; rolling windows were
-    /// freed after pass 1 and are staged again by the read.
+    /// The footprint after the assignment, from the rows it kept: `rows` rows
+    /// of `price` bytes in the file, `drawn_price` for each of the levels'
+    /// `level_rows` in the export. Both prices hold an average geometry of
+    /// `avg` bytes, which `sizes` replaces: a level's is packed, and only a
+    /// [`Layout::Product`] keeps the source's too. Fully staged input already
+    /// occupies disk, so the probe's free bytes account for it; rolling
+    /// windows were freed after pass 1 and are staged again by the read.
     pub(super) fn rows_once(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
-        (overview, archive): (&Path, Option<&Path>),
+        (overview, archive, layout): (&Path, Option<&Path>, Layout),
         (rows, price): (usize, u64),
-        (level_rows, drawn_price, sizes): (&[usize], u64, &GeometrySizes),
+        (level_rows, drawn_price): (&[usize], u64),
+        (sizes, avg): (&GeometrySizes, u64),
     ) -> Result<Self, ConvertError> {
         let raw = RawSinkSize::from_source(source, selection, options)?;
-        let bytes = |rows: usize, price: u64| (rows as u64).saturating_mul(price);
+        let attributes =
+            |rows: usize, price: u64| (rows as u64).saturating_mul(price.saturating_sub(avg));
         let stored = |bytes: u64| {
             ((bytes as f64 * raw.intermediate_factor).ceil() as u64).saturating_add(raw.framing)
         };
@@ -294,10 +304,19 @@ impl DiskFootprint {
         let drawn = level_rows
             .iter()
             .fold(0, |n: usize, &l| n.saturating_add(l));
-        let geometry = (level_rows.iter())
+        let vertices = (level_rows.iter())
             .map(|&features| sizes.largest(features))
             .fold(0, u64::saturating_add);
-        let file = stored(bytes(rows, price).saturating_add(geometry));
+        // Coordinates that compress in the input do so here too.
+        let vertex = (SOURCE_VERTEX_BYTES * raw.intermediate_factor).min(PACKED_VERTEX_BYTES);
+        let packed = (vertices as f64 * vertex).ceil() as u64;
+        let kept = match layout {
+            Layout::Working => 0,
+            Layout::Product => sizes
+                .largest(rows)
+                .saturating_mul(SOURCE_VERTEX_BYTES as u64),
+        };
+        let file = stored(attributes(rows, price).saturating_add(kept)).saturating_add(packed);
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -305,7 +324,8 @@ impl DiskFootprint {
             vec![file; 2],
         );
         if let Some(archive) = archive {
-            let output = stored(bytes(drawn, drawn_price))
+            let output = stored(attributes(drawn, drawn_price))
+                .saturating_add(packed)
                 .div_ceil(OUTPUT_PER_INTERMEDIATE.1)
                 .saturating_mul(OUTPUT_PER_INTERMEDIATE.0);
             footprint.add_phased(
@@ -316,7 +336,12 @@ impl DiskFootprint {
             );
             if matches!(options.profile, MemoryProfile::Bounded) {
                 let largest = level_rows.iter().copied().max().unwrap_or(0);
-                let members = bytes(largest, drawn_price).saturating_mul(MEMBER_SPILL_FACTOR);
+                let geometry = sizes
+                    .largest(largest)
+                    .saturating_mul(SOURCE_VERTEX_BYTES as u64);
+                let members = attributes(largest, drawn_price)
+                    .saturating_add(geometry)
+                    .saturating_mul(MEMBER_SPILL_FACTOR);
                 footprint.add_phased(&scratch, "export member spill", members, vec![0, members]);
             }
         }
@@ -500,11 +525,10 @@ mod tests {
         price: u64,
     ) -> DiskFootprint {
         let kept = level_rows.iter().copied().max().unwrap_or(0);
-        let (rows, drawn) = (
-            (kept, price),
-            (level_rows, price, &GeometrySizes::default()),
-        );
-        DiskFootprint::rows_once(source, selection, options, paths, rows, drawn).unwrap()
+        let paths = (paths.0, paths.1, Layout::Working);
+        let (rows, drawn) = ((kept, price), (level_rows, price));
+        let sizes = (&GeometrySizes::default(), 0);
+        DiskFootprint::rows_once(source, selection, options, paths, rows, drawn, sizes).unwrap()
     }
 
     /// The bytes of the component `name`, 0 where there is none.
@@ -569,15 +593,16 @@ mod tests {
         };
         let mut sizes = GeometrySizes::default();
         (0..100_000).for_each(|_| sizes.note(10));
-        let priced = |level_rows: &[usize], archive: Option<&Path>| {
+        let priced = |level_rows: &[usize], archive: Option<&Path>, layout| {
             let out = dir.path().join("out.parquet");
             let disk = DiskFootprint::rows_once(
                 &source,
                 None,
                 &options,
-                (&out, archive),
+                (&out, archive, layout),
                 (100_000, 1_600),
-                (level_rows, 400, &sizes),
+                (level_rows, 400),
+                (&sizes, 160),
             )
             .unwrap();
             let of = |name| part(&disk, name);
@@ -588,14 +613,19 @@ mod tests {
             )
         };
         let archive = dir.path().join("out.pmtiles");
-        let few = priced(&[10, 100_000], Some(&archive));
-        let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
-        let added = |rows: u64| rows * 160;
+        let few = priced(&[10, 100_000], Some(&archive), Layout::Working);
+        let many = priced(
+            &[100_000, 100_000, 100_000],
+            Some(&archive),
+            Layout::Working,
+        );
+        let added = |rows: u64| rows * 80;
         assert_eq!(many.0 - few.0, added(300_000 - 100_010));
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
         assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
-        let (file, no_archive, no_members) = priced(&[10, 100_000], None);
-        assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
+        let (file, no_archive, no_members) = priced(&[10, 100_000], None, Layout::Product);
+        let source = 100_000 * 160;
+        assert_eq!((file, no_archive, no_members), (few.0 + source, 0, 0));
     }
 
     proptest::proptest! {
@@ -618,9 +648,9 @@ mod tests {
             sizes.merge(&of(b));
             proptest::prop_assert_eq!(&sizes, &of(&vertices));
             vertices.sort_unstable_by(|a, b| b.cmp(a));
-            let real = 16 * vertices.iter().take(drawn).sum::<u64>();
+            let real = vertices.iter().take(drawn).sum::<u64>();
             let priced = sizes.largest(drawn);
-            proptest::prop_assert!(real <= 2 * priced && priced <= 2 * real + 3_200);
+            proptest::prop_assert!(real <= 2 * priced && priced <= 2 * real + 200);
             sizes.prorate(0.1);
             proptest::prop_assert!(sizes.largest(1) >= of(&vertices).largest(1));
         }
@@ -705,8 +735,9 @@ mod tests {
             ("ceiling", defaults.clone().with_zoom_ceiling(Some(5))),
             (
                 "unsimplified ceiling",
-                unsimplified.with_zoom_ceiling(Some(5)),
+                unsimplified.clone().with_zoom_ceiling(Some(5)),
             ),
+            ("one level", unsimplified.clone().with_zoom_ceiling(Some(0))),
             // The coarse job of a sharded build.
             (
                 "planned ceiling",
@@ -720,6 +751,10 @@ mod tests {
         for (name, geoms) in &inputs {
             super::super::testutil::write_input(&input, geoms, true, None);
             for (mode, options) in &runs {
+                // The other inputs draw little or nothing at z0.
+                if *mode == "one level" && *name != "skewed" {
+                    continue;
+                }
                 crate::test_log::take_thread_lines();
                 crate::convert_to_overviews(&input, &out, options).unwrap();
                 let lines = crate::test_log::take_thread_lines();
