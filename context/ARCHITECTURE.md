@@ -31,15 +31,11 @@ parallelism owners in #818. `AGENTS.md` lists the current owners.
 The legacy per-tile pipeline (`crates/core/src/pipeline.rs`, `Converter`, the streaming
 external-sort/bucketed tiler and its quality features) was **removed**. The
 overview pipeline (`overview convert` → `export-pmtiles`) supersedes it for
-the project's core workflow: it is faster (Moldova full pipeline < 2 min),
-memory-bounded (convert ~0.4 GB for a z0–6 pyramid, ~1.4 GB for z0–14; export ~0.89 GB), and carries the quality
-ladder (ranking, density budget, clustering, coalescing) the tile path never
-got. See `context/TILE_SIMPLIFY_POSTMORTEM.md` for why the tile-path quality
+the project's core workflow: it is memory-bounded,
+and carries the quality ladder (ranking, density budget, clustering,
+coalescing) the tile path never got. See
+`context/TILE_SIMPLIFY_POSTMORTEM.md` for why the tile-path quality
 work had already been excised.
-
-`crates/core/src/overview/pipeline.rs` is a different, live file: the
-single-read pass-2 engine added in #213. Only the crate-root
-`crates/core/src/pipeline.rs` was deleted.
 
 What survives:
 
@@ -61,26 +57,20 @@ its remaining scope; the legacy pipeline's architecture notes were moved to
 
 One `MemoryBudget` (`overview/memory.rs`) per operation probes memory once
 (MemAvailable, `TYLERTOO_AUTO_MEM_LIMIT_BYTES`, or the cgroup limit) and sets
-one allowance: 60% of the probed figure less hard reservations (the eager
-input, and under a cgroup limit the spill's page cache when it fits). Every
+one allowance: 60% of the probed figure less hard reservations (such as the
+rows waiting in the overview writer). Every
 elastic phase asks `MemoryBudget::fit(profile, phase, price, want, floor)`
-for units of a price read from the Parquet footers, and each grant is
+for units of a price, and each grant is
 charged, so a phase sized later sees only what earlier ones left. Before
 this, the read-ahead, the compute window and the encodes each took their own
-slice of the same allowance and nothing summed them (#716). Every decision
-reads the one budget's own figures: `auto`'s RAM-or-spill choice for the
-pass-2 sinks and export's fill store compares its estimate with
-`budget.allowance(Auto)` after the grants already charged
-(`pipeline::auto_backing`). The runtime downgrade (#626) checks the same
-budget after pass 2's read-ahead and window grants too, so its figure is
-smaller by them. A sink estimate priced from the footers may pass the
-allowance by half and still start in RAM (`FOOTER_PRICED_RAM_ADMIT_PERCENT`,
-#876): it read 2.6-3.5x the measured sink on NZ parcels and Mato Grosso, and
-the runtime downgrade spills a sink whose held bytes, plus room for the next
-window, pass its budget.
+slice of the same allowance and nothing summed them (#716). In convert the
+elastic phases are the read-ahead, the pass-2 compute window and the row-group
+encodes. Convert holds no output beyond the rows waiting for their row group,
+so it has nothing to spill. Export has the one choice between RAM and disk:
+the store of a level that takes several waves (`level_read_backing`).
 
 "Once per operation", not once per process. A `tiles` run probes four
-times, through three probes in `pipeline.rs`, each for a reason:
+times, through three probes in `memory_limit.rs`, each for a reason:
 
 - **convert:** `MemoryBudget::probe()` in `preflight()`, uncached, before
   pass 1 reads anything;
@@ -140,27 +130,26 @@ confirmed this decision:
 
 | Profile | Grant | Meaning |
 | --- | --- | --- |
-| `speed` | `want` | No limit: everything in RAM, every knob at its maximum |
-| `bounded` | `auto`'s grant, cut to main's cap for the phase | Smallest footprint: always spill, and cap each phase at or below main's, which the allowance can only shrink: at most 4 readers 4 batches deep, at most 4 batches in flight through pass 2 whatever `--in-flight-batches` asks for, 4 encodes, and export and fill at their floors (main held no store there). Never above main's peak |
-| `auto` (default) | what the phase's share affords, within `[floor, want]` | Sized to the machine: every decision fits the allowance, spilling when the output does not, re-checked at runtime (#626) |
+| `speed` | `want` | No limit: export's stores in RAM, every knob at its maximum |
+| `bounded` | `auto`'s grant, cut to the phase's cap | Smallest footprint: at most 4 readers 4 batches deep, at most 4 batches in flight through pass 2 whatever `--in-flight-batches` asks for, 4 row-group encodes, export at its floors with one reader for the scan and at most 4 for a level, and export's member stores spilled |
+| `auto` (default) | what the phase's share affords, within `[floor, want]` | Sized to the machine: every decision fits the allowance, and an export store spills what does not |
 
-In one sentence: **`bounded` caps each phase at or below main's; the allowance can
-only shrink the caps** (`MemoryPhase::bounded_cap`, which also holds remote
-staging to main's 256 MiB in-flight budget through
+In one sentence: **`bounded` caps each phase at or below what the release
+before #788 held; the allowance can only shrink the caps**
+(`MemoryPhase::bounded_cap`, which also holds remote
+staging to a 256 MiB in-flight budget through
 `MemoryBudget::stage_requests`, plus the read shape's worker and depth caps
 in `read.rs`). A cut that granted `bounded` only each phase's
-floor (one reader, 4 deep) was reverted the same day. It went below main's
-shape, and cost `bounded` wall time for no memory main had not already
-accepted.
+floor (one reader, 4 deep) was reverted the same day. It cost wall time for no
+memory that release had not already accepted.
 
 Export takes the same profile (`ExportOptions::profile`; `tiles` passes
-convert's). Its #235 member store's backing goes through convert's
-`resolve_backing` (`speed` RAM, `bounded` spill, `auto` the estimate), and the
-partition wave, the #311 per-level density guard and the #647 level-group cap
-ask `affordable(profile, ExportCollect, ..)`: unlimited under `speed`, main's
+convert's). `level_read_backing` picks a level store's backing (`speed` RAM,
+`bounded` spill, `auto` what the grant covers). The partition wave, the #311
+per-level density guard and the #647 level-group cap ask
+`affordable(profile, ExportCollect, ..)`: unlimited under `speed`, the
 memory-safe cap under `bounded` and `auto`. With RAM unknown they price
-against the budget's 4 GiB fallback allowance like every other phase; the
-fixed 16-partition fallback (`PARTITION_WAVE_FALLBACK_MAX`) is gone. The one
+against the budget's 4 GiB fallback allowance like every other phase. The one
 check every profile keeps is #665's refusal of a tile that alone exceeds the
 machine's memory: a refusal, not a cap, since no profile makes a tile smaller.
 
@@ -173,9 +162,7 @@ shared setting function lives in `tylertoo-cli`, where Python can call it;
 core does not configure the allocator. A guard holds the setting for the
 duration of each `bounded` call and restores it when the last live `bounded`
 call ends; overlapping calls on other threads share it meanwhile.
-Overture segments z0–14 peak RSS fell from 3.5 to 2.8 GiB while wall time
-rose from 41 to 49 s; Moldova z12 fell from 2.0 to 1.6 GiB while wall time
-rose from 4.3 to 5.8 s.
+It lowers peak RSS and raises wall time.
 
 `auto` is a third shape, not a router between the other two. Before #788 it
 copied `speed` for the read-ahead depth cap and the encode count. A first
@@ -223,11 +210,12 @@ machine's physical memory. Its behavior is closest to `bounded` with an
 
 ### Convert (`overview convert`, `crates/core/src/overview/`)
 
-Turns a (gpio-optimized) GeoParquet file into a level-banded overview file.
-Per non-canonical level: line coalescing (on by default) → visibility gates →
+Turns a (gpio-optimized) GeoParquet file into an overview file
+(`geo:overviews` 0.3): each source row once, with the geometry it draws at
+every level. Per level coarser than the finest: line coalescing (on by default) → visibility gates →
 cell-winner thinning (ranked) → density budget (Q2) → world-space RDP
-simplification → level-banded write. The canonical (finest) level is always
-verbatim (spec §2.4).
+simplification. The finest level draws the source geometry, snapped to the
+grid (see [The geometry plane](#the-geometry-plane)).
 
 **Streaming is the default** (`stream.rs`, two passes):
 
@@ -284,12 +272,10 @@ verbatim (spec §2.4).
    When coalescing is on, pass 1 also runs the **chain stage** once per level
    and keeps what it built (#570). It has to run it regardless — a level's row
    count *is* its surviving chain count, and the level plan needs that count
-   before pass 2 starts (an empty level is omitted, §7.3, and the count is the
-   writer's row-group hint) — so pass 2 consuming those tables replaces a
-   second full run of the whole stage. On a 1.5M-line fixture the count-only
-   pass alone was 53 s of a 79 s run. The hint stays exactly what the
-   count-only pass produced (`chains.len()`, before simplification drops
-   anything), and tables for levels a zoom ceiling will not materialize are
+   before pass 2 starts (an empty level is omitted, §7.3) — so pass 2
+   consuming those tables replaces a
+   second full run of the whole stage.
+   Tables for levels a zoom ceiling will not materialize are
    dropped rather than carried, unless a plan is being saved: the plan
    carries every level's table, not the line scratch they came from (#546),
    so the line scratch is freed as soon as the chain stage ends. The `--plan`
@@ -297,7 +283,7 @@ verbatim (spec §2.4).
    tables; a missing table is an error, never a rebuild. The levels run in parallel waves sized
    against the profile's pass-1 memory budget (`chain_stage_wave`), since
    each level's chain stage spans the whole line scratch and pass 1 runs
-   levels that turn out empty, which pass 2 used to skip. Wave size changes
+   levels that turn out empty. Wave size changes
    the peak and the wall time, never the result.
 
    Streamed assignment (#928) runs during pass 1 by default within its v1
@@ -389,37 +375,30 @@ verbatim (spec §2.4).
    duplicate indices and exact twins) hold it to. In particular `-0.0` and
    `+0.0` must keep **tying** — an IEEE total order would separate them and
    silently change which feature wins a cell.
-2. **Pass 2** reads the input once more and fans each Arrow batch to *all*
-   levels at once (the single-read pipelined engine, `overview/pipeline.rs`, #213): a
-   reader streams batches over a bounded channel while a consumer simplifies
-   each batch across cores, and since #494 processes a window of up to
-   `in_flight / 2` batches at once (`pipe::for_each_window`), emitting their
-   outputs in read order. On the default path (cascade on, duplicating
-   mode) the rayon tasks are per **feature**, and each task folds that
-   feature through every level fine→coarse in series
-   (`process_batch_cascade`). Only `--no-cascade` and partitioning mode fan
-   out per `(level × feature)`. Each level's output drains to the writer in
-   level order, canonical last. A
-   serial engine that re-reads the input once per level is retained as the
-   equivalence-tested reference.
+2. **Pass 2** reads the input once more, in order (`overview/pass2.rs`,
+   `RowPass::run`). For each batch it keeps the rows that draw at some level
+   and decodes their geometries. Then, in parallel over rows, it folds each
+   row through its levels from fine to coarse, packs the geometry of each
+   level, and builds the output rows. `pipe::for_each_window` runs a window of
+   batches at once and hands the results to `LevelsWriter` in input order.
+   Output is byte-identical for every thread and batch setting.
 
-   Since #494 the read side of that sentence is wider than one thread. Pass 2
-   splits the selected row groups into ordered **segments** (`input_set.rs`,
-   runs of one part's row groups capped at what a reader can buffer ahead) and
-   hands them to up to N **reader workers** (`--read-workers`, auto =
-   `min(cores / 4, 4)`) round-robin, each with its own bounded read-ahead
-   channel sized against a modelled slice of the memory budget. The producer
+   At each level a row draws one of four things (`entry.rs`, `Draw`): its own
+   geometry, simplified; the coalesced chain it represents; the placeholder
+   square of the tiny polygons around it; or nothing. With `--no-cascade`
+   each level simplifies the source geometry by itself. Levels that draw the
+   same geometry share its packed bytes until the row is written.
+
+   Pass 2 splits the selected row groups into ordered **segments**
+   (`input_set.rs`, runs of one part's row groups capped at what a reader can
+   buffer ahead, #494). Up to N **reader workers** (`--read-workers`, auto =
+   `min(cores / 4, 4)`) take them round-robin, each with its own bounded
+   read-ahead channel sized against the memory budget. The producer
    thread **merges** the workers' output in segment order and re-chunks it
-   (`Regrouper`, in `overview/read.rs` since #538) into exactly the batch
-   sequence one sequential reader would have produced — batch boundaries are
-   load-bearing, because the writer issues
-   one column-writer call per slice and parquet checks its page limits per
-   call — then pushes it through the same bounded pipe to the consumer. On the
-   sink side each level's `bounded`-profile spill is written by its own
-   spill-writer thread behind a `bounded(2)` queue, so the consumer hands the
-   batch over instead of encoding it. Output is byte-identical for every worker
-   count. Since #876 each worker also splits a batch's columns over several
-   threads: one Parquet reader per run of whole columns over the same row
+   (`Regrouper`, in `overview/read.rs`) into exactly the batch
+   sequence one sequential reader would have produced, then pushes it through
+   the bounded pipe to the consumer. Each worker also splits a batch's columns
+   over several threads (#876): one Parquet reader per run of whole columns over the same row
    groups and batch size, decoded concurrently and joined column-wise
    (`tylertoo_io::ParquetSource::with_decode_threads`). The thread count and
    its memory charge are `MemoryBudget::read_decode_plan`'s; a local input
@@ -430,16 +409,47 @@ verbatim (spec §2.4).
    chunk the read touches to the disk spill. Then it fetches nothing and
    reads in parallel like a local file (#544, `ConvertSource::reads_locally`).
 
-   Under `--profile auto` the sink backing is chosen up front from a
-   geometry-only estimate (`auto_backing`), then **checked for the whole
-   pass** (#626, `SinkAutoTuner`): the consumer sums the Arrow bytes of every
-   batch it buffers and, after each input batch, projects bytes already
-   buffered plus the planned rows still to come at the running rate. Past the
-   budget, every RAM sink is flushed into a spill file once (`LevelSink::
-   downgrade_to_spill`) and the rest of the pass spills. The flip is one-way
-   and preserves row order, so it changes only where rows wait, never the
-   output bytes. Because buffered bytes are a term of the projection, the
-   flip happens no later than the moment the RAM sinks reach the budget.
+**One schema, two layouts** (#840, `overview/levels/writer.rs`). `Layout::Product`
+is the file a user keeps (`overview`, `--keep-overview`). It holds every row,
+the source geometry with its bbox covering, and row groups that each hold one
+entry level, so a remote reader fetches a coarse level alone.
+`Layout::Working` is the temporary file of `tiles`. It holds neither source
+geometry nor covering, leaves out the rows that draw nowhere, and keeps input
+order. Input order lets one read serve several levels (see
+[the shared read](#shared-read-of-the-coarse-levels)). Both layouts store
+`input_row`, so an export of either reads a level's rows in input order and
+writes the same archive (`export/once_tests.rs`). The format itself is in
+[`OVERVIEWS_SPEC.md`](https://github.com/geoparquet-io/tylertoo/blob/main/context/OVERVIEWS_SPEC.md).
+
+### The geometry plane
+
+`world.rs` owns the projection, the grid and the packed form of a geometry
+(#870). All geometry work is in Web Mercator, whatever the CRS of the input:
+convert measures cells, gates and tolerances in Web Mercator metres, and export
+clips in world units, with the world 2^32 units wide. So the map does not
+depend on whether the input is EPSG:4326 or EPSG:3857. This is a requirement,
+not a side effect.
+
+The grid cuts the world into `2^b` cells an axis, with
+`b = clamp(max zoom + log2(extent) + 1, 32, 48)` (the extent rounded up to a
+power of two): at least two cells to a tile unit. The max zoom is the
+last *planned* one, so a shard or a capped coarse job snaps as the whole build
+does. `grid_bits` in the footer records `b`, and export refuses an `--extent`
+finer than the file's grid.
+
+A vertex snaps to its cell by floor and reads back at the cell's centre. This
+has three uses:
+
+- Rounding the centre to a tile unit equals rounding the position itself,
+  because the rounding boundaries of a power-of-two extent lie on cell edges.
+- No centre ever ties.
+- The clip engine can move a centre by just under half a cell and still leave
+  it in its cell.
+
+Snapping moves a vertex by at most half a cell an axis: 0.005 m at the equator
+with 32 bits. Latitude is clamped at 89.9, only to keep the projection finite.
+A clamp at the world's edge (85.05) would flatten polar data onto the edge; the
+clip cuts it there instead.
 
 Pass 1 and the assignment can be **persisted and replayed** (`plan_state.rs`,
 `--save-plan` / `--plan`). Two reasons:
@@ -540,16 +550,14 @@ Until then, temporary-file guards remove undelivered reports on errors.
 Serde renders a prepared spill path as a lossy display string for JSON;
 ordinary CLI reports stream their loss arrays directly. Empty fleet jobs retain
 their diagnostics and write fresh zero-output reports. Shard replay recounts
-geometry kinds from saved row tables and labels aggregate scan warnings as
-`saved_plan` facts about the whole input. Plan format v6 keeps exact losses
-in a length-prefixed JSON Lines partition
-before IPC, streamed in both directions and covered by the payload checksum.
-The metadata holds only scalar totals and bounded diagnostics. Earlier plans
-must be recreated with `--save-plan`.
+geometry kinds from saved row tables and labels aggregate scan warnings
+as facts about the whole input (`Diagnostic::SavedPlan`). The plan format keeps
+exact losses in a length-prefixed JSON Lines partition before IPC, streamed in
+both directions and covered by the payload checksum.
+The metadata holds only scalar totals and bounded diagnostics. A plan of
+another format version must be recreated with `--save-plan`.
 
-Peak memory is `O(read batch + winner tables)` — Moldova (632k polygons,
-38M vertices) converts to a z0–14 pyramid in ~45 s / ~1.4 GB peak RSS on a 16-core machine
-(a default z0–6 pyramid is ~7 s / ~0.4 GB).
+Peak memory is `O(read batch + winner tables)`.
 The in-memory reader (`overview::source::MemorySource`) is test-only since
 #440: unit tests run conversions through it to pin that the stages see the
 same rows whichever way the input is stored.
@@ -564,7 +572,7 @@ non-cascaded path, where an invalid candidate instead retries at
 logged at debug level). Either way the validity check skips candidates over
 2048 vertices (#242). It now tests only edge pairs whose bounding boxes meet,
 which is fast on ordinary rings. A ring whose edges all share an x range
-still costs O(V²), so the cap also bounds that worst case. The canonical level is always verbatim.
+still costs O(V²), and the cap bounds that case too.
 
 The chain builder itself (`overview/coalesce.rs`) is written against the same
 memory bound the #449 ceiling promises (#570): a piece BORROWS its source
@@ -598,13 +606,17 @@ upstream in `geo`).
 ### Export (`export-pmtiles`, `overview/export.rs` and `overview/export/`)
 
 Batch PMTiles export **from** an overview file. The overview file already
-holds thinned/simplified/ranked features per level, so export is mechanical
-and single-pass per zoom: resolve each level to a Web Mercator zoom, stream
-the level band, split each feature into its tiles, clip to buffered tile
+holds thinned/simplified/ranked features per level, so export is mechanical:
+resolve each level to a Web Mercator zoom, read the rows that draw at it,
+split each feature into its tiles, clip to buffered tile
 bounds (bbox fast path skips the clip when fully inside), MVT-encode
 (rayon-parallel), and stream finished tile partitions into the
 `StreamingPmtilesWriter`. No global external sort, no per-tile budget retry
 loop.
+
+A member (one feature in one tile) waits for its tile's encode with its
+geometry packed on the grid, in RAM and in the spill alike. A tile unpacks its
+own members when it encodes and frees the packed ones.
 
 **Before conversion, `tiles` checks export column names (#949).**
 When you set `--feature-id`, `--string-property`, or `--feature-order`, you name
@@ -629,36 +641,46 @@ data lacks; sharded jobs apply the same check to labels replayed from the
 convert plan. A `--layer-column` layer has its own labels, so `tiles` warns
 instead.
 
-**The pre-export scan reads the bbox covering (#730).** Before any tiles,
+**The pre-export scan reads no geometry (#730, #870).** Before any tiles,
 `scan_all_levels` counts each level's members per tile. Partition planning,
-wave-read bboxes and shard restriction (#498) all come from those counts.
-The scan needs only each feature's bbox. When the file declares an f64
-GeoParquet 1.1 covering for its geometry column (`find_f64_covering`; the
-overview writer always does), the scan reads those four doubles a row and
-never decodes the WKB. On FTW Brazil (Mato Grosso, 4.58M features, z0–13)
-the scan fell from 8.98 s to 0.77 s and the export from 51.4 s to 42.6 s
-(medians of 3); the geometry read and decode had each cost about 7.5 s.
-The covering is the `geoparquet` crate's min/max over the encoded array's
-own coordinates, in the file's CRS, unrounded, so for valid data it
-is bit-identical to `bounding_rect()` and the archive is unchanged. Two
-cases fall back to decoding the geometry. A file without a usable covering
-(none declared, or f32 children) scans from the geometry from the start. A
-covering row that is not a finite, ordered box (an empty geometry's
-`[+inf, +inf, -inf, -inf]`, a NaN) abandons the covering pass and rescans
-the whole file from the geometry, because the geometry path's answer for
-those rows cannot be read off the covering. Convert skips empty and
-non-finite geometries (`usable_geometry`), so only an overview file from
-another producer takes this path.
+the region each read prunes to and shard restriction (#498) all come from
+those counts. One read of the file serves every level. A feature's box at each
+level is walked from its packed bytes, without unpacking the geometry.
 
-**DIVERGENCE FROM THE GEOMETRY PATH: an escaping hole widens the scan.**
-`geo`'s `bounding_rect()` reads only a polygon's exterior ring. The
-covering includes the holes. For an invalid polygon whose hole lies outside
-its shell (convert passes such input through), the covering box is larger:
+**DIVERGENCE FROM TIPPECANOE: an escaping hole widens the scan.**
+The box covers every vertex, where a clip follows a polygon's shell. For an
+invalid polygon whose hole lies outside
+its shell (convert passes such input through), the box is larger:
 the scan counts the feature in tiles the clip never emits to, and the
 archive's advertised bounds grow to include the hole. Planning stays safe,
 since the counts still cover every emitted key, and every tile's bytes are
-unchanged (`escaping_hole_covering_scan_is_a_superset`). Only the plan's
+unchanged (`an_escaping_hole_plans_more_tiles_than_it_draws`). Only the plan's
 member counts and the header bounds move.
+
+#### Shared read of the coarse levels
+
+A level's own read of a working file decodes most of the file to keep few of
+its rows. So one read fills one member store for the coarsest levels
+(`fill_coarse_levels`): as many as fit 512 MiB of members
+(`COARSE_MEMBERS_MIB`), at least two, and never the finest, whose rows are most
+of the file. The profile decides what backs the store (`coarse_backing`):
+
+| Profile | Members | Held in |
+| --- | --- | --- |
+| `speed` | up to 512 MiB | RAM |
+| `auto` | up to 512 MiB | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
+| `bounded` | up to the store grant | disk, through the grant as fill buffer |
+
+The read does not run with a tile range (`--tile-range`, data shards), whose
+reads skip most row groups, nor with variable depth, which plans its finer
+levels as it goes. A product file does not need it: its row groups already
+separate the levels.
+
+Every other level reads by itself, with `cores / 4` readers up to
+`LEVEL_READERS_MAX` (8), twice convert's limit, because such a read decodes
+many rows for each one it keeps. `bounded` uses at most 4
+(`READ_WORKERS_BOUNDED_MAX`), and one for the scan. A single reader per level
+leaves the other cores waiting (1d734e60).
 
 **Property rows are packed bytes (#874).** Each source row's properties
 live in one immutable byte buffer, `PackedProps` in
@@ -733,86 +755,74 @@ tiles — where vertex count carries no signal — instead keep their best-ranke
 points (input row bit-reversed, #768), so the surviving dots stay spatially
 spread rather than clumped in one corner.
 
-**Concurrent level groups (#647).** Levels used to export strictly one after
-another. A coarse level has one partition and at most a few hundred tiles, so
-on madagascar-adm4 z3–z10 ran at 1.1–1.7 of 4 cores, about a third of the
-export wall. `plan_level_groups` now joins consecutive levels that each fit
-in one wave, and whose own members fit `level_group_member_cap`, into one
-group. That cap is one full ceiling-width wave of target-sized partitions
-(`ceiling × partition_target`), which is the most a serial wave already
-holds. On `auto` it also narrows to what fits in the #311 RAM budget. The
-cap counts members only. A group can also hold the encoded tiles of a level
-that finished before a coarser one, and these are smaller than the members
-they come from.
+#### Concurrent level groups (#647)
 
-Under `auto` and `speed` the group's in-flight gate (`InFlight`, #817),
-not its summed members, bounds what a group holds: a level is collected
-once the members still encoding plus its own fit the largest wave plus
-`WAVE_SLACK_PERMILLE` (12.5%), never past the member cap. So the finest
-level joins the coarser levels' group, and its collect starts while their
-last giant tiles still encode instead of after the whole group ends. That
-overlap costs memory. Against 8d1d3ae3 on the 64-core host (5 interleaved
-rounds, medians), levels wall fell 11% on moldova and wideprops, 7% on brmt
-and 3% on lines, for 59–116 MiB (at most 4%) more peak RSS. `bounded` keeps
-the old schedule, with no slack for single-wave groups and the group's
-summed members within the cap: with the overlap its peak rose 36 MiB on
-lines.
+A coarse level has one partition and at most a few hundred tiles, so
+coarse levels that run one after another leave most cores idle. `plan_level_groups`
+joins consecutive levels into groups whose waves overlap. A gate (`InFlight`, #817) bounds the members a
+group holds, and admits a wave past the cap only when nothing else is held.
 
-Without the summed-member check, a coarse wave that stalls on a slow
-partition no longer bounds the finer levels behind it: they encode, release
-their admission, and their tiles wait in `GroupCommit` for the coarse wave's
-write, so queued output could grow with the group's depth. Under `auto` and
-`speed` each encoded partition therefore keeps a share of the cap in place
-of its members, in the same step that releases them, until its wave is
-written (`InFlight::queued_share`): the tiles' bytes at the member price the
-cap was sized at, or the partition's members when that price is unknown. The
-gate then bounds members in flight and queued output together.
+**The cap under `auto` and `speed`** (`level_group_member_cap`) is the larger
+of one full wave (`ceiling × partition_target` members) and 40 MiB of packed
+members per wave slot (`GROUP_SLOT_BYTES`), narrowed to what the memory grant
+affords. Waves of several levels overlap freely up to it, so later waves encode
+while the last giant tiles before them finish. The bytes of a member are what
+the shared read of the coarse levels measured, or half the footers' estimate.
+The figure is a balance (b240be6f). With less room, NZ parcels' waves wait for
+the slowest tile of the wave before. With more, Moldova parcels at
+`--simplify-factor 0`, whose members are over twice as heavy, peak higher than
+with one full wave.
 
-A level of several waves without the export-wide store reads its band once
-into a one-level store (#740). That fill used to wait until the group held
-no members, and then until all but the previous wave was written, so on
-brmt each of z10–z13 spent 1.5–2.4 s reading and clipping with no tile
-encoding. Under `auto` and `speed` the store now fills as soon as the
-collect reaches the level, while the coarser levels still encode
-(`GroupGate::early_fill`). The gate keeps the members still encoding and the
-new level's waves within its cap together, so the store's wave grant is the
-cap rather than the level's widest wave. The gate admits a wave past its cap
-when nothing else is held, so the grant is the members still in flight when
-those are more than the cap: no wave of the new level is admitted until they
-are released. Against 3b6796c9 (5 interleaved
-rounds, medians), brmt's levels wall fell from 15.2 to 13.8 s and its
-export wall from 17.9 to 15.1 s, for 74 MiB (1%) more peak RSS. Wideprops
-fell 9%, lines 3%, and moldova and moldova-f0 were within noise. `bounded`
-keeps the wait. A prefetch thread that filled the next level while this one
-drained measured no better: the fills, one after another, are then the
-critical path.
+A coarse wave that stalls on a slow partition does not hold back the finer
+levels: they encode, and their tiles wait in `GroupCommit` for its
+write. So that this queue stays bounded, each encoded partition keeps a share
+of the cap in place of its members, in the same step that releases them, until
+its wave is written (`InFlight::queued_share`): the tiles' bytes at the member
+price the cap was sized at, or the partition's members when that price is
+unknown.
 
-`export_level_group` collects the levels' members on the calling thread, one
-level at a time and in level order, as the serial loop does. Each collected
-level then encodes in its own Rayon task while the next level is collected.
-The collect stays off the Rayon pool because the legacy read blocks on a
+**`bounded` holds less** (`group_schedule`). A group that holds a level of
+several waves caps at the export's largest wave plus `WAVE_SLACK_PERMILLE`
+(12.5%), and it encodes at most one wave ahead of the write. A group of
+single-wave levels caps at the largest of them, and at no less than
+`PARTITION_WAVE_MIN` (6) partitions of the target.
+
+**A level of several waves reads its rows once** into a store of its own
+(#740). Under `auto` and `speed` the store fills as soon as the
+collect reaches the level, while the coarser levels still encode; otherwise
+its read would leave the pool idle. The fill leaves room for the members in
+flight and the level's own, up to the cap (`GroupGate::early_fill_grant`).
+`bounded` waits until the group holds no members. A prefetch thread that filled
+the next level while this one drained measured no better: the fills, one after
+another, are then the critical path.
+
+The collect of a group runs on the calling thread, one
+level at a time and in level order. Each collected
+wave then encodes in its own Rayon task.
+The collect stays off the Rayon pool because the read blocks on a
 channel. In a Rayon task it would park a worker, and a worker waiting in a
 nested join could pick up another level's read and block under it.
 
 `GroupCommit` writes each level as soon as it and every coarser level of the
 group are encoded, then takes a due checkpoint. Every tile id at zoom `z` is
 below every id at `z + 1`, so the writer still sees ascending ids and the
-archive is byte-identical (`concurrent_levels_are_byte_identical_to_serial`
-and `level_groups_commit_and_checkpoint_every_level_in_order` cover every
-pass-2 path). A checkpoint after level `z` covers only levels that are fully
+archive is byte-identical to a serial export
+(`concurrent_levels_are_byte_identical_to_serial`,
+`level_groups_commit_and_checkpoint_every_level_in_order`).
+A checkpoint after level `z` covers only levels that are fully
 written. When a level fails, every coarser level of its group is already
-written and, when due, checkpointed. A multi-wave level, or a level that
-alone exceeds the cap, is a group of one and runs the unchanged wave loop.
+written and, when due, checkpointed.
+
+#### Parallel work inside a tile
 
 Inside a tile, `build_mvt` encodes member geometries in parallel once the
 tile holds at least `PARALLEL_ENCODE_MIN_COORDS` (4,096) vertices over two or
 more members. A coarse zoom has a few very large tiles (one z3 tile on
 madagascar-adm4 is 489 KB), and the per-tile parallel section otherwise ran
 each one on a single thread. The threshold counts vertices because the
-encode cost follows them, so a tile of a few large polygons qualifies. On an
-idle 16-core pool the parallel encode broke even at about 500–1,000
-vertices and ran 1.4–3.5× faster at 4,096. The geometry encode is pure per
-member. Tag interning stays serial in member order, so the key and value
+encode cost follows them, so a tile of a few large polygons qualifies.
+It is well above the size where the parallel encode breaks even. The
+geometry encode is pure per member. Tag interning stays serial in member order, so the key and value
 tables, and so the bytes, do not change. The gzip of one tile stays
 single-threaded, because a parallel deflate would change the compressed
 bytes.
@@ -825,7 +835,7 @@ per-tile parallel section, so they are nested rayon calls. A nested
 it, and a worker holding a stolen piece can do the same. Either way, the
 map ends only after an unrelated job, often another tile's whole encode,
 finishes. Traced on Moldova at `--simplify-factor 0`, the longest tiles
-spent 85–95% of their wall in that wait.
+spent most of their wall time in that wait.
 
 Both sites call `owner_map` (`crates/core/src/owner_map.rs`) instead. The
 calling thread claims short batches from a shared counter, and the helpers
@@ -833,37 +843,26 @@ it spawns onto the same pool claim from that counter too. When none are
 left, the caller blocks on a condvar until the batches already claimed
 finish. It never runs other rayon jobs while it waits. A helper that
 starts after the map closed finds nothing to claim and returns. Results
-keep input order, so tile bytes are unchanged. On Moldova
-`--simplify-factor 0` the worst tile fell from 7.2 s to 2.35 s and the
-whole run from 10.3 s to 8.5 s. The closure is borrowed, so the helpers
+keep input order, so tile bytes are unchanged. The closure is borrowed, so the helpers
 reach it through a lifetime-erased pointer (`unsafe`). The caller closes
 admission and drains claimed batches before the closure can drop, on
 return and on unwind. `rayon::scope` cannot replace this, because the
 scope's end also waits by running other rayon jobs.
 
-The store fill's ordered gap walk (`RowGapCursor::batch_boxes`,
-`coalesce_valve.rs`) was a fourth site of the class: its two small
-parallel calls per batch ran inside the finish half of the fill's
-finish-and-clip join, and each waited by running the group's clip work.
-The clip half now projects each row's bbox corners and centre in the pool
-(`RowGapCursor::boxes`), and the walk is one serial loop over them. It
-uses the same `gap_to_world_box` on the same values, so the gaps are bit
-for bit those of before. It is serial rather than `owner_map` because a
-row costs a few sums, less than claiming a batch.
-
-The fill's groups can be 4x #817's (2,048 rows per pool thread, 4 batch
-byte caps), as fewer joins and ordered finishes took FTW Brazil MT's export
-7.7% faster for +0.25 GB peak RSS. `speed` takes that size. `auto` starts at
+The store fill gathers read batches into groups before it clips them. A group
+can be 4x #817's (2,048 rows per pool thread, 4 batch
+byte caps), which means fewer joins and ordered finishes but
+more memory. `speed` takes that size. `auto` starts at
 #817's and grows one step per finished group while two groups at the next
 size fit its read share, priced at the bytes per row the last group
-measured: its Arrow batches plus its clipped members (the store's
-`member_bytes_estimate`). A polygon spanning many tiles holds many times its
+measured: its Arrow batches plus its clipped members.
+A polygon spanning many tiles holds many times its
 Arrow bytes in members, so such an input stays at #817's size on a small
 budget. The bound is measured, so it is late: a heavier group is caught
 when it finishes, after the next group is built, and the size then drops at
 once (`CollectGroup::rescale`). The read share is a query on the levels'
 starting budget, not a grant, and #817's size itself is not priced. Under
-`auto` the band read-ahead stays at #817's depth.
+`auto` the read-ahead stays at #817's depth.
 
 Border duplication is the expected delta between overview level counts and
 export per-zoom feature totals (a feature spanning a tile seam appears in
@@ -937,10 +936,16 @@ successful finalize removes it.
 
 ### Validate (`overview/check.rs`)
 
-`tylertoo validate` checks a file against spec §6.2: footer schema, level
-banding/row-group alignment, canonical fidelity, monotonicity, cluster
-`point_count` sum invariant (§12.1), coalescing `coalesced_count` rules
-(§13), bbox covering.
+`tylertoo validate` checks a kept overview file against spec §6.2: the footer
+and its schema, the source geometry with its covering, renamed columns, row
+groups of one entry level each, a complete pyramid (no zoom ceiling), and the
+rows. Input rows ascend and are stored once, `level` is where a row first
+draws, `extent` equals what the packed geometries span, every geometry
+decodes, and the footer's feature counts are right. With clustering or
+coalescing it also checks the count columns: at least 1 where a row draws, 1 at
+the finest level, categories that sum to `point_count`, and the same total of
+points at every level (§12.1, §12.2, §13.2). The total is not checked for a
+partial file or a shard file.
 
 ### Sharded builds (`shard.rs`, `tiles --shard`, #498)
 
@@ -979,7 +984,7 @@ Four architectural decisions are load-bearing:
    never widen it.
 3. **The restriction is applied at export PLAN time**, to `LevelScan::tile_counts`
    before `plan_partitions` cuts it — so an out-of-range tile is never
-   clipped, encoded or hashed, and each wave's band read prunes with it. A
+   clipped, encoded or hashed, and each wave's read prunes with it. A
    shard costs its share of the export, not all of it.
 4. **The fleet is bound to one cut by the convert plan.** `ShardPlan::cut_digest`
    is an xxh3-64 over the canonical cut (pivot zoom + the lo/hi sequence, and
@@ -995,8 +1000,8 @@ Four architectural decisions are load-bearing:
 **The coarse job caps pass 2 at the pivot — full assign, partial ladder**
 (#541). `ConvertOptions::zoom_ceiling` (set by the CLI for `--shard coarse`,
 mirroring `ExportOptions::zoom_ceiling`) truncates the level set pass 2
-materializes to the levels the coarse job actually exports. Three things make
-this safe, and each is load-bearing:
+materializes to the levels the coarse job actually exports. Two things make
+this safe:
 
 1. **Pass 1 and the assignment stay full-range**, and so does the artifact
    `--save-plan` writes. The assignment is dataset-global (the density budget
@@ -1007,32 +1012,17 @@ this safe, and each is load-bearing:
    `options_digest`**: a capped coarse job and a full run save a
    byte-identical plan, asserted directly in `tests/shard_merge_parity.rs`.
 2. **The cascade's fine steps are still computed.** A coarse level's geometry
-   is canonical geometry folded through every finer level's GSD in turn
+   is the source geometry folded through every finer level's GSD in turn
    (#218), so the chain is built over the WHOLE planned ladder and only the
-   *materialization* is truncated. In the pipelined engine the steps finer
-   than the deepest buffered level become a `prefix` that
-   `process_batch_cascade` folds first, from canonical geometry — exactly
-   what `simplify_cascade` does for that level on the Serial path. The prefix
-   is empty for an uncapped run, so nothing about a non-sharded build
-   changes. What *is* skipped for free: the cascade superset narrows from
-   "member of the finest non-canonical level" (nearly every row) to "member
-   of the deepest kept level" (a thinned fraction), so far fewer geometries
-   are decoded and folded at all.
-3. **The finest kept level joins the buffered set.** The pipelined engine
-   streams its last level separately only because it is the verbatim
-   canonical one, far too large to buffer. Under a ceiling the deepest level
-   is an ordinary simplified one, so in duplicating mode `run_pass2_levels`
-   buffers every level and pass 2 costs **one** read of the input instead of
-   two (the ceiling is duplicating-only: `validate_options` refuses it with
-   partitioning, and with a data shard range).
+   *materialization* is truncated. The finest kept level's first fold runs
+   the steps of all the levels finer than it. Only rows that
+   reach a kept level are decoded and folded, a thinned fraction of the input.
 
-What it does **not** skip, stated precisely because the cost model is easy to
-overstate: pass 2's one read is still a full-width read of the input — every
-row group the run selected, every projected column, decoded (there is no
-`RowSelection`; the cascade-superset narrowing happens *after* decode, and
-most of what is decoded is then discarded). So the coarse job costs *pass 1 +
-assign over the whole input, plus one full-width read of the input in pass 2,
-plus generalization/encode/write for the coarse levels only*. Its peak memory
+Pass 2 still reads the input once at full width: every
+row group the run selected, every projected column, decoded. So the coarse job
+costs pass 1 and the
+assignment over the whole input, one full read in pass 2, and
+generalization, encode and write for the coarse levels only. Its peak memory
 is the monolithic pass-1/assign peak, not a bounded per-job figure (size it
 with #549's preflight). The savings scale with how aggressively the coarse
 levels thin: under `--no-drop` or a loose density budget the coarse levels
@@ -1040,9 +1030,8 @@ hold most rows and little is saved.
 
 **The capped file describes itself** (#541 review). When the ceiling truncates
 the plan, the footer records `generalization.zoom_ceiling`; the validator
-reports the file as non-conforming (`complete_pyramid`: the finest level is
-not the canonical one, so §2.4 cannot hold — `canonical_level` still reads
-`L-1` because §3.4 requires it), and `export_pmtiles` refuses it unless its
+reports the file as non-conforming (`complete_pyramid`: its finest level is an
+ordinary simplified one, so §2.3 does not hold), and `export_pmtiles` refuses it unless its
 own ceiling is at or coarser than the recorded one. A `--keep-overview` of a
 coarse job therefore cannot pass for a complete pyramid. A ceiling that leaves
 nothing to write returns `ConvertError::NothingAtOrBelowCeiling` (after any
@@ -1051,22 +1040,21 @@ it does for an empty data shard.
 
 **`coalesced_count` publication is decided from the conversion, not the
 file** (#541 review). The export withholds the counter when it never left 1
-(#379). That used to be read from row-group statistics of whichever levels
-the file holds, so a capped coarse job — whose merges typically all happen
-finer than the ceiling — withheld a column the monolithic build published,
-and the coarse tiles differed. The converter now records
-`coalescing.merged` (any chain > 1 at any planned non-canonical level; the
-unmaterialized levels' chain tables are built, checked and dropped,
-short-circuiting at the first merge) and the export prefers it, falling back
-to the statistic for older files. Data shards are unaffected in practice:
-they refuse any plan carrying coalesce rows, so no shard ever merges.
-Export also omits the counter from every feature drawn from the canonical
-(finest) level of a duplicating overview, where every value is 1 (§13.2).
+(#379). The levels a file holds cannot decide this: the merges of a capped
+coarse job typically all happen finer than the ceiling, and it would withhold
+a column the monolithic build publishes. So the converter records
+`coalescing.merged` (any chain > 1 at any planned level coarser than the
+finest; the unmaterialized levels' chain tables are built, checked and dropped,
+short-circuiting at the first merge). The export falls back
+to the column's statistics when a writer left it out. Data shards take the
+decision from the plan's chain tables.
+Export also omits the counter from every feature drawn at the finest level of
+a complete overview, where every value is 1 (§13.2).
 Coarser levels keep it on every line feature when any chain merged in the
-conversion. This canonical-level decision uses only the overview footer's
-`canonical_level`, coalescing provenance, and `zoom_ceiling`, so sharded and
-monolithic builds withhold it from the same tiles; a capped coarse job holds
-no canonical level. Naming the counter in `--include-property` keeps it at
+conversion. This decision uses only the overview footer's level list,
+coalescing provenance and `zoom_ceiling`, so sharded and
+monolithic builds withhold it from the same tiles; a capped coarse job does not
+hold the finest level. Naming the counter in `--include-property` keeps it at
 every level.
 
 **An empty data shard succeeds.** The cut must tile the pivot zoom with no
@@ -1108,18 +1096,14 @@ capped the coarse job's pass 2, so the saving on a current coarse job is
 smaller. It does not lower the memory peak, which is pass 1 plus the
 assignment either way.
 
-**Coarse-job memory floor (#543, #549).** `PASS1_BYTES_PER_ROW = 64` is
-`size_of::<AssignFeature>()`; two of its fields are `Option`s, so alignment
-padding costs more than the payload suggests. A field incident cross-checks
-it: a 1.58-billion-row coarse job logged `[rss] pass1 scan: 96836 MiB` right
-after the scan (≈64.3 B/row) and was OOM-killed later, in the winner-grid wave
-build, on a 192 GiB box (≈2.04× the 94.2 GiB floor); it ran on 360 GiB. The
-×2.5 whole-job factor was calibrated on that run, before #541 shrank the
-coarse job's pass-2 buffers and #565 removed the density budget's 40 B/feature
-priority table (≈59 GiB of that peak), so it is now conservative. It stays at
-2.5 because re-deriving it needs a fresh billion-row run. #543 tracks
-shrinking the floor itself (a struct-of-arrays layout, or spilling the table
-between scan and assign).
+**Coarse-job memory floor (#543, #549).** A 1.58-billion-row coarse job logged
+`[rss] pass1 scan: 96836 MiB` right after the scan (≈64.3 B/row) and was
+OOM-killed later, in the winner-grid wave
+build, on a 192 GiB box; it ran on 360 GiB. The feature table was 64 B/row
+then. It is 33–42 B/row since #543 item 2, and #565 removed the density
+budget's 40 B/feature priority table. The preflight prices the table path at
+42 B/row × 3.3, derived from that run; no run at that scale has checked it
+since.
 
 The acceptance test is `crates/core/tests/shard_merge_parity.rs`: coarse + N
 shards + one merge vs. a monolithic run, asserting pairwise-disjoint ids,
@@ -1136,7 +1120,7 @@ tiling the fixtures-v1 inputs with tylertoo (quality-matched: `--verbatim
 gating the per-zoom tile / feature / distinct-id / vertex / byte ratios
 against the bands in `benchmarks/e2e/tippecanoe_tolerances.toml`. The bands
 are a ratchet: each carries the measured ratio and names the divergence that
-explains it (sub-pixel handling, simplification units, the y-axis buffer,
+explains it (sub-pixel handling, simplification units,
 empty coarse tiles). Closing a divergence in this table moves a ratio and
 therefore its band, in the same PR, with the new measurement in the comment.
 `corpus/METRICS.md` §2 defines what is compared.
@@ -1150,40 +1134,41 @@ It is run by hand, not in CI; `benchmarks/visual/README.md` has the method.
 
 | Area | Our approach | Tippecanoe | Notes |
 |------|--------------|------------|-------|
-| Generalization space | World-space, per **level**, stored in the file | Tile-space, per tile, at encode time | The core format difference: levels are reusable, exact, SQL-queryable |
-| Per-feature layers (`tiles --layer-column`, #821) | The input is split by value and each layer is tiled on its own ladder, then merged as pyramid bands that share zooms (#385). Only oversized joins reread retained overviews and run one valve across all layers (#838). Gaps stay within overview row groups; merge targets stay within level bands | `tippecanoe.layer` features share one drop sequence, and the tile size limit applies to the whole tile across layers | The per-layer ladder is #385's design. Joint retries retain local gap predecessors instead of a global stream. Sharding a layered build is #839 |
-| Joined tile caps (#838) | The caps apply to the joined tile. Source exports run their ordinary valves at every zoom. At shared zooms only the merge reports output tiles still over a cap, including still-compressed single-band copies. Gzip ISIZE is trusted for in-run source exports. Archive copies use stored length for writer accounting, and ISIZE only for the raw-cap warning: a copy is never changed, so a crafted trailer can at most hide or fake that warning. Oversized source joins are screened by ISIZE against the stored-deflate bound (a join can deflate worse than the sum of its parts), confirmed on joined bytes, then retried as the merge reaches each pending chunk through restricted wave reads and parallel encoding. Overview readers, columns, CRS and zoom ladders are resolved once per merge; the ordinary dense-partition memory budget sizes each wave from original per-tile member counts retained by the source export scans, priced by each overview's mean resident member bytes and summed across layers. Replacements are consumed and released before fitting the next wave. Valve counts include the original source exports, joint retries and archive-join drops; other repeated work is silent. If any band has no overview, oversized MVT joins drop features across layers using the export drop ranking. Features are ranked once (points by bit-reversed index for the search, so every prefix is nested and spread evenly). The first pass budgets cumulative feature bytes using the measured gzip/raw ratio, keeps at most three quarters of the features, and prunes changed-layer dictionaries; if that misses a cap, the ranked prefix is searched below it: one probe scaled by the measured overshoot, then bisection until the largest fitting count is within 1/16 of the smallest miss. Like the export valve, a tile gets at most `MAX_DROP_PASSES` (8) encode and gzip passes; the last falls to one feature when nothing has fit yet. A tile that still misses is written over the cap with a warning. Untouched layers keep their wire bytes. Unsupported joins and exhausted source valves keep tiles over a cap with a warning and one `TilesOverLimit` count per output tile. Drops report `ValveDropped` | One global gap stream across layers (`tile.cpp:1176-1195`); `tile-join.cpp:884` skips oversized archive joins | Joint retries retain local gap predecessors and concatenate source sequences rather than a global spatial stream. Archive joins drop features instead of skipping the tile, without re-clipping geometry. Pre-tiled MLT, undecodable MVT, and coverage-fill/variable-depth retries cannot be shrunk at merge. Fill and variable-depth exports keep their original valve. Overviews stay on disk only for bands that share zooms with a cap set. They are removed as soon as the merge ends. The layer-column disk preflight bounds their sum with the whole input's overview estimate |
-| Shared borders (#450) | Opt-in `--no-simplification-of-shared-nodes` keeps junction pins and simplifies shared stretches identically; off by default, including under the tippecanoe preset. See `corpus/SWEEPS.md` for historical measurements | Opt-in `-pn` / `--no-simplification-of-shared-nodes` keeps junction nodes and simplifies shared stretches identically | The pin rule follows tippecanoe's `-ab` shared-edge rule: pin a vertex where a shared edge run ends, rather than every vertex two rings pass through. Vertices use exact f64 coordinates hashed to 64 bits, rather than tippecanoe's 32-bit world coordinates. A vertex-key collision can only add a pin; 32-bit neighbor tags can collide and miss a junction about once in 2^32 junctions. Records are sorted in memory; pins stay in a sorted array with a bucket directory. Tippecanoe external-sorts on disk; we warn and fall back to per-feature simplification past the memory budget. Each stretch between pins is simplified in one canonical direction; tippecanoe orients each Douglas-Peucker subproblem from its smaller endpoint and rounds distances to 1/16 tile unit. Both make shared stretches identical. We simplify once per level in source coordinates at convert time, before quantization; tippecanoe simplifies each tile at encode time. With pins, an invalid candidate is kept for tile-space repair at export instead of retrying at a smaller tolerance, which would move only one side of a shared border |
-| Simplification | RDP, tolerance = factor × level GSD, **cascading** by default (#218) with boolean-overlay validity repair (vertex-capped, #242) | `douglas_peucker` in tile pixel space | Canonical level stays verbatim in the overview file; export defaults to lines-only simplification at factor 0.25; `--no-cascade` reverts to per-level eps-halving. The RDP kernel (`rdp_coords`, #575) is iterative like tippecanoe's, but keeps `geo`'s split rules: float distances (tippecanoe: integer tile coordinates rounded to 1/16), last-maximum tie-break in index order (tippecanoe: lexicographically smallest vertex, winding-independent), and the `INITIAL_MIN` floor of 2 per line / 4 per ring (tippecanoe: its `retain` count). Both split on a strict `> epsilon` |
+| Projection and snap (`world.rs`, #870) | A vertex snaps once, by floor, to a cell of an integer Web Mercator grid with at least two cells to a tile unit at the max zoom. The cell's centre then rounds to the tile unit, which equals rounding the position itself | Rounds to its 2^32 world, then rounds again to tile units (`projection.cpp`, `lonlat2tile`) | Functional parity, not byte parity: rounding twice moves a vertex that lies near a half tile unit by one unit. See [The geometry plane](#the-geometry-plane) |
+| Generalization space | World-space, per **level**, stored in the file | Tile-space, per tile, at encode time | The core format difference: one overview file feeds several exports without generalizing again, and its source rows are SQL-queryable |
+| Thinning cells and gates (`assign.rs`) | A cell-winner grid whose cells, like the visibility gates, are multiples of the level's GSD in Web Mercator metres, for every input CRS. A feature falls in the cell of its bbox centre | No thinning grid: features drop at a rate along the Mercator quadkey order | A cell covers the same share of a tile at every latitude, and so less ground towards the poles. The bbox centre needs no geometry decode |
+| Per-feature layers (`tiles --layer-column`, #821) | The input is split by value and each layer is tiled on its own ladder, then merged as pyramid bands that share zooms (#385). Only oversized joins reread retained overviews and run one valve across all layers (#838). Gaps and merge targets stay within one layer of the tile | `tippecanoe.layer` features share one drop sequence, and the tile size limit applies to the whole tile across layers | The per-layer ladder is #385's design. A joint retry measures a gap from the layer's previous member, not from one stream over all layers. Sharding a layered build is #839 |
+| Joined tile caps (#838) | The caps apply to the joined tile. Source exports run their ordinary valves at every zoom. At shared zooms only the merge reports output tiles still over a cap, including still-compressed single-band copies. Gzip ISIZE is trusted for in-run source exports. Archive copies use stored length for writer accounting, and ISIZE only for the raw-cap warning: a copy is never changed, so a crafted trailer can at most hide or fake that warning. Oversized source joins are screened by ISIZE against the stored-deflate bound (a join can deflate worse than the sum of its parts), confirmed on joined bytes, then retried as the merge reaches each pending chunk through restricted wave reads and parallel encoding. Overview readers, columns, CRS and zoom ladders are resolved once per merge; the ordinary dense-partition memory budget sizes each wave from original per-tile member counts retained by the source export scans, priced by each overview's mean resident member bytes and summed across layers. Replacements are consumed and released before fitting the next wave. Valve counts include the original source exports, joint retries and archive-join drops; other repeated work is silent. If any band has no overview, oversized MVT joins drop features across layers using the export drop ranking. Features are ranked once (points by bit-reversed index for the search, so every prefix is nested and spread evenly). The first pass budgets cumulative feature bytes using the measured gzip/raw ratio, keeps at most three quarters of the features, and prunes changed-layer dictionaries; if that misses a cap, the ranked prefix is searched below it: one probe scaled by the measured overshoot, then bisection until the largest fitting count is within 1/16 of the smallest miss. Like the export valve, a tile gets at most `MAX_DROP_PASSES` (8) encode and gzip passes; the last falls to one feature when nothing has fit yet. A tile that still misses is written over the cap with a warning. Untouched layers keep their wire bytes. Unsupported joins and exhausted source valves keep tiles over a cap with a warning and one `TilesOverLimit` count per output tile. Drops report `ValveDropped` | One global gap stream across layers (`tile.cpp:1176-1195`); `tile-join.cpp:884` skips oversized archive joins | Joint retries measure gaps within a layer and concatenate source sequences rather than a global spatial stream. Archive joins drop features instead of skipping the tile, without re-clipping geometry. Pre-tiled MLT, undecodable MVT, and coverage-fill/variable-depth retries cannot be shrunk at merge. Fill and variable-depth exports keep their original valve. Overviews stay on disk only for bands that share zooms with a cap set. They are removed as soon as the merge ends. The layer-column disk preflight bounds their sum with the whole input's overview estimate |
+| Shared borders (#450) | Opt-in `--no-simplification-of-shared-nodes` keeps junction pins and simplifies shared stretches identically; off by default, including under the tippecanoe preset. See `corpus/SWEEPS.md` for historical measurements | Opt-in `-pn` / `--no-simplification-of-shared-nodes` keeps junction nodes and simplifies shared stretches identically | The pin rule follows tippecanoe's `-ab` shared-edge rule: pin a vertex where a shared edge run ends, rather than every vertex two rings pass through. Vertices use exact f64 Web Mercator coordinates hashed to 64 bits, rather than tippecanoe's 32-bit world coordinates. A vertex-key collision can only add a pin; 32-bit neighbor tags can collide and miss a junction about once in 2^32 junctions. Records are sorted in memory; pins stay in a sorted array with a bucket directory. Tippecanoe external-sorts on disk; we warn and fall back to per-feature simplification past the memory budget. Each stretch between pins is simplified in one canonical direction; tippecanoe orients each Douglas-Peucker subproblem from its smaller endpoint and rounds distances to 1/16 tile unit. Both make shared stretches identical. We simplify once per level in Web Mercator metres at convert time, before the snap to the grid; tippecanoe simplifies each tile at encode time. With pins, an invalid candidate is kept for tile-space repair at export instead of retrying at a smaller tolerance, which would move only one side of a shared border |
+| Simplification | RDP, tolerance = factor × level GSD, **cascading** by default (#218) with boolean-overlay validity repair (vertex-capped, #242) | `douglas_peucker` in tile pixel space | The finest level draws the source geometry, snapped to the grid; export defaults to lines-only simplification at factor 0.25; `--no-cascade` reverts to per-level eps-halving. The RDP kernel (`rdp_coords`, #575) is iterative like tippecanoe's, but keeps `geo`'s split rules: float distances (tippecanoe: integer tile coordinates rounded to 1/16), last-maximum tie-break in index order (tippecanoe: lexicographically smallest vertex, winding-independent), and the `INITIAL_MIN` floor of 2 per line / 4 per ring (tippecanoe: its `retain` count). Both split on a strict `> epsilon` |
 | Max-zoom simplification (export, `--max-zoom-simplify-factor`) | Automatic default: lines at 0.25 × GSD, polygons off. The tippecanoe preset sets 0.25 for both. An explicit factor applies to both; `0` disables it. Verbatim tiles and pyramid bands default to `0` | Default `-S 1` simplifies lines and polygons at max zoom too; `-pS` / `--simplify-only-low-zooms` turns that off | Polygons stay off by default because per-feature simplification separates shared borders; with an explicit factor, `--no-simplification-of-shared-nodes` keeps them shared. Export simplifies once before clipping in GSD units; tippecanoe simplifies each clipped tile geometry in tile units. Variable-depth stop tiles carry the same simplified finest-level features. While tippecanoe can drop rings and tiny polygons at max zoom, tylertoo's finest-level pass removes vertices only, preserving original features, parts, and rings (including holes) that would collapse or be dropped under the tolerance, and keeping the original polygon if simplification remains invalid |
 | Density drop rate | `--drop-rate 1.75`, budget anchored on the full canonical count `N` of the kinds it thins; thins **points only** by default (#745). Use `--drop-lines` or `--drop-polygons` to include lines or polygons | `-r`/`--drop-rate` 2.5, anchored on per-tile basezoom count; points only unless `--drop-lines` or `--drop-polygons` is set | Defaults differ; `--preset tippecanoe` sets 2.5. The geometric ladder and per-kind default match; the anchors differ (see `corpus/SWEEPS.md`, Decision 14) |
 | Spatial fairness | `--drop-gamma` (default 1, a proportional cut like tippecanoe's plain rate drop) per super-cell allocation ∝ population^(1/γ) of everything the level keeps, the features coarser levels admitted included; a cell's newcomers get what its share leaves. The shares are summed in Z-order and rounded as they go, so a cell whose share is under one feature keeps one at that rate (#850) | gamma dot-dropping in dense areas; `-g 0` keeps every Nth feature along the quadkey order, carrying the remainder from feature to feature | Same idea, applied per super-cell so per-level totals are unchanged. The running total over Z-ordered cells is tippecanoe's carry at cell grain. A cell whose earlier survivors already pass its share keeps them, takes no newcomer, and the rest of the budget is shared again without it. A tile the budget would empty keeps one feature past the budget, as tippecanoe keeps each tile's first (`tile.cpp`); the tile is 8 × 8 super-cells, one tile only at the default `--gsd-base` |
 | Density budget floor | No level's budget is under `MIN_DENSITY_LEVEL_FEATURES` = 256 features (`assign.rs`), so a level that 256 or fewer budgeted features reach is not thinned | The drop rate applies at any count | Small inputs keep every cell winner at every zoom; a level that small is already limited by cell-winner thinning, and a budget would only fight it |
-| Sub-pixel polygons at coarse zooms | Placeholder squares by default since #745 (`CollapseMode::Auto`: an area-dithered 1×GSD square regardless of `--simplify-factor` (#745), #279, plus the #384 accumulator for polygons the gate and thinning remove, never for polygons the density budget drops (#875); a representative Point under an entry-zoom ladder, #364); `--collapse` → Point (spec Q4), `--no-collapse` → drop | Tiny-polygon reduction ON by default: accumulates dropped area serially per tile, emits placeholder squares | Accumulated per 32×GSD patch of the level, independent of tiles; see `docs/reference/tuning.md#collapse-and-representation`. tippecanoe rate-drops tiny polygons before reduction (tile.cpp:1966-1972, 2156-2163), so under `--drop-polygons` its squares thin with the rate; ours do not, since the thinned squares leave coarse zooms blank on dense small-polygon data (#875) |
-| Collapse-square placement and area | Contributions are clamped to a placeholder per rejected polygon; carriers use the polygon's representative point. The square side is independent of simplification, floored at a tile unit using `DEFAULT_EXTENT`. Partitioning cannot emit extra carriers | Accumulates only tiny rings per tile, placing squares at the first ring vertex with a side in tile units | Overview levels have no tile scope. A nonstandard export extent changes the floor's size in encoded units. Leftover patch area is dithered into another carrier |
+| Sub-pixel polygons at coarse zooms | Placeholder squares by default since #745 (`CollapseMode::Auto`: an area-dithered 1×GSD square regardless of `--simplify-factor` (#745), #279, plus the #384 accumulator for polygons the gate and thinning remove, never for polygons the density budget drops (#875); a representative Point under an entry-zoom ladder, #364); `--collapse` → Point (spec §7.5), `--no-collapse` → drop | Tiny-polygon reduction ON by default: accumulates dropped area serially per tile, emits placeholder squares | Accumulated per 32×GSD patch of the level, independent of tiles; see `docs/reference/tuning.md#collapse-and-representation`. tippecanoe rate-drops tiny polygons before reduction (tile.cpp:1966-1972, 2156-2163), so under `--drop-polygons` its squares thin with the rate; ours do not, since the thinned squares leave coarse zooms blank on dense small-polygon data (#875) |
+| Collapse-square placement and area | Contributions are clamped to a placeholder per rejected polygon; carriers use the polygon's representative point. The square side is independent of simplification, floored at a tile unit using `DEFAULT_EXTENT` | Accumulates only tiny rings per tile, placing squares at the first ring vertex with a side in tile units | Overview levels have no tile scope. A nonstandard export extent changes the floor's size in encoded units. Leftover patch area is dithered into another carrier |
 | Entry-zoom ladders | Entry zooms can be explicit or derived from a magnitude column | Per-feature `tippecanoe.minzoom` | The magnitude ladder derives successive entry zooms from column values |
-| Per-zoom-band representation (#317) | `--representation "0-7:point,8-14:geom"` (or `…:square`): one run, one archive, representation switches per zoom band; point bands bypass the polygon visibility gate and thin on the point grid | `--convert-polygons-to-label-points` applies at EVERY zoom and emits one label point per intersecting tile; zoom-banded representation needs two tilesets merged with `tile-join` | Overview levels are tile-free (a level is a parquet row band), so a per-tile label point is not representable; we emit one deterministic per-feature centroid and the band replaces the two-archive merge. Point flavor: centroid (with bbox-center → first-vertex fallbacks), matching the existing `--collapse` path; planetiler exposes centroid / point-on-surface / innermost-point per layer, tippecanoe leaves the label-point flavor unspecified |
+| Per-zoom-band representation (#317) | `--representation "0-7:point,8-14:geom"` (or `…:square`): one run, one archive, representation switches per zoom band; point bands bypass the polygon visibility gate and thin on the point grid | `--convert-polygons-to-label-points` applies at EVERY zoom and emits one label point per intersecting tile; zoom-banded representation needs two tilesets merged with `tile-join` | Overview levels are tile-free, so a per-tile label point is not representable; we emit one deterministic per-feature centroid and the band replaces the two-archive merge. Point flavor: centroid (with bbox-center → first-vertex fallbacks), matching the existing `--collapse` path; planetiler exposes centroid / point-on-surface / innermost-point per layer, tippecanoe leaves the label-point flavor unspecified |
 | Point clustering | Winner **keeps its own geometry** and absorbs cell losers into `point_count` | Cluster centroid is the mean position | Deliberate: anchor stays a real feature; deterministic |
 | Line continuity | Coalescing chains same-class segments into strokes *before* gates/thinning | `--coalesce`-family merges at tile encode time | Chains continue through junctions up to 60 degrees from straight by default (Decision 14) |
-| Tile-size control (export, #745) | Per-tile loop. `--size-valve merge` (default): merge lines/polygons whose gap is below a threshold into the last kept member of the same kind and band, re-encode, raise the threshold (tippecanoe's `mingap_fraction` × 0.8, cap 0.8) until the tile fits; points are retained at uniform spatial intervals. `--size-valve drop`: drop features and measure again, with up to 8 encodes. Raw (`--max-tile-size`) and gzip (`--max-compressed-tile-size`, `-M`) caps | `--coalesce-densest-as-needed`: iterative `mingap` retry; the largest `mingap` any tile needed is applied to the **whole zoom**, which is redone | Differences in `overview/export/valve.rs` and `overview/export/coalesce_valve.rs`: (1) the threshold is **per tile**, not per zoom — measured on FTW Moldova, a per-zoom threshold cost 2–5× and gave the worst tile-seam color score, because one dense tile over-merges the zoom; (2) the gap is measured to the feature's **bbox corners** (≥ the vertex gap), from the previous row **in the same overview row group** (first row: no gap), so it is identical on every read path and partitioning; (3) members merge only within their own **level band**; (4) the threshold is the quantile gap plus one, since on a regular grid every gap is equal and `gap < mingap` with mingap = an existing gap never merges (a power-of-two snap, used before, overshot the quantile by up to 2× and could merge a whole tile in one step); (5) when the threshold cannot rise, unmerged features are dropped, then the same features are encoded at half the extent until they fit or reach 512. Fill at the old grid is shed. Remaining features, including merged ones, are dropped, fewest vertices first. Merged features are never split into their sources. Only a lone feature still over the cap at the extent floor (512, or `--extent` when smaller) is written over it, with a warning. Tippecanoe exits under `--coalesce-densest-as-needed`; its detail loop runs only without an as-needed strategy and reaches `min_detail` 7 (128). We reduce detail after merging instead of exiting and stop at 512. Both drop loops preserve the first cut for byte compatibility and apply tippecanoe's 0.8 margin from the second cut; tippecanoe applies it from the first; (6) a tile that stalls for two passes in a row (#758: a pass did not shrink it, or at that rate it would need more than four further passes) merges everything mergeable in one step instead of raising the threshold one quantile at a time. Merging polygons that do not touch saves only their tags, so on full-resolution fields (`--simplify-factor 0`) a tile could take 13 passes, each re-encoding it, and still not fit; (7) the default caps are tippecanoe's 500K on the gzip-compressed tile plus a 2M cap on the raw MVT (#761), which tippecanoe does not have: clients decode the raw tile, and full-resolution polygons compress 4:1 and more, so a compressed cap alone admits tiles of 2 MB and more. On the coalesce benchmark the raw backstop changed no byte on FTW Moldova or NZ Parcels, and 3,115 merges on Madagascar. Merged features keep the target's attributes and id, as in tippecanoe; no export-side `--accumulate-attribute` yet |
+| Tile-size control (export, #745) | Per-tile loop. `--size-valve merge` (default): merge lines/polygons whose gap is below a threshold into the last kept member of the same kind, re-encode, raise the threshold (tippecanoe's `mingap_fraction` × 0.8, cap 0.8) until the tile fits; points are retained at uniform spatial intervals. `--size-valve drop`: drop features and measure again, with up to 8 encodes. Raw (`--max-tile-size`) and gzip (`--max-compressed-tile-size`, `-M`) caps | `--coalesce-densest-as-needed`: iterative `mingap` retry; the largest `mingap` any tile needed is applied to the **whole zoom**, which is redone | Differences in `overview/export/valve.rs` and `overview/export/coalesce_valve.rs`: (1) the threshold is **per tile**, not per zoom — measured on FTW Moldova, a per-zoom threshold cost 2–5× and gave the worst tile-seam color score, because one dense tile over-merges the zoom; (2) the gap is measured to the feature's **bbox corners** (≥ the vertex gap), from the previous member **of the same tile** in input order (first member: no gap). Tippecanoe measures it from the previous feature of the whole layer (`serial.cpp`), which a shard may not have read (#854). So a tile's gaps depend on its own members alone, not on row groups, partitions or shards; (3) the threshold is the quantile gap plus one, since on a regular grid every gap is equal and `gap < mingap` with mingap = an existing gap never merges (a power-of-two snap, used before, overshot the quantile by up to 2× and could merge a whole tile in one step); (4) when the threshold cannot rise, unmerged features are dropped, then the same features are encoded at half the extent until they fit or reach 512. Fill at the old grid is shed. Remaining features, including merged ones, are dropped, fewest vertices first. Merged features are never split into their sources. Only a lone feature still over the cap at the extent floor (512, or `--extent` when smaller) is written over it, with a warning. Tippecanoe exits under `--coalesce-densest-as-needed`; its detail loop runs only without an as-needed strategy and reaches `min_detail` 7 (128). We reduce detail after merging instead of exiting and stop at 512. Both drop loops preserve the first cut for byte compatibility and apply tippecanoe's 0.8 margin from the second cut; tippecanoe applies it from the first; (5) a tile that stalls for two passes in a row (#758: a pass did not shrink it, or at that rate it would need more than four further passes) merges everything mergeable in one step instead of raising the threshold one quantile at a time. Merging polygons that do not touch saves only their tags, so on full-resolution fields (`--simplify-factor 0`) a tile could take 13 passes, each re-encoding it, and still not fit; (6) the default caps are tippecanoe's 500K on the gzip-compressed tile plus a 2M cap on the raw MVT (#761), which tippecanoe does not have: clients decode the raw tile, and full-resolution polygons compress 4:1 and more, so a compressed cap alone admits tiles of 2 MB and more. On the coalesce benchmark the raw backstop changed no byte on FTW Moldova or NZ Parcels, and 3,115 merges on Madagascar. Merged features keep the target's attributes and id, as in tippecanoe; no export-side `--accumulate-attribute` yet |
 | Coarse-zoom coverage fill (export, `--coverage-fill`, #750) | Opt-in. Before the export writes a tile, a pre-pass reads the finest level once, clips its polygons into the tiles one zoom below, and builds every coarser tile's fill up the zooms: shapes unioned where they touch, simplified at 4 tile pixels (one GSD at the default `--gsd-base`), the area Douglas–Peucker shaves or collapses returned as grid-aligned squares. Each tile draws its fill under its own features, one fill feature per feature it joins (smallest containing bbox, else nearest), carrying that feature's id and tags, so ids repeat within a tile and a dissolved piece carries one feature's tags. The size valve fits the tile's own features first, as without a fill; the fill then takes only the room left, at most about a quarter of the size cap (smallest pieces shed first), so it never makes the valve merge or drop a real feature. The finest level's geometry is held in memory, outside the export's RAM budget. A sharded build's coarse job (`--zoom-ceiling`) builds it from the finest level, which `tiles --shard coarse` then keeps in its intermediate (#771); data shards (`--tile-range`) skip it | `--coalesce-densest-as-needed` appends the raw geometry of each coalesced feature to the previous kept feature (`tile.cpp`, before `reduce_tiny_poly`), only in tiles over the size limit, and unions it there | Closes the #750 holes in dense coverages (NZ Auckland z8: 28.5% missing → 0.0%, tippecanoe 5.7%) for +17% end to end on NZ and +10% on Madagascar (#760's harness). On scattered sub-pixel fields (FTW Moldova) it halves the missing area but adds over-drawn area (#762); tippecanoe cannot tile that input at all |
-| Size-valve reach (export, `--valve-scope`, `--valve-max-step`, #768) | Default `smooth`. The export scan tallies, per tile and in file order, its member count and, past 1,023 members, a histogram of each member's gap to the previous member in its band (`valve_predict.rs`); the histogram only under `merge` and only for a tile with a non-point member (a point tile is priced from its count and sample alone; under `drop` a non-point tile gets no floor); the state is checked against the scan's memory budget after every batch, and over it is dropped with one `ValveFloorsShed` warning, naming the scope asked for, and the export runs as `tile`. After the scan each dense tile is priced by a real encode of a sample of its own members, a chunk of tiles at a time within the budget; a geometry-sourced scan addresses the sample by row, null geometries included, and a tile whose first sample prices nothing draws a larger one. A non-point tile's need is the gap quantile that brings it under its caps (merge floors); a point tile's, under either valve, is a share to keep, stored as `KEEP_ALL / share` (drop floors), so point layers fade under the default `merge` too. One fade rule then sets the two floor maps (`floors`): each tile's own need, and each need times `1 / --valve-max-step` a Chebyshev ring at the same zoom, the largest where they overlap, on every tile in reach, tiles that fit included; x wraps across the antimeridian, y stops at the poles. The encoder reads a tile's floor by its kind (`TileFloor`), and `oversized_tiles` counts only a tile whose own need is over its caps. A need reaches out while its faded value still thins (above keep-all, or one squared grid unit for a merge gap), at most `MAX_RINGS` = 8 rings; a need that would still thin there fades at the even, steeper factor that reaches the no-op floor at ring 9, so the reach never ends in a cliff. The floors map is capped at what the budget's room holds (`FLOOR_ENTRY_BYTES` a floor) and stays reserved for the export; past the cap the export runs as `tile`. The encoder applies a floor before the first encode whatever the scope: `merge_to_fit` starts its ladder at it; the drop valve keeps the floor's share of the tile's points by count, best-ranked first (`kept_at_floor`), then the ladder holds the cap; a count, not a rank threshold, so a tile whose input rows have gaps (a `--filter`, a `--bbox`) still keeps its share. A point's rank is its input row bit-reversed (`point_rank`): convert's pass 2 writes each row's input position (`input_row`, marked `tylertoo:input_row` in its field metadata so an older overview's user column of that name stays a property; from the footers, so a shard numbers it as the whole build does), and the ladder too keeps the k best-ranked points, so a larger share keeps a superset in any tile or zoom and tiles at one share agree along their edges. `zoom` gives every tile of a zoom the largest need predicted there (for points the smallest share). Every input is the tile's own rows, so a data shard predicts the floors the unsharded build does, given that it reads `MAX_RINGS + 1` pivot tiles past its range (`SHARD_READ_MARGIN_TILES`, a compile-time check; a `tiles` shard whose export predicts no floors, `tile` or no cap, reads the two-tile `SHARD_BUFFER_MARGIN_TILES`); sharded drop output is byte-identical, and the stored per-row gaps a pruning shard merges with still differ at its row-group starts (#854). `zoom` needs the whole zoom: a data shard or `--tile-range` refuses it before any I/O. `pyramid`'s archive-only joins have no input rows and rank by bit-reversed position in the joined tile | `--coalesce-densest-as-needed` and `--drop-densest-as-needed` keep one `mingap` per zoom: a tile too big raises it and the zoom is rebuilt at the largest any tile needed (`tile.cpp`, `traverse_zooms`), so sparse tiles beside a dense one thin too. Points carry a fixed drop sequence, so a point kept at one zoom is kept at the next. `zoom` is the one-threshold rule, from predicted needs in one pass, and `--preset tippecanoe` sets it; the rank is the fixed sequence | `zoom` thins a whole zoom to its densest tile; `smooth` bounds the density step between neighbours instead and keeps detail away from the dense tiles. `tile` thins each tile on its own (by rank since #768, so not byte-identical to before). Measured on 1.8M French points (`--preset tippecanoe --size-valve drop --max-compressed-tile-size 1500000`, step = p95 \|ln kept-share ratio\| between neighbouring tiles; kept = points in tile): z3–z6 steps `tile` 2.60/3.66/2.86/1.25, `smooth` 2 0.70/0.70/0.69/0.69, `smooth` 1.25 0.42/0.43/0.32/0.26 (needs past 1.25^9 fade steeper), `zoom` ≤ 0.03; z3–z6 points kept 88.7k/107k/242k/591k, 49.7k/46.9k/153k/477k, 45.0k/42.6k/122k/248k, 39.9k/37.6k/100k/170k; z3→z4 nesting 0.05 before the rank, 0.93–0.96 after. Under the default merge (flags minus the preset and `--size-valve drop`) point tiles take the drop floors too: z3–z6 steps `tile` 2.33/3.72/3.14/1.45 → `smooth` 0.70/0.70/0.70/0.69, kept 63.1k/78.6k/167k/399k → 32.8k/31.1k/105k/321k; on world points z3 kept 338k → 109k. On 4.5M world points the z3 kept points are 502k (`tile`), 159k (`smooth` 2), 112k (1.25), 63k (`zoom`). On NZ Parcels (merge) the z5–z8 steps go 2.30/3.46/3.71/3.01 → 1.22/1.08/2.51/2.65 and on Moldova z7–z8 3.40/3.55 → 2.56/2.62, within 0.11 of the earlier one-ring rule (1.22/0.97/2.42/2.60 and 2.56/2.59): the steeper fade that ends a large merge need within the reach gives a little back; drawn share and edge gap unchanged; no tile over a cap in any run. The wider shard margin reads 27% more rows (22% more row groups) on world points cut into 8 z6 shards and nothing more on a regional input; single-thread output is byte-identical to the default on NZ, Moldova and France. Wall time `tile` → `smooth` (median of 3): NZ 20.1 → 22.6 s (1.12×), Moldova 2.83 → 2.87 s, France points 33.3 → 11.9 s under drop and 32.9 → 11.9 s under the default merge (floors before the first encode skip the ladder); one run each: Overture segments 19.3 → 20.6 s, buildings 2.19 → 2.23 s, Mato Grosso 27.2 → 26.9 s, Madagascar 1.09 → 1.11 s; peak RSS within 3% (France 18% lower). Open: merge steps gained up to 0.11 from the steeper fade; a separate merge factor or reach could take it back |
-| Dense single tile (export, #665) | A partition is at least one whole tile, and all its members are collected, then MVT-encoded, before the size valve runs. A level whose densest tile is estimated past **all** of the machine's memory (`member_resident_bytes`: `2 × stored row bytes + 224 B + 120 B per property`, calibrated on six 2M-point shapes (property price refitted for packed rows, #874)) is refused after the scan by `check_levels_fit` with `ExportError::TileExceedsMemory`, naming the tile and what to change. The figure is probed fresh, without `memory.high`, and only `MemAvailable` or a cgroup `memory.max` refuses: the `TYLERTOO_AUTO_MEM_LIMIT_BYTES` override, or `TYLERTOO_SKIP_MEMORY_PREFLIGHT`, only warns. It prices the tile, not the partition, because a partition of many small tiles holds clipped pieces far smaller than the whole stored rows the estimate charges. Below that, the #311 wave guard narrows the wave down to 1 | `write_tile` stops adding features to a tile once it passes the feature limit (`-M`, default 200,000) or the byte limit, and retries the tile at a lower fraction, so a tile's resident features stay bounded (cited from memory; the source is not vendored) | Only reachable with thinning off (`--verbatim`), where the z0 tile holds every feature: tylertoo's own density budget keeps coarse tiles small. Refusing, rather than streaming the tile, keeps the archive byte-identical; a bounded-memory dense-tile encode is #711 |
-| Polygon clipping (export) | Sutherland–Hodgman in f64 degrees, gated: a ring the O(n) checks or the shared box-pair sweep (`box_pairs.rs`, #832) call non-simple, or an S-H result with a boundary bridge (unless the #239 fast path applies), goes to the direct `i_overlay` 9 instead (`clip.rs` → `ioverlay_clip.rs`); lines clip on that same `i_overlay` (#435); after tile quantization the #383 repair runs on it too. Evaluated against wagyu-rs in #205 and kept (decision record below) | Sutherland–Hodgman in integer tile coords, then a wagyu positive-fill union of every polygon after snapping (`tile.cpp`) | Same clip algorithm, different coordinate space and a different cleanup engine. Fully-inside fast path is gated on a bbox over EVERY ring (#205): `geo`'s `Polygon::bounding_rect` is exterior-only, and an interior ring outside its exterior used to ride the fast path into the tile unclipped |
-| Tile buffer axis (export, #341) | `--tile-buffer` is converted to degrees from the tile's LONGITUDE width (`tile_width x buffer_px / 256`) and that one value is applied to both axes | `--buffer` is tile pixels on both axes | Exact on x; on y the effective buffer is `buffer_px x sec(lat)` pixels, because a Mercator tile's latitude span shrinks as `cos(lat)` while its longitude span does not — 5 px at the equator, ~10 px at 60 deg, ~57 px at 85 deg. Bounded: the over-draw stays under one tile height below ~88.9 deg, outside the Mercator domain, and it errs towards carrying MORE geometry across the seam. A per-axis buffer has to be threaded through `bbox_within_buffered` and `clip_geometry_simple` as well, which moves tile bytes again, so it is deferred. Antimeridian seam continuity comes from the world-edge wrap (#342), not from this widening: each world copy's membership is clamped to the lon/lat domain, and a feature at lng 179.99 reaches tile x=0 through its copy at -180.01 |
+| Size-valve reach (export, `--valve-scope`, `--valve-max-step`, #768) | Default `smooth`. The export scan tallies, per tile and in input order, its member count and, past 1,023 members, a histogram of each member's gap to the tile's previous member (`valve_predict.rs`); the histogram only under `merge` and only for a tile with a non-point member (a point tile is priced from its count and sample alone; under `drop` a non-point tile gets no floor); the state is checked against the scan's memory budget after every batch, and over it is dropped with one `ValveFloorsShed` warning, naming the scope asked for, and the export runs as `tile`. After the scan each dense tile is priced by a real encode of a sample of its own members, a chunk of tiles at a time within the budget; a tile whose first sample prices nothing draws a larger one. A non-point tile's need is the gap quantile that brings it under its caps (merge floors); a point tile's, under either valve, is a share to keep, stored as `KEEP_ALL / share` (drop floors), so point layers fade under the default `merge` too. One fade rule then sets the two floor maps (`floors`): each tile's own need, and each need times `1 / --valve-max-step` a Chebyshev ring at the same zoom, the largest where they overlap, on every tile in reach, tiles that fit included; x wraps across the antimeridian, y stops at the poles. The encoder reads a tile's floor by its kind (`TileFloor`), and `oversized_tiles` counts only a tile whose own need is over its caps. A need reaches out while its faded value still thins (above keep-all, or one squared grid unit for a merge gap), at most `MAX_RINGS` = 8 rings; a need that would still thin there fades at the even, steeper factor that reaches the no-op floor at ring 9, so the reach never ends in a cliff. The floors map is capped at what the budget's room holds (`FLOOR_ENTRY_BYTES` a floor) and stays reserved for the export; past the cap the export runs as `tile`. The encoder applies a floor before the first encode whatever the scope: `merge_to_fit` starts its ladder at it; the drop valve keeps the floor's share of the tile's points by count, best-ranked first (`kept_at_floor`), then the ladder holds the cap; a count, not a rank threshold, so a tile whose input rows have gaps (a `--filter`, a `--bbox`) still keeps its share. A point's rank is its input row bit-reversed (`point_rank`): convert's pass 2 writes each row's input position (`input_row`; from the footers, so a shard numbers it as the whole build does), and the ladder too keeps the k best-ranked points, so a larger share keeps a superset in any tile or zoom and tiles at one share agree along their edges. `zoom` gives every tile of a zoom the largest need predicted there (for points the smallest share). Every input is the tile's own rows, so a data shard predicts the floors the unsharded build does, given that it reads `MAX_RINGS + 1` pivot tiles past its range (`SHARD_READ_MARGIN_TILES`, a compile-time check; a `tiles` shard whose export predicts no floors, `tile` or no cap, reads the two-tile `SHARD_BUFFER_MARGIN_TILES`); sharded output is byte-identical under either valve. `zoom` needs the whole zoom: a data shard or `--tile-range` refuses it before any I/O. `pyramid`'s archive-only joins have no input rows and rank by bit-reversed position in the joined tile | `--coalesce-densest-as-needed` and `--drop-densest-as-needed` keep one `mingap` per zoom: a tile too big raises it and the zoom is rebuilt at the largest any tile needed (`tile.cpp`, `traverse_zooms`), so sparse tiles beside a dense one thin too. Points carry a fixed drop sequence, so a point kept at one zoom is kept at the next. `zoom` is the one-threshold rule, from predicted needs in one pass, and `--preset tippecanoe` sets it; the rank is the fixed sequence | `zoom` thins a whole zoom to its densest tile; `smooth` bounds the density step between neighbours instead and keeps detail away from the dense tiles. `tile` thins each tile on its own (by rank since #768, so not byte-identical to before). Measured on 1.8M French points (`--preset tippecanoe --size-valve drop --max-compressed-tile-size 1500000`, step = p95 \|ln kept-share ratio\| between neighbouring tiles; kept = points in tile): z3–z6 steps `tile` 2.60/3.66/2.86/1.25, `smooth` 2 0.70/0.70/0.69/0.69, `smooth` 1.25 0.42/0.43/0.32/0.26 (needs past 1.25^9 fade steeper), `zoom` ≤ 0.03; z3–z6 points kept 88.7k/107k/242k/591k, 49.7k/46.9k/153k/477k, 45.0k/42.6k/122k/248k, 39.9k/37.6k/100k/170k; z3→z4 nesting 0.05 before the rank, 0.93–0.96 after. Under the default merge (flags minus the preset and `--size-valve drop`) point tiles take the drop floors too: z3–z6 steps `tile` 2.33/3.72/3.14/1.45 → `smooth` 0.70/0.70/0.70/0.69, kept 63.1k/78.6k/167k/399k → 32.8k/31.1k/105k/321k; on world points z3 kept 338k → 109k. On 4.5M world points the z3 kept points are 502k (`tile`), 159k (`smooth` 2), 112k (1.25), 63k (`zoom`). On NZ Parcels (merge) the z5–z8 steps go 2.30/3.46/3.71/3.01 → 1.22/1.08/2.51/2.65 and on Moldova z7–z8 3.40/3.55 → 2.56/2.62, within 0.11 of the earlier one-ring rule (1.22/0.97/2.42/2.60 and 2.56/2.59): the steeper fade that ends a large merge need within the reach gives a little back; drawn share and edge gap unchanged; no tile over a cap in any run. The wider shard margin reads 27% more rows (22% more row groups) on world points cut into 8 z6 shards and nothing more on a regional input; single-thread output is byte-identical to the default on NZ, Moldova and France. Wall time `tile` → `smooth` (median of 3): NZ 20.1 → 22.6 s (1.12×), Moldova 2.83 → 2.87 s, France points 33.3 → 11.9 s under drop and 32.9 → 11.9 s under the default merge (floors before the first encode skip the ladder); one run each: Overture segments 19.3 → 20.6 s, buildings 2.19 → 2.23 s, Mato Grosso 27.2 → 26.9 s, Madagascar 1.09 → 1.11 s; peak RSS within 3% (France 18% lower). Open: merge steps gained up to 0.11 from the steeper fade; a separate merge factor or reach could take it back |
+| Dense single tile (export, #665) | A partition is at least one whole tile, and all its members are collected, then MVT-encoded, before the size valve runs. A level whose densest tile is estimated past **all** of the machine's memory (`member_resident_bytes`: `2 × stored row bytes + 224 B + 120 B per property`, calibrated on six 2M-point shapes (property price refitted for packed rows, #874)) is refused after the scan by `check_levels_fit` with `ExportError::TileExceedsMemory`, naming the tile and what to change. The figure is probed fresh, without `memory.high`, and only `MemAvailable` or a cgroup `memory.max` refuses: the `TYLERTOO_AUTO_MEM_LIMIT_BYTES` override, or `TYLERTOO_SKIP_MEMORY_PREFLIGHT`, only warns. It prices the tile, not the partition, because a partition of many small tiles holds clipped pieces far smaller than the whole stored rows the estimate charges. The #311 wave guard prices members as they wait, packed (`MemberPrice`), and only the tiles that may encode at once at the full figure; it can narrow a wave down to 1 | `write_tile` stops adding features to a tile once it passes the feature limit (`-M`, default 200,000) or the byte limit, and retries the tile at a lower fraction, so a tile's resident features stay bounded (cited from memory; the source is not vendored) | Only reachable with thinning off (`--verbatim`), where the z0 tile holds every feature: tylertoo's own density budget keeps coarse tiles small. Refusing, rather than streaming the tile, keeps the archive byte-identical; a bounded-memory dense-tile encode is #711 |
+| Polygon clipping (export) | Sutherland–Hodgman in f64 Web Mercator world units, gated: a ring the O(n) checks or the shared box-pair sweep (`box_pairs.rs`, #832) call non-simple, or an S-H result with a boundary bridge (unless the #239 fast path applies), goes to the direct `i_overlay` 9 instead (`clip.rs` → `ioverlay_clip.rs`); lines clip on that same `i_overlay` (#435); after tile quantization the #383 repair runs on it too. Evaluated against wagyu-rs in #205 and kept (decision record below) | Sutherland–Hodgman in integer tile coords, then a wagyu positive-fill union of every polygon after snapping (`tile.cpp`) | Same clip algorithm, different coordinate space and a different cleanup engine. Fully-inside fast path is gated on a bbox over EVERY ring (#205): `geo`'s `Polygon::bounding_rect` is exterior-only, and an interior ring outside its exterior used to ride the fast path into the tile unclipped |
 | Tile buffer cap and extent validation (export, #433) | `--tile-buffer` is capped at `MAX_TILE_BUFFER_PX` = 256 (one full tile width) and `extent` must be positive (non-power-of-two warns), both checked by `ExportOptions::validate` before any I/O; `decode` refuses a layer declaring `extent: 0` | `--buffer` has no documented upper bound; the extent is set as a power of two through `-d`/`-D`/`-m` detail bits, so zero is unreachable there | A buffer past one tile width has no output that is not reachable below it, and since the buffer is what makes a feature belong to more than one tile, an unbounded one is an `O(features × tiles)` blow-up (`--tile-buffer 100000` ≈ 390 tile widths). `extent = 0` quantizes everything to the origin and writes a layer every consumer divides by. The sharded read-pruning margin (two pivot tiles = 512 px, #498) is wider than the cap, and a `const` assertion in `shard.rs` keeps it so; `ExportError::TileBufferTooWideForShard` is retained for API compatibility but no longer raised |
-| Untileable input (#429) | Pass 1 tallies, in ONE traversal of the feature bboxes, the #188 antimeridian suspects plus two losses: features outside the declared CRS's coordinate range (`bbox_out_of_crs_range`) and features with valid lon/lat wholly outside the Web Mercator tiling domain (latitude beyond ±85.05°, `bbox_unprojectable`). Both land on `ConvertReport` (`out_of_range_features`, `unprojectable_features`), each warns once, and when together they account for **≥99%** of the input the convert FAILS with `ConvertError::AllFeaturesOutOfRange` instead of writing an empty archive | No CRS gate: GeoJSON is lon/lat by contract, so out-of-range coordinates are clamped or dropped at projection time and a wrong-CRS input yields an empty tileset with exit 0 | The counts are taken at the END OF PASS 1 rather than at the end of convert: pass 1 already holds every feature bbox, so failing there costs no second pass and leaves no half-written overview behind. The gate is a share, not exactly 100%, because a million-row wrong-CRS file with a dozen `POINT(0 0)` placeholder rows would otherwise sail through. The two losses are counted (and worded) separately because their fixes differ: a reprojection for the first, nothing at all for the second — Mercator does not reach the poles. The projected-CRS diagnosis and its `gpio convert reproject` hint are gated on coordinate MAGNITUDE (any offending coordinate above 1000 in absolute value), so one stray longitude just past the wrap gets neutral wording rather than an accusation about the whole file. Longitude counts as out of range only past ±540°: export wraps anything closer (#342), so a 0–360°-convention file converts and tiles. Features past ±180° but within the wrap are counted separately as `wrapped_features` (#644), with one `log::info!` naming the first rows, and never join the gate: wrapped data is valid input, but a projected file labeled lon/lat with `|x| ≤ 540` looks the same, so it is reported rather than hidden |
+| Untileable input (#429) | Pass 1 tallies, in ONE traversal of the feature bboxes, the #188 antimeridian suspects plus two losses: features outside the declared CRS's coordinate range (`bbox_out_of_crs_range`; for EPSG:3857, `x` past ±3 × 20,037,508.34 m or `y` past ±44,927,335.43 m, latitude 89.9) and features wholly outside the Web Mercator tiling domain (latitude beyond ±85.05°, or `y` beyond ±20,037,508.34 m, `bbox_unprojectable`). Both land on `ConvertReport` (`out_of_range_features`, `unprojectable_features`), each warns once, and when together they account for **≥99%** of the input the convert FAILS with `ConvertError::AllFeaturesOutOfRange` instead of writing an empty archive | No CRS gate: GeoJSON is lon/lat by contract, so out-of-range coordinates are clamped or dropped at projection time and a wrong-CRS input yields an empty tileset with exit 0 | The counts are taken at the END OF PASS 1 rather than at the end of convert: pass 1 already holds every feature bbox, so failing there costs no second pass and leaves no half-written overview behind. The gate is a share, not exactly 100%, because a million-row wrong-CRS file with a dozen `POINT(0 0)` placeholder rows would otherwise sail through. The two losses are counted (and worded) separately because their fixes differ: a reprojection for the first, nothing at all for the second — Mercator does not reach the poles. The projected-CRS diagnosis and its `gpio convert reproject` hint are gated on coordinate MAGNITUDE (any offending coordinate above 1000 in absolute value), so one stray longitude just past the wrap gets neutral wording rather than an accusation about the whole file. Longitude counts as out of range only past ±540°: export wraps anything closer (#342), so a 0–360°-convention file converts and tiles. Features past ±180° but within the wrap are counted separately as `wrapped_features` (#644), with one `log::info!` naming the first rows, and never join the gate: wrapped data is valid input, but a projected file labeled lon/lat with `|x| ≤ 540` looks the same, so it is reported rather than hidden |
 | Polygon validity after tile quantization (export, #383, #748) | One owner, `mvt::tile_polygon::finalize_polygons`, called by `encode_tile_polygons`, the only producer of polygon commands (plain encode, merge valve, coverage fill, placeholder squares, `--verbatim`). It checks the whole feature as one OGC MultiPolygon with exact integer tests (GEOS's `IsValidOp` rules: ring simplicity, rings or parts crossing or sharing an edge stretch, crossing at a shared vertex, hole outside its shell, nested holes, nested shells, disconnected interior); a valid feature goes out exactly as snapped. Invalid original rings go to an `i_overlay` i32 union under `FillRule::Positive` with OGC extraction and holes re-bound to the smallest containing shell. A half-unit working grid preserves small lobes until rounding; a still-invalid result goes through the same kernel on the final grid. Zero-shoelace rings first resolve their `NonZero` fill, then take their exterior/hole role in the positive-fill union. Multipolygon parts that interact (by the same check, pairwise) are unioned the same way first, cached across valve passes. A feature still invalid after repair is counted through per-run diagnostics | wagyu `fill_type_positive` union on every polygon after snapping (`clip.cpp` `clean_or_clip_poly`), unconditionally | Positive fill only runs on features the check rejects, so the common case is one check. DIVERGENCE FROM TIPPECANOE: zero-shoelace crossing rings have no net winding to normalize; retain both lobes under nonzero fill before applying their role, making repair independent of ring direction and starting vertex. Nonzero-area rings retain the positive-fill semantics. The strict invariant matrix (`run_e2e.py --invariants`) holds 0 invalid polygons on every fixture and setting |
 | PMTiles header zoom range (export, #529/#522/#554) | Header `min_zoom`/`max_zoom` = the zooms that actually hold tiles; a wider requested range (`--min-zoom 0` over levels that generalized to nothing, a pyramid band's declared range, a shard set's union) lives only in `vector_layers[].minzoom`/`maxzoom` | Stamps the requested `-Z`/`-z` range in the header even when the coarse zooms are empty (golden `tests/fixtures/golden/open-buildings.pmtiles`: header z0..z10) | `go-pmtiles verify` rejects a header wider than the directory ("header MinZoom does not match min tile z"). Renderers that build TileJSON from the header (the pmtiles JS `getTileJson`) therefore see the narrower range; `vector_layers` zooms are informational to them. Acceptable: the empty zooms render identically (nothing either way), and an honest `maxzoom` lets MapLibre overzoom from the deepest real tile instead of requesting empty ones. `merge` and the pyramid band check read the declared range as header ∪ `vector_layers` so tylertoo's own archives keep round-tripping |
-| `--max-zoom auto` (#444) — inspired by `-zg`, not a port | Default for `tiles`, Python `convert()`, and Rust `TilesOptions::default()`, with a z16 cap. An entry zoom, representation bands, a magnitude ladder, a tile range, `--preset tippecanoe`, and sharded builds keep 14 when max zoom is unset. Explicit GSD levels use no max zoom. `overview` and Rust `ConvertOptions::default()` keep their fixed zoom of 6. `overview::auto_zoom` (`MaxZoom::resolve`): a deterministic systematic sample of at most 200k rows (`AUTO_ZOOM_SAMPLE_CAP`) from the row groups `--bbox`/`--filter` select, each sampled row's bbox read from the file's f64 bbox covering struct when one is declared (#693 — only that column is projected; no geometry bytes touched) or else from the GeoArrow scalar (no `geo::Geometry` conversion; non-sampled rows are never converted), then the per-feature bbox/filter tests. Signals, in Web Mercator meters (lon/lat input is projected first): the **median bbox diagonal** over features with a positive extent, and the **10th percentile** of Morton-order gaps between distinct centers (× `sqrt(sample fraction)` for subsample thinning). `resolvable = min(...)`; the zoom is the finest whose **256 px** tile pixel is ≤ `resolvable / 2`, clamped to `[min_zoom, 16]` (`auto:N`, #793, lowers the upper bound to `N`; `N` above 16 changes nothing, above 30 or below `min_zoom` is rejected by validation). With no signal, `tiles` / `convert()` warn and use 14; `overview --max-zoom auto` still returns `ConvertError::AutoZoomNoSignal`; `min_zoom > 16` → `AutoZoomMinAboveCeiling`. That zoom is the **estimate**, and two rules can only deepen it, under the same upper bound (duplicating mode only): z10 (`AUTO_MIN_DETAIL_ZOOM`), and the 4096-unit grid step ≤ half the 25th-percentile gap between consecutive vertices. A z12 minimum with no vertex rule was measured and rejected: it drew nearly the same map up to z15 and made the deepened archives 1.8 to 2.8 times larger. When a rule deepens the pick, thinning keeps counting from the estimate (`ConvertOptions::thinning_base_zoom`), as tippecanoe's drop rate counts from its base zoom (`-B`, which `-Bg --smallest-maximum-zoom-guess` sets to the guessed zoom while the archive goes deeper) rather than from `-z`: zooms below the estimate select the features they did before, and every zoom from the estimate down keeps what the estimate keeps, each feature as its own row: lines are not coalesced there, and simplification removes vertices only, never a feature, part or ring (a point or square `--representation` band still represents polygons its own way). A polygon under one GSD² is drawn from the source there, because its few simplified vertices can round to a line in the tile grid (a polygon under a few square tile units can still round away, as it does at the same explicit `--max-zoom`) | `-zg` (`main.cpp`, the `guess_maxzoom` block, ~L2278–2440): sorts features by a 32-bit quadkey index and takes the log of consecutive **index deltas** (Welford mean/σ), `nearby = exp(mean − 1.5σ)` converted to "feet" empirically (`sqrt(nearby) / 33`), halved ("one zoom level beyond"); lines/polygons add the **geometric mean of intra-feature vertex spacing / 8** (`want2 = exp(dist_sum / dist_count) / 8`), which only raises the zoom. Both resolve at the full **4096-unit** tile extent: `ceil(log2(360 / want_deg) − full_detail)`, `full_detail = 12`; capped at `32 − full_detail` (z20). With no distinct locations and no vertex spacing it exits: "Can't guess maxzoom (-zg) without at least two distinct feature locations" (unless `--smallest-maximum-zoom-guess`) | Every measurement differs, deliberately. (1) Resolution: tippecanoe resolves `want` at 4096 units/tile, which lands 4 zooms finer than resolving the same distance at 256 px; that is what makes `-zg` archives famously deep. We resolve "half the typical detail" at 256 px for the estimate, which is the zoom a feature is legible at, and cap at z16 rather than z20. The vertex rule then uses the 4096-unit grid, as `-zg` does. (2) Extent vs vertex spacing: a median bbox diagonal is one scalar per feature from the sampled bbox, while vertex spacing needs coordinates, so it is measured on a bounded sample: at most 8 row groups and 20k features, with the same bound under `--bbox`, `--filter` and `--mask`, never for a points-only input, in partitioning mode, or when the estimate is already at the upper bound. The added cost is one read of those row groups' geometry column. A percentile replaces tippecanoe's geometric mean, which a few long segments pull up. Median + positive-only extents keep points from zeroing the estimate (mixed inputs). Partitioning mode takes the estimate alone, because it stores each feature once and a deeper level would hold nothing. (3) Spacing: a percentile of real Morton-ordered center gaps in meters instead of log index deltas and an empirical feet conversion. (4) Footer-only statistics (whole-file bbox + row count) were measured and rejected: on `open-buildings` they imply ~566 m spacing vs a ~28 m median building, a >20× error from how populated the bbox is. (5) Estimated before the conversion rather than from pass 1's own bbox scan, so `LevelPlan`/`check_zoom_ceiling` (#371) keep a concrete zoom. The conversion (or the tiles facade) estimates over the source it then converts (`ConvertOptions::auto_max_zoom`, #788), and a remote sample is staged before it is read, so the passes reuse the staged chunks; the cost is one extra read of ONE column of the selected row groups (bounded conversion, not bounded I/O): on covered input (#693) the bbox covering struct — a few percent of the geometry column's bytes, so a remote estimate no longer pre-reads the dominant column — else the geometry column. An f32 covering (spec-legal, Overture-style) is NOT used: its rounded bounds are not bit-identical to the geometry-derived f64 bboxes and could move a marginal zoom, so the covering fast path requires all four fields `f64` (what gpio writes) and anything else keeps the geometry path; null covering values skip the row exactly as null geometries do (the spec ties the two), and an INVERTED envelope (`xmin > xmax`, the spec's antimeridian wraparound form) is SWAPPED rather than skipped: the geometry path has no inverted case, since `BboxAcc` is a min/max over the coordinates and so yields exactly that planar envelope, and skipping would drop the row from one path only — a Fiji- or Chukotka-only extract where every feature crosses would then sample nothing and fail on a file the geometry path reads fine. A declared covering that turns out to be unusable in the DATA (every sampled value null — a struct column built from a schema template and never populated — or a child whose physical type is not `f64`) warns and re-samples the geometry column instead of failing, so a broken sidecar cannot turn a working `auto` into an `AutoZoomNoSignal` whose message blames distinct locations; the retry is bounded by the same 200k-row cap. Both paths are pure functions of the same f64 bboxes and resolve identical zooms, pinned by `covering_path_matches_the_geometry_path_bit_for_bit`. Estimates: madagascar-adm4 z8 (chosen: z12, by vertex spacing), road-detections z13, open-buildings z14 (pinned in `real_fixtures_choose_pinned_zooms`) |
+| `--max-zoom auto` (#444) — inspired by `-zg`, not a port | Default for `tiles`, Python `convert()`, and Rust `TilesOptions::default()`, with a z16 cap. An entry zoom, representation bands, a magnitude ladder, a tile range, `--preset tippecanoe`, and sharded builds keep 14 when max zoom is unset. Explicit GSD levels use no max zoom. `overview` and Rust `ConvertOptions::default()` keep their fixed zoom of 6. `overview::auto_zoom` (`MaxZoom::resolve`): a deterministic systematic sample of at most 200k rows (`AUTO_ZOOM_SAMPLE_CAP`) from the row groups `--bbox`/`--filter` select, each sampled row's bbox read from the file's f64 bbox covering struct when one is declared (#693 — only that column is projected; no geometry bytes touched) or else from the GeoArrow scalar (no `geo::Geometry` conversion; non-sampled rows are never converted), then the per-feature bbox/filter tests. Signals, in Web Mercator meters (lon/lat input is projected first): the **median bbox diagonal** over features with a positive extent, and the **10th percentile** of Morton-order gaps between distinct centers (× `sqrt(sample fraction)` for subsample thinning). `resolvable = min(...)`; the zoom is the finest whose **256 px** tile pixel is ≤ `resolvable / 2`, clamped to `[min_zoom, 16]` (`auto:N`, #793, lowers the upper bound to `N`; `N` above 16 changes nothing, above 30 or below `min_zoom` is rejected by validation). With no signal, `tiles` / `convert()` warn and use 14; `overview --max-zoom auto` still returns `ConvertError::AutoZoomNoSignal`; `min_zoom > 16` → `AutoZoomMinAboveCeiling`. That zoom is the **estimate**, and two rules can only deepen it, under the same upper bound: z10 (`AUTO_MIN_DETAIL_ZOOM`), and the 4096-unit grid step ≤ half the 25th-percentile gap between consecutive vertices. A z12 minimum with no vertex rule was measured and rejected: it drew nearly the same map up to z15 and made the deepened archives 1.8 to 2.8 times larger. When a rule deepens the pick, thinning keeps counting from the estimate (`ConvertOptions::thinning_base_zoom`), as tippecanoe's drop rate counts from its base zoom (`-B`, which `-Bg --smallest-maximum-zoom-guess` sets to the guessed zoom while the archive goes deeper) rather than from `-z`: zooms below the estimate select the features they did before, and every zoom from the estimate down keeps what the estimate keeps, each feature as its own row: lines are not coalesced there, and simplification removes vertices only, never a feature, part or ring (a point or square `--representation` band still represents polygons its own way). A polygon under one GSD² is drawn from the source there, because its few simplified vertices can round to a line in the tile grid (a polygon under a few square tile units can still round away, as it does at the same explicit `--max-zoom`) | `-zg` (`main.cpp`, the `guess_maxzoom` block, ~L2278–2440): sorts features by a 32-bit quadkey index and takes the log of consecutive **index deltas** (Welford mean/σ), `nearby = exp(mean − 1.5σ)` converted to "feet" empirically (`sqrt(nearby) / 33`), halved ("one zoom level beyond"); lines/polygons add the **geometric mean of intra-feature vertex spacing / 8** (`want2 = exp(dist_sum / dist_count) / 8`), which only raises the zoom. Both resolve at the full **4096-unit** tile extent: `ceil(log2(360 / want_deg) − full_detail)`, `full_detail = 12`; capped at `32 − full_detail` (z20). With no distinct locations and no vertex spacing it exits: "Can't guess maxzoom (-zg) without at least two distinct feature locations" (unless `--smallest-maximum-zoom-guess`) | Every measurement differs, deliberately. (1) Resolution: tippecanoe resolves `want` at 4096 units/tile, which lands 4 zooms finer than resolving the same distance at 256 px; that is what makes `-zg` archives famously deep. We resolve "half the typical detail" at 256 px for the estimate, which is the zoom a feature is legible at, and cap at z16 rather than z20. The vertex rule then uses the 4096-unit grid, as `-zg` does. (2) Extent vs vertex spacing: a median bbox diagonal is one scalar per feature from the sampled bbox, while vertex spacing needs coordinates, so it is measured on a bounded sample: at most 8 row groups and 20k features, with the same bound under `--bbox`, `--filter` and `--mask`, never for a points-only input, or when the estimate is already at the upper bound. The added cost is one read of those row groups' geometry column. A percentile replaces tippecanoe's geometric mean, which a few long segments pull up. Median + positive-only extents keep points from zeroing the estimate (mixed inputs). (3) Spacing: a percentile of real Morton-ordered center gaps in meters instead of log index deltas and an empirical feet conversion. (4) Footer-only statistics (whole-file bbox + row count) were measured and rejected: on `open-buildings` they imply ~566 m spacing vs a ~28 m median building, a >20× error from how populated the bbox is. (5) Estimated before the conversion rather than from pass 1's own bbox scan, so `LevelPlan`/`check_zoom_ceiling` (#371) keep a concrete zoom. The conversion (or the tiles facade) estimates over the source it then converts (`ConvertOptions::auto_max_zoom`, #788), and a remote sample is staged before it is read, so the passes reuse the staged chunks; the cost is one extra read of ONE column of the selected row groups (bounded conversion, not bounded I/O): on covered input (#693) the bbox covering struct — a few percent of the geometry column's bytes, so a remote estimate no longer pre-reads the dominant column — else the geometry column. An f32 covering (spec-legal, Overture-style) is NOT used: its rounded bounds are not bit-identical to the geometry-derived f64 bboxes and could move a marginal zoom, so the covering fast path requires all four fields `f64` (what gpio writes) and anything else keeps the geometry path; null covering values skip the row exactly as null geometries do (the spec ties the two), and an INVERTED envelope (`xmin > xmax`, the spec's antimeridian wraparound form) is SWAPPED rather than skipped: the geometry path has no inverted case, since `BboxAcc` is a min/max over the coordinates and so yields exactly that planar envelope, and skipping would drop the row from one path only — a Fiji- or Chukotka-only extract where every feature crosses would then sample nothing and fail on a file the geometry path reads fine. A declared covering that turns out to be unusable in the DATA (every sampled value null — a struct column built from a schema template and never populated — or a child whose physical type is not `f64`) warns and re-samples the geometry column instead of failing, so a broken sidecar cannot turn a working `auto` into an `AutoZoomNoSignal` whose message blames distinct locations; the retry is bounded by the same 200k-row cap. Both paths are pure functions of the same f64 bboxes and resolve identical zooms, pinned by `covering_path_matches_the_geometry_path_bit_for_bit`. Estimates: madagascar-adm4 z8 (chosen: z12, by vertex spacing), road-detections z13, open-buildings z14 (pinned in `real_fixtures_choose_pinned_zooms`) |
 | GeometryCollections (export, #431) | Split at MVT encode (`LayerBuilder::add_feature`) into at most three single-type features per tile — one `MultiPolygon`, one `MultiLineString`, one `MultiPoint` — with the collection's id and tags; nested collections flatten; `Line`/`Rect`/`Triangle` encode as line/polygon. Whatever still encodes to nothing is counted — `encode_dropped_features` (nothing to encode: empty geometry or collection; warned about) and `encode_quantized_features` (collapsed at the tile extent; expected, informational) | Splits a GeoJSON `GeometryCollection` at **read** time into one feature **per member** with the same id and properties (`read_json.cpp`, `serialize_geojson_feature`; cited from memory — the tippecanoe source is not vendored here) | Grouping by kind emits fewer features and shares a `--feature-id` across at most three of them instead of one per member; the rendered content is the same. Splitting at encode rather than at read keeps the overview file's `GeometryCollection` rows intact (the convert already carries them through, `hostile.rs::geometry_collection_passes_through`) |
-| Stable MVT feature ids (export, `--feature-id`, #443) | Only integer (`Int8`..`Int64`, `UInt8`..`UInt64`) and `DECIMAL(p,0)` columns are accepted; strings, floats, scaled decimals and dictionary-encoded columns are rejected at resolution. Every row of the overview file (all levels) is checked **up front, before the output is created**, in one column-projected read that skips row groups whose Parquet statistics prove validity (zero nulls, non-negative min); a null, negative or >`u64::MAX` value is `ExportError::InvalidFeatureId` naming the overview-file row (not the source row: the convert reorders) and its level. Also rejected: the `--feature-order` column and any `--accumulate-attribute` column (from the file's clustering provenance at export; from the flags on `tiles` before the convert). Aggregates: a cluster carries its representative's id, a coalesced chain its highest-priority member's, a #384 carrier its own; duplicates are not checked | `--use-attribute-for-id` accepts any numeric attribute, parsing numeric strings and integral doubles; it only *warns* on a non-numeric or fractional id, and a numeric string with a leading `-` goes through `strtoull`, whose two's-complement reinterpretation is accepted whenever printing it back reproduces the input (`serial.cpp`), so `"-5"` silently becomes id `18446744073709551611` | Issue #443 asks for hard errors instead of that silent reinterpretation. Strings are not parsed because the common string id (Overture GERS) has no lossless `u64` form, and a float column's integrality is a per-value accident: cast or hash to an integer with `gpio`/DuckDB first. Matched: the column is moved to the feature id and never *also* published as a property (mapbox/tippecanoe#738), independent of `--include-property`/`--exclude-property` naming it. The no-flag default emits no id at all, as tippecanoe does (#443). `tiles`, `export-pmtiles`, `pyramid` and the matching Python functions all take it (#779) |
+| Stable MVT feature ids (export, `--feature-id`, #443) | Only integer (`Int8`..`Int64`, `UInt8`..`UInt64`) and `DECIMAL(p,0)` columns are accepted; strings, floats, scaled decimals and dictionary-encoded columns are rejected at resolution. Every row of the overview file is checked **up front, before the output is created**, in one column-projected read that skips row groups whose Parquet statistics prove validity (zero nulls, non-negative min); a null, negative or >`u64::MAX` value is `ExportError::InvalidFeatureId` naming the input row, from 0, and the coarsest level that draws it. Also rejected: the `--feature-order` column and any `--accumulate-attribute` column (from the file's clustering provenance at export; from the flags on `tiles` before the convert). Aggregates: a cluster carries its representative's id, a coalesced chain its highest-priority member's, a #384 carrier its own; duplicates are not checked | `--use-attribute-for-id` accepts any numeric attribute, parsing numeric strings and integral doubles; it only *warns* on a non-numeric or fractional id, and a numeric string with a leading `-` goes through `strtoull`, whose two's-complement reinterpretation is accepted whenever printing it back reproduces the input (`serial.cpp`), so `"-5"` silently becomes id `18446744073709551611` | Issue #443 asks for hard errors instead of that silent reinterpretation. Strings are not parsed because the common string id (Overture GERS) has no lossless `u64` form, and a float column's integrality is a per-value accident: cast or hash to an integer with `gpio`/DuckDB first. Matched: the column is moved to the feature id and never *also* published as a property (mapbox/tippecanoe#738), independent of `--include-property`/`--exclude-property` naming it. The no-flag default emits no id at all, as tippecanoe does (#443). `tiles`, `export-pmtiles`, `pyramid` and the matching Python functions all take it (#779) |
 | Nested and unsupported property columns (export, #434) | `Struct`/`List`/`LargeList`/`FixedSizeList`/`Map` columns are exported as one JSON string per row (`packed_props::arrow`, written straight into the row buffer), advertised as `String` in `vector_layers.fields`; leaves use the scalar rules (temporal → ISO 8601 string, decimal → number, non-finite float → `null`), a leaf with no rule renders as JSON `null`, a null row carries no property, a `Map` with non-string keys becomes `[[k, v], ...]`. `Dictionary<_, T>` is unwrapped to `T` with one `arrow_cast` pass. `Binary`/`LargeBinary`/`FixedSizeBinary` (and a named-zone `Timestamp`) are dropped: one `log::warn!` per column per export from `resolve_export_columns`, the column listed in `ExportReport::skipped_property_columns`, and `--include-property` naming it is `ExportError::UnsupportedProperty` rather than "unknown". The writer's own bbox covering struct is neither exported nor warned about. `property_columns`, `field_metadata` and the extraction arms gate on the single `is_exportable` predicate | `stringify_value` (`read_json.cpp`, v2.80.0) turns any JSON object or array attribute into an `mvt_string` holding its `json_stringify` text, unconditionally; GeoJSON has no binary or temporal type, so tippecanoe has no dropped-column path and no warning | Matched on the convention (nested → JSON string, the Overture `names`/`sources` case). Divergences: (1) tippecanoe re-serializes the input's JSON text, so member order and number spelling are the parser's; ours are Arrow's field order and serde_json's rendering (`1.5`, not `1.50`), and a nested `NaN` is `null` since JSON has no NaN. (2) Binary is dropped rather than base64-encoded: the issue asks for a warning, not an encoding, and a base64 string a client cannot tell from text is a worse default than a loud omission (`gpio`/DuckDB can hex or base64 it explicitly). (3) The warning and the report entry are ours; tippecanoe cannot lose a column this way. Not JSON-stringified: `Union`, `RunEndEncoded`, `Utf8View`/`BinaryView`, `Float16`, `Interval`/`Duration`, which parquet does not produce on the overview path; they fall into the dropped-and-warned bucket |
 | `-q`/`--quiet` (CLI, #452) | Caps logging at WARN, over `RUST_LOG` too, and silences the status and summary lines of the subcommands that write files. Warnings and errors still print, and so does what `stats` and `validate` print, since that is their result. `-q` with `tiles -v` is a usage error | `-q`/`--quiet`: "Work quietly instead of reporting progress or warning messages", so warnings are silenced too | Warnings stay because several of ours report data loss (features out of the CRS range, skipped property columns, an unbalanced shard plan) that a quiet batch run should still surface |
 | Publication metadata (`name`/`description`/`attribution`; export, `merge`, `pyramid`) | `TilesetMetadata` (`pmtiles_metadata.rs`): an unset field is left out of the archive; `Some("")` writes an empty string. Composed archives resolve each field separately (`MetadataCollector`): an explicit value wins, `""` included; one inherited name or description is kept, and differing ones are left out with a warning (`MergeReport`/`PyramidReport::metadata_conflicts`, printed with `!`); a non-string inherited field is ignored with a warning; every distinct inherited credit is kept, sorted by Rust string order and joined with `" \| "`. Tile-less shard inputs count too, and inputs whose metadata does not decode are listed (`inputs_without_metadata`/`bands_without_metadata`). Inherited values are logged at `info` with the input that carried them. Resolved before any tile is copied or source band tiled; `pyramid`'s GeoParquet bands contribute nothing (`PyramidOptions::export.metadata` is ignored) | `-n` defaults to the output path and `-N` to the resolved name (`main.cpp` ~L3834, `make_metadata` in `mbtiles.cpp` ~L671), so `-n` alone writes the name as the description too; `-A` has no default. `tile-join` keeps the last input's attribution and description, joins differing names with `" + "`, and applies an override only when it is non-empty (`tile-join.cpp`, ~L1220) | Leaving fields unset keeps metadata-free output byte-identical to before. Keeping every credit means a composed map credits every source. Leaving out a name the inputs disagree on avoids order-dependent output from shard or band order without failing a merge that worked before this feature: tippecanoe archives always carry differing filename-derived names. An empty override is the only way to clear an inherited credit. Credit order is input-order independent, and an already-joined credit is not split, so nested merges can repeat a source's name in the joined string |
 | Variable-depth pyramid: precision (export, `--generate-variable-depth-tile-pyramid`, #803) | A stopped tile at zoom z keeps the canonical (finest) level's grid: extent `4096 << (M − z)`, world `M + 12` bits (26 at z14). A candidate whose buffered tile would pass the ±2^24 coordinate clamp at that extent is not probed | Probes and writes stopped tiles on its fixed world-30 grid | A stopped tile draws exactly what the canonical tiles under it would, so overzooming it matches the deeper archive. Coarser than tippecanoe's when M < 18 |
 | Variable-depth pyramid: when a tile stops (#803) | The canonical level's members under the tile, encoded with no valve, must fit both byte caps (`--max-tile-size` raw, `--max-compressed-tile-size` gzip); there is no feature-count cap. A tile that would need the valve descends | Stops when the full-detail tile fits its caps (500 KB compressed, 200,000 features) without dropping | Same idea, our caps |
-| Variable-depth pyramid: stop rule A′ (#803) | A tile may stop only if every coarser level agrees with the canonical one under it: equal point counts and no clustered point (`point_count > 1`) in the buffered tile at every level, and no line or polygon whose entry rung is below the tile's zoom. A blocked tile blocks its ancestors | No such check: it stops on size alone | Stricter: our levels cluster and thin across tile boundaries (a cluster's winner absorbs points from neighboring tiles), so a coarse tile can fit while its levels still differ from the canonical one; stopping there would draw, at the coarse zoom, points the user asked to thin or cluster there. Combinations the rule cannot see (shards, partial files, partitioning mode, polygon thinning, `--line-thinning` above 1, `--drop-lines`/`--drop-polygons`, coverage fill, extents other than 4096, entry ladders without rungs) are refused |
+| Variable-depth pyramid: stop rule A′ (#803) | A tile may stop only if every coarser level agrees with the canonical one under it: equal point counts and no clustered point (`point_count > 1`) in the buffered tile at every level, and no line or polygon whose entry rung is below the tile's zoom. A blocked tile blocks its ancestors | No such check: it stops on size alone | Stricter: our levels cluster and thin across tile boundaries (a cluster's winner absorbs points from neighboring tiles), so a coarse tile can fit while its levels still differ from the canonical one; stopping there would draw, at the coarse zoom, points the user asked to thin or cluster there. Combinations the rule cannot see (shards, partial files, polygon thinning, `--line-thinning` above 1, `--drop-lines`/`--drop-polygons`, coverage fill, extents other than 4096, entry ladders without rungs) are refused |
 | Variable-depth pyramid: serving (#803) | Header `max_zoom` is the deepest stored tile; metadata adds `"tylertoo:variable_depth": {"enabled": true, "canonical_maxzoom": M}`. A server must answer a missing tile with its nearest stored ancestor, overzoomed. `merge` and `pyramid` refuse marked archives | Lowers the global max zoom to the deepest tile written; no metadata marker | The marker lets our own tools refuse to combine an archive whose missing tiles mean "use the ancestor" |
 | MVT attribute value encoding | Shortest exact MVT encoding: a double becomes a 4-byte float when it fits exactly; negative integers use zigzag `sint`. Whole-number doubles stay floats | Same exact narrowing and zigzag encoding (`mvt.cpp:719-724`), plus whole-number doubles become integers (`mvt.cpp:712-755`) | Keeping `1.0` as a float preserves the column's type for typed readers, so a column does not mix integers and floats across features. On default runs, exact narrowing saved 1.26% of archive bytes on 882k Mexico City points (`confidence`), 0.40% on 5.5M Overture places and 0.39% on 4.3M NZ parcels, with no measurable wall-time change. Writing whole-number doubles as integers would save a further 0.17% on NZ parcels, 0.15% on Auckland parcels and nothing measurable on the points |
 | MVT value table order | First-seen order: the order features first use each value | Sorts the table by each value's encoded bytes (`mvt.cpp:384`) | Sorting single-use strings saved 6% on Mexico City points and 10% on Overture places, but grew 2.8M Overture road segments by 4.2%: their per-feature id and JSON strings compress better next to the same feature's other values. It also cost up to 4% more CPU on parcels and admin polygons. A full tippecanoe-style sort grew road layers with an id column by 4-5%, because a number's varint sorts by its low byte first and scatters the tags. These sorts were measured but not shipped; the table keeps first-seen order |
@@ -1315,21 +1300,12 @@ documented f64 limit of 2^500, where the `geo` path returned an empty
 result. `clip_multilinestring_ioverlay` checks every coordinate (finite and
 below `IOVERLAY_MAX_ABS_COORD` = 1e150) and returns empty before calling the
 engine, so a NaN/inf/1e300 vertex still yields "nothing to clip" rather than
-a panic. Since #692 the polygon entry points (`clip_polygon_ioverlay`,
-`clip_multipolygon_ioverlay`, `union_polygons_ioverlay`,
-`repair_polygon_ioverlay`) run the same per-coordinate check and return
-`None` — the "doesn't intersect" / "could not trace" result their callers
-already handle. Two of the four are reachable with hostile coordinates:
-`clip_polygon_ioverlay` from export's clip path, and
-`repair_polygon_ioverlay` from convert's `overview/simplify`, both over
-overview files this process did not write. The other two are guarded for
-one rule rather than a per-caller argument: `mvt.rs` reaches `repair` and
-`union_polygons_ioverlay` through `tile_rings_to_polygon`, whose
-`Vec<(i32, i32)>` rings are bounded by `TILE_COORD_CLAMP`, and
-`clip_multipolygon_ioverlay` has no production caller at all. Note the two
-outcomes differ: `clip` dropping a feature reads as "outside the tile",
-while `repair` returning `None` makes `mvt.rs` emit the ring
-**unrepaired**, so a hostile vertex survives to `snap_tile_coord`.
+a panic. The polygon entry points (`clip_polygon_ioverlay`,
+`clip_multipolygon_ioverlay`, `repair_polygon_ioverlay`) run the same
+per-coordinate check (#692) and return `None`, the "doesn't intersect" or
+"could not trace" result their callers already handle. Hostile coordinates can
+reach `clip_polygon_ioverlay` from export's clip path and
+`repair_polygon_ioverlay` from convert's `overview/simplify.rs`.
 
 **Residual duplicate:** `i_overlay` 4.5.2 stays in `Cargo.lock` because `geo`
 0.33.1 (the latest release at the time of writing) depends on it
@@ -1375,7 +1351,7 @@ provenance columns for filtering), coordinates lifted through tippecanoe's
 
 **DIVERGENCE**: Tippecanoe uses Sutherland-Hodgman in integer tile
 coordinates (0-4096), then cleans every polygon with a wagyu union. We use
-the same Sutherland-Hodgman algorithm in f64 degrees, and route to the
+the same Sutherland-Hodgman algorithm in f64 Web Mercator world units, and route to the
 direct [i_overlay](https://crates.io/crates/i_overlay) 9 only where S-H is
 known to be wrong.
 
@@ -1541,10 +1517,7 @@ lie inside the exterior. Regression tests in `clip.rs`
 `valid_polygon_with_holes_still_takes_the_fast_path_verbatim`); the golden
 guard (`convert_guard_golden`) and the line-clip pins are unchanged.
 
-**Limitations noted, not fixed.** `clip::has_structural_issues` uses an
-absolute 1e-10° duplicate-vertex epsilon, so a polygon under ~1e-9° across
-(0.1 mm) is routed to i_overlay and picks up its grid rounding (4.7 % area
-on a 1e-12° square; 0.005 MVT units at z22 — invisible). i_overlay's
+**Limitations noted, not fixed.** i_overlay's
 float-to-integer grid is set by the joint bbox of subject and clip, so a
 sliver 1e-6 of a tile wide sees ~0.1 % area noise (sub-pixel). i_overlay
 returns empty for coordinates around 1e15 (outside the lon/lat domain; #429
@@ -1563,15 +1536,17 @@ fixtures and writes `target/hostile_geometry_eval/SCORECARD.md`;
 ## Input Contract: gpio-Optimized GeoParquet
 
 The converter assumes (and `tylertoo` recommends) input prepared with
-[geoparquet-io](https://github.com/geoparquet-io/geoparquet-io): WGS84
-(EPSG:4326 — enforced, with a helpful error otherwise), Hilbert-sorted,
-bbox-covered, sane row-group sizing. Hilbert order within each level comes
-from the sorted-input contract — the pipeline never re-sorts.
+[geoparquet-io](https://github.com/geoparquet-io/geoparquet-io): Hilbert-sorted,
+bbox-covered, sane row-group sizing. EPSG:4326 and EPSG:3857 are read as they
+are. Input in another CRS that declares a usable EPSG code is reprojected to
+EPSG:4326 as it is read (`reproject.rs`, #670); anything else is refused with
+the `gpio` command that fixes it. The pipeline never re-sorts: tiles inherit
+their row order from the input.
 
 ### The unsorted-input warning (#768)
 
 The size valves read file order as spatial order: merge takes each
-feature's gap from the row before it, and drop ranks a point by its input
+feature's gap from the tile's member before it, and drop ranks a point by its input
 row, which spreads the kept points evenly only over sorted rows. So
 pass 1 checks the order and records `Diagnostic::UnsortedInput`, which
 names `gpio sort hilbert` for the input. The CLI logs it and repeats it in
@@ -1618,14 +1593,16 @@ so the banded NZ file scored 0.014 against Hilbert's 0.0076.
 
 ## Output Layout: Footer Discipline
 
-The writer suppresses Parquet min/max statistics on the WKB geometry column
+The writer suppresses Parquet min/max statistics on geometry
 and high-cardinality string/binary property columns by default
-(`--full-column-stats` opts back in); the bbox covering struct and `level`
-column always keep full stats — they are the pruning index. Row groups are
-sized **per level** (`--row-group-size` is a per-level cap; levels never
-share a row group, spec §4.2). Rationale and numbers: the H1 revision note
-in [`benchmarks/overview/RESULTS.md`](https://github.com/geoparquet-io/tylertoo/blob/139aa99/benchmarks/overview/RESULTS.md) (in git history since #810; a 631k-feature file's footer dropped
-8.84 MB → 0.24 MB).
+(`--full-column-stats` opts back in). The bbox covering, `extent` and `level`
+always keep full statistics, because readers select row groups by them.
+Row groups end on a row count or on the bytes waiting (`GroupCap`), both
+counted from the rows alone, so the file does not depend on batching or the
+memory profile. `--row-group-size` sets the row count; in a product file each
+group holds one entry level, and the policy can scale the count by zoom.
+Numbers: a 631k-feature file's footer dropped
+8.84 MB → 0.24 MB ([`benchmarks/overview/RESULTS.md`](https://github.com/geoparquet-io/tylertoo/blob/139aa99/benchmarks/overview/RESULTS.md), revision H1, in git history since #810).
 
 ## StreamingPmtilesWriter
 
@@ -1688,16 +1665,15 @@ section above). One `open`+`write` per checkpoint interval, not per tile.
 **Background writeback.** On Linux, a tail-layout writer also runs one thread that
 `fdatasync`s `<output>.partial` each time another 8 MiB of tiles reaches the
 file, so the kernel writes the archive while export still computes. Without
-it, `finalize`'s sync waited on the whole archive's dirty pages at the end:
-0.47 s of a 4 s `lines` run, 1.25 s of 6.1 s on `wideprops`, 2-9 s on `brmt`.
-With it that sync takes about 0.01-0.1 s. Durability is unchanged: the
+it, `finalize`'s sync waited on the whole archive's dirty pages at the end
+(ea145e7c). Durability is unchanged: the
 thread stops before every assembly (a checkpoint restarts it), and the tail
 sync and then the prefix sync still run in that order. Its first sync error
 fails that checkpoint or `finalize` and stays latched for every later one,
 because a writeback error reported to its descriptor might not reach the
 assembly's own sync. A `sync_file_range` on the appending thread was
-measured too: it blocked that serial thread in block-layer throttling for
-0.2-1.2 s. On other platforms there is no thread and finalize syncs as before:
+measured too: it blocked that serial thread in block-layer throttling.
+On other platforms there is no thread and finalize syncs as before:
 macOS `sync_data` is `F_FULLFSYNC` and Windows' is `FlushFileBuffers`, full
 drive-cache flushes too costly every 8 MiB, and the gain was only measured
 on Linux. The thread only saves time, so if it cannot start (spawn or
@@ -1744,34 +1720,51 @@ crates/core/src/
 │   ├── config/keywords.rs # Shared keyword syntax and core-derived runtime defaults
 │   ├── convert.rs      #   convert_to_overviews() orchestration
 │   ├── export.rs       #   Overview GeoParquet → PMTiles export
+│   ├── export/file.rs  #   The overview file an export reads
+│   ├── export/plane.rs #   The plane the export works in: world units on the file's grid
 │   ├── export/plan.rs  #   Level zooms, wave sizing, density guard
 │   ├── export/driver.rs #  Level-group schedule and admission, level driver, tile writes
 │   ├── export/store.rs #   Members, the member store and its spill format
-│   ├── export/scan.rs  #   Scan pass: per-tile counts, bbox coverings, partitions, the #768 valve prediction and its price samples
+│   ├── export/scan.rs  #   Scan pass: per-tile counts, partitions, the #768 valve prediction and its price samples
 │   ├── export/valve_predict.rs # #768 predictor state and the valve floors' fade
-│   ├── export/collect.rs # Wave collect: band reads, clip, tile fan-out, world-edge wrap
+│   ├── export/collect.rs # Level reads, the coarse levels' shared read, clip, tile fan-out, world-edge wrap
 │   ├── export/encode.rs #  Within-tile order, MVT encode, joined-tile fitter
 │   ├── export/valve.rs #   Size valve: drop, merge and shed to fit; floors applied, point rank
-│   ├── export/columns.rs # Geometry and property columns, JSON values, CRS
+│   ├── export/coalesce_valve.rs # The merge step of the size valve: gaps and thresholds
+│   ├── export/coverage_fill.rs # Coverage fill under coarse tiles (#750)
+│   ├── export/variable_depth.rs # Variable-depth tile pyramid (#803)
+│   ├── export/columns.rs # Property columns, JSON values
 │   ├── export/tests.rs #   Shared fixtures and end-to-end export tests
 │   ├── export/tile_data.rs #   A tile's MVT bytes and the gzip cached for exactly them
 │   ├── disk.rs         #   One conservative disk footprint per conversion, per volume
 │   ├── hostile.rs      #   Hostile-input hardening tests
-│   ├── level.rs        #   Footer metadata model, SPEC_VERSION
-│   ├── reader.rs       #   Overview file reader (level-banded row groups)
+│   ├── level.rs        #   Footer metadata model (`generalization`), GSD and zoom helpers
+│   ├── levels.rs       #   The feature-once overview file (`geo:overviews` 0.3, #840)
+│   ├── levels/writer.rs #  Writes either layout, product or working
+│   ├── levels/reader.rs #  Reads one level, in input order
+│   ├── levels/check.rs #   The conformance rules of a kept file (§6.2)
+│   ├── reader.rs       #   What opening an overview file can fail with
+│   ├── writer.rs       #   Writer option types, reserved column names, parallel WKB and
+│   │                   #   Parquet encodes, the `geo` footer
+│   ├── memory.rs       #   The run's memory budget: one probe, one allowance, the grants
+│   ├── memory_limit.rs #   How much memory this process may use
 │   ├── simplify.rs     #   World-space RDP simplification (GSD tolerance)
-│   ├── pipeline.rs     #   Single-read pass-2 engine (#213): fans each batch to all levels
+│   ├── junction.rs     #   Junction pins for shared-border simplification (#802)
 │   ├── read.rs         #   Ordered input reading (#494, #538): sequential, or reader
 │   │                   #   workers over row-group segments merged back in order
 │   ├── plan_state.rs   #   Convert plan artifact (--save-plan/--plan): the persisted
 │   │                   #   pass-1 + assignment result, Arrow IPC + fingerprint
-│   ├── stream.rs       #   Two-pass streaming orchestration (pass-1 scan; pass-2 → pipeline.rs)
-│   ├── tiles.rs        #   The one-shot GeoParquet → PMTiles facade (#439): convert →
-│   │                   #   intermediate overview → export, owning the whole product
-│   │                   #   policy (intermediate lifecycle, preflights, shard outcomes,
-│   │                   #   combined report) and TilesOptions { convert, export } with
-│   │                   #   its one validate(). CLI `tiles` and Python convert() are callers
-│   └── writer.rs       #   Level-banded GeoParquet writer
+│   ├── stream.rs       #   Conversion stages: pass-1 scan, assignment, pass-2 setup
+│   ├── entry.rs        #   Which rows draw at which levels, and what
+│   ├── pass2.rs        #   Pass 2: one read, folds each row to every level it draws at
+│   ├── pipe.rs         #   Scoped producer→consumer channel and the batch window
+│   └── tiles.rs        #   The one-shot GeoParquet → PMTiles facade (#439): convert →
+│                       #   intermediate overview → export, owning the whole product
+│                       #   policy (intermediate lifecycle, preflights, shard outcomes,
+│                       #   combined report) and TilesOptions { convert, export } with
+│                       #   its one validate(). CLI `tiles` and Python convert() are callers
+├── world.rs            # The Web Mercator world grid (#870): projection, snap and the
+│                       # packed form of a geometry
 ├── untrusted.rs        # The one owner of Parquet and Arrow IPC reader
 │                       # construction (#779): footer pre-check (#690),
 │                       # chunk-range check (#430), the panic boundary around
@@ -1834,6 +1827,7 @@ crates/core/src/
 │                       # share one compression; the cap is export's grant
 ├── dedup.rs            # Tile deduplication (XXH3)
 ├── quality.rs          # CRS extraction + WGS84 validation
+├── reproject.rs        # Reprojection of projected input to EPSG:4326 as it is read (#670)
 └── wkb.rs              # WKB round-trip helpers
 
 crates/cli/src/main.rs  # Subcommands: tiles (facade), overview, validate,
@@ -1848,29 +1842,20 @@ crates/python/src/lib.rs # pyo3 bindings: convert (facade), overview,
 version and CRS interpretation (including native Parquet Geometry/Geography
 annotations), properties, rename provenance, and the geometry's covering.
 Its fields and serialization model are private. `input_set::PartMeta` resolves
-and caches one descriptor per part; partition compatibility and pruning consume
-that descriptor. The two engine entry points use it for geometry and CRS;
-their remaining schema-only adapters are removed by the F1 stage migration.
+and caches one descriptor per part; partition compatibility, pruning,
+geometry decoding and the overview readers consume
+that descriptor.
 
-Overview writers persist an output descriptor under the versioned private
-`tylertoo:resolved_schema` footer key. It describes the physical output fields,
-including generated covering columns. Readers validate persisted facts against
-the physical schema and GeoParquet declarations before exposing a descriptor;
-older overview files resolve once on open. Row-group bounds come from actual
-footer statistics, not a serialized copy of the input's extent. Export and
-auto-zoom consume the descriptor, and `OverviewReader::open` runs the same
-metadata and cluster-sum conformance checks as `validate`.
+An overview file carries no copy of the descriptor. Its footer keys are `geo`,
+`geo:overviews` and the Arrow schema; a reader resolves the descriptor from
+them on open. Row-group bounds come from the footer's statistics. Opening a
+file for export checks the footer; `validate` also reads the rows.
 
-A marked partial shard overview is readable but fails the complete-pyramid
-conformance check; export continues to enforce its recorded zoom ceiling.
-Every other failed conformance check prevents opening the reader.
-
-Spatial shard outputs also carry `tylertoo:source_subset=true`, validated by
-the descriptor. Each level is independently cropped, so its point-count sum
-need not equal the canonical band's sum. The shared validator still checks
-types and count statistics; whole-source mass equality applies to complete,
-unsharded files. Both engines set this provenance through the shared writer
-options builder.
+A coarse job's partial file is readable but fails the `complete_pyramid`
+check, and export enforces its recorded zoom ceiling. A file converted with
+`--shard` carries `generalization.source_subset: true`. The clusters of a shard
+can have members in another shard, so the marker exempts the file from one
+rule: that every level stands for the same number of points.
 
 Sampling and covering-based row-group pruning share the descriptor's CRS
 range validation over both extrema of all four covering leaves. A rejected
@@ -1879,13 +1864,6 @@ usable bounds. Sampling additionally requires Float64 leaves for exact
 equivalence with geometry-derived signals.
 Ordered infinite bounds retain their empty-envelope pruning semantics but
 cannot supply a finite sample.
-
-Legacy clustered overview shards from tylertoo 0.8.x and earlier lack the
-subset marker. When their level sums differ, validation, reader open and
-export refuse them with a versioned error requesting recreation from the
-original GeoParquet. An unmarked old file cannot safely distinguish spatial
-cropping from invalid cluster counts; legacy files with conserved sums
-remain readable.
 
 ### Cascade square dithering (#749)
 
@@ -1941,18 +1919,13 @@ including above the aggregate square-count peak.
 
 Archives do not mark placeholder provenance or canonical parts, so this is
 an observable feature-cohort check, not a proof of every part's dither.
-It requires source-unique ids. With EPSG:3857 source geometry and the e2e
-matrix's default GSD base 1024 / extent 4096, placeholders are four tile
-units across (five allowing quantization). Those settings alone do not
-suffice for geographic source CRS: placeholders are square in source
-units, so EPSG:4326 squares at latitude 60 project to about 4x8 tile units
-and are rejected by the square classifier. Tile latitude alone cannot
-resolve this because the archive does not identify the source CRS. The
-decay classifier supports projected EPSG:3857 placeholders; it does not
-verify geographic placeholders at such latitudes. Large source squares
+It requires source-unique ids. At the e2e matrix's default GSD base 1024 and
+extent 4096, placeholders are squares four tile units across at every latitude and
+for every input CRS, because their side is measured in Web Mercator. The check
+accepts one unit more. Large source squares
 and features with larger instances are ineligible. An expected decay check
 fails if no cohort reaches 32 features with a three-zoom comparison,
-including when CRS or extent/GSD settings make placeholders unrecognizable.
+including when extent or GSD settings make placeholders unrecognizable.
 On the merged #883 defaults, Moldova's z8 cohort has 70 ids
 and only two survive at z5; its exemption is removed. The original defect
 still fails on `origin/main`: open-buildings with `--verbatim

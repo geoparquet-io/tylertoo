@@ -49,8 +49,8 @@
 //!
 //! # Canonical level (identity path)
 //!
-//! The canonical (finest) level reproduces the source geometry
-//! value-for-value (spec §2.4, Q1). Passing `gsd_meters == 0.0` (or any
+//! The canonical (finest) level draws the source geometry: only the grid
+//! moves its coordinates (spec §2.3). Passing `gsd_meters == 0.0` (or any
 //! `factor * gsd_meters <= 0`) yields a **bit-identical** clone via
 //! [`simplify_for_level`] with no simplification, gating, or dropping — an
 //! explicit, tested identity path rather than an emergent one.
@@ -93,7 +93,7 @@ const MIN_LINESTRING_POINTS: usize = 2;
 /// Collapse modes:
 /// - [`Auto`](CollapseMode::Auto) (default): acts as [`Square`](CollapseMode::Square).
 /// - [`Drop`](CollapseMode::Drop): the feature is omitted.
-/// - [`Point`](CollapseMode::Point) (`--collapse`, spec Q4 opt-in): replaced
+/// - [`Point`](CollapseMode::Point) (`--collapse`, spec §7.5): replaced
 ///   by a representative [`Point`]. Changes the geometry type.
 /// - [`Square`](CollapseMode::Square) (`--collapse-square`): replaced by a
 ///   ~1×tolerance placeholder **square** anchored at the representative
@@ -105,7 +105,7 @@ const MIN_LINESTRING_POINTS: usize = 2;
 pub enum CollapseMode {
     /// Omit the collapsed feature (the default before #745).
     Drop,
-    /// Replace with a representative point (centroid; spec Q4 opt-in).
+    /// Replace with a representative point (centroid; spec §7.5).
     Point,
     /// Replace with an area-dithered ~1×tolerance placeholder square
     /// (tippecanoe tiny-polygon reduction, #279).
@@ -324,7 +324,7 @@ pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// Simplify one feature's geometry for a level of the given GSD.
 ///
 /// See the module documentation for the full tolerance / gate / identity
-/// model. Summary of per-kind rules (spec §2.1, §7.5):
+/// model. Summary of per-kind rules (spec §7.5):
 ///
 /// - **Point / MultiPoint**: passed through untouched.
 /// - **LineString**: simplified; dropped if degenerate (`< 2` distinct
@@ -391,7 +391,7 @@ pub(super) fn simplify_for_level_checked(
         tol
     };
 
-    // Canonical / identity path (spec §2.4, Q1): a zero tolerance means "this
+    // Canonical / identity path (spec §2.3): a zero tolerance means "this
     // is the canonical level" — return the geometry bit-identical, with no
     // simplification, gating, or dropping.
     if tol <= 0.0 {
@@ -399,7 +399,7 @@ pub(super) fn simplify_for_level_checked(
     }
 
     match geom {
-        // Points carry no reducible vertices and are never gated (spec §2.1).
+        // Points carry no reducible vertices and are never gated.
         Geometry::Point(_) | Geometry::MultiPoint(_) => (Simplified::Keep(geom.clone()), true),
 
         Geometry::LineString(ls) => match simplify_linestring_checked(ls, tol) {
@@ -2107,7 +2107,7 @@ pub(super) fn carrier_square(
 }
 
 /// Resolve a collapsed polygon per the [`CollapseMode`] (#279): drop by
-/// default, a representative [`Point`] at the polygon centroid (spec Q4,
+/// default, a representative [`Point`] at the polygon centroid (spec §7.5,
 /// `--collapse`), or an area-dithered placeholder square
 /// (`--collapse-square`, [`squarify_polygon`] with the placeholder `side`).
 fn collapse_polygon(poly: &Polygon<f64>, mode: CollapseMode, side: f64) -> Simplified {

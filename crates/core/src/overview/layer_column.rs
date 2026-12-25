@@ -18,8 +18,8 @@
 //!   tippecanoe does not write `tippecanoe.layer` either.
 //! - The size caps apply to the combined tile. Only oversized joins reread
 //!   retained overviews and run the size valve across all layers.
-//! - DIVERGENCE FROM TIPPECANOE: density gaps retain each overview row
-//!   group's predecessor rather than one global stream across layers.
+//! - DIVERGENCE FROM TIPPECANOE: density gaps are taken from the layer's
+//!   previous member in the tile rather than one global stream across layers.
 //! - At most [`MAX_LAYERS`] layers.
 
 use std::collections::BTreeMap;

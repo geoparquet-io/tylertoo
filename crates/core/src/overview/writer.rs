@@ -77,12 +77,12 @@ pub enum RowGroupSizePolicy {
     Constant,
     /// The cap **doubles per zoom step below the finest level's zoom**:
     /// `cap(level) = max_row_group_size << (finest_zoom − level_zoom)`,
-    /// saturating. Rationale: a viewport rendered at zoom `z` covers ~4× the
-    /// ground area of one at `z+1`, so the coarser a level is, the larger the
-    /// slice of its band any real viewport reads anyway — bigger row groups
-    /// there cost little pruning but cut request round trips. The finest
-    /// level keeps the exact `max_row_group_size` cap for tight
-    /// bbox pruning. Levels without zoom metadata fall back to the base cap.
+    /// saturating. `level` is the one that the row group's features enter at.
+    /// A viewport at zoom `z` covers ~4× the ground area of one at `z+1`, so
+    /// it reads most of a coarse level's features anyway: bigger row groups
+    /// there cost little pruning and take fewer requests. The features that
+    /// enter at the finest level keep the exact `max_row_group_size` cap.
+    /// Levels without a zoom fall back to the base cap.
     ZoomScaled,
 }
 

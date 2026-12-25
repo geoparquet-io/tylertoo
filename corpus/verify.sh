@@ -280,8 +280,8 @@ done
   echo "It is the cost of what each feature draws at every level."
   echo
   echo "Note: the **levels** count can be smaller than the requested zoom span"
-  echo "when coarse levels would be empty or identical — the writer merges/omits"
-  echo "empty levels and renumbers (spec §7.3), so e.g. a 0..14 request over a"
+  echo "when coarse levels would be empty: the writer omits"
+  echo "empty levels (spec §7.3), so e.g. a 0..14 request over a"
   echo "sparse dataset may emit fewer bands."
   echo
   echo "## Determinism"
@@ -333,9 +333,8 @@ done
   echo "For \`polygons-ftw-moldova-large\` total vertex count dips once"
   echo "coarse→fine (level 7→8) even though feature count rises. This is a wide"
   echo "feature-size distribution (coarse levels keep a few very large fields;"
-  echo "the next level adds many tiny ones), not a spec violation — §2.2 only"
-  echo "requires that a feature visible at level *k* appears at all finer levels"
-  echo "(feature-count monotonicity, which holds). Recorded as a note."
+  echo "the next level adds many tiny ones), not a spec violation: the"
+  echo "spec sets no rule for vertex counts. Recorded as a note."
   echo
   echo "## Raw notes (per dataset)"
   echo

@@ -13,7 +13,8 @@
 //!
 //! # DIVERGENCE FROM TIPPECANOE: coordinate space
 //! Tippecanoe operates in integer tile coordinates (0-4096).
-//! We operate in f64 geographic coordinates to avoid coordinate conversion overhead.
+//! We operate in f64 Web Mercator world units (`crate::world`) and round to tile
+//! units after the clip.
 //! The algorithm is identical; only the coordinate space differs.
 //!
 //! # Performance

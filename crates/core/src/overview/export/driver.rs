@@ -83,11 +83,6 @@ pub(super) fn plan_level_groups(
 /// below [`PARTITION_WAVE_MIN`] partitions of `partition_target` (the
 /// narrowest full wave the serial loop holds), so a small export's levels
 /// still overlap. A `member_cap` of 0 is the serial schedule.
-///
-/// TODO(docs): `context/ARCHITECTURE.md` still gives every profile the slack
-/// cap and the one-wave window, and `context/PROFILING.md` lists
-/// `window_wait` without saying it is `bounded` only. The former's early-fill
-/// paragraph is stale too: see [`GroupGate::early_fill_grant`].
 pub(super) fn group_schedule(
     member_cap: usize,
     plans: &[LevelPlan],

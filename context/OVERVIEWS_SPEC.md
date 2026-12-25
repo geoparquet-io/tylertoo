@@ -1,42 +1,36 @@
 # GeoParquet Overviews Specification
 
-Version: `0.2.0`
-Status: Draft — v0.1.0 design decisions (§11) APPROVED by maintainer
-2026-07-02; the point-clustering (§12) and line-coalescing (§13)
-extensions consolidated into this version 2026-07-03. Implementation
-may proceed against this document.
+Version: `0.3.0`
+Status: Draft
 License intent: CC BY 4.0
 Standardization target: candidate official GeoParquet extension via
 the opengeospatial/geoparquet process (the `covering` path into 1.1)
 
-This document specifies **COG-style multi-resolution overviews** embedded
-in a GeoParquet file. It defines a physical layout, a footer metadata
-schema, and read/write protocols that let a client fetch only the
-resolution band it needs over HTTP range requests, while the file remains
-a fully valid GeoParquet 1.1 file readable by any existing tool.
+This document specifies **multi-resolution overviews** embedded in a
+GeoParquet file. Each source feature is stored once, with its source
+geometry and with one generalized geometry for each level it draws at.
+A client reads only the row groups and the column of the level it needs
+over HTTP range requests. The file remains a valid GeoParquet 1.1 file
+that any GeoParquet tool can read.
 
 It is designed for standardization through the **official GeoParquet
 spec process** (opengeospatial/geoparquet): the metadata is structured
 so it can be merged into the `geo` file metadata as a spec-level
 extension (as `covering` was in 1.1), and it incubates under its own
-footer key until then. The layout concepts of `partitioning` mode
-(§2.3) are shared with the third-party COGP draft (Kanahiro); COGP
-interop is an optional courtesy (§3.1), not a design constraint.
+footer key until then.
 
-Two opt-in extensions are part of this version: point clustering
-(§12) and line coalescing (§13). Both are additive: a file that does
-not opt in is unaffected, and a file that does opt in remains a valid
-baseline overview file for readers that ignore the extension columns
-and metadata (§3.8).
+Point clustering (§12) and line coalescing (§13) are optional parts of
+this version. A file that uses them has extra columns, which a reader can
+ignore.
+
+Format 0.2 stored each level as its own rows; readers refuse it, so
+convert the source again.
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY, and
 OPTIONAL are to be interpreted as in RFC 2119. Sections and blocks
 labeled **(informative)** carry no conformance requirements; RFC 2119
 key words appearing inside informative text describe requirements
 stated normatively elsewhere.
-
-The v0.1.0 open questions were all resolved by maintainer review;
-the resolution record is kept in §11 (informative).
 
 ---
 
@@ -46,43 +40,45 @@ the resolution record is kept in §11 (informative).
 
 Provide "COG for vector": a single self-describing GeoParquet file that
 carries several precomputed generalizations of a dataset at increasing
-levels of detail, so that a renderer can request a coarse overview cheaply
-and progressively refine, and an analyst can recover the exact source data
-with a single predicate.
+levels of detail. A renderer can request a coarse overview cheaply and
+progressively refine it. An analyst reads the source data from the same
+file by leaving out the columns this format adds.
 
 ### 1.2 Terms
 
 - **Overview file**: a GeoParquet 1.1 file conforming to this spec.
-- **Level**: a logical rendering-detail band, numbered `0` (coarsest) to
-  `L-1` (finest). A level is materialized as a contiguous run of Parquet
-  row groups and identified in metadata.
-- **GSD (ground sample distance)**: the approximate smallest ground
-  distance, **in meters**, that is independently meaningful at a level.
-  GSD governs which features/vertices survive at a level; it is not an
-  accuracy guarantee. Always meters, regardless of the file CRS (§7.1).
-- **Canonical level**: the single level whose rows reproduce the source
-  dataset value-for-value (§2.4). In `duplicating` mode this is the finest
-  level; in `partitioning` mode the union of all levels is canonical
-  (§2.3).
-- **Generalization**: the process of producing a coarser rendering —
-  feature thinning (dropping whole features), simplification (vertex
-  reduction), and optional collapse (e.g. polygon → point).
-- **Covering**: the GeoParquet 1.1 `bbox` covering struct column
-  (`xmin, ymin, xmax, ymax`) with per-row-group statistics, used for
-  spatial pruning.
-- **Row group (RG)**: a Parquet row group. RG indices are zero-based.
+- **Level**: one rendering scale. A level has an index and a GSD, and
+  usually a zoom. A lower index is a coarser level.
+- **GSD (ground sample distance)**: the approximate smallest distance,
+  **in Web Mercator meters**, that is independently meaningful at a level.
+  GSD governs which features and vertices survive at a level; it is not an
+  accuracy guarantee (§7.1).
+- **Entry level**: the coarsest level a feature draws at.
+- **Finest level**: the last level in the footer's list. In a complete
+  file, it draws the source geometry moved to grid cells (§2.3).
+- **Source geometry**: the primary geometry column, unchanged from the
+  source.
+- **Level geometry**: the geometry a feature draws at one level.
+- **Grid cell**: one of the `2^grid_bits` steps on each axis of the Web
+  Mercator square (§4.6).
+- **Packed geometry**: a level geometry encoded as grid-cell steps (§4.7).
+- **Generalization**: the process of producing a coarser rendering:
+  feature thinning (leaving out whole features), simplification (vertex
+  reduction), and optional collapse (for example, polygon to point).
+- **Covering**: the GeoParquet 1.1 `bbox` struct column
+  (`xmin, ymin, xmax, ymax`) of the source geometry.
+- **Row group**: a Parquet row group. Row-group indexes are zero-based.
 
-### 1.3 Relationship to prior art
+### 1.3 Relationship to prior art (informative)
 
-- **COGP** (third-party draft; feature-level, no simplification,
-  prefix reads): this spec's `partitioning` mode shares its concepts;
-  we deliberately keep its `gsd` and `row_group_end` field semantics
-  so a compatibility key is cheap to emit (§3.1).
-- **Cloud Optimized GeoTIFF / COPC**: the `duplicating` mode borrows the
-  COG read model — one level band is a complete, self-contained rendering
-  of the whole dataset; a reader fetches exactly one band.
-- **ESRI Spatially Optimized Parquet**: rejected model (per-scale geometry
-  *columns*). We use extra *rows*, not extra columns (§2.1).
+- **Cloud Optimized GeoTIFF**: like a COG, the file holds precomputed
+  overviews, and a client reads one of them with range requests.
+- **COPC and COGP**: like both, a feature has one place in the file, at the
+  coarsest level that shows it, and a reader reads a prefix of levels.
+  Unlike COGP, each level also has a generalized geometry.
+- **ESRI Spatially Optimized Parquet**: like it, a row holds one geometry
+  for each scale. Here, those geometries are the children of one struct
+  column.
 
 ---
 
@@ -90,231 +86,156 @@ with a single predicate.
 
 ### 2.1 Row model (normative)
 
-Overview levels MUST be represented as **additional rows**, not additional
-columns. Every row belongs to exactly one level. A file MUST NOT encode
-levels as parallel geometry columns.
+A file MUST store each source feature in at most one row. That row holds:
 
-Rationale: extra rows keep the file a valid, flat GeoParquet table that any
-SQL engine can filter with one predicate (`WHERE level = k`), and let
-row-group pruning operate per level without schema games.
+- the source columns, including the source geometry
+- the entry level and the position of the feature in the input
+- one packed geometry for each level, in the children of the struct column
+  `levels`
 
-### 2.2 `duplicating` mode
+A writer MAY leave features out of the file. tylertoo leaves out features
+with a null geometry, features that `--bbox`, `--filter`, or `--mask`
+exclude, and features that no level can draw.
 
-Each level is a **self-contained generalized rendering of the entire
-dataset**. A feature that is visible at level `k` typically also appears
-(usually more generalized) at all coarser levels `0..k` and (usually less
-generalized) at all finer levels `k..L-1`. A reader selects and fetches
-**exactly one** level band for a given display scale.
+A writer MAY also leave out source columns. tylertoo does so with
+`--include-property` and `--exclude-property`. The footer does not record
+which columns are missing.
 
-Constraints:
+### 2.2 Entry level (normative)
 
-- Levels `0..L-1` MUST be ordered coarse → fine.
-- The **finest** level (`L-1`) is the canonical level (§2.4) and MUST
-  reproduce the source data value-for-value.
-- A coarser level MAY contain fewer features than a finer level (thinning)
-  and MAY contain simplified or collapsed geometries.
-- Feature identity across levels is NOT required to be stable, and readers
-  MUST NOT assume a feature at level `k` corresponds 1:1 to a feature at
-  level `k+1`. (Cross-level joins are a non-goal; see §8.)
+The `level` column holds a row's entry level. A row MUST NOT hold a
+geometry at a level coarser than its entry level. At its entry level and
+at each finer level, it holds a packed geometry or an empty value. An empty
+value means that the row draws nothing at that level. For example, a line
+that is part of a merged line (§13) is empty at that level when another row
+holds the merged geometry.
 
-Features are duplicated across levels in this mode; it has no
-counterpart in the third-party COGP draft (which requires each feature
-in exactly one row group).
+A row that draws at no level has the finest level as its entry level, an
+empty value there, and a null `extent`.
 
-### 2.3 `partitioning` mode
+### 2.3 Finest level (normative)
 
-Each feature appears **exactly once**, placed at its **coarsest** level —
-the coarsest level at which it is still meaningful under that level's GSD.
-No geometry is simplified or duplicated; only the assignment of features to
-levels (and the physical ordering) differs from an ordinary file. A reader
-fetches the **prefix** of levels `0..z` for target level `z`.
+In a complete file, the finest level MUST draw the source geometry without
+simplification or collapse. The coordinates move to the center of their grid
+cell (§4.6), so the finest level is not bit-identical to the source geometry.
 
-Constraints:
+### 2.4 Source fidelity (normative)
 
-- Every source feature MUST appear in exactly one row group, geometry
-  preserved verbatim.
-- Levels MUST be ordered coarse → fine and end on RG boundaries (§4).
-- The **union of all levels** is the canonical dataset. There is no single
-  canonical level row-band; the canonical level pointer (§3.4) MUST be
-  `null` in this mode, signalling "all rows, no filter" (§6.2).
+The source columns that the file holds MUST be value-identical to the source
+row, in the coordinate reference system (CRS) that the file declares.
+"Value-identical" means identical attribute values, and geometry whose
+coordinates are bit-for-bit equal after decoding: no simplification,
+reprojection, or rounding. Physical encoding (compression, dictionary, page
+layout) MAY differ. These source columns can differ:
 
-A `partitioning`-mode file's layout is concept-compatible with the
-third-party COGP draft; a writer MAY additionally emit the `cogp`
-compatibility key (§3.1) to make it consumable by COGP readers. COGP
-validity is NOT a conformance requirement of this spec.
+- The geometry of an input file whose CRS is not the one the output declares.
+  tylertoo writes EPSG:4326, unless every input file is in EPSG:3857.
+- A column whose name this format reserves is renamed (§4.1).
+- The covering of the source geometry is computed again (§4.4).
 
-### 2.4 Canonical fidelity (normative)
+Row order is not the source order. `ORDER BY input_row` restores it.
 
-In `duplicating` mode, the geometry **and** all attribute values of every
-canonical-level row MUST be value-identical to the corresponding source
-row. "Value-identical" means: identical attribute values, and geometry
-whose coordinates are bit-for-bit equal after decoding (no simplification,
-no reprojection, no coordinate rounding beyond what the source already
-contained). Physical encoding (compression, dictionary, page layout) MAY
-differ.
-
-Canonical fidelity is **set/value equality only**: row order within
-the canonical level is NOT required to match source order (the
-intra-level spatial sort, §4.3, reorders rows). Readers MUST NOT rely
-on canonical row order. (Resolved Q1, §11.)
-
-### 2.5 Mode × mechanism applicability (informative)
-
-The generalization mechanisms defined or referenced by this spec do
-not all apply in both modes. Normative rules live in the referenced
-sections; this table is the one-place summary:
-
-| Mechanism | `duplicating` | `partitioning` |
-|---|---|---|
-| Feature thinning / visibility gating (§1.2) | yes (rows dropped per level) | yes (governs *assignment* to a level; nothing is dropped, §2.3) |
-| Ranking (which feature wins a cell / is assigned coarser) | yes | yes |
-| Density budget (informative provenance, §3.5) | yes | yes |
-| Geometry simplification / type collapse (§7.5) | yes (non-canonical levels only, §2.4) | no — geometry is verbatim (§2.3) |
-| Point clustering (§12) | yes (opt-in) | no — MUST be rejected (§12.5) |
-| Line coalescing (§13) | yes (opt-in) | no — inert or rejected per §13.5 |
+A source MAY have other geometry columns besides the primary one. The file
+copies them as they are. They have no packed geometry and no covering.
+tylertoo copies WKB columns without reading the values, so their entry in
+the `geo` metadata has an empty `geometry_types` list, which in GeoParquet
+means that the types are not known, and no `bbox`.
 
 ---
 
 ## 3. Footer metadata
 
-### 3.1 Key strategy (REVISED 2026-07-02)
+### 3.1 Key strategy
 
-**Decision: incubate under our own footer key, designed for merger
-into the official `geo` metadata as a GeoParquet spec extension.**
+- **Key name**: `geo:overviews` (UTF-8 string). The value is a UTF-8 JSON
+  object with the schema in §3.2. The `geo:`-prefixed sibling key signals
+  spec-track intent while keeping the incubating structure out of the `geo`
+  object itself, so no reader can mistake it for ratified 1.1/2.0 metadata.
+  Upon standardization, the object moves verbatim to an `overviews` member
+  of the `geo` metadata and the sibling key is dropped.
 
-- **Key name**: `geo:overviews` (UTF-8 string), value is a UTF-8 JSON
-  object with the schema in §3.2. The `geo:`-prefixed sibling key
-  signals spec-track intent while keeping the incubating structure
-  out of the `geo` object itself (so no reader can mistake it for
-  ratified 1.1/2.0 metadata). Upon standardization, the object moves
-  verbatim to an `overviews` member of the `geo` metadata and the
-  sibling key is dropped — the JSON schema is designed so this is a
-  key rename only.
-
-Rationale: this spec's standardization path runs through the official
-opengeospatial/geoparquet process (the same path `covering` took into
-1.1), not through third-party drafts. Structuring the metadata for
-`geo`-merger from day one is what makes the eventual extension
-proposal a rename rather than a redesign.
-
-**COGP interop (optional, informative).** The `partitioning`-mode
-layout is concept-compatible with the third-party COGP draft
-(Kanahiro), and our `levels` schema deliberately keeps COGP's
-`row_group_end`/`gsd` field semantics. A writer MAY additionally emit
-a `cogp` footer key containing the COGP-subset fields
-(`version`, `levels[].{row_group_end, gsd}`) for `partitioning`-mode
-files so existing COGP readers can consume them. When both keys are
-present the `geo:overviews` key is authoritative; a validator MUST
-flag disagreement between them as an error. A COGP prefix-reader that
-encounters a `duplicating`-mode file (via a MAY-emitted `cogp` key)
-over-fetches — levels are self-contained, so a prefix is a superset —
-but is never wrong; writers SHOULD nonetheless omit the `cogp` key in
-`duplicating` mode to avoid advertising semantics COGP does not
-define.
-
-The `cogp` key MUST only be emitted behind an explicit writer option,
-default off. The `geo:overviews` key name may still be refined with
-the GeoParquet spec maintainers; implementations MUST therefore keep
-it a single named constant so a rename is a one-line change.
-(Resolved Q2, §11.)
+The name may still be refined with the GeoParquet spec maintainers.
+Implementations MUST keep it a single named constant so that a rename is a
+one-line change.
 
 ### 3.2 JSON schema
 
 ```
 {
-  "version":         string,   // REQUIRED, semver MAJOR.MINOR.PATCH
-  "levels":          [Level],  // REQUIRED, non-empty, coarse→fine
-  "mode":            string,   // OPTIONAL: "duplicating" | "partitioning"
-  "canonical_level": integer | null,  // OPTIONAL (see §3.4)
-  "generalization":  Provenance        // OPTIONAL, informative (§3.5;
-                                       // two exceptions, §12.4/§13.4)
+  "version":        string,      // REQUIRED, MAJOR.MINOR.PATCH
+  "grid_bits":      integer,     // REQUIRED, 32..48 (§4.6)
+  "levels":         [Level],     // REQUIRED, non-empty, coarse→fine
+  "generalization": Provenance   // OPTIONAL (§3.5)
 }
 
 Level := {
-  "row_group_end": integer,   // REQUIRED, inclusive, 0-based
-  "gsd":           number,    // REQUIRED, meters, > 0
-  "zoom":          integer     // OPTIONAL, Web Mercator z (§5.2)
+  "index":    integer,   // REQUIRED, 0..255: names the level (§3.4)
+  "gsd":      number,    // REQUIRED, Web Mercator meters, > 0
+  "zoom":     integer,   // OPTIONAL, Web Mercator zoom (§5.2)
+  "features": integer    // REQUIRED, rows that draw at this level
 }
 ```
-
-All fields are defined by this spec. (`version`, `levels`,
-`levels[].row_group_end`, and `levels[].gsd` also form the
-COGP-compatible subset used by the optional `cogp` key, §3.1.)
 
 ### 3.3 `levels` constraints (normative)
 
 - `levels` MUST be non-empty and ordered coarse → fine.
-- `row_group_end` MUST be a JSON integer with
-  `0 <= row_group_end < num_row_groups`, zero-based, and **strictly
-  monotonically increasing** across the array. The final entry's
-  `row_group_end` MUST equal `num_row_groups - 1` (levels cover all row
-  groups, no gaps). Level `k` spans row groups
-  `(levels[k-1].row_group_end + 1) .. levels[k].row_group_end` inclusive
-  (level 0 starts at RG 0).
-- `gsd` MUST be a positive JSON number and MUST be **strictly
-  monotonically decreasing** across the array (coarse→fine ⇒ larger→smaller
-  meters).
-- If `zoom` is present on any level it SHOULD be present on all levels,
-  MUST be a non-negative integer, and MUST be strictly monotonically
-  increasing (consistent with decreasing `gsd`).
+- `index` MUST be strictly increasing.
+- `gsd` MUST be a positive, finite number and MUST be strictly decreasing.
+- `zoom` MUST be present on every level or on none. If present, it MUST be
+  a non-negative integer and MUST be strictly increasing.
+- `features` MUST equal the number of rows whose packed geometry at the
+  level is neither null nor empty. It MAY be 0 (§7.3).
 
-### 3.4 `mode` and `canonical_level`
+### 3.4 Level index (normative)
 
-- `mode` SHOULD be present. If absent, readers MUST assume
-  `partitioning` (the non-duplicating default: safest assumption for a
-  reader, since treating a partitioning file as duplicating would
-  drop data).
-- `canonical_level`:
-  - In `duplicating` mode it MUST be present and MUST equal
-    `len(levels) - 1` (the finest level). A reader/analyst uses it to
-    build the canonical predicate (§5.3, §6.2).
-  - In `partitioning` mode it MUST be `null` (or absent), meaning
-    "the whole table is canonical; no level filter needed."
+`index` is the level's position in the pyramid that the producer planned.
+It names the level everywhere in the file: it is the value of `level`, and
+the child of each per-level column is `l<index>`.
 
-### 3.5 `generalization` provenance (informative, two exceptions)
+A file can list only some of the planned levels. Readers MUST take the
+index from the footer, and MUST NOT assume that it starts at 0 or that it
+equals the position in the `levels` array.
+
+### 3.5 `generalization` provenance
 
 An OPTIONAL object recording how each level was generalized, for
 reproducibility and debugging. Every member except `engine` and
 `levels` is OPTIONAL; readers MUST tolerate the absence of any
-OPTIONAL member and MUST ignore unrecognized members (§3.8).
+OPTIONAL member and MUST ignore unrecognized members (§3.7).
 
-The block is informative — readers MUST NOT rely on it for
-correctness — with exactly **two exceptions**: a `clustering` member
+The block is informative, with these exceptions. A `clustering` member
 with `enabled: true` (§12.4) and a `coalescing` member with
-`enabled: true` (§13.4) each assert normative structural facts about
-the file that a validator MUST enforce.
+`enabled: true` (§13.4) each assert facts about the file that a validator
+MUST check. `zoom_ceiling` and `source_subset` state that the file holds
+only a part of the data.
 
 The `renamed_columns` member records collisions between input column
-names and the columns this format reserves. The rename is a property
-of *this file* — a reserved column is authoritative here, so both must
-coexist — and not of the data it came from. A consumer that does not
+names and the columns this format reserves (§4.1). The rename is a property
+of *this file* and not of the data it came from. A consumer that does not
 carry a reserved column forward MAY therefore publish the renamed
 column under its recorded source name; it MUST NOT do so when that
 name is already taken by a column it is publishing, nor when it has
 already restored another column onto that name (two columns MAY be
 renamed away from one reserved name, so the map's values need not be
-distinct). Renderers of overview files (tylertoo's PMTiles export
-drops `level` from tile properties and restores a source `level`) are
-the motivating case.
+distinct). tylertoo's PMTiles export, for example, drops `level` from tile
+properties and restores a source `level`. A reader that ignores the member
+keeps the renamed names.
 
-This does not make `renamed_columns` normative, so the two exceptions
-above stand: a reader that ignores the member entirely still produces
-a valid result, merely one that keeps the renamed name. The MUST NOT
-binds only a consumer that chooses to act on the member.
+The `zoom_ceiling` member marks a **partial** file. tylertoo writes one for
+the coarse job of a sharded build. Such a file lists only the levels at or
+coarser than the recorded zoom. Its finest level is an ordinary generalized
+level, so §2.3 does not hold for it, and features that only finer levels
+draw are not in it. A validator that recognizes the member MUST report the
+file as not conforming, and a consumer that recognizes it MUST NOT treat the
+file as the whole dataset (§5.3). Producers SHOULD treat partial files as
+intermediates, not as published artifacts.
 
-The `zoom_ceiling` member marks a **partial** file (implementation
-note, informative: tylertoo writes one for the coarse job of a sharded
-build, #541). Such a file holds only the levels at or coarser than the
-recorded zoom; its finest level is an ordinary generalized level, so
-§2.4 canonical fidelity does not hold for it even though
-`canonical_level` still reads `L-1` as §3.4 requires. A partial file is
-therefore **not a conforming** `duplicating` file: a validator that
-recognizes the member SHOULD report it as such, and a consumer that
-recognizes it MUST NOT treat the file as a complete pyramid (in
-particular, MUST NOT use its `canonical_level` for §5.3 analysis). A
-reader that does not recognize the member cannot tell; producers
-SHOULD treat partial files as intermediates, not as published
-artifacts.
+The `source_subset` member marks the file of one data shard. The file holds
+the features near the shard's tiles, and only the levels at or finer than the
+zoom where the build is divided. Neighboring shards overlap: a row can be in
+several files, and the points of its cluster can be in another one. The
+accounting and sum rules of §12.1 therefore apply neither to one shard file
+nor to a sum over the shard files.
 
 ```
 Provenance := {
@@ -326,27 +247,24 @@ Provenance := {
       "simplify_tolerance_m": number,   // world-space tolerance, meters
       "thinning_factor":      number,   // cell-winner factor
       "visibility_gate_m":    number,   // min bbox-diagonal kept, meters
-      "geometry_types":       [string]  // union of kinds at this level
+      "geometry_types":       [string]  // MAY be empty: not recorded
   } ],
   "cascade":      boolean,     // OPTIONAL: cascading simplification —
-                               // each non-canonical level simplified
-                               // from the next-finer level's output,
-                               // not from canonical geometry; absent
+                               // each level simplified from the
+                               // next-finer level's output; absent
                                // when levels were simplified from
-                               // canonical geometry directly
+                               // the source geometry directly
   "collapse":     string,      // OPTIONAL: below-tolerance polygon
                                // disposition when not the drop
                                // default: "point" (representative
-                               // point, Q4 opt-in) or "square"
+                               // point, §7.5 opt-in) or "square"
                                // (area-dithered ~1×GSD placeholder
                                // square, type-preserving); absent
                                // when collapsed polygons were dropped
   "representation": [ {        // OPTIONAL: zoom-band representation
       "zooms": [number, number],  // inclusive [lo, hi] zoom range
       "repr":  string             // "point" | "square" | "geom"
-  } ],                         // absent when no bands were requested;
-                               // levels[].geometry_types remains the
-                               // normative per-level type signal
+  } ],                         // absent when no bands were requested
   "ranking":      Ranking,     // OPTIONAL: cell-winner priority source
   "entry_zoom":   EntryZoom,   // OPTIONAL: attribute-driven entry
                                // zoom ladder; absent when none
@@ -360,17 +278,15 @@ Provenance := {
                                // OPTIONAL: JSON object map of
                                // OUTPUT column name → the SOURCE
                                // column name it was moved aside
-                               // from, when an input column
-                               // collided with a column this file
-                               // reserves (`level`, and
-                               // `point_count` / `coalesced_count`
-                               // in the modes that append them).
-                               // Absent when nothing was renamed.
-  "zoom_ceiling": integer      // OPTIONAL: partial-file marker — the
+                               // from (§4.1); absent when nothing
+                               // was renamed
+  "zoom_ceiling": integer,     // OPTIONAL: partial-file marker: the
                                // level plan reached finer than this
                                // zoom but only the levels at or
                                // coarser than it were written;
                                // absent on every complete file
+  "source_subset": boolean     // OPTIONAL: true when the file holds one
+                               // data shard; absent otherwise
 }
 
 Ranking := {
@@ -439,31 +355,24 @@ column values exactly.
 A `"dense-rank"` ladder ranks the column's distinct finite values in
 descending order. The value of rank `r` enters at
 `base_zoom + r * step`, and a value whose zoom would pass `max_zoom`
-gets no rung. Both zooms come from the planned levels, which can
-differ from the footer's `levels`: an empty level is omitted from the
-file, and a zoom ceiling cuts the finest levels. A reader can rebuild
+gets no rung. Both zooms come from the planned levels. The footer can list
+fewer: tylertoo leaves out levels that keep no feature, and a zoom ceiling
+cuts the finest levels. A reader can rebuild
 a dense-rank ladder from these fields and the column even when
 `rungs` is omitted.
 
 `Ranking`, `EntryZoom`, and `DensityDrop` record which mechanism a
-producer used (FYI, never a contract); `Clustering` and `Coalescing` are defined in
-§12.4 and §13.4. `cascade` matters for reproducibility: with the same
-`levels[].simplify_tolerance_m`, cascaded and non-cascaded producers
-emit different coarse-level coordinates, so a producer that cascades
-SHOULD record `"cascade": true`. It asserts no structural fact
-(informative, no validator rule); canonical fidelity (§2.4) is
-unaffected because the canonical level is never simplified. Producer-side default values for these mechanisms
-are an implementation concern, not fixed by this spec (for tylertoo
-they are documented in `docs/reference/tuning.md`, with the code
-constants as the source of truth).
+producer used; `Clustering` and `Coalescing` are defined in §12.4 and
+§13.4. With the same `levels[].simplify_tolerance_m`, cascaded and
+non-cascaded producers write different coarse-level coordinates, so a
+producer that cascades SHOULD record `"cascade": true`. This spec does not
+fix producer defaults for these mechanisms. For tylertoo, they are in
+`docs/reference/tuning.md`.
 When no simplify factor is set, tylertoo records the line tolerance in
 `levels[].simplify_tolerance_m`, an upper bound because polygons use half.
 
-Writers conforming to v0.2.0 MUST serialize `ranks` as a JSON object
-map as shown above (not an array of pairs). (Implementation note,
-informative: tylertoo emits the object map as of PR #190; its reader
-additionally accepts the legacy array-of-pairs shape written by
-earlier versions.)
+Writers MUST serialize `ranks` as a JSON object map as shown above, not as
+an array of pairs.
 
 ### 3.6 Example
 
@@ -493,105 +402,179 @@ earlier versions.)
 }
 ```
 
-### 3.8 Versioning
+### 3.7 Versioning
 
-The format remains at version 0.x, independently of the tylertoo release
-version. Readers accept newer MINOR versions within the supported MAJOR.
+`version` is `MAJOR.MINOR.PATCH`: three numbers, with no pre-release or
+build suffix. The format version is independent of the tylertoo release
+version.
 
-`version` is semver. Minor bumps MAY add optional fields but MUST NOT alter
-existing semantics; major bumps MAY break. Readers MUST ignore unrecognized
-fields and MUST NOT treat an unsupported MAJOR version as conforming.
+- A reader of 0.3 MUST refuse a file of version 0.2 or older, and a file
+  whose MAJOR is not 0.
+- A reader of 0.3 reads later 0.x files. A later 0.x MUST NOT change the
+  meaning of what 0.3 defines.
+- Readers MUST ignore fields they do not recognize.
 
 ---
 
-## 4. The `level` column and physical layout
+## 4. Columns and physical layout
 
-### 4.1 `level` column (normative)
+### 4.1 Added columns (normative)
 
-Every overview file MUST contain a physical column:
+A file contains its source columns (§2.1) in source order, then these
+columns:
 
-- **Name**: `level`
-- **Type**: Parquet `INT32` (logical/annotated as a plain signed 32-bit
-  integer).
-- **Nullability**: NOT NULL. Every row MUST have a level value.
-- **Domain**: `0 .. len(levels)-1`.
+| Column | Type | Value |
+|---|---|---|
+| `level` | `INT32`, NOT NULL | Index of the row's entry level (§2.2). |
+| `input_row` | `INT64` with an unsigned 64-bit logical type, NOT NULL | Position of the feature in the input. |
+| `extent` | struct of `xmin`, `ymin`, `xmax`, `ymax`: `INT64`, NOT NULL; the struct is nullable | Grid cells, inclusive, that the row's level geometries span together. Null when the row draws at no level. |
+| `levels` | struct with one nullable `BINARY` child `l<index>` for each listed level; the struct is NOT NULL | Packed geometry at each level (§4.7). Null at a level coarser than the entry level, empty where the row draws nothing. |
+| `levels_<name>` | struct with the same child names, NOT NULL; the children have the type of the attribute and are nullable | One column for each attribute whose value changes with the level. Null where the row draws nothing. |
 
-Writers MUST reject source data whose schema contains a column named
-`level` under **case-insensitive** comparison (e.g. `LEVEL`, `Level`):
-SQL engines commonly resolve identifiers case-insensitively, so a
-case-colliding source column would silently shadow the overview
-column in reader predicates. (V1 finding F2, 2026-07-02.)
+After these columns comes the covering of the source geometry (§4.4).
 
-Conformance requires **column↔footer consistency**: for every row group
-`r` and every row in `r`, the row's `level` value MUST equal the level
-`k` whose RG span (§3.3) contains `r`. Equivalently, all rows of a given
-row group MUST share one `level` value, and that value MUST match the
-footer's level assignment for that RG index. A validator MUST check this
-(§6.2).
+**`input_row`.** The position counts over every input file in order and over
+every row group of each file, including row groups the writer did not read.
+The count comes from footer row counts, so a writer that reads only a part of
+the input (a shard) numbers each row as a writer that reads all of it does.
 
-Rationale: the footer key serves footer-only readers (range-request
-clients); the visible `level` column serves naive SQL readers (DuckDB,
-pandas) that never parse the footer. Both MUST agree.
+**`levels_<name>`.** `point_count` (§12.2), `coalesced_count` (§13.2),
+accumulated attributes (§12.3), and category counts (§12.3.1) use this form.
+A reader that renders a level publishes the child of that level as `<name>`,
+in place of a source column of that name. The source column keeps the source
+values.
 
-`level` SHOULD be dictionary/RLE-encoded (it is constant within each row
-group, so this is nearly free).
+**Column marker.** Each added column except the covering MUST have the Arrow
+field metadata key `tylertoo:overview` in the Arrow schema that the Parquet
+footer embeds. The value is `<name>` for a `levels_<name>` column and an empty
+string for the others. The marker tells an added column from a source column
+with a similar name.
 
-### 4.2 Ordering (normative)
+**Reserved names.** `level`, `input_row`, `extent`, `levels`, and the
+`levels_<name>` columns of the file are reserved. Names are compared without
+case, because SQL engines commonly resolve identifiers that way. A writer
+MUST NOT write a source column under a reserved name. It MUST rename the
+column or reject the source, and SHOULD record a rename in
+`generalization.renamed_columns` (§3.5). tylertoo renames: `LEVEL` becomes
+`LEVEL_`, and a source column `levels_<name>` becomes `_levels_<name>`.
+tylertoo also renames a source column that has the published name of a count,
+such as `point_count`.
 
-- Levels MUST be written coarse → fine (level 0's row groups first).
-- Each level MUST end exactly on a row-group boundary; a row group MUST NOT
-  contain rows from two levels.
-- The mapping from level to its RG range MUST match the footer `levels`
-  array (§3.3).
+### 4.2 Row groups (normative)
 
-### 4.3 Intra-level spatial sort (SHOULD)
+- A row group MUST hold rows of one entry level.
+- Over the row groups of one level, in file order, `input_row` MUST be
+  strictly ascending.
+- Each row group MUST have minimum and maximum statistics for `level` and
+  `input_row`, and SHOULD have them for the children of `extent`.
 
-Within each level, features SHOULD be spatially clustered so that
-row-group bbox statistics prune well — Hilbert-curve order is RECOMMENDED.
+The order of levels in the file is not fixed. A reader MUST find the row
+groups of a level by the statistics of `level`. tylertoo writes a row group
+when it is full, so row groups of different levels alternate in a large file.
+The last, partly filled groups go from coarse to fine.
 
-Input contract: the writer assumes gpio-optimized / Hilbert-sorted input
-GeoParquet and preserves that order within each level. If the input is not
-sorted, the writer MAY sort per level; if it does neither, the file is
-still conformant but prunes poorly.
+### 4.3 Spatial order (SHOULD)
+
+Rows of one level SHOULD be spatially clustered so that the statistics of
+`extent` prune well. Hilbert-curve order is RECOMMENDED.
+
+tylertoo keeps the input order within each level, so sort the input before
+the conversion. An unsorted file is conforming, but prunes poorly.
 
 ### 4.4 Covering column (normative for GeoParquet 1.1)
 
 - The file MUST declare GeoParquet 1.1 `bbox` covering metadata at
   `geo.columns.<primary>.covering.bbox`.
-- The covering MUST be a struct column with `xmin, ymin, xmax, ymax`
-  child fields, each carrying per-row-group min/max statistics.
-- Row-group statistics on the covering column are REQUIRED — they are the
-  spatial-pruning index (§5.1). Producers MUST NOT strip them.
+- The covering MUST be a struct column with the child fields `xmin`, `ymin`,
+  `xmax`, and `ymax`, each with minimum and maximum statistics for each row
+  group.
+- The covering describes the **source geometry**, in the source CRS. Use it to
+  prune the source geometry, and use `extent` to prune level geometry.
+
+tylertoo names the column `bbox` when the geometry column is `geometry` or
+`geography`, and `<column>_bbox` otherwise. It replaces a covering that the
+source has under that name.
 
 ### 4.5 Encoding recommendations
 
 - Compression: ZSTD is RECOMMENDED for all columns.
-- Geometry (WKB) and the bbox covering child columns MUST NOT use
-  dictionary encoding (high-cardinality; dictionary hurts and bloats).
-- The `level` column SHOULD use RLE/dictionary.
-- Row-group size SHOULD be tuned for bounded-latency range fetches;
-  coarse levels SHOULD be kept small enough to serve as a quick overview
-  (the first level SHOULD be a small number of row groups).
+- The source geometry, the children of `levels`, and the children of the
+  covering SHOULD NOT use dictionary encoding.
+- The source geometry and the children of `levels` SHOULD NOT have
+  statistics: nobody compares these values.
+- `level` SHOULD use dictionary encoding, since it is constant within a row
+  group.
+- Row-group size SHOULD be tuned for bounded-latency range fetches.
 
-### 4.6 `input_row` column (OPTIONAL, additive)
+### 4.6 Grid (normative)
 
-A writer MAY add a column recording where each row came from in its input:
+All level geometry is on one grid, whatever the CRS of the source. The grid
+cuts the Web Mercator square into `N = 2^grid_bits` cells on each axis. Cell
+(0, 0) is at the north-west corner. `x` grows east and `y` grows south.
 
-- **Name**: `input_row`
-- **Type**: Parquet `INT64` with an unsigned 64-bit logical type.
-- **Nullability**: NOT NULL.
-- **Value**: the row's position in the writer's input, counted over every
-  input file in order and every row group of each file, including row
-  groups the writer did not read. A row a level copies keeps the value of
-  its input row, so the same feature carries one value at every level.
+A position belongs to the cell found by rounding down:
 
-The count is taken from footer row counts alone, so a writer that reads
-only part of the input (a shard) numbers each row as a writer reading all
-of it would. tylertoo's convert always writes it; its PMTiles export ranks
-points by it when thinning a tile, so a point kept at one zoom is kept at
-the next (#768). It is never exported as a feature property. Readers MUST
-tolerate its absence; a source column of the same name
-(case-insensitively) is renamed, as for `level` (§3.5).
+```
+from lon/lat in degrees (EPSG:4326):
+  x = floor((lon / 360 + 0.5) * N)
+  y = floor((0.5 - asinh(tan(lat)) / (2 * pi)) * N)
+
+from meters (EPSG:3857), with H = 20037508.342789244:
+  x = floor((X / (2 * H) + 0.5) * N)
+  y = floor((0.5 - Y / (2 * H)) * N)
+```
+
+- A position on the east or south edge of the square belongs to the last cell.
+- For EPSG:4326, a writer clamps the latitude to ±89.9 degrees.
+- A cell index can be outside `0 .. N - 1`: for latitudes beyond 85.05
+  degrees, and for longitudes beyond ±180 degrees. Readers MUST accept an
+  index that is at most 2^51 cells from `N / 2`.
+
+A reader places a vertex at the **center** of its cell:
+
+```
+lon = (x + 0.5) / N * 360 - 180
+lat = atan(sinh(pi * (1 - 2 * (y + 0.5) / N)))
+```
+
+A vertex therefore moves by at most half a cell on each axis. At 32 bits, that
+is less than 5 mm at the equator.
+
+`grid_bits` is the same for every level of a file. tylertoo derives it from the
+finest planned zoom and the tile extent, so that each tile unit spans two cells
+or more: `clamp(zoom + log2(extent rounded up to a power of two) + 1, 32, 48)`.
+
+### 4.7 Packed geometry (normative)
+
+A packed geometry is one kind byte, followed by its content:
+
+| Kind | Geometry | Content |
+|---|---|---|
+| 0 | Point | 1 vertex |
+| 1 | Line (one segment) | 2 vertices |
+| 2 | LineString | a run |
+| 3 | Polygon | ring count, then each ring as a run |
+| 4 | MultiPoint | a run |
+| 5 | MultiLineString | line count, then each line as a run |
+| 6 | MultiPolygon | polygon count, then each polygon as in kind 3 |
+| 7 | GeometryCollection | member count, then each member as a packed geometry with its own kind byte |
+| 8 | Rect | 2 vertices: opposite corners |
+| 9 | Triangle | 3 vertices |
+
+- A **count** is an unsigned LEB128 varint.
+- A **run** is a vertex count, then that many vertices.
+- A **vertex** is two zigzag varints: the steps `dx` and `dy` from the
+  previous vertex's cell. The first vertex of the value steps from cell (0, 0).
+  The previous vertex carries over between rings, parts, and members.
+- A **zigzag varint** of a signed 64-bit `d` is the LEB128 varint of
+  `(d << 1) ^ (d >> 63)`.
+- A ring leaves out its closing vertex. The first ring of a polygon is the
+  exterior. A polygon MUST have at least one ring.
+- A value MUST end after its geometry, with no bytes left over.
+
+Readers MUST NOT trust the counts: check a vertex count against the bytes left
+(a vertex takes at least 2 bytes) before you allocate memory for it, and limit
+the nesting depth of collections.
 
 ---
 
@@ -601,41 +584,35 @@ tolerate its absence; a source column of the same name
 
 Given a viewport at display scale, a renderer:
 
-1. **Display scale → target GSD.** Compute the ground distance per screen
-   pixel for the current viewport (meters/pixel), optionally biased by a
-   quality factor. This is `target_gsd`.
-2. **Level selection** (mode-dependent):
-   - `duplicating`: select the **finest single level** whose
-     `gsd >= target_gsd`; if none qualifies (zoomed in past the finest
-     level), select the finest level `L-1`; if the target is coarser than
-     level 0, select level 0. Fetch **only that one level band**
-     (its RG range).
-   - `partitioning`: select the target level `z` by the same rule, then
-     fetch the **prefix** of row groups `0..levels[z].row_group_end`
-     (levels accumulate).
-3. **bbox pruning.** Intersect the viewport bbox with each candidate row
-   group's covering min/max statistics; drop non-intersecting row groups.
-4. **Byte ranges.** From the Parquet footer, map surviving row groups to
-   file byte offsets and issue HTTP range requests (or object-store
-   partial reads). Within fetched row groups, apply a per-feature bbox
-   predicate to discard features outside the viewport.
+1. **Computes the target GSD**: the Web Mercator meters per screen pixel for
+   the viewport, optionally biased by a quality factor.
+2. **Selects a level**: the finest level whose `gsd` is greater than or equal
+   to the target. If the target is coarser than the first level, it selects the
+   first level. Call the index of that level `k`.
+3. **Selects row groups**: those whose `level` statistic is less than or equal
+   to `k`.
+4. **Prunes row groups**: converts the viewport to grid cells (§4.6), and drops
+   the row groups whose `extent` statistics do not intersect it.
+5. **Reads columns**: `extent`, `levels.l<k>`, and the attributes it renders,
+   with range requests for those column chunks.
+6. **Draws rows**: skips rows whose `levels.l<k>` is null or empty, or whose
+   `extent` does not intersect the viewport.
 
-On zoom-in in `partitioning` mode, only additional row groups are fetched;
-prior reads remain valid (features are not duplicated). On zoom change in
-`duplicating` mode, a different single band is fetched (prior band may be
-discarded).
+When the display zooms in from level `k` to the next level, the renderer reads
+the column of the new level, for the row groups it already has and for the row
+groups that enter at the new level.
 
 ### 5.2 GSD / zoom mapping (Web Mercator)
 
-For Web Mercator target zoom `z` (z0..z16), GSD in meters is:
+For Web Mercator zoom `z`, the GSD in meters is:
 
 ```
 gsd(z) = 40075016.69 / 1024 / 2^z
 ```
 
-(40075016.69 m = Web Mercator equatorial circumference; 1024 = assumed
-tile-band reference. This matches the cogp-rs convention.) Reference
-values:
+40075016.69 m is the Web Mercator equatorial circumference, and 1024 is the
+assumed number of samples across a tile. A producer that uses another number
+SHOULD record it as `generalization.gsd_base`. Reference values:
 
 | z | gsd (m)   |   | z | gsd (m)  |
 |---|-----------|---|---|----------|
@@ -645,23 +622,24 @@ values:
 | 3 | 4891.97   |   | 8 | 152.87   |
 | 4 | 2445.98   |   | 9 | 76.44    |
 
-For geographic (degree) CRS inputs, GSD is still expressed in meters using
-`METERS_PER_DEGREE = 111320` to convert a degree-space target into meters
-(§7.1). GSD is **always meters** in the footer regardless of file CRS.
+### 5.3 Analysis
 
-### 5.3 Analysis (one-predicate rule)
+To read the source data, drop the columns this format adds. No row filter is
+needed, because each feature has one row:
 
-The whole point of the visible `level` column is that analytical access is
-a single predicate:
+1. Drop `level`, `input_row`, `extent`, `levels`, and every `levels_<name>`
+   column. To find them without knowing the names, look for the column marker
+   (§4.1).
+2. Drop the covering (§4.4) if the source had none.
+3. To restore the source names, apply `generalization.renamed_columns` (§3.5).
+4. To restore the source order, sort by `input_row`.
 
-- `duplicating` mode: to recover the exact source dataset, filter to the
-  canonical level: `WHERE level = <canonical_level>`. No other level's
-  rows are canonical, so this both deduplicates and yields verbatim data.
-- `partitioning` mode: **no filter needed.** The whole table (all levels)
-  is the canonical dataset, each feature once. `SELECT * FROM file` returns
-  the source set.
+A partial file or a shard file (`generalization.zoom_ceiling` and
+`source_subset`, §3.5) does not hold the whole dataset. Rows and columns that
+the writer left out (§2.1) cannot be recovered from any file.
 
-Example DuckDB SQL:
+Example DuckDB SQL, for a file whose only per-level attribute is
+`coalesced_count`:
 
 ```sql
 -- the source data: one row per source feature
@@ -678,9 +656,8 @@ WHERE level <= 1
   AND extent.ymin <= :maxy AND extent.ymax >= :miny;
 ```
 
-DuckDB with the parquet reader will use row-group `level` and `bbox`
-statistics to skip row groups, so these predicates prune at the storage
-layer.
+DuckDB reads a packed geometry as a blob; decode it as in §4.7. It uses the
+statistics of `level` and `extent` to skip row groups.
 
 ---
 
@@ -690,61 +667,44 @@ layer.
 
 1. Produce a valid GeoParquet 1.1 file (valid `geo` metadata, primary
    geometry column, WKB or native encoding).
-2. Declare the `bbox` covering column with per-RG min/max stats (§4.4).
-3. Write levels coarse→fine, each ending on a row-group boundary (§4.2).
-4. Write a NOT NULL `INT32` `level` column consistent with the footer
-   (§4.1).
-5. Write the `geo:overviews` footer key with valid JSON per §3,
-   including strictly increasing `row_group_end` (final =
-   `num_row_groups-1`) and strictly decreasing `gsd`.
-6. In `duplicating` mode: set `mode`, set `canonical_level = L-1`, and
-   guarantee canonical-level value-identity to source (§2.4).
-7. In `partitioning` mode: place each feature exactly once with
-   geometry verbatim, set `canonical_level = null`. (Optionally emit
-   the `cogp` compatibility key per §3.1.)
-8. Use ZSTD; no dictionary on geometry/bbox columns (§4.5).
+2. Store each source feature in at most one row, with its source columns
+   unchanged (§2.1, §2.4).
+3. Declare the `bbox` covering column of the source geometry, with statistics
+   for each row group (§4.4).
+4. Write the added columns with the names, types, and markers of §4.1.
+5. Write row groups of one entry level, with `input_row` ascending over the
+   groups of a level, and with statistics for `level` and `input_row` (§4.2).
+6. Write level geometry on the grid that `grid_bits` names, packed as in §4.7.
+7. Write the `geo:overviews` footer key with valid JSON per §3.
 
-### 6.2 Validation checklist (feeds `validate` subcommand, task P4)
+### 6.2 Validation checklist
 
-A validator MUST check:
+`tylertoo validate` runs these checks. A check in the second table runs only
+when the footer enables the feature.
 
-- [ ] File opens as valid GeoParquet 1.1 (geo metadata present, primary
-      column declared).
-- [ ] `geo:overviews` footer key present, parses as UTF-8 JSON,
-      `version` is semver, MAJOR is supported.
-- [ ] If a `cogp` compatibility key is also present, its
-      `levels[].{row_group_end, gsd}` agree exactly with
-      `geo:overviews` (disagreement is an error, §3.1).
-- [ ] `levels` non-empty; `row_group_end` strictly increasing, 0-based,
-      final == `num_row_groups - 1`.
-- [ ] `gsd` strictly decreasing, all > 0.
-- [ ] If `zoom` present, strictly increasing and consistent with `gsd`.
-- [ ] `level` column exists, is INT32, NOT NULL, domain `0..L-1`.
-- [ ] **Column↔footer consistency**: every row group's rows share one
-      `level` value equal to the footer-derived level for that RG index
-      (§4.1).
-- [ ] Covering `bbox` struct column present with per-RG min/max stats.
-- [ ] `mode` valid; if `duplicating`, `canonical_level == L-1`; if
-      `partitioning`, `canonical_level` is null/absent.
-- [ ] If `generalization.clustering.enabled` is true: mode is
-      `duplicating`, and the named `point_count` column satisfies
-      §12.2 (INT64 NOT NULL, all values >= 1, canonical band all 1)
-      (§12.4).
-- [ ] If `generalization.coalescing.enabled` is true: the named
-      `coalesced_count` column satisfies §13.2 (INT32 NOT NULL, all
-      values >= 1, canonical band all 1) (§13.4).
-- [ ] No dictionary encoding on geometry/bbox columns (SHOULD warn, not
-      fail).
-- [ ] Antimeridian: no geometry bbox spans the full lng range in a way
-      that defeats pruning (§7.2) (SHOULD warn).
+| Check | Passes when |
+|---|---|
+| `geo_overviews_valid` | The footer object parses, its version is readable, `grid_bits` and `levels` satisfy §3.2 and §3.3, the added columns have the types and markers of §4.1, and each row group has usable statistics for `level` and `input_row` and holds only listed levels. |
+| `source_geometry` | The `geo` key names a version and a primary geometry column, which has a valid `bbox` covering. |
+| `renamed_columns` | Runs only when the footer lists renames. Each rename names a column of the file and a source column. |
+| `entry_pure_row_groups` | Each row group holds rows of one level. |
+| `complete_pyramid` | Reported only as a failure, when the footer has `zoom_ceiling`. |
+| `rows_match_footer` | In each level, `input_row` ascends. No input row is stored twice. `level` is the first level that draws, and no finer level is null. Each packed geometry decodes. `extent` equals the cells spanned. The `features` counts are right. |
 
-A validator MAY additionally compute quality metrics (row-group touch
-counts per viewport, prefix latency, per-level feature/vertex counts,
-clustering quality). These are informative.
+| Check | Runs with | Passes when |
+|---|---|---|
+| `cluster_point_count_column` | `clustering` | The named count is one `INT64` for each level. |
+| `cluster_point_count_values` | `clustering` | The count is at least 1 where the row draws, and 1 at the finest level of a complete file. |
+| `cluster_category_counts` | `clustering.categories` | No count is negative, and each row's counts sum to its point count at every level it draws at. |
+| `cluster_sum_invariant` | `clustering`, without `zoom_ceiling` | Every level's point counts sum to the number of source points. Passes as not applicable with `source_subset`. |
+| `coalesce_count_column` | `coalescing` | The named count is one `INT32` for each level. |
+| `coalesce_count_values` | `coalescing` | The count is at least 1 where the row draws, and 1 at the finest level of a complete file. |
 
-Semantic correctness of the generalization (is level 0 actually a good
-coarse rendering?) is a **producer responsibility**; the validator checks
-structure, not cartographic quality.
+The checks of count values run only when the rows can be read and match their
+levels.
+
+A validator checks structure, not cartographic quality: whether level 0 is a
+good coarse rendering is a **producer responsibility**.
 
 ---
 
@@ -752,90 +712,52 @@ structure, not cartographic quality.
 
 ### 7.1 CRS handling
 
-- GSD is ALWAYS meters. For Web Mercator (EPSG:3857) data, use §5.2
-  directly. For geographic (EPSG:4326) data, convert degree tolerances to
-  meters with `METERS_PER_DEGREE = 111320` (equatorial degree length) when
-  deriving/comparing GSD.
-- The file's declared CRS (in `geo` metadata) is authoritative for the
-  geometry coordinates; the meter-denominated GSD is an independent
-  rendering hint and does NOT reproject geometry.
-- Latitude distortion: `METERS_PER_DEGREE = 111320` is an equatorial
-  approximation. This is acceptable for level selection (a coarse
-  heuristic) but producers SHOULD document that high-latitude datasets see
-  GSD/scale skew.
-
-Overview files MUST use **EPSG:4326 or EPSG:3857** (the two CRSs
-COGP handles); arbitrary projected-meter CRSs are deferred to a
-future version. (Resolved Q3, §11.)
+- The source geometry MUST use **EPSG:4326 or EPSG:3857**. Other projected CRSs
+  are deferred to a future version. The CRS in the `geo` metadata applies to the
+  source geometry.
+- Level geometry is on the Web Mercator grid for every source CRS (§4.6).
+- `gsd`, `simplify_tolerance_m`, and `visibility_gate_m` are Web Mercator
+  meters. A Web Mercator meter equals a meter on the ground at the equator only.
 
 ### 7.2 Antimeridian
 
-- Geometries MUST NOT cross the antimeridian in a way that breaks bbox
-  pruning (a feature whose bbox spans ~360° of longitude defeats the
-  covering index). Producers SHOULD split such geometries before writing.
-- This mirrors COGP's prohibition and is REQUIRED for both modes.
+A geometry whose bounding box spans about 360 degrees of longitude defeats
+pruning, both in the covering and in `extent`. Producers SHOULD split geometry
+that crosses the antimeridian before they convert it.
 
 ### 7.3 Empty levels
 
-- A level MUST contain at least one row group and at least one row. Empty
-  levels are NOT allowed (they would violate the strictly-increasing
-  `row_group_end` invariant and waste a band).
-- If generalization would empty a level (e.g. every feature dropped below
-  the visibility gate), the writer MUST either merge it into the adjacent
-  coarser level or omit it entirely (renumbering levels).
-- Omitting empty *coarse* levels is expected and normal, not an edge case:
-  a dataset of small features (e.g. country-scale buildings) is legitimately
-  invisible at world scales, so its pyramid simply starts at a finer GSD
-  than a producer's requested range. Readers MUST NOT assume level 0
-  corresponds to any particular zoom or GSD — the `levels[].gsd` (and
-  optional `zoom`) values are the only source of truth for a level's scale.
+- A producer SHOULD leave out a planned level that keeps no feature. A level
+  MAY be listed with `features: 0`. Readers skip it.
+- A dataset of small features (for example, buildings) can be invisible at
+  world scales, so its first listed level can have an index above 0. Readers
+  MUST take a level's scale from `gsd` and `zoom`, not from its index.
+- At least one level MUST draw a feature.
 
-### 7.4 Single-level degenerate files
+### 7.4 Files with one level
 
-- A file with `len(levels) == 1` is conformant. It is an ordinary
-  GeoParquet file plus a `geo:overviews` key and a constant
-  `level = 0` column. In
-  `duplicating` mode `canonical_level = 0`. This is the degenerate "no
-  overviews" case and is explicitly allowed.
+A file with one level is conforming. Its `level` column is constant.
 
 ### 7.5 Geometry types per level
 
-- Generalization MAY change geometry type at coarser levels: a polygon MAY
-  collapse to a point, a multipolygon MAY drop to a single polygon, etc.
-  **Recommendation: allow it.** Coarse levels commonly render small
-  polygons as points.
-- If any level's geometry type differs from the primary declared type, the
-  file MUST list the **union** of geometry types actually present. Per
-  GeoParquet 1.1, `geo.columns.<primary>.geometry_types` MUST enumerate all
-  types present anywhere in the column (e.g. `["Point","Polygon"]`).
-- The optional `generalization.levels[].geometry_types` block (§3.5) SHOULD
-  record the per-level union for tooling that wants to pick a renderer per
-  band.
+Generalization MAY change the geometry type at a coarser level: a polygon MAY
+become a point, and a multipolygon MAY lose parts. The kind byte of each packed
+geometry gives its type (§4.7). The `geometry_types` in the `geo` metadata
+describe the source geometry only.
 
-Geometry-type collapse MUST be opt-in for producers, default off
-(default behavior: preserve type, drop below the gate instead of
-collapsing) — renderers should not be surprised by a geometry type
-switching mid-zoom unless the producer asked for it. When enabled it
-SHOULD be documented via the `generalization` provenance (§3.5).
-(Resolved Q4, §11.)
+Collapse of a polygon to a point MUST be opt-in for producers, default off, so
+that a renderer does not meet a type change that the producer did not ask for.
+A producer SHOULD record it in `generalization` (§3.5). Two cases refine this
+rule:
 
-Two producer behaviors are conforming refinements of this rule:
-
-- **Zoom-banded collapse**: type collapse MAY be *unconditional within a
-  contiguous coarse zoom band* (every polygonal feature of the band's
-  levels carried as its representative point) rather than tied to the
-  visibility gate — e.g. levels z0–7 all points, z8+ full geometry, in
-  one file. This is still Q4 geometry-type collapse and therefore still
-  opt-in; the bands SHOULD be recorded in
-  `generalization.representation` (§3.5) and the type union rules above
-  apply unchanged.
-- **Placeholder squares** (below-tolerance polygons replaced by small
-  synthetic squares, e.g. area-dithered ~1×GSD squares at the
-  representative point) are **not** geometry-type collapse: the emitted
-  geometry is still a Polygon, `geometry_types` is unchanged, and the Q4
-  opt-in requirement does not apply. Producers SHOULD still record the
-  disposition (`generalization.collapse: "square"`, §3.5) because the
-  coordinates are synthetic.
+- **Collapse by zoom range**: a producer MAY draw every polygon as its
+  representative point over a range of zooms, for example points at z0–7 and
+  the full geometry from z8. This is also opt-in. Producers SHOULD record the
+  ranges in `generalization.representation`.
+- **Placeholder squares**: a producer MAY replace polygons below the tolerance
+  with small synthetic squares. The geometry is still a polygon, so this needs
+  no opt-in. Producers SHOULD record `generalization.collapse: "square"`,
+  because the coordinates are synthetic.
 
 ---
 
@@ -846,13 +768,14 @@ This spec explicitly does NOT address:
 - **Topology preservation across features** (shared borders staying
   coincident after independent simplification). Each feature is
   generalized independently; slivers/gaps at coarse levels are expected.
-- **Cross-level feature identity / joins.** A feature at level `k` is not
-  guaranteed to map to a specific feature at level `k+1`.
+- **Membership of merged features.** A feature is one row, so its identity
+  holds across levels. A cluster or a merged line is stored on the row of its
+  winner, and the file does not list the other members.
 - **In-place updates.** Overview files are treated as immutable build
   artifacts; editing means regenerating.
 - **Multi-layer / multi-dataset files.** One dataset per file. Layering is
   an application concern.
-- **New geometry encodings, CRS models, or tile-matrix-set semantics.**
+- **New CRS models or tile-matrix-set semantics.**
 - **Mandating a specific thinning/simplification algorithm.** The spec
   constrains layout and metadata; the generalization engine is
   implementation-defined (tylertoo supplies one).
@@ -860,15 +783,16 @@ This spec explicitly does NOT address:
   chains touching segments; it does not build a routable graph or
   guarantee planarity.
 
-Attribute aggregation of dropped features — a v0.1.0 non-goal — is
-now specified as the opt-in point-clustering extension (§12).
-
 ---
 
-## 9. Worked example (3-level `duplicating` file) (informative)
+## 9. Worked example (informative)
 
-A tiny buildings dataset, generalized into 3 levels at z2/z4/z6, written
-`duplicating`. 15 row groups total.
+This file holds 1,000 buildings at three levels, z12 to z14. It comes from:
+
+```bash
+tylertoo overview tests/fixtures/realdata/open-buildings.parquet \
+  buildings_overview.parquet --min-zoom 12 --max-zoom 14
+```
 
 ### 9.1 Footer `geo:overviews` JSON
 
@@ -892,17 +816,12 @@ A tiny buildings dataset, generalized into 3 levels at z2/z4/z6, written
 | 1 | 13 | 1 | 158 | 0–1 | 989 |
 | 2 | 14 | 2 | 11 | 0–2 | 1000 |
 
-Each level's row groups are Hilbert-sorted, so RG-level bbox extents form a
-spatial tiling of the full dataset extent (e.g. RG 6 covers the
-south-west quadrant, RG 14 the north-east, etc.). Level 0 (`row_group_end`
-= 1) is the small quick-overview band; level 2 ends at RG 14 =
-`num_row_groups - 1`.
+A z13 reader needs row groups 0–1 and the column `levels.l1`. Of the 1,000 rows,
+989 draw at z13: 831 that enter at z12, and 158 that enter at z13.
 
-### 9.3 Queries a z2 renderer issues
+### 9.3 Query a z12 renderer issues
 
-Target zoom 2 → `target_gsd ≈ 9783.94` → `duplicating` selects level 0
-(finest level with `gsd >= target_gsd`). Fetch band = RG 0–1, pruned by
-viewport bbox:
+At zoom 12, the target GSD is 9.55 m, so the renderer selects level 0:
 
 ```sql
 -- level 0 (z12) inside a viewport given as grid cells
@@ -914,13 +833,13 @@ WHERE level <= 0
   AND extent.ymin <= :maxy AND extent.ymax >= :miny;
 ```
 
-Over HTTP the client would instead read the footer, map level 0 →
-RG 0–1 byte offsets, prune RG 0/1 by covering stats, and range-request
-only the surviving row groups.
+Over HTTP, the client reads the footer, finds that row group 0 is the only one
+with `level` 0, compares the statistics of `extent` with the viewport, and
+requests the `levels.l0` and attribute column chunks.
 
 ### 9.4 Query an analyst issues
 
-Recover the exact source dataset (canonical level = 2):
+This query returns the 1,000 source rows in source order:
 
 ```sql
 SELECT * EXCLUDE (level, input_row, extent, levels, levels_coalesced_count)
@@ -933,156 +852,113 @@ ORDER BY input_row;
 ## 10. Forward compatibility: GeoParquet 2.0 / native GEOMETRY
 
 GeoParquet 2.0 introduces a Parquet-native `GEOMETRY`/`GEOGRAPHY` logical
-type with native geometry statistics (min/max bbox carried by Parquet
-itself), removing the need for a separate covering column.
+type with native geometry statistics, which removes the need for a separate
+covering column. For an overview file, this concerns the source geometry only:
 
-Migration plan:
-
-1. **Covering → native stats.** In a 2.0 overview file, the `bbox` covering
-   struct column (§4.4) is REPLACED by native geometry column statistics.
-   All spatial-pruning language in §5.1 applies unchanged, sourcing min/max
-   from the native geometry column's Parquet statistics instead of the
-   covering column. Producers targeting 2.0 SHOULD omit the covering column.
-2. **Footer key unchanged.** The `geo:overviews` key and its JSON
-   schema (§3) are encoding-agnostic and carry over verbatim
-   (`row_group_end`, `gsd`, `mode`, `canonical_level`, `zoom`) —
-   until/unless the object is merged into the `geo` metadata by the
-   official spec process, at which point it is a key rename only.
-3. **`level` column unchanged.** Still an INT32 NOT NULL column.
-4. **Version bump.** A 2.0 overview file uses `version` MINOR/MAJOR bump
-   and declares GeoParquet 2.0 in its `geo` metadata; validators MUST
-   accept native stats in place of the covering column when the file
-   declares 2.0.
-5. **Dual-target period.** During transition, a producer MAY emit BOTH the
-   covering column AND native stats (redundant but maximally compatible).
-
-During the transition, GeoParquet 2.0 overview files **dual-emit**
-the bbox covering column alongside native geometry stats (item 5
-above); the covering column is dropped once 2.0 reader support is
-widespread. (Resolved Q5, §11.)
+1. **Covering → native statistics.** In a 2.0 overview file, native geometry
+   statistics replace the covering column (§4.4). During the transition, 2.0
+   files **dual-emit** the covering and the native statistics; the covering is
+   dropped once 2.0 reader support is widespread.
+2. **Footer key unchanged.** The `geo:overviews` key and its fields
+   (`version`, `grid_bits`, and `levels[].index`, `gsd`, `zoom`, `features`)
+   carry over, until the object is merged into the `geo` metadata (§3.1).
+3. **Added columns unchanged.** `level`, `input_row`, `extent`, `levels`, and
+   `levels_<name>` stay as they are. Level geometry stays packed.
+4. **Version bump.** A 2.0 overview file uses a new format version and declares
+   GeoParquet 2.0 in its `geo` metadata. Validators MUST accept native
+   statistics in place of the covering when the file declares 2.0.
 
 ---
 
-## 11. v0.1.0 open questions — resolution record (informative)
+## 11. Design decisions (informative)
 
-All v0.1.0 open questions were resolved by maintainer review
-2026-07-02. The resolutions below are folded into the normative text
-of the sections they cite; this section is kept as the decision
-record.
-
-- **Q1 (§2.4) APPROVED:** canonical fidelity is **set/value equality
-  only**, not row order (Hilbert sort reorders rows within levels).
-- **Q2 (§3.1) APPROVED:** incubation key is **`geo:overviews`**,
-  designed for verbatim merger into the `geo` metadata via the
-  official GeoParquet spec process; optional `cogp` compatibility key
-  emitted only behind an explicit writer flag, **default off**. Key
-  name may still be refined with the GeoParquet spec maintainers —
-  implementations MUST keep it a single named constant.
-- **Q3 (§7.1) APPROVED:** v0.1 restricts CRS to **EPSG:4326 and
-  EPSG:3857**; arbitrary projected-meter CRS deferred.
-- **Q4 (§7.5) APPROVED:** geometry-type collapse is **opt-in,
-  default off** (default: preserve-type-or-drop).
-- **Q5 (§10) APPROVED:** GeoParquet 2.0 files **dual-emit** the bbox
-  covering column alongside native geometry stats during transition.
-- **Q6 (new)** ~~`gsd(z)` uses the constant `1024`; confirm this matches the
-  cogp-rs reference exactly.~~ **RESOLVED (verified against cogp-rs
-  src/convert.rs, 2026-07-02):** cogp-rs auto-derives
-  `gsd(i) = 40_075_016 / (base · 2^i)` with default `base = 1024`
-  (chosen as ~4× a 256-px tile so sub-pixel features drop; the base is
-  a CLI-configurable knob, and `--gsd` overrides derivation entirely).
-  §5.2 table is correct as written.
-- **Q7 APPROVED:** `mode` stays **SHOULD with documented
-  `partitioning` default** (the safe reader assumption), not REQUIRED.
+- **Key name (§3.1):** the format incubates under `geo:overviews`, designed for
+  a verbatim move into the `geo` metadata through the official process.
+- **CRS (§7.1):** the source geometry is EPSG:4326 or EPSG:3857; arbitrary
+  projected CRSs are deferred.
+- **Geometry-type collapse (§7.5):** opt-in, default off.
+- **GeoParquet 2.0 (§10):** files dual-emit the covering and native statistics
+  during the transition.
 
 ---
 
-## 12. Point clustering extension
+## 12. Point clustering
 
-An OPTIONAL, additive extension. A file written with clustering
-remains a valid baseline overview file: the extension adds one column
-(§12.2) and one provenance member (§12.4) that readers unaware of
-this section ignore per §3.8. The normative requirements below apply
-only to files that opt in (i.e. files whose footer carries a
-`generalization.clustering` member with `enabled: true`).
+An OPTIONAL part of the format. A clustered file has one more per-level
+attribute (§12.2) and one provenance member (§12.4). The requirements below
+apply only to files whose footer has a `generalization.clustering` member with
+`enabled: true`.
 
 ### 12.1 Model (normative)
 
 Clustering applies to **point features only** (Point/MultiPoint rows;
-lines and polygons are unaffected) and to **`duplicating` mode only**
-(§12.5). It MUST be opt-in for producers, default off (consistent
-with the opt-in-collapse posture of §7.5 / Q4).
+lines and polygons are unaffected). It MUST be opt-in for producers, default
+off.
 
 At each level, the generalization engine's per-cell survivor
 **absorbs** the point features that were thinned out of its cell at
-that level's grid, instead of them simply vanishing:
+that level's grid, instead of them simply vanishing. The accounting and sum
+rules do not apply to the file of a data shard (`source_subset`, §3.5).
 
 - **Accounting (strict).** At every level, every source point feature
-  MUST be counted in the `point_count` of exactly one point row of
+  MUST be counted in the point count of exactly one point row that draws at
   that level: its own row if it survives the level, otherwise the row
   of the winner that absorbed it. A feature whose cell winner is
-  itself removed after absorption (e.g. by a density budget) MUST be
-  re-assigned to a surviving point row of the same level — which
-  survivor is implementation-defined (tylertoo: the nearest) — so no
-  feature is ever dropped from the count or counted twice.
+  itself removed after absorption (for example, by a density budget) MUST be
+  re-assigned to a surviving point row of the same level. Which survivor is
+  implementation-defined (tylertoo: the nearest).
 - **Sum invariant (normative).** Consequently, at every level, the
-  sum of `point_count` over the level's point rows MUST equal the
-  total source point-feature count exactly, including when a density
-  budget or any other post-thinning drop mechanism is active. The
-  clusters of a level partition the source point set at that level's
-  grid.
-- Absorption is **per level**: a feature absorbed at level `k` MAY
-  itself be a row (with its own, smaller cluster) at level `k+1`.
+  sum of the point counts over the point rows that draw at the level MUST equal
+  the total source point-feature count exactly, including when a density
+  budget or any other post-thinning drop mechanism is active.
+- Absorption is **per level**: a feature absorbed at level `k` can draw
+  itself, with its own, smaller cluster, at level `k+1`.
 - The winner keeps its **own geometry** and its own values for every
   non-accumulated column. (DIVERGENCE from supercluster, which
   re-centers a cluster at its members' centroid: keeping the winner's
   geometry is deterministic and anchors the cluster at a real
   feature.)
 
-### 12.2 `point_count` column (normative when clustering)
+### 12.2 Point count column (normative when clustering)
 
-A clustered file MUST contain a physical column:
+A clustered file MUST contain a per-level attribute (§4.1) with the point
+count:
 
-- **Name**: `point_count` (recorded in metadata, §12.4, so readers need
-  not hard-code it).
-- **Type**: Parquet `INT64`. **Nullability**: NOT NULL.
-- **Domain**: `>= 1`. Non-point rows and unclustered (singleton) point
-  rows carry `1`.
-- At the **canonical level** every value MUST be `1` (clusters would
-  violate canonical value-identity, §2.4 — the canonical band remains
-  verbatim source data plus the constant `point_count = 1`).
-
-Writers MUST reject source data whose schema already contains a column
-named `point_count` under case-insensitive comparison (same rationale
-as the `level` column rule, §4.1).
+- **Column**: `levels_point_count`, published as `point_count` (recorded in
+  metadata, §12.4, so readers need not hard-code it).
+- **Type of each child**: `INT64`.
+- **Domain**: `>= 1` where the row draws. Rows that are not points, and points
+  that absorb no other point, carry `1`.
+- At the **finest level** of a complete file, every value MUST be `1`.
 
 ### 12.3 Attribute accumulation (normative when used)
 
 A writer MAY additionally aggregate **numeric** columns across each
-cluster (the tippecanoe `--accumulate-attribute` convention): the
-winner's value of the column becomes `sum` | `max` | `min` | `mean`
-over itself plus the absorbed features at that level. A writer that
-does so MUST observe the following:
+cluster (the tippecanoe `--accumulate-attribute` convention). The per-level
+attribute `levels_<column>` then holds, at each level, the `sum` | `max` |
+`min` | `mean` over the winner plus the features it absorbed at that level:
 
 - Aggregates MUST be computed per level **from source values** (never
   from a coarser level's already-aggregated values), so `mean` is exact
   at every level.
 - Null member values do not contribute; a cluster with no non-null
   member keeps the winner's null.
-- Canonical-level values remain verbatim (§2.4; every canonical cluster
-  is a singleton).
-- The aggregated column keeps its declared type; producers SHOULD
+- At the finest level, the value is the source value.
+- The aggregate has the type of the source column; producers SHOULD
   prefer floating-point columns for `mean`.
+- The source column itself keeps the source values (§2.4).
 
 ### 12.3.1 Category counts (normative when used)
 
 A writer MAY count category values using §12.3 accumulation: each
 source member contributes an implicit `1` to its category's count and
 `0` to the others, combined by `sum` from source values at each level.
-Count columns MUST be named `COLUMN:value` and have type INT64;
-null count cells MUST mean zero. Singleton rows MUST count `1` in
-their own value's slot. A writer MAY group values into an `other`
+Counts MUST be per-level attributes published as `COLUMN:value`, so the column
+is `levels_COLUMN:value`, and have type `INT64`. A null count where the row
+draws MUST mean zero. A row that stands for one point MUST count `1` in
+its own value's slot. A writer MAY group values into an `other`
 slot; null source values MUST count there. Each row's category counts
-MUST sum to its `point_count`.
+MUST sum to its point count at every level it draws at.
 
 ### 12.4 Metadata (normative when clustering)
 
@@ -1100,33 +976,13 @@ Clustering := {
 }
 ```
 
-When `categories` is present, a validator MUST check that each row's
-category counts sum to its `point_count` (§12.3.1).
+When `clustering.enabled` is true, a validator MUST check §12.2, the sum
+invariant of §12.1, and, when `categories` is present, that each row's category
+counts sum to its point count (§12.3.1). §6.2 lists the checks.
 
-This member is one of the two exceptions to §3.5's informative rule:
-when `clustering.enabled` is true a validator MUST enforce §12.2
-structurally — the file's `mode` is `duplicating` (§12.5), the named
-column exists as INT64 NOT NULL, all values are `>= 1` (checkable via
-row-group statistics), and the canonical band's values are exactly
-`1`.
+### 12.5 Implementation note (informative)
 
-### 12.5 Partitioning mode is excluded (normative)
-
-A producer MUST reject a request to cluster a `partitioning`-mode
-file. Rationale: a partitioning feature has exactly **one** row but
-is *displayed* at every zoom from its level onward (prefix reads,
-§2.3). A single stored `point_count` can only describe one level's
-grid, so it would be wrong at every other display zoom; worse, a
-feature absorbed at a coarse level reappears as its own row in a
-finer band while remaining counted in the coarse winner, so
-`Σ point_count` over any prefix double-counts. There is no
-non-contorted single-column encoding of per-level counts in a
-feature-once layout; producers who need clustering use `duplicating`
-mode.
-
-### 12.6 Implementation note (informative)
-
-tylertoo implements this extension behind the opt-in `--cluster`
+tylertoo clusters points with the opt-in `--cluster`
 flag, with optional accumulation via `--accumulate-attribute COL:OP`;
 enabling clustering also changes the engine's point-thinning default
 (a sparser grid is harmless when losers are summarized rather than
@@ -1136,26 +992,22 @@ requirements of this spec.
 
 ---
 
-## 13. Line coalescing extension
+## 13. Line coalescing
 
-An OPTIONAL, additive extension. A file written with coalescing
-remains a valid baseline overview file: the extension adds one column
-(§13.2) and one provenance member (§13.4) that readers unaware of
-this section ignore per §3.8. The normative requirements below apply
-only to files that opt in (i.e. files whose footer carries a
-`generalization.coalescing` member with `enabled: true`).
+An OPTIONAL part of the format. A coalesced file has one more per-level
+attribute (§13.2) and one provenance member (§13.4). The requirements below
+apply only to files whose footer has a `generalization.coalescing` member with
+`enabled: true`.
 
 ### 13.1 Model (normative)
 
 Coalescing applies to **line features only** (LineString rows, and
 MultiLineString rows whose only non-empty part has two or more
 vertices, which chain as that part would; other MultiLineString rows
-pass through unmerged, and points and polygons are unaffected) and to
-**`duplicating` mode only** (§13.5). Whether a producer enables it by
-default is an implementation choice (§13.6); the partitioning-mode
-behavior of a default-on producer is constrained by §13.5.
+pass through unmerged, and points and polygons are unaffected). Whether a
+producer enables it by default is an implementation choice (§13.5).
 
-At each non-canonical level, BEFORE the visibility gate and
+At each level coarser than the finest, BEFORE the visibility gate and
 cell-winner thinning run, the generalization engine chains touching
 compatible line segments into single "stroke" LineStrings:
 
@@ -1171,33 +1023,28 @@ compatible line segments into single "stroke" LineStrings:
   optionally continue, through a junction, the pair(s) of lines that
   best continue each other within a bounded angular deviation from
   straight (stroke building).
-- **Attributes**: the merged row carries the attribute values of its
-  highest-priority member (the same priority order the cell-winner
-  stage uses), plus the member count (§13.2).
+- **Storage**: the merged line is the level geometry of its highest-priority
+  member (the same priority order the cell-winner stage uses). That row keeps
+  its own attribute values and carries the member count (§13.2). The other
+  members draw nothing at that level.
 - The visibility gate and thinning then evaluate the **merged
   chains**, so a chain of individually sub-visibility fragments
-  survives as one visible artery. This ordering is the point of the
-  extension.
+  survives as one visible artery. This ordering is the point of
+  coalescing.
 
-The **canonical level MUST NOT be coalesced** (§2.4 value fidelity:
-the canonical band remains verbatim source rows plus the constant
-`coalesced_count = 1`).
+The **finest level of a complete file MUST NOT be coalesced** (§2.3).
 
-Feature identity across levels is already NOT guaranteed (§2.2), so a
-merged chain at a coarse level needs no correspondence machinery.
+### 13.2 Coalesced count column (normative when coalescing)
 
-### 13.2 `coalesced_count` column (normative when coalescing)
+A coalesced file MUST contain a per-level attribute (§4.1) with the number of
+merged lines, also when no line was merged:
 
-A coalesced file MUST contain a physical column:
-
-- **Name**: `coalesced_count` (recorded in metadata, §13.4).
-- **Type**: Parquet `INT32`. **Nullability**: NOT NULL.
-- **Domain**: `>= 1`. Non-line rows and unmerged line rows carry `1`.
-- At the **canonical level** every value MUST be `1`.
-
-Writers MUST reject source data whose schema already contains a column
-named `coalesced_count` under case-insensitive comparison (same
-rationale as the `level` column rule, §4.1).
+- **Column**: `levels_coalesced_count`, published as `coalesced_count`
+  (recorded in metadata, §13.4).
+- **Type of each child**: `INT32`.
+- **Domain**: `>= 1` where the row draws. Rows that are not lines, and lines
+  that were not merged, carry `1`.
+- At the **finest level** of a complete file, every value MUST be `1`.
 
 ### 13.3 Snap tolerance (normative)
 
@@ -1228,55 +1075,30 @@ Coalescing := {
   "coalesced_count_column":    string,   // e.g. "coalesced_count"
   "merged":                    boolean   // OPTIONAL: whether any chain
                                          // joined >= 2 segments at any
-                                         // planned non-canonical level
+                                         // planned coarser level
                                          // (including levels a
                                          // `zoom_ceiling` did not write)
 }
 ```
 
-`merged` is informative: it lets a consumer decide whether the
-`coalesced_count` column carries information without scanning it, and
-— unlike the column's statistics — it describes the whole conversion,
-so a partial file (§3.5 `zoom_ceiling`) agrees with the complete file
-it is a prefix of. Readers MUST tolerate its absence.
+`merged` is informative: it lets a consumer decide whether the count carries
+information without scanning it. It describes the whole conversion, so a
+partial file (§3.5 `zoom_ceiling`) agrees with the complete file. Readers MUST
+tolerate its absence.
 
-All four parameter members carry the same weight: a writer conforming
-to v0.2.0 that emits the `coalescing` block MUST include
+A writer that emits the `coalescing` block MUST include
 `snap_tolerance_gsd_factor`, `junction_angle`, `max_level_rows`, and
-`coalesced_count_column`, so the coalescing generalization is
-reproducible from the file alone. Readers MUST tolerate the absence
-of `junction_angle` and `max_level_rows` on files written before
-these members existed (treating them as unknown, not as any default).
+`coalesced_count_column`, so that the coalescing is reproducible from the file
+alone. Readers MUST treat an absent `junction_angle` or `max_level_rows` as
+unknown, not as any default.
 
-This member is one of the two exceptions to §3.5's informative rule:
-when `coalescing.enabled` is true a validator MUST enforce §13.2
-structurally — the named column exists as INT32 NOT NULL, all values
-are `>= 1` (checkable via row-group statistics), and the canonical
-band's values are exactly `1`.
-
-(Implementation note, informative: tylertoo emits all four
-parameter members as of PR #190.)
+When `coalescing.enabled` is true, a validator MUST check §13.2. §6.2 lists the
+checks.
 
 With no limit set, tylertoo records its default ceiling in `max_level_rows`,
 but memory limits or the bounded profile can stop joining below it.
 
-### 13.5 Partitioning mode is excluded (normative)
-
-Coalescing MUST NOT be applied to `partitioning`-mode files. Rationale:
-partitioning requires every source feature to appear **exactly once
-with its geometry verbatim** (§2.3). A merged chain is a new geometry
-replacing several source rows — it cannot satisfy geometry-verbatim,
-and removing the merged members from the finer bands they belong to
-would break the prefix-read contract (a prefix would no longer be a
-complete coarse rendering plus refinements). No sound construction was
-found; producers who need coalescing use `duplicating` mode.
-
-A tool whose coalescing option is enabled **by default** MUST treat a
-partitioning conversion as non-coalesced (no `coalesced_count` column,
-no `coalescing` provenance) rather than fail; it SHOULD reject an
-*explicit* request to coalesce a partitioning conversion.
-
-### 13.6 Implementation note (informative)
+### 13.5 Implementation note (informative)
 
 tylertoo enables coalescing by default (opt-out via
 `--no-coalesce-lines`) with junction continuation up to 60 degrees from
@@ -1286,11 +1108,8 @@ exceed a ceiling skip coalescing. With no limit set, the default guard also
 skips joining above its lower threshold if the join would exceed the run's
 memory allowance. A user-set limit or `--profile speed` skips that memory
 check. Pass 1 decides once; a saved plan carries the decision for shards
-and replays. Skipped joins still emit the
-`coalesced_count` column (all `1`) and the provenance block, keeping
-the schema stable — such a file is conformant, since §13.2 permits
-all-`1` values, and the ceiling itself is recorded as
-`max_level_rows` (§13.4). Engine defaults and tuning guidance live in
+and replays. When joins are skipped, the file still has the count (all `1`) and
+the provenance block. Engine defaults and tuning guidance live in
 `docs/reference/tuning.md`; they are implementation choices, not
 requirements of this spec.
 
@@ -1298,34 +1117,11 @@ requirements of this spec.
 
 ## 14. Changelog
 
-- **Unreleased (additive, informative)**: `generalization.zoom_ceiling`
-  marks a partial file (§3.5), and `coalescing.merged` records whether
-  coalescing merged anything across the whole level plan (§13.4).
-  `generalization.entry_zoom` records an attribute-driven entry-zoom
-  ladder (§3.5). All OPTIONAL; files without them are unchanged.
-- **v0.2.0 (2026-07-03)**: added the point clustering extension (§12:
-  `point_count` column, numeric attribute accumulation,
-  `generalization.clustering` metadata, duplicating-mode-only rule)
-  and the line coalescing extension (§13: `coalesced_count` column,
-  degree-2 endpoint chaining with OPTIONAL angle-bounded junction
-  continuation, `generalization.coalescing` metadata,
-  duplicating-mode-only rule with default-on-tool behavior);
-  documented the post-v0.1.0 provenance members in §3.5 (`gsd_base`,
-  `ranking`, `density_drop`, `clustering`, `coalescing`) and updated
-  the examples (§3.6, §3.7, §9.1) to match; added the mode ×
-  mechanism table (§2.5) and the extension items in the validation
-  checklist (§6.2); moved attribute aggregation out of the §8
-  non-goals (now §12); folded the approved Q1–Q5 resolutions into the
-  normative text of §2.4, §3.1, §7.1, §7.5 and §10, converting §11
-  into an informative resolution record; fixed broken
-  cross-references (§2.2, §3.4, §4.1). Per maintainer review of the
-  consolidation: the `coalescing` provenance object gains REQUIRED
-  `junction_angle` and `max_level_rows` members so coalescing is
-  reproducible from the file alone (§13.4); `ranking.ranks` is
-  specified as a JSON object map, not an array of pairs (§3.5); and
-  the §12.1 cluster accounting / `Σ point_count` sum invariant is
-  strict-normative at every level, including under density-budget
-  drops. Backward compatible: v0.1.0 files
-  remain conforming, and extension files remain readable by baseline
-  readers (§3.8).
-- **v0.1.0 (2026-07-02)**: initial draft; §11 design decisions approved.
+- **v0.3.0**: each source feature is one row, with its source geometry and a
+  packed geometry for each level (§2, §4). `input_row` is required. The footer
+  gains `grid_bits`, `levels[].index`, and `levels[].features`, and has no
+  `mode`, `canonical_level`, or `levels[].row_group_end`. Point counts,
+  coalesced counts, and accumulated attributes are stored per level (§12, §13).
+  Readers refuse older versions.
+- **v0.2.0 (2026-07-03)**: added point clustering and line coalescing.
+- **v0.1.0 (2026-07-02)**: initial draft.
