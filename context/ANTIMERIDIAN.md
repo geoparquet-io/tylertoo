@@ -1,16 +1,16 @@
 # Antimeridian handling — decision memo (issue #188)
 
 **Status:** decided (research memo; pins in tree)
-**User-facing docs:** `docs/advanced-usage.md`, "Antimeridian-Crossing Geometry"
 **Date:** 2026-07-04
 **Follow-up to:** #173 / PR #186 (H4 hostile-input hardening)
 
-The convert pipeline stores geometries verbatim by design (spec: no
-reprojection or clipping at convert time). PR #186 pinned that
-antimeridian/polar inputs never crash. This memo answers the open
-questions from #188 empirically: what verbatim storage actually does
-downstream, whether splitting is warranted, and where it would belong.
-Every finding below is pinned by a test in the tree.
+Convert keeps the source geometry as it is: it neither splits nor clips it.
+The geometry it draws per level is the source projected to Web Mercator and
+snapped to the grid, also unsplit. PR #186 pinned that antimeridian/polar
+inputs never crash. This memo answers the open questions from #188
+empirically: what this verbatim contract does downstream, whether splitting is
+warranted, and where it would belong. Every finding below is pinned by a test
+in the tree.
 
 ## TL;DR
 
@@ -18,7 +18,7 @@ Verbatim storage of an antimeridian-crossing geometry **does** degrade
 every downstream stage — level assignment, bbox pruning, and export —
 but by exactly the mechanism the spec already anticipates: §7.2 makes
 pre-splitting a **producer (input data) responsibility** and the
-validator SHOULD-warns on world-spanning bboxes. The failures are
+spec says a validator SHOULD warn on world-spanning bboxes. The failures are
 quality/size degradations, not crashes or corruption. **Recommendation:
 do not add splitting to the pipeline.** Keep the verbatim contract,
 rely on spec §7.2, and upgrade the user-facing surface (convert-time
@@ -37,8 +37,10 @@ Export now follows tippecanoe. Its `clip_to_tile` at z0 appends a copy
 of the feature shifted by one world width whenever the bbox reaches
 within the buffer of either edge, and every child tile inherits both
 copies. tylertoo tiles each copy (`wrap_shifts` in
-`overview/export/collect.rs`: as stored, and ±360° when that copy overlaps the
-buffered world) through the ordinary membership and clip. Pieces two
+`overview/export/collect.rs`: as stored, and one world width to either side when
+that copy overlaps the buffered world) through the ordinary membership and
+clip. The shift is made in the export's Web Mercator plane, so it is the same
+for every input CRS. Pieces two
 copies put in one tile join into one multi-geometry. Three results:
 
 - The overhang is drawn at its wrapped position, on the far edge.
@@ -49,12 +51,13 @@ copies put in one tile join into one multi-geometry. Three results:
 The scan pass plans the same copies, and the archive bounds advertise
 the wrapped extent inside ±180°. A copy wholly outside the buffered
 world is skipped, the stored one included, so a 0..360 feature plans
-no phantom tile on the east edge. The duplicating-mode wave read prunes
-row groups by the wave's bbox and by that bbox shifted ±360°. A row
+no phantom tile on the east edge. A level's read prunes row groups by the
+statistics of `extent`, the grid cells a row spans, with the box it reads and
+that box's two copies one world width away. A row
 group's statistics describe the stored coordinates, one world width
 from the tiles its wrapped copies land in. Convert counts a feature as out of
-range only past ±540° longitude, the reach of one wrap, so wrapped
-features are neither warned about as lost nor fatal to the all-lost
+range only past ±540° longitude, the reach of one wrap (for EPSG:3857, past
+±3 × 20,037,508.34 m in x), so wrapped
 gate. They are reported instead (#644): `ConvertReport::wrapped_features`
 counts every feature past ±180° but within ±540°, one `log::info!` names
 the first few rows and coordinates, and the CLI and Python reports show
@@ -66,8 +69,8 @@ at the wrong place.
 Convert's `--bbox` follows the same rule (#643). A feature matches when
 it, or its copy shifted ±360°, intersects the box: `BboxQuery` in
 `overview/convert.rs` holds the box and its two shifted copies, and both
-the row-group prune and the per-feature filter test all three, in both
-engines and in the `--max-zoom auto` estimate. EPSG:3857 shifts by one
+the row-group prune and the per-feature filter test all three, in
+pass 1 and in the `--max-zoom auto` estimate. EPSG:3857 shifts by one
 world width in metres. A data shard's row-group prune tests its read
 bounds the same way, so the shard covering lng -160 reads a 0..360 group
 stored at lng 200. The shard planner still weighs each row group by its
@@ -87,14 +90,13 @@ verbatim in EPSG:4326.
 
 ### F1. Bboxes are inflated, never wrapped
 
-`geometry_bbox` (convert/stream) and `scan_level` (export) both use
-`geo::bounding_rect` — plain min/max. The fixture's bbox is
+`geometry_bbox` (convert) is the min/max of the vertices, and so is the box
+the export walks from a packed geometry (`packed_boxes`). The fixture's bbox is
 `[-179.9, -0.1, 179.9, 0.1]`: 359.8° wide, `lng_min < lng_max` always.
 
 - A **wrapped** bbox (`lng_min > lng_max`) never arises anywhere in our
-  code paths. `tiles_for_bbox` has a correct wrapped-bbox branch
-  (tile.rs:191), but it is unreachable from the pipeline's own bboxes —
-  it can only trigger on caller-supplied bounds.
+  code paths. `tiles_for_bbox` (`tile.rs`) has a correct wrapped-bbox branch,
+  but only caller-supplied bounds can reach it.
 - Pinned by: `overview::hostile::antimeridian_bbox_is_inflated_never_wrapped`,
   `tile::tests::antimeridian_inflated_bbox_covers_full_world_row`.
 
@@ -104,7 +106,7 @@ Assignment consumes only the bbox (center + diagonal), so the inflated
 bbox distorts both:
 
 1. **GSD/visibility inflation.** The 0.2°-wide feature has a ~359.8°
-   bbox diagonal (~4.0e7 m), so it clears every visibility gate and is
+   bbox diagonal (~4.0e7 m, one Web Mercator world width), so it clears every visibility gate and is
    promoted to the **coarsest** level (`min_level = 0`). At its true
    extent it is gated to the **finest** level. Worst-case
    miscategorization in both directions of the spec's intent: a
@@ -145,7 +147,7 @@ but so does everything in between.
 
 ### F4. Reader-side bbox pruning is defeated (by inspection)
 
-The `bbox` covering column stores the same inflated bbox, so every
+The `bbox` covering and the `extent` column hold the same inflated bbox, so every
 viewport query at the feature's latitude fetches its row group — the
 exact failure mode spec §7.2 names ("a feature whose bbox spans ~360°
 of longitude defeats the covering index"). Consistent with F1–F3; no
@@ -170,21 +172,16 @@ new pin needed beyond the bbox pin (F1).
   downstream failure") is met only by synthetic fixtures that are
   already spec-non-conformant inputs.
 - The cheap, contract-preserving improvement instead: **warn at convert
-  time** when a feature bbox spans > 180° of longitude, mirroring the
-  validator's SHOULD-warn. **Implemented** alongside this memo:
-  `bbox_antimeridian_suspect` / `warn_antimeridian_suspects` in
-  `overview/convert.rs`, wired into both the in-memory and streaming
-  paths — one aggregate `log::warn!` per convert (surfaced by the CLI's
-  default `info` log filter), plus a
+  time** when a feature bbox spans > 180° of longitude. **Implemented**
+  alongside this memo: `bbox_antimeridian_suspect` in `overview/convert.rs`,
+  one aggregate `Diagnostic::AntimeridianSuspect` warning per convert, plus a
   `ConvertReport::antimeridian_suspect_features` counter. Pure
-  detection; geometry is never mutated. User-facing explanation:
-  `docs/advanced-usage.md`, "Antimeridian-Crossing Geometry".
+  detection; geometry is never mutated.
 
 ### (b) If splitting ever becomes necessary, export time only. **Yes.**
 
-Export already transforms geometry (tile clipping), already owns
-`tiles_for_bbox` with a working wrapped-bbox branch, and produces
-derived artifacts (PMTiles) rather than the stored format — so a future
+Export already transforms geometry (tile clipping) and produces
+derived artifacts (PMTiles) rather than the stored format. So a future
 opt-in `ExportOptions` flag ("treat >180°-wide features as wrapped:
 split into two lobes before tile assignment") would leave the
 convert-time verbatim contract fully intact. Convert-time splitting is
@@ -194,7 +191,7 @@ and breaks round-trip fidelity with the source GeoParquet.
 ### (c) Should the spec say more? **No — it already says the right thing.**
 
 `context/OVERVIEWS_SPEC.md` §7.2 (normative: inputs MUST NOT cross in a
-pruning-defeating way; producers SHOULD pre-split) plus the §6-family
+pruning-defeating way; producers SHOULD pre-split) plus the §6.2
 validator SHOULD-warn is exactly the "reader's/producer's problem"
 stance consistent with GeoParquet upstream. Adding converter-side
 normative text would contradict the verbatim contract. No spec change.
@@ -213,7 +210,7 @@ bbox/assignment/clip semantics.
 - `overview::hostile::antimeridian_bbox_is_inflated_never_wrapped`
 - `overview::hostile::antimeridian_polygon_export_smears_world_row`
 - `overview::hostile::antimeridian_suspect_features_warned_normal_inputs_clean`
-  (convert-time detection counter, both streaming modes)
+  (convert-time detection counter)
 
 World-edge wrap (#342):
 
@@ -234,7 +231,6 @@ Wrapped-feature report (#644):
 - `overview::hostile::bbox_wraps_flags_overhangs_past_the_world_edge`
 - `overview::hostile::wrapped_features_never_trip_the_all_lost_gate`
 - `overview::convert::tests::bbox_tally_counts_wrapped_features_apart_from_losses`
-- `overview::convert::tests::wrapped_note_names_rows_and_stays_quiet_at_zero`
 - `wrapped_log::wrapped_features_get_one_info_line_naming_the_row`
 
 `--bbox` across the wrap (#643):
