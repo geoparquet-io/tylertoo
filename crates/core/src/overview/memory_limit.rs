@@ -107,6 +107,12 @@ pub(super) fn memory_limit_option() -> u64 {
     MEMORY_LIMIT_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the caller limits the memory a run with this `memory_limit` may
+/// use: by the option, this call's or an earlier one's, or the environment.
+pub fn memory_limit_in_force(memory_limit: Option<usize>) -> bool {
+    memory_limit.is_some() || auto_mem_limit_override().is_some()
+}
+
 /// The memory override: the `memory_limit` option, else
 /// `TYLERTOO_AUTO_MEM_LIMIT_BYTES` when set to a plain number.
 fn auto_mem_limit_override() -> Option<u64> {

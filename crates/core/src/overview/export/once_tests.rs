@@ -365,6 +365,20 @@ fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
     assert_eq!(held((1001, 1002)), [0; 0]);
 }
 
+fn plan_of_members(members: usize) -> LevelPlan {
+    LevelPlan {
+        zoom: 0,
+        partitions: vec![Partition {
+            key_lo: 0,
+            key_hi: 0,
+            bbox: PruneRegion::of(TileBounds::empty()),
+            members,
+        }],
+        wave_starts: Vec::new(),
+        narrowed: false,
+    }
+}
+
 /// The coarse levels read at once are those that fit.
 #[test]
 fn coarse_levels_stop_at_the_limit_and_the_finest() {
@@ -373,21 +387,10 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
         encode: 0,
         measured: 0,
     };
-    let plans = |members: &[usize]| -> Vec<LevelPlan> {
-        let level = |&members: &usize| LevelPlan {
-            zoom: 0,
-            partitions: vec![Partition {
-                key_lo: 0,
-                key_hi: 0,
-                bbox: PruneRegion::of(TileBounds::empty()),
-                members,
-            }],
-            wave_starts: Vec::new(),
-            narrowed: false,
-        };
-        members.iter().map(level).collect()
+    let coarse = |members: &[usize]| {
+        let plans: Vec<_> = members.iter().copied().map(plan_of_members).collect();
+        coarse_levels(&plans, member, 100)
     };
-    let coarse = |members: &[usize]| coarse_levels(&plans(members), member, 100);
     assert_eq!(coarse(&[1, 2, 3, 4]), 3);
     assert_eq!(coarse(&[1, 2, 100, 4]), 2);
     assert_eq!(coarse(&[1, 100, 3]), 0, "one level saves nothing");
@@ -401,17 +404,32 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     assert_eq!(coarse(&[]), 0);
 }
 
+/// Under a memory limit `auto` shares every level but the finest, however
+/// heavy. `bounded` keeps to its grant.
+#[test]
+fn a_memory_limit_shares_all_but_the_finest_level() {
+    let member = MemberPrice::flat(1 << 20);
+    let plans: Vec<_> = [1, 2, 9_000_000, 4].map(plan_of_members).into();
+    let coarse = |profile, limited| {
+        let (limit, _) = coarse_backing(profile, 64 << 20, limited);
+        coarse_levels(&plans, member, limit)
+    };
+    assert_eq!(coarse(MemoryProfile::Auto, true), 3);
+    assert_eq!(coarse(MemoryProfile::Auto, false), 2);
+    assert_eq!(coarse(MemoryProfile::Bounded, true), 2);
+}
+
 /// The coarse levels' store fits the store grant, which is all that is charged
 /// for it, but under `speed`, which spills nothing.
 #[test]
 fn the_coarse_store_holds_no_more_than_its_grant() {
     for profile in [MemoryProfile::Bounded, MemoryProfile::Auto] {
         for store_ram in [0, 1, MEMBER_STORE_RAM_BUDGET] {
-            let (_, backing) = coarse_backing(profile, store_ram);
+            let (_, backing) = coarse_backing(profile, store_ram, true);
             assert!(matches!(backing.backing, SinkBacking::Spill));
             assert_eq!(backing.ram_budget + backing.resident, store_ram);
         }
     }
-    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1);
+    let (_, speed) = coarse_backing(MemoryProfile::Speed, 1, true);
     assert!(matches!(speed.backing, SinkBacking::Ram));
 }

@@ -415,12 +415,13 @@ where
     status
 }
 
-fn command_profile(command: &Command) -> Option<MemoryProfile> {
+/// The memory profile and limit of a command that takes them.
+fn command_profile(command: &Command) -> Option<(MemoryProfile, Option<usize>)> {
     match command {
-        Command::Tiles(args) => Some(args.tuning.profile),
-        Command::Overview(args) => Some(args.tuning.profile),
-        Command::ExportPmtiles(args) => Some(args.export.profile),
-        Command::Pyramid(args) => Some(args.profile),
+        Command::Tiles(args) => Some((args.tuning.profile, args.tuning.memory_limit)),
+        Command::Overview(args) => Some((args.tuning.profile, args.tuning.memory_limit)),
+        Command::ExportPmtiles(args) => Some((args.export.profile, args.export.memory_limit)),
+        Command::Pyramid(args) => Some((args.profile, args.memory_limit)),
         _ => None,
     }
 }
@@ -439,7 +440,8 @@ where
 
     // Set the allocator policy before starting workers or pipeline work. The
     // worker pool is built by the command's options validation (#876).
-    let _allocator = command_profile(&cli.command).map(apply_memory_profile_allocator);
+    let _allocator = command_profile(&cli.command)
+        .map(|(profile, limit)| apply_memory_profile_allocator(profile, limit));
 
     // Checked here, not with clap's `conflicts_with`: `quiet` is a global
     // arg that only `tiles` has a `verbose` to conflict with, and clap's
@@ -2964,10 +2966,10 @@ mod tests {
             ],
         ];
         for base in profiled {
-            let command = parse_command(base, &["--profile", "bounded"]);
+            let command = parse_command(base, &["--profile", "bounded", "--memory-limit", "1G"]);
             assert_eq!(
                 command_profile(&command),
-                Some(MemoryProfile::Bounded),
+                Some((MemoryProfile::Bounded, Some(1 << 30))),
                 "{base:?}"
             );
         }

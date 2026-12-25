@@ -118,7 +118,8 @@ use super::{
     levels::LevelsMeta,
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
     memory_limit::{
-        available_memory_bytes, probe_oom_memory_limit, MemoryLimit, MemoryLimitSource,
+        available_memory_bytes, memory_limit_in_force, probe_oom_memory_limit, MemoryLimit,
+        MemoryLimitSource,
     },
     pipe::scoped_pipe,
     properties::PropertySelection,
@@ -2461,7 +2462,8 @@ fn export_pmtiles_validated(
     if let Some(member) =
         member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
     {
-        let (limit, backing) = coarse_backing(options.profile, store_ram);
+        let (limit, backing) =
+            coarse_backing(options.profile, store_ram, memory_limit_in_force(None));
         let coarse = coarse_levels(&plans, member, limit);
         if coarse > 0 {
             store = Some(fill_coarse_levels(

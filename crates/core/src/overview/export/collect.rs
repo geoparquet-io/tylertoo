@@ -156,8 +156,13 @@ pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 /// priced at the same limit. `auto` keeps half of the grant once the store is
 /// filled, which spares a small file most of the spill. `bounded` takes the
 /// levels that fit the grant: with more, that Moldova export peaked a quarter
-/// above main's.
-pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize, StoreBacking) {
+/// above main's. Under a memory limit (`limited`) `auto` takes every level it
+/// may: few readers fit then, and a read of one level costs as much as of all.
+pub(super) fn coarse_backing(
+    profile: MemoryProfile,
+    store_ram: usize,
+    limited: bool,
+) -> (usize, StoreBacking) {
     let (limit, backing, resident) = match profile {
         // Reading a spill back takes as much.
         MemoryProfile::Bounded => (
@@ -165,6 +170,7 @@ pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize
             SinkBacking::Spill,
             (store_ram / 2).min(SPILL_READ_GROUP_BYTES as usize),
         ),
+        MemoryProfile::Auto if limited => (usize::MAX, SinkBacking::Spill, store_ram / 2),
         MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
         MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
     };
@@ -184,7 +190,7 @@ pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: usi
     let (mut coarse, mut held, mut drawing) = (0, 0, 0);
     for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
         let with = held + member.held.saturating_mul(members(plan) as u64);
-        if with > (limit as u64) << 20 {
+        if with > (limit as u64).saturating_mul(1 << 20) {
             break;
         }
         // A level with no members is read only on the way to a finer one: a

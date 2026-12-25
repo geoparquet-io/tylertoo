@@ -157,11 +157,12 @@ The release CLI and Python extension use mimalloc as their global allocator
 by default (the `mimalloc` feature; a non-musl `--no-default-features` build
 uses the system allocator), and on musl unconditionally; `dhat-heap` excludes
 it. Under `bounded`, both frontends set mimalloc's purge delay to 0 before
-work starts (#851), purging freed pages immediately at a speed cost. The
+work starts (#851), purging freed pages immediately at a speed cost; under a
+memory limit, to 100 ms (#870). The
 shared setting function lives in `tylertoo-cli`, where Python can call it;
 core does not configure the allocator. A guard holds the setting for the
-duration of each `bounded` call and restores it when the last live `bounded`
-call ends; overlapping calls on other threads share it meanwhile.
+duration of each such call and restores the one before when the last live call
+ends; overlapping calls on other threads share the shortest meanwhile.
 It lowers peak RSS and raises wall time.
 
 `auto` is a third shape, not a router between the other two. Before #788 it
@@ -668,7 +669,7 @@ of the file. The profile decides what backs the store (`coarse_backing`):
 | Profile | Members | Held in |
 | --- | --- | --- |
 | `speed` | up to 512 MiB | RAM |
-| `auto` | up to 512 MiB | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
+| `auto` | up to 512 MiB; under a memory limit, every level but the finest | the 128 MiB store grant, half of it kept resident after the fill; the rest spills |
 | `bounded` | up to the store grant | the store grant, up to 32 MiB of it kept resident; the rest spills |
 
 With a tile range (`--tile-range`, data shards), the read skips the row groups
