@@ -23,7 +23,7 @@ fn tiles_facade_produces_valid_pmtiles() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = dir.path().join("out.pmtiles");
 
-    let status = Command::new(tylertoo_bin())
+    let run = Command::new(tylertoo_bin())
         .args([
             "tiles",
             fixture.to_str().unwrap(),
@@ -31,11 +31,21 @@ fn tiles_facade_produces_valid_pmtiles() {
             "--min-zoom",
             "0",
             "--max-zoom",
-            "6",
+            "7",
         ])
-        .status()
+        .output()
         .expect("run tylertoo tiles");
+    let status = run.status;
     assert!(status.success(), "tiles facade exited with {status}");
+    // The buildings hold 1.5 placeholders of area at z6, spread too thin.
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains(
+            "z0, z1, z2, z3, z4, z5, z6 declared but empty: too little polygon area in any \
+             one spot to draw a placeholder there"
+        ),
+        "{stdout}"
+    );
 
     let bytes = std::fs::read(&output).expect("read output pmtiles");
     assert!(

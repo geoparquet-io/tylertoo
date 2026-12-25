@@ -1287,12 +1287,13 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         .map(|z| format!("z{z}"))
         .collect();
     if !empty_zooms.is_empty() {
-        // With placeholder squares on, the level was empty because there was
-        // less than one placeholder of area in it. Otherwise point at the
+        // With placeholder squares on, the level was empty because no patch
+        // added up to a placeholder of area (accumulate.rs). Otherwise point at the
         // generalization, and at `--no-collapse` only when it was given.
         if squares {
             say!(
-                "  {} declared but empty: less than one placeholder of area there",
+                "  {} declared but empty: too little polygon area in any one spot to draw a \
+                 placeholder there",
                 empty_zooms.join(", ")
             );
         } else {
