@@ -747,6 +747,7 @@ pub(super) fn rebase_plan_for_shard(
         .count();
     let ratio = shard_cursor as f64 / plan_cursor as f64;
     plan.totals.geom_bytes = (plan.totals.geom_bytes as f64 * ratio).round() as u64;
+    plan.totals.geometry_sizes.prorate(ratio);
     // The per-level winner counts are a *sizing hint* downstream
     // (`partition_emitted_levels` → `EmitLevel::hint` → the writer's row-group
     // sizing), so a one-sixteenth shard carrying the global count would size
@@ -997,6 +998,10 @@ pub(super) struct PlanTotals {
     /// Total Arrow byte size of the encoded geometry column across the scan
     /// (#305): sizes pass 2's RAM-vs-spill decision.
     pub geom_bytes: u64,
+    /// What the disk estimate prices a level from. Only the low-disk warning
+    /// reads it, so a plan without it still loads.
+    #[serde(default)]
+    pub geometry_sizes: super::disk::GeometrySizes,
     /// Pass-1 diagnostics, replayed through the run's sink when loading a plan.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Exact pre-assignment source losses.
@@ -2540,6 +2545,7 @@ mod tests {
                 n_points: 2,
                 n_polygons: 2,
                 geom_bytes: 4096,
+                geometry_sizes: Default::default(),
                 diagnostics: vec![
                     crate::diagnostics::Diagnostic::AntimeridianSuspect { count: 1 },
                     crate::diagnostics::Diagnostic::SharedBordersUnpinned { count: 1 },

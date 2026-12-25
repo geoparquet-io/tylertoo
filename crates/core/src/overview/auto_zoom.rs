@@ -606,7 +606,7 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
                     // Conversion's own row check, so a row it skips is
                     // skipped here too.
                     Some(m) => {
-                        let (_, bbox) = super::convert::scan_feature_traits(&g)?;
+                        let (_, bbox, _) = super::convert::scan_feature_traits(&g)?;
                         let bbox = self.crs.bbox_to_mercator(bbox);
                         m.keep(&g, self.crs, &bbox).map(|_| bbox)
                     }

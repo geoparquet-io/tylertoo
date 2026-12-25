@@ -55,6 +55,7 @@ use super::convert::{
     ConvertOptions, ConvertReport, GroupInterner, LevelReport, PlanLevelReport, PlanReport,
     SkippedLevelReport, KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
 };
+use super::disk::GeometrySizes;
 use super::entry::RowLevels;
 use super::junction::{JunctionNodes, Occurrence};
 use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenance};
@@ -116,6 +117,7 @@ struct Pass1Accum<'a> {
     lines: &'a mut LineScratch,
     point_count: &'a mut usize,
     skipped_rows: &'a mut usize,
+    sizes: &'a mut GeometrySizes,
     /// #802: each chunk's polygon vertex occurrences, for the junction pins.
     junctions: &'a mut Vec<Vec<Occurrence>>,
     /// #928: the batch's chunks held for the streamed assignment, in place
@@ -2514,6 +2516,7 @@ struct PlanState {
     /// Encoded-geometry bytes across the scan (#305): sizes the pass-2
     /// RAM-vs-spill decision.
     geom_bytes: u64,
+    geometry_sizes: GeometrySizes,
     /// Bbox-derived tallies for the report (#188 / #429).
     tallies: BboxTallies,
     pass1_stage_secs: Pass1StageSecs,
@@ -2794,6 +2797,7 @@ fn run_pass1_and_assign(
         num_rows,
         skipped_rows,
         geom_bytes,
+        geometry_sizes,
         pass1_stage_secs,
         stream,
     } = run_pass1_with_chunk_rows(inputs, adaptive_pass1_chunk_rows(options.read_batch_size))?;
@@ -2892,6 +2896,7 @@ fn run_pass1_and_assign(
             n_points,
             n_polygons,
             geom_bytes,
+            geometry_sizes: geometry_sizes.clone(),
             diagnostics: diagnostics.snapshot_for_plan(),
             source_losses: diagnostics.source_losses_for_plan()?,
         };
@@ -2921,6 +2926,7 @@ fn run_pass1_and_assign(
         num_rows,
         num_features,
         geom_bytes,
+        geometry_sizes,
         tallies,
         pass1_stage_secs,
         pass1_wall,
@@ -3073,6 +3079,7 @@ fn load_plan_state(
         num_rows: totals.n_rows,
         num_features: totals.n_features,
         geom_bytes: totals.geom_bytes,
+        geometry_sizes: totals.geometry_sizes,
         tallies: BboxTallies {
             antimeridian_suspect: diagnostics
                 .count(&crate::diagnostics::Diagnostic::AntimeridianSuspect { count: 0 }),
@@ -3322,8 +3329,8 @@ pub(crate) fn run_stages(
         preflight.selected_row_groups.as_ref(),
         options,
         (output_path, archive),
-        (plan.num_features, price),
-        (&level_rows, drawn_price, avg_geom_bytes.unwrap_or(0)),
+        (rows, price),
+        (&level_rows, drawn_price, &plan.geometry_sizes),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
         diagnostics.disk_shortage(message);
@@ -4849,6 +4856,7 @@ struct Pass1Output {
     /// num_rows` is the average encoded-geometry size per input row that
     /// sizes the pass-2 RAM-vs-spill decision and both passes' read-ahead.
     geom_bytes: u64,
+    geometry_sizes: GeometrySizes,
     /// Pass-1 stage split in CORE-SECONDS ([profile] / `TYLERTOO_PROFILE_JSON`
     /// instrumentation, measurement base for the pass-1 parallelization
     /// work). Summed across threads, so it can exceed `phase_walls.pass1` —
@@ -5155,6 +5163,7 @@ struct ChunkScan {
     /// where collection happened to stop.
     line_bytes: u64,
     point_count: usize,
+    sizes: GeometrySizes,
     /// Rows skipped for a null, empty, or non-finite geometry (H4) — NOT
     /// including attribute-filtered or bbox-missed rows, matching the
     /// pre-parallel `skipped_rows` semantics exactly.
@@ -5185,6 +5194,7 @@ fn decode_error_at_rows(diag_row_base: usize, chunk_len: usize, e: crate::Error)
 /// one for the row.
 struct ScannedRow {
     kind: FeatureKind,
+    vertices: u64,
     /// In the input's units, which the coordinate-range tallies speak.
     source_bbox: [f64; 4],
     /// Web Mercator meters, as everything convert computes with.
@@ -5261,7 +5271,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 out.push(None);
                 continue;
             };
-            let Some((kind, source_bbox)) = scan_feature_traits(&g) else {
+            let Some((kind, source_bbox, vertices)) = scan_feature_traits(&g) else {
                 use geo::CoordsIter;
                 let non_finite = g.try_to_geometry().is_some_and(|g| {
                     g.coords_iter()
@@ -5309,6 +5319,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
             }
             out.push(Some(ScannedRow {
                 kind,
+                vertices,
                 source_bbox,
                 bbox,
                 geom,
@@ -5398,6 +5409,7 @@ fn scan_chunk(
     let mut line_count = 0usize;
     let mut line_bytes = 0u64;
     let mut point_count = 0usize;
+    let mut sizes = GeometrySizes::default();
     let mut skipped_rows = 0usize;
 
     for (i, row) in rows.into_iter().enumerate() {
@@ -5414,6 +5426,7 @@ fn scan_chunk(
         // geometry, both skipped.
         let Some(ScannedRow {
             kind,
+            vertices,
             source_bbox,
             bbox: fbbox,
             geom,
@@ -5468,6 +5481,7 @@ fn scan_chunk(
             }
         }
         kept_row[i] = true;
+        sizes.note(vertices);
         // #543: the bbox is tallied HERE, while it exists — the table
         // retains only center + squared diagonal.
         tally.observe(&source_bbox, &fbbox, crs, i);
@@ -5491,6 +5505,7 @@ fn scan_chunk(
         line_count,
         line_bytes,
         point_count,
+        sizes,
         skipped_rows,
     })
 }
@@ -5755,6 +5770,7 @@ fn merge_pass1_chunks(
         lines,
         point_count,
         skipped_rows,
+        sizes,
         junctions,
         mut stream,
     } = inputs;
@@ -5768,6 +5784,7 @@ fn merge_pass1_chunks(
         let chunk_base = base + start;
         kept_row[start..start + chunk.kept_row.len()].copy_from_slice(&chunk.kept_row);
         *point_count += chunk.point_count;
+        sizes.merge(&chunk.sizes);
         *skipped_rows += chunk.skipped_rows;
         if let Some(held) = stream.as_deref_mut() {
             held.push((
@@ -5914,14 +5931,13 @@ fn run_pass1_with_chunk_rows(
     let (mut features, mut stream) = pass1_tables(ctx, selected_rows)?;
     // #188/#429 bbox tallies, folded chunk by chunk as the scan produces
     // features (#543 — see `super::convert::BboxTally`).
-    let mut bbox_tally = super::convert::BboxTally::default();
+    let (mut bbox_tally, mut geometry_sizes) = Default::default();
     // #384: polygon areas for the tiny-polygon accumulator, when it is on.
     let want_areas = accumulator_requested(options);
     let mut areas: Vec<f32> = Vec::new();
     let mut collect_junctions = wants_pins(options);
     let (mut occ, mut chunk_occ) = (Vec::new(), Vec::new());
-    let mut num_rows = 0usize;
-    let mut skipped_rows = 0usize;
+    let (mut num_rows, mut skipped_rows) = (0usize, 0usize);
     let mut point_count = 0usize;
     let mut explicit_keys: Vec<Option<f64>> = Vec::new();
     let mut confidence_keys: Vec<Option<f64>> = Vec::new();
@@ -6028,6 +6044,7 @@ fn run_pass1_with_chunk_rows(
                         lines: &mut lines,
                         point_count: &mut point_count,
                         skipped_rows: &mut skipped_rows,
+                        sizes: &mut geometry_sizes,
                         junctions: &mut chunk_occ,
                         stream: stream.is_some().then_some(&mut held),
                     },
@@ -6130,6 +6147,7 @@ fn run_pass1_with_chunk_rows(
         num_rows,
         skipped_rows,
         geom_bytes,
+        geometry_sizes,
         pass1_stage_secs: pass1_timers.stage_secs(),
         stream,
     })
@@ -6940,6 +6958,7 @@ pub(super) mod tests {
         assert_eq!(a.num_rows, b.num_rows, "num_rows differs");
         assert_eq!(a.skipped_rows, b.skipped_rows, "skipped_rows differs");
         assert_eq!(a.geom_bytes, b.geom_bytes, "geom_bytes differs");
+        assert_eq!(a.geometry_sizes, b.geometry_sizes);
         assert_eq!(a.provenance, b.provenance, "ranking provenance differs");
         assert_eq!(a.acc_values, b.acc_values, "acc_values differ");
         // #449: the guard's two totals must not depend on how the scan was
@@ -10356,6 +10375,7 @@ pub(super) mod tests {
             line_count: 0,
             line_bytes: 0,
             point_count: 0,
+            sizes: GeometrySizes::default(),
             skipped_rows: 0,
         };
         for (i, gopt) in geoms.iter().enumerate() {

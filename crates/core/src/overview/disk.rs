@@ -12,6 +12,47 @@ use super::stream::select_row_groups_streaming;
 use super::tiles::SpaceRemedies;
 
 const MARGIN_DENOM: u64 = 20;
+
+/// The kept features and their vertices, by the power of two of a feature's
+/// vertex count (#840): a level's geometry is priced from it, in constant
+/// memory, before anything is written.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct GeometrySizes([(u64, u64); 32]);
+
+impl GeometrySizes {
+    pub(super) fn note(&mut self, vertices: u64) {
+        let class = vertices.max(1).ilog2().min(31) as usize;
+        self.0[class].0 += 1;
+        self.0[class].1 += vertices;
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            *a = (a.0 + b.0, a.1 + b.1);
+        }
+    }
+
+    /// The share of one shard, which can hold the largest feature.
+    pub(super) fn prorate(&mut self, ratio: f64) {
+        for (features, vertices) in &mut self.0 {
+            let share = (*features as f64 * ratio).ceil() as u64;
+            *vertices = share.saturating_mul(vertices.div_ceil((*features).max(1)));
+            *features = share;
+        }
+    }
+
+    /// The raw bytes of the `features` largest: coarse levels draw those, and
+    /// simplification only shrinks them.
+    fn largest(&self, features: usize) -> u64 {
+        let mut left = features as u64;
+        let vertices = self.0.iter().rev().map(|&(count, vertices)| {
+            let taken = left.min(count);
+            left -= taken;
+            taken.saturating_mul(vertices.div_ceil(count.max(1)))
+        });
+        vertices.fold(0, u64::saturating_add).saturating_mul(16)
+    }
+}
 // shortcut: empirical export allowance, not a fanout/codec bound; upgrade
 // at the export owner if remeasurement underprices archive/member spill.
 // Charge the archive destination while the intermediate remains. Half an estimated
@@ -220,11 +261,10 @@ impl DiskFootprint {
         Ok(footprint)
     }
 
-    /// The footprint after the assignment, from the `kept` features. The file
-    /// holds a row of `price` bytes for each that draws at one of its levels,
-    /// and `geometry` bytes for each of the levels' `level_rows`; the archive
-    /// and the export's members grow with the level rows, at `drawn_price`.
-    /// Fully staged input already occupies
+    /// The footprint after the assignment, from the rows it kept. The file
+    /// holds `rows` rows of `price` bytes, and for each level the geometry of
+    /// its `level_rows` at most; the archive and the export's members grow
+    /// with the level rows, at `drawn_price`. Fully staged input already occupies
     /// disk, so the probe's free bytes account for it; rolling windows were
     /// freed after pass 1 and are staged again by the read.
     pub(super) fn rows_once(
@@ -232,8 +272,8 @@ impl DiskFootprint {
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
         (overview, archive): (&Path, Option<&Path>),
-        (kept, price): (usize, u64),
-        (level_rows, drawn_price, geometry): (&[usize], u64, u64),
+        (rows, price): (usize, u64),
+        (level_rows, drawn_price, sizes): (&[usize], u64, &GeometrySizes),
     ) -> Result<Self, ConvertError> {
         let raw = RawSinkSize::from_source(source, selection, options)?;
         let bytes = |rows: usize, price: u64| (rows as u64).saturating_mul(price);
@@ -254,16 +294,10 @@ impl DiskFootprint {
         let drawn = level_rows
             .iter()
             .fold(0, |n: usize, &l| n.saturating_add(l));
-        // Coarse levels draw the largest features, and unsimplified ones keep
-        // every vertex, so the average feature is too small a price for them.
-        let geometry = if options.simplify.factor == Some(0.0) {
-            bytes(kept, geometry).saturating_mul(level_rows.len() as u64)
-        } else {
-            bytes(drawn, geometry)
-        };
-        // Under a ceiling most features draw at no level the file has.
-        let rows = bytes(kept.min(drawn), price);
-        let file = stored(rows.saturating_add(geometry));
+        let geometry = (level_rows.iter())
+            .map(|&features| sizes.largest(features))
+            .fold(0, u64::saturating_add);
+        let file = stored(bytes(rows, price).saturating_add(geometry));
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -466,7 +500,10 @@ mod tests {
         price: u64,
     ) -> DiskFootprint {
         let kept = level_rows.iter().copied().max().unwrap_or(0);
-        let (rows, drawn) = ((kept, price), (level_rows, price, 0));
+        let (rows, drawn) = (
+            (kept, price),
+            (level_rows, price, &GeometrySizes::default()),
+        );
         DiskFootprint::rows_once(source, selection, options, paths, rows, drawn).unwrap()
     }
 
@@ -530,18 +567,8 @@ mod tests {
             profile: MemoryProfile::Bounded,
             ..Default::default()
         };
-        let unsimplified = options
-            .clone()
-            .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0)));
-        // A filter kept 10 rows of the input, and every level draws them all.
-        let filtered = |options: &ConvertOptions| {
-            let out = (dir.path().join("out.parquet"), None);
-            let drawn = (&[10, 10][..], 400, 100);
-            let disk =
-                DiskFootprint::rows_once(&source, None, options, (&out.0, out.1), (10, 1), drawn);
-            part(&disk.unwrap(), "intermediate overview")
-        };
-        assert_eq!(filtered(&unsimplified), filtered(&options));
+        let mut sizes = GeometrySizes::default();
+        (0..100_000).for_each(|_| sizes.note(10));
         let priced = |level_rows: &[usize], archive: Option<&Path>| {
             let out = dir.path().join("out.parquet");
             let disk = DiskFootprint::rows_once(
@@ -550,7 +577,7 @@ mod tests {
                 &options,
                 (&out, archive),
                 (100_000, 1_600),
-                (level_rows, 400, 100),
+                (level_rows, 400, &sizes),
             )
             .unwrap();
             let of = |name| part(&disk, name);
@@ -563,12 +590,40 @@ mod tests {
         let archive = dir.path().join("out.pmtiles");
         let few = priced(&[10, 100_000], Some(&archive));
         let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
-        let added = |rows: u64| rows * 100;
+        let added = |rows: u64| rows * 160;
         assert_eq!(many.0 - few.0, added(300_000 - 100_010));
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
         assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
         let (file, no_archive, no_members) = priced(&[10, 100_000], None);
         assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
+    }
+
+    proptest::proptest! {
+        /// A level's price is that of its largest possible features, but for
+        /// the spread inside one power of two, and a shard's share of them
+        /// has no less.
+        #[test]
+        fn the_largest_features_are_priced_within_twice_their_size(
+            mut vertices in proptest::collection::vec(1u64..100_000, 1..200),
+            drawn in 0usize..250,
+            split in 0usize..200,
+        ) {
+            let (a, b) = vertices.split_at(split.min(vertices.len()));
+            let of = |v: &[u64]| {
+                let mut sizes = GeometrySizes::default();
+                v.iter().for_each(|&n| sizes.note(n));
+                sizes
+            };
+            let mut sizes = of(a);
+            sizes.merge(&of(b));
+            proptest::prop_assert_eq!(&sizes, &of(&vertices));
+            vertices.sort_unstable_by(|a, b| b.cmp(a));
+            let real = 16 * vertices.iter().take(drawn).sum::<u64>();
+            let priced = sizes.largest(drawn);
+            proptest::prop_assert!(real <= 2 * priced && priced <= 2 * real + 3_200);
+            sizes.prorate(0.1);
+            proptest::prop_assert!(sizes.largest(1) >= of(&vertices).largest(1));
+        }
     }
 
     /// What is left out of the price after pass 1 is a disk that fills up
@@ -640,12 +695,28 @@ mod tests {
         let unsimplified = defaults
             .clone()
             .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0)));
+        let plan = dir.path().join("plan");
         let runs = [
-            ("defaults", defaults.clone()),
+            (
+                "defaults",
+                defaults.clone().with_save_plan(Some(plan.clone())),
+            ),
             ("unsimplified", unsimplified.clone()),
-            ("ceiling", unsimplified.with_zoom_ceiling(Some(5))),
+            ("ceiling", defaults.clone().with_zoom_ceiling(Some(5))),
+            (
+                "unsimplified ceiling",
+                unsimplified.with_zoom_ceiling(Some(5)),
+            ),
+            // The coarse job of a sharded build.
+            (
+                "planned ceiling",
+                (defaults.clone())
+                    .with_plan(Some(plan.clone()))
+                    .with_zoom_ceiling(Some(5)),
+            ),
             ("verbatim", defaults.verbatim()),
         ];
+        let mut under = Vec::new();
         for (name, geoms) in &inputs {
             super::super::testutil::write_input(&input, geoms, true, None);
             for (mode, options) in &runs {
@@ -661,9 +732,12 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("{lines:#?}"));
                 let written = std::fs::metadata(&out).unwrap().len() as f64 / f64::from(1 << 20);
-                assert!(written <= priced, "{name} {mode}: {written} > {priced} MiB");
+                if written > priced {
+                    under.push(format!("{name} {mode}: {written} > {priced} MiB"));
+                }
             }
         }
+        assert!(under.is_empty(), "{under:#?}");
     }
 
     #[test]

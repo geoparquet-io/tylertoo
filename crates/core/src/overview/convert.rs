@@ -6039,8 +6039,8 @@ struct FeatureScan {
     /// A bounding-rect coord was seen (exterior of polygons; every coord of
     /// other kinds). When false the bbox is undefined ([`geometry_bbox`] → 0s).
     bbox_seen: bool,
-    /// Any coord at all was seen (matches `usable_geometry`'s non-empty test).
-    any_coord: bool,
+    /// Coords seen; none is `usable_geometry`'s empty geometry.
+    vertices: u64,
     /// Every coord seen so far is finite (matches `usable_geometry`).
     finite: bool,
 }
@@ -6053,7 +6053,7 @@ impl FeatureScan {
             max_x: f64::NEG_INFINITY,
             max_y: f64::NEG_INFINITY,
             bbox_seen: false,
-            any_coord: false,
+            vertices: 0,
             finite: true,
         }
     }
@@ -6063,7 +6063,7 @@ impl FeatureScan {
     /// polygon *exterior* rings).
     #[inline]
     fn note_bbox(&mut self, x: f64, y: f64) {
-        self.any_coord = true;
+        self.vertices += 1;
         if !x.is_finite() || !y.is_finite() {
             self.finite = false;
             return;
@@ -6088,7 +6088,7 @@ impl FeatureScan {
     /// `usable_geometry` (via `coords_iter`) includes.
     #[inline]
     fn note_finite_only(&mut self, x: f64, y: f64) {
-        self.any_coord = true;
+        self.vertices += 1;
         if !x.is_finite() || !y.is_finite() {
             self.finite = false;
         }
@@ -6156,7 +6156,7 @@ fn scan_geometry_into(g: &Geometry<f64>, scan: &mut FeatureScan) {
 pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])> {
     let mut scan = FeatureScan::new();
     scan_geometry_into(g, &mut scan);
-    if !scan.finite || !scan.any_coord {
+    if !scan.finite || scan.vertices == 0 {
         return None;
     }
     Some((feature_kind(g), scan.bbox()))
@@ -6167,7 +6167,7 @@ pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])>
 /// from its bytes instead of being copied into an owned `geo::Geometry` first.
 ///
 /// It returns, bit for bit, what `g.try_to_geometry().and_then(|g|
-/// scan_feature(&g))` returns. Three things keep that true:
+/// scan_feature(&g))` returns, and the vertices it read. Three things keep that true:
 ///
 /// - `try_to_geometry` gives `None` when an empty point sits anywhere in the
 ///   geometry: on its own, in a MultiPoint, or in a GeometryCollection. The
@@ -6184,7 +6184,7 @@ pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])>
 /// any of the three.
 pub(crate) fn scan_feature_traits<G: GeometryTrait<T = f64>>(
     g: &G,
-) -> Option<(FeatureKind, [f64; 4])> {
+) -> Option<(FeatureKind, [f64; 4], u64)> {
     // `feature_kind`'s mapping, on the top-level type.
     let kind = match g.as_type() {
         TraitGeometryType::Point(_) | TraitGeometryType::MultiPoint(_) => FeatureKind::Point,
@@ -6197,15 +6197,16 @@ pub(crate) fn scan_feature_traits<G: GeometryTrait<T = f64>>(
         TraitGeometryType::Rect(_)
         | TraitGeometryType::Triangle(_)
         | TraitGeometryType::Line(_) => {
-            return g.try_to_geometry().and_then(|g| scan_feature(&g));
+            let g = g.try_to_geometry()?;
+            return scan_feature(&g).map(|(kind, bbox)| (kind, bbox, count_vertices(&g) as u64));
         }
     };
     let mut scan = FeatureScan::new();
     scan_traits_into(g, &mut scan)?;
-    if !scan.finite || !scan.any_coord {
+    if !scan.finite || scan.vertices == 0 {
         return None;
     }
-    Some((kind, scan.bbox()))
+    Some((kind, scan.bbox(), scan.vertices))
 }
 
 /// [`scan_geometry_into`] over `geo_traits`. `None` means an empty point was
@@ -8298,7 +8299,10 @@ mod tests {
             ));
             let item = array.value(0).expect("test WKB parses");
             let old = item.try_to_geometry().and_then(|g| scan_feature(&g));
-            (bits(old), bits(scan_feature_traits(&item)))
+            (
+                bits(old),
+                bits(scan_feature_traits(&item).map(|(k, b, _)| (k, b))),
+            )
         }
 
         /// geozero, not `crate::wkb`: the strategies generate polygons with an
@@ -8446,7 +8450,10 @@ mod tests {
                         message: e.to_string(),
                     })?;
                     let old = g.try_to_geometry().and_then(|g| scan_feature(&g));
-                    out.push((bits(old), bits(scan_feature_traits(&g))));
+                    out.push((
+                        bits(old),
+                        bits(scan_feature_traits(&g).map(|(k, b, _)| (k, b))),
+                    ));
                 }
                 Ok(out)
             }
