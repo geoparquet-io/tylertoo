@@ -2087,6 +2087,76 @@ fn a_file_of_the_older_format_is_refused_with_what_to_do() {
     assert!(err.to_string().contains(want), "{err}");
 }
 
+/// Category columns that are null throughout one row group, or the file: their
+/// dictionary is empty there, and no option that reads one looks into it.
+#[test]
+fn an_empty_dictionary_reads_as_nulls() {
+    use arrow_array::types::Int8Type;
+    use arrow_array::{ArrayRef, DictionaryArray, Float64Array, Int8Array, StringArray};
+    use tylertoo_io::test_support::WriterProperties;
+
+    let nulls = || (0..50).map(|_| None);
+    let keys = || {
+        nulls()
+            .chain((0..50).map(|i| Some(i % 2)))
+            .collect::<Int8Array>()
+    };
+    let dictionary = |keys: Int8Array, values: ArrayRef| -> ArrayRef {
+        Arc::new(DictionaryArray::<Int8Type>::try_new(keys, values).unwrap())
+    };
+    let text = || -> ArrayRef { Arc::new(StringArray::from(vec!["a", "b"])) };
+    let never = nulls().chain(nulls()).collect::<Int8Array>();
+    let columns: Vec<(Field, ArrayRef)> = [
+        ("kind", dictionary(keys(), text())),
+        ("never", dictionary(never, text())),
+        (
+            "rank",
+            dictionary(keys(), Arc::new(Float64Array::from(vec![1.5, 2.5]))),
+        ),
+        (
+            "code",
+            dictionary(keys(), Arc::new(Int64Array::from(vec![7, 8]))),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, column)| (Field::new(name, column.data_type().clone(), true), column))
+    .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let groups = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(50))
+        .build();
+    let points: Vec<_> = (0..100)
+        .map(|i| Some(Geometry::Point(Point::new(f64::from(i), 1.0))))
+        .collect();
+    testutil::write_input_as(&path("in"), &points, true, columns, Some(groups));
+    for (name, options) in [
+        ("plain", opts()),
+        ("filter", opts().with_filter(Some("kind = 'a'".into()))),
+        (
+            "null",
+            opts().with_filter(Some("never IS NULL AND kind IS NULL".into())),
+        ),
+        ("sort", opts().with_sort_key(Some("rank".into()))),
+    ] {
+        let report = convert_to_overviews(path("in"), path("out"), &options);
+        let kept = report
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .input_features;
+        let want = match name {
+            "filter" => 25,
+            "null" => 50,
+            _ => 100,
+        };
+        assert_eq!(kept, want, "{name}");
+        let checked = validate_file(path("out")).unwrap();
+        assert_eq!(checked.failures().count(), 0, "{name}");
+        // Read again as a source, and tiled.
+        convert_to_overviews(path("out"), path("again"), &opts()).unwrap();
+        export_pmtiles(path("again"), path("tiles"), &ExportOptions::default()).unwrap();
+    }
+}
+
 /// A conversion that fails while it writes leaves the file that was there, and
 /// nothing beside it.
 #[test]

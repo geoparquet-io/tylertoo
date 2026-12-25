@@ -527,6 +527,53 @@ fn every_level_draws_what_it_did_before() {
     }
 }
 
+/// Two source columns that differ only in case are both renamed, and an option
+/// means the one it spells, on the source and on its overview.
+#[test]
+fn an_option_means_the_column_it_spells() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+    let geoms = fixture();
+    let column = |name: &str, of: fn(usize) -> f64| {
+        let values = Float64Array::from_iter_values((0..geoms.len()).map(of));
+        (
+            Field::new(name, DataType::Float64, true),
+            Arc::new(values) as ArrayRef,
+        )
+    };
+    let columns = vec![
+        column("LEVEL", |_| 0.0),
+        column("level", |i| if i < 5 { 9.0 } else { 1.0 }),
+    ];
+    super::testutil::write_input_columns(&input, &geoms, true, columns);
+    convert_to_overviews_shape(&input, &out, &zooms(0, 6), once(Layout::Product)).unwrap();
+    for source in [&input, &out] {
+        let kept = |filter: &str| {
+            let options = ConvertOptions {
+                filter: Some(filter.into()),
+                ..zooms(0, 6)
+            };
+            let to = dir.path().join("kept");
+            let report = convert_to_overviews_shape(source, &to, &options, once(Layout::Product));
+            report.map(|r| r.input_features).unwrap_or_default()
+        };
+        assert_eq!(kept("level > 5"), 5, "{source:?}");
+        assert_eq!(kept("LEVEL > 5"), 0, "{source:?}");
+    }
+    let source = crate::input_set::ConvertSource::resolve_path(&input).unwrap();
+    let mut options = ConvertOptions {
+        sort_key: Some("level".into()),
+        ..zooms(0, 6)
+    };
+    let (schema, _) = super::convert::resolve_reserved_column_collisions(
+        source.resolved_schema().unwrap(),
+        &mut options,
+    );
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let level = names.iter().rfind(|n| n.starts_with("level")).unwrap();
+    assert_eq!(options.sort_key.as_deref(), Some(*level), "{names:?}");
+}
+
 /// A source column whose name the format takes is kept under another one, and
 /// one that only looks like it keeps its own.
 #[test]
@@ -1015,11 +1062,12 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         crs
     };
     // The declared `crs` of the output, or the error, and whether it warns.
-    let run = |a: serde_json::Value, b: serde_json::Value| {
+    let run_all = |declared: Vec<serde_json::Value>| {
         let dir = tempfile::tempdir().unwrap();
         let parts = dir.path().join("parts");
         std::fs::create_dir(&parts).unwrap();
-        for (name, declared) in [("a.parquet", a), ("b.parquet", b)] {
+        for (i, declared) in declared.into_iter().enumerate() {
+            let name = format!("{i}.parquet");
             let field = Field::new("centre", DataType::Binary, true);
             let others = match declared {
                 serde_json::Value::Null => serde_json::json!({}),
@@ -1042,8 +1090,10 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         let geo: serde_json::Value = serde_json::from_str(geo.value.as_deref().unwrap()).unwrap();
         let warns = (report.diagnostics.iter()).any(|d| d.to_string().contains("\"centre\""));
         assert_eq!(geo["columns"]["centre"].get("epoch"), None);
+        assert_eq!(geo["columns"]["centre"].get("orientation"), None);
         Ok::<_, String>((geo["columns"]["centre"].get("crs").cloned(), warns))
     };
+    let run = |a, b| run_all(vec![a, b]);
     let with = |key: &str, value: serde_json::Value| {
         let mut entry = serde_json::json!({"encoding": "WKB", "geometry_types": []});
         entry[key] = value;
@@ -1057,7 +1107,17 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         (plain.clone(), unknown.clone(), None),
         (with("crs", id(2154)), plain.clone(), None),
         (with("epoch", 2020.5.into()), plain.clone(), None),
-        // The other part does not say that it is a geometry.
+        // One part does not say that it is a geometry, and may be the first.
+        (
+            serde_json::Value::Null,
+            with("orientation", "counterclockwise".into()),
+            None,
+        ),
+        (
+            with("orientation", "counterclockwise".into()),
+            serde_json::Value::Null,
+            None,
+        ),
         (with("crs", id(2154)), serde_json::Value::Null, None),
         (
             with("crs", id(2154)),
@@ -1075,8 +1135,18 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         let want = declared.clone().unwrap_or(Some(serde_json::Value::Null));
         assert_eq!((crs, warns), (want, declared.is_none()), "{a} {b}");
     }
-    let err = run(with("edges", "spherical".into()), plain).unwrap_err();
-    assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+    let round = with("edges", "spherical".into());
+    let silent = serde_json::Value::Null;
+    for (a, b) in [(&round, &plain), (&round, &silent), (&silent, &round)] {
+        let err = run(a.clone(), b.clone()).unwrap_err();
+        assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+    }
+    // The file that differs is the one named.
+    let err = run_all(vec![silent.clone(), silent, round]).unwrap_err();
+    assert!(
+        err.contains("2.parquet") && !err.contains("1.parquet"),
+        "{err}"
+    );
 }
 
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the
