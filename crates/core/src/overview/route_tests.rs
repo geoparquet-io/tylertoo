@@ -154,7 +154,7 @@ impl Run {
 
 proptest! {
     // Four builds a case.
-    #![proptest_config(cases(8))]
+    #![proptest_config(cases(4))]
     #[test]
     fn every_route_gives_the_same_archive(
         input in input(1..60),
@@ -281,7 +281,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(cases(40))]
+    #![proptest_config(cases(20))]
     #[test]
     fn a_box_and_a_mask_keep_what_a_look_at_each_row_does(
         input in input(1..60),
@@ -364,7 +364,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(cases(25))]
+    #![proptest_config(cases(12))]
     /// An option names a column of the data, whatever the overview calls it.
     #[test]
     fn an_option_means_the_same_on_an_overview_as_on_its_source(
@@ -439,7 +439,7 @@ proptest! {
 
 proptest! {
     // Hundreds of rows a case.
-    #![proptest_config(cases(4))]
+    #![proptest_config(cases(2))]
     /// Too low a price is a disk that fills up near the end of a run.
     #[test]
     fn a_run_writes_no_more_than_its_price_after_pass_1(

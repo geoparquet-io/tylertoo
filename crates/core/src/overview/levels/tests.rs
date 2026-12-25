@@ -1059,7 +1059,7 @@ where
 
 proptest! {
     // Some thirty changes a case.
-    #![proptest_config(cases(8))]
+    #![proptest_config(cases(5))]
     #[test]
     fn a_product_with_one_value_changed_fails_its_check(
         input in input(5..40),

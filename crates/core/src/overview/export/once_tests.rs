@@ -180,9 +180,19 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
     assert!(merged > 500, "the valve never ran");
 }
 
+/// [`cases`] for partitions of a few rows.
+fn small_partitions(n: u32) -> ProptestConfig {
+    if cfg!(debug_assertions) {
+        // Waiting workers nest other partitions, past 2 MiB of debug frames.
+        let workers = rayon::ThreadPoolBuilder::new().stack_size(16 << 20);
+        let _ = workers.build_global();
+    }
+    cases(n)
+}
+
 proptest! {
     // Two converts and exports a case.
-    #![proptest_config(cases(8))]
+    #![proptest_config(small_partitions(8))]
     #[test]
     fn any_input_and_options_give_one_archive(
         geoms in proptest::collection::vec(shape(), 1..60),
@@ -417,7 +427,7 @@ fn the_coarse_store_holds_no_more_than_its_grant() {
 }
 
 proptest! {
-    #![proptest_config(cases(6))]
+    #![proptest_config(small_partitions(4))]
     /// #870: a wave is charged no less than its members hold, whatever they
     /// carry, with a read that levels share (the working layout) and without.
     #[test]

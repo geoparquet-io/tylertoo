@@ -1269,10 +1269,6 @@ fn a_shard_writes_the_levels_it_owns() {
 
 /// `cases` of a property, or `PROPTEST_CASES`; a failure shrinks for a minute.
 pub(super) fn cases(cases: u32) -> ProptestConfig {
-    // A worker that waits for a partition's tiles takes up another partition,
-    // and one tile a partition nests past 2 MiB of a debug build's frames.
-    let workers = rayon::ThreadPoolBuilder::new().stack_size(16 << 20);
-    let _ = workers.build_global();
     let asked = std::env::var("PROPTEST_CASES").ok();
     ProptestConfig {
         cases: asked.and_then(|n| n.parse().ok()).unwrap_or(cases),
