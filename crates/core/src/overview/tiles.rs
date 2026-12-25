@@ -661,13 +661,20 @@ impl TilesOptions {
         check_keep_overview(self.keep_overview.as_deref())?;
         // #386/#443: the property selection is applied at convert, so an
         // excluded column is already gone from the intermediate before export
-        // would sort or id by it.
-        check_knob_columns(
-            &self.convert,
-            &self.export.feature_order,
-            self.export.feature_id.as_deref(),
-            &self.export.string_properties,
-        )?;
+        // would sort or id by it. An included `level_` may be an overview's
+        // name for `level`, and `level_:b` a count of it: `with_first_names`
+        // decides those.
+        let column = |name: &str| {
+            let column = name.split(':').next().unwrap_or(name);
+            column.trim_matches('_').to_string()
+        };
+        let include = self.convert.properties.include.iter().flatten();
+        let included: Vec<String> = (include.chain(&self.convert.cluster_categories))
+            .map(|name| column(name))
+            .collect();
+        check_kept_columns(&self.convert, &self.export, |name| {
+            self.convert.properties.keeps(name) || included.contains(&column(name))
+        })?;
         if run == Run::PlanOnly && self.convert.save_plan.is_none() {
             return Err(ConfigError::PlanOnlyWithoutSavePlan.into());
         }
@@ -690,13 +697,11 @@ impl TilesOptions {
         // What the selection withholds from the feature zooms, the cells may
         // still hold; the rest needs the input's columns (`convert_with_cells`).
         drop_cell_only_columns(&mut features.export, self.cell_rollup(), |export| {
-            check_knob_columns(
-                &self.convert,
-                &export.feature_order,
-                None,
-                &export.string_properties,
-            )
-            .is_ok()
+            let export = ExportOptions {
+                feature_id: None,
+                ..export.clone()
+            };
+            check_knob_columns(&self.convert, &export).is_ok()
         });
         let convert = &mut features.convert;
         if !convert.cluster {
@@ -1112,17 +1117,19 @@ fn check_keep_overview(keep_overview: Option<&Path>) -> Result<(), ConfigError> 
 
 /// The feature-order / feature-id / string-property vs property-selection
 /// guard (#386/#443/#942).
-fn check_knob_columns(
+fn check_knob_columns(options: &ConvertOptions, export: &ExportOptions) -> Result<(), ConfigError> {
+    check_kept_columns(options, export, |name| options.properties.keeps(name))
+}
+
+/// [`check_knob_columns`] for a selection that keeps the columns `keeps` names.
+fn check_kept_columns(
     options: &ConvertOptions,
-    feature_order: &FeatureOrder,
-    feature_id: Option<&str>,
-    string_properties: &[String],
+    export: &ExportOptions,
+    keeps: impl Fn(&str) -> bool,
 ) -> Result<(), ConfigError> {
     // A column the convert writes is not the selection's to drop.
-    let excluded = |name: &str| {
-        !options.properties.keeps(name) && !super::convert::writes_property(options, name)
-    };
-    if let FeatureOrder::Column { name, .. } = feature_order {
+    let excluded = |name: &str| !keeps(name) && !super::convert::writes_property(options, name);
+    if let FeatureOrder::Column { name, .. } = &export.feature_order {
         if excluded(name) {
             return Err(ConfigError::FeatureOrderColumnExcluded { name: name.clone() });
         }
@@ -1130,8 +1137,8 @@ fn check_knob_columns(
     // #443: convert-time-only. This does not apply to export-pmtiles's OWN
     // property selection, which `ExportOptions::feature_id` always overrides
     // regardless (the column already exists in the intermediate either way).
-    if let Some(name) = feature_id {
-        if !options.properties.keeps(name) {
+    if let Some(name) = export.feature_id.as_deref() {
+        if !keeps(name) {
             return Err(ConfigError::FeatureIdColumnExcluded {
                 name: name.to_string(),
             });
@@ -1143,7 +1150,7 @@ fn check_knob_columns(
             });
         }
     }
-    if let Some(name) = string_properties.iter().find(|name| excluded(name)) {
+    if let Some(name) = export.string_properties.iter().find(|name| excluded(name)) {
         return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
     Ok(())
@@ -1169,6 +1176,8 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
     let options = options.settled();
     options.validate_for(Run::PlanOnly)?;
     // #332: the plan is the feature zooms'; cells keep no plan state.
+    let source = input.source().map_err(TilesError::Convert)?;
+    let options = with_first_names(&source, &options)?;
     let options = options.features();
     let convert = match &options.shard {
         Some(job) => {
@@ -1178,9 +1187,58 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
         }
         None => Cow::Borrowed(&options.convert),
     };
-    let source = input.source().map_err(TilesError::Convert)?;
     let convert = resolve_on_source(&source, options.shard.as_ref(), convert)?;
     write_convert_plan_sources(&source, &convert).map_err(TilesError::Convert)
+}
+
+/// `options` with the columns of `source`, an overview read as ordinary data,
+/// under the names they have in the data and in the tiles (#840), so that
+/// every check and every zoom band agree on them: `level_` is `level`. Then
+/// what [`TilesOptions::validate`] could not tell before the names were known.
+pub(super) fn with_first_names<'a>(
+    source: &ConvertSource,
+    options: &'a TilesOptions,
+) -> Result<Cow<'a, TilesOptions>, TilesError> {
+    let schema = source.file_schema();
+    let schema = schema.map_err(|e| TilesError::Convert(e.into()))?;
+    let first = crate::resolved_schema::first_names(&schema);
+    if first.is_empty() {
+        let features = options.features();
+        check_knob_columns(&features.convert, &features.export)?;
+        return Ok(Cow::Borrowed(options));
+    }
+    let mut options = options.clone();
+    // A category's count column is named by the column and the category.
+    let counted = options.convert.cluster_categories.clone();
+    let first_name = |name: &str| {
+        first.get(name).cloned().or_else(|| {
+            let counted = counted.as_ref()?;
+            let mut columns = first.iter().filter(|(f, d)| *f == counted || *d == counted);
+            columns.find_map(|(file, data)| {
+                let category = name.strip_prefix(file.as_str())?.strip_prefix(':')?;
+                Some(format!("{data}:{category}"))
+            })
+        })
+    };
+    super::convert::rename_columns(&mut options.convert, &first_name);
+    let export = &mut options.export;
+    let order = match &mut export.feature_order {
+        FeatureOrder::Column { name, .. } => Some(name),
+        _ => None,
+    };
+    for name in (export.feature_id.iter_mut())
+        .chain(&mut export.string_properties)
+        .chain(order)
+        .chain(&mut options.layer_column)
+    {
+        if let Some(first) = first_name(name) {
+            *name = first;
+        }
+    }
+    let features = options.features();
+    check_knob_columns(&features.convert, &features.export)?;
+    drop(features);
+    Ok(Cow::Owned(options))
 }
 
 /// Refuse a `--feature-id`, `--string-property` or `--feature-order` column
@@ -1363,6 +1421,12 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // message about the intermediate — and long before the export.
     crate::atomic_output::check_writable(output)?;
 
+    // The input is opened once: the shard binding, the `auto` estimate and
+    // the conversion all read this source. Before the declared zoom range
+    // below, which needs the resolved finest zoom.
+    let source = open().map_err(TilesError::Convert)?;
+    let options = &*with_first_names(&source, options)?;
+
     // #498/#541: the convert-side consequences of a sharded job are the
     // facade's, not the caller's. Applied to our own copy, so a Rust caller
     // that sets only `TilesOptions::shard` still gets the data shard's row
@@ -1377,10 +1441,6 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         }
         None => Cow::Borrowed(&options.convert),
     };
-    // The input is opened once: the shard binding, the `auto` estimate and
-    // the conversion all read this source. Before the declared zoom range
-    // below, which needs the resolved finest zoom.
-    let source = open().map_err(TilesError::Convert)?;
     // Before `resolve_on_source`, whose `auto` estimate reads a sample.
     check_export_columns(&source, &convert_options, &options.export)?;
     let convert_options = resolve_on_source(&source, options.shard.as_ref(), convert_options)?;
@@ -1664,6 +1724,8 @@ fn convert_with_cells(
     // cell read projects its own columns, so it finishes before the
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
+    let options = &*with_first_names(&source, options)?;
+    super::cells::check_rollup_columns(options.cell_rollup())?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
     let features = feature_zooms(&source, options)?;
     if options
@@ -3459,6 +3521,16 @@ mod tests {
         );
     }
 
+    /// The export options that name columns.
+    fn knobs(order: &FeatureOrder, id: Option<String>, strings: &[String]) -> ExportOptions {
+        ExportOptions {
+            feature_order: order.clone(),
+            feature_id: id,
+            string_properties: strings.to_vec(),
+            ..ExportOptions::default()
+        }
+    }
+
     /// #942 review: the property selection picks input columns, so it does
     /// not decide the ones the convert writes itself: `point_count` and the
     /// `COL:value` counts under clustering, `coalesced_count` under line
@@ -3484,10 +3556,11 @@ mod tests {
         };
         let written = ["point_count", "kind:a", "kind:other", "coalesced_count"];
         let written: Vec<String> = written.iter().map(ToString::to_string).collect();
-        check_knob_columns(&options, &order, None, &written).unwrap();
+        check_knob_columns(&options, &knobs(&order, None, &written)).unwrap();
         for name in ["name", "kind", "kindred:a"] {
             assert!(
-                check_knob_columns(&options, &FeatureOrder::Input, None, &[name.into()]).is_err(),
+                check_knob_columns(&options, &knobs(&FeatureOrder::Input, None, &[name.into()]))
+                    .is_err(),
                 "{name} is an input column"
             );
         }
@@ -3496,7 +3569,7 @@ mod tests {
             coalesce_lines: false,
             ..options
         };
-        check_knob_columns(&unclustered, &order, None, &[]).unwrap_err();
+        check_knob_columns(&unclustered, &knobs(&order, None, &[])).unwrap_err();
     }
 
     /// #386/#443: the knob-column guard fires before any work, with the
@@ -3518,15 +3591,18 @@ mod tests {
             name: "rank".to_string(),
             descending: false,
         };
-        let err = check_knob_columns(&excluded, &order, None, &[]).unwrap_err();
+        let err = check_knob_columns(&excluded, &knobs(&order, None, &[])).unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-order reads it; keep it in the \
              selection or drop the knob"
         );
 
-        let err =
-            check_knob_columns(&excluded, &FeatureOrder::Input, Some("rank"), &[]).unwrap_err();
+        let err = check_knob_columns(
+            &excluded,
+            &knobs(&FeatureOrder::Input, Some("rank".into()), &[]),
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --feature-id reads it; keep it in the \
@@ -3534,8 +3610,11 @@ mod tests {
         );
 
         // #942: refused before the convert runs, not after it at export.
-        let err = check_knob_columns(&excluded, &FeatureOrder::Input, None, &["rank".into()])
-            .unwrap_err();
+        let err = check_knob_columns(
+            &excluded,
+            &knobs(&FeatureOrder::Input, None, &["rank".into()]),
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "property \"rank\" is excluded but --string-property writes it; keep it in the \
@@ -3549,8 +3628,11 @@ mod tests {
             }],
             ..ConvertOptions::default()
         };
-        let err =
-            check_knob_columns(&accumulated, &FeatureOrder::Input, Some("pop"), &[]).unwrap_err();
+        let err = check_knob_columns(
+            &accumulated,
+            &knobs(&FeatureOrder::Input, Some("pop".into()), &[]),
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "--feature-id column \"pop\" is also --accumulate-attribute pop:sum; a \
@@ -3561,9 +3643,7 @@ mod tests {
         // Kept columns pass.
         check_knob_columns(
             &ConvertOptions::default(),
-            &order,
-            Some("rank"),
-            &["rank".into()],
+            &knobs(&order, Some("rank".into()), &["rank".into()]),
         )
         .unwrap();
     }
