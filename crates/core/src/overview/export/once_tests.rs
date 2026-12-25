@@ -343,8 +343,7 @@ fn a_sample_reads_only_the_groups_that_may_hold_its_span() {
     assert_eq!(held((1001, 1002)), [0; 0]);
 }
 
-/// The coarse levels read at once are those that fit, and are granted what
-/// they are priced at, not the most they may take.
+/// The coarse levels read at once are those that fit.
 #[test]
 fn coarse_levels_stop_at_the_limit_and_the_finest() {
     let member = MemberPrice {
@@ -366,49 +365,28 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
         members.iter().map(level).collect()
     };
     let coarse = |members: &[usize]| coarse_levels(&plans(members), member, 100);
-    assert_eq!(coarse(&[1, 2, 3, 4]), (3, 6));
-    assert_eq!(coarse(&[1, 2, 100, 4]), (2, 3));
-    assert_eq!(coarse(&[1, 100, 3]), (0, 0), "one level saves nothing");
-    assert_eq!(coarse(&[0, 0, 5]), (0, 0));
+    assert_eq!(coarse(&[1, 2, 3, 4]), 3);
+    assert_eq!(coarse(&[1, 2, 100, 4]), 2);
+    assert_eq!(coarse(&[1, 100, 3]), 0, "one level saves nothing");
+    assert_eq!(coarse(&[0, 0, 5]), 0);
     // A coarse shard plans no tile below its split: those levels are not read.
-    assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), (3, 6));
-    assert_eq!(coarse(&[1, 0, 2, 0, 0]), (3, 3));
-    assert_eq!(coarse(&[]), (0, 0));
+    assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), 3);
+    assert_eq!(coarse(&[1, 0, 2, 0, 0]), 3);
+    assert_eq!(coarse(&[]), 0);
 }
 
-proptest! {
-    /// What the coarse levels' store keeps resident and the members the
-    /// levels hold while they drain it fit the budget together: with a 1 GiB
-    /// limit, each alone was priced at the whole of it.
-    #[test]
-    fn a_coarse_store_leaves_room_for_its_drain(
-        limit_mib in 64u64..8_192,
-        members_mib in 2usize..=COARSE_MEMBERS_MIB,
-        drain in 0usize..4_000_000,
-        encoding in 0usize..400_000,
-        (held, encode) in (100u64..4_000, 0u64..4_000),
-        profile in prop::sample::select(vec![MemoryProfile::Auto, MemoryProfile::Bounded]),
-    ) {
-        let member = MemberPrice { held, encode };
-        let mut budget = MemoryBudget::with_available(Some(limit_mib << 20));
-        let read = LevelRead {
-            forced: None,
-            ram_budget: 7,
-            member: Some(member),
-            encoding,
-            profile,
-        };
-        let left = budget.remaining();
-        let (backing, grant) =
-            coarse_read_backing(read, member, members_mib, drain, &mut budget);
-        prop_assert_eq!(backing.resident as u64, grant.bytes());
-        prop_assert!(backing.resident <= members_mib << 20);
-        prop_assert_eq!(budget.remaining(), left.saturating_sub(grant.bytes()), "the drain's charge is returned");
-        let drained = drain.min(((members_mib as u64) << 20) as usize / held as usize);
-        let drained = member.mean(drained, encoding) * drained as u64;
-        prop_assert!(
-            grant.bytes() <= (1 << 20).max(left.saturating_sub(drained)),
-            "{} resident and {drained} draining in {left}", grant.bytes()
-        );
+/// The coarse levels' store fits the store grant, which is all that is charged
+/// for it, under every profile.
+#[test]
+fn the_coarse_store_holds_no_more_than_its_grant() {
+    for profile in [
+        MemoryProfile::Bounded,
+        MemoryProfile::Auto,
+        MemoryProfile::Speed,
+    ] {
+        for store_ram in [0, 1, MEMBER_STORE_RAM_BUDGET] {
+            let (_, backing) = coarse_backing(profile, store_ram);
+            assert_eq!(backing.ram_budget + backing.resident, store_ram);
+        }
     }
 }
