@@ -3323,7 +3323,7 @@ pub(crate) fn run_stages(
         options,
         (output_path, archive),
         (rows, price),
-        (&level_rows, drawn_price),
+        (&level_rows, drawn_price, avg_geom_bytes.unwrap_or(0)),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
         diagnostics.disk_shortage(message);
