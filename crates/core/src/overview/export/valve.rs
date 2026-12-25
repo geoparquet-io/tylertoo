@@ -1208,41 +1208,4 @@ mod diagnostic_row_alignment {
         let causes: Vec<_> = losses.iter().map(|l| l.unwrap().cause).collect();
         assert_eq!(causes, vec![SourceLossCause::ClipDropped]);
     }
-
-    #[test]
-    fn export_decode_keeps_null_geometry_rows_aligned_with_feature_ids() {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        crate::overview::testutil::write_input(
-            input.path(),
-            &[None, Some(Geometry::Point(geo::Point::new(12.0, 34.0)))],
-            true,
-            None,
-        );
-        let source = crate::input::InputSource::from_path(input.path()).unwrap();
-        let batch = source
-            .open()
-            .unwrap()
-            .build()
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let schema = batch.schema();
-        let diagnostics = crate::diagnostics::Diagnostics::default();
-        let geoms = decode_batch_geometries(
-            &batch,
-            &schema,
-            geometry_index(&schema).unwrap(),
-            plane::lonlat::plane(),
-            &ExportTimers::default(),
-            &diagnostics,
-        )
-        .unwrap();
-        assert_eq!(geoms.len(), 2, "null rows must retain their source ID slot");
-        assert_eq!(geoms[0].coords_count(), 0);
-        assert_eq!(
-            geoms[1],
-            plane::lonlat::placed(&Geometry::Point(geo::Point::new(12.0, 34.0)))
-        );
-    }
 }

@@ -202,14 +202,16 @@ pub enum ConfigError {
     /// Both `--magnitude-ladder` and `--entry-zoom` (#364).
     #[error("--magnitude-ladder and --entry-zoom are mutually exclusive; supply at most one")]
     EntryZoomConflict,
-    /// An explicit request to coalesce lines in partitioning mode (Q3).
-    /// Coalescing is on by default and silently inert there; asking for it
-    /// is an error the caller should hear about.
+    /// An option that went with the level-banded overview file (#840).
     #[error(
-        "--coalesce-lines requires --mode duplicating: partitioning places each feature \
-         exactly once with geometry verbatim, which a merged chain cannot satisfy"
+        "{option} was removed: an overview now stores each feature once and still serves \
+         every level in full, so there is no other layout or footer to ask for. Drop the option"
     )]
-    CoalescePartitioningUnsupported,
+    #[non_exhaustive]
+    OptionRemoved {
+        /// The option, as the caller spells it.
+        option: &'static str,
+    },
     /// A hand-written export tile range alongside a shard job (#498). A data
     /// shard's own range prunes the convert's reads too, so the hand-written
     /// one could only be silently ignored; the coarse job owns every zoom
@@ -1063,67 +1065,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spec.column, "road");
-    }
-
-    /// Q3: an explicit `--coalesce-lines` in partitioning mode is refused
-    /// (formerly a CLI-only bail; Python's `coalesce_lines=True` was
-    /// silently inert), while the default stays silently inert.
-    #[test]
-    fn explicit_coalescing_is_refused_in_partitioning_mode() {
-        use crate::overview::convert::{ConvertError, ConvertOptions, GeneralizationOverrides};
-        use crate::overview::level::Mode;
-
-        let partitioning = || ConvertOptions {
-            mode: Mode::Partitioning,
-            ..ConvertOptions::default()
-        };
-        let asked = GeneralizationOverrides {
-            coalesce_lines: Some(true),
-            ..GeneralizationOverrides::default()
-        };
-        let err = partitioning()
-            .with_generalization(&asked, false)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ConvertError::Config(ConfigError::CoalescePartitioningUnsupported)
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            crate::error::Classify::kind(&err),
-            crate::error::ErrorKind::Usage
-        );
-        partitioning()
-            .with_generalization(&GeneralizationOverrides::default(), false)
-            .expect("the default is inert, not an error");
-    }
-
-    /// Q4 / verbatim: the mode combinations no pipeline can honour are part
-    /// of `ConvertOptions::validate`, so they fail before any input is read
-    /// (formerly CLI bails and Python checks, and a core check that ran only
-    /// after the input's schema was read).
-    #[test]
-    fn mode_combinations_are_refused_by_validate() {
-        use crate::overview::convert::{ConvertError, ConvertOptions};
-        use crate::overview::level::Mode;
-
-        let err = ConvertOptions {
-            mode: Mode::Partitioning,
-            cluster: true,
-            ..ConvertOptions::default()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::ClusterPartitioningUnsupported));
-        let err = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..ConvertOptions::default().verbatim()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(matches!(err, ConvertError::VerbatimPartitioningUnsupported));
     }
 
     #[test]

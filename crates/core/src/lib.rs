@@ -529,13 +529,6 @@ pub enum GeoParquetReadError {
         /// The child field.
         field: String,
     },
-    /// A bbox covering column is not a struct of `f64` fields.
-    #[error("bbox covering {column:?} is not an f64 struct")]
-    #[non_exhaustive]
-    CoveringNotF64Struct {
-        /// The covering column.
-        column: String,
-    },
     /// The input is not in WGS84.
     #[error(
         "Input file uses CRS {crs}.\n\

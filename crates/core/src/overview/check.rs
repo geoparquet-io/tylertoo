@@ -1613,10 +1613,7 @@ mod tests {
 
     #[test]
     fn legacy_clustered_shard_has_versioned_actionable_error() {
-        use crate::overview::{
-            export::{export_pmtiles, ExportOptions},
-            reader::OverviewReader,
-        };
+        use crate::overview::reader::OverviewReader;
         use crate::resolved_schema::{RESOLVED_SCHEMA_KEY, SOURCE_SUBSET_KEY};
         use tylertoo_io::test_support::{ArrowWriter, WriterProperties};
         let dir = tempfile::tempdir().unwrap();
@@ -1633,12 +1630,6 @@ mod tests {
         );
         assert!(validate_file(&current).unwrap().is_valid());
         OverviewReader::open(&current).unwrap();
-        export_pmtiles(
-            &current,
-            dir.path().join("current.pmtiles"),
-            &ExportOptions::default(),
-        )
-        .unwrap();
 
         let builder = tylertoo_io::open_parquet(File::open(&current).unwrap()).unwrap();
         let mut metadata = builder.schema().metadata().clone();
@@ -1695,15 +1686,6 @@ mod tests {
             error.contains("0.8.x") && error.contains("Recreate"),
             "{error}"
         );
-        let archive = dir.path().join("legacy.pmtiles");
-        let error = export_pmtiles(&legacy, &archive, &ExportOptions::default())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("0.8.x") && error.contains("Recreate"),
-            "{error}"
-        );
-        assert!(!archive.exists());
     }
 
     #[test]

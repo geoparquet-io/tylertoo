@@ -154,6 +154,9 @@ pub(in crate::overview) struct LevelsWriter {
     rows: u64,
     drawn: Vec<u64>,
     failed: bool,
+    /// The next row group's encode panics (#426).
+    #[cfg(test)]
+    pub(in crate::overview) panic_in_encode: bool,
 }
 
 impl From<MetaError> for WriterError {
@@ -309,6 +312,8 @@ impl LevelsWriter {
             last_input_row: None,
             rows: 0,
             failed: false,
+            #[cfg(test)]
+            panic_in_encode: false,
             options,
         })
     }
@@ -548,10 +553,14 @@ impl LevelsWriter {
         let product = self.options.layout == Layout::Product;
         let primary = self.options.primary_column.clone();
         let (tx, rx) = bounded::<Encoded>(1);
+        #[cfg(test)]
+        let panics = std::mem::take(&mut self.panic_in_encode);
         rayon::spawn(move || {
             // See `catch_encode_panic`: a panic must not reach rayon (#426).
             let task = format!("overview row group {ordinal} encode");
             let encoded = catch_encode_panic(&task, move || -> Encoded {
+                #[cfg(test)]
+                assert!(!panics, "injected encode panic");
                 let mut geo = None;
                 let mut batches = group.batches;
                 if product {

@@ -6,7 +6,7 @@
 //! geometries × arbitrary valid configurations at the pure stages:
 //!
 //! - **assign** ([`assign_levels`]): structural invariants (parallel output,
-//!   bounded levels, exact partitioning across levels, canonical
+//!   bounded levels, each feature entering at one level, canonical
 //!   completeness), determinism, and input-order independence.
 //! - **visibility gate**: a stricter gate never yields MORE rows at the
 //!   coarsest level (monotonicity).
@@ -225,9 +225,9 @@ proptest! {
     /// - output is parallel to the input (same length, index echoed);
     /// - every `min_level` is within `[0, num_levels)`;
     /// - every feature is assigned to EXACTLY one level: the per-level
-    ///   partitioning sets are disjoint and their sizes sum to the input
+    ///   entering sets are disjoint and their sizes sum to the input
     ///   row count (nothing dropped, nothing duplicated);
-    /// - duplicating counts are monotone non-decreasing with level and the
+    /// - drawn counts are monotone non-decreasing with level and the
     ///   finest (canonical) level contains every feature (spec §2.4).
     #[test]
     fn assign_structural_invariants(
@@ -249,19 +249,19 @@ proptest! {
         let mut total = 0usize;
         let mut prev_dup = 0usize;
         for level in 0..num_levels {
-            let part = out.partitioning_at_level(level);
+            let part = out.entering_at_level(level);
             total += part.len();
-            let dup = out.duplicating_at_level(level).len();
-            prop_assert!(dup >= prev_dup, "duplicating counts must be monotone");
+            let dup = out.drawn_at_level(level).len();
+            prop_assert!(dup >= prev_dup, "drawn counts must be monotone");
             prop_assert_eq!(
                 dup, total,
-                "duplicating(L) must equal the union of partitions 0..=L"
+                "drawn(L) must equal the union of entering 0..=L"
             );
             prev_dup = dup;
         }
         prop_assert_eq!(total, feats.len(), "partition must cover every row exactly once");
         prop_assert_eq!(
-            out.duplicating_at_level(num_levels - 1).len(),
+            out.drawn_at_level(num_levels - 1).len(),
             feats.len(),
             "canonical level must contain every feature"
         );
@@ -309,7 +309,7 @@ proptest! {
         let base = assign_levels(&table(&feats), &gsds, &config);
         let gated = assign_levels(&table(&feats), &gsds, &stricter);
         prop_assert!(
-            gated.duplicating_at_level(0).len() <= base.duplicating_at_level(0).len(),
+            gated.drawn_at_level(0).len() <= base.drawn_at_level(0).len(),
             "a stricter visibility gate must never yield MORE coarsest-level rows"
         );
     }
@@ -356,7 +356,7 @@ proptest! {
         }
 
         prop_assert_eq!(
-            out.duplicating_at_level(num_levels as u8 - 1).len(),
+            out.drawn_at_level(num_levels as u8 - 1).len(),
             feats.len(),
             "canonical level must keep every feature"
         );
@@ -373,7 +373,7 @@ proptest! {
         if budget.enabled && budget.drop_rate > 1.0 && n_budgeted > 0 && num_levels >= 2 {
             for level in 0..num_levels - 1 {
                 let count = out
-                    .duplicating_at_level(level as u8)
+                    .drawn_at_level(level as u8)
                     .into_iter()
                     .filter(|&i| budgeted(i))
                     .count();
@@ -393,7 +393,7 @@ proptest! {
 
     /// "Stricter thinning never yields MORE rows", stated on the knob where
     /// it is actually an invariant: a larger `drop_rate` imposes a smaller
-    /// per-level ceiling, so every level's duplicating count is monotone
+    /// per-level ceiling, so every level's drawn count is monotone
     /// non-increasing in the drop rate.
     #[test]
     fn density_budget_drop_rate_monotone(
@@ -415,7 +415,7 @@ proptest! {
         let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor));
         for level in 0..gsds.len() as u8 {
             prop_assert!(
-                strict.duplicating_at_level(level).len() <= loose.duplicating_at_level(level).len(),
+                strict.drawn_at_level(level).len() <= loose.drawn_at_level(level).len(),
                 "a stricter drop_rate must never yield MORE rows at level {level}"
             );
         }

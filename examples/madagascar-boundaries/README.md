@@ -78,7 +78,7 @@ tylertoo overview fieldmaps-madagascar-adm4-hilbert.parquet preview-ov.parquet \
 ```
 
 ```text
-✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → preview-ov.parquet  (Duplicating mode)
+✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → preview-ov.parquet
   943 input features → 7,654 rows across 13 levels in 0.18s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           5  3.99 KiB
@@ -123,7 +123,7 @@ tylertoo validate madagascar-ov.parquet
 ```
 
 ```text
-✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → madagascar-ov.parquet  (Duplicating mode)
+✓ Overview fieldmaps-madagascar-adm4-hilbert.parquet → madagascar-ov.parquet
   17,465 input features → 134,986 rows across 10 levels in 0.42s
   lvl        gsd(m)    features    vertices         bytes
     0      19567.88       1,566       7,770  162.18 KiB
@@ -164,7 +164,7 @@ tylertoo stats madagascar.pmtiles
 
 ```text
 Exporting madagascar-ov.parquet → madagascar.pmtiles
-  mode=duplicating zooms z1..z10
+  zooms z1..z10
   z1  (level 0):       1 tiles,      1565 features, 1 collapsed at extent
 ...
   z4  (level 3):       4 tiles,     15489 features, 1 oversized, 20 collapsed at extent

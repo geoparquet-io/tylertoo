@@ -212,11 +212,6 @@ impl OverviewReader {
         &self.path
     }
 
-    /// The file as the input source every read goes through (#833).
-    pub(crate) fn source(&self) -> &ConvertSource {
-        &self.source
-    }
-
     /// The parsed `geo:overviews` footer metadata.
     pub fn meta(&self) -> &OverviewsMeta {
         &self.meta
@@ -526,17 +521,6 @@ impl OverviewReader {
             Err(e) => Box::new(std::iter::once(Err(e))),
         })
     }
-
-    /// The parsed Parquet footer (row-group sizes and column statistics).
-    pub(crate) fn parquet_metadata(&self) -> &ParquetMetaData {
-        &self.metadata
-    }
-
-    /// `level_idx`'s own row-group band, `start..=end`.
-    pub(crate) fn band(&self, level_idx: usize) -> Result<Vec<usize>, ReaderError> {
-        let (start, end) = self.level_band(level_idx)?;
-        Ok((start..=end).collect())
-    }
 }
 
 /// Fuzz hook (#633): treat `bytes` as an overview file handed to `tylertoo
@@ -577,8 +561,11 @@ pub fn fuzz_overview_file(bytes: &[u8]) -> Result<usize, Box<dyn std::error::Err
         let _ = reader.selected_row_groups(k, Some([-180.0, -90.0, 180.0, 90.0]))?;
         // Each band once: a partitioning level's prefix would reread the
         // coarser bands for every level.
-        let band = RowGroupSelection::from_parts(vec![reader.band(k)?]);
-        for batch in reader.source().open_stream(&ReadPlan {
+        let band = RowGroupSelection::from_parts(vec![{
+            let (start, end) = reader.level_band(k)?;
+            (start..=end).collect()
+        }]);
+        for batch in reader.source.open_stream(&ReadPlan {
             batch_size: 256,
             projection: None,
             row_groups: Some(&band),

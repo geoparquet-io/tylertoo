@@ -36,10 +36,9 @@
 //!   regular grid, where every gap is equal, that never merges anything,
 //!   because the test is `gap < mingap`.
 
-use geo::{BoundingRect, CoordsIter, Geometry};
-use rayon::prelude::*;
+use geo::{CoordsIter, Geometry};
 
-use super::{ExportOptions, Member, SharedProps, TileBounds};
+use super::{Member, SharedProps, TileBounds};
 use crate::mvt::EncodedFeatureGeometry;
 
 /// The gap of a member with no predecessor in its tile, or with no bbox.
@@ -82,31 +81,18 @@ impl GapBox {
     /// Of a member whose gap nobody reads, or that has none.
     pub(super) const NONE: Self = Self([i32::MAX, i32::MAX, i32::MIN, i32::MIN]);
 
+    /// Of `geom`, placed on the plane.
+    #[cfg(test)]
     pub(super) fn of(geom: &Geometry<f64>) -> Self {
+        use geo::BoundingRect;
         geom.bounding_rect().map_or(Self::NONE, |r| {
-            Self::of_box(&TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y))
+            let (min, max) = (r.min(), r.max());
+            Self::of_box(&TileBounds::new(min.x, min.y, max.x, max.y))
         })
     }
 
     pub(super) fn of_box(b: &TileBounds) -> Self {
         Self([b.lng_min, b.lat_min, b.lng_max, b.lat_max].map(|v| (v / Self::STEP) as i32))
-    }
-
-    /// Every row's box, or [`Self::NONE`]s when the valve merges nothing.
-    ///
-    /// PERF (#817): in the pool, per row chunk; on the calling thread they
-    /// held the collect stage to one core.
-    pub(super) fn rows(opts: &ExportOptions, geoms: &[Geometry<f64>]) -> Vec<Self> {
-        if !super::valve_merges(opts) {
-            return vec![Self::NONE; geoms.len()];
-        }
-        super::collect_chunks(geoms.len())
-            .flat_map_iter(|rows| {
-                #[cfg(test)]
-                crate::valve_counter::note(|c| c.gap_tasks += 1);
-                geoms[rows].iter().map(Self::of)
-            })
-            .collect()
     }
 
     pub(super) fn words(self) -> [i32; 4] {
@@ -627,27 +613,6 @@ mod tests {
         a.bbox = GapBox::NONE;
         assert_eq!(tile_gaps(&[&b, &a, &b])[1], GAP_NONE);
         assert_eq!(tile_gaps(&[&b, &a, &b])[2], tile_gaps(&[&b, &b])[1]);
-    }
-
-    /// #817: the boxes are taken in the pool, one task a row chunk.
-    #[test]
-    fn row_boxes_run_as_collect_chunks_not_per_row_tasks() {
-        let geoms: Vec<Geometry<f64>> = (0..1000).map(|i| square(f64::from(i) * 8.0)).collect();
-        let opts = ExportOptions::default();
-        let ((boxes, chunks), counts) = crate::valve_counter::measure(|| {
-            let chunks = geoms
-                .len()
-                .div_ceil(super::super::collect_chunk_rows(geoms.len()));
-            (GapBox::rows(&opts, &geoms), chunks)
-        });
-        assert_eq!(chunks, 2, "one chunk per thread of the 2-thread pool");
-        assert_eq!(counts.gap_tasks, chunks);
-        assert_eq!(boxes, geoms.iter().map(GapBox::of).collect::<Vec<_>>());
-        let drop = ExportOptions {
-            size_valve: super::super::SizeValve::Drop,
-            ..opts
-        };
-        assert_eq!(GapBox::rows(&drop, &geoms), vec![GapBox::NONE; 1000]);
     }
 
     #[test]

@@ -42,13 +42,13 @@ pub(crate) mod levels;
 mod levels_support;
 pub mod mask;
 mod memory;
+mod memory_limit;
 #[cfg(test)]
 mod once_shard_tests;
 mod pass2;
 #[cfg(test)]
 mod pass2_tests;
 mod pipe;
-mod pipeline;
 mod plan_state;
 mod read;
 #[cfg(feature = "fuzzing")]

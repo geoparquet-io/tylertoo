@@ -166,35 +166,6 @@ pub(super) struct CheckpointCtx<'a> {
     pub(super) coarsest_zoom: u8,
 }
 
-/// The #235 single-read fill's member-store backing when the caller did not
-/// force one: the profile's choice, by the rule convert's sinks use
-/// ([`sink_backing`]): `speed` RAM, `bounded` spill, `auto` the
-/// RAM-vs-spill estimate over every level's buffered members (#788).
-pub(super) fn fill_backing(
-    scans: &[LevelScan],
-    num_levels: usize,
-    profile: MemoryProfile,
-    budget: &MemoryBudget,
-    mean_member_bytes: Option<u64>,
-) -> SinkBacking {
-    let buffered_rows: usize = scans.iter().map(|s| s.feature_count).sum();
-    let b = sink_backing(
-        budget,
-        profile,
-        Mode::Partitioning,
-        buffered_rows,
-        None,
-        mean_member_bytes,
-        None,
-    );
-    log::info!(target: LOG_TARGET,
-        "[export] pass2 single-read fan-out (#235): ~{buffered_rows} buffered \
-         member row(s) across {num_levels} level(s), {} → {b:?}",
-        profile.as_str(),
-    );
-    b
-}
-
 /// Export-wide mutable state threaded through the per-level loop as one
 /// `&mut` (keeps `export_pmtiles_impl` under clippy's function-length
 /// ceiling). Two owners, kept apart on purpose:
@@ -221,7 +192,7 @@ pub(super) struct ExportProgress {
     pub(super) profile: ExportProfile,
     /// #571: the continuous background sampler, running only when
     /// `TYLERTOO_PROFILE_JSON` is set — catches an intra-phase peak (e.g. the
-    /// partitioning-mode fill, or a single dense level's wave loop) that the
+    /// coarse levels' shared fill, or a single dense level's wave loop) that the
     /// `end_*` boundary samples below cannot see, the same gap #571 fixed on
     /// the convert side. `None`, no thread, when profiling is off.
     pub(super) rss_sampler: Option<RssSampler>,
@@ -300,12 +271,6 @@ impl ExportProgress {
         self.sample_boundary_rss();
     }
 
-    /// Close the partitioning-mode fill phase wall and sample RSS.
-    pub(super) fn end_fill(&mut self, t_fill: Instant) {
-        self.profile.walls.fill = t_fill.elapsed().as_secs_f64();
-        self.sample_boundary_rss();
-    }
-
     /// Close the finalize phase wall and sample RSS.
     pub(super) fn end_finalize(&mut self, t_finalize: Instant) {
         self.profile.walls.finalize = t_finalize.elapsed().as_secs_f64();
@@ -346,7 +311,6 @@ pub(super) struct ExportProfile {
 pub(super) struct ExportProfileTarget<'a> {
     pub(super) output: &'a Path,
     pub(super) layer_name: &'a str,
-    pub(super) mode: &'a str,
     pub(super) partition_wave_width: usize,
     /// Start of the whole export: `phase_walls.total` is elapsed from here.
     pub(super) start: Instant,
@@ -365,7 +329,6 @@ impl ExportProfile {
             ExportProfileJsonInputs {
                 output: target.output,
                 layer_name: target.layer_name,
-                mode: target.mode,
                 phase_walls: self.walls,
                 total_secs: target.start.elapsed().as_secs_f64(),
                 stage_secs: self.timers.stage_secs(),
@@ -390,31 +353,14 @@ impl ExportProfile {
 /// include/exclude, matched on the published names. #443: `--feature-id` is
 /// resolved (withholding its column from the tile properties and
 /// `vector_layers`) and every row of the file checked, so a bad id fails in
-/// seconds with its true overview-file row, not after the coarser levels
+/// seconds with its row in the converted input, not after the coarser levels
 /// export.
 pub(super) fn resolve_export_columns(
     (reader, band): (&OverviewFile, BandRead<'_>),
     options: &ExportOptions,
     level_zooms: &[u8],
 ) -> Result<ResolvedColumns, ExportError> {
-    let geom_idx = reader
-        .geometry_index()
-        .ok_or_else(|| ExportError::NoGeometryColumn {
-            path: Some(reader.path().display().to_string()),
-        })?;
-    let by_name = matches!(reader, OverviewFile::Bands(_))
-        .then(|| reader.resolved_schema().geometry_name_disagreement())
-        .flatten();
-    if let Some(by_name) = by_name {
-        log::warn!(target: LOG_TARGET,
-            "[export] tiling geometry column {:?}, the file's `primary_column`, not {:?}, \
-             which its name suggests; an overview converted before #675 may declare the \
-             wrong one when its input had several geometry columns: re-convert it if \
-             the tiles show the wrong geometry",
-            reader.schema().field(geom_idx).name(),
-            by_name
-        );
-    }
+    let geom_idx = reader.geometry_index();
     let schema = reader.schema();
     let clustering = reader
         .meta()
@@ -832,16 +778,28 @@ pub(super) fn build_fills_if_asked(
     }
     // #788: the builder's workspace, from the export-wide ledger, returned
     // once the map is built; the map itself is held per zoom from then on.
+    let price = Price::new(1, PriceBasis::Measured);
+    let want = coverage_fill::WORKSPACE_WANT_BYTES;
+    // A tile larger than the grant is not a failure while the host has room.
+    let limit = budget
+        .affordable(options.profile, MemoryPhase::Fill, price)
+        .min(want);
     let grant = budget.fit(
         options.profile,
         MemoryPhase::Fill,
-        Price::new(1, PriceBasis::Measured),
-        coverage_fill::WORKSPACE_WANT_BYTES,
+        price,
+        want,
         coverage_fill::WORKSPACE_FLOOR_BYTES,
     );
     let t_fill = crate::tile_trace::mark();
-    let built =
-        coverage_fill::build_fill_map(last, first.plan.zoom, grant.bytes(), timers, diagnostics);
+    let built = coverage_fill::build_fill_map(
+        last,
+        first.plan.zoom,
+        grant.bytes(),
+        limit as u64,
+        timers,
+        diagnostics,
+    );
     crate::tile_trace::span("fill", t_fill, || serde_json::json!({ "kind": "coverage" }));
     budget.release(grant);
     built.map(Some)
@@ -937,7 +895,7 @@ pub(super) fn injected_fault(
 /// A group of one single-wave level, or of one multi-wave level when
 /// `gate.waves` is off (the serial oracle), is [`export_level`]
 /// unchanged. Otherwise the calling thread collects every wave of every
-/// level in order, as the serial loop does: the single-read store's wave,
+/// level in order, as the serial loop does: the coarse levels' shared store's wave,
 /// a multi-wave level's one-level store (#740, filled as the level starts),
 /// or one [`collect_wave`] read. Each collected wave then encodes in its own
 /// Rayon task while the next one is collected, so a z3 tile no longer waits
@@ -957,7 +915,7 @@ pub(super) fn injected_fault(
 /// ([`GroupGate::overlap`]). Under `bounded` it fills once the group
 /// holds no members, as the serial loop does.
 ///
-/// The collect stays on the calling thread because the legacy read blocks on
+/// The collect stays on the calling thread because the per-wave read blocks on
 /// a channel (see [`scoped_pipe`]). In a Rayon task it would park a worker,
 /// and a worker waiting in a nested join could pick up another level's read
 /// and block under it.
@@ -1544,7 +1502,7 @@ pub(super) fn lock_commit<'g, 'a>(
 }
 
 /// Collect wave `w` of `level`, bucketed per partition: from `store` (the
-/// level's own one-level store when `own`, else the single-read store), or
+/// level's own one-level store when `own`, else the coarse levels' shared store), or
 /// one [`collect_wave`] read. An empty wave has no buckets.
 pub(super) fn collect_unit(
     store: Option<&mut MemberStore>,

@@ -33,8 +33,8 @@
 //! pieces first ([`within_budget`]; `export.rs`, `with_fill`). It never makes
 //! the valve merge or drop a real feature.
 //!
-//! Memory: seed and parent runs spill under the shared fill-workspace
-//! grant. Each active tile preserves its f64 geometry and credit order.
+//! Memory: seed and parent runs spill. The export's grant sets how much runs
+//! at once; one tile or seed window may use more, up to a limit. Each active tile preserves its f64 geometry and credit order.
 //! Snapped payloads spill per zoom; only bounded indices remain resident.
 //! A level group owns its zoom's run and drops it after writing. Each tile
 //! lookup reads its own frame by position, without sharing a seek cursor.
@@ -1135,6 +1135,8 @@ pub(super) fn assign_hosts<'a>(
 /// least it can run on.
 // Room for concurrent tile jobs and the snapping/lifting reserved during
 // ordered commit. MemoryBudget::fit may grant less; bounded uses the floor.
+// The grant sets the concurrency and the seed's window; what one tile or one
+// window needs beyond it fails only past the limit `build_fill_map` is given.
 pub(super) const WORKSPACE_WANT_BYTES: usize = 32 * WORKSPACE_FLOOR_BYTES;
 /// See [`WORKSPACE_WANT_BYTES`].
 pub(super) const WORKSPACE_FLOOR_BYTES: usize = 32 << 20;
@@ -1209,7 +1211,7 @@ struct ZoomBuilder {
 impl ZoomBuilder {
     fn new(opts: &super::ExportOptions) -> Result<Self, super::ExportError> {
         Ok(Self {
-            writer: std::io::BufWriter::new(super::super::pipeline::spill_temp_file(
+            writer: std::io::BufWriter::new(super::store::spill_temp_file(
                 opts.spill_dir.as_deref(),
             )?),
             index: Vec::new(),
@@ -1491,6 +1493,8 @@ fn require_fill_bytes(needed: usize, available: usize) -> Result<(), super::Expo
 struct SpillBuckets {
     tiles: std::collections::BTreeMap<u64, tempfile::TempPath>,
     spill_dir: Option<std::path::PathBuf>,
+    /// What the build may hold before it fails, for these runs and, on a
+    /// zoom's parents, for that zoom's commits and its tiles built alone.
     budget: usize,
 }
 
@@ -1539,8 +1543,7 @@ impl SpillBuckets {
         if new == 1 {
             self.tiles.insert(
                 key,
-                super::super::pipeline::spill_temp_file(self.spill_dir.as_deref())?
-                    .into_temp_path(),
+                super::store::spill_temp_file(self.spill_dir.as_deref())?.into_temp_path(),
             );
         }
         Ok(())
@@ -1868,8 +1871,8 @@ impl ZoomCommit {
         step: PyramidStep,
         queued: usize,
         others: usize,
-        workspace: usize,
     ) -> Result<(), super::ExportError> {
+        let limit = self.parents.budget;
         let tile_bytes = tile.capacity_bytes();
         // A tile built alone is snapped here and its polygons freed before
         // its lift is allocated.
@@ -1885,7 +1888,7 @@ impl ZoomCommit {
                     + shape_capacity_bytes(&tile.lifted)
                     + shape_capacity_bytes(&tile.fill)
                     + others,
-                workspace,
+                limit,
             )?;
         }
         drop(snapped_here);
@@ -2017,7 +2020,7 @@ fn slide_launch<'s, 'a: 's>(scope: &rayon::Scope<'s>, ctx: &'s SlideCtx<'a>, s: 
                 ));
             }
             s.done.insert(seq, (key, path, result));
-            let consumed = slide_commit(&mut s, ctx.step, share, ctx.workspace);
+            let consumed = slide_commit(&mut s, ctx.step, share);
             slide_launch(scope, ctx, &mut s);
             drop(s);
             // Unlinking frees each run's page cache: kernel work, kept
@@ -2029,12 +2032,7 @@ fn slide_launch<'s, 'a: 's>(scope: &rayon::Scope<'s>, ctx: &'s SlideCtx<'a>, s: 
 
 /// Commit every finished tile that is next in key order; returns their
 /// consumed runs. A tile that did not fit its share stays, and stops the slide.
-fn slide_commit(
-    s: &mut Slide<'_>,
-    step: PyramidStep,
-    share: usize,
-    workspace: usize,
-) -> Vec<tempfile::TempPath> {
+fn slide_commit(s: &mut Slide<'_>, step: PyramidStep, share: usize) -> Vec<tempfile::TempPath> {
     let mut consumed = Vec::new();
     while let Some(entry) = s.done.first_entry() {
         if *entry.key() != s.next_commit || s.error.is_some() {
@@ -2051,10 +2049,8 @@ fn slide_commit(
         s.in_flight -= 1;
         let others = s.in_flight * (share + 512);
         let queued = s.queue.len();
-        let committed = result.and_then(|mut tile| {
-            s.commit
-                .commit(key, &mut tile, step, queued, others, workspace)
-        });
+        let committed =
+            result.and_then(|mut tile| s.commit.commit(key, &mut tile, step, queued, others));
         consumed.push(path);
         if let Err(error) = committed {
             s.error = Some(error);
@@ -2074,7 +2070,7 @@ fn slide_commit(
 /// Tiles commit in key order, which fixes every run and the output.
 ///
 /// A tile that does not fit its share stops the window; once the window
-/// drains, that tile is built alone on the whole workspace, and the window
+/// drains, that tile is built alone within the build's limit, and the window
 /// resumes after it. Every tile seen to
 /// miss its share is remembered, so the window stops short of it rather
 /// than building it at a share again. Tiles the window cannot take (a
@@ -2108,11 +2104,11 @@ fn pyramid_slide(
             key,
             step,
             timers,
-            workspace.saturating_sub(reserved),
+            commit.parents.budget.saturating_sub(reserved),
             reserved,
             false,
         )?;
-        commit.commit(key, &mut tile, step, buckets.tiles.len(), 512, workspace)?;
+        commit.commit(key, &mut tile, step, buckets.tiles.len(), 512)?;
     }
     Ok(())
 }
@@ -2205,16 +2201,9 @@ fn seed_batch(
     let _seed = super::ExportTimers::scope(&timers.fill_seed);
     #[cfg(test)]
     cost_probe::update(|c| c.seed_windows += 1);
-    let schema = batch.schema();
     let geom_idx = super::batch_geometry_index(batch, geometry)?;
-    let geoms = super::decode_batch_geometries(
-        batch,
-        &schema,
-        geom_idx,
-        plane,
-        &super::ExportTimers::default(),
-        diagnostics,
-    )?;
+    let geoms =
+        super::decode_batch_geometries(batch, geom_idx, plane, &super::ExportTimers::default())?;
     *features += geoms.len();
     // A floor-sized window keeps the serial writes and frees: its few rows
     // and tiles do not repay three more parallel dispatches per window.
@@ -2447,10 +2436,14 @@ fn frame_bytes((shapes, credits): &SeedBucket) -> usize {
 /// Each of its polygons is clipped into the tiles one zoom below the finest
 /// (the export's own clip), projected to tile pixels and simplified there;
 /// each zoom's fills are then built and lifted into the next, coarsest last.
+///
+/// `workspace_bytes` sets how much runs at once. One tile or seed window that
+/// needs more still builds; it fails only past `limit_bytes`.
 pub(super) fn build_fill_map(
     level: &super::ExportLevelCtx<'_>,
     min_zoom: u8,
     workspace_bytes: u64,
+    limit_bytes: u64,
     timers: &super::ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<FillMap, super::ExportError> {
@@ -2465,11 +2458,10 @@ pub(super) fn build_fill_map(
         counts: Default::default(),
         built: 0,
     };
-    // #788: the workspace the export's budget granted; F's spilling
-    // builder holds its seed and pyramid within it.
     log::debug!(
-        "[profile] coverage fill workspace grant: {} MiB",
-        workspace_bytes >> 20
+        "[profile] coverage fill workspace grant: {} MiB, at most {} MiB for one tile",
+        workspace_bytes >> 20,
+        limit_bytes.max(workspace_bytes) >> 20
     );
     if finest_zoom == 0 || min_zoom >= finest_zoom {
         return Ok(map);
@@ -2480,7 +2472,8 @@ pub(super) fn build_fill_map(
     // Seed: per tile at `seed_zoom`, its polygons' shapes and collapsed area,
     // in the order the level stores them.
     let workspace = usize::try_from(workspace_bytes).unwrap_or(usize::MAX);
-    let mut buckets = SpillBuckets::new(opts, workspace);
+    let limit = usize::try_from(limit_bytes.max(workspace_bytes)).unwrap_or(usize::MAX);
+    let mut buckets = SpillBuckets::new(opts, limit);
     let mut features = 0usize;
     // Clip to the exact tile, with no buffer: a polygon in the buffer band
     // would land in both neighbours, and its collapsed area would be
@@ -2496,14 +2489,13 @@ pub(super) fn build_fill_map(
     super::scoped_pipe(
         super::WAVE_READ_IN_FLIGHT,
         |tx: &super::Sender<super::RecordBatch>| -> Result<(), super::ExportError> {
-            // Only the geometry is needed: project the read to it, over the
-            // level's whole render set (its prefix in partitioning mode).
+            // Only the geometry is needed: project the read to it.
             let root = reader.geometry_index();
             super::read_overview(
                 level.band,
                 level_idx,
-                &reader.row_groups(level_idx, None)?,
-                root.as_ref().map(std::slice::from_ref),
+                &reader.row_groups(level_idx, None),
+                Some(&[root]),
                 super::ReadPass::Build,
                 super::BAND_READ_AHEAD_BATCHES,
                 |batch, _| {
@@ -2565,7 +2557,7 @@ pub(super) fn build_fill_map(
         let mut commit = ZoomCommit {
             map_bytes: map.resident_bytes(),
             snapped: ZoomBuilder::new(opts)?,
-            parents: SpillBuckets::new(opts, workspace),
+            parents: SpillBuckets::new(opts, limit),
             tiles: 0,
             area: 0.0,
             vertices: 0,
@@ -2710,7 +2702,7 @@ pub(super) mod tests {
             },
             super::super::DEFAULT_PARTITION_TARGET,
             &super::super::Pass2Knobs {
-                force_legacy_pass2: false,
+                per_wave_reads: false,
                 backing_override: None,
                 concurrent_levels: true,
                 checkpoint_interval: super::super::CHECKPOINT_INTERVAL,
@@ -2810,8 +2802,7 @@ pub(super) mod tests {
             lift: false,
             scale: 1.0,
         };
-        let budget = WORKSPACE_FLOOR_BYTES;
-        assert!(slide_commit(&mut slide, step, 0, budget).is_empty());
+        assert!(slide_commit(&mut slide, step, 0).is_empty());
         slide.done.insert(0, (1, paths.remove(0), Ok(tile())));
         slide.done.insert(
             2,
@@ -2822,12 +2813,12 @@ pub(super) mod tests {
             ),
         );
         slide.done.insert(3, (4, paths.remove(0), Ok(tile())));
-        assert_eq!(slide_commit(&mut slide, step, 0, budget).len(), 2);
+        assert_eq!(slide_commit(&mut slide, step, 0).len(), 2);
         assert!(slide.stopped && slide.error.is_none());
         assert_eq!((slide.next_commit, slide.in_flight), (2, 2));
         assert_eq!(slide.done.keys().copied().collect::<Vec<_>>(), [2, 3]);
         assert!(
-            slide_commit(&mut slide, step, 0, budget).is_empty(),
+            slide_commit(&mut slide, step, 0).is_empty(),
             "a stopped slide stays put"
         );
         assert_eq!(commit.tiles, 2);
@@ -2929,6 +2920,96 @@ pub(super) mod tests {
         assert!(runs.tiles.is_empty());
         assert_eq!(commit.tiles, 5);
         assert_eq!(counts.pyramid_share_misses, 3, "{counts:?}");
+    }
+
+    /// A tile larger than the window's grant is built on what the host can
+    /// still afford; it fails only beyond that. NZ parcels at z11 needed
+    /// 26.9 MB where the `bounded` grant left 26.5 MB.
+    #[test]
+    fn a_tile_over_the_grant_is_built_within_the_limit() {
+        // 38 MB of points: more than the 32 MiB floor.
+        let points = 600_000;
+        let mut runs = slide_runs(1, points, 1);
+        let mut commit = empty_commit(16 * WORKSPACE_FLOOR_BYTES);
+        slide_into(&mut runs, &mut commit, WORKSPACE_FLOOR_BYTES, 2);
+        assert_eq!(commit.tiles, 2);
+
+        let mut runs = slide_runs(1, points, 1);
+        let mut commit = empty_commit(WORKSPACE_FLOOR_BYTES);
+        let step = PyramidStep {
+            zoom: 4,
+            seed: false,
+            lift: true,
+            scale: 1.0,
+        };
+        let timers = super::super::ExportTimers::default();
+        let error = pyramid_slide(&mut runs, &mut commit, step, &timers, WORKSPACE_FLOOR_BYTES)
+            .unwrap_err();
+        assert!(
+            matches!(error, super::super::ExportError::BudgetExceeded { .. }),
+            "{error}"
+        );
+    }
+
+    /// The export passes the host's room on as that limit, so a dense tile
+    /// does not fail a `bounded` run that has gigabytes free.
+    #[test]
+    fn bounded_fills_a_tile_denser_than_its_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let overview = dir.path().join("dense.parquet");
+        // One z3 tile holding 45,000 triangles that touch: about 33 MB for
+        // its one union, beside the 32 MiB floor.
+        let side = 0.1;
+        let triangles: Vec<geo::Geometry> = (0..45_000)
+            .map(|i| {
+                let (x, y) = (
+                    1.0 + f64::from(i % 300) * side,
+                    1.0 + f64::from(i / 300) * side,
+                );
+                geo::Triangle::new(
+                    geo::coord! { x: x, y: y },
+                    geo::coord! { x: x + side, y: y },
+                    geo::coord! { x: x, y: y + side },
+                )
+                .to_polygon()
+                .into()
+            })
+            .collect();
+        let ids = (0..45_000).collect();
+        super::super::tests::write_fixture(
+            &overview,
+            &[(vec![0], vec![triangles[0].clone()]), (ids, triangles)],
+        );
+        let export = |available: u64| {
+            super::super::export_pmtiles_run(
+                overview.clone(),
+                dir.path().join("out.pmtiles"),
+                &super::super::ExportOptions {
+                    coverage_fill: true,
+                    profile: crate::overview::level::MemoryProfile::Bounded,
+                    tile_size_limit: None,
+                    compressed_tile_size_limit: None,
+                    ..Default::default()
+                },
+                super::super::DEFAULT_PARTITION_TARGET,
+                &super::super::Pass2Knobs {
+                    per_wave_reads: false,
+                    backing_override: None,
+                    concurrent_levels: true,
+                    checkpoint_interval: super::super::CHECKPOINT_INTERVAL,
+                    fail_level: None,
+                    panic_write_level: None,
+                    hold_for_fill: false,
+                    stall_first_wave: false,
+                    memory_limit: None,
+                    budget_available: Some(available),
+                },
+            )
+            .map(|_| ())
+        };
+        export(4 << 30).expect("the host has room for the tile");
+        let error = export(16 << 20).unwrap_err();
+        assert!(error.to_string().contains("coverage fill needs"), "{error}");
     }
 
     /// #817 review: a window whose retained bytes grow past its slack runs
@@ -3500,17 +3581,18 @@ pub(super) mod tests {
 
     /// One geometry-column batch of `geoms`, as the level read hands it.
     fn geometry_batch(geoms: &[geo::Geometry<f64>]) -> super::super::RecordBatch {
-        use geoarrow::array::GeometryBuilder;
-        use geoarrow::datatypes::GeometryType;
-        use geoarrow_array::GeoArrowArray;
-        let mut builder =
-            GeometryBuilder::new(GeometryType::new(Default::default())).with_prefer_multi(false);
-        builder.extend_from_iter(geoms.iter().map(Some));
-        let array = builder.finish();
-        let field = array.data_type().to_field("geometry", true);
+        let packed = geoms.iter().map(|g| {
+            let mut bytes = Vec::new();
+            super::super::plane::lonlat::plane()
+                .grid
+                .pack(&mut bytes, &super::super::plane::lonlat::placed(g));
+            Some(bytes)
+        });
+        let array: arrow_array::BinaryArray = packed.collect();
+        let field = arrow_schema::Field::new("geometry", arrow_schema::DataType::Binary, true);
         super::super::RecordBatch::try_new(
             std::sync::Arc::new(arrow_schema::Schema::new(vec![field])),
-            vec![array.to_array_ref()],
+            vec![std::sync::Arc::new(array)],
         )
         .unwrap()
     }
@@ -3859,6 +3941,7 @@ pub(super) mod tests {
             + ZOOM_WRITER_FIXED_BYTES
             + 4 * std::mem::size_of::<FillEntry>();
         assert!(workspace < prepare_bound(&fill, true));
+        commit.parents.budget = workspace;
         // As the zoom loop builds a lone tile.
         let reserved = commit.fixed(0) + 512;
         let mut tile = pyramid_tile(
@@ -3871,9 +3954,7 @@ pub(super) mod tests {
             false,
         )
         .unwrap();
-        commit
-            .commit(key, &mut tile, step, 0, 512, workspace)
-            .unwrap();
+        commit.commit(key, &mut tile, step, 0, 512).unwrap();
         assert_eq!(commit.tiles, 1);
     }
 

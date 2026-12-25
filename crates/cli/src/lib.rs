@@ -1091,13 +1091,11 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
 ///
 /// [`TilesOptions`]: tylertoo_core::internal::overview::tiles::TilesOptions
 /// Whether a convert with `options` stands in for dropped polygons with
-/// placeholder squares (#745), for the empty-zoom hint: duplicating mode,
-/// with the square disposition globally (the default, unless an entry-zoom
+/// placeholder squares (#745), for the empty-zoom hint: the square disposition globally (the default, unless an entry-zoom
 /// ladder turns it into points) or in a `--representation` square band.
 fn makes_placeholder_squares(
     options: &tylertoo_core::internal::overview::convert::ConvertOptions,
 ) -> bool {
-    use tylertoo_core::internal::overview::level::Mode;
     use tylertoo_core::internal::overview::simplify::{CollapseMode, Representation};
 
     let global = match options.simplify.collapse {
@@ -1109,7 +1107,7 @@ fn makes_placeholder_squares(
         .representation
         .iter()
         .any(|b| b.repr == Representation::Square);
-    matches!(options.mode, Mode::Duplicating) && (global || banded)
+    global || banded
 }
 
 fn run_tiles(args: TilesArgs) -> Result<()> {
@@ -1400,10 +1398,9 @@ fn run_overview(args: OverviewArgs) -> Result<()> {
     // Human-readable summary.
     say!();
     say!(
-        "✓ Overview {} → {}  ({:?} mode)",
+        "✓ Overview {} → {}",
         spec.label(),
-        output.file_name().unwrap_or_default().to_string_lossy(),
-        report.mode
+        output.file_name().unwrap_or_default().to_string_lossy()
     );
     say!(
         "  {} input features → {} rows across {} levels in {:.2}s",
@@ -1542,12 +1539,7 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
     let report =
         export_pmtiles(&args.input, &args.output, &opts).map_err(|e| step_failed("export", e))?;
 
-    say!(
-        "  mode={} zooms z{}..z{}",
-        report.mode,
-        report.min_zoom,
-        report.max_zoom
-    );
+    say!("  zooms z{}..z{}", report.min_zoom, report.max_zoom);
     if let Some(vd) = &report.variable_depth {
         say!(
             "  variable depth: canonical z{}, deepest stored z{}, {} of {} probed tile(s) stopped",
@@ -2641,17 +2633,15 @@ mod tests {
             anyhow::Error::new(config_error()),
             step_failed(
                 "overview conversion",
-                ConvertError::VerbatimPartitioningUnsupported,
+                ConvertError::AccumulateWithoutCluster,
             ),
             step_failed("export", ExportError::Config(config_error())),
-            anyhow::Error::new(TilesError::Convert(
-                ConvertError::VerbatimPartitioningUnsupported,
-            )),
+            anyhow::Error::new(TilesError::Convert(ConvertError::AccumulateWithoutCluster)),
             anyhow::Error::new(TilesError::Export(ExportError::Config(config_error()))),
             step_failed(
                 "pyramid build",
                 PyramidError::InvalidConfig(tylertoo_core::InvalidConfigError::BandConvertOptions(
-                    Box::new(ConvertError::VerbatimPartitioningUnsupported),
+                    Box::new(ConvertError::AccumulateWithoutCluster),
                 )),
             ),
         ] {
@@ -2664,7 +2654,7 @@ mod tests {
         // message names the band.
         let band = step_failed(
             "pyramid build",
-            PyramidError::band_convert("a", ConvertError::VerbatimPartitioningUnsupported),
+            PyramidError::band_convert("a", ConvertError::AccumulateWithoutCluster),
         );
         assert_eq!(exit_status(error_kind(&band)), 2, "{band:#}");
         assert!(!band.to_string().contains("pyramid build failed"), "{band}");
@@ -3368,7 +3358,6 @@ mod tests {
         use tylertoo_core::internal::overview::convert::{
             ConvertError, LevelPlan, RepresentationBand,
         };
-        use tylertoo_core::internal::overview::level::Mode;
         use tylertoo_core::internal::overview::simplify::{CollapseMode, Representation};
 
         let a = parse_tiles(&["--representation", "0-7:point,8-13:geom"]);
@@ -3385,13 +3374,11 @@ mod tests {
         let err = both
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 4,
                 },
                 None,
-                false,
             )
             .unwrap_err();
         assert!(
@@ -3406,13 +3393,11 @@ mod tests {
         let opts = b
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert_eq!(opts.simplify.collapse, CollapseMode::Square);
@@ -3420,13 +3405,11 @@ mod tests {
         let opts = a
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert_eq!(
@@ -3445,13 +3428,11 @@ mod tests {
         assert!(bad
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 14,
                 },
                 None,
-                false,
             )
             .is_err());
     }
@@ -3594,13 +3575,11 @@ mod tests {
         let opts = tiles
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert!(opts.is_verbatim(), "the flag must reach ConvertOptions");
@@ -3611,38 +3590,34 @@ mod tests {
         let opts = plain
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap();
         assert!(!opts.is_verbatim());
     }
 
     /// Build convert options for `tiles` with the given flags, on a plain
-    /// duplicating z0-6 plan.
+    /// z0-6 plan.
     fn verbatim_opts(flags: &[&str]) -> tylertoo_core::internal::overview::convert::ConvertOptions {
         parse_tiles(flags)
             .tuning
             .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
                 tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 6,
                 },
                 None,
-                false,
             )
             .unwrap()
     }
 
     /// #745: the empty-zoom hint blames "less than one placeholder" only when
     /// squares are actually made: not under a ladder's points, `--collapse`
-    /// or `--no-collapse`, and not in partitioning mode.
+    /// or `--no-collapse`.
     #[test]
     fn placeholder_squares_follow_the_resolved_disposition() {
         assert!(makes_placeholder_squares(&verbatim_opts(&[])));
@@ -3677,9 +3652,6 @@ mod tests {
             "--representation",
             "0-3:point,4-6:geom"
         ])));
-        let partitioning = verbatim_opts(&[])
-            .with_mode(tylertoo_core::internal::overview::level::Mode::Partitioning);
-        assert!(!makes_placeholder_squares(&partitioning));
     }
 
     /// #364: a ladder implies collapse-to-point, and that is applied in CORE so
@@ -3729,63 +3701,11 @@ mod tests {
             !laddered.is_verbatim(),
             "a ladder holds features out of coarse levels, so this is not verbatim"
         );
-        // The generalization knobs ARE still all off — that half is unchanged,
-        // which is what keeps the partitioning guard firing.
+        // The generalization knobs ARE still all off.
         assert!(laddered.simplify.factor == Some(0.0) && !laddered.density.enabled);
 
         // Without a ladder, --verbatim is still verbatim.
         assert!(verbatim_opts(&["--verbatim"]).is_verbatim());
-    }
-
-    /// Verbatim in partitioning mode produces an empty pyramid, so it is
-    /// rejected rather than silently emitted.
-    ///
-    /// Partitioning writes each feature at exactly its `min_level`; with
-    /// thinning off every feature wins level 0, so the whole dataset lands in
-    /// the coarsest level and every finer level is omitted as empty — with a
-    /// warning that blames the visibility gates, which is doubly misleading.
-    #[test]
-    fn verbatim_is_rejected_in_partitioning_mode() {
-        let err = parse_tiles(&["--verbatim"])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Partitioning,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .expect_err("verbatim + partitioning must be rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("verbatim requires duplicating mode"), "{msg}");
-
-        // Duplicating is fine, and partitioning without --verbatim is fine.
-        assert!(parse_tiles(&["--verbatim"])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Duplicating,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .is_ok());
-        assert!(parse_tiles(&[])
-            .tuning
-            .build_convert_options(
-                tylertoo_core::internal::overview::level::Mode::Partitioning,
-                tylertoo_core::internal::overview::convert::LevelPlan::ZoomRange {
-                    min_zoom: 0,
-                    max_zoom: 6,
-                },
-                None,
-                false,
-            )
-            .is_ok());
     }
 
     /// `--verbatim` is a set of DEFAULTS, not an override.
@@ -3845,7 +3765,7 @@ mod tests {
     #[test]
     fn tiles_build_convert_options_threads_tuning() {
         use tylertoo_core::internal::overview::convert::LevelPlan;
-        use tylertoo_core::internal::overview::level::{MemoryProfile, Mode};
+        use tylertoo_core::internal::overview::level::MemoryProfile;
 
         let a = parse_tiles(&[
             "--polygon-visibility",
@@ -3859,13 +3779,11 @@ mod tests {
         let opts = a
             .tuning
             .build_convert_options(
-                Mode::Duplicating,
                 LevelPlan::ZoomRange {
                     min_zoom: 0,
                     max_zoom: 9,
                 },
                 None,
-                false,
             )
             .expect("valid tuning should build options");
 
@@ -3881,7 +3799,6 @@ mod tests {
     #[test]
     fn build_convert_options_leaves_the_shared_rules_to_core() {
         use tylertoo_core::internal::overview::convert::{ConvertError, LevelPlan};
-        use tylertoo_core::internal::overview::level::Mode;
 
         let levels = || LevelPlan::ZoomRange {
             min_zoom: 0,
@@ -3889,48 +3806,33 @@ mod tests {
         };
         // #779: the builder translates; core's `validate` refuses. These
         // were `bail!`s here, copied in Python, "also enforced in core".
-        let refused = |flags: &[&str], mode: Mode| -> ConvertError {
+        let refused = |flags: &[&str]| -> ConvertError {
             parse_tiles(flags)
                 .tuning
-                .build_convert_options(mode, levels(), None, false)
+                .build_convert_options(levels(), None)
                 .expect("the builder only translates")
                 .validate()
                 .expect_err("core refuses")
         };
         assert!(matches!(
-            refused(
-                &["--class-rank", "k:a=1", "--sort-key", "height"],
-                Mode::Duplicating
-            ),
+            refused(&["--class-rank", "k:a=1", "--sort-key", "height"]),
             ConvertError::RankingConflict
         ));
         assert!(matches!(
-            refused(&["--accumulate-attribute", "pop:sum"], Mode::Duplicating),
+            refused(&["--accumulate-attribute", "pop:sum"]),
             ConvertError::AccumulateWithoutCluster
-        ));
-        assert!(matches!(
-            refused(&["--cluster"], Mode::Partitioning),
-            ConvertError::ClusterPartitioningUnsupported
         ));
         parse_tiles(&["--cluster"])
             .tuning
-            .build_convert_options(Mode::Duplicating, levels(), None, false)
+            .build_convert_options(levels(), None)
             .unwrap()
             .validate()
             .unwrap();
         // Rules that hold for the flags themselves fire while building.
-        let err = parse_tiles(&["--coalesce-lines"])
-            .tuning
-            .build_convert_options(Mode::Partitioning, levels(), None, false)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("--coalesce-lines requires"),
-            "{err}"
-        );
         // A NaN class rank (b8fa58a): refused by core's parser.
         let err = parse_tiles(&["--class-rank", "k:a=nan"])
             .tuning
-            .build_convert_options(Mode::Duplicating, levels(), None, false)
+            .build_convert_options(levels(), None)
             .unwrap_err();
         assert!(err.to_string().contains("finite"), "{err}");
     }
@@ -4163,10 +4065,8 @@ mod tests {
 
         // Flags on `overview`/`export-pmtiles` intentionally NOT mirrored on
         // `tiles`, each for a structural reason:
-        //   mode / cogp-compat -> `tiles` is always duplicating (partitioning
-        //                         can't be exported to per-tile MVT), so the
-        //                         mode knob and its partitioning-only footer
-        //                         key are meaningless here.
+        //   mode / cogp-compat -> removed (#840); `overview` keeps them to say
+        //                         so.
         //   tile-size-limit    -> reachable on `tiles` as --max-tile-size (the
         //                         two are hidden aliases of each other), so the
         //                         cap IS present, just under the other spelling.

@@ -155,7 +155,7 @@ pub struct SimplifyOptions {
             help_heading = "Generalization"
         )
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Simplification tolerance in multiples of each level's GSD. Lower values keep more vertices. Unset, lines get {DEFAULT_SIMPLIFY_FACTOR} and polygons {DEFAULT_POLYGON_SIMPLIFY_FACTOR}"), long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "SIMPLIFY_FACTOR"))]
     pub factor: Option<f64>,
     /// Disposition of polygons that collapse below the visibility gate
@@ -184,7 +184,7 @@ pub struct SimplifyOptions {
     /// dataset's junction vertices and every level cuts each polygon ring at
     /// them, simplifying each stretch between two in one canonical
     /// direction, so a border two polygons share comes out the same in both.
-    /// Only in duplicating mode with a factor above 0. tippecanoe's `-pn`
+    /// Only with a factor above 0. tippecanoe's `-pn`
     /// (`--no-simplification-of-shared-nodes`), also opt-in there.
     #[serde(rename = "no_simplification_of_shared_nodes")]
     #[cfg_attr(
@@ -358,7 +358,7 @@ pub fn simplify_for_level(
 /// allocation sharing ([`polygon_unchanged`], [`simplify_linestring_checked`]).
 ///
 /// Callers that fold a geometry through several levels (the cascade fold,
-/// [`super::stream::process_batch_cascade`]) use `unchanged == true` to skip
+/// [`CascadeFold`]) use `unchanged == true` to skip
 /// retaining a fresh allocation and instead share (`Arc::clone`) the input
 /// they fed in — for FTW-like small polygons at minimum vertex count,
 /// adjacent ladder levels often produce identical output, so this turns an
@@ -860,10 +860,8 @@ pub(super) fn simplify_step_checked(
 /// An empty chain is the identity (bit-identical clone), matching
 /// [`simplify_for_level`]'s canonical path at zero tolerance.
 ///
-/// The step rules live in `CascadeFold`, which the pipelined engine's
-/// incremental fold (`overview::stream::process_batch_cascade`) drives too;
-/// equivalence is enforced by
-/// `overview::convert::tests::pipelined_matches_serial`.
+/// The step rules live in `CascadeFold`, which pass 2 drives a
+/// step at a time.
 pub fn simplify_cascade(
     geom: &Geometry<f64>,
     steps_fine_to_coarse: &[CascadeStep],
@@ -950,11 +948,6 @@ impl<'p> CascadeFold<'p> {
             alive: true,
             part_sources: Vec::new(),
         }
-    }
-
-    /// Whether the working geometry survived the last step.
-    pub(crate) fn is_alive(&self) -> bool {
-        self.alive
     }
 
     /// Apply one fine→coarse step. `canonical` is both the starting geometry
@@ -1767,8 +1760,7 @@ fn simplify_polygon_impl(
 /// RDP-removed-nothing candidate ([`polygon_unchanged`]) and the
 /// full-resolution fallback (both literally the same rings as `poly`);
 /// `false` for every collapse, repair, or vertex-removing candidate. Feeds
-/// the cascade fold's Arc-sharing decision in
-/// [`super::stream::process_batch_cascade`].
+/// the cascade fold's Arc-sharing decision ([`CascadeFold`]).
 ///
 /// `side` is the placeholder side a collapse under
 /// [`CollapseMode::Square`] emits ([`placeholder_side`]); the RDP epsilon and
@@ -3546,8 +3538,7 @@ mod tests {
     // ---- `simplify_step_checked` (#499 compute-side: cascade Arc-sharing) --
     //
     // `unchanged == true` means the returned geometry is value-identical to
-    // the input — the sharing decision the cascade fold makes in
-    // `process_batch_cascade`.
+    // the input — the cascade fold's sharing decision.
 
     #[test]
     fn simplify_step_checked_reports_no_removal_for_minimal_geometry() {

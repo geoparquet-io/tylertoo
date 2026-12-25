@@ -348,11 +348,13 @@ fn check_keywords(
 /// `max_zoom="auto"` (#444) parses into the options' auto flag; the
 /// conversion estimates it over its own source (#788).
 fn overview_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<ConvertOptions> {
+    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("overview", &values)?;
     config_keywords::convert(values, ConvertOptions::default()).map_err(convert_error_to_py)
 }
 
 fn tiles_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<TilesOptions> {
+    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("convert", &values)?;
     config_keywords::tiles(values).map_err(tiles_error_to_py)
 }
@@ -1347,7 +1349,7 @@ mod error_classes {
         Python::attach(|py| {
             let err = pyramid_error_to_py(PyramidError::band_convert(
                 "a",
-                ConvertError::VerbatimPartitioningUnsupported,
+                ConvertError::AccumulateWithoutCluster,
             ));
             assert!(err.get_type(py).is(py.get_type::<ConfigError>()), "{err}");
         });

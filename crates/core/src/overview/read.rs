@@ -1,9 +1,9 @@
-//! Ordered input reading (#494; moved out of `pipeline.rs` by #538): one
+//! Ordered input reading (#494): one
 //! sequential reader, or several reader workers over disjoint row-group
 //! segments merged back into the identical batch sequence.
 //!
 //! Both passes read through here: pass 1's scan ([`super::stream`]) and the
-//! single-read pass-2 engine ([`super::pipeline`]). The module depends only on
+//! single read of pass 2 ([`super::pass2`]). The module depends only on
 //! the input set, the memory budget and [`ConvertError`], so neither caller
 //! has to import the other to read.
 
@@ -1314,7 +1314,7 @@ mod read_tests {
         let priced = footer.with_generated_int64_columns(101);
         assert_eq!(priced.row_bytes, 100 + 101 * 8 + 13);
         let budget = super::super::memory::MemoryBudget::with_available(None);
-        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, 13, None);
+        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, None);
         assert_eq!(window.bytes, 8192 * 2 * 921);
     }
     use tylertoo_io::test_support::ArrowWriter;
