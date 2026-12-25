@@ -2203,7 +2203,7 @@ impl Default for DensityBudgetConfig {
 
 /// Apply the Q2 per-level density budget on top of a cell-winner [`Assignment`].
 ///
-/// `features`, `level_gsds`, `config` (for the [`SortDirection`]) and `crs` must
+/// `features`, `level_gsds` and `config` (for the [`SortDirection`]) must
 /// be the exact inputs passed to [`assign_levels`] that produced `assignment`;
 /// the returned assignment is parallel to `features` in the same way. When the
 /// budget is disabled (or degenerate) the input assignment is returned unchanged.
@@ -2460,7 +2460,7 @@ pub(super) fn select_budget_survivors(
     gsd_m: f64,
     gamma: f64,
 ) -> Vec<usize> {
-    // In Web Mercator meters for either CRS; see `super_cell`.
+    // In Web Mercator meters; see `super_cell`.
     let super_m = gsd_m * SUPERCELL_GSD_FACTOR;
 
     // Degenerate super-cell size (non-positive or NaN): fall back to a global
