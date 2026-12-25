@@ -685,21 +685,57 @@ fn rows_out_of_order_are_an_error() {
     assert!(e.contains("does not ascend"), "{e}");
 }
 
+/// The rows of `batch` first shown at `level`.
+fn entering(batch: &RecordBatch, level: i32) -> RecordBatch {
+    let levels = batch.column_by_name("level").unwrap();
+    let levels = levels.as_primitive::<Int32Type>().values();
+    let rows: Vec<u32> = (0..levels.len() as u32)
+        .filter(|&r| levels[r as usize] == level)
+        .collect();
+    arrow_select::take::take_record_batch(batch, &arrow_array::UInt32Array::from(rows)).unwrap()
+}
+
+/// Two groups whose rows interleave, below a footer that says one ends too
+/// soon or begins too late.
+#[test]
+fn rows_outside_the_range_the_footer_states_are_an_error() {
+    let (batch, meta) = whole_file();
+    let (coarse, fine) = (entering(&batch, 2), entering(&batch, 5));
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&coarse, &fine], &meta, "");
+    let rows = fine.column_by_name("input_row").unwrap();
+    let rows = rows.as_primitive::<UInt64Type>().values();
+    let (first, last) = (rows[0], rows[rows.len() - 1]);
+    let whole = std::fs::read(path.path()).unwrap();
+    for (bound, stated) in [(last, last - 1), (first, first + 1)] {
+        let mut bytes = whole.clone();
+        let end = bytes.len() - 8;
+        let length = u32::from_le_bytes(bytes[end..][..4].try_into().unwrap());
+        let mut lies = 0;
+        for at in end - length as usize..end {
+            if bytes[at..][..8] == bound.to_le_bytes() {
+                bytes[at..][..8].copy_from_slice(&stated.to_le_bytes());
+                lies += 1;
+            }
+        }
+        assert!(lies > 0, "the footer states {bound}");
+        std::fs::write(path.path(), bytes).unwrap();
+        let reader = LevelsReader::open(path.path()).unwrap();
+        let e = read(&reader, 2, &[0, 1], &[], 1).err();
+        assert!(
+            e.as_ref()
+                .is_some_and(|e| e.to_string().contains("does not ascend")),
+            "{bound} stated as {stated}: {e:?}"
+        );
+    }
+}
+
 /// Two files put together repeat an input row in groups of different levels:
 /// an error to the reader, which has no order for them, and to the check.
 #[test]
 fn an_input_row_in_two_groups_is_an_error() {
     let (batch, meta) = whole_file();
-    let of = |level: i32| {
-        let levels = batch.column_by_name("level").unwrap();
-        let levels = levels.as_primitive::<Int32Type>().values();
-        let rows: Vec<u32> = (0..levels.len() as u32)
-            .filter(|&r| levels[r as usize] == level)
-            .collect();
-        arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(rows))
-            .unwrap()
-    };
-    let (coarse, fine) = (of(2), of(5));
+    let (coarse, fine) = (entering(&batch, 2), entering(&batch, 5));
     let mut rows = fine
         .column_by_name("input_row")
         .unwrap()
