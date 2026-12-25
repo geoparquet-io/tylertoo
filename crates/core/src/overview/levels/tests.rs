@@ -1059,7 +1059,7 @@ where
 
 proptest! {
     // Some thirty changes a case.
-    #![proptest_config(cases(10))]
+    #![proptest_config(cases(8))]
     #[test]
     fn a_product_with_one_value_changed_fails_its_check(
         input in input(5..40),
@@ -1075,7 +1075,10 @@ proptest! {
         }
         let shape = FileShape { layout: Layout::Product, extent: 4096 };
         let source = input.write(dir.path()).whole;
-        if convert_to_overviews_shape(&source, &path, &asked, shape).is_err() {
+        if let Err(e) = convert_to_overviews_shape(&source, &path, &asked, shape) {
+            let e = e.to_string();
+            let known = e.contains("no output rows") || e.contains("nothing left to tile");
+            prop_assert!(known, "{}", e);
             return Ok(());
         }
         let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();

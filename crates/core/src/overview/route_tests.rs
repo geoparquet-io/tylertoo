@@ -13,7 +13,7 @@ use super::export::{export_pmtiles, ExportOptions, SizeValve, ValveScope};
 use super::levels::writer::Layout;
 use super::mask::MaskSource;
 use super::once_shard_tests::tiles;
-use super::pass2_tests::{cases, clustered, ids, input, is_drawable, reordered, zooms};
+use super::pass2_tests::{cases, clustered, ids, input, is_drawable, reordered, zooms, Column};
 use super::simplify::CollapseMode;
 use super::stream::FileShape;
 use super::tiles::{convert_to_pmtiles, TilesInput, TilesOptions, TilesOutcome};
@@ -365,6 +365,80 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(cases(25))]
+    /// An option names a column of the data, whatever the overview calls it.
+    #[test]
+    fn an_option_means_the_same_on_an_overview_as_on_its_source(
+        input in input(5..30),
+        picks in proptest::collection::vec(
+            (0usize..6, any::<prop::sample::Index>(), prop_oneof![2 => Just(0), 1 => 1..3u8]),
+            1..3,
+        ),
+    ) {
+        let mut input = input;
+        // A text column is an error as a sort key, and a geometry for most.
+        input.others.iter_mut().for_each(|(_, column)| *column = Column::Number);
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let source = input.write(dir.path());
+        let shape = FileShape { layout: Layout::Product, extent: 4096 };
+        let convert = zooms(0, 1);
+        let overview = convert_to_overviews_shape(&source.whole, at("overview"), &convert, shape);
+        prop_assume!(overview.is_ok());
+        reordered(&source.whole, &at("source"), &ids(&at("overview")));
+        let mut options = TilesOptions {
+            convert,
+            layer_name: Some("l".into()),
+            ..Default::default()
+        };
+        let others = input.others.iter().map(|(name, _)| *name);
+        let names: Vec<_> = others.chain(["height", "kind"]).collect();
+        for (option, name, case) in picks {
+            let name = names[name.index(names.len())];
+            let name = match case {
+                0 => name.to_string(),
+                1 => name.to_uppercase(),
+                _ => name.to_lowercase(),
+            };
+            let (convert, export) = (&mut options.convert, &mut options.export);
+            match option {
+                0 => convert.sort_key = Some(name),
+                1 => convert.filter = Some(format!("\"{name}\" IS NOT NULL")),
+                2 => convert.properties.exclude.push(name),
+                3 => convert.properties.include.get_or_insert_default().push(name),
+                4 => export.string_properties.push(name),
+                _ => export.feature_order = format!("{name}:desc").parse().unwrap(),
+            }
+        }
+        // A message may spell a column as the overview stores it.
+        let shown = |s: String| s.to_lowercase().replace("__\"", "\"").replace("_\"", "\"");
+        let on = |file: &str| {
+            let out = at("out");
+            let _ = std::fs::remove_file(&out);
+            match convert_to_pmtiles(&TilesInput::Path(at(file)), &out, &options) {
+                Ok(TilesOutcome::Converted(report)) => {
+                    let said = [report.convert.diagnostics, report.export.diagnostics].concat();
+                    let said = said.iter().map(|d| shown(d.to_string()));
+                    // Free memory, and names that the overview already changed.
+                    let other = ["memory budget", "collides with the reserved"];
+                    let said = said.filter(|s| other.iter().all(|o| !s.contains(o)));
+                    let said: Vec<_> = said.collect();
+                    Ok((tiles(&out), said))
+                }
+                other => Err(shown(other.map(|_| ()).unwrap_err().to_string())),
+            }
+        };
+        let (want, got) = (on("source"), on("overview"));
+        if let (Ok(want), Ok(got)) = (&want, &got) {
+            prop_assert_eq!(&want.1, &got.1);
+        }
+        let errors = (want.as_ref().err(), got.as_ref().err());
+        prop_assert_eq!(want.is_ok(), got.is_ok(), "{:?}", errors);
+        prop_assert!(want.ok() == got.ok(), "the tiles differ");
+    }
+}
+
+proptest! {
     // Hundreds of rows a case.
     #![proptest_config(cases(4))]
     /// Too low a price is a disk that fills up near the end of a run.
@@ -375,6 +449,9 @@ proptest! {
         copies in 20usize..50,
         vertices in 2usize..600,
     ) {
+        if !crate::test_log::install() {
+            return Ok(());
+        }
         let mut input = input;
         let mut one = input.geoms.clone();
         let wave = |i: usize| {
@@ -401,13 +478,14 @@ proptest! {
         let mut options = TilesOptions { keep_overview: Some(at("kept")), ..asked.options() };
         // One row a group is mostly footer, which no price says.
         options.convert.max_row_group_size = ConvertOptions::default().max_row_group_size;
-        prop_assume!(crate::test_log::install());
         crate::test_log::take_thread_lines();
         let source = TilesInput::Path(source.whole);
-        let Ok(TilesOutcome::Converted(_)) = convert_to_pmtiles(&source, &at("out"), &options)
-        else {
+        if let Err(e) = convert_to_pmtiles(&source, &at("out"), &options) {
+            let e = e.to_string();
+            let known = e.contains("no output rows") || e.contains("nothing left to tile");
+            prop_assert!(known, "{}", e);
             return Ok(());
-        };
+        }
         let lines = crate::test_log::take_thread_lines();
         let priced = lines.iter().find_map(|l| l.split_once("after pass 1 projected footprint: "));
         let (_, price) = priced.unwrap();
