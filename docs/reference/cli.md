@@ -506,7 +506,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group. Each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit. Default: `10000`. |
+| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group. In a kept overview, each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit. Default: `10000`. |
 | <a id="option-row-group-size-policy"></a>`--row-group-size-policy <ROW_GROUP_SIZE_POLICY>` | `row_group_size_policy` | How the row-group cap varies with the level that a row group's features first appear at: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. It has no effect on the temporary overview of `tiles`. Default: `constant`. Possible values: `constant`, `zoom-scaled`. |
 | <a id="option-full-column-stats"></a>`--full-column-stats` | `full_column_stats` | Keep Parquet min/max stats on every column, even large string and geometry columns. Use it when remote clients filter on property columns. |
 

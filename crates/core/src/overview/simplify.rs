@@ -324,7 +324,7 @@ pub(crate) fn placeholder_side(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// Simplify one feature's geometry for a level of the given GSD.
 ///
 /// See the module documentation for the full tolerance / gate / identity
-/// model. Summary of per-kind rules (spec §2.1, §7.5):
+/// model. Summary of per-kind rules (spec §7.5):
 ///
 /// - **Point / MultiPoint**: passed through untouched.
 /// - **LineString**: simplified; dropped if degenerate (`< 2` distinct
@@ -399,7 +399,7 @@ pub(super) fn simplify_for_level_checked(
     }
 
     match geom {
-        // Points carry no reducible vertices and are never gated (spec §2.1).
+        // Points carry no reducible vertices and are never gated.
         Geometry::Point(_) | Geometry::MultiPoint(_) => (Simplified::Keep(geom.clone()), true),
 
         Geometry::LineString(ls) => match simplify_linestring_checked(ls, tol) {

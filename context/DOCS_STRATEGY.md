@@ -1120,7 +1120,7 @@ so `--collapse`, `--collapse-square`, and `--no-collapse` are three options.
 
 | # | Knob | Owner field | Default | CLI flag | Python | Cmds | Meaning | Page § | Match |
 |---|---|---|---|---|---|---|---|---|---|
-| E1 | simplify factor | `SimplifyOptions.factor` ov/simplify.rs:148 | 1.0 simplify.rs:75 | `--simplify-factor` (hidden) | `simplify_factor` (`None`) | T O / ov cv | RDP tolerance × GSD; every level but the finest | 757 | ✓ |
+| E1 | simplify factor | `SimplifyOptions.factor` ov/simplify.rs:160 | `None`: 1.0 for lines simplify.rs:74, 0.5 for polygons :79 | `--simplify-factor` (hidden) | `simplify_factor` (`None`) | T O / ov cv | RDP tolerance × GSD; every level but the finest | 757 | ✓ |
 | E2 | cascade | simplify.rs:170 | `true` :201 | `--no-cascade` | `cascade` | T O / ov cv | Simplify each level from the finer one | 785 | ✓ |
 | E3 | shared nodes (convert) | `SimplifyOptions.shared_nodes` simplify.rs:186 | `false` :202 | `--no-simplification-of-shared-nodes` | `no_simplification_of_shared_nodes` | T O / ov cv | Pin shared-border junctions; same simplification each side | 113 | not audited |
 | E4 | collapse to point | `ConvertSyntax.collapse` kw.rs:608 → `SimplifyOptions.collapse` simplify.rs:153 | mode `Auto` simplify.rs:200 (= Square; Point under a ladder, :107-125) | `--collapse` | `collapse` | T O / ov cv | Small polygons become points | 757 | ✓ |

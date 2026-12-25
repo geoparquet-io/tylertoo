@@ -1,7 +1,9 @@
 Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
 
-The file keeps the source columns unchanged. The finest zoom draws the
-source geometry, moved by at most half a grid cell on each axis (less than 5 mm).
+The file keeps the values of the source columns. A source column named
+`level`, `input_row`, `extent`, or `levels` gets underscores appended to its
+name. The finest zoom draws the source geometry,
+moved by at most half a grid cell on each axis (less than 5 mm).
 
 Args:
     input: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly;

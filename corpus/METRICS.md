@@ -18,12 +18,17 @@ Read from the overview file's footer and from the report that
 `tylertoo overview --report <path>` writes. The columns of `levels` hold
 packed geometry, which DuckDB reads as blobs (`OVERVIEWS_SPEC` §4.7).
 
+`z` is a zoom. Find the footer entry and the report entry whose `zoom` is z,
+not the entry at position z. The column of that level is `levels.l<index>`,
+with the `index` of the footer entry. A level that the report does not list
+draws nothing.
+
 | Metric | Definition | How to compute |
 |--------|------------|----------------|
-| `features_per_level[z]` | count of features that draw at level z | the footer's `levels[z].features`, or `SELECT count(*) FROM f WHERE octet_length(levels.l<z>) > 0` (DuckDB). `GROUP BY level` counts the features that **enter** at a level |
-| `vertices_per_level[z]` | total coordinate count at level z | the report's `levels[].vertex_count` |
+| `features_per_level[z]` | count of features that draw at level z | the footer entry's `features`, or `SELECT count(*) FROM f WHERE octet_length(levels.l<index>) > 0` (DuckDB). `GROUP BY level` counts the features that **enter** at a level |
+| `vertices_per_level[z]` | total coordinate count at level z | the report entry's `vertex_count` |
 | `mean_vertices_per_feature[z]` | vertices / features at z | derived |
-| `level_band_bytes[z]` | compressed bytes of the columns that only level z uses | the report's `levels[].compressed_bytes`: the level's children of `levels` and of each `levels_<name>` column, over all row groups |
+| `level_band_bytes[z]` | compressed bytes of the columns that only level z uses | the report entry's `compressed_bytes`: the level's children of `levels` and of each `levels_<name>` column, over all row groups |
 | `dropped_fraction[z]` | 1 − features_per_level[z] / features_per_level[canonical] | derived |
 | `vertex_reduction[z]` | 1 − vertices_per_level[z] / vertices_per_level[canonical] | derived |
 

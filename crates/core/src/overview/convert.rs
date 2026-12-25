@@ -620,7 +620,7 @@ pub struct ConvertOptions {
         default_value_t = ConvertOptions::default().max_row_group_size,
         help_heading = "Output layout"
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group. Each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Maximum rows per output row group. In a kept overview, each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit", long_help = None))]
     #[cfg_attr(feature = "cli", arg(value_name = "ROW_GROUP_SIZE"))]
     pub max_row_group_size: usize,
     /// How the per-level row-group cap is derived from `max_row_group_size`

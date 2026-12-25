@@ -145,7 +145,8 @@ Validating madagascar-ov.parquet
 ```
 
 `tylertoo validate` checks the overview's metadata, that each row matches the
-levels that the metadata lists, and that every stored geometry decodes. Look for `valid overview file` before exporting.
+levels that the metadata lists, and that every geometry in `levels` decodes. Look
+for `valid overview file` before exporting.
 
 ## 4. Export PMTiles
 

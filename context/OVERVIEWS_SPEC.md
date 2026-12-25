@@ -233,9 +233,9 @@ intermediates, not as published artifacts.
 The `source_subset` member marks the file of one data shard. The file holds
 the features near the shard's tiles, and only the levels at or finer than the
 zoom where the build is divided. Neighboring shards overlap: a row can be in
-several files, and the points of its cluster can be in another one. The sum
-rule of §12.1 therefore applies neither to one shard file nor to a sum over
-the shard files.
+several files, and the points of its cluster can be in another one. The
+accounting and sum rules of §12.1 therefore apply neither to one shard file
+nor to a sum over the shard files.
 
 ```
 Provenance := {
@@ -897,7 +897,8 @@ off.
 
 At each level, the generalization engine's per-cell survivor
 **absorbs** the point features that were thinned out of its cell at
-that level's grid, instead of them simply vanishing:
+that level's grid, instead of them simply vanishing. The accounting and sum
+rules do not apply to the file of a data shard (`source_subset`, §3.5).
 
 - **Accounting (strict).** At every level, every source point feature
   MUST be counted in the point count of exactly one point row that draws at
@@ -909,8 +910,7 @@ that level's grid, instead of them simply vanishing:
 - **Sum invariant (normative).** Consequently, at every level, the
   sum of the point counts over the point rows that draw at the level MUST equal
   the total source point-feature count exactly, including when a density
-  budget or any other post-thinning drop mechanism is active. The rule does not
-  apply to the file of a data shard (`source_subset`, §3.5).
+  budget or any other post-thinning drop mechanism is active.
 - Absorption is **per level**: a feature absorbed at level `k` can draw
   itself, with its own, smaller cluster, at level `k+1`.
 - The winner keeps its **own geometry** and its own values for every
