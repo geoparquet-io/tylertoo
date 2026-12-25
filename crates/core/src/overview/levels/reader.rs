@@ -621,13 +621,16 @@ struct Merge<'a> {
     /// product has a run per entry level, a working file one.
     run_of: Vec<usize>,
     runs: Vec<Run>,
+    /// PERF (#870): each run's [`Run::head`], or `u64::MAX`: every few rows
+    /// the merge compares them all.
+    heads: Vec<u64>,
     /// The group being read and its rows already seen.
     group: usize,
     seen: usize,
     /// The batch being filled.
     next: Picks,
-    /// Full batches to build, up to `ahead` ([`build_ahead`]).
-    ready: Vec<Picks>,
+    /// Full batches being built, in order, up to `ahead` ([`build_ahead`]).
+    building: VecDeque<Building>,
     ahead: usize,
     batch_rows: usize,
     waited: Duration,
@@ -641,9 +644,12 @@ struct Picks {
     rows: Vec<(usize, usize)>,
 }
 
-/// Batches a merge builds at once: the copy is most of its work, and picking
-/// rows for the next batch needs none of it. Each is held twice, decoded and
-/// built, so a read told to hold little builds one.
+/// The rows of one batch, built on a thread of its own.
+type Building = std::thread::JoinHandle<Result<Vec<RecordBatch>, ArrowError>>;
+
+/// Batches a merge builds at once: the copy is most of its work, and reading
+/// and picking the next batch's rows go on beside it. Each is held twice,
+/// decoded and built, so a read told to hold little builds one.
 /// shortcut: outside the read's grant, charge it if a product's export peaks
 /// past its budget.
 pub(super) fn build_ahead(tuning: &ReadTuning) -> usize {
@@ -653,17 +659,11 @@ pub(super) fn build_ahead(tuning: &ReadTuning) -> usize {
     }
 }
 
-/// A decoded batch and which of its rows draw.
+/// A decoded batch, which of its rows draw, and their input rows.
 struct Waiting {
     batch: RecordBatch,
     drawn: Vec<u32>,
-}
-
-impl Waiting {
-    /// The input row of the `at`th row that draws.
-    fn input_row(&self, at: usize) -> u64 {
-        input_rows(&self.batch)[self.drawn[at] as usize]
-    }
+    input: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -717,9 +717,7 @@ fn ascend(last: &mut Option<u64>, rows: &[u64]) -> Result<(), ConvertError> {
 
 impl Run {
     fn head(&self) -> u64 {
-        self.waiting
-            .front()
-            .map_or(u64::MAX, |w| w.input_row(self.at))
+        self.waiting.front().map_or(u64::MAX, |w| w.input[self.at])
     }
 }
 
@@ -746,10 +744,11 @@ impl<'a> Merge<'a> {
             groups,
             run_of,
             runs: ends.iter().map(|_| Run::default()).collect(),
+            heads: vec![u64::MAX; ends.len()],
             group: 0,
             seen: 0,
             next: Picks::default(),
-            ready: Vec::new(),
+            building: VecDeque::new(),
             ahead,
             batch_rows,
             waited: Duration::ZERO,
@@ -798,8 +797,14 @@ impl<'a> Merge<'a> {
         ascend(&mut run.last, rows)?;
         let drawn: Vec<u32> = draws(piece).set_indices_u32().collect();
         if !drawn.is_empty() {
+            let input = drawn.iter().map(|&row| rows[row as usize]).collect();
             let batch = piece.clone();
-            run.waiting.push_back(Waiting { batch, drawn });
+            run.waiting.push_back(Waiting {
+                batch,
+                drawn,
+                input,
+            });
+            self.heads[self.run_of[self.group]] = run.head();
         }
         Ok(())
     }
@@ -807,32 +812,33 @@ impl<'a> Merge<'a> {
     /// Hand on every waiting row below `bound`.
     fn release(&mut self, bound: u64, sink: &mut Sink<'_>) -> Result<ReadFlow, ConvertError> {
         loop {
-            let heads = || self.runs.iter().map(Run::head).enumerate();
-            let Some((run, head)) = heads().min_by_key(|&(_, head)| head) else {
-                return Ok(ReadFlow::Continue);
-            };
+            // The least head, and the least of the others.
+            let (mut run, mut head, mut limit) = (0, u64::MAX, bound);
+            for (r, &other) in self.heads.iter().enumerate() {
+                if other < head {
+                    limit = limit.min(head);
+                    (run, head) = (r, other);
+                } else {
+                    limit = limit.min(other);
+                }
+            }
             // `bound` is past every row once nothing is left to read.
-            if self.runs[run].waiting.is_empty() || head >= bound {
+            if head >= bound {
                 return Ok(ReadFlow::Continue);
             }
-            let limit = heads()
-                .filter(|&(r, _)| r != run)
-                .map(|(_, head)| head)
-                .min()
-                .map_or(bound, |other| other.min(bound));
             if limit <= head {
                 return Err(unordered("an input_row is in two row groups"));
             }
+            let head = &mut self.heads[run];
             let run = &mut self.runs[run];
             let front = &run.waiting[0];
             // Runs interleave every few rows, so look near before far.
             let (mut end, last) = (run.at + 1, front.drawn.len());
-            while end < last.min(run.at + 32) && front.input_row(end) < limit {
+            while end < last.min(run.at + 32) && front.input[end] < limit {
                 end += 1;
             }
             if end == run.at + 32 {
-                let rows = &input_rows(&front.batch);
-                end += front.drawn[end..].partition_point(|&row| rows[row as usize] < limit);
+                end += front.input[end..].partition_point(|&row| row < limit);
             }
             let end = end.min(run.at + self.batch_rows - self.next.rows.len());
             let source = *run.source.get_or_insert_with(|| {
@@ -849,59 +855,67 @@ impl<'a> Merge<'a> {
                 run.at = 0;
                 run.source = None;
             }
+            *head = run.head();
             if self.next.rows.len() == self.batch_rows {
-                self.ready.push(std::mem::take(&mut self.next));
                 for run in &mut self.runs {
                     run.source = None;
                 }
-                if self.ready.len() == self.ahead {
-                    if let ReadFlow::Stop = self.emit(sink)? {
-                        return Ok(ReadFlow::Stop);
-                    }
+                if let ReadFlow::Stop = self.build(sink)? {
+                    return Ok(ReadFlow::Stop);
                 }
             }
         }
     }
 
-    /// Build the ready batches and hand them on in order.
-    fn emit(&mut self, sink: &mut Sink<'_>) -> Result<ReadFlow, ConvertError> {
-        let ready = std::mem::take(&mut self.ready);
+    /// Build the batch just filled, and hand on the oldest one once `ahead`
+    /// are held.
+    fn build(&mut self, sink: &mut Sink<'_>) -> Result<ReadFlow, ConvertError> {
+        let picks = std::mem::take(&mut self.next);
+        if self.ahead == 1 {
+            return self.hand_on(gather(&picks.sources, &picks.rows)?, sink);
+        }
         // Threads of its own, not the pool: the pool's workers may be waiting
         // for these rows.
-        let threads = || {
-            std::thread::scope(|scope| {
-                let threads: Vec<_> = ready
-                    .iter()
-                    .map(|p| {
-                        std::thread::Builder::new()
-                            .name("tylertoo-merge".into())
-                            .spawn_scoped(scope, || gather(&p.sources, &p.rows))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let join = |t: std::thread::ScopedJoinHandle<'_, _>| {
-                    t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-                };
-                Ok::<Vec<_>, std::io::Error>(threads.into_iter().map(join).collect())
-            })
+        let thread = std::thread::Builder::new().name("tylertoo-merge".into());
+        self.building
+            .push_back(thread.spawn(move || gather(&picks.sources, &picks.rows))?);
+        match self.building.len() < self.ahead {
+            true => Ok(ReadFlow::Continue),
+            false => self.hand_on_oldest(sink),
+        }
+    }
+
+    fn hand_on_oldest(&mut self, sink: &mut Sink<'_>) -> Result<ReadFlow, ConvertError> {
+        let Some(built) = self.building.pop_front() else {
+            return Ok(ReadFlow::Continue);
         };
-        let built = match ready.as_slice() {
-            [one] => vec![gather(&one.sources, &one.rows)],
-            _ => threads()?,
-        };
-        for batches in built {
-            for batch in batches? {
-                if let ReadFlow::Stop = sink(batch, std::mem::take(&mut self.waited))? {
-                    return Ok(ReadFlow::Stop);
-                }
+        let built = built.join();
+        self.hand_on(
+            built.unwrap_or_else(|e| std::panic::resume_unwind(e))?,
+            sink,
+        )
+    }
+
+    fn hand_on(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        sink: &mut Sink<'_>,
+    ) -> Result<ReadFlow, ConvertError> {
+        for batch in batches {
+            if let ReadFlow::Stop = sink(batch, std::mem::take(&mut self.waited))? {
+                return Ok(ReadFlow::Stop);
             }
         }
         Ok(ReadFlow::Continue)
     }
 
     fn finish(mut self, sink: &mut Sink<'_>) -> Result<(), ConvertError> {
-        if let ReadFlow::Continue = self.release(u64::MAX, sink)? {
-            self.ready.push(std::mem::take(&mut self.next));
-            self.emit(sink)?;
+        let mut flow = self.release(u64::MAX, sink)?;
+        if let ReadFlow::Continue = flow {
+            flow = self.build(sink)?;
+        }
+        while matches!(flow, ReadFlow::Continue) && !self.building.is_empty() {
+            flow = self.hand_on_oldest(sink)?;
         }
         Ok(())
     }
