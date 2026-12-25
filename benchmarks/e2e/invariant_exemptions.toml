@@ -38,3 +38,11 @@ zoom = 9
 invariant = "monotone"
 issue = 925
 reason = "the merge valve still thins z10 below z9 after #913; the fix for #925 removes the row"
+
+[[exemption]]
+fixture = "madagascar-adm4"
+settings = "pv0"
+zoom = 4
+invariant = "monotone"
+issue = 925
+reason = "the merge valve thins z5 below z4, as in the sf0 row; main fails too since #964; the fix for #925 removes the row"

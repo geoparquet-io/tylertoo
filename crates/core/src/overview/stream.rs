@@ -213,7 +213,7 @@ pub(super) struct StreamRead<'a> {
 pub(super) const UNASSIGNED_LEVEL: u8 = u8::MAX;
 
 /// A level actually emitted to the output (levels with zero winners are
-/// omitted and renumbered, spec §7.3, matching the in-memory path).
+/// omitted, spec §7.3, matching the in-memory path).
 #[cfg_attr(test, derive(Clone, Debug))]
 struct EmitLevel {
     /// Index in the *resolved* level plan (drives winner-table membership).
@@ -2248,7 +2248,7 @@ fn preflight_with_memory_limit(
     // cached across the passes below. For a multi-partition source the
     // schema is the validated union schema and the key-value metadata is
     // partition 0's — construction proved all parts agree.)
-    // CRS detection + rejection (spec Q3) — footer metadata only.
+    // CRS detection + rejection (spec §7.1) — footer metadata only.
     let descriptor = source.resolved_schema()?.transformed(source.schema()?, &[]);
     let (crs, crs_assumed_wgs84) =
         super::convert::crs_from_resolved(&descriptor, &source.display_name(), diagnostics)?;

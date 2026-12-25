@@ -11,7 +11,7 @@ Usage: tylertoo [OPTIONS] <COMMAND>
 
 Commands:
   tiles           Generate PMTiles vector tiles from GeoParquet (the default command)
-  overview        Build a multi-resolution overview GeoParquet file
+  overview        Build an overview GeoParquet file: each feature once, with its geometry at every zoom
   validate        Check a GeoParquet overview file against the overviews spec
   export-pmtiles  Export a PMTiles archive from an overview GeoParquet file
   decode          Decode a PMTiles vector-tile archive back to GeoParquet

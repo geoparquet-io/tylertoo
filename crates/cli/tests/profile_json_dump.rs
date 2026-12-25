@@ -814,7 +814,7 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             || export["peak_rss_mib"].as_f64().is_some_and(|m| m > 0.0),
         "export.peak_rss_mib must be a positive number or null: {export_value}"
     );
-    // Duplicating mode runs no fill, so the sampler has no `fill` entry.
+    // The export has no fill phase, so the sampler has no `fill` entry.
     check_rss_sampler(export_value, export, &["scan", "levels", "finalize"]);
     check_export_serial_path(export_value);
 }

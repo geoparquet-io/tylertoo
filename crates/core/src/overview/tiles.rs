@@ -331,10 +331,11 @@ pub struct TilesOptions {
     )]
     #[cfg_attr(feature = "cli", arg(help = "Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report", long_help = None))]
     pub layer_column: Option<String>,
-    /// Retain the intermediate overview at this path instead of a removed
-    /// temp file (#314). Its parent directory must exist.
+    /// Keep the overview at this path instead of a removed temp file (#314).
+    /// A kept overview also holds each feature's source geometry. Its parent
+    /// directory must exist.
     #[cfg_attr(feature = "cli", arg(long, value_name = "PATH"))]
-    #[cfg_attr(feature = "cli", arg(help = "Save the intermediate overview GeoParquet to PATH after export. Does not change the PMTiles output", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output", long_help = None))]
     pub keep_overview: Option<PathBuf>,
     /// The codec of the temporary intermediate overview. Default
     /// [`OverviewCodec::Lz4`]. [`OverviewCodec::Zstd`] suits a host short of temp

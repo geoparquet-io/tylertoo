@@ -507,7 +507,7 @@ fn json(version: &str, rest: &str) -> String {
     format!(r#"{{"version":"{version}","grid_bits":32,{rest}}}"#)
 }
 
-/// #840, spec §3.8: an older file is refused by its version, before the
+/// #840, spec §3.7: an older file is refused by its version, before the
 /// fields it lacks; a newer minor is read and its new fields are ignored.
 #[test]
 fn the_version_decides_before_the_fields() {
