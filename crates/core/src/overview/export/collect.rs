@@ -868,10 +868,14 @@ pub(super) fn band_tuning(
     Ok(tuning_at(band, pass, footer))
 }
 
-/// Whether the budget leaves the read of `level` one reader.
+/// Whether the budget leaves the read of `level` one reader, on any number of
+/// cores.
 pub(super) fn reads_with_one(band: BandRead<'_>, level: usize) -> Result<bool, ExportError> {
     let groups = band.file.row_groups(level, None);
-    let tuning = band_tuning(band, level, &groups, None, ReadPass::Level)?;
+    let tuning = ReadTuning {
+        workers: 2,
+        ..band_tuning(band, level, &groups, None, ReadPass::Level)?
+    };
     Ok(resolved_readers(tuning) == 1)
 }
 
