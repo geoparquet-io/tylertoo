@@ -285,7 +285,7 @@ fn decode_tile(bytes: &[u8]) -> Tile {
 }
 
 /// Decode a feature's absolute tile-local coordinates from its command stream.
-fn decode_coords(geom: &[u32]) -> Vec<(i32, i32)> {
+pub(super) fn decode_coords(geom: &[u32]) -> Vec<(i32, i32)> {
     let mut coords = Vec::new();
     let (mut cx, mut cy) = (0i32, 0i32);
     let mut i = 0;
@@ -3443,7 +3443,7 @@ fn damage_row(src: &Path, dst: &Path, bad_row: usize) {
 }
 
 /// The decompressed tiles of `zoom`, in an archive without leaf directories.
-fn archive_tiles(bytes: &[u8], zoom: u8) -> Vec<Vec<u8>> {
+pub(super) fn archive_tiles(bytes: &[u8], zoom: u8) -> Vec<Vec<u8>> {
     use crate::{
         compression,
         pmtiles_writer::{decode_directory, tile_id_to_zxy, Header},

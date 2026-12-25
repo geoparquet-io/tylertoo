@@ -267,6 +267,59 @@ fn an_extent_finer_than_the_files_grid_is_refused() {
     assert!(error.contains("is finer than the grid"), "{error}");
 }
 
+/// Only the zooms an export draws need the file's grid (#840).
+#[test]
+fn a_zoom_ceiling_lets_a_finer_extent_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    // Without the fixture's own shapes, which cover millions of z14 tiles.
+    write(&path("in"), &crowded()[fixture().len()..]);
+    let shape = FileShape {
+        layout: Layout::Product,
+        extent: 4096,
+    };
+    convert_to_overviews_shape(path("in"), path("ov"), &zooms(0, 14), shape).unwrap();
+    let export = |extent, zoom_ceiling| {
+        let options = ExportOptions {
+            layer_name: "l".into(),
+            extent,
+            zoom_ceiling,
+            ..Default::default()
+        };
+        export_pmtiles(path("ov"), path("out"), &options)
+            .map(|_| std::fs::read(path("out")).unwrap())
+            .map_err(|e| e.to_string())
+    };
+    // The file's grid takes half the extent at z14, so that is the oracle.
+    let [fine, oracle] = [1 << 18, 1 << 17].map(|extent| {
+        let archive = export(extent, Some(10)).unwrap();
+        assert!(super::tests::archive_tiles(&archive, 11).is_empty());
+        let tiles = super::tests::archive_tiles(&archive, 10).into_iter();
+        tiles
+            .flat_map(|t| {
+                <crate::vector_tile::Tile as prost::Message>::decode(&t[..])
+                    .unwrap()
+                    .layers
+                    .remove(0)
+                    .features
+            })
+            .map(|f| super::tests::decode_coords(&f.geometry))
+            .collect::<Vec<_>>()
+    });
+    assert!(oracle.len() > 1000);
+    assert_eq!(fine.len(), oracle.len());
+    for (fine, oracle) in fine.iter().zip(&oracle) {
+        assert_eq!(fine.len(), oracle.len());
+        let near = |a: i32, b: i32| (a - 2 * b).abs() <= 2;
+        let mut pairs = fine.iter().zip(oracle);
+        assert!(pairs.all(|(a, b)| near(a.0, b.0) && near(a.1, b.1)));
+    }
+    for zoom_ceiling in [None, Some(14)] {
+        let error = export(1 << 18, zoom_ceiling).unwrap_err();
+        assert!(error.contains("is finer than the grid"), "{error}");
+    }
+}
+
 #[test]
 fn a_bad_feature_id_is_named_by_its_level_and_input_row() {
     let dir = tempfile::tempdir().unwrap();
