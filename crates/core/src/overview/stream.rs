@@ -23,7 +23,7 @@ use crossbeam_channel::{Receiver, Sender};
 use arrow_array::{Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take;
-use geo::{Area, Geometry};
+use geo::Geometry;
 use geo_traits::to_geo::ToGeoGeometry;
 use geoarrow::array::from_arrow_array;
 use geoarrow_array::GeoArrowArrayAccessor;
@@ -1190,16 +1190,6 @@ pub(super) fn select_row_groups_streaming(
         .into_iter()
         .flatten()
         .reduce(|a, b| a.intersect(&b)))
-}
-
-/// Unsigned area of a polygonal geometry in square meters, 0 for anything else
-/// (the accumulator's per-feature input, #384).
-fn polygon_area_f32(g: &Geometry<f64>) -> f32 {
-    match g {
-        Geometry::Polygon(p) => p.unsigned_area() as f32,
-        Geometry::MultiPolygon(mp) => mp.unsigned_area() as f32,
-        _ => 0.0,
-    }
 }
 
 /// The accumulator's per-level settings: enabled on every planned level that
@@ -5213,6 +5203,8 @@ struct ScannedRow {
     bbox: [f64; 4],
     /// `Some` exactly for the rows [`ScanRows`] was asked to convert.
     geom: Option<Geometry<f64>>,
+    /// Square Mercator meters, 0 unless [`ScanRows::want_areas`].
+    area: f32,
     /// The row misses `--mask` (#826); [`scan_chunk`] drops it.
     outside_mask: bool,
 }
@@ -5222,10 +5214,9 @@ struct ScannedRow {
 /// converted every row, then scanned the copy and dropped it.
 ///
 /// Rows still convert when coalescing is on and the row is a line (it is
-/// weighed for the #449 guard and may be retained), or when the #384
-/// accumulator wants areas (every kept row is measured). Both apply before
-/// the regional-extract gate, which [`scan_chunk`] runs later, so a row
-/// outside the region converts too, as every row did before #650.
+/// weighed for the #449 guard and may be retained). That applies before the
+/// regional-extract gate, which [`scan_chunk`] runs later, so a row outside
+/// the region converts too, as every row did before #650.
 ///
 /// One entry per array slot. `None` is a null or unusable geometry, the two
 /// cases the old path skipped. A row `filter_mask` drops is not scanned and
@@ -5242,7 +5233,8 @@ struct ScanRows<'m> {
     /// geometry is at hand. Its test converts the rows whose bbox reaches it.
     mask: Option<&'m super::mask::MaskIndex>,
     line_geoms: bool,
-    all_geoms: bool,
+    /// The #384 accumulator measures every kept row.
+    want_areas: bool,
     /// #802: every polygon row's vertex occurrences, for the junction pins;
     /// `None` once they outgrew the budget.
     junctions: Option<&'m mut Vec<Occurrence>>,
@@ -5302,7 +5294,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 continue;
             };
             let bbox = self.crs.bbox_to_mercator(source_bbox);
-            let keep_geom = self.all_geoms || (self.line_geoms && kind == FeatureKind::Line);
+            let keep_geom = self.line_geoms && kind == FeatureKind::Line;
             let mut outside_mask = false;
             let geom = if let Some(mask) = self.mask {
                 let hit = mask.keep(&g, self.crs, &bbox);
@@ -5320,14 +5312,13 @@ impl GeoArrowVisitor for ScanRows<'_> {
             } else {
                 None
             };
+            let area = if self.want_areas && !outside_mask {
+                super::area::mercator_area(&g, self.crs, source_bbox)
+            } else {
+                0.0
+            };
             if let (FeatureKind::Polygon, Some(occ)) = (kind, self.junctions.as_deref_mut()) {
-                // A kept geometry is projected already.
-                match &geom {
-                    Some(m) => {
-                        super::junction::push_geometry(m, Crs::Epsg3857, &mut ring_buf, occ);
-                    }
-                    None => super::junction::push_geometry(&g, self.crs, &mut ring_buf, occ),
-                }
+                super::junction::push_geometry(&g, self.crs, &mut ring_buf, occ);
             }
             out.push(Some(ScannedRow {
                 kind,
@@ -5335,6 +5326,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 source_bbox,
                 bbox,
                 geom,
+                area,
                 outside_mask,
             }));
         }
@@ -5393,7 +5385,7 @@ fn scan_chunk(
             filter_mask,
             mask: ctx.mask,
             line_geoms: collect_lines != LineCollect::Off,
-            all_geoms: want_areas,
+            want_areas,
             junctions: want_junctions.then_some(&mut junctions),
         },
     )
@@ -5442,6 +5434,7 @@ fn scan_chunk(
             source_bbox,
             bbox: fbbox,
             geom,
+            area,
             outside_mask,
         }) = row
         else {
@@ -5473,12 +5466,8 @@ fn scan_chunk(
         if matches!(kind, FeatureKind::Point) {
             point_count += 1;
         }
-        // `ScanRows` converted this row exactly when one of these needs it.
         if want_areas {
-            let g = geom
-                .as_ref()
-                .expect("ScanRows converts every row for areas");
-            areas.push(polygon_area_f32(g));
+            areas.push(area);
         }
         if collect_lines != LineCollect::Off && matches!(kind, FeatureKind::Line) {
             let g = geom.expect("ScanRows converts line rows while coalescing");
@@ -10427,7 +10416,7 @@ pub(super) mod tests {
             }
             out.kept_row[i] = true;
             if want_areas {
-                out.areas.push(polygon_area_f32(g));
+                out.areas.push(super::super::area::projected_area(g));
             }
             out.tally.observe(&source, &fbbox, Crs::Epsg4326, i);
             out.features.push(&AssignFeature {

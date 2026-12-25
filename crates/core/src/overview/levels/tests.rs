@@ -578,6 +578,25 @@ fn open_error(batch: &RecordBatch, meta: &str, unstated: &str) -> String {
     LevelsReader::open(path.path()).unwrap_err().to_string()
 }
 
+/// #870: input rows and extents hardly repeat, and a dictionary of them
+/// overflowed in every row group.
+#[test]
+fn numbers_that_hardly_repeat_get_no_dictionary() {
+    for layout in [Layout::Working, Layout::Product] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        write(file.path(), options(layout), 100);
+        let file = std::fs::File::open(file.path()).unwrap();
+        let meta = tylertoo_io::read_parquet_metadata(&file).unwrap();
+        let plain = (meta.row_group(0).columns().iter())
+            .filter(|c| c.dictionary_page_offset().is_none())
+            .map(|c| c.column_path().string());
+        let numbers: Vec<String> = plain
+            .filter(|c| c == INPUT_ROW_COLUMN || c.starts_with(EXTENT_COLUMN))
+            .collect();
+        assert_eq!(numbers.len(), 5, "{numbers:?}");
+    }
+}
+
 /// A file with a row group per batch.
 fn raw(path: &Path, groups: &[&RecordBatch], meta: &str, unstated: &str) {
     let options = tylertoo_io::OverviewWriteOptions {
@@ -585,6 +604,7 @@ fn raw(path: &Path, groups: &[&RecordBatch], meta: &str, unstated: &str) {
         full_column_stats: false,
         geometry_columns: vec![],
         covering_columns: vec![],
+        delta_leaves: vec![],
         blob_leaves: vec![vec![unstated.to_string()]],
     };
     let file = std::fs::File::create(path).unwrap();
