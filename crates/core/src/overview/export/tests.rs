@@ -9711,6 +9711,21 @@ fn missing_spill_dir_is_rejected_up_front() {
     assert!(!out.exists(), "nothing written");
 }
 
+/// A point member of `row` property bytes.
+fn weighing(row: usize) -> PackedMember {
+    let text = PropertyValue::String("x".repeat(row));
+    packed(Member {
+        key: 0,
+        seq: 0,
+        rank: 0,
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
+        props: SharedProps::pack(vec![Arc::from("p")].into(), [Some(text)]),
+        id: None,
+        bbox: GapBox::NONE,
+        layer: 0,
+    })
+}
+
 /// #427: the member spill file lives under `ExportOptions::spill_dir`
 /// when one is given, and is removed with the store.
 #[test]
@@ -9722,13 +9737,19 @@ fn member_store_spill_lives_under_spill_dir() {
         1,
         usize::MAX,
     )];
-    let store = MemberStore::new(
+    let mut store = MemberStore::new(
         &plans,
         SinkBacking::Spill,
         MEMBER_STORE_RAM_BUDGET,
         Some(dir.path()),
-    )
-    .unwrap();
+    );
+    store.push(0, 0, weighing(1)).unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "no file before a spill"
+    );
+    store.finish_fill().unwrap();
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,
@@ -9740,6 +9761,21 @@ fn member_store_spill_lives_under_spill_dir() {
         0,
         "spill file removed"
     );
+}
+
+/// #870: coarse levels that fit in RAM need no spill folder.
+#[test]
+fn a_small_coarse_store_opens_no_spill_file() {
+    let plans = [plan_with_members(4, &[10], 1)];
+    for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
+        let (_, backing) = coarse_backing(profile, MEMBER_STORE_RAM_BUDGET);
+        let missing = Some(Path::new("/nonexistent"));
+        let mut store = MemberStore::new(&plans, backing.backing, backing.ram_budget, missing);
+        store.resident = backing.resident;
+        store.push(0, 0, weighing(1)).unwrap();
+        store.finish_fill().unwrap();
+        assert_eq!(store.take_wave(0, 0).unwrap().len(), 1);
+    }
 }
 
 /// #815: `bounded` plans a level that takes several waves in a quarter
@@ -9790,7 +9826,7 @@ fn member_store_ram_wave_reuses_its_allocation() {
         usize::MAX,
     )];
     for backing in [SinkBacking::Ram, SinkBacking::Spill] {
-        let mut store = MemberStore::new(&plans, backing, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+        let mut store = MemberStore::new(&plans, backing, MEMBER_STORE_RAM_BUDGET, None);
         for seq in 0..3 {
             store
                 .push(
@@ -9832,8 +9868,7 @@ fn member_store_spill_segments_roundtrip() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let mk = |key: u64, seq: u64| Member {
         key,
         seq,
@@ -9915,8 +9950,7 @@ fn member_store_spill_reload_shares_schema_tables() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let mk = |seq: u64, props: Vec<(Arc<str>, PropertyValue)>| Member {
         key: 0,
         seq,
@@ -9993,8 +10027,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let member = |seq: u64| Member {
         key: 0,
         seq,
@@ -10028,7 +10061,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         held_member_bytes(Some(&store), priced),
         Some(per_member as u64)
     );
-    let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None).unwrap();
+    let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None);
     assert_eq!(held_member_bytes(Some(&empty), priced), Some(4_999));
     assert_eq!(held_member_bytes(None, None), None);
     store.finish_fill().unwrap();
@@ -10049,8 +10082,7 @@ fn member_store_parallel_segments_roundtrip_in_order() {
         1,
         usize::MAX,
     )];
-    let mut store =
-        MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None).unwrap();
+    let mut store = MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
     let n = 2 * SPILL_SEGMENT_MEMBERS + 5;
     for seq in 0..n as u64 {
         let name: Arc<str> = format!("p{}", seq % 3).into();
@@ -12006,8 +12038,7 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                 usize::MAX,
             )];
             let mut store =
-                MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None)
-                    .unwrap();
+                MemberStore::new(&plans, SinkBacking::Spill, MEMBER_STORE_RAM_BUDGET, None);
             store.buckets[0][0] = (0..2 * SPILL_SEGMENT_MEMBERS as u64)
                 .map(|seq| Member {
                     key: 0,

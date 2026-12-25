@@ -804,6 +804,24 @@ pub(super) struct MemberSpill {
     pub(super) segments: Vec<Vec<Vec<SpillSegment>>>,
 }
 
+impl MemberSpill {
+    /// An empty file with room for the segments of each of `buckets`.
+    fn open(
+        buckets: &[Vec<Vec<PackedMember>>],
+        spill_dir: Option<&Path>,
+    ) -> Result<Self, ExportError> {
+        let temp = spill_temp_file(spill_dir)?;
+        Ok(MemberSpill {
+            names: SpillNames::default(),
+            writer: BufWriter::new(temp.reopen()?),
+            read: temp.reopen()?,
+            _temp: temp,
+            offset: 0,
+            segments: buckets.iter().map(|w| vec![Vec::new(); w.len()]).collect(),
+        })
+    }
+}
+
 /// One spill segment: `members` records at `(offset, len)` in the file.
 #[derive(Clone, Copy)]
 pub(super) struct SpillSegment {
@@ -832,8 +850,11 @@ pub(super) struct MemberStore {
     pub(super) bucket_bytes: Vec<Vec<usize>>,
     /// Total estimated bytes across all in-RAM buckets.
     pub(super) buffered_bytes: usize,
-    /// Present under spill backing only.
+    /// Whether buckets past the ceiling below spill.
+    pub(super) spills: bool,
+    /// The spill file and its place, opened by the first flush.
     pub(super) spill: Option<MemberSpill>,
+    pub(super) spill_dir: Option<PathBuf>,
     /// The in-RAM ceiling for not-yet-flushed buckets under spill backing.
     /// It starts at the run's [`MemoryPhase::ExportCollect`] grant (a model
     /// price, [`MEMBER_STORE_RAM_BUDGET`]) and, once the first
@@ -865,7 +886,7 @@ impl MemberStore {
         backing: SinkBacking,
         ram_budget: usize,
         spill_dir: Option<&Path>,
-    ) -> Result<Self, ExportError> {
+    ) -> Self {
         let shape: Vec<usize> = plans.iter().map(LevelPlan::wave_count).collect();
         let buckets = shape
             .iter()
@@ -873,37 +894,20 @@ impl MemberStore {
             .collect();
         let bucket_bytes = shape.iter().map(|&w| vec![0usize; w]).collect();
         let bucket_count = shape.iter().sum();
-        let spill = match backing {
-            SinkBacking::Ram => None,
-            SinkBacking::Spill => {
-                let temp = spill_temp_file(spill_dir)?;
-                let writer = BufWriter::new(temp.reopen()?);
-                let read = temp.reopen()?;
-                Some(MemberSpill {
-                    names: SpillNames::default(),
-                    writer,
-                    read,
-                    _temp: temp,
-                    offset: 0,
-                    segments: shape
-                        .iter()
-                        .map(|&w| (0..w).map(|_| Vec::new()).collect())
-                        .collect(),
-                })
-            }
-        };
-        Ok(MemberStore {
+        MemberStore {
             buckets,
             bucket_bytes,
             buffered_bytes: 0,
-            spill,
+            spills: matches!(backing, SinkBacking::Spill),
+            spill: None,
+            spill_dir: spill_dir.map(Path::to_path_buf),
             buffer: ram_budget,
             resident: 0,
             pushed_members: 0,
             pushed_bytes: 0,
             bucket_count,
             flush_time: Duration::ZERO,
-        })
+        }
     }
 
     /// Whether the store was filled for `level`.
@@ -950,7 +954,7 @@ impl MemberStore {
                 .saturating_mul(per_member);
             self.buffer = self.buffer.min(need);
         }
-        if self.spill.is_some() && self.buffered_bytes > self.ram_budget() {
+        if self.spills && self.buffered_bytes > self.ram_budget() {
             // Flush half of the fill buffer at a time, so a store with a
             // resident grant spills only what does not fit.
             self.flush_largest_until(self.ram_budget() - self.buffer / 2)?;
@@ -989,10 +993,10 @@ impl MemberStore {
             return Ok(());
         }
         let t_flush = Instant::now();
-        let spill = self
-            .spill
-            .as_mut()
-            .expect("flush_bucket requires spill backing");
+        let spill = match &mut self.spill {
+            Some(spill) => spill,
+            none => none.insert(MemberSpill::open(&self.buckets, self.spill_dir.as_deref())?),
+        };
         for m in &members {
             spill.names.register(m.props.names());
         }
@@ -1043,7 +1047,7 @@ impl MemberStore {
     /// every segment.
     pub(super) fn finish_fill(&mut self) -> Result<(), ExportError> {
         use std::io::Write;
-        if self.spill.is_some() {
+        if self.spills {
             if self.resident > 0 {
                 self.flush_largest_until(self.resident)?;
             } else {
@@ -1054,11 +1058,9 @@ impl MemberStore {
                 }
             }
             let t_flush = Instant::now();
-            self.spill
-                .as_mut()
-                .expect("spill checked above")
-                .writer
-                .flush()?;
+            if let Some(spill) = &mut self.spill {
+                spill.writer.flush()?;
+            }
             self.flush_time += t_flush.elapsed();
         }
         Ok(())
