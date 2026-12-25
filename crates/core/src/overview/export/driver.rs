@@ -789,16 +789,28 @@ pub(super) fn build_fills_if_asked(
     }
     // #788: the builder's workspace, from the export-wide ledger, returned
     // once the map is built; the map itself is held per zoom from then on.
+    let price = Price::new(1, PriceBasis::Measured);
+    let want = coverage_fill::WORKSPACE_WANT_BYTES;
+    // A tile larger than the grant is not a failure while the host has room.
+    let limit = budget
+        .affordable(options.profile, MemoryPhase::Fill, price)
+        .min(want);
     let grant = budget.fit(
         options.profile,
         MemoryPhase::Fill,
-        Price::new(1, PriceBasis::Measured),
-        coverage_fill::WORKSPACE_WANT_BYTES,
+        price,
+        want,
         coverage_fill::WORKSPACE_FLOOR_BYTES,
     );
     let t_fill = crate::tile_trace::mark();
-    let built =
-        coverage_fill::build_fill_map(last, first.plan.zoom, grant.bytes(), timers, diagnostics);
+    let built = coverage_fill::build_fill_map(
+        last,
+        first.plan.zoom,
+        grant.bytes(),
+        limit as u64,
+        timers,
+        diagnostics,
+    );
     crate::tile_trace::span("fill", t_fill, || serde_json::json!({ "kind": "coverage" }));
     budget.release(grant);
     built.map(Some)

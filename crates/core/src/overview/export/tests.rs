@@ -274,7 +274,7 @@ fn write_grouped_fixture(
     write_levels(path, file, batches);
 }
 
-fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)]) {
+pub(super) fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)]) {
     write_grouped_fixture(path, level_geoms, 10_000)
 }
 
