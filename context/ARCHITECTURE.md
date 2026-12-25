@@ -1297,8 +1297,9 @@ re-pinned to the new engine for this reason; the counts did not change.
 calls the `libm` crate. Three dependencies still call std: `proj4rs`, on input
 in a CRS other than EPSG:4326 and EPSG:3857; `a5`, under `--band Z:a5`; and
 `geo`, for the centroid of a line or a zero-area polygon and the distance to a
-mask edge. Their last bit moves a vertex, or a feature to the next cell, only
-if it lies on the edge of a grid cell.
+mask edge. Their last bit matters only in an exact tie: a vertex or centroid on
+the edge of a grid cell, or a feature exactly 1e-6 m from a mask edge across
+the antimeridian.
 
 **Input guard:** i_float 5's adapter panics ("Invalid adapter bounds") when
 the subject's extent is non-finite or a coordinate magnitude exceeds its
