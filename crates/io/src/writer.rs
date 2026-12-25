@@ -6,7 +6,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -42,6 +42,9 @@ pub struct OverviewWriteOptions {
     /// statistics whatever `full_column_stats` says: an overview's per-level
     /// geometries, unique values nobody compares.
     pub blob_leaves: Vec<Vec<String>>,
+    /// Integer leaves, by path, whose neighbours are close and seldom equal:
+    /// delta encoded, without a dictionary.
+    pub delta_leaves: Vec<Vec<String>>,
 }
 
 /// A Parquet batch writer constructed from this crate's encoding policy.
@@ -168,6 +171,12 @@ fn overview_properties(
         builder = builder
             .set_column_dictionary_enabled(path.clone(), false)
             .set_column_statistics_enabled(path, EnabledStatistics::None);
+    }
+    for leaf in &options.delta_leaves {
+        let path = ColumnPath::from(leaf.clone());
+        builder = builder
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
     }
     if !options.full_column_stats {
         for field in source_schema.fields() {
