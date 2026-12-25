@@ -7422,11 +7422,7 @@ pub(crate) fn predicted_overview(
     let mut options = options.clone();
     options.coalesce_lines &= coalescing_inert(&options).is_none();
     let input = resolved.transformed(input_schema, &[]);
-    let (schema, renames) = resolve_reserved_column_collisions(
-        &input,
-        &mut options,
-        &crate::diagnostics::Diagnostics::silent(),
-    );
+    let (schema, renames) = resolve_reserved_column_collisions(&input, &mut options);
     let renamed = input.transformed(schema, &renames);
     let Some(geom_idx) = renamed.geometry_index() else {
         return Ok(None);
@@ -7494,6 +7490,30 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
     taken.then_some("levels_*")
 }
 
+/// Warn of each of the `renames` that the run's output shows. The overview of
+/// a `temporary` run is gone at its end, and its tiles name a column as the
+/// input does, unless a count of ours has that name.
+pub(super) fn warn_renames(
+    renames: &[(String, String)],
+    options: &ConvertOptions,
+    temporary: bool,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    for (old, new) in renames {
+        let Some(reserved) = reserved_as(options, old) else {
+            continue;
+        };
+        if temporary && ![POINT_COUNT_COLUMN, COALESCED_COUNT_COLUMN].contains(&reserved) {
+            continue;
+        }
+        diagnostics.warn(format!(
+            "input column {old:?} collides with the reserved overview column \
+             {reserved:?}; renaming the input column to {new:?} in \
+             the output (the reserved {reserved:?} column is authoritative)"
+        ));
+    }
+}
+
 /// Rename any input column that collides (case-insensitively) with a reserved
 /// overview output column, so real-world data whose properties happen to be
 /// named `level` (Overture buildings' floor number), `LEVEL` (admin data),
@@ -7509,13 +7529,13 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
 /// positionally) stays valid against the raw input. Any by-name option that
 /// referenced a renamed column (`sort_key`, `class_ranking.column`,
 /// `accumulate[].column`) is rewritten in `options` to the new name so it still
-/// resolves. Each rename is recorded in the diagnostics sink.
+/// resolves.
 ///
 /// Returns the rewritten schema and the applied `(old, new)` renames.
+/// [`warn_renames`] reports them.
 pub(super) fn resolve_reserved_column_collisions(
     descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &mut ConvertOptions,
-    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> (SchemaRef, Vec<(String, String)>) {
     let input_schema = descriptor.schema();
     let match_reserved = |name: &str| reserved_as(options, name);
@@ -7549,11 +7569,6 @@ pub(super) fn resolve_reserved_column_collisions(
             candidate.push('_');
         }
         taken.insert(candidate.to_ascii_lowercase());
-        diagnostics.warn(format!(
-            "input column {name:?} collides with the reserved overview column \
-             {reserved_name:?}; renaming the input column to {candidate:?} in \
-             the output (the reserved {reserved_name:?} column is authoritative)"
-        ));
         renames.push((name.to_string(), candidate.clone()));
         new_fields.push(Arc::new(
             Field::new(candidate, field.data_type().clone(), field.is_nullable())
@@ -12972,7 +12987,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames, vec![("level".to_string(), "level__".to_string())]);
         let names: Vec<_> = out.fields().iter().map(|f| f.name().clone()).collect();
@@ -12994,7 +13008,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(opts.sort_key.as_deref(), Some("level_"));
@@ -13096,7 +13109,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(renames.len(), 1);
         assert_eq!(
@@ -13117,7 +13129,6 @@ mod tests {
         let (out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut opts,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(renames.is_empty());
         assert_eq!(out, schema);
@@ -13140,7 +13151,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut off,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert!(
             renames.is_empty(),
@@ -13154,7 +13164,6 @@ mod tests {
         let (_out, renames) = resolve_reserved_column_collisions(
             &crate::resolved_schema::ResolvedSchema::resolve(&schema).unwrap(),
             &mut on,
-            &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(
             renames,

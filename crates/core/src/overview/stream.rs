@@ -3086,8 +3086,18 @@ fn preflight_with_memory_limit(
     // affects the footer statistics either pruning path reads. See the
     // full #288 rationale on the block below.
     let mut resolved = options.clone();
-    let (input_schema, renames) =
-        resolve_reserved_column_collisions(&descriptor, &mut resolved, diagnostics);
+    let (input_schema, renames) = resolve_reserved_column_collisions(&descriptor, &mut resolved);
+    let temporary = matches!(
+        overview,
+        Some((
+            _,
+            Pass2Strategy::RowsOnce {
+                layout: Layout::Working,
+                ..
+            }
+        ))
+    );
+    super::convert::warn_renames(&renames, options, temporary, diagnostics);
     let descriptor = descriptor.transformed(input_schema, &renames);
     let input_schema = descriptor.schema();
     let options = &resolved;
