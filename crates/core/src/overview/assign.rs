@@ -904,8 +904,7 @@ pub struct FeatureAssignment {
 
 /// Output of [`assign_levels`].
 ///
-/// `assignments` is parallel to the input `features` slice. Helper methods
-/// expand it into the per-level feature sets required by each spec mode.
+/// `assignments` is parallel to the input `features` slice.
 #[derive(Debug, Clone)]
 pub struct Assignment {
     /// Per-feature results, in input order.
@@ -4006,11 +4005,9 @@ mod tests {
             ],
             num_levels: 3,
         };
-        // Duplicating: feature appears at every level >= min_level.
         assert_eq!(out.drawn_at_level(0), vec![10]);
         assert_eq!(out.drawn_at_level(1), vec![10, 11]);
         assert_eq!(out.drawn_at_level(2), vec![10, 11, 12]);
-        // Partitioning: feature appears at exactly min_level.
         assert_eq!(out.entering_at_level(0), vec![10]);
         assert_eq!(out.entering_at_level(1), vec![11]);
         assert_eq!(out.entering_at_level(2), vec![12]);

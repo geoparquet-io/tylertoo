@@ -659,8 +659,7 @@ pub struct ConvertOptions {
     #[cfg_attr(feature = "cli", arg(help = format!("Rows per Arrow read batch, in the range {READ_BATCH_SIZE_MIN}..={READ_BATCH_SIZE_MAX}. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub read_batch_size: usize,
     /// Memory/throughput profile for the streaming pass-2 engine (#213/#212).
-    /// Default [`MemoryProfile::Auto`], resolved per mode + estimated output
-    /// size at convert entry. Changes only speed and peak memory, except for
+    /// Default [`MemoryProfile::Auto`]. Changes only speed and peak memory, except for
     /// large line inputs with default coalescing limits.
     #[serde(with = "super::config::spelled")]
     #[cfg_attr(feature = "cli", arg(
@@ -1044,10 +1043,8 @@ pub struct ConvertOptions {
     /// count, tie-breaks hash global row indices), so a coarse job that
     /// assigned only its own zooms would hand its shards a different pyramid.
     /// What this skips is pass-2 *materialization*: the levels finer than the
-    /// ceiling are never coalesced, assembled, buffered, spilled, encoded or
-    /// written, and the verbatim canonical level — the largest of all, and the
-    /// one the pipelined engine re-reads the whole input for — is not built at
-    /// all. The coarse job's output holds exactly the levels it exports, which
+    /// ceiling are never coalesced, assembled, encoded or
+    /// written. The coarse job's output holds exactly the levels it exports, which
     /// is exactly what [`ExportOptions::zoom_ceiling`] keeps.
     ///
     /// What it does NOT skip: the ladder cascade's *fine* steps. A coarse
@@ -1059,7 +1056,7 @@ pub struct ConvertOptions {
     /// Deliberately **not fingerprinted** (absent from the convert plan's
     /// options digest): a capped coarse job and a full run save a
     /// byte-identical plan, which is the invariant every data shard depends
-    /// on. Streaming pipeline and a [`LevelPlan::ZoomRange`] plan only (a GSD
+    /// on. A [`LevelPlan::ZoomRange`] plan only (a GSD
     /// ladder has no zoom to compare against), and never
     /// together with [`shard`](Self::shard). Default `None` — every planned
     /// level is built.
@@ -6277,8 +6274,7 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 /// answers "does not beat" in BOTH directions for one, which is not a strict
 /// weak order — the incumbent of a cell then keeps it whatever the keys say
 /// (inverting the documented "larger key wins" rule), and `sort_by` is
-/// entitled to permute or panic on it, which would break byte-identity
-/// between the two engines. Infinities are ordered, but they are nodata in
+/// entitled to permute or panic on it. Infinities are ordered, but they are nodata in
 /// this position just as much as a NaN is, and a rank of "larger than every
 /// real value" is not something an attribute column means to say.
 ///
@@ -7081,9 +7077,7 @@ pub(super) fn level_schemas(
 }
 
 /// The name an output of `options` takes that a source column `name` would
-/// collide with, whatever its case. Beyond the per-level engines' columns
-/// these are the feature-once file's: `extent`, `levels`, and `levels_X` for
-/// each count or accumulated column `X`, which may itself gain a `_` here.
+/// collide with, whatever its case.
 fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
     let counts = [
         (options.cluster, POINT_COUNT_COLUMN),
@@ -7522,12 +7516,6 @@ impl CoalesceGuard {
 /// when the ceiling is the default ([`CoalesceGuard`], #449). Logs when the guard trips (the file
 /// still carries the `coalesced_count` column, all 1, and the coalescing
 /// provenance).
-///
-/// Pure in its inputs: both engines evaluate it over the same two totals
-/// (the streaming engine additionally stops *collecting* as soon as the
-/// running totals cross, which is why its totals are still exact — see
-/// [`super::stream`]), so the verdict — and therefore the output — is
-/// identical between them and across read-batch sizes.
 pub(super) fn coalesce_effective(
     options: &ConvertOptions,
     budget: &super::memory::MemoryBudget,
