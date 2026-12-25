@@ -636,9 +636,20 @@ pub(super) fn fill_tile_bytes(opts: &ExportOptions) -> usize {
 /// What [`build_mvt`] needs from a tile feature: a plain member, or a member
 /// with others merged into it (#745).
 pub(super) trait TileFeature: Sync {
-    fn geometry(&self) -> &Geometry<f64>;
+    /// Its own geometry, without the parts of members merged into it.
+    fn own_geometry(&self) -> &Geometry<f64>;
+    /// The coordinates it draws, those of merged members included.
     fn coords_count(&self) -> usize {
-        self.geometry().coords_count()
+        self.own_geometry().coords_count()
+    }
+    /// Encode what it draws for a tile.
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        EncodedFeatureGeometry::encode(self.own_geometry(), tb, extent, diagnostics)
     }
     fn properties(&self) -> &SharedProps;
     fn feature_id(&self) -> Option<u64>;
@@ -654,7 +665,7 @@ impl TileFeature for Member {
         JOINT_LAYER_READS.with(|n| n.set(n.get() + 1));
         self.layer
     }
-    fn geometry(&self) -> &Geometry<f64> {
+    fn own_geometry(&self) -> &Geometry<f64> {
         &self.geom
     }
     fn properties(&self) -> &SharedProps {
@@ -680,8 +691,16 @@ impl TileFeature for coalesce_valve::Merged<'_> {
     fn layer(&self) -> u16 {
         self.target.layer
     }
-    fn geometry(&self) -> &Geometry<f64> {
-        self.geometry()
+    fn own_geometry(&self) -> &Geometry<f64> {
+        &self.target.geom
+    }
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        self.encode(tb, extent, diagnostics)
     }
     fn coords_count(&self) -> usize {
         self.coords_count()
@@ -704,8 +723,16 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
     fn layer(&self) -> u16 {
         (**self).layer()
     }
-    fn geometry(&self) -> &Geometry<f64> {
-        (**self).geometry()
+    fn own_geometry(&self) -> &Geometry<f64> {
+        (**self).own_geometry()
+    }
+    fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
+        (**self).encode(tb, extent, diagnostics)
     }
     fn coords_count(&self) -> usize {
         (**self).coords_count()
@@ -1208,7 +1235,7 @@ pub(super) fn build_mvt<M: TileFeature>(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     build_mvt_with(gzip_cache, members, opts, fill, |m| {
-        EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
+        m.encode(tb, opts.extent, diagnostics)
     })
 }
 
@@ -1227,7 +1254,7 @@ pub(super) fn build_tile_layers<M: TileFeature>(
         return build_mvt(cache, members, tb, opts, fill, diagnostics);
     }
     build_tile_layers_with(cache, layers, members, opts, fill, |m| {
-        EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
+        m.encode(tb, opts.extent, diagnostics)
     })
 }
 

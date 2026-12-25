@@ -1474,18 +1474,22 @@ fn a_single_wave_level_joins_the_open_group_when_it_alone_fits_the_cap() {
     assert_eq!(plan_level_groups(&over, 40, (true, true)), vec![0..2, 2..3]);
 }
 
-/// #817: a group's members in flight never exceed the export's largest
-/// wave, or the narrowest wave of full partitions when that is larger,
-/// plus the slack, and never the member cap.
+/// #817: under `bounded` a group's members in flight never exceed the
+/// export's largest wave plus the slack, and never the member cap. `auto`
+/// and `speed` hold up to the member cap, however small the waves are.
 #[test]
-fn the_in_flight_cap_is_the_largest_wave() {
+fn the_in_flight_cap_is_the_largest_wave_under_bounded() {
     let plans = vec![
         plan_with_members(3, &[10], 6),
         plan_with_members(4, &[20], 6),
         plan_with_members(5, &[30], 6),
     ];
     let cap = |member_cap, plans: &[LevelPlan], target| {
-        group_schedule(member_cap, plans, target, MemoryProfile::Auto)
+        for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+            let gate = group_schedule(member_cap, plans, target, profile).1;
+            assert_eq!((gate.cap, gate.single_wave_cap), (member_cap, member_cap));
+        }
+        group_schedule(member_cap, plans, target, MemoryProfile::Bounded)
             .1
             .cap
     };
@@ -1498,12 +1502,7 @@ fn the_in_flight_cap_is_the_largest_wave() {
         plan_with_members(5, &[3; 12], 6),
     ];
     assert_eq!(cap(100, &multi, 1), with_wave_slack(18));
-    // The narrowest wave of full partitions is the floor, and the serial
-    // cap stays 0.
-    assert_eq!(
-        cap(1_000, &plans, 64),
-        with_wave_slack(64 * PARTITION_WAVE_MIN)
-    );
+    // The serial cap stays 0.
     assert_eq!(cap(0, &plans, 64), 0);
 }
 
@@ -1550,12 +1549,7 @@ fn bounded_admits_the_next_wave_beside_the_last_partitions_of_the_one_before() {
     let narrowed = vec![plan_with_members(5, &[4; 16], 2)];
     let (_, gate) = group_schedule(1_000, &narrowed, 100, MemoryProfile::Bounded);
     assert_eq!(gate.cap, with_wave_slack(8));
-    // Auto takes the same slack; a member cap below the wave still
-    // bounds it.
-    assert_eq!(
-        group_schedule(1_000, &plans, 1, MemoryProfile::Auto).1.cap,
-        36
-    );
+    // A member cap below the wave still bounds it.
     assert_eq!(
         group_schedule(30, &plans, 1, MemoryProfile::Bounded).1.cap,
         30
@@ -1795,6 +1789,75 @@ fn a_stalled_coarse_wave_bounds_the_encoded_waves_queued_behind_it() {
     }
 }
 
+/// Waves behind a stalled one encode as far as the cap's bytes go under
+/// `auto`; `bounded` does not count what they queue, so it lets one wave
+/// ahead of the write.
+#[test]
+fn waves_behind_a_stalled_one_go_on_encoding_within_the_cap() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    // Two single-wave levels, then a z6 level of four waves: one member a
+    // tile and one tile a partition, far below the cap's bytes.
+    let point = |k: usize| {
+        let (x, y) = ((k % 64) as f64, (k / 64) as f64);
+        Geometry::Point(Point::new(-177.3 + 5.625 * x, -60.3 + 8.0 * y))
+    };
+    let tiles = 4 * resolve_partition_wave(PARTITION_WAVE_AUTO);
+    write_mode_fixture(
+        input.path(),
+        &[
+            (vec![0], vec![point(0)]),
+            (vec![1], vec![point(1)]),
+            ((0..tiles as i64).collect(), (0..tiles).map(point).collect()),
+        ],
+        Mode::Duplicating,
+        64,
+    );
+    let run = |profile: MemoryProfile, concurrent_levels: bool| {
+        let opts = ExportOptions {
+            layer_name: "stall".to_string(),
+            profile,
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let run = export_pmtiles_run(
+            input.path(),
+            out.path(),
+            &opts,
+            1,
+            &Pass2Knobs {
+                stall_first_wave: true,
+                budget_available: Some(64 << 30),
+                ..knobs(false, None, concurrent_levels)
+            },
+        )
+        .unwrap();
+        (std::fs::read(out.path()).unwrap(), run)
+    };
+    let (serial_bytes, serial) = run(MemoryProfile::Auto, false);
+    assert_eq!(serial.wave_starts[2].len(), 4);
+    for profile in [
+        MemoryProfile::Auto,
+        MemoryProfile::Speed,
+        MemoryProfile::Bounded,
+    ] {
+        let (bytes, run) = run(profile, true);
+        let queued = match profile {
+            _ if rayon::current_num_threads() == 1 => 0,
+            MemoryProfile::Bounded => 1,
+            _ => 5,
+        };
+        assert_eq!(run.work.peak_queued_waves, queued, "{profile:?}");
+        // The z6 store's fill reserves what can be in flight beside it, not
+        // the whole cap: the rest is the store's own.
+        let fills = &run.work.fill_grants;
+        assert!(
+            fills.len() == 1 && fills.iter().all(|&(held, units)| units <= held + tiles),
+            "{profile:?}: {fills:?}"
+        );
+        assert_eq!(bytes, serial_bytes, "{profile:?}");
+    }
+}
+
 /// An early fill's wave grant covers every member still in flight, even
 /// a preceding wave the gate let past its cap because nothing else was
 /// held.
@@ -1876,18 +1939,21 @@ fn level_group_member_cap_respects_the_wave_ram_budget() {
         level_group_member_cap(6, 32_768, price(600), 0, MemoryProfile::Auto, None),
         6 * 32_768
     );
-    // Roomy RAM never widens past the wave-shaped cap.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            price(100),
-            0,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(256 * GIB)))
-        ),
-        6 * 32_768
-    );
+    // Roomy RAM: a fixed number of packed bytes a slot, so cheap members
+    // leave room for the waves behind the one that encodes. Members too
+    // heavy for that keep the wave-shaped cap, and `bounded` always does.
+    let roomy = MemoryBudget::with_available(Some(256 * GIB));
+    let cap =
+        |bytes, profile| level_group_member_cap(16, 32_768, price(bytes), 0, profile, Some(&roomy));
+    for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+        assert_eq!(
+            cap(1024, profile) as u64,
+            16 * GROUP_SLOT_BYTES / 1024,
+            "{profile:?}"
+        );
+        assert_eq!(cap(16 * 1024, profile), 16 * 32_768, "{profile:?}");
+    }
+    assert_eq!(cap(1024, MemoryProfile::Bounded), 16 * 32_768);
     // Tight RAM narrows it: 1 GiB × 0.5 / 2000 B resident = 268_435.
     assert_eq!(
         level_group_member_cap(
@@ -3841,6 +3907,21 @@ fn price_samples_are_chunked_by_the_budget_to_the_same_floors() {
     let (tight, chunked) = chunks(64 << 10);
     assert_eq!(chunked, 4);
     assert_eq!(tight, roomy);
+}
+
+/// `bounded` samples a fixed amount at once, however much memory the machine
+/// has, and always a tile.
+#[test]
+fn bounded_samples_a_fixed_amount_at_once() {
+    let budget = MemoryBudget::with_available(Some(256 << 30));
+    let tiles = |profile, bytes| tiles_a_chunk(profile, &budget, Price::model(bytes));
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 20), 128);
+    assert_eq!(tiles(MemoryProfile::Bounded, 8 << 30), 1);
+    assert!(tiles(MemoryProfile::Auto, 8 << 20) > 128);
+    let small = MemoryBudget::with_available(Some(64 << 20));
+    let price = Price::model(8 << 20);
+    let tight = tiles_a_chunk(MemoryProfile::Bounded, &small, price);
+    assert_eq!(tight, tiles_a_chunk(MemoryProfile::Auto, &small, price));
 }
 
 /// #919: a large polygon sampled by many tiles is clipped once a sample,

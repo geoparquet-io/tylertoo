@@ -36,10 +36,11 @@
 //!   regular grid, where every gap is equal, that never merges anything,
 //!   because the test is `gap < mingap`.
 
-use geo::{BoundingRect, CoordsIter, Geometry, LineString, MultiLineString, MultiPolygon, Polygon};
+use geo::{BoundingRect, CoordsIter, Geometry};
 use rayon::prelude::*;
 
 use super::{ExportOptions, Member, SharedProps, TileBounds};
+use crate::mvt::EncodedFeatureGeometry;
 
 /// The gap of a member with no predecessor in its tile, or with no bbox.
 /// Never below any threshold, so such a member is never merged.
@@ -175,38 +176,34 @@ fn merge_kind(g: &Geometry<f64>) -> Option<MergeKind> {
     }
 }
 
-/// A tile feature after merging: a kept member and the geometry it now
-/// carries (its own, plus the parts of every member merged into it).
+/// A tile feature after merging: a kept member and the members whose parts it
+/// now carries besides its own.
 pub(super) struct Merged<'a> {
     pub(super) target: &'a Member,
     ordered: &'a [&'a Member],
-    /// Cached polygon encoding uses only member indices. Materialize the
-    /// concatenated geometry only for plain encoding (lines or fallback).
-    #[expect(
-        clippy::disallowed_types,
-        reason = "per-feature lazy geometry shared by parallel encoders; no diagnostic globals"
-    )]
-    geom: std::sync::OnceLock<Geometry<f64>>,
     /// How many members were merged into this one.
     pub(super) absorbed: usize,
-    /// The members `geom` is made of, as indices into the `ordered` slice
+    /// The members its geometry is made of, as indices into the `ordered` slice
     /// given to [`coalesce_members`]: the kept member, then each merged one
     /// in the order its parts are appended (#758).
     pub(super) members: Vec<usize>,
 }
 
 impl Merged<'_> {
-    pub(super) fn geometry(&self) -> &Geometry<f64> {
+    /// Encode its geometry for a tile. The parts are never concatenated: on
+    /// a coarse tile of a coverage that held most of the tile's coordinates a
+    /// second time.
+    pub(super) fn encode(
+        &self,
+        tb: &TileBounds,
+        extent: u32,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> EncodedFeatureGeometry {
         if self.absorbed == 0 {
-            &self.target.geom
-        } else {
-            self.geom.get_or_init(|| {
-                concat_geometry(
-                    &self.target.geom,
-                    self.members[1..].iter().map(|&i| self.ordered[i]),
-                )
-            })
+            return EncodedFeatureGeometry::encode(&self.target.geom, tb, extent, diagnostics);
         }
+        let parts = self.members.iter().map(|&i| &self.ordered[i].geom);
+        EncodedFeatureGeometry::encode_merged(parts, tb, extent, diagnostics)
     }
 
     /// Same count as the concatenated geometry, without deep copies just
@@ -282,61 +279,11 @@ pub(super) fn coalesce_members<'a>(
             Merged {
                 target,
                 ordered,
-                geom: Default::default(),
                 absorbed: n,
                 members,
             }
         })
         .collect()
-}
-
-/// The target's geometry with every absorbed member's parts appended, as one
-/// multi-geometry of the target's kind.
-fn concat_geometry<'a>(
-    target: &Geometry<f64>,
-    absorbed: impl Iterator<Item = &'a Member>,
-) -> Geometry<f64> {
-    match merge_kind(target) {
-        Some(MergeKind::Polygon) => {
-            let mut polys: Vec<Polygon<f64>> = Vec::new();
-            push_polygons(target, &mut polys);
-            for m in absorbed {
-                push_polygons(&m.geom, &mut polys);
-            }
-            Geometry::MultiPolygon(MultiPolygon(polys))
-        }
-        Some(MergeKind::Line) => {
-            let mut lines: Vec<LineString<f64>> = Vec::new();
-            push_lines(target, &mut lines);
-            for m in absorbed {
-                push_lines(&m.geom, &mut lines);
-            }
-            Geometry::MultiLineString(MultiLineString(lines))
-        }
-        // Points and collections are never merge targets.
-        None => target.clone(),
-    }
-}
-
-fn push_polygons(g: &Geometry<f64>, out: &mut Vec<Polygon<f64>>) {
-    #[cfg(test)]
-    crate::valve_counter::clone_polygons(g);
-    match g {
-        Geometry::Polygon(p) => out.push(p.clone()),
-        Geometry::MultiPolygon(mp) => out.extend(mp.0.iter().cloned()),
-        Geometry::Rect(r) => out.push(r.to_polygon()),
-        Geometry::Triangle(t) => out.push(t.to_polygon()),
-        _ => {}
-    }
-}
-
-fn push_lines(g: &Geometry<f64>, out: &mut Vec<LineString<f64>>) {
-    match g {
-        Geometry::LineString(l) => out.push(l.clone()),
-        Geometry::MultiLineString(ml) => out.extend(ml.0.iter().cloned()),
-        Geometry::Line(l) => out.push(LineString::from(vec![l.start, l.end])),
-        _ => {}
-    }
 }
 
 /// The gaps the threshold is chosen from: those of the members that can
@@ -389,7 +336,10 @@ pub(super) fn next_mingap(gaps: &mut [u64], keep_fraction: f64, current: u64) ->
 mod tests {
     use std::sync::Arc;
 
-    use geo::{coord, line_string, point, polygon, Rect};
+    use geo::{
+        coord, line_string, point, polygon, LineString, MultiLineString, MultiPolygon, Polygon,
+        Rect,
+    };
 
     use super::*;
 
@@ -424,11 +374,130 @@ mod tests {
         Geometry::LineString(line_string![(x: x, y: 0.0), (x: x + 1.0, y: 1.0)])
     }
 
+    /// The one multi-geometry `m` draws: the target's parts, then every absorbed
+    /// member's. The encoder's reference: it never builds it.
+    fn concat_geometry(m: &Merged<'_>) -> Geometry<f64> {
+        let target = &m.target.geom;
+        if m.absorbed == 0 {
+            return target.clone();
+        }
+        let absorbed = m.members[1..].iter().map(|&i| m.ordered[i]);
+        match merge_kind(target) {
+            Some(MergeKind::Polygon) => {
+                let mut polys: Vec<Polygon<f64>> = Vec::new();
+                push_polygons(target, &mut polys);
+                for m in absorbed {
+                    push_polygons(&m.geom, &mut polys);
+                }
+                Geometry::MultiPolygon(MultiPolygon(polys))
+            }
+            Some(MergeKind::Line) => {
+                let mut lines: Vec<LineString<f64>> = Vec::new();
+                push_lines(target, &mut lines);
+                for m in absorbed {
+                    push_lines(&m.geom, &mut lines);
+                }
+                Geometry::MultiLineString(MultiLineString(lines))
+            }
+            // Points and collections are never merge targets.
+            None => target.clone(),
+        }
+    }
+
+    fn push_polygons(g: &Geometry<f64>, out: &mut Vec<Polygon<f64>>) {
+        match g {
+            Geometry::Polygon(p) => out.push(p.clone()),
+            Geometry::MultiPolygon(mp) => out.extend(mp.0.iter().cloned()),
+            Geometry::Rect(r) => out.push(r.to_polygon()),
+            Geometry::Triangle(t) => out.push(t.to_polygon()),
+            _ => {}
+        }
+    }
+
+    fn push_lines(g: &Geometry<f64>, out: &mut Vec<LineString<f64>>) {
+        match g {
+            Geometry::LineString(l) => out.push(l.clone()),
+            Geometry::MultiLineString(ml) => out.extend(ml.0.iter().cloned()),
+            Geometry::Line(l) => out.push(LineString::from(vec![l.start, l.end])),
+            _ => {}
+        }
+    }
+
     fn polygon_count(g: &Geometry<f64>) -> usize {
         match g {
             Geometry::Polygon(_) => 1,
             Geometry::MultiPolygon(mp) => mp.0.len(),
             _ => 0,
+        }
+    }
+
+    /// A merged feature encodes to what its concatenated geometry does:
+    /// polygons that overlap, touch, have a hole or vanish on the grid, and
+    /// lines of one part, of many, and too short to draw.
+    #[test]
+    fn a_merged_feature_encodes_as_its_concatenation() {
+        let tb = TileBounds::new(0., 0., 64., 64.);
+        let shift = |g: Geometry<f64>, x: f64| {
+            use geo::MapCoords;
+            g.map_coords(|c| coord! { x: c.x * 4. + x, y: c.y * 4. + 7. })
+        };
+        let hole = Geometry::Polygon(Polygon::new(
+            LineString::from(vec![(0., 0.), (9., 0.), (9., 9.), (0., 9.), (0., 0.)]),
+            vec![LineString::from(vec![
+                (3., 3.),
+                (6., 3.),
+                (6., 6.),
+                (3., 3.),
+            ])],
+        ));
+        let tiny = Geometry::Rect(geo::Rect::new((40., 40.), (40.0001, 40.0001)));
+        let polygons = [
+            shift(square(0.), 1.),
+            shift(square(0.), 3.),
+            Geometry::MultiPolygon(MultiPolygon(vec![])),
+            hole,
+            tiny.clone(),
+            Geometry::MultiPolygon(MultiPolygon(
+                [shift(square(0.), 20.), shift(square(0.), 24.)]
+                    .map(|g| Polygon::try_from(g).unwrap())
+                    .to_vec(),
+            )),
+        ];
+        let part = LineString::from(vec![(5., 5.), (9., 30.), (2., 1.)]);
+        let point = LineString::from(vec![(5., 5.)]);
+        let lines = [
+            shift(line(0.), 1.),
+            Geometry::MultiLineString(MultiLineString(vec![part.clone(), point.clone(), part])),
+            Geometry::LineString(point.clone()),
+            Geometry::Line(geo::Line::new((1., 2.), (3., 4.))),
+        ];
+        let empty = || Geometry::MultiPolygon(MultiPolygon(vec![]));
+        for (geoms, drawn) in [
+            (polygons.to_vec(), true),
+            (lines.to_vec(), true),
+            (vec![tiny.clone(), tiny], false),
+            (
+                vec![
+                    Geometry::LineString(point.clone()),
+                    Geometry::LineString(point),
+                ],
+                false,
+            ),
+            (vec![empty(), empty()], false),
+        ] {
+            let (ms, gaps): (Vec<Member>, Vec<u64>) = (0..)
+                .zip(geoms)
+                .map(|(i, g)| member(i, g, if i == 0 { GAP_NONE } else { 1 }, 0))
+                .unzip();
+            let ordered: Vec<&Member> = ms.iter().collect();
+            let merged = coalesce_members(&ordered, &gaps, 2);
+            assert_eq!(merged.len(), 1);
+            let silent = &crate::diagnostics::Diagnostics::silent();
+            let whole = concat_geometry(&merged[0]);
+            let want = EncodedFeatureGeometry::encode(&whole, &tb, 4096, silent);
+            let got = merged[0].encode(&tb, 4096, silent);
+            assert_eq!(matches!(got, EncodedFeatureGeometry::Parts(_)), drawn);
+            assert_eq!(got, want);
         }
     }
 
@@ -470,7 +539,7 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].absorbed, 2);
         assert_eq!(merged[0].coords_count(), 14);
-        assert_eq!(merged[0].geometry().coords_count(), 14);
+        assert_eq!(concat_geometry(&merged[0]).coords_count(), 14);
     }
 
     #[test]
@@ -600,7 +669,7 @@ mod tests {
             "gaps below 10 merge into the kept polygon before them"
         );
         assert_eq!(out[0].absorbed, 1);
-        assert_eq!(polygon_count(out[0].geometry()), 2);
+        assert_eq!(polygon_count(&concat_geometry(&out[0])), 2);
         assert_eq!(out[1].absorbed, 1);
         // The kept member's id and attributes win.
         assert_eq!(out[0].target.id, Some(0));
@@ -611,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_threshold_merges_nothing_and_borrows_geometry() {
+    fn zero_threshold_merges_nothing() {
         let (ms, gaps): (Vec<Member>, Vec<u64>) = [
             member(0, square(0.0), GAP_NONE, 0),
             member(1, square(1.0), 0, 0),
@@ -621,9 +690,7 @@ mod tests {
         let ordered: Vec<&Member> = ms.iter().collect();
         let out = coalesce_members(&ordered, &gaps, 0);
         assert_eq!(out.len(), 2);
-        assert!(out
-            .iter()
-            .all(|m| std::ptr::eq(m.geometry(), &m.target.geom)));
+        assert!(out.iter().all(|m| m.absorbed == 0));
     }
 
     #[test]
@@ -659,7 +726,9 @@ mod tests {
         let out = coalesce_members(&ordered, &gaps, 10);
         let seqs: Vec<(u64, usize)> = out.iter().map(|m| (m.target.seq, m.absorbed)).collect();
         assert_eq!(seqs, [(0, 1), (1, 1), (2, 0)]);
-        assert!(matches!(out[1].geometry(), Geometry::MultiLineString(ml) if ml.0.len() == 2));
+        assert!(
+            matches!(concat_geometry(&out[1]), Geometry::MultiLineString(ml) if ml.0.len() == 2)
+        );
         // Each feature names its members by their index in `ordered`, kept
         // member first, in the order their parts are appended (#758).
         let members: Vec<&[usize]> = out.iter().map(|m| m.members.as_slice()).collect();
