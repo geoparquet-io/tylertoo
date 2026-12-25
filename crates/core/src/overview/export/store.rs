@@ -1018,7 +1018,8 @@ impl MemberStore {
             let encoded: Vec<(Vec<u8>, usize)> = members
                 .par_chunks(SPILL_SEGMENT_MEMBERS)
                 .map(|chunk| {
-                    let mut buf = Vec::new();
+                    let bytes = chunk.iter().map(member_bytes_estimate).sum();
+                    let mut buf = Vec::with_capacity(bytes);
                     put_u64(&mut buf, chunk.len() as u64);
                     for m in chunk {
                         encode_member(&mut buf, m, &spill.names);

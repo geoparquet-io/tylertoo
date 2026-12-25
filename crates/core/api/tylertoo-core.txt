@@ -1290,6 +1290,10 @@ impl core::marker::UnsafeUnpin for tylertoo_core::InvalidFeatureIdReason
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::InvalidFeatureIdReason
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::InvalidFeatureIdReason
 #[non_exhaustive] pub enum tylertoo_core::InvalidOption
+#[non_exhaustive] pub tylertoo_core::InvalidOption::AmbiguousColumn
+pub tylertoo_core::InvalidOption::AmbiguousColumn::column: alloc::string::String
+pub tylertoo_core::InvalidOption::AmbiguousColumn::columns: alloc::vec::Vec<alloc::string::String>
+pub tylertoo_core::InvalidOption::AmbiguousColumn::option: alloc::string::String
 pub tylertoo_core::InvalidOption::AutoMaxZoomNeedsZoomRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::BandCoversCanonical
 pub tylertoo_core::InvalidOption::BandCoversCanonical::band: tylertoo_core::RepresentationBand

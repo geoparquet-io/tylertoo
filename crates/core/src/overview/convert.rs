@@ -2653,6 +2653,18 @@ pub enum InvalidOption {
          level would still receive the cascaded point"
     )]
     PointBandsNotPrefix,
+    /// An option's column is none of the input's by its exact name, and more
+    /// than one of them by a name that differs only in case.
+    #[error("{option} {column:?} matches the columns {columns:?}; name one in its exact case")]
+    #[non_exhaustive]
+    AmbiguousColumn {
+        /// The option.
+        option: String,
+        /// The column it names.
+        column: String,
+        /// The columns that differ from it only in case.
+        columns: Vec<String>,
+    },
     /// The entry-zoom column is not in the input.
     #[error("entry-zoom column {column:?} not found in the input schema")]
     #[non_exhaustive]
@@ -3837,6 +3849,17 @@ pub(super) fn with_file_names(
     options: &ConvertOptions,
 ) -> Result<ConvertOptions, ConvertError> {
     let schema = source.file_schema()?;
+    // Before the property selection, which may leave only one of them.
+    for (column, option) in knob_columns(options, &schema) {
+        if let Some(columns) = crate::resolved_schema::ambiguous_columns(&schema, &column) {
+            return Err(InvalidOption::AmbiguousColumn {
+                option,
+                column,
+                columns,
+            }
+            .into());
+        }
+    }
     let mut options = options.clone();
     rename_columns(
         &mut options,
