@@ -328,7 +328,7 @@ impl FeatureRow {
 /// `Some(255)` (reachable only through the public API) to 254, which every
 /// consumer already treats identically — both are `.min(finest)`-ed to the
 /// finest level, and both are "laddered" for the purpose of the grid bypass.
-const NO_ENTRY_LEVEL: u8 = u8::MAX;
+pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 
 /// The pass-1 feature table: the **column-major** store of what level
 /// assignment needs per input row (#543 item 2).
@@ -775,12 +775,9 @@ impl From<Vec<AssignFeature>> for FeatureTable {
 
 /// Thinning / visibility / sort configuration.
 ///
-/// Defaults: point thinning 4, line 1, polygon 1; line visibility 2,
-/// polygon 2; sort descending. Point thinning matches the cogp-rs
-/// reference; line thinning was retuned 2.0 → 1.0 after the 2026-07-02
-/// Portland-roads parameter sweep (corpus/SWEEPS.md): lt=1 keeps
-/// road networks visibly more continuous at coarse zooms, chosen by
-/// maintainer review of the true-scale sweep renders. Polygon
+/// Defaults: point thinning 2, line and polygon thinning off; line visibility
+/// 12, polygon 2; sort descending. See corpus/SWEEPS.md, Decision 14, for
+/// the point and line defaults. Polygon
 /// visibility was retuned 4.0 → 2.0 in the 2026-07-15 coarse-zoom
 /// sweep (#259, corpus/SWEEPS.md Decision 6): write-time RDP already
 /// drops polygons whose simplified exterior falls below the level
@@ -850,7 +847,7 @@ with_setters!(AssignConfig {
 /// With clustering, absorbed points are *summarized* (`point_count` +
 /// accumulated attributes) rather than dropped, so a much coarser grid is
 /// pure win: one dot per ~16 display pixels approaches the supercluster
-/// look (radius 40 px) while the non-clustered default (4.0) preserves
+/// look (radius 40 px) while the non-clustered default (2.0) preserves
 /// density for thin-only output. Chosen by maintainer review of the
 /// 2026-07-03 NYC pt={4,16,48} sweep (corpus/data/bench/q4/).
 ///
@@ -861,8 +858,9 @@ pub const CLUSTER_POINT_THINNING_DEFAULT: f64 = 16.0;
 impl Default for AssignConfig {
     fn default() -> Self {
         Self {
-            point_thinning: 4.0,
-            line_thinning: 1.0,
+            // #964: see `corpus/SWEEPS.md`.
+            point_thinning: 2.0,
+            line_thinning: 0.0,
             // #745: off. A thinning cell keeps one polygon per pixel-sized
             // cell by bbox centre, so a polygon whose centre lands in a
             // larger neighbour's cell (a parcel inside a ring-shaped one)
@@ -870,7 +868,7 @@ impl Default for AssignConfig {
             // and placeholder squares already handle polygons too small to
             // draw; on NZ Parcels this cost nothing (106 s against 110 s).
             polygon_thinning: 0.0,
-            line_visibility: 2.0,
+            line_visibility: 12.0,
             polygon_visibility: 2.0,
             sort_direction: SortDirection::Desc,
         }
@@ -2166,14 +2164,12 @@ impl Default for DensityBudgetConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            // tippecanoe's `-r 2.5`. The budget thins points only by default
-            // (#745), and on points 2.5 matches tippecanoe: 882k Overture places
-            // keep within 1% of tippecanoe 2.79.0's distinct points at z6-z13,
-            // where 1.65 kept 2-12x as many. The 256-feature floor protects
-            // sparse inputs. Supersedes the 1.65 calibrated on Portland roads
-            // (SWEEPS.md D2); see `corpus/SWEEPS.md`.
-            drop_rate: 2.5,
-            gamma: 1.5,
+            // DIVERGENCE FROM TIPPECANOE: gentler than its `-r 2.5`, which
+            // `--preset tippecanoe` restores, so that middle zooms still show
+            // where points are dense (#964, `corpus/SWEEPS.md`). Points only
+            // by default (#745).
+            drop_rate: 1.75,
+            gamma: 1.0,
             kinds: BudgetKinds::default(),
         }
     }
@@ -2689,7 +2685,7 @@ mod tests {
     fn thinning_cfg() -> AssignConfig {
         AssignConfig {
             polygon_thinning: 1.0,
-            ..AssignConfig::default()
+            ..super::super::convert::ConvertOptions::pre_964().assign
         }
     }
 
@@ -3601,10 +3597,11 @@ mod tests {
         let gsds = oracle_gsds();
         let cfg = thinning_cfg();
         // The oracle was taken with the budget on every kind (#745 made
-        // points the default) and at the then-default rate 1.65 (2.5 since).
+        // points the default) and at the then-default rate and gamma.
         let budget = DensityBudgetConfig {
             kinds: BudgetKinds::ALL,
             drop_rate: 1.65,
+            gamma: 1.5,
             ..DensityBudgetConfig::default()
         };
 
@@ -3906,9 +3903,7 @@ mod tests {
         // Same-size line vs polygon with explicitly different per-kind gates
         // (line 2, polygon 4 — the pre-#259 polygon default): a geometry
         // sized between the two gates is eligible as a line but not as a
-        // polygon at a given level. The default config now sets both gates
-        // to 2.0 (see `default_visibility_gates`), so this pins explicit
-        // values to keep exercising the per-kind independence.
+        // polygon at a given level.
         let g4 = gsd(4);
         let side = 3.0 * g4 / std::f64::consts::SQRT_2; // diag = 3*gsd4
         let mut line = poly(0, 0.0, 0.0, side, side);
@@ -3916,6 +3911,7 @@ mod tests {
         let polygon = poly(1, 1e7, 1e7, 1e7 + side, 1e7 + side); // far away cell
         let gsds = [gsd(4), gsd(8)];
         let cfg = AssignConfig {
+            line_visibility: 2.0,
             polygon_visibility: 4.0,
             ..AssignConfig::default()
         };
@@ -3931,11 +3927,11 @@ mod tests {
         // #259: the default polygon gate is 2.0 — the write-time RDP
         // collapse already imposes an effective ~2×GSD survival bar, so a
         // 4×GSD eligibility gate only starved coarse levels (see
-        // corpus/SWEEPS.md Decision 6). Line gate stays 2.0 (Portland
-        // sweep), points are never gated.
+        // corpus/SWEEPS.md Decision 6). #964 set the line gate to 12;
+        // points are never gated.
         let cfg = AssignConfig::default();
         assert_eq!(cfg.polygon_visibility, 2.0);
-        assert_eq!(cfg.line_visibility, 2.0);
+        assert_eq!(cfg.line_visibility, 12.0);
         assert_eq!(cfg.visibility_factor(FeatureKind::Point), 0.0);
     }
 
@@ -4358,9 +4354,8 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_keeps_n_over_two_point_five_per_level_for_points() {
-        // The default rate is tippecanoe's `-r 2.5`: each coarser level keeps
-        // `N / 2.5^(finest - L)` points, floored at MIN_DENSITY_LEVEL_FEATURES.
+    fn default_budget_keeps_n_over_the_drop_rate_per_level_for_points() {
+        // Each coarser level keeps `N / 1.75^(finest - L)` points (#964).
         let n = 10_000usize;
         let num_levels = 5u8;
         let feats: Vec<AssignFeature> = (0..n)
@@ -4377,8 +4372,8 @@ mod tests {
         let counts: Vec<usize> = (0..num_levels)
             .map(|l| out.duplicating_at_level(l).len())
             .collect();
-        // 10000/2.5^4 = 256, /2.5^3 = 640, /2.5^2 = 1600, /2.5 = 4000.
-        assert_eq!(counts, vec![256, 640, 1600, 4000, n]);
+        // 10000/1.75^4 = 1066, /1.75^3 = 1866, /1.75^2 = 3265, /1.75 = 5714.
+        assert_eq!(counts, vec![1066, 1866, 3265, 5714, n]);
     }
 
     #[test]

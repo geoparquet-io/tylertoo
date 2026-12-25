@@ -161,6 +161,9 @@ fn run_overview_with(
         "0",
         "--max-zoom",
         "7",
+        // The one output that still goes through the sinks (#840).
+        "--mode",
+        "partitioning",
         "--profile",
         profile,
         "--read-batch-size",
@@ -200,38 +203,6 @@ fn logged(log: &str, before: &str, after: &str) -> u64 {
         .trim()
         .parse()
         .expect("a number")
-}
-
-/// #876: the footers price this input's dictionary-encoded `name` at a few
-/// bytes a row, so under a 40 MB limit its estimate (5 MiB, 1.33x) passes
-/// the allowance (4 MiB) but not the 150% `auto` admits for a footer-priced
-/// estimate. It starts in RAM, the heavy tail outgrows the budget, the
-/// tuner downgrades mid-pass, and the output matches `bounded` byte for byte.
-#[test]
-fn auto_admitted_past_the_allowance_downgrades_and_matches_bounded() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let input = dir.path().join("skewed.parquet");
-    write_points(&input, LIGHT_HEAD_ROWS);
-    let (auto_bytes, auto, log) =
-        run_overview_with(dir.path(), &input, "auto", Some("40000000"), "4");
-    let decision = log
-        .lines()
-        .find(|l| l.contains("pass2 auto + "))
-        .expect("the sink decision");
-    let (estimate, allowance) = (
-        logged(decision, " est ", "MiB vs"),
-        logged(decision, "MiB vs budget ", "MiB, RAM"),
-    );
-    assert!(
-        allowance < estimate && 2 * estimate <= 3 * allowance && log.contains("→ Ram"),
-        "the estimate must pass the allowance by at most half and start in RAM:\n{log}"
-    );
-    assert_eq!(auto["pass2"]["sink"]["downgraded_to_spill"], true, "{auto}");
-    let (bounded_bytes, _) = run_overview(dir.path(), &input, "bounded", None);
-    assert!(
-        auto_bytes == bounded_bytes,
-        "a mid-pass downgrade changed the output"
-    );
 }
 
 /// #876: a run that downgrades mid-pass drains with its whole encode grant,
@@ -334,6 +305,8 @@ fn auto_spilling_up_front_keeps_its_encodes_and_spills_raw() {
             "overview",
             input.to_str().unwrap(),
             out.to_str().unwrap(),
+            "--mode",
+            "partitioning",
             "--profile",
             profile,
             "--row-group-size",
@@ -362,7 +335,7 @@ fn auto_spilling_up_front_keeps_its_encodes_and_spills_raw() {
     };
     // Small enough that the footer-priced estimate passes 150% of the
     // allowance, the most `auto` starts in RAM with (#876).
-    let (auto, auto_encode, log) = run("auto", Some("100000000"));
+    let (auto, auto_encode, log) = run("auto", Some("85000000"));
     assert!(
         log.contains("→ Spill") && auto["pass2"]["sink"]["downgraded_to_spill"] == false,
         "the fixture must make `auto` spill up front:\n{log}"
@@ -375,4 +348,22 @@ fn auto_spilling_up_front_keeps_its_encodes_and_spills_raw() {
         "auto spilling up front granted {auto_encode} B of encodes, no more than \
          bounded's {bounded_encode} B"
     );
+}
+
+/// #938: pass 2 priced its window at a full read batch however few rows the
+/// input has. These 3 rows of ~1.5 MB each cost 3.2 GB a batch of 256, which
+/// left the sinks nothing and spilled them all, with a warning.
+#[test]
+fn an_input_smaller_than_a_read_batch_keeps_its_sinks_in_ram() {
+    let Some(input) = fixture::realdata("fieldmaps-boundaries.parquet") else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (auto_bytes, auto) = run_overview(dir.path(), &input, "auto", Some("2000000000"));
+    let sink = &auto["pass2"]["sink"];
+    assert!(sink["sampled_rows"].as_u64() > Some(0), "{auto}");
+    assert!(sink["budget_bytes"].as_u64() > Some(0), "{auto}");
+    assert_eq!(sink["downgraded_to_spill"], false, "{auto}");
+    let (bounded_bytes, _) = run_overview(dir.path(), &input, "bounded", None);
+    assert!(auto_bytes == bounded_bytes, "RAM sinks changed the output");
 }

@@ -287,6 +287,41 @@ fn a_bad_feature_id_is_named_by_its_level_and_input_row() {
     }
 }
 
+/// The points of an all-point file stop as deep as they did when the footer
+/// named its geometry types, also where polygons would collapse to points.
+#[test]
+fn variable_depth_stops_the_same_tiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.parquet");
+    let point = |i: u32| Point::new(f64::from(i % 30) * 9.0 - 130.0, f64::from(i / 30) * 9.0);
+    let points: Vec<_> = (0..180).map(|i| Some(Geometry::Point(point(i)))).collect();
+    let squares = (0..180).map(|i| Some(square(point(i).x(), point(i).y(), 0.4).into()));
+    let mixed: Vec<_> = points.iter().cloned().chain(squares.clone()).collect();
+    let mut stopped = Vec::new();
+    for geoms in [points, squares.collect(), mixed] {
+        write(&input, &geoms);
+        for collapse in [CollapseMode::Drop, CollapseMode::Point] {
+            let mut convert = zooms(0, 6);
+            convert.density.enabled = false;
+            convert.simplify.collapse = collapse;
+            let options = ExportOptions {
+                layer_name: "l".into(),
+                variable_depth: true,
+                ..Default::default()
+            };
+            let report = Overviews::new(&input, &convert, options.extent)
+                .check(&options, 300)
+                .unwrap();
+            stopped.push(report.variable_depth.unwrap().stopped_tiles);
+        }
+    }
+    assert_eq!(
+        stopped,
+        [1, 1, 1, 1, 1, 0],
+        "only mixed kinds prove nothing"
+    );
+}
+
 /// A product's row groups interleave: one from a coarse level may span the
 /// file, and must not have a sample read every group that starts before it.
 #[test]

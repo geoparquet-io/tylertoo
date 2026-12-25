@@ -310,7 +310,7 @@ pub(super) fn scan_all_levels_from(
                     return Ok(());
                 };
                 if let Some(vd) = vd.as_deref_mut() {
-                    let geometries = || row_geometries(&batch, geometry, plane);
+                    let kinds = || row_kinds(&batch, geometry, plane, (source, &bboxes));
                     let aligned = || -> Result<Vec<Option<TileBounds>>, ExportError> {
                         match source {
                             // Row-aligned, `None` for a null row. Every row passed
@@ -327,11 +327,7 @@ pub(super) fn scan_all_levels_from(
                                         .into()
                                     })
                             }
-                            ScanBboxSource::Packed => packed_batch_boxes(&batch, geometry, plane),
-                            ScanBboxSource::Geometry => Ok(geometries()?
-                                .iter()
-                                .map(|g| g.as_ref().and_then(|g| plane.geometry_box(g)))
-                                .collect()),
+                            ScanBboxSource::Packed | ScanBboxSource::Geometry => Ok(kinds()?.0),
                         }
                     };
                     ExportTimers::time(&timers.scan_size, || {
@@ -341,9 +337,8 @@ pub(super) fn scan_all_levels_from(
                             &bboxes,
                             &variable_depth::RowSource {
                                 bboxes: &aligned,
-                                geometries: &geometries,
+                                kinds: &kinds,
                             },
-                            plane,
                             opts,
                         )
                     })?;
@@ -410,16 +405,17 @@ fn packed_batch_boxes(
     file::packed_boxes(batch.column(geometry).as_ref(), plane)
 }
 
-/// Each row of a batch's geometry, `None` for a null one, as the file has it.
-fn row_geometries(
+/// Each row's box and whether it is a point, given the batch's boxes.
+fn row_kinds(
     batch: &RecordBatch,
     geometry: Option<&str>,
     plane: FilePlane,
-) -> Result<Vec<Option<Geometry<f64>>>, ExportError> {
+    (source, bboxes): (&ScanBboxSource, &[Option<TileBounds>]),
+) -> Result<variable_depth::RowKinds, ExportError> {
     let geom_idx = batch_geometry_index(batch, geometry)?;
-    if plane.crs.is_none() {
-        let rows = file::unpack(batch.column(geom_idx).as_ref(), 0..batch.num_rows(), plane)?;
-        return Ok(rows.into_iter().map(Some).collect());
+    if matches!(source, ScanBboxSource::Packed) {
+        let points = file::packed_points(batch.column(geom_idx).as_ref());
+        return Ok((bboxes.to_vec(), points));
     }
     let field = batch.schema().field(geom_idx).clone();
     let garr = from_arrow_array(batch.column(geom_idx).as_ref(), &field)
@@ -432,7 +428,13 @@ fn row_geometries(
         &mut out,
         &crate::diagnostics::Diagnostics::silent(),
     )?;
-    Ok(out)
+    Ok(out
+        .iter()
+        .map(|g| {
+            let point = matches!(g, Some(Geometry::Point(_) | Geometry::MultiPoint(_)));
+            (g.as_ref().and_then(|g| plane.geometry_box(g)), point)
+        })
+        .unzip())
 }
 
 /// Read-ahead per reader of [`send_bands`], in batches: the scan's

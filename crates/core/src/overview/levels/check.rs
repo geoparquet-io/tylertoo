@@ -59,6 +59,7 @@ pub(in crate::overview) fn validate(
             format!("row group {g} holds rows of more than one level"),
         ),
     }
+    report.check_complete(footer.meta.generalization.as_ref());
     let checked = rows(&file, metadata, &footer).and_then(|(n, drawn)| {
         stored_once(&file, metadata, &footer)?;
         counted(&drawn, &footer).map(|()| n)

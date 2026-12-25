@@ -60,6 +60,9 @@ pub(in crate::overview) struct LevelsWriterOptions {
     pub full_column_stats: bool,
     /// The source's `geo` primary column.
     pub primary_column: Option<String>,
+    /// The other geometry columns whose source says their CRS is not known,
+    /// where declaring none would claim lon/lat.
+    pub unknown_crs: Vec<String>,
     /// [`super::super::writer::OverviewWriterOptions::source_is_subset`].
     pub source_is_subset: bool,
     /// Row groups that may encode at once.
@@ -161,6 +164,27 @@ impl From<MetaError> for WriterError {
 
 fn refused(message: impl Into<String>) -> WriterError {
     WriterError::Overview(message.into())
+}
+
+/// [`fold_geo_metadata`], for columns that can be null in every row of a batch,
+/// which then has an endless bbox, and hold 2D and 3D geometries, which then
+/// have one of X and Y.
+fn fold_group(
+    acc: &mut Option<GeoParquetMetadata>,
+    mut other: GeoParquetMetadata,
+) -> Result<(), String> {
+    for (name, column) in &mut other.columns {
+        column.bbox.take_if(|b| b.iter().any(|v| !v.is_finite()));
+        let folded = acc.as_mut().and_then(|a| a.columns.get_mut(name));
+        if let (Some(b), Some(a)) = (&mut column.bbox, folded.and_then(|c| c.bbox.as_mut())) {
+            if a.len() != b.len() {
+                for bbox in [a, b].into_iter().filter(|bbox| bbox.len() == 6) {
+                    *bbox = vec![bbox[0], bbox[1], bbox[3], bbox[4]];
+                }
+            }
+        }
+    }
+    fold_geo_metadata(acc, other)
 }
 
 impl LevelsWriter {
@@ -533,7 +557,7 @@ impl LevelsWriter {
                 if product {
                     for batch in &mut batches {
                         let (encoded, meta) = wkb_encode_chunk(&schema, primary.as_deref(), batch)?;
-                        fold_geo_metadata(&mut geo, meta)?;
+                        fold_group(&mut geo, meta)?;
                         *batch = align_to_target_schema(encoded, &file_schema)
                             .map_err(|e| e.to_string())?;
                     }
@@ -559,7 +583,7 @@ impl LevelsWriter {
             .map_err(|_| failure("a row group's encode did not run".to_string()))?
             .map_err(failure)?;
         if let Some(geo) = geo {
-            fold_geo_metadata(&mut self.geo, geo).map_err(WriterError::GeoParquet)?;
+            fold_group(&mut self.geo, geo).map_err(WriterError::GeoParquet)?;
         }
         let mut group = self.writer.next_row_group()?;
         for chunk in chunks {
@@ -597,7 +621,12 @@ impl LevelsWriter {
             self.writer
                 .append_key_value_metadata(KeyValue::new(key.to_string(), value));
         };
-        if let Some(geo) = &self.geo {
+        if let Some(geo) = &mut self.geo {
+            for name in &self.options.unknown_crs {
+                if let Some(column) = geo.columns.get_mut(name) {
+                    column.crs = Some(serde_json::Value::Null);
+                }
+            }
             put("geo", geo_metadata_json_deterministic(geo)?);
         }
         if self.options.source_is_subset {

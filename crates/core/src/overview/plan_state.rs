@@ -967,6 +967,10 @@ fn options_digest(o: &ConvertOptions) -> BTreeMap<String, String> {
     if let Some(bands) = &o.cell_bands {
         put("cell_bands", bands.clone());
     }
+    // Likewise: only an `auto` run whose thinning base is not its max zoom.
+    if let Some(base) = o.thinning_base_zoom {
+        put("thinning_base_zoom", base.to_string());
+    }
     m
 }
 

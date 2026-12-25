@@ -2418,6 +2418,10 @@ fn drain_sink(
 #[cfg(test)]
 mod spill_tests {
     use super::*;
+
+    /// The engine these tests are of; feature-once files need no sinks.
+    const PIPELINED: super::super::stream::Pass2Strategy =
+        super::super::stream::Pass2Strategy::Pipelined;
     use crate::input_set::ConvertSource;
     use arrow_array::{ArrayRef, Int64Array};
     use arrow_schema::{DataType, Field};
@@ -2519,7 +2523,9 @@ mod spill_tests {
             DRAIN_HEADROOM.with(|c| c.set(Some(1 << 30)));
             crate::decode::FAIL_DECODE_POOL.with(|c| c.set(fail_pool));
             let before = crate::decode::FAILED_DECODE_POOLS.with(std::cell::Cell::get);
-            let result = crate::overview::convert::convert_to_overviews(&input, &output, &options);
+            let result = crate::overview::convert::convert_to_overviews_strategy(
+                &input, &output, &options, PIPELINED,
+            );
             let failed = crate::decode::FAILED_DECODE_POOLS.with(std::cell::Cell::get) - before;
             crate::decode::FAIL_DECODE_POOL.with(|c| c.set(false));
             DRAIN_HEADROOM.with(|c| c.set(None));
@@ -2732,8 +2738,13 @@ mod spill_tests {
             .unwrap();
         let width = pool.install(|| {
             DRAIN_WIDTH.with(|c| c.set(0));
-            crate::overview::convert::convert_to_overviews(tin.path(), tout.path(), &options)
-                .unwrap();
+            crate::overview::convert::convert_to_overviews_strategy(
+                tin.path(),
+                tout.path(),
+                &options,
+                PIPELINED,
+            )
+            .unwrap();
             DRAIN_WIDTH.with(std::cell::Cell::get)
         });
         assert_eq!(
@@ -2767,9 +2778,13 @@ mod spill_tests {
                 ..Default::default()
             };
             SHARING.with(|c| c.set(None));
-            let meta =
-                crate::overview::convert::convert_to_overviews(tin.path(), tout.path(), &options)
-                    .unwrap();
+            let meta = crate::overview::convert::convert_to_overviews_strategy(
+                tin.path(),
+                tout.path(),
+                &options,
+                PIPELINED,
+            )
+            .unwrap();
             (meta.levels.len(), SHARING.with(std::cell::Cell::get))
         };
         assert_eq!(sharing(7, 8), (2, Some(false)));
@@ -2802,7 +2817,13 @@ mod spill_tests {
             ..Default::default()
         };
         TUNER_ARMING.with(|c| c.set((0, 0, 0)));
-        crate::overview::convert::convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+        crate::overview::convert::convert_to_overviews_strategy(
+            tin.path(),
+            tout.path(),
+            &options,
+            PIPELINED,
+        )
+        .unwrap();
         let (before, granted, armed) = TUNER_ARMING.with(std::cell::Cell::get);
         assert!(granted > 0, "the read holds a grant");
         assert_eq!(armed, before - granted);
@@ -2820,7 +2841,7 @@ mod spill_tests {
 
     fn measure_verbatim_spill(dir: &Path) -> Vec<(u64, u64)> {
         use super::super::convert::{
-            convert_to_overviews, ConvertOptions, GeneralizationOverrides, LevelPlan,
+            convert_to_overviews_strategy, ConvertOptions, GeneralizationOverrides, LevelPlan,
         };
         use geo::{Geometry, LineString, Polygon};
 
@@ -2859,7 +2880,7 @@ mod spill_tests {
             .lock()
             .unwrap()
             .insert(dir.to_path_buf(), Vec::new());
-        let report = convert_to_overviews(&input, &output, &options).unwrap();
+        let report = convert_to_overviews_strategy(&input, &output, &options, PIPELINED).unwrap();
         assert_eq!(report.levels.len(), 5);
         assert!(report
             .levels

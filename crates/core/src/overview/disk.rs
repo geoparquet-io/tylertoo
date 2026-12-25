@@ -1442,7 +1442,7 @@ mod tests {
 
     #[test]
     fn post_pass1_auto_ram_run_has_no_spill_component() {
-        use super::super::convert::{convert_to_overviews, LevelPlan};
+        use super::super::convert::{convert_to_overviews_strategy, LevelPlan};
 
         let logging = crate::test_log::install();
         let dir = tempfile::tempdir().unwrap();
@@ -1461,7 +1461,8 @@ mod tests {
             ..ConvertOptions::default()
         };
         crate::test_log::take_thread_lines();
-        convert_to_overviews(&input, dir.path().join("out.parquet"), &options).unwrap();
+        let out = dir.path().join("out.parquet");
+        convert_to_overviews_strategy(&input, out, &options, Pass2Strategy::Pipelined).unwrap();
         if logging {
             let lines = crate::test_log::take_thread_lines();
             let backing = lines

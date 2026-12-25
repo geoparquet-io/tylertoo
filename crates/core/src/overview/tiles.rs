@@ -39,10 +39,11 @@ use crate::error::Classify;
 use crate::input_set::ConvertSource;
 use crate::shard::{ShardRole, TileRange};
 
-/// `tylertoo tiles`'s default finest zoom, and [`TilesOptions::default`]'s.
+/// The CLI's finest zoom where automatic zoom selection does not apply.
+///
 /// (`overview` keeps [`ConvertOptions::default`]'s z6: an overview file is
 /// a level ladder, not a full tile pyramid.)
-pub const TILES_DEFAULT_MAX_ZOOM: u8 = 14;
+pub const TILES_FIXED_MAX_ZOOM: u8 = 14;
 
 /// What the facade reads: a path (file/dir/glob/URL/prefix, resolved by
 /// core's input resolution) or a manifest of explicit files/URLs (the CLI's
@@ -267,8 +268,17 @@ impl TilesShard {
 /// [`LevelPlan::ZoomRange`]'s requested minimum is declared even when the
 /// coarsest levels generalized to nothing, and its maximum declares an
 /// empty data shard's archive. With [`ConvertOptions::auto_max_zoom`] the
-/// facade resolves that maximum first, over the source it converts. A GSD
-/// ladder declares no requested range.
+/// facade resolves that maximum first, over the source it converts.
+/// The default enables `auto_max_zoom` with a z16 cap.
+/// To fix the zoom, replace `convert.levels`, or replace `convert` with
+/// `ConvertOptions::default().with_levels(...)`.
+/// To fix the zoom at 16, also set `convert.auto_max_zoom = false`.
+/// Setting `convert.levels` on the default fixes the zoom even if
+/// `auto_max_zoom` is still true; to cap auto at another zoom, replace
+/// `convert` with `ConvertOptions::default().with_levels(...).with_auto_max_zoom(true)`.
+/// The default gives way to z14 with an entry zoom, a representation,
+/// a tile range, or a shard, since these can name zooms auto may not reach.
+/// A GSD ladder declares no requested range.
 ///
 /// The facade derives a few export fields itself, so they must be left at
 /// their defaults ([`TilesOptions::validate`] refuses them otherwise):
@@ -367,8 +377,10 @@ impl Default for TilesOptions {
             convert: ConvertOptions {
                 levels: LevelPlan::ZoomRange {
                     min_zoom: 0,
-                    max_zoom: TILES_DEFAULT_MAX_ZOOM,
+                    max_zoom: super::auto_zoom::AUTO_MAX_ZOOM_CEILING,
                 },
+                auto_max_zoom: true,
+                max_zoom_unset: true,
                 ..ConvertOptions::default()
             },
             export: ExportOptions::default(),
@@ -420,6 +432,46 @@ const FACADE_OWNED_EXPORT_FIELDS: [(ExportField, &str); 8] = [
 ];
 
 impl TilesOptions {
+    /// Settle the finest zoom of a run that names none (#964): `auto`, or
+    /// [`TILES_FIXED_MAX_ZOOM`] where `auto` does not serve. An entry zoom, a
+    /// representation band or a tile range may name a zoom past the one
+    /// `auto` picks, and every job of a sharded build would sample the whole
+    /// input. `fixed` is what the options no longer show: a preset, whose
+    /// tool defaults to z14 too, and the frontends' own shard flags. A level
+    /// plan the caller replaced stands as it is.
+    pub(super) fn settle_max_zoom(&mut self, fixed: bool) {
+        let convert = &mut self.convert;
+        if !std::mem::take(&mut convert.max_zoom_unset) {
+            return;
+        }
+        let fixed = fixed
+            || convert.entry_zoom.is_some()
+            || !convert.representation.is_empty()
+            || self.export.tile_range.is_some()
+            || self.shard.is_some();
+        match &mut convert.levels {
+            LevelPlan::ZoomRange { max_zoom, .. }
+                if convert.auto_max_zoom
+                    && *max_zoom == super::auto_zoom::AUTO_MAX_ZOOM_CEILING =>
+            {
+                if fixed {
+                    *max_zoom = TILES_FIXED_MAX_ZOOM;
+                    convert.auto_max_zoom = false;
+                }
+            }
+            _ => convert.auto_max_zoom = false,
+        }
+    }
+
+    /// [`Self::settle_max_zoom`] for a Rust caller's options.
+    fn settled(&self) -> Cow<'_, Self> {
+        let mut options = Cow::Borrowed(self);
+        if self.convert.max_zoom_unset {
+            options.to_mut().settle_max_zoom(false);
+        }
+        options
+    }
+
     /// The export defaults of a `tiles` run (#761): [`ExportOptions::default`],
     /// or with `verbatim` [`ExportOptions::verbatim`] — no size cap, since a
     /// valve that sheds features to fit a byte budget is not verbatim
@@ -1114,6 +1166,7 @@ fn check_knob_columns(
 /// [`TilesOptions::validate`]'s, plus [`ConfigError::PlanOnlyDataShard`]
 /// and [`ConfigError::PlanOnlyWithoutSavePlan`], then the convert's.
 pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanReport, TilesError> {
+    let options = options.settled();
     options.validate_for(Run::PlanOnly)?;
     // #332: the plan is the feature zooms'; cells keep no plan state.
     let options = options.features();
@@ -1198,11 +1251,24 @@ pub(super) fn resolve_on_source<'a>(
     // The estimate's staged sample lands in the spill; place it where the
     // conversion will (#272) before the first chunk creates the file.
     super::convert::place_staging(source, &convert);
-    let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert)
-        .map_err(TilesError::Convert)?
-    {
-        Some(resolved) => Cow::Owned(resolved),
-        None => convert,
+    let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert) {
+        Ok(Some(resolved)) => Cow::Owned(resolved),
+        Ok(None) => convert,
+        // `auto` is the default, which must not fail a file with one location
+        // in it (#964).
+        Err(ConvertError::AutoZoomNoSignal { .. }) => {
+            let mut fixed = convert.into_owned();
+            fixed.auto_max_zoom = false;
+            if let LevelPlan::ZoomRange { min_zoom, max_zoom } = &mut fixed.levels {
+                *max_zoom = TILES_FIXED_MAX_ZOOM.clamp(*min_zoom, *max_zoom);
+                log::warn!(
+                    "[tiles] --max-zoom auto: fewer than two distinct locations and no \
+                     measurable extent to choose from; using z{max_zoom}"
+                );
+            }
+            Cow::Owned(fixed)
+        }
+        Err(e) => return Err(TilesError::Convert(e)),
     };
     if let Some(job) = shard {
         job.check_max_zoom(&convert.levels)?;
@@ -1245,7 +1311,15 @@ pub fn convert_to_pmtiles_observed(
     options: &TilesOptions,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
+    let options = &*options.settled();
     let config = options.validate()?;
+    let policy = options.convert.row_group_size_policy;
+    if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
+        log::info!(
+            "--row-group-size-policy {} applies to a kept overview; this run's is temporary",
+            policy.as_str()
+        );
+    }
     if let Some(column) = &options.layer_column {
         return super::layer_column::convert_by_layer(input, output, options, column);
     }
@@ -3165,8 +3239,9 @@ mod tests {
         };
         assert!(report.intermediate.retained);
         assert_eq!(report.intermediate.path, kept);
-        assert!(kept.exists(), "retained intermediate must survive");
-        assert!(has_geometry(&kept), "other readers need the source column");
+        let checked = crate::overview::check::validate_file(&kept).unwrap();
+        assert!(checked.is_valid(), "retained intermediate must survive");
+        assert!(has_geometry(&kept), "other readers need the source's");
     }
 
     /// The temp intermediate is read once by the export and removed, so it is
@@ -3970,13 +4045,49 @@ mod tests {
         let verbatim = TilesOptions::export_defaults(true);
         assert_eq!(verbatim.tile_size_limit, None);
         assert_eq!(verbatim.compressed_tile_size_limit, None);
+    }
+
+    /// #964: a Rust caller's default is `auto` as the frontends' is, and
+    /// gives way to z14 for the same options. A plan the caller set stands.
+    #[test]
+    fn the_default_max_zoom_settles_as_the_frontends_does() {
+        let zoom = |change: &dyn Fn(&mut TilesOptions)| {
+            let mut options = TilesOptions::default();
+            change(&mut options);
+            let convert = &options.settled().convert;
+            let LevelPlan::ZoomRange { max_zoom, .. } = convert.levels else {
+                panic!("a zoom plan")
+            };
+            (convert.auto_max_zoom, max_zoom)
+        };
+        assert_eq!(zoom(&|_| ()), (true, 16));
+        let entry = super::super::config::entry_zoom(None, 1, Some("v:0=4,1=12")).unwrap();
         assert_eq!(
-            TilesOptions::default().convert.levels,
-            LevelPlan::ZoomRange {
-                min_zoom: 0,
-                max_zoom: TILES_DEFAULT_MAX_ZOOM
-            }
+            zoom(&|o| o.convert.entry_zoom.clone_from(&entry)),
+            (false, 14)
         );
+        let range = crate::shard::TileRange::parse("1365..1366").unwrap();
+        assert_eq!(zoom(&|o| o.export.tile_range = Some(range)), (false, 14));
+        let levels = LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 8,
+        };
+        assert_eq!(zoom(&|o| o.convert.levels = levels.clone()), (false, 8));
+        // z16 by name, beside an entry zoom: `auto_max_zoom` off says so.
+        assert_eq!(
+            zoom(&|o| {
+                o.convert.auto_max_zoom = false;
+                o.convert.entry_zoom.clone_from(&entry);
+            }),
+            (false, 16)
+        );
+        // Named, not defaulted: `auto` stands beside an entry zoom.
+        let named = ConvertOptions {
+            auto_max_zoom: true,
+            entry_zoom: entry.clone(),
+            ..ConvertOptions::default()
+        };
+        assert_eq!(zoom(&|o| o.convert = named.clone()), (true, 6));
     }
 
     /// #822: the tippecanoe preset reaches the archive. A point 6.5 tile
@@ -4245,6 +4356,7 @@ mod tests {
                 TilesOptions {
                     convert: ConvertOptions {
                         auto_max_zoom: true,
+                        max_zoom_unset: false,
                         ..base.convert.clone()
                     },
                     ..base.clone()
@@ -4315,7 +4427,7 @@ mod tests {
                 },
                 representation: super::super::config::representation(Some("0-3:point,4-6:geom"))
                     .unwrap(),
-                ..TilesOptions::default().convert
+                ..ConvertOptions::default()
             },
             ..TilesOptions::default()
         };

@@ -243,6 +243,11 @@ impl Grid {
     }
 }
 
+/// Whether [`Grid::pack`] wrote `bytes` for a point or multipoint.
+pub(crate) fn is_packed_point(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(0 | 4))
+}
+
 /// Why bytes are no packed geometry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

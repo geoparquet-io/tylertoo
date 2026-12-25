@@ -3457,11 +3457,10 @@ fn a_permuted_overview_exports_the_same_archive_and_losses() {
         dir.path().join("permuted.parquet"),
     );
     write_wkb_input(&input, &squares, "Polygon");
-    for (mode, scope) in [
-        (Mode::Duplicating, ValveScope::Smooth),
-        (Mode::Duplicating, ValveScope::Tile),
-        (Mode::Partitioning, ValveScope::Smooth),
-    ] {
+    // A feature-once file's rows have one order, so only a level-banded one
+    // can be regrouped.
+    let mode = Mode::Partitioning;
+    for scope in [ValveScope::Smooth, ValveScope::Tile] {
         let mut convert = crate::overview::convert::ConvertOptions::default().with_levels(
             crate::overview::convert::LevelPlan::ZoomRange {
                 min_zoom: 5,
@@ -10866,7 +10865,7 @@ fn coalesced_count_is_left_off_canonical_tiles_and_kept_where_chains_merged() {
     }
     write_wkb_input(&input, &geoms, "LineString");
 
-    let opts = crate::overview::convert::ConvertOptions::default().with_levels(
+    let opts = crate::overview::convert::ConvertOptions::pre_964().with_levels(
         crate::overview::convert::LevelPlan::ZoomRange {
             min_zoom: 1,
             max_zoom: 12,

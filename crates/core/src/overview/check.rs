@@ -19,7 +19,9 @@ use tylertoo_io::Statistics;
 use crate::covering::find_bbox_column_indices;
 use crate::resolved_schema::ResolvedSchema;
 
-use super::level::{Mode, OverviewValidationError, OverviewsMeta, COGP_KEY, OVERVIEWS_KEY};
+use super::level::{
+    Generalization, Mode, OverviewValidationError, OverviewsMeta, COGP_KEY, OVERVIEWS_KEY,
+};
 use super::writer::LEVEL_COLUMN;
 
 /// The overviews-spec MAJOR version this validator supports (§3.8).
@@ -76,6 +78,20 @@ impl ValidationReport {
     /// readable; export separately enforces its recorded zoom ceiling (#541).
     pub(crate) fn read_failures(&self) -> impl Iterator<Item = &CheckResult> {
         self.failures().filter(|c| c.name != "complete_pyramid")
+    }
+
+    /// Fail a file written under a zoom ceiling: it holds a part of its data.
+    pub(super) fn check_complete(&mut self, generalization: Option<&Generalization>) {
+        if let Some(z) = generalization.and_then(|g| g.zoom_ceiling) {
+            self.fail(
+                "complete_pyramid",
+                format!(
+                    "partial overview: built with a zoom ceiling of z{z} (the coarse job of \
+                     a sharded build), so what only finer levels draw is not in it; export \
+                     it only with a zoom ceiling of at most z{z}"
+                ),
+            );
+        }
     }
 
     /// Whether a specific named check passed. `None` if it was not run.
@@ -297,17 +313,7 @@ pub(crate) fn validate_resolved_metadata(
         // verbatim source — so it is not a conforming file, however sound its
         // structure. Only reported when the footer marks it; complete files
         // get no extra entry.
-        if let Some(z) = meta.generalization.as_ref().and_then(|g| g.zoom_ceiling) {
-            report.fail(
-                "complete_pyramid",
-                format!(
-                    "partial overview: built with a zoom ceiling of z{z} (the coarse job of \
-                     a sharded build), so no level finer than z{z} was written and the \
-                     finest level is not the canonical source level (§2.4); export it only \
-                     with a zoom ceiling of at most z{z}"
-                ),
-            );
-        }
+        report.check_complete(meta.generalization.as_ref());
     }
 
     // --- cogp compatibility key agreement (§3.1). ----------------------------

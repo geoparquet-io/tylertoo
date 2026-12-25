@@ -502,22 +502,23 @@ impl MemoryBudget {
     /// The price of one pass-2 window batch (#716): the input batch plus
     /// what it fans out to across the levels being built, `fanout` output
     /// rows per input row (the plan's per-level winner counts over the input
-    /// rows). From the footers' bytes per row when known; an output row is
-    /// priced as a whole input row, an upper bound, since every level copies
-    /// the properties and only simplifies the geometry. Without footer bytes,
-    /// the per-row model at every level, as before.
+    /// rows). From `batch_bytes` when the footers price the input batch
+    /// (`read::read_batch_price`, never past what the reader delivers, #938);
+    /// an output row is priced as an average input row, since every level
+    /// copies the properties and only simplifies the geometry. Without footer
+    /// bytes, the per-row model at every level, as before.
     pub(super) fn window_price(
         &self,
         batch_rows: usize,
-        row_bytes: Option<u64>,
+        batch_bytes: Option<u64>,
         fanout: f64,
         levels: usize,
         geometry: Option<u64>,
     ) -> Price {
-        match row_bytes {
-            Some(row) => {
-                let rows = batch_rows as f64 * (1.0 + fanout.max(0.0));
-                Price::new(((rows * row as f64) as u64).max(1), PriceBasis::Footer)
+        match batch_bytes {
+            Some(input) => {
+                let bytes = input as f64 * (1.0 + fanout.max(0.0));
+                Price::new((bytes as u64).max(1), PriceBasis::Footer)
             }
             None => Price::model(
                 self.estimate(MemoryPhase::Compute, batch_rows as u64, geometry)
@@ -1430,12 +1431,12 @@ mod tests {
         let budget = MemoryBudget::with_available(Some(1 << 30));
         // 10 input rows fanning out to 1.5 output rows each: 25 rows of 100 B.
         assert_eq!(
-            budget.window_price(10, Some(100), 1.5, 3, None),
+            budget.window_price(10, Some(1_000), 1.5, 3, None),
             Price::new(2_500, PriceBasis::Footer)
         );
         // A negative fanout counts as none: the input batch alone.
         assert_eq!(
-            budget.window_price(10, Some(100), -2.0, 3, None),
+            budget.window_price(10, Some(1_000), -2.0, 3, None),
             Price::new(1_000, PriceBasis::Footer)
         );
     }

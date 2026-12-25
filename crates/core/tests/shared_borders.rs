@@ -166,7 +166,7 @@ fn tile_to(
     let archive = dir.join("out.pmtiles");
     testutil::write_input(&input, &geoms, true, None);
     let mut options = ConvertOptions::default();
-    options.simplify.factor = factor;
+    options.simplify.factor = Some(factor);
     options.simplify.shared_nodes = true;
     convert_to_overviews(
         &input,

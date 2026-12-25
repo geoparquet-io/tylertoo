@@ -195,12 +195,8 @@ fn parts_in_different_projected_crss_convert_as_their_4326_twins() {
     let (b, ids) = overview_bounds(&overview);
     assert_eq!(ids, ["be-31370-0", "nl-28992-0"]);
     // 1e-4 degrees is 11 m.
-    let ((x0, y0), (x1, y1)) = (
-        mercator(ACCEPT[0], ACCEPT[1]),
-        mercator(ACCEPT[2], ACCEPT[3]),
-    );
-    for (got, want) in b.iter().zip([x0, y0, x1, y1]) {
-        assert!((got - want).abs() < 11.0, "bounds {b:?}, want {want}");
+    for (got, want) in b.iter().zip(ACCEPT) {
+        assert!((got - want).abs() < 1e-4, "bounds {b:?}, want {want}");
     }
 }
 
@@ -416,15 +412,14 @@ fn native_geoarrow_input_is_reprojected_end_to_end() {
     convert_to_overviews(&wkb_input, &wkb_overview, &opts).unwrap();
     let (want, _) = overview_bounds(&wkb_overview);
     for (got, want) in b.iter().zip(want) {
-        assert!((got - want).abs() < 1e-4, "native {b:?}, WKB {want:?}");
+        assert!((got - want).abs() < 1e-9, "native {b:?}, WKB {want:?}");
     }
 
     // The hole survives: its centre, in degrees, is inside no output polygon.
     // The NL square spans about 0.0144° of longitude and 0.009° of latitude
     // from its south-west corner, `b[0..2]`; the hole is its middle half.
-    // The square is some 1,600 m a side in Web Mercator.
-    let centre = geo::Point::new(b[0] + 800.0, b[1] + 800.0);
-    let rim = geo::Point::new(b[0] + 110.0, b[1] + 180.0);
+    let centre = geo::Point::new(b[0] + 0.0072, b[1] + 0.0045);
+    let rim = geo::Point::new(b[0] + 0.001, b[1] + 0.001);
     let builder = tylertoo_io::open_parquet(std::fs::File::open(&overview).unwrap()).unwrap();
     let gidx = builder.schema().index_of("geometry").unwrap();
     let gfield = builder.schema().field(gidx).clone();

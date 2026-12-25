@@ -66,7 +66,7 @@ fn madagascar_squares_decay_under_the_cascade() {
 /// `--verbatim --simplify-factor 1`: the quality-matched tippecanoe run.
 fn quality_matched() -> ConvertOptions {
     let mut options = ConvertOptions::default().verbatim();
-    options.simplify.factor = 1.0;
+    options.simplify.factor = Some(1.0);
     options
 }
 

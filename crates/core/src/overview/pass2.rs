@@ -28,8 +28,8 @@ use super::levels::writer::{LevelsBatch, LevelsWriter};
 use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
 use super::read::ReadFlow;
 use super::simplify::{
-    carrier_square, simplify_step_at, CascadeFold, CascadeStep, FoldStep, Representation,
-    Simplified, SimplifyOptions,
+    carrier_square, simplify_cascade_pinned, CascadeFold, CascadeStep, FoldStep, Simplified,
+    SimplifyOptions,
 };
 use super::stream::{decode_selected_geometries, Pass2Timers, StreamRead};
 use crate::diagnostics::Diagnostics;
@@ -39,11 +39,10 @@ use crate::world::{from_metres, Grid};
 pub(super) struct RowLevel<'a> {
     pub(super) gsd_m: f64,
     pub(super) zoom: Option<u8>,
-    pub(super) repr: Representation,
     /// The canonical level: rows as they are.
     pub(super) verbatim: bool,
-    /// The fine-to-coarse steps ending at this level (#218); empty when each
-    /// level simplifies the canonical geometry by itself.
+    /// The fine-to-coarse steps ending at this level (#218): its own alone
+    /// when each level simplifies the canonical geometry by itself.
     pub(super) chain: &'a [CascadeStep],
     /// `None` at the canonical level, and without clustering.
     pub(super) clusters: Option<&'a HashMap<usize, ClusterEntry>>,
@@ -180,12 +179,10 @@ impl RowPass<'_> {
                     .map(Arc::new),
                 Some(Draw::Square) => carrier_square(own(), level.gsd_m, level.zoom).map(Arc::new),
                 Some(Draw::Fold) if level.verbatim => Some(Arc::clone(own())),
-                Some(Draw::Fold) if level.chain.is_empty() => simplified(simplify_step_at(
+                Some(Draw::Fold) if !self.simplify.cascade => simplified(simplify_cascade_pinned(
                     own(),
-                    level.gsd_m,
-                    level.zoom,
+                    level.chain,
                     self.simplify,
-                    level.repr,
                     self.diagnostics,
                     self.pins,
                 )),

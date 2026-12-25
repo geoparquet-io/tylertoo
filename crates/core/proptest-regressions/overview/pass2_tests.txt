@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c2c0248cfa47b3bf87b88851999c545b6d70ec794abd7947f3afa61a62652daf # shrinks to geoms = [Some(LINESTRING(-9.0 -4.0,-9.0 1.0)), Some(POINT(-3.0 -5.0)), Some(POLYGON((16.97975364279621 2.9797536427962132,17.02024635720379 2.9797536427962132,17.02024635720379 3.0202463572037868,16.97975364279621 3.0202463572037868,16.97975364279621 2.9797536427962132))), Some(LINESTRING(-9.0 1.0,18.0 3.0))], (min_zoom, more) = (1, 2), (cluster, coalesce_lines, cascade, full) = (false, true, false, true), collapse = Point, ceiling = None, thinning_base = None, (read_batch_size, max_row_group_size) = (16, 14)
+cc e6ee115e09f4d201f52907abf14e2a0f2ac07e26da0b8416c8d0a95f14b44c81 # shrinks to geoms = [Some(POLYGON((-0.0011009900510840715 -0.0011009900510840715,0.0011009900510840715 -0.0011009900510840715,0.0011009900510840715 0.0011009900510840715,-0.0011009900510840715 0.0011009900510840715,-0.0011009900510840715 -0.0011009900510840715)))], (min_zoom, more) = (0, 4), (cluster, coalesce_lines, cascade, full) = (false, false, false, true), collapse = Square, ceiling = Some(5), thinning_base = Some(2), (read_batch_size, max_row_group_size) = (15, 14)
