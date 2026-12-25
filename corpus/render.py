@@ -124,7 +124,7 @@ def extent_of(path, geomcol, cov):
 
 
 def unpack(data, bits):
-    """A packed level geometry as shapely lon/lat (OVERVIEWS_SPEC.md, `levels`)."""
+    """A packed level geometry as shapely lon/lat (crates/core/src/world.rs, "Pack")."""
     i, x, y = 1, 0, 0
     world = 1 << bits
 
@@ -181,16 +181,18 @@ def unpack(data, bits):
 
 
 def read_level_geoms(path, level):
-    """Lon/lat geometries drawn at the file's `level`-th level."""
+    """Lon/lat geometries of the report's level `level`."""
     footer = json.loads(pq.read_metadata(path).metadata[b"geo:overviews"])
-    if level >= len(footer["levels"]):
+    # The report leaves out a level that draws nothing; the footer lists it.
+    levels = [lv for lv in footer["levels"] if lv["features"]]
+    if level >= len(levels):
         return np.array([], dtype=object)
-    index = footer["levels"][level]["index"]
+    index = levels[level]["index"]
     t = pq.ParquetFile(path).read(columns=[f"levels.l{index}"])
     packed = t["levels"].combine_chunks().field(0).to_pylist()
     # Null: the row enters at a finer level. Empty: it draws nothing here.
     geoms = [unpack(p, footer["grid_bits"]) for p in packed if p]
-    assert len(geoms) == footer["levels"][level]["features"], f"{path}: level {level}"
+    assert len(geoms) == levels[level]["features"], f"{path}: level {level}"
     return np.array(geoms, dtype=object)
 
 

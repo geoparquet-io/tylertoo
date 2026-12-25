@@ -665,7 +665,7 @@ Example DuckDB SQL:
 
 ```sql
 -- the source data: one row per source feature
-SELECT * EXCLUDE (level, input_row, extent, levels)
+SELECT * EXCLUDE (level, input_row, extent, levels, levels_coalesced_count)
 FROM 'overview.parquet'
 ORDER BY input_row;
 
