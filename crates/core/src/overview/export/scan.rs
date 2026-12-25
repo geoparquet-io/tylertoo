@@ -762,12 +762,17 @@ fn stored_sample_rows(
     chosen
 }
 
-/// The tiles of `serve`, by their place in `tiles`, in sets whose spans of rows
-/// meet: a set is one read, and what lies between two sets is not read.
+/// The tiles of `serve`, by their place in `tiles`, in the sets that each read
+/// `run` once. A set's spans of rows meet, so what lies between two sets is not
+/// read; a run of one group is read whole for any tile, so there is one set.
 pub(super) fn split_apart(
     tiles: &[valve_predict::SampleAt],
+    run: &[file::GroupRows],
     mut serve: Vec<(usize, usize)>,
 ) -> Vec<Vec<(usize, usize)>> {
+    if run.len() == 1 {
+        return vec![serve];
+    }
     serve.sort_unstable_by_key(|&(i, _)| tiles[i].row);
     let mut sets: Vec<Vec<_>> = Vec::new();
     let mut reach = 0;
@@ -897,7 +902,10 @@ pub(super) fn valve_sample_rows(
         }
         let apart: Vec<_> = reads
             .into_iter()
-            .flat_map(|(at, serve)| split_apart(tiles, serve).into_iter().map(move |s| (at, s)))
+            .flat_map(|(at, serve)| {
+                let sets = split_apart(tiles, runs[at.0][at.1], serve);
+                sets.into_iter().map(move |set| (at, set))
+            })
             .collect();
         let read = apart
             .into_par_iter()

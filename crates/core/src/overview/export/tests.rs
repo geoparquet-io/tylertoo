@@ -3831,12 +3831,24 @@ fn spans_that_do_not_meet_are_sampled_apart() {
             last,
         }
     });
-    let sets = split_apart(&tiles, (0..5).map(|i| (i, 7)).collect());
-    let sets: Vec<Vec<usize>> = sets
-        .iter()
-        .map(|set| set.iter().map(|&(i, _)| i).collect())
-        .collect();
-    assert_eq!(sets, [vec![1, 2, 3], vec![4], vec![0]]);
+    let group = |row_group| file::GroupRows {
+        row_group,
+        first: 0,
+        last: 1_000,
+        reach: 1_000,
+    };
+    let sets = |run: &[file::GroupRows]| -> Vec<Vec<usize>> {
+        split_apart(&tiles, run, (0..5).map(|i| (i, 7)).collect())
+            .iter()
+            .map(|set| set.iter().map(|&(i, _)| i).collect())
+            .collect()
+    };
+    assert_eq!(
+        sets(&[group(0), group(1)]),
+        [vec![1, 2, 3], vec![4], vec![0]]
+    );
+    // One group is decoded whole however few of its rows are wanted.
+    assert_eq!(sets(&[group(0)]), [vec![0, 1, 2, 3, 4]]);
 }
 
 /// Tiles whose spans share row groups are sampled from one read of each, and
