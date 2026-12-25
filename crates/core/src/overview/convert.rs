@@ -13476,10 +13476,7 @@ mod tests {
     /// through entirely to `stable_hash(AssignFeature::index)` for every
     /// cell-winner tie. `AssignFeature::index` is exactly the value the
     /// chunked pass-1 scan (`overview::stream::run_pass1`) rebases per chunk
-    /// (`chunk_base + i`, #460) — any off-by-one or double-rebase there would
-    /// silently reshuffle which point wins each cell, which this test would
-    /// catch as a row-level mismatch between the streaming and in-memory
-    /// engines. 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
+    /// (`chunk_base + i`, #460). 3,025 points (> `PASS1_CHUNK_ROWS` = 1024, the PRODUCTION
     /// chunk size — this exercises `run_pass1` itself, not the
     /// `run_pass1_with_chunk_rows` test hook) packed into a ~0.027° box, so
     /// level 0 alone forces thousands of ties into a handful of cells.
@@ -13550,11 +13547,7 @@ mod tests {
     /// `want_areas`/`areas` rebasing) are pass 1's other two order-sensitive
     /// merges besides `AssignFeature::index` — this exercises both at once, at
     /// the PRODUCTION chunk size (1,800 lines + 400 polygons = 2,200 rows >
-    /// `PASS1_CHUNK_ROWS` = 1024). `assert_streaming_equivalent` is the
-    /// independent oracle (in-memory buffered engine, never calls
-    /// `run_pass1`); the `coalesced_count` check after it guards against the
-    /// comparison going vacuous (both engines agreeing only because nothing
-    /// actually coalesced).
+    /// `PASS1_CHUNK_ROWS` = 1024).
     #[test]
     fn pass1_chunked_scan_matches_in_memory_for_coalescing_and_tiny_polygons() {
         let mut geoms = many_fragment_chains(20, 15, 6, 0.5); // 1,800 line fragments
@@ -13587,8 +13580,7 @@ mod tests {
         assert!(
             coarse_counts.iter().any(|&c| c > 1),
             "fixture must produce at least one coalesced (merged) line at the \
-             coarsest level, or this test cannot catch a coalesce-rebasing \
-             regression: counts={coarse_counts:?}"
+             coarsest level: counts={coarse_counts:?}"
         );
         assert!(n_lines > 0, "sanity: fixture must include lines");
     }
@@ -14524,11 +14516,6 @@ mod tests {
     /// #449: the guard's byte limb. A row count does not bound memory, so
     /// the ceiling also trips on the geometry those rows retain
     /// (`coalesce_max_level_rows × COALESCE_NOMINAL_BYTES_PER_LINE`).
-    ///
-    /// The streaming engine now enforces the ceiling *while* collecting and
-    /// the buffered engine still measures it after the fact, so the two
-    /// agreeing here is the proof that the early release changed nothing but
-    /// peak RSS.
     #[test]
     fn coalesce_guard_trips_on_geometry_bytes_not_just_rows() {
         // 6 chainable 300-vertex lines: 6 rows, ~29 KiB of retained geometry.
