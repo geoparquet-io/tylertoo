@@ -687,7 +687,9 @@ thread_local! {
     /// Chunks this thread's [`predict_floors`] sampled tiles in (test
     /// counter, #768).
     pub(super) static SAMPLE_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Tiles this thread's [`take_member_rows`] tested rows against.
+    /// Tiles this thread's [`MemberRows`] opened.
+    pub(super) static SAMPLE_TILES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tiles this thread's [`MemberRows`] tested rows against.
     pub(super) static SAMPLE_TILE_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Vertices of the geometries this thread's [`valve_sample_bytes`]
     /// clipped (test counter, #919).
@@ -790,79 +792,131 @@ pub(super) fn split_apart(
     sets
 }
 
-/// Give each tile of `serve` (its place in `tiles`, and the most rows it
-/// takes, ordered by its span's first row) the rows of a batch that are its
-/// members, in order, until it has its fill. `ids` are the rows, ascending,
-/// and `box_of` boxes one. Whether a tile still wants a row past these.
+/// One pass over a run of rows that gives each tile of `serve` (its place in
+/// `tiles`, and the most rows it takes, ordered by its span's first row) the
+/// rows that are its members, in order, until it has its fill.
 ///
 /// PERF: each row looks up the tiles it reaches among the open ones, or is
 /// tested against those if they are fewer. Testing it against every open tile
 /// was 34 of 40 s for 3M points in no order at z13, where every tile's span is
 /// the whole file. The lookup holds a few words for each tile the caller
 /// already priced at a sample of its members ([`tiles_a_chunk`]).
-pub(super) fn take_member_rows(
-    ids: &[u64],
-    mut box_of: impl FnMut(usize) -> Result<Option<TileBounds>, ExportError>,
-    (tiles, serve): (&[valve_predict::SampleAt], &[(usize, usize)]),
-    (opts, zoom): (&ExportOptions, u8),
-    found: &mut [Vec<u64>],
-) -> Result<bool, ExportError> {
-    let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
-        return Ok(true);
-    };
-    let wants = |s: usize, found: &[Vec<u64>]| found[s].len() < serve[s].1;
-    let span = |s: usize| &tiles[serve[s].0];
-    let here: Vec<usize> = (0..serve.partition_point(|&(i, _)| tiles[i].row <= last))
-        .filter(|&s| first <= span(s).last && wants(s, found))
-        .collect();
-    let mut next = here.iter().copied().peekable();
-    // By key, the tiles that take a row now; and where their spans end.
-    let mut open: HashMap<u64, usize> = HashMap::new();
-    let mut ends = std::collections::BinaryHeap::new();
-    for (k, &id) in ids.iter().enumerate() {
-        while let Some(s) = next.next_if(|&s| span(s).row <= id) {
-            open.insert(span(s).key, s);
-            ends.push(std::cmp::Reverse((span(s).last, span(s).key)));
+pub(super) struct MemberRows<'a> {
+    tiles: &'a [valve_predict::SampleAt],
+    serve: &'a [(usize, usize)],
+    level: (&'a ExportOptions, u8),
+    /// Each tile's rows so far.
+    pub(super) found: Vec<Vec<u64>>,
+    /// The first tile of `serve` whose span has not begun.
+    next: usize,
+    /// By key, the tiles that take a row now; and where their spans end.
+    open: HashMap<u64, usize>,
+    ends: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
+    /// The last row passed.
+    passed: Option<u64>,
+}
+
+impl<'a> MemberRows<'a> {
+    pub(super) fn new(
+        tiles: &'a [valve_predict::SampleAt],
+        serve: &'a [(usize, usize)],
+        level: (&'a ExportOptions, u8),
+    ) -> Self {
+        Self {
+            tiles,
+            serve,
+            level,
+            found: vec![Vec::new(); serve.len()],
+            next: 0,
+            open: HashMap::new(),
+            ends: std::collections::BinaryHeap::new(),
+            passed: None,
         }
-        while let Some(&std::cmp::Reverse((end, key))) = ends.peek() {
+    }
+
+    /// Whether a tile may still take rows past those passed.
+    pub(super) fn wants_more(&self) -> bool {
+        !self.open.is_empty() || self.next < self.serve.len()
+    }
+
+    /// Pass a batch of `ids`, ascending, that `box_of` boxes. The groups of a
+    /// kept overview interleave, so a batch may start before the last ended:
+    /// every tile's span is then looked at anew.
+    pub(super) fn take(
+        &mut self,
+        ids: &[u64],
+        mut box_of: impl FnMut(usize) -> Result<Option<TileBounds>, ExportError>,
+    ) -> Result<(), ExportError> {
+        if ids.first().copied() <= self.passed {
+            self.open.clear();
+            self.ends.clear();
+            self.next = 0;
+        }
+        let (opts, zoom) = self.level;
+        for (k, &id) in ids.iter().enumerate() {
+            self.advance_to(id);
+            // A box takes a walk of the geometry's bytes, so only the rows
+            // some tile may take have theirs.
+            if self.open.is_empty() {
+                if self.next == self.serve.len() {
+                    break;
+                }
+                continue;
+            }
+            let Some(bbox) = box_of(k)? else { continue };
+            let (serve, found) = (self.serve, &mut self.found);
+            // Whether tile `s` wants another row after `id`.
+            let mut push = |s: usize| {
+                found[s].push(id);
+                found[s].len() < serve[s].1
+            };
+            if member_tiles_bound(&bbox, zoom, opts) > self.open.len() as u64 {
+                self.open.retain(|&key, &mut s| {
+                    count_sample_test();
+                    !is_member_key(&bbox, zoom, opts, key) || push(s)
+                });
+            } else {
+                for_each_member_key(&bbox, zoom, opts, |key| {
+                    count_sample_test();
+                    if self.open.get(&key).is_some_and(|&s| !push(s)) {
+                        self.open.remove(&key);
+                    }
+                });
+            }
+        }
+        if let Some(&last) = ids.last() {
+            self.passed = Some(last);
+            self.advance_to(last.saturating_add(1));
+        }
+        Ok(())
+    }
+
+    /// Open the tiles whose span begins by row `id` and that want rows, and
+    /// close those whose span ended before it.
+    fn advance_to(&mut self, id: u64) {
+        while let Some(&(i, limit)) = self.serve.get(self.next) {
+            let t = &self.tiles[i];
+            // One that has its fill, from a batch before a step back, is done.
+            if self.found[self.next].len() < limit {
+                if id < t.row {
+                    break;
+                }
+                #[cfg(test)]
+                SAMPLE_TILES_OPENED.with(|n| n.set(n.get() + 1));
+                self.open.insert(t.key, self.next);
+                self.ends.push(std::cmp::Reverse((t.last, t.key)));
+            }
+            self.next += 1;
+        }
+        while let Some(&std::cmp::Reverse((end, key))) = self.ends.peek() {
             if id <= end {
                 break;
             }
-            ends.pop();
-            open.remove(&key);
-        }
-        // A box takes a walk of the geometry's bytes, so only the rows some
-        // tile may take have theirs.
-        if open.is_empty() {
-            if next.peek().is_none() {
-                break;
-            }
-            continue;
-        }
-        let Some(bbox) = box_of(k)? else { continue };
-        if member_tiles_bound(&bbox, zoom, opts) > open.len() as u64 {
-            open.retain(|&key, &mut s| {
-                count_sample_test();
-                if is_member_key(&bbox, zoom, opts, key) {
-                    found[s].push(id);
-                }
-                wants(s, found)
-            });
-        } else {
-            for_each_member_key(&bbox, zoom, opts, |key| {
-                count_sample_test();
-                if let Some(&s) = open.get(&key) {
-                    found[s].push(id);
-                    if !wants(s, found) {
-                        open.remove(&key);
-                    }
-                }
-            });
+            self.ends.pop();
+            self.open.remove(&key);
         }
     }
-    Ok((0..serve.len()).any(|s| last < span(s).last && wants(s, found)))
 }
-
 /// Count a tile that a row was tested against, for the tests.
 #[inline]
 fn count_sample_test() {
@@ -898,7 +952,7 @@ pub(super) fn valve_sample_rows(
     // The rows of `run` that each tile of `serve` (its place in `tiles`, and
     // the most rows it still takes) may sample, in order.
     let read_run = |level: usize, run: usize, serve: &[(usize, usize)]| {
-        let mut found: Vec<Vec<u64>> = vec![Vec::new(); serve.len()];
+        let mut rows = MemberRows::new(tiles, serve, (opts, zooms[level]));
         let (first, last) = serve.iter().fold((u64::MAX, 0), |(first, last), &(i, _)| {
             (first.min(tiles[i].row), last.max(tiles[i].last))
         });
@@ -906,20 +960,14 @@ pub(super) fn valve_sample_rows(
         reader.read_rows(level, &groups, Some(&projection), |batch, ids| {
             let geometry = batch_geometry_index(batch, published.geometry.as_deref())?;
             let column = batch.column(geometry);
-            let open = take_member_rows(
-                ids,
-                |k| file::packed_box_at(column.as_ref(), k, plane),
-                (tiles, serve),
-                (opts, zooms[level]),
-                &mut found,
-            )?;
-            Ok(if open {
+            rows.take(ids, |k| file::packed_box_at(column.as_ref(), k, plane))?;
+            Ok(if rows.wants_more() {
                 ReadFlow::Continue
             } else {
                 ReadFlow::Stop
             })
         })?;
-        Ok::<_, ExportError>(found)
+        Ok::<_, ExportError>(rows.found)
     };
 
     let mut per_tile: Vec<Vec<u64>> = vec![Vec::new(); tiles.len()];

@@ -3932,19 +3932,18 @@ fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
         .collect();
     assert!(tiles.len() > 500, "{}", tiles.len());
     let serve: Vec<_> = (0..tiles.len()).map(|i| (i, usize::MAX)).collect();
-    let mut found = vec![Vec::new(); tiles.len()];
+    let mut taken = MemberRows::new(&tiles, &serve, (&opts, zoom));
     let ids: Vec<u64> = (0..rows).collect();
     let before = SAMPLE_TILE_TESTS.with(std::cell::Cell::get);
-    take_member_rows(
-        &ids,
-        |k| Ok(Some(boxes[k])),
-        (&tiles, &serve),
-        (&opts, zoom),
-        &mut found,
-    )
-    .unwrap();
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get);
+    for (ids, boxes) in ids.chunks(100).zip(boxes.chunks(100)) {
+        taken.take(ids, |k| Ok(Some(boxes[k]))).unwrap();
+    }
+    // Once each, not once a batch.
+    let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get) - opened;
+    assert_eq!(opened, tiles.len());
     let tests = SAMPLE_TILE_TESTS.with(std::cell::Cell::get) - before;
-    assert_eq!(found, members.into_values().collect::<Vec<_>>());
+    assert_eq!(taken.found, members.into_values().collect::<Vec<_>>());
     // A buffered point reaches four tiles at most.
     assert!(tests <= 4 * rows as usize, "{tests} tests of {rows} rows");
 }
@@ -3967,6 +3966,7 @@ proptest::proptest! {
             (0.0f64..1.0, 0.0f64..1.0, 1usize..12, 0.0f64..1.0), 1..60,
         ),
         batch in 1usize..50,
+        turn in 0usize..200,
     ) {
         let opts = ExportOptions::default();
         let mut id = 0;
@@ -4003,18 +4003,21 @@ proptest::proptest! {
             valve_predict::SampleAt { level: 0, key, row, last }
         }).collect();
         let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
-        let mut found = vec![Vec::new(); tiles.len()];
-        for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
-            let more = take_member_rows(
-                ids, |k| Ok(boxes[k]), (&tiles, &serve), (&opts, zoom), &mut found,
-            ).unwrap();
-            let wants = tiles.iter().zip(&serve).zip(&found).any(|((t, &(_, limit)), found)| {
+        // A kept overview's row groups interleave: batches may step back.
+        let mut batches: Vec<_> = ids.chunks(batch).zip(boxes.chunks(batch)).collect();
+        let at = turn % batches.len();
+        batches.rotate_left(at);
+        let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
+        for (ids, boxes) in &batches {
+            rows.take(ids, |k| Ok(boxes[k])).unwrap();
+            let wants = tiles.iter().zip(&serve).zip(&rows.found).any(|((t, &(_, limit)), found)| {
                 found.len() < limit && *ids.last().unwrap() < t.last
             });
-            proptest::prop_assert_eq!(more, wants);
+            proptest::prop_assert_eq!(rows.wants_more(), wants);
         }
-        for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(found) {
-            let own: Vec<u64> = ids.iter().zip(&boxes)
+        for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(rows.found) {
+            let own: Vec<u64> = (batches.iter())
+                .flat_map(|(ids, boxes)| ids.iter().zip(*boxes))
                 .filter(|&(id, _)| (t.row..=t.last).contains(id))
                 .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
                 .map(|(&id, _)| id)
