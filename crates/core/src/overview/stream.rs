@@ -4628,7 +4628,7 @@ fn build_rank_plan(
         let dt = schema.field(idx).data_type();
         if !matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
             return Err(ConvertError::ClassRankColumnNotString {
-                name: cr.column.clone(),
+                name: descriptor.data_name(&cr.column),
                 data_type: format!("{dt:?}"),
             });
         }

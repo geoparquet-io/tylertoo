@@ -6754,7 +6754,7 @@ pub(super) fn validate_cluster_schema(
     {
         return Err(ConvertError::PointCountColumnPresent);
     }
-    validate_rollup_columns(schema, options, true)
+    validate_rollup_columns(descriptor, options, true)
 }
 
 /// The rollup half of [`validate_cluster_schema`], which a pyramid cell band
@@ -6764,10 +6764,11 @@ pub(super) fn validate_cluster_schema(
 /// must not already be taken; a cell table drops them and skips that check.
 /// Returns the accumulate columns' indices.
 pub(super) fn validate_rollup_columns(
-    schema: &Schema,
+    descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &ConvertOptions,
     keeps_source_columns: bool,
 ) -> Result<Vec<usize>, ConvertError> {
+    let schema = descriptor.schema();
     let mut indices = Vec::with_capacity(options.accumulate.len());
     for spec in &options.accumulate {
         let idx =
@@ -6779,7 +6780,7 @@ pub(super) fn validate_rollup_columns(
         let dt = schema.field(idx).data_type();
         if !is_numeric_type(dt) {
             return Err(ConvertError::AccumulateColumnNotNumeric {
-                name: spec.column.clone(),
+                name: descriptor.data_name(&spec.column),
                 data_type: format!("{dt:?}"),
             });
         }
@@ -6787,7 +6788,7 @@ pub(super) fn validate_rollup_columns(
     }
     if let Some(name) = &options.cluster_categories {
         let problem = |problem: String| ConvertError::ClusterCategoriesColumn {
-            name: name.clone(),
+            name: descriptor.data_name(name),
             problem,
         };
         let idx = schema

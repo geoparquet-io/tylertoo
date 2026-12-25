@@ -318,6 +318,10 @@ impl ResolvedSchema {
     pub fn renames(&self) -> &BTreeMap<String, String> {
         &self.facts.renames
     }
+    /// The name the column `name` has in the data, for a message.
+    pub(crate) fn data_name(&self, name: &str) -> String {
+        self.renames().get(name).cloned().unwrap_or(name.into())
+    }
     /// Covering of the primary geometry, never another column's.
     pub fn covering(&self) -> Option<&CoveringSpec> {
         self.facts.covering.as_ref()

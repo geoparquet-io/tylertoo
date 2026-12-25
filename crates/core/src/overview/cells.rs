@@ -786,20 +786,6 @@ fn rollup_options(schema: &Schema, rollup: CellRollup<'_>) -> ConvertOptions {
     options
 }
 
-/// The indices of the columns `check` sums, checked. A refusal names a column
-/// as the data does.
-fn rollup_columns(schema: &Schema, check: &ConvertOptions) -> Result<Vec<usize>, ConvertError> {
-    // A cell table drops the input's other columns: they cannot collide.
-    super::convert::validate_rollup_columns(schema, check, false).map_err(|mut e| {
-        if let ConvertError::AccumulateColumnNotNumeric { name, .. }
-        | ConvertError::ClusterCategoriesColumn { name, .. } = &mut e
-        {
-            *name = crate::resolved_schema::data_name(schema, name);
-        }
-        e
-    })
-}
-
 /// Read `source` once into the cell map at `max_zoom`'s resolution, the
 /// rows `gates` keep only. Returns the map, its category counts keyed by
 /// category slot, the slot labels, the budget it was charged to, and its
@@ -831,7 +817,8 @@ fn aggregate(
         .ok_or(ConvertError::NoGeometryColumn { input })?;
     // The rollup columns are checked exactly as `--cluster` checks them.
     let check = rollup_options(&*source.file_schema()?, rollup);
-    let acc_idx = rollup_columns(descriptor.schema(), &check)?;
+    // A cell table drops the input's other columns: they cannot collide.
+    let acc_idx = super::convert::validate_rollup_columns(descriptor, &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);
     let mut projection: Vec<usize> = std::iter::once(geom_idx)
         .chain(acc_idx.iter().copied())

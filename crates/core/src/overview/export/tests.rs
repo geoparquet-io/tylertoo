@@ -6452,6 +6452,10 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
                     let error: &String = source.as_ref().unwrap_err();
                     assert!(error.contains(r#"["LEVEL", "level"]"#), "{error}");
                 }
+                if let (("Extent", _), Err(error)) = (names, &source) {
+                    let own = ["\"Extent\"", "\"level\""];
+                    assert!(own.iter().any(|n| error.contains(n)), "{option}: {error}");
+                }
                 if names.0 == "RANK" {
                     assert_eq!(source.is_ok(), any_case, "{option}");
                     let warned =

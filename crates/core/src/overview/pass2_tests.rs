@@ -684,16 +684,17 @@ fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
     }
 }
 
-/// Two specks far apart are as large as a feature the coarse levels take, and
+/// Two specks far apart are as wide as a feature the coarse levels take, and
 /// draw nothing there: a file that ends at those levels does not hold them.
 #[test]
 fn a_file_cut_by_a_ceiling_holds_no_row_it_does_not_draw() {
     let dir = tempfile::tempdir().unwrap();
     let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
-    let speck = |x: f64| Geometry::from(square(x, 1.0, 1e-4));
-    let specks = GeometryCollection(vec![speck(-20.0), speck(20.0)]);
-    let specks = Geometry::GeometryCollection(specks);
-    write(&input, &[Some(specks), Some(square(0.0, 1.0, 15.0).into())]);
+    let specks = MultiPolygon(vec![square(-20.0, 1.0, 1e-4), square(20.0, 1.0, 1e-4)]);
+    write(
+        &input,
+        &[Some(specks.into()), Some(square(0.0, 1.0, 15.0).into())],
+    );
     for (ceiling, want) in [(None, vec![0, 1]), (Some(3), vec![1])] {
         let mut options = ConvertOptions {
             zoom_ceiling: ceiling,
