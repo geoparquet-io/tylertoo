@@ -1791,8 +1791,6 @@ pub(super) fn copy_tile_members(
 
 /// The edge buffer at `zoom` in world units, `tile width * buffer px / 256`
 /// on both axes, as tippecanoe buffers a tile.
-/// TODO(docs): drop the per-axis buffer divergence from
-/// `context/ARCHITECTURE.md`; the y buffer was `buffer px * sec(lat)`.
 ///
 /// Tile MEMBERSHIP must be computed from the buffer-expanded bbox, not the bare
 /// one: a feature lying outside a tile but inside its buffer still has to reach

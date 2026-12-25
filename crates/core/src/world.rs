@@ -17,7 +17,6 @@
 //! DIVERGENCE FROM TIPPECANOE: tippecanoe rounds to its 2^32 world, then
 //! rounds again to tile units (`projection.cpp`, `lonlat2tile`). Rounding
 //! twice moves a vertex that lies near a half tile unit by one unit.
-//! TODO(docs): record it in `context/ARCHITECTURE.md`.
 //!
 //! **Pack.** A kind byte, then counts as varints and coordinates as zigzag
 //! varints of each cell index less the one before it, across parts and rings.

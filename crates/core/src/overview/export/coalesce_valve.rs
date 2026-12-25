@@ -30,7 +30,6 @@
 //!   (`serial.cpp` keeps the gap with the feature), which a shard may not
 //!   have read (#854). So a tile's gaps depend on its own members alone, not
 //!   on row groups, partitions or shards.
-//!   TODO(docs): record it in `context/ARCHITECTURE.md`.
 //! - The threshold is one above the quantile gap ([`next_mingap`]), so the
 //!   quantile gap itself merges. Tippecanoe uses the quantile itself; on a
 //!   regular grid, where every gap is equal, that never merges anything,
