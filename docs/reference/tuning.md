@@ -91,7 +91,8 @@ simplification can separate shared borders.
 
 Collapse squares preserve an approximation of the area of small polygons.
 [`--collapse-square`](cli.md#option-collapse-square) requests squares explicitly. [`--collapse`](cli.md#option-collapse) requests
-representative points, which need a point style. [`--no-collapse`](cli.md#option-no-collapse) drops the
+representative points, which need a point style. Add `--polygon-visibility 0` to keep every small
+polygon as a point when coarse zooms come out empty. [`--no-collapse`](cli.md#option-no-collapse) drops the
 small polygons instead. Under an entry-zoom ladder, automatic collapse uses
 points; an explicit square request keeps squares.
 

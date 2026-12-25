@@ -841,6 +841,7 @@ class Diagnostic(TypedDict):
     gsd_max: NotRequired[float]
     input_features: NotRequired[int]
     first_written_gsd: NotRequired[float]
+    zooms: NotRequired[list[int]]
     first_written_zoom: NotRequired[int | None]
     largest: NotRequired[list[dict[str, int]]]
     merged_tiles: NotRequired[int]

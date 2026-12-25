@@ -14148,6 +14148,74 @@ mod tests {
         assert_streaming_equivalent(tin.path(), &base);
     }
 
+    /// #947: a fill layer draws no point, so the run names the zooms whose
+    /// polygons became points, in both simplification paths.
+    #[test]
+    fn polygons_written_as_points_name_their_zooms() {
+        // About 110 m across: under half a GSD to z7, plain polygons past it.
+        let geoms: Vec<Geometry<f64>> = (0..3)
+            .map(|i| {
+                let x = f64::from(i) * 5.0;
+                let square = geo::Rect::new((x, 0.0), (x + 0.001, 0.001));
+                Geometry::Polygon(square.to_polygon())
+            })
+            .collect();
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        write_input(tin.path(), &geoms, false, None);
+        for cascade in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan = Some(dir.path().join("convert.plan"));
+            let run = |collapse, shard: Option<crate::shard::TileRange>| {
+                let (save_plan, plan) = match shard {
+                    None => (plan.clone(), None),
+                    Some(_) => (None, plan.clone()),
+                };
+                let mut options = ConvertOptions {
+                    shard,
+                    save_plan,
+                    plan,
+                    levels: LevelPlan::ZoomRange {
+                        min_zoom: 5,
+                        max_zoom: 10,
+                    },
+                    simplify: SimplifyOptions {
+                        collapse,
+                        cascade,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                options.assign.polygon_visibility = 0.0;
+                let tout = tempfile::NamedTempFile::new().unwrap();
+                let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+                report
+                    .diagnostics
+                    .into_iter()
+                    .find(|d| matches!(d, crate::diagnostics::Diagnostic::PolygonsAsPoints { .. }))
+            };
+            let event = run(CollapseMode::Point, None).unwrap();
+            assert_eq!(event.count(), 9, "{cascade}");
+            let line = event.to_string();
+            assert!(line.contains("at z5, z6, z7;"), "{cascade}: {line}");
+            // A data shard exports nothing below its pivot.
+            let shard = crate::shard::TileRange::whole_zoom(6).unwrap();
+            let line = run(CollapseMode::Point, Some(shard)).unwrap().to_string();
+            assert!(line.contains("at z6, z7;"), "{cascade}: {line}");
+            assert_eq!(run(CollapseMode::Square, None), None, "{cascade}");
+        }
+        // A `--gsd` plan names the zooms its levels export at.
+        let mut options = ConvertOptions {
+            levels: LevelPlan::Gsds(vec![1000.0, 10.0]),
+            ..Default::default()
+        };
+        options.assign.polygon_visibility = 0.0;
+        options.simplify.collapse = CollapseMode::Point;
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z5;");
+        assert!(report.diagnostics.iter().any(named));
+    }
+
     #[test]
     fn streaming_matches_in_memory_partitioning() {
         let geoms = synthetic_geometries();

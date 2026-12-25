@@ -698,6 +698,9 @@ pub tylertoo_core::Diagnostic::OutOfRange::exemplars: alloc::vec::Vec<tylertoo_c
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PolygonRepaired
 pub tylertoo_core::Diagnostic::PolygonRepaired::count: usize
 pub tylertoo_core::Diagnostic::PolygonRepaired::kind: tylertoo_core::PolygonRepairKind
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PolygonsAsPoints
+pub tylertoo_core::Diagnostic::PolygonsAsPoints::count: usize
+pub tylertoo_core::Diagnostic::PolygonsAsPoints::zooms: alloc::collections::btree::set::BTreeSet<u8>
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PropertySkipped
 pub tylertoo_core::Diagnostic::PropertySkipped::count: usize
 pub tylertoo_core::Diagnostic::PropertySkipped::data_type: alloc::string::String
