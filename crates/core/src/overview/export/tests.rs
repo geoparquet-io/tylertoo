@@ -164,7 +164,10 @@ fn write_mode_fixture(
     )
 }
 
-fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)]) -> OverviewsMeta {
+pub(super) fn write_fixture(
+    path: &Path,
+    level_geoms: &[(Vec<i64>, Vec<Geometry<f64>>)],
+) -> OverviewsMeta {
     write_mode_fixture(path, level_geoms, Mode::Duplicating, 10_000)
 }
 
