@@ -164,7 +164,6 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         full_column_stats: false,
         primary_column: Some("geometry".into()),
         unknown_crs: Vec::new(),
-        source_is_subset: false,
         encode_concurrency: 2,
         row_group_size_policy: RowGroupSizePolicy::Constant,
         row_group: GroupCap {
@@ -524,9 +523,7 @@ fn the_version_decides_before_the_fields() {
             1,
             "{version}"
         );
-        assert!(is_feature_once(&with));
     }
-    assert!(!is_feature_once(old));
     for version in [
         "1.0.0",
         "2.3.0",
@@ -985,16 +982,12 @@ fn a_working_file_decodes_only_the_rows_in_at_a_level() {
 }
 
 /// A level is priced by its own child, and the footer's facts reach the
-/// export: the grid, whether the file is a shard's, and its renames.
+/// export: the grid and its renames.
 #[test]
 fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("levels.parquet");
-    let shard = LevelsWriterOptions {
-        source_is_subset: true,
-        ..options(Layout::Product)
-    };
-    write(&path, shard, 700);
+    write(&path, options(Layout::Product), 700);
     let reader = LevelsReader::open(&path).unwrap();
     assert_eq!(reader.meta().grid(), grid());
     let mut expected = levels();
@@ -1002,7 +995,6 @@ fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
         level.features = rows;
     }
     assert_eq!(reader.meta().levels, expected);
-    assert!(reader.resolved_schema().source_is_subset());
     let geometry = *reader.file_columns(&[]).last().unwrap();
     let cost: Vec<u64> = (0..3)
         .map(|l| {
@@ -1339,6 +1331,7 @@ fn a_panic_in_an_encode_surfaces_and_poisons_the_writer() {
     for layout in [Layout::Working, Layout::Product] {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
+        std::fs::write(&out, b"an earlier run's").unwrap();
         let mut writer = LevelsWriter::create(&out, &source_schema(), options(layout)).unwrap();
         writer.panic_in_encode = true;
         let mut results = (0..ROWS).map(|i| writer.write(batch(i..i + 1)));
@@ -1352,6 +1345,183 @@ fn a_panic_in_an_encode_surfaces_and_poisons_the_writer() {
         drop(results);
         let end = writer.finish().unwrap_err();
         assert!(end.to_string().contains("writer is poisoned"), "{end}");
-        assert!(!out.exists(), "nothing published");
+        let kept = std::fs::read(&out).unwrap();
+        assert_eq!(kept, b"an earlier run's", "nothing published");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
     }
+}
+
+/// The paths of the columns that carry statistics in every row group.
+fn with_statistics(path: &Path) -> Vec<String> {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let groups = file.metadata().row_groups();
+    let stated = |g: &tylertoo_io::RowGroupMetaData, c: usize| {
+        let s = g.column(c).statistics();
+        s.is_some_and(|s| s.min_bytes_opt().is_some())
+    };
+    (0..groups[0].num_columns())
+        .filter(|&c| groups.iter().all(|g| stated(g, c)))
+        .map(|c| groups[0].column(c).column_path().string())
+        .collect()
+}
+
+/// H1: text and geometry state no statistics, which nothing reads and which
+/// swell the footer, unless `full_column_stats` asks for them.
+#[test]
+fn text_and_geometry_state_no_statistics_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let stated = with_statistics(&path);
+    for column in ["id", "level", "input_row", "bbox.xmin", "extent.ymax"] {
+        assert!(stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+    for column in ["geom_source", "geometry"] {
+        assert!(!stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+    let full = LevelsWriterOptions {
+        full_column_stats: true,
+        ..options(Layout::Product)
+    };
+    write(&path, full, 700);
+    let stated = with_statistics(&path);
+    for column in ["id", "geom_source", "geometry", "bbox.xmin"] {
+        assert!(stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+}
+
+/// A covering the source brings is dropped for one computed from the
+/// geometry, so a stale one cannot reach a reader's pruning.
+#[test]
+fn a_stale_source_covering_is_replaced() {
+    let sides = ["xmin", "ymin", "xmax", "ymax"];
+    let fields: Fields = sides
+        .map(|n| Field::new(n, DataType::Float64, false))
+        .to_vec()
+        .into();
+    let mut batch = batch(0..50);
+    let stale = [-999.0, -999.0, 999.0, 999.0]
+        .map(|v| Arc::new(arrow_array::Float64Array::from(vec![v; 50])) as ArrayRef)
+        .to_vec();
+    let mut columns = batch.rows.columns().to_vec();
+    columns.push(Arc::new(arrow_array::StructArray::new(
+        fields.clone(),
+        stale,
+        None,
+    )));
+    let mut all = batch.rows.schema().fields().to_vec();
+    all.push(Arc::new(Field::new(
+        "bbox",
+        DataType::Struct(fields),
+        false,
+    )));
+    let schema: SchemaRef = Arc::new(Schema::new(all));
+    batch.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let mut writer = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
+    writer.write(batch).unwrap();
+    writer.finish().unwrap();
+
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+    for group in file.metadata().row_groups() {
+        for side in sides {
+            let path = format!("bbox.{side}");
+            let columns = group.columns().iter();
+            let found: Vec<_> = columns
+                .filter(|c| c.column_path().string() == path)
+                .collect();
+            let [column] = found[..] else {
+                panic!("{} columns {path}", found.len());
+            };
+            let Some(Statistics::Double(s)) = column.statistics() else {
+                panic!("{path} states no bounds");
+            };
+            let (min, max) = (*s.min_opt().unwrap(), *s.max_opt().unwrap());
+            assert!(min >= -170.0 && max <= 170.0, "{path}: {min} {max}");
+        }
+    }
+}
+
+/// Copy the overview `path`, its footer keys changed by `edit`.
+fn with_footer(
+    path: &Path,
+    edit: impl Fn(&str, &mut serde_json::Value),
+) -> tempfile::NamedTempFile {
+    use tylertoo_io::test_support::ArrowWriter;
+    let open = || tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let file = open();
+    let keys = file.metadata().file_metadata().key_value_metadata();
+    let keys = keys.unwrap().clone();
+    let schema = Arc::new(Schema::new(file.schema().fields().clone()));
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let mut writer = ArrowWriter::try_new(out.reopen().unwrap(), schema.clone(), None).unwrap();
+    for group in 0..file.metadata().num_row_groups() {
+        for batch in open().with_row_groups(vec![group]).build().unwrap() {
+            let columns = batch.unwrap().columns().to_vec();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+    for kv in keys.into_iter().filter(|kv| kv.key != "ARROW:schema") {
+        let mut value = serde_json::from_str(kv.value.as_deref().unwrap()).unwrap();
+        edit(&kv.key, &mut value);
+        writer.append_key_value_metadata(tylertoo_io::KeyValue::new(kv.key, value.to_string()));
+    }
+    writer.close().unwrap();
+    out
+}
+
+/// A rename of a column the file lacks is refused by `check` and by the
+/// reader; two of one source name, or onto a published one, are allowed.
+#[test]
+fn rename_provenance_is_checked_by_check_and_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let cases = [
+        (serde_json::json!({"absent": "level"}), false),
+        (serde_json::json!({"id": "id"}), false),
+        (serde_json::json!({"id": "level"}), true),
+        (serde_json::json!({"id": "level", "kind": "level"}), true),
+        (serde_json::json!({"id": "kind"}), true),
+    ];
+    for (renames, sound) in cases {
+        let copy = with_footer(&path, |key, value| {
+            if key == OVERVIEWS_KEY {
+                value["generalization"] = serde_json::json!({
+                    "engine": "test", "levels": [], "renamed_columns": renames
+                });
+            }
+        });
+        let report = crate::overview::check::validate_file(copy.path()).unwrap();
+        let passed = report.check_passed("renamed_columns");
+        assert_eq!(passed, Some(sound), "{renames}: {report:?}");
+        match LevelsReader::open(copy.path()) {
+            Ok(_) => assert!(sound, "{renames}"),
+            Err(e) => assert!(!sound && e.to_string().contains("renamed_columns"), "{e}"),
+        }
+    }
+}
+
+/// #708: a `geo` version that is no string is not a version.
+#[test]
+fn check_fails_a_geo_version_that_is_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let copy = |version: serde_json::Value| {
+        with_footer(&path, move |key, value| {
+            if key == "geo" {
+                value["version"] = version.clone();
+            }
+        })
+    };
+    assert_eq!(failures(copy("1.1.0".into()).path()), []);
+    let failed = failures(copy(1.1.into()).path());
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, "source_geometry");
 }

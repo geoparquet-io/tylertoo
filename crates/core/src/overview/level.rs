@@ -1,19 +1,16 @@
 //! Shared metadata model for GeoParquet overviews.
 //!
 //! This module implements the footer metadata schema of the GeoParquet
-//! Overviews specification (`context/OVERVIEWS_SPEC.md`, §3), the GSD/zoom
-//! mapping (§5.2), and the structural validation rules (§3.3, §3.4).
+//! Overviews specification (`context/OVERVIEWS_SPEC.md`, §3) and the GSD/zoom
+//! mapping (§5.2).
 //!
-//! The [`OverviewsMeta`] type (de)serializes to/from the exact JSON of the
-//! spec examples (§3.6, §3.7, §9.1). It is written into the Parquet footer
-//! under a single named key, [`OVERVIEWS_KEY`], and — for `partitioning`
-//! files, behind an explicit writer flag — an optional COGP-compatible subset
-//! under [`COGP_KEY`].
+//! [`Generalization`] records how a file's levels were made. The footer
+//! object it is part of is [`super::levels`]'s.
 
 use std::collections::BTreeMap;
 
 use geo::{Geometry, MapCoordsInPlace};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// Footer metadata key under which the overviews JSON object is stored.
 ///
@@ -22,17 +19,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// GeoParquet spec process. Implementations MUST keep it a single named
 /// constant so the eventual rename is a one-line change.
 pub const OVERVIEWS_KEY: &str = "geo:overviews";
-
-/// Footer metadata key for the OPTIONAL COGP compatibility subset (§3.1).
-///
-/// Emitted only behind an explicit writer flag (default off). Contains the
-/// COGP-subset fields (`version`, `levels[].{row_group_end, gsd}`).
-pub const COGP_KEY: &str = "cogp";
-
-/// The spec version emitted by this implementation (semver MAJOR.MINOR.PATCH).
-pub const SPEC_VERSION: &str = "0.2.0";
-/// Overview major version understood by the reader and conformance validator.
-pub const SUPPORTED_MAJOR: u64 = 0;
 
 /// Web Mercator equatorial circumference in meters (§5.2).
 pub const WEBMERC_CIRCUMFERENCE_M: f64 = 40_075_016.69;
@@ -106,60 +92,10 @@ pub fn zoom_for_gsd(target_gsd: f64) -> f64 {
     (WEBMERC_CIRCUMFERENCE_M / GSD_TILE_BASE / target_gsd).log2()
 }
 
-/// A single overview level as stored in the footer metadata (§3.2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Level {
-    /// Inclusive, 0-based index of the last row group belonging to this level.
-    pub row_group_end: i64,
-    /// Ground sample distance in meters (> 0), strictly decreasing coarse→fine.
-    pub gsd: f64,
-    /// OPTIONAL Web Mercator zoom for this level (§5.2).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoom: Option<u8>,
-}
-
-/// Level materialization mode (§2.2, §2.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub enum Mode {
-    /// Each level is a self-contained rendering of the whole dataset (§2.2).
-    Duplicating,
-    /// Each feature appears once at its coarsest level; prefix reads (§2.3).
-    Partitioning,
-}
-
-impl Mode {
-    /// The CLI / Python spelling, the inverse of [`FromStr`](std::str::FromStr).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mode::Duplicating => "duplicating",
-            Mode::Partitioning => "partitioning",
-        }
-    }
-}
-
-impl std::str::FromStr for Mode {
-    type Err = String;
-
-    /// Parse the CLI / Python spelling (duplicating|partitioning), case-sensitively.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "duplicating" => Ok(Mode::Duplicating),
-            "partitioning" => Ok(Mode::Partitioning),
-            other => Err(format!("invalid mode '{other}' (duplicating|partitioning)")),
-        }
-    }
-}
-
-/// Memory/throughput profile for the streaming pass-2 engine.
+/// How much memory every phase may hold.
 ///
-/// The engine reads the input **once** and pipelines Parquet read/decode with
-/// parallel per-feature simplification, buffering each output level until it is
-/// written (levels are written coarse→fine). This profile decides how much
-/// memory every phase may hold: how that per-level output is buffered, and how
-/// wide the read-ahead, the compute window and the writer's encodes run
-/// (`MemoryBudget::fit`, #788). It changes only speed and peak memory, except
+/// It sets how wide the read-ahead, the compute window and the writer's
+/// encodes run (`MemoryBudget::fit`, #788), and whether the export spills. It changes only speed and peak memory, except
 /// for large line inputs with default coalescing limits. Output bytes are
 /// identical across thread counts.
 ///
@@ -175,22 +111,15 @@ pub enum MemoryProfile {
     /// Size every phase to the machine (#788): the read-ahead, the compute
     /// window and the writer's encodes each take a share of one allowance
     /// (60% of available memory, the env override or the cgroup limit),
-    /// priced from the Parquet footers. The output buffers stay in RAM when
-    /// the estimated buffered output (`f(buffered_rows, mode)`, #294) fits it
-    /// and spill otherwise, re-checked mid-pass (#626); partitioning also
-    /// keeps a fixed row ceiling. A third shape, not a switch between the
-    /// other two. The resolved choices are logged. This is the default.
+    /// priced from the Parquet footers. The resolved choices are logged.
+    /// This is the default.
     #[default]
     Auto,
-    /// No limit: buffer each output level's rows in RAM before writing, and
-    /// run every other phase at its maximum. Fastest; peak RAM grows with
-    /// total buffered output.
+    /// No limit: every phase runs at its maximum. Fastest.
     Speed,
-    /// The smallest footprint: spill each output level's rows to a temporary
-    /// Arrow IPC file and stream them back at write time. Every other phase
-    /// is capped at or below main's: at most 4 readers 4 batches deep, at most
-    /// 4 batches in flight through pass 2 whatever `in_flight_batches` asks
-    /// for, and 4 encodes. The memory allowance can only shrink the caps.
+    /// The smallest footprint. Every phase is capped at or below main's: at
+    /// most 4 readers 4 batches deep, at most 4 batches in flight through
+    /// pass 2 whatever `in_flight_batches` asks for, and 4 encodes. The memory allowance can only shrink the caps.
     Bounded,
 }
 
@@ -245,14 +174,13 @@ pub struct Generalization {
     /// Parallel to the top-level `levels` array.
     pub levels: Vec<GeneralizationLevel>,
     /// OPTIONAL cascading-simplification provenance (§3.5, additive;
-    /// informative). `Some(true)` when each non-canonical level's geometry
+    /// informative). `Some(true)` when each coarser level's geometry
     /// was simplified from the next-finer level's already-simplified output
-    /// (tippecanoe-style, #218) rather than from canonical geometry — the
+    /// (tippecanoe-style, #218) rather than from the source geometry — the
     /// generalization is not reproducible from
     /// `levels[].simplify_tolerance_m` alone without knowing this. Absent
-    /// when cascading was off (`--no-cascade`), in partitioning mode (no
-    /// simplification), or on files written before this field existed;
-    /// readers MUST tolerate its absence.
+    /// when cascading was off (`--no-cascade`); readers MUST tolerate its
+    /// absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cascade: Option<bool>,
     /// OPTIONAL below-tolerance collapse disposition (§3.5, additive;
@@ -350,8 +278,8 @@ pub struct Generalization {
     /// (the coarse job of a sharded build): the level plan reached finer than
     /// `z`, but only the levels at or coarser than `z` were materialized. The
     /// file is then a **partial** overview — its finest level is an ordinary
-    /// simplified level, *not* the verbatim canonical level `canonical_level`
-    /// points at, and every level finer than `z` is missing. A consumer MUST
+    /// simplified level, *not* the verbatim finest level of a complete file,
+    /// and every level finer than `z` is missing. A consumer MUST
     /// NOT treat such a file as a complete pyramid: tylertoo's export refuses
     /// to emit zooms past `z`, and the validator reports the file as not
     /// conforming (§2.4 cannot hold). Absent on every complete file, which
@@ -364,7 +292,7 @@ pub struct Generalization {
 ///
 /// Additive, OPTIONAL provenance embedded in [`Generalization`] (§3.5).
 /// When present with `enabled: true`, the file carries the named
-/// `coalesced_count` column (INT32 NOT NULL, all 1 at the canonical level);
+/// `coalesced_count` column (INT32, all 1 at the finest level);
 /// the validator checks those structural facts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoalescingProvenance {
@@ -375,16 +303,14 @@ pub struct CoalescingProvenance {
     /// distance is `snap_tolerance_gsd_factor × gsd`).
     pub snap_tolerance_gsd_factor: f64,
     /// Junction continuation threshold, degrees (`0` = strict degree-2
-    /// chaining; §13.4). REQUIRED on v0.2.0 writers; `None` only when
-    /// reading a file written before the member existed — readers MUST
-    /// treat absence as *unknown*, never as an implied default.
+    /// chaining; §13.4). REQUIRED of writers; readers MUST treat absence
+    /// as *unknown*, never as an implied default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub junction_angle: Option<f64>,
     /// Per-level candidate-line ceiling (§13.4): levels whose candidate
     /// line count exceeded it were written uncoalesced (memory guard).
-    /// REQUIRED on v0.2.0 writers; `None` only when reading a file written
-    /// before the member existed — readers MUST treat absence as
-    /// *unknown*, never as an implied default.
+    /// REQUIRED of writers; readers MUST treat absence as *unknown*, never
+    /// as an implied default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_level_rows: Option<u64>,
     /// Name of the merged-segment-count column (this implementation:
@@ -392,15 +318,14 @@ pub struct CoalescingProvenance {
     pub coalesced_count_column: String,
     /// OPTIONAL: whether coalescing merged anything (§13.4, additive,
     /// informative; #541 review). `Some(true)` when at least one chain joined
-    /// two or more segments at **any planned** non-canonical level —
+    /// two or more segments at **any planned** coarser level —
     /// including levels a zoom ceiling ([`Generalization::zoom_ceiling`]) did
     /// not materialize — and `Some(false)` when every chain was a single
     /// segment. It is a property of the conversion, not of which levels this
     /// file happens to hold, so a capped (partial) file and the full run it
     /// is a prefix of agree on it. The PMTiles export uses it to decide
-    /// whether `coalesced_count` is worth publishing (#379); absent on files
-    /// written before the member existed, where the export falls back to the
-    /// column's row-group statistics.
+    /// whether `coalesced_count` is worth publishing (#379), and falls back to
+    /// the column's row-group statistics when a writer left it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<bool>,
 }
@@ -496,43 +421,14 @@ pub struct RankingProvenance {
     /// The categorical value→priority map, when small enough to be useful
     /// (class-ranking tiers only). Higher priority wins the cell.
     ///
-    /// Serialized as a JSON object map (spec §3.5 v0.2.0), e.g.
-    /// `{"motorway": 5, "primary": 4}`. Deserialization additionally
-    /// accepts the legacy array-of-pairs shape (`[["motorway", 5.0], …]`)
-    /// emitted by tylertoo ≤ the 0.1.0/interim footers, so older files
-    /// keep reading; only the map shape is ever written.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_ranks"
-    )]
+    /// Serialized as a JSON object map (spec §3.5), e.g.
+    /// `{"motorway": 5, "primary": 4}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranks: Option<BTreeMap<String, f64>>,
     /// Priority assigned to a present-but-unrecognized categorical value
     /// (class-ranking tiers only). Loses to every named rank, beats a null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_rank: Option<f64>,
-}
-
-/// Deserialize [`RankingProvenance::ranks`], accepting both the v0.2.0
-/// object-map shape (`{"motorway": 5.0}`) and the legacy array-of-pairs
-/// shape (`[["motorway", 5.0]]`) that pre-alignment tylertoo footers
-/// carry. Only the map shape is ever serialized.
-fn deserialize_ranks<'de, D>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RanksShape {
-        Map(BTreeMap<String, f64>),
-        LegacyPairs(Vec<(String, f64)>),
-    }
-    Ok(
-        Option::<RanksShape>::deserialize(deserializer)?.map(|s| match s {
-            RanksShape::Map(m) => m,
-            RanksShape::LegacyPairs(pairs) => pairs.into_iter().collect(),
-        }),
-    )
 }
 
 /// How an entry-zoom ladder placed features for a conversion (#364, #446).
@@ -600,339 +496,11 @@ pub struct GeneralizationLevel {
     pub geometry_types: Vec<String>,
 }
 
-/// The full `geo:overviews` footer object (§3.2).
-///
-/// Field declaration order matches the spec examples (§3.6, §3.7) so that the
-/// serialized JSON reads identically.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OverviewsMeta {
-    /// REQUIRED semver spec version.
-    pub version: String,
-    /// OPTIONAL mode; absent ⇒ readers assume `partitioning` (§3.4).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<Mode>,
-    /// OPTIONAL canonical level pointer (§3.4). `null` in `partitioning` mode.
-    ///
-    /// Not skipped when `None`: it serializes as an explicit JSON `null`, which
-    /// reproduces the §3.7 example exactly. `#[serde(default)]` lets an absent
-    /// key deserialize to `None` (spec: "null or absent").
-    #[serde(default)]
-    pub canonical_level: Option<i64>,
-    /// REQUIRED, non-empty, coarse→fine.
-    pub levels: Vec<Level>,
-    /// OPTIONAL provenance (§3.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generalization: Option<Generalization>,
-}
-
-/// Structural validation errors (§3.3, §3.4). One variant per rule so callers
-/// (and tests) can assert exactly which invariant was violated.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[non_exhaustive]
-pub enum OverviewValidationError {
-    /// `levels` is empty (§3.3).
-    #[error("levels must be non-empty")]
-    EmptyLevels,
-    /// `version` is not a valid `MAJOR.MINOR.PATCH` semver string (§3.2).
-    #[error("version {0:?} is not valid semver MAJOR.MINOR.PATCH")]
-    InvalidVersion(String),
-    /// A `row_group_end` is < 0 or >= `num_row_groups` (§3.3).
-    #[error("levels[{index}].row_group_end = {value} out of range [0, {num_row_groups})")]
-    #[non_exhaustive]
-    RowGroupOutOfRange {
-        /// Level index.
-        index: usize,
-        /// Offending value.
-        value: i64,
-        /// Total row group count.
-        num_row_groups: i64,
-    },
-    /// `row_group_end` is not strictly increasing (§3.3).
-    #[error(
-        "levels[{index}].row_group_end = {value} is not strictly greater than previous {previous}"
-    )]
-    #[non_exhaustive]
-    RowGroupNotIncreasing {
-        /// Level index.
-        index: usize,
-        /// Offending value.
-        value: i64,
-        /// Previous level's value.
-        previous: i64,
-    },
-    /// Final `row_group_end` != `num_row_groups - 1` (§3.3).
-    #[error("final row_group_end = {final_value} must equal num_row_groups - 1 = {expected}")]
-    #[non_exhaustive]
-    RowGroupFinalMismatch {
-        /// The last level's `row_group_end`.
-        final_value: i64,
-        /// Expected value (`num_row_groups - 1`).
-        expected: i64,
-    },
-    /// A `gsd` is not > 0 (§3.3).
-    #[error("levels[{index}].gsd = {value} must be > 0")]
-    #[non_exhaustive]
-    GsdNotPositive {
-        /// Level index.
-        index: usize,
-        /// Offending value.
-        value: f64,
-    },
-    /// `gsd` is not strictly decreasing (§3.3).
-    #[error("levels[{index}].gsd = {value} is not strictly less than previous {previous}")]
-    #[non_exhaustive]
-    GsdNotDecreasing {
-        /// Level index.
-        index: usize,
-        /// Offending value.
-        value: f64,
-        /// Previous level's value.
-        previous: f64,
-    },
-    /// `zoom` is present on some but not all levels (§3.3, all-or-none).
-    #[error("zoom must be present on all levels or none; levels[{index}] disagrees")]
-    #[non_exhaustive]
-    ZoomPartial {
-        /// Level index that broke the all-or-none rule.
-        index: usize,
-    },
-    /// `zoom` is not strictly increasing (§3.3).
-    #[error("levels[{index}].zoom = {value} is not strictly greater than previous {previous}")]
-    #[non_exhaustive]
-    ZoomNotIncreasing {
-        /// Level index.
-        index: usize,
-        /// Offending value.
-        value: u8,
-        /// Previous level's value.
-        previous: u8,
-    },
-    /// The file uses an overview major version this reader cannot interpret.
-    #[error("unsupported overview MAJOR version in {0:?}")]
-    UnsupportedVersion(String),
-    /// `duplicating` mode with `canonical_level` != `L-1` (§3.4).
-    #[error("duplicating mode requires canonical_level = {expected} (L-1), got {actual:?}")]
-    #[non_exhaustive]
-    CanonicalLevelMismatch {
-        /// Expected value (`levels.len() - 1`).
-        expected: i64,
-        /// Actual value found.
-        actual: Option<i64>,
-    },
-    /// `partitioning` (or absent) mode with a non-null `canonical_level` (§3.4).
-    #[error("partitioning mode requires canonical_level = null, got {actual}")]
-    #[non_exhaustive]
-    CanonicalLevelNotNull {
-        /// Actual value found.
-        actual: i64,
-    },
-}
-
-impl OverviewsMeta {
-    /// Serialize to the footer JSON string (`geo:overviews` value).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`serde_json::Error`] if serialization fails.
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
-    }
-
-    /// Parse from a footer JSON string.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`serde_json::Error`] if `s` is not valid `geo:overviews`
-    /// JSON.
-    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(s)
-    }
-
-    /// Serialize the OPTIONAL COGP-compatibility subset (§3.1): `version` and
-    /// `levels[].{row_group_end, gsd}` only. Value of the [`COGP_KEY`] footer
-    /// key when the writer's compatibility flag is enabled.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`serde_json::Error`] if serialization fails.
-    pub fn to_cogp_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&CogpMeta {
-            version: self.version.clone(),
-            levels: self
-                .levels
-                .iter()
-                .map(|l| CogpLevel {
-                    row_group_end: l.row_group_end,
-                    gsd: l.gsd,
-                })
-                .collect(),
-        })
-    }
-
-    /// Validate the structural invariants of §3.3 and §3.4 against the actual
-    /// number of row groups in the file.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`OverviewValidationError`] if `levels` is empty, `version`
-    /// is not semver, or the `row_group_end` values are out of range, not
-    /// strictly increasing, or do not end at the file's last row group.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic: the last level is read only after the empty-levels check
-    /// has passed.
-    pub fn validate(&self, num_row_groups: i64) -> Result<(), OverviewValidationError> {
-        if !is_semver(&self.version) {
-            return Err(OverviewValidationError::InvalidVersion(
-                self.version.clone(),
-            ));
-        }
-
-        if parse_semver_major(&self.version) != Some(SUPPORTED_MAJOR) {
-            return Err(OverviewValidationError::UnsupportedVersion(
-                self.version.clone(),
-            ));
-        }
-
-        if self.levels.is_empty() {
-            return Err(OverviewValidationError::EmptyLevels);
-        }
-
-        // row_group_end: in range, strictly increasing, final == num_row_groups - 1.
-        let mut prev_end: Option<i64> = None;
-        for (i, level) in self.levels.iter().enumerate() {
-            if level.row_group_end < 0 || level.row_group_end >= num_row_groups {
-                return Err(OverviewValidationError::RowGroupOutOfRange {
-                    index: i,
-                    value: level.row_group_end,
-                    num_row_groups,
-                });
-            }
-            if let Some(prev) = prev_end {
-                if level.row_group_end <= prev {
-                    return Err(OverviewValidationError::RowGroupNotIncreasing {
-                        index: i,
-                        value: level.row_group_end,
-                        previous: prev,
-                    });
-                }
-            }
-            prev_end = Some(level.row_group_end);
-        }
-        let final_end = self.levels.last().unwrap().row_group_end;
-        if final_end != num_row_groups - 1 {
-            return Err(OverviewValidationError::RowGroupFinalMismatch {
-                final_value: final_end,
-                expected: num_row_groups - 1,
-            });
-        }
-
-        // gsd: all > 0, strictly decreasing.
-        let mut prev_gsd: Option<f64> = None;
-        for (i, level) in self.levels.iter().enumerate() {
-            // NaN-safe positivity check (avoids negated comparison on f64).
-            if !matches!(
-                level.gsd.partial_cmp(&0.0),
-                Some(std::cmp::Ordering::Greater)
-            ) {
-                return Err(OverviewValidationError::GsdNotPositive {
-                    index: i,
-                    value: level.gsd,
-                });
-            }
-            if let Some(prev) = prev_gsd {
-                if level.gsd >= prev {
-                    return Err(OverviewValidationError::GsdNotDecreasing {
-                        index: i,
-                        value: level.gsd,
-                        previous: prev,
-                    });
-                }
-            }
-            prev_gsd = Some(level.gsd);
-        }
-
-        // zoom: all-or-none; strictly increasing where present.
-        let any_zoom = self.levels.iter().any(|l| l.zoom.is_some());
-        if any_zoom {
-            let mut prev_zoom: Option<u8> = None;
-            for (i, level) in self.levels.iter().enumerate() {
-                let Some(z) = level.zoom else {
-                    return Err(OverviewValidationError::ZoomPartial { index: i });
-                };
-                if let Some(prev) = prev_zoom {
-                    if z <= prev {
-                        return Err(OverviewValidationError::ZoomNotIncreasing {
-                            index: i,
-                            value: z,
-                            previous: prev,
-                        });
-                    }
-                }
-                prev_zoom = Some(z);
-            }
-        }
-
-        // mode / canonical_level consistency (§3.4). Absent mode ⇒ partitioning.
-        match self.mode {
-            Some(Mode::Duplicating) => {
-                let expected = self.levels.len() as i64 - 1;
-                if self.canonical_level != Some(expected) {
-                    return Err(OverviewValidationError::CanonicalLevelMismatch {
-                        expected,
-                        actual: self.canonical_level,
-                    });
-                }
-            }
-            Some(Mode::Partitioning) | None => {
-                if let Some(actual) = self.canonical_level {
-                    return Err(OverviewValidationError::CanonicalLevelNotNull { actual });
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// COGP-compatibility subset serializer target (§3.1).
-#[derive(Serialize)]
-struct CogpMeta {
-    version: String,
-    levels: Vec<CogpLevel>,
-}
-
-#[derive(Serialize)]
-struct CogpLevel {
-    row_group_end: i64,
-    gsd: f64,
-}
-
-/// The `MAJOR`, `MINOR` and `PATCH` of a minimal semver: three non-empty,
-/// all-digit parts and nothing else (the spec allows no pre-release or
-/// build suffix). Shared with the §6.2 checker's major-version test.
-pub(super) fn semver_parts(v: &str) -> Option<[&str; 3]> {
-    let mut parts = v.split('.');
-    let triple = [parts.next()?, parts.next()?, parts.next()?];
-    let numeric = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    (parts.next().is_none() && triple.iter().all(|p| numeric(p))).then_some(triple)
-}
-
-pub(super) fn parse_semver_major(v: &str) -> Option<u64> {
-    semver_parts(v)?[0].parse().ok()
-}
-
-/// Minimal `MAJOR.MINOR.PATCH` semver check (all numeric, three parts).
-fn is_semver(v: &str) -> bool {
-    semver_parts(v).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The CLI's `--mode` / `--profile` / `--row-group-size-policy` values and
+    /// The CLI's `--profile` / `--row-group-size-policy` values and
     /// Python's `sort_direction` parse through core, exactly and only as
     /// spelled (the CLI reference lists them as the possible values).
     #[test]
@@ -940,8 +508,6 @@ mod tests {
         use crate::overview::assign::SortDirection;
         use crate::overview::writer::RowGroupSizePolicy;
 
-        assert_eq!("duplicating".parse(), Ok(Mode::Duplicating));
-        assert_eq!("partitioning".parse(), Ok(Mode::Partitioning));
         assert_eq!("auto".parse(), Ok(MemoryProfile::Auto));
         assert_eq!("speed".parse(), Ok(MemoryProfile::Speed));
         assert_eq!("bounded".parse(), Ok(MemoryProfile::Bounded));
@@ -950,66 +516,11 @@ mod tests {
         assert_eq!("constant".parse(), Ok(RowGroupSizePolicy::Constant));
         assert_eq!("zoom-scaled".parse(), Ok(RowGroupSizePolicy::ZoomScaled));
 
-        let err = "Duplicating".parse::<Mode>().unwrap_err();
-        assert!(err.contains("'Duplicating'") && err.contains("duplicating|partitioning"));
+        let err = "Auto".parse::<MemoryProfile>().unwrap_err();
+        assert!(err.contains("'Auto'") && err.contains("auto|speed|bounded"));
         assert!("zoom_scaled".parse::<RowGroupSizePolicy>().is_err());
         assert!("".parse::<MemoryProfile>().is_err());
         assert!("ASC".parse::<SortDirection>().is_err());
-    }
-
-    /// Build a valid 3-level duplicating meta matching §9.1 for reuse.
-    #[cfg(test)]
-    fn duplicating_example() -> OverviewsMeta {
-        OverviewsMeta {
-            version: "0.1.0".to_string(),
-            mode: Some(Mode::Duplicating),
-            canonical_level: Some(2),
-            levels: vec![
-                Level {
-                    row_group_end: 1,
-                    gsd: 9783.94,
-                    zoom: Some(2),
-                },
-                Level {
-                    row_group_end: 5,
-                    gsd: 2445.98,
-                    zoom: Some(4),
-                },
-                Level {
-                    row_group_end: 14,
-                    gsd: 611.50,
-                    zoom: Some(6),
-                },
-            ],
-            generalization: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn partitioning_example() -> OverviewsMeta {
-        OverviewsMeta {
-            version: "0.1.0".to_string(),
-            mode: Some(Mode::Partitioning),
-            canonical_level: None,
-            levels: vec![
-                Level {
-                    row_group_end: 0,
-                    gsd: 1000.0,
-                    zoom: Some(6),
-                },
-                Level {
-                    row_group_end: 3,
-                    gsd: 500.0,
-                    zoom: Some(7),
-                },
-                Level {
-                    row_group_end: 12,
-                    gsd: 100.0,
-                    zoom: Some(9),
-                },
-            ],
-            generalization: None,
-        }
     }
 
     #[test]
@@ -1048,618 +559,80 @@ mod tests {
         }
     }
 
+    /// The provenance blocks (§3.5): each reads back as written, a map as a
+    /// JSON object, and one that does not apply is left out.
     #[test]
-    fn roundtrip_duplicating() {
-        let meta = duplicating_example();
-        let json = meta.to_json().unwrap();
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-    }
+    fn provenance_reads_back_and_leaves_out_what_does_not_apply() {
+        let bare = r#"{"engine":"tylertoo test","levels":[]}"#;
+        let mut g: Generalization = serde_json::from_str(bare).unwrap();
+        assert_eq!(serde_json::to_string(&g).unwrap(), bare);
 
-    #[test]
-    fn roundtrip_partitioning_null_canonical() {
-        let meta = partitioning_example();
-        let json = meta.to_json().unwrap();
-        // Partitioning serializes canonical_level explicitly as null (§3.7).
-        assert!(
-            json.contains("\"canonical_level\":null"),
-            "expected explicit null canonical_level, got {json}"
-        );
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-    }
-
-    #[test]
-    fn parse_spec_example_field_names() {
-        // Verbatim §3.6 example: exact field names must deserialize.
-        let src = r#"{
-            "version": "0.1.0",
-            "mode": "duplicating",
-            "canonical_level": 2,
-            "levels": [
-                { "row_group_end": 1,  "gsd": 9783.94, "zoom": 2 },
-                { "row_group_end": 5,  "gsd": 2445.98, "zoom": 4 },
-                { "row_group_end": 14, "gsd": 611.50,  "zoom": 6 }
-            ]
-        }"#;
-        let meta = OverviewsMeta::from_json(src).unwrap();
-        assert_eq!(meta.version, "0.1.0");
-        assert_eq!(meta.mode, Some(Mode::Duplicating));
-        assert_eq!(meta.canonical_level, Some(2));
-        assert_eq!(meta.levels.len(), 3);
-        assert_eq!(meta.levels[0].row_group_end, 1);
-        assert_eq!(meta.levels[2].zoom, Some(6));
-        meta.validate(15).unwrap();
-    }
-
-    #[test]
-    fn parse_partitioning_example_absent_and_null_canonical_equivalent() {
-        let with_null = r#"{"version":"0.1.0","mode":"partitioning","canonical_level":null,
-            "levels":[{"row_group_end":0,"gsd":1000},{"row_group_end":3,"gsd":500}]}"#;
-        let absent = r#"{"version":"0.1.0","mode":"partitioning",
-            "levels":[{"row_group_end":0,"gsd":1000},{"row_group_end":3,"gsd":500}]}"#;
-        let a = OverviewsMeta::from_json(with_null).unwrap();
-        let b = OverviewsMeta::from_json(absent).unwrap();
-        assert_eq!(a.canonical_level, None);
-        assert_eq!(b.canonical_level, None);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn cogp_subset_serializer() {
-        let meta = partitioning_example();
-        let json = meta.to_cogp_json().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["version"], "0.1.0");
-        assert!(v.get("mode").is_none());
-        assert!(v.get("canonical_level").is_none());
-        assert_eq!(v["levels"][0]["row_group_end"], 0);
-        assert_eq!(v["levels"][0]["gsd"], 1000.0);
-        // Only the two COGP-subset fields per level.
-        assert!(v["levels"][0].get("zoom").is_none());
-    }
-
-    #[test]
-    fn validate_accepts_valid_duplicating() {
-        duplicating_example().validate(15).unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_empty_levels() {
-        let meta = OverviewsMeta {
-            version: "0.1.0".to_string(),
-            mode: Some(Mode::Duplicating),
-            canonical_level: Some(0),
-            levels: vec![],
-            generalization: None,
-        };
-        assert_eq!(
-            meta.validate(0).unwrap_err(),
-            OverviewValidationError::EmptyLevels
-        );
-    }
-
-    #[test]
-    fn validate_rejects_bad_version() {
-        let mut meta = duplicating_example();
-        meta.version = "1.0".to_string();
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::InvalidVersion(_)
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_row_group_out_of_range() {
-        let meta = duplicating_example();
-        // final row_group_end is 14 -> requires num_row_groups >= 15.
-        assert!(matches!(
-            meta.validate(10).unwrap_err(),
-            OverviewValidationError::RowGroupOutOfRange { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_non_increasing_row_group_end() {
-        let mut meta = duplicating_example();
-        meta.levels[1].row_group_end = 1; // equal to level 0 -> not strictly increasing
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::RowGroupNotIncreasing { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_final_row_group_mismatch() {
-        let meta = duplicating_example(); // final = 14
-        assert!(matches!(
-            meta.validate(20).unwrap_err(),
-            OverviewValidationError::RowGroupFinalMismatch {
-                final_value: 14,
-                expected: 19
-            }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_non_positive_gsd() {
-        let mut meta = duplicating_example();
-        meta.levels[2].gsd = 0.0;
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::GsdNotPositive { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_non_decreasing_gsd() {
-        let mut meta = duplicating_example();
-        meta.levels[1].gsd = 9783.94; // equal to level 0
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::GsdNotDecreasing { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_partial_zoom() {
-        let mut meta = duplicating_example();
-        meta.levels[1].zoom = None;
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::ZoomPartial { index: 1 }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_non_increasing_zoom() {
-        let mut meta = duplicating_example();
-        meta.levels[1].zoom = Some(2); // equal to level 0
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::ZoomNotIncreasing { .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_duplicating_wrong_canonical() {
-        let mut meta = duplicating_example();
-        meta.canonical_level = Some(1); // should be 2
-        assert!(matches!(
-            meta.validate(15).unwrap_err(),
-            OverviewValidationError::CanonicalLevelMismatch { expected: 2, .. }
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_partitioning_non_null_canonical() {
-        let mut meta = partitioning_example();
-        meta.canonical_level = Some(2);
-        assert!(matches!(
-            meta.validate(13).unwrap_err(),
-            OverviewValidationError::CanonicalLevelNotNull { actual: 2 }
-        ));
-    }
-
-    #[test]
-    fn validate_absent_mode_requires_null_canonical() {
-        let mut meta = partitioning_example();
-        meta.mode = None;
-        meta.canonical_level = None;
-        meta.validate(13).unwrap();
-        meta.canonical_level = Some(0);
-        assert!(matches!(
-            meta.validate(13).unwrap_err(),
-            OverviewValidationError::CanonicalLevelNotNull { .. }
-        ));
-    }
-
-    #[test]
-    fn renamed_columns_provenance_roundtrips_and_is_omitted_when_absent() {
-        // #359: a source column moved aside for a reserved overview column
-        // (#288) is recorded in the provenance so a reader — notably the
-        // PMTiles export — can publish it under the name the data actually
-        // had. Additive and informative: absent on every run that renamed
-        // nothing, keeping those footers byte-identical.
-        let mut meta = duplicating_example();
-        meta.generalization = Some(Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: None,
-            entry_zoom: None,
-            density_drop: None,
-            clustering: None,
-            coalescing: None,
-            renamed_columns: None,
-            zoom_ceiling: None,
+        g.ranking = Some(RankingProvenance {
+            mode: "auto-overture-roads".into(),
+            column: Some("road_class".into()),
+            ranks: Some([("motorway".into(), 18.0), ("service".into(), 11.0)].into()),
+            unknown_rank: Some(0.0),
         });
-        let json = meta.to_json().unwrap();
-        assert!(
-            !json.contains("renamed_columns"),
-            "absent renames must not appear in the footer, got {json}"
-        );
-
-        let g = meta.generalization.as_mut().unwrap();
-        g.renamed_columns = Some(BTreeMap::from([
-            ("level_".to_string(), "level".to_string()),
-            ("point_count_".to_string(), "point_count".to_string()),
-        ]));
-        let json = meta.to_json().unwrap();
-        // House style for provenance maps (§3.5): a JSON object, not pairs.
-        assert!(
-            json.contains(r#""renamed_columns":{"level_":"level","point_count_":"point_count"}"#),
-            "renamed_columns must serialize as an object map, got {json}"
-        );
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-        let r = parsed.generalization.unwrap().renamed_columns.unwrap();
-        assert_eq!(r.get("level_").map(String::as_str), Some("level"));
-    }
-
-    #[test]
-    fn ranking_provenance_roundtrip_class_ranking() {
-        // A class-ranking generalization block survives JSON round-trip and
-        // preserves mode / column / ranks / unknown_rank (§3.5, additive).
-        let mut meta = duplicating_example();
-        meta.generalization = Some(Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: Some(RankingProvenance {
-                mode: "auto-overture-roads".to_string(),
-                column: Some("road_class".to_string()),
-                ranks: Some(BTreeMap::from([
-                    ("motorway".to_string(), 18.0),
-                    ("service".to_string(), 11.0),
-                ])),
-                unknown_rank: Some(0.0),
-            }),
-            entry_zoom: None,
-            density_drop: None,
-            clustering: None,
-            coalescing: None,
-            renamed_columns: None,
-            zoom_ceiling: None,
-        });
-        let json = meta.to_json().unwrap();
-        // v0.2.0 (§3.5): ranks serialize as a JSON object map, NOT pairs.
-        assert!(
-            json.contains(r#""ranks":{"motorway":18.0,"service":11.0}"#),
-            "ranks must serialize as an object map, got {json}"
-        );
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-        let r = parsed.generalization.unwrap().ranking.unwrap();
-        assert_eq!(r.mode, "auto-overture-roads");
-        assert_eq!(r.column.as_deref(), Some("road_class"));
-        assert_eq!(r.unknown_rank, Some(0.0));
-        assert_eq!(r.ranks.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn entry_zoom_provenance_roundtrip() {
-        // #446: the ladder block survives JSON round-trip, its rungs as an
-        // object map, and an absent block keeps older footers unchanged.
-        let mut meta = duplicating_example();
-        let mut g = Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: None,
-            entry_zoom: Some(EntryZoomProvenance {
-                mode: "explicit".to_string(),
-                column: "magnitude".to_string(),
-                step: None,
-                base_zoom: None,
-                max_zoom: None,
-                rung_count: 2,
-                rungs: Some(BTreeMap::from([
-                    ("250".to_string(), 5),
-                    ("5000".to_string(), 2),
-                ])),
-            }),
-            density_drop: None,
-            clustering: None,
-            coalescing: None,
-            renamed_columns: None,
-            zoom_ceiling: None,
-        };
-        meta.generalization = Some(g.clone());
-        let json = meta.to_json().unwrap();
-        assert!(
-            json.contains(
-                r#""entry_zoom":{"mode":"explicit","column":"magnitude","rung_count":2,"rungs":{"250":5,"5000":2}}"#
-            ),
-            "got {json}"
-        );
-        assert_eq!(OverviewsMeta::from_json(&json).unwrap(), meta);
-
         g.entry_zoom = Some(EntryZoomProvenance {
-            mode: "dense-rank".to_string(),
-            column: "magnitude".to_string(),
+            mode: "explicit".into(),
+            column: "magnitude".into(),
+            step: None,
+            base_zoom: None,
+            max_zoom: None,
+            rung_count: 2,
+            rungs: Some([("250".into(), 5), ("5000".into(), 2)].into()),
+        });
+        g.density_drop = Some(DensityProvenance {
+            drop_rate: 1.8,
+            gamma: 1.5,
+            supercell_gsd_factor: 128.0,
+            drop_lines: false,
+            drop_polygons: false,
+        });
+        g.clustering = Some(ClusteringProvenance {
+            enabled: true,
+            point_count_column: "point_count".into(),
+            accumulated: vec![AccumulatedColumn {
+                column: "confidence".into(),
+                op: "mean".into(),
+            }],
+            categories: None,
+        });
+        g.coalescing = Some(CoalescingProvenance {
+            enabled: true,
+            snap_tolerance_gsd_factor: 1.0,
+            junction_angle: Some(0.0),
+            max_level_rows: Some(2_000_000),
+            coalesced_count_column: "coalesced_count".into(),
+            merged: None,
+        });
+        g.renamed_columns = Some([("level_".into(), "level".into())].into());
+        let json = serde_json::to_string(&g).unwrap();
+        for block in [
+            r#""ranking":{"mode":"auto-overture-roads","column":"road_class","ranks":{"motorway":18.0,"service":11.0},"unknown_rank":0.0}"#,
+            r#""entry_zoom":{"mode":"explicit","column":"magnitude","rung_count":2,"rungs":{"250":5,"5000":2}}"#,
+            r#""density_drop":{"drop_rate":1.8,"gamma":1.5,"supercell_gsd_factor":128.0}"#,
+            r#""clustering":{"enabled":true,"point_count_column":"point_count","accumulated":[{"column":"confidence","op":"mean"}]}"#,
+            r#""coalescing":{"enabled":true,"snap_tolerance_gsd_factor":1.0,"junction_angle":0.0,"max_level_rows":2000000,"coalesced_count_column":"coalesced_count"}"#,
+            r#""renamed_columns":{"level_":"level"}"#,
+        ] {
+            assert!(json.contains(block), "missing {block} in {json}");
+        }
+        assert_eq!(serde_json::from_str::<Generalization>(&json).unwrap(), g);
+
+        // Past 64 rungs only their count remains.
+        g.entry_zoom = Some(EntryZoomProvenance {
+            mode: "dense-rank".into(),
+            column: "magnitude".into(),
             step: Some(1),
             base_zoom: Some(2),
             max_zoom: Some(6),
-            // Past 64 rungs the map is omitted and only the count remains.
             rung_count: 65,
             rungs: None,
         });
-        meta.generalization = Some(g.clone());
-        let json = meta.to_json().unwrap();
-        assert!(
-            json.contains(
-                r#""entry_zoom":{"mode":"dense-rank","column":"magnitude","step":1,"base_zoom":2,"max_zoom":6,"rung_count":65}"#
-            ),
-            "got {json}"
-        );
-        assert_eq!(OverviewsMeta::from_json(&json).unwrap(), meta);
-
-        g.entry_zoom = None;
-        meta.generalization = Some(g);
-        assert!(!meta.to_json().unwrap().contains("entry_zoom"));
-    }
-
-    #[test]
-    fn ranking_ranks_legacy_array_of_pairs_still_reads() {
-        // Files written before the v0.2.0 alignment carry ranks as an array
-        // of [value, priority] pairs; readers accept both shapes but only
-        // ever emit the map.
-        let src = r#"{
-            "version": "0.1.0", "mode": "duplicating", "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": {
-                "engine": "tylertoo 0.5.0",
-                "levels": [],
-                "ranking": {
-                    "mode": "class-ranking",
-                    "column": "road_class",
-                    "ranks": [["motorway", 5.0], ["primary", 4.0]],
-                    "unknown_rank": 0.0
-                }
-            }
-        }"#;
-        let meta = OverviewsMeta::from_json(src).unwrap();
-        let r = meta.generalization.clone().unwrap().ranking.unwrap();
-        let ranks = r.ranks.unwrap();
-        assert_eq!(ranks.get("motorway"), Some(&5.0));
-        assert_eq!(ranks.get("primary"), Some(&4.0));
-        // Re-serialization normalizes to the object-map shape.
-        let json = meta.to_json().unwrap();
-        assert!(
-            json.contains(r#""ranks":{"motorway":5.0,"primary":4.0}"#),
-            "re-emit must use the map shape, got {json}"
-        );
-    }
-
-    #[test]
-    fn density_provenance_roundtrip_and_absent_tolerated() {
-        // A density_drop block survives JSON round-trip preserving its fields,
-        // and a generalization block without the key deserializes to None.
-        let mut meta = duplicating_example();
-        meta.generalization = Some(Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: None,
-            entry_zoom: None,
-            density_drop: Some(DensityProvenance {
-                drop_rate: 1.8,
-                drop_lines: false,
-                drop_polygons: false,
-                gamma: 1.5,
-                supercell_gsd_factor: 128.0,
-            }),
-            clustering: None,
-            coalescing: None,
-            renamed_columns: None,
-            zoom_ceiling: None,
-        });
-        let json = meta.to_json().unwrap();
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-        let d = parsed.generalization.unwrap().density_drop.unwrap();
-        assert_eq!(d.drop_rate, 1.8);
-        assert_eq!(d.gamma, 1.5);
-        assert_eq!(d.supercell_gsd_factor, 128.0);
-
-        // Absent key → None (additive-field tolerance).
-        let src = r#"{
-            "version": "0.1.0", "mode": "duplicating", "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": {
-                "engine": "tylertoo 0.1.0",
-                "levels": []
-            }
-        }"#;
-        let m = OverviewsMeta::from_json(src).unwrap();
-        assert!(m.generalization.unwrap().density_drop.is_none());
-    }
-
-    #[test]
-    fn coalescing_provenance_roundtrip_and_absent_tolerated() {
-        // A coalescing block survives JSON round-trip; absent key → None.
-        let mut meta = duplicating_example();
-        meta.generalization = Some(Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: None,
-            entry_zoom: None,
-            density_drop: None,
-            clustering: None,
-            coalescing: Some(CoalescingProvenance {
-                enabled: true,
-                snap_tolerance_gsd_factor: 1.0,
-                junction_angle: Some(0.0),
-                max_level_rows: Some(2_000_000),
-                coalesced_count_column: "coalesced_count".to_string(),
-                merged: None,
-            }),
-            renamed_columns: None,
-            zoom_ceiling: None,
-        });
-        let json = meta.to_json().unwrap();
-        // §13.4 (v0.2.0): all five members present when emitted.
-        for key in [
-            r#""enabled":true"#,
-            r#""snap_tolerance_gsd_factor":1.0"#,
-            r#""junction_angle":0.0"#,
-            r#""max_level_rows":2000000"#,
-            r#""coalesced_count_column":"coalesced_count""#,
-        ] {
-            assert!(json.contains(key), "missing {key} in {json}");
-        }
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-        let c = parsed.generalization.unwrap().coalescing.unwrap();
-        assert!(c.enabled);
-        assert_eq!(c.snap_tolerance_gsd_factor, 1.0);
-        assert_eq!(c.junction_angle, Some(0.0));
-        assert_eq!(c.max_level_rows, Some(2_000_000));
-        assert_eq!(c.coalesced_count_column, "coalesced_count");
-
-        // Absent key → None (additive-field tolerance).
-        let src = r#"{
-            "version": "0.1.0", "mode": "duplicating", "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": { "engine": "tylertoo 0.1.0", "levels": [] }
-        }"#;
-        let m = OverviewsMeta::from_json(src).unwrap();
-        assert!(m.generalization.unwrap().coalescing.is_none());
-    }
-
-    #[test]
-    fn coalescing_provenance_older_file_missing_new_members_reads_as_unknown() {
-        // A pre-v0.2.0-alignment footer records only the snap factor; the
-        // two new members MUST deserialize as None (unknown), never as an
-        // implied default (§13.4 read-compat).
-        let src = r#"{
-            "version": "0.1.0", "mode": "duplicating", "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": {
-                "engine": "tylertoo 0.5.0", "levels": [],
-                "coalescing": {
-                    "enabled": true,
-                    "snap_tolerance_gsd_factor": 1.0,
-                    "coalesced_count_column": "coalesced_count"
-                }
-            }
-        }"#;
-        let m = OverviewsMeta::from_json(src).unwrap();
-        let c = m.generalization.unwrap().coalescing.unwrap();
-        assert!(c.enabled);
-        assert_eq!(c.junction_angle, None, "absent means unknown, not 0");
-        assert_eq!(
-            c.max_level_rows, None,
-            "absent means unknown, not a default"
-        );
-    }
-
-    #[test]
-    fn clustering_provenance_roundtrip_and_absent_tolerated() {
-        // A clustering block survives JSON round-trip; absent key → None.
-        let mut meta = duplicating_example();
-        meta.generalization = Some(Generalization {
-            engine: "tylertoo test".to_string(),
-            line_thinning: None,
-            gsd_base: None,
-            cascade: None,
-            collapse: None,
-            representation: None,
-            levels: vec![],
-            ranking: None,
-            entry_zoom: None,
-            density_drop: None,
-            clustering: Some(ClusteringProvenance {
-                enabled: true,
-                point_count_column: "point_count".to_string(),
-                accumulated: vec![AccumulatedColumn {
-                    column: "confidence".to_string(),
-                    op: "mean".to_string(),
-                }],
-                categories: None,
-            }),
-            coalescing: None,
-            renamed_columns: None,
-            zoom_ceiling: None,
-        });
-        let json = meta.to_json().unwrap();
-        let parsed = OverviewsMeta::from_json(&json).unwrap();
-        assert_eq!(meta, parsed);
-        let c = parsed.generalization.unwrap().clustering.unwrap();
-        assert!(c.enabled);
-        assert_eq!(c.point_count_column, "point_count");
-        assert_eq!(c.accumulated.len(), 1);
-        assert_eq!(c.accumulated[0].column, "confidence");
-        assert_eq!(c.accumulated[0].op, "mean");
-
-        // Absent key → None (additive-field tolerance); empty accumulated
-        // list is omitted from serialization.
-        let src = r#"{
-            "version": "0.1.0", "mode": "duplicating", "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": { "engine": "tylertoo 0.1.0", "levels": [] }
-        }"#;
-        let m = OverviewsMeta::from_json(src).unwrap();
-        assert!(m.generalization.unwrap().clustering.is_none());
-    }
-
-    #[test]
-    fn ranking_provenance_absent_field_tolerated() {
-        // A generalization block written before `ranking` existed (no key)
-        // deserializes with `ranking == None`.
-        let src = r#"{
-            "version": "0.1.0",
-            "mode": "duplicating",
-            "canonical_level": 0,
-            "levels": [ { "row_group_end": 0, "gsd": 611.50, "zoom": 6 } ],
-            "generalization": {
-                "engine": "tylertoo 0.1.0",
-                "levels": [
-                    { "simplify_tolerance_m": 0, "thinning_factor": 1.0,
-                      "visibility_gate_m": 0, "geometry_types": [] }
-                ]
-            }
-        }"#;
-        let meta = OverviewsMeta::from_json(src).unwrap();
-        assert!(meta.generalization.unwrap().ranking.is_none());
-    }
-
-    #[test]
-    fn validate_single_level_degenerate() {
-        // §7.4 single-level duplicating file is conformant.
-        let meta = OverviewsMeta {
-            version: "0.1.0".to_string(),
-            mode: Some(Mode::Duplicating),
-            canonical_level: Some(0),
-            levels: vec![Level {
-                row_group_end: 0,
-                gsd: 611.5,
-                zoom: Some(6),
-            }],
-            generalization: None,
-        };
-        meta.validate(1).unwrap();
+        let json = serde_json::to_string(&g).unwrap();
+        let block = r#""entry_zoom":{"mode":"dense-rank","column":"magnitude","step":1,"base_zoom":2,"max_zoom":6,"rung_count":65}"#;
+        assert!(json.contains(block), "{json}");
+        assert_eq!(serde_json::from_str::<Generalization>(&json).unwrap(), g);
     }
 }

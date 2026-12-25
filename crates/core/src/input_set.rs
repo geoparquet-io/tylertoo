@@ -512,21 +512,9 @@ impl ConvertSource {
         ConvertSource::Single(SingleSource::new(source))
     }
 
-    /// [`Self::single`] over a footer the caller already opened through
-    /// [`tylertoo_io`] and resolved, so the source never parses it again
-    /// (#833: the overview reader's open is the export's one footer parse).
-    pub(crate) fn single_parsed(
-        source: InputSource,
-        resolved: crate::resolved_schema::ResolvedSchema,
-        footer: ReaderMetadata,
-    ) -> Self {
-        let single = SingleSource::new(source);
-        single.meta.get_or_init(|| PartMeta::new(resolved, footer));
-        ConvertSource::Single(single)
-    }
-
-    /// [`Self::single_parsed`] over a local file, restricted to `view`: a
-    /// struct column reads, prices and shows only the children it keeps
+    /// [`Self::single`] over a local file whose footer the caller already
+    /// opened and resolved, so it is parsed once (#833), restricted to
+    /// `view`: a struct column reads, prices and shows only the children it keeps
     /// (#840: one level of an overview). Sizes and row counts stay those of
     /// whole row groups. `resolved` and
     /// [`Self::schema`] describe the restricted columns, whose roots keep
@@ -1669,6 +1657,12 @@ impl ConvertSource {
 fn load_part_meta(source: &InputSource) -> Result<PartMeta, InputError> {
     let builder = source.open()?;
     let parquet = builder.metadata().clone();
+    if let Some(reason) = crate::overview::levels::no_source(&parquet) {
+        return Err(InputError::OldOverview {
+            input: source.display_name().to_string(),
+            reason,
+        });
+    }
     // The footer and schema the owner already checked and decoded (#779):
     // every later reader over this part is built from it, with no second
     // footer parse and no second `ARROW:schema` decode.

@@ -2431,7 +2431,7 @@ mod read_tests {
         let view = ConvertSource::leaf_view(
             InputSource::Local(file.path().to_path_buf()),
             crate::resolved_schema::ResolvedSchema::resolve(&one).unwrap(),
-            footer.clone(),
+            footer,
             crate::input_set::LeafView {
                 leaves: vec![0, 2],
                 rows: None,
@@ -2445,11 +2445,7 @@ mod read_tests {
             .flat_map(|&g| g as i64 * 10..g as i64 * 10 + 10)
             .collect();
         let selection = RowGroupSelection::from_parts(vec![groups]);
-        let whole = ConvertSource::single_parsed(
-            InputSource::Local(file.path().to_path_buf()),
-            crate::resolved_schema::ResolvedSchema::resolve(&full).unwrap(),
-            footer,
-        );
+        let whole = ConvertSource::single(InputSource::Local(file.path().to_path_buf()));
         let limit = 64 << 10;
         let rows = |s: &ConvertSource| s.read_batch_rows(None, None, 10, limit).unwrap();
         assert!(rows(&whole) < 10);

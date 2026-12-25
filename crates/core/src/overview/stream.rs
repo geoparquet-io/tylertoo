@@ -49,15 +49,15 @@ use super::config::ValidatedConfig;
 use super::convert::{
     build_generalization, class_ranking_provenance, cluster_category_column, coalesce_effective,
     coalesce_table_merged, extract_class_ranks, extract_numeric_values, extract_sort_keys,
-    overture_road_ranking, record_coalesce_merged, record_level_outcome, resolve_pass_read_workers,
-    resolve_reserved_column_collisions, scan_feature_traits, validate_cluster_schema,
-    validate_coalesce_schema, warn_plan_skipped_levels, BboxQuery, BboxTallies, ClassRanking,
-    CoalesceTable, ConvertError, ConvertOptions, ConvertReport, GroupInterner, LevelReport,
-    PlanLevelReport, PlanReport, SkippedLevelReport, KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
+    overture_road_ranking, resolve_pass_read_workers, resolve_reserved_column_collisions,
+    scan_feature_traits, validate_cluster_schema, validate_coalesce_schema,
+    warn_plan_skipped_levels, BboxQuery, BboxTallies, ClassRanking, CoalesceTable, ConvertError,
+    ConvertOptions, ConvertReport, GroupInterner, LevelReport, PlanLevelReport, PlanReport,
+    SkippedLevelReport, KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
 };
 use super::entry::RowLevels;
 use super::junction::{JunctionNodes, Occurrence};
-use super::level::{ClusterCategories, Crs, EntryZoomProvenance, Mode, RankingProvenance};
+use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenance};
 use super::levels::writer::{GroupCap, Layout, LevelsWriter, LevelsWriterOptions};
 use super::levels::FileLevel;
 use super::memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis};
@@ -79,7 +79,6 @@ use super::simplify::{CollapseMode, SimplifyOptions};
 use super::source::BatchSource;
 #[cfg(test)]
 use super::source::MemorySource;
-use super::writer::{LevelSpec, LevelWriteOutcome, OverviewWriterOptions};
 use crate::resolved_schema::ResolvedSchema;
 
 struct ScanCollection {
@@ -171,11 +170,6 @@ fn push_held(
         ctx.diagnostics.once(warning);
     }
     pushed
-}
-
-struct WriterProvenance<'a> {
-    ranking_provenance: RankingProvenance,
-    renames: &'a [(String, String)],
 }
 
 struct AssignmentInputs<'a> {
@@ -1072,89 +1066,28 @@ fn source_renames(descriptor: &ResolvedSchema) -> Vec<(String, String)> {
         .collect()
 }
 
-/// [`build_writer_options`] with the row groups the row cap may end (#507):
-/// the feature-once writer leaves half of Parquet's to its byte cap
-/// ([`ROWS_CEILING`]), and tests pass a tiny ceiling to exercise the
-/// auto-scale / unreachable-error paths without constructing tens of
-/// thousands of row groups.
-fn build_writer_options_with_ceiling(
-    writer_levels: Vec<LevelSpec>,
-    emitted_gsds: &[f64],
-    level_row_counts: &[usize],
-    inputs: WriterProvenance<'_>,
-    options: &ConvertOptions,
-    ceiling: usize,
+/// The rows one row group holds: `base`, or more where the file's `rows` would
+/// then end more groups than Parquet allows (#507). [`group_cap`] has the
+/// other half of them.
+fn rows_per_group(
+    rows: usize,
+    base: usize,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<OverviewWriterOptions, ConvertError> {
-    let WriterProvenance {
-        ranking_provenance,
-        renames,
-    } = inputs;
-    let mut writer_opts = OverviewWriterOptions::new(Mode::Duplicating, writer_levels);
-    writer_opts.max_row_group_size = options.max_row_group_size;
-    writer_opts.row_group_size_policy = options.row_group_size_policy;
-    writer_opts.full_column_stats = options.full_column_stats;
-    writer_opts.source_is_subset = options.shard.is_some();
-    writer_opts.codec = options.overview_codec;
-    writer_opts.generalization = Some(build_generalization(
-        emitted_gsds,
-        options,
-        ranking_provenance,
-        renames,
-    ));
-
-    // #507: preflight parquet's per-file row-group ceiling. Mirrors the
-    // writer's own per-level split arithmetic (`projected_row_groups`) exactly,
-    // but is fed `level_row_counts` — pass 1's PRE-simplification winner hints
-    // — so the result is a conservative UPPER BOUND on the row-group count
-    // `write_level` will actually produce, not a prediction of it. (Measured:
-    // 807 projected vs 776 written on a fixture where simplification collapsed
-    // winners. Over-estimating is the safe direction: it can only auto-scale
-    // the cap sooner than strictly needed, never later.)
-    let level_zooms: Vec<Option<u8>> = writer_opts.levels.iter().map(|l| l.zoom).collect();
-    let finest_zoom = writer_opts.levels.last().and_then(|l| l.zoom);
-    match super::writer::autoscale_cap(
-        level_row_counts,
-        writer_opts.max_row_group_size,
-        writer_opts.row_group_size_policy,
-        &level_zooms,
-        finest_zoom,
-        ceiling,
-    ) {
-        Some(cap) if cap > writer_opts.max_row_group_size => {
-            let projected = super::writer::projected_row_groups(
-                level_row_counts,
-                writer_opts.max_row_group_size,
-                writer_opts.row_group_size_policy,
-                &level_zooms,
-                finest_zoom,
-            );
-            diagnostics.warn(format!(
-                "[convert] projected output needs up to {projected} row groups at \
-                 --row-group-size {old} — over the {ceiling}-row-group preflight ceiling \
-                 (parquet's hard limit is 32,768 row groups per file); auto-scaling \
-                 --row-group-size to {cap} to fit. Larger row groups mean proportionally \
-                 more memory held per row group while writing. Pass --row-group-size {cap} \
-                 explicitly to silence this warning.",
-                old = writer_opts.max_row_group_size,
-            ));
-            writer_opts.max_row_group_size = cap;
-        }
-        Some(_) => {}
-        None => {
-            return Err(ConvertError::RowGroupCeilingUnreachable {
-                // PLANNED levels: `level_row_counts` are pre-simplification
-                // hints, so a level whose winners all collapse still counts
-                // here. An upper bound is the right side to err on for a
-                // preflight, and the message says "planned" rather than
-                // claiming these are the levels that get written.
-                levels: level_row_counts.iter().filter(|&&n| n > 0).count(),
-                ceiling,
-            });
-        }
+) -> usize {
+    let projected = rows.div_ceil(base.max(1));
+    if projected <= ROWS_CEILING {
+        return base;
     }
-
-    Ok(writer_opts)
+    let cap = rows.div_ceil(ROWS_CEILING).next_multiple_of(1_000);
+    diagnostics.warn(format!(
+        "[convert] projected output needs up to {projected} row groups at \
+         --row-group-size {base} — over the {ROWS_CEILING}-row-group preflight ceiling \
+         (parquet's hard limit is 32,768 row groups per file); auto-scaling \
+         --row-group-size to {cap} to fit. Larger row groups mean proportionally \
+         more memory held per row group while writing. Pass --row-group-size {cap} \
+         explicitly to silence this warning."
+    ));
+    cap
 }
 
 /// A shard's read window as a query: its tile range plus
@@ -3556,8 +3489,9 @@ fn row_levels<'a>(
 
 /// The row groups [`GroupCap::rows`] may end, and [`GroupCap::bytes`] as many
 /// more: heavy rows can fill groups by bytes while light ones fill theirs by
-/// count.
-const ROWS_CEILING: usize = super::writer::SAFE_ROW_GROUP_CEILING / 2;
+/// count. Together they stay under Parquet's 32,768 row groups a file (its
+/// ordinal is an `i16`, #507).
+const ROWS_CEILING: usize = 16_000;
 
 /// Where the row groups of a file of about `total` bytes end. The size grows
 /// where Parquet's row-group limit needs it (#507): the group that ends when
@@ -3582,26 +3516,19 @@ fn create_levels_writer(
     facts: FooterFacts,
 ) -> Result<(LevelsWriter, usize), ConvertError> {
     let options = &preflight.options;
-    let mut writer_opts = build_writer_options_with_ceiling(
-        vec![LevelSpec::new(emitted[emitted.len() - 1].gsd, None)],
+    let mut generalization = build_generalization(
         &emitted.iter().map(|e| e.gsd).collect::<Vec<_>>(),
-        // Each feature is one row; the row groups that fill early are few.
-        &[features],
-        WriterProvenance {
-            ranking_provenance: facts.ranking_provenance,
-            renames: &source_renames(&preflight.descriptor),
-        },
         options,
-        ROWS_CEILING,
-        pass.diagnostics,
-    )?;
-    record_coalesce_merged(writer_opts.generalization.as_mut(), facts.coalesce_merged);
-    if let Some(g) = writer_opts.generalization.as_mut() {
-        g.zoom_ceiling = facts.zoom_ceiling;
-        g.entry_zoom = facts.entry_zoom;
-        if let Some(c) = g.clustering.as_mut() {
-            c.categories = facts.cluster_categories;
-        }
+        facts.ranking_provenance,
+        &source_renames(&preflight.descriptor),
+    );
+    generalization.zoom_ceiling = facts.zoom_ceiling;
+    generalization.entry_zoom = facts.entry_zoom;
+    if let Some(c) = &mut generalization.coalescing {
+        c.merged = Some(facts.coalesce_merged);
+    }
+    if let Some(c) = &mut generalization.clustering {
+        c.categories = facts.cluster_categories;
     }
     // The groups that fill side by side.
     let bands = match layout {
@@ -3609,7 +3536,7 @@ fn create_levels_writer(
         Layout::Working => 1,
     };
     let row_group = group_cap(
-        writer_opts.max_row_group_size,
+        rows_per_group(features, options.max_row_group_size, pass.diagnostics),
         (features as u64).saturating_mul(price),
         bands,
     );
@@ -3617,7 +3544,7 @@ fn create_levels_writer(
     let largest = match layout {
         Layout::Product => super::writer::effective_rg_cap(
             row_group.rows,
-            writer_opts.row_group_size_policy,
+            options.row_group_size_policy,
             emitted[0].zoom,
             emitted[emitted.len() - 1].zoom,
         ),
@@ -3651,26 +3578,29 @@ fn create_levels_writer(
                 })
                 .collect(),
             attributes: pass.attribute_fields(),
-            generalization: writer_opts.generalization,
-            codec: writer_opts.codec,
-            zstd_level: writer_opts.zstd_level,
-            full_column_stats: writer_opts.full_column_stats,
+            generalization: Some(generalization),
+            codec: options.overview_codec,
+            zstd_level: super::writer::DEFAULT_ZSTD_LEVEL,
+            full_column_stats: options.full_column_stats,
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
             unknown_crs: super::convert::unknown_crs_columns(
                 preflight.descriptor.schema(),
                 preflight.geom_idx,
             ),
-            source_is_subset: writer_opts.source_is_subset,
             encode_concurrency: encodes.units,
-            row_group_size_policy: writer_opts.row_group_size_policy,
+            row_group_size_policy: options.row_group_size_policy,
             row_group,
         },
     )?;
     Ok((writer, row_group.rows))
 }
 
-/// Report what each of `emitted` drew; a level that drew nothing goes to
-/// `skipped`.
+/// Report what each of `emitted` drew. A level that drew nothing, every
+/// candidate having collapsed in simplification, warns and goes to `skipped`;
+/// the others are numbered without it.
+///
+/// A data shard does not warn about a level below its `pivot`: it exports
+/// none, and its share of one is routinely empty.
 fn report_levels_once(
     (emitted, pivot): (&[EmitLevel], Option<u8>),
     drawn: &[u64],
@@ -3681,30 +3611,34 @@ fn report_levels_once(
 ) -> Vec<LevelReport> {
     let mut level_reports: Vec<LevelReport> = Vec::with_capacity(emitted.len());
     for (j, e) in emitted.iter().enumerate() {
-        let rows = drawn[j] as usize;
-        let before = level_reports.len();
-        record_level_outcome(
-            if rows > 0 {
-                LevelWriteOutcome::Written
-            } else {
-                LevelWriteOutcome::SkippedEmpty
-            },
-            (
-                SkippedLevelReport {
-                    planned_level: e.orig as usize,
-                    gsd: e.gsd,
-                    zoom: e.zoom,
-                },
-                pivot,
-            ),
-            (e.hint, rows, vertices[j]),
-            &mut level_reports,
-            skipped,
-            diagnostics,
-        );
-        if let Some(report) = level_reports.get_mut(before) {
-            (report.uncompressed_bytes, report.compressed_bytes) = level_bytes[j];
+        if drawn[j] > 0 {
+            level_reports.push(LevelReport {
+                level: level_reports.len(),
+                gsd: e.gsd,
+                zoom: e.zoom,
+                feature_count: drawn[j] as usize,
+                vertex_count: vertices[j],
+                uncompressed_bytes: level_bytes[j].0,
+                compressed_bytes: level_bytes[j].1,
+            });
+            continue;
         }
+        if e.zoom.zip(pivot).is_none_or(|(z, p)| z >= p) {
+            diagnostics.warn(format!(
+                "level planned at GSD {:.2} m{} became empty after simplification \
+                 (all {} candidate feature(s) collapsed); omitted from the output pyramid. \
+                 {}",
+                e.gsd,
+                e.zoom.map_or_else(String::new, |z| format!(" (zoom {z})")),
+                e.hint,
+                crate::diagnostics::EMPTY_LEVEL_ADVICE,
+            ));
+        }
+        skipped.push(SkippedLevelReport {
+            planned_level: e.orig as usize,
+            gsd: e.gsd,
+            zoom: e.zoom,
+        });
     }
     level_reports
 }
@@ -6701,8 +6635,7 @@ pub(super) mod tests {
     /// #543: the pass-1 memory-floor preflight fires from footer-derived row
     /// counts alone, before pass 1 (or even `stage_input_pass0`) touches a
     /// single data page — proven with a real fixture file and a mocked limit
-    /// (the #509-style `_with_memory_limit` test seam), the way #509's own
-    /// `build_writer_options_with_ceiling` proved its ceiling preflight.
+    /// (the #509-style `_with_memory_limit` test seam).
     #[test]
     fn preflight_fails_fast_under_a_tiny_memory_limit() {
         let (_input, source, options) = preflight_fixture();
@@ -8592,118 +8525,21 @@ pub(super) mod tests {
         );
     }
 
-    fn ranking_provenance() -> RankingProvenance {
-        RankingProvenance {
-            mode: "size-fallback".to_string(),
-            column: None,
-            ranks: None,
-            unknown_rank: None,
-        }
-    }
-
-    fn three_levels() -> Vec<LevelSpec> {
-        vec![
-            LevelSpec::new(100.0, Some(2)),
-            LevelSpec::new(50.0, Some(4)),
-            LevelSpec::new(10.0, Some(6)),
-        ]
-    }
-
-    /// #507: when the projected row-group count already fits the ceiling,
-    /// `--row-group-size` passes through unchanged.
+    /// #507: a `--row-group-size` too small for the file is raised, to the
+    /// next 1,000 rows that fit, with a warning.
     #[test]
-    fn build_writer_options_leaves_cap_alone_when_it_fits() {
-        let options = ConvertOptions::default();
-        let counts = [10usize, 10, 10];
-        let opts = build_writer_options_with_ceiling(
-            three_levels(),
-            &[100.0, 50.0, 10.0],
-            &counts,
-            WriterProvenance {
-                ranking_provenance: ranking_provenance(),
-                renames: &[],
-            },
-            &options,
-            32_000,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .unwrap();
-        assert_eq!(opts.max_row_group_size, options.max_row_group_size);
-    }
-
-    /// #507's core scenario: a base cap that would blow the (mocked, tiny)
-    /// ceiling is auto-scaled up instead of being carried through to the
-    /// writer verbatim, where it would eventually fail mid-write hours in.
-    #[test]
-    fn build_writer_options_autoscales_cap_past_a_tiny_ceiling() {
-        let options = ConvertOptions {
-            max_row_group_size: 1,
-            ..ConvertOptions::default()
+    fn rows_per_group_grows_only_past_the_ceiling() {
+        let cap = |rows, base| {
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            let cap = rows_per_group(rows, base, &diagnostics);
+            assert!(rows.div_ceil(cap) <= ROWS_CEILING, "{rows} at {cap}");
+            cap
         };
-        let counts = [20usize, 20, 20]; // 60 row groups at cap 1
-        let ceiling = 5;
-        let opts = build_writer_options_with_ceiling(
-            three_levels(),
-            &[100.0, 50.0, 10.0],
-            &counts,
-            WriterProvenance {
-                ranking_provenance: ranking_provenance(),
-                renames: &[],
-            },
-            &options,
-            ceiling,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .unwrap();
-        assert!(
-            opts.max_row_group_size > 1,
-            "cap should have been raised, got {}",
-            opts.max_row_group_size
-        );
-        let level_zooms: Vec<Option<u8>> = opts.levels.iter().map(|l| l.zoom).collect();
-        let finest_zoom = opts.levels.last().and_then(|l| l.zoom);
-        let projected = super::super::writer::projected_row_groups(
-            &counts,
-            opts.max_row_group_size,
-            opts.row_group_size_policy,
-            &level_zooms,
-            finest_zoom,
-        );
-        assert!(
-            projected <= ceiling,
-            "projected {projected} > ceiling {ceiling}"
-        );
-    }
-
-    /// #507: when even an unbounded cap can't help (more non-empty levels
-    /// than the ceiling allows), the preflight errors out before pass 2
-    /// opens the output file instead of writing a file the parquet crate
-    /// will later reject.
-    #[test]
-    fn build_writer_options_errors_when_autoscaling_cannot_fit() {
-        let options = ConvertOptions::default();
-        let counts = [1usize, 1, 1];
-        let ceiling = 1; // 3 non-empty levels > ceiling of 1
-        let err = build_writer_options_with_ceiling(
-            three_levels(),
-            &[100.0, 50.0, 10.0],
-            &counts,
-            WriterProvenance {
-                ranking_provenance: ranking_provenance(),
-                renames: &[],
-            },
-            &options,
-            ceiling,
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConvertError::RowGroupCeilingUnreachable {
-                levels: 3,
-                ceiling: 1
-            }
-        ));
+        assert_eq!(cap(0, 10_000), 10_000);
+        assert_eq!(cap(ROWS_CEILING * 7, 7), 7);
+        assert_eq!(cap(ROWS_CEILING * 7 + 1, 7), 1_000);
+        assert_eq!(cap(ROWS_CEILING * 1_000 + 1, 1), 2_000);
+        assert_eq!(cap(1 << 40, 10_000), 68_720_000);
     }
 
     // ========================================================================

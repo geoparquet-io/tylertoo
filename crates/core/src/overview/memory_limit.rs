@@ -575,10 +575,6 @@ fn read_proc_mem_available() -> Option<u64> {
     None
 }
 
-// ============================================================================
-// #626: measure the retained sink bytes, and downgrade Ram→Spill once
-// ============================================================================
-
 /// Unit tests for the container-aware memory probe (#481).
 ///
 /// Every reader takes a filesystem root so these build fake `/proc` + `/sys`

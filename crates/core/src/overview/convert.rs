@@ -66,7 +66,7 @@ use super::read::ReadPass;
 use super::simplify::{
     simplify_for_level, CollapseMode, Representation, Simplified, SimplifyOptions,
 };
-use super::writer::{LevelWriteOutcome, RowGroupSizePolicy, WriterError, LEVEL_COLUMN};
+use super::writer::{RowGroupSizePolicy, WriterError, LEVEL_COLUMN};
 
 /// How the caller specifies the overview levels.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1974,52 +1974,6 @@ pub(super) fn warn_plan_skipped_levels(
     });
 }
 
-/// Fold one [`OverviewWriter::write_level`] outcome into the driver
-/// bookkeeping shared by both pipelines (#211): a written level appends a
-/// [`LevelReport`] renumbered to the written count; an empty level (every
-/// candidate collapsed during simplification) warns and records `planned` in
-/// the skipped list instead.
-///
-/// A data shard does not warn about a level below its pivot (`floor`): it
-/// exports none, and its share of one is routinely empty.
-pub(super) fn record_level_outcome(
-    outcome: LevelWriteOutcome,
-    (planned, floor): (SkippedLevelReport, Option<u8>),
-    counts: (usize, usize, usize),
-    level_reports: &mut Vec<LevelReport>,
-    skipped: &mut Vec<SkippedLevelReport>,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) {
-    let (candidates, rows, vertices) = counts;
-    let owned = planned.zoom.zip(floor).is_none_or(|(z, f)| z >= f);
-    match outcome {
-        LevelWriteOutcome::SkippedEmpty if !owned => skipped.push(planned),
-        LevelWriteOutcome::SkippedEmpty => {
-            diagnostics.warn(format!(
-                "level planned at GSD {:.2} m{} became empty after simplification \
-                 (all {} candidate feature(s) collapsed); omitted from the output pyramid. \
-                 {}",
-                planned.gsd,
-                planned
-                    .zoom
-                    .map_or_else(String::new, |z| format!(" (zoom {z})")),
-                candidates,
-                crate::diagnostics::EMPTY_LEVEL_ADVICE,
-            ));
-            skipped.push(planned);
-        }
-        LevelWriteOutcome::Written => level_reports.push(LevelReport {
-            level: level_reports.len(),
-            gsd: planned.gsd,
-            zoom: planned.zoom,
-            feature_count: rows,
-            vertex_count: vertices,
-            uncompressed_bytes: 0,
-            compressed_bytes: 0,
-        }),
-    }
-}
-
 /// One planned level of a plan-only run (#560): what the level assignment
 /// decided, before pass 2 has had a chance to collapse anything.
 ///
@@ -2490,29 +2444,6 @@ pub enum ConvertError {
     /// can never trip it.
     #[error("cluster invariant violated (spec §12.1): {0}")]
     ClusterInvariant(String),
-    /// Even after auto-scaling `--row-group-size` up, the projected output
-    /// row-group count cannot be brought under the safety ceiling (#507).
-    /// This only happens when the PLANNED level count itself exceeds the
-    /// ceiling — no cap raise helps there, since every level holding rows
-    /// always contributes at least one row group. In practice unreachable
-    /// (levels are bounded by [`crate::tile::MAX_ZOOM`], far below the
-    /// ceiling), but surfaced as an actionable error rather than silently
-    /// producing a file the parquet writer will reject.
-    #[error(
-        "cannot fit {levels} planned overview level(s) under the {ceiling}-row-group \
-         preflight safety ceiling (parquet's hard limit is 32,768 row groups per file) \
-         even after auto-scaling --row-group-size; reduce the number of overview levels"
-    )]
-    #[non_exhaustive]
-    RowGroupCeilingUnreachable {
-        /// Levels the preflight expects to hold rows. Counted from pass 1's
-        /// pre-simplification winner hints, so a level that ends up empty
-        /// after simplification is still counted here — an upper bound, not
-        /// the written level count.
-        levels: usize,
-        /// The safety ceiling checked against.
-        ceiling: usize,
-    },
     /// The level assignment's row state exceeds a hard cgroup limit.
     #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
@@ -7766,7 +7697,7 @@ pub(super) fn build_generalization(
             Some(CoalescingProvenance {
                 enabled: true,
                 snap_tolerance_gsd_factor: options.coalesce_snap,
-                // §13.4 (v0.2.0): the junction-continuation threshold and the
+                // §13.4: the junction-continuation threshold and the
                 // per-level candidate ceiling are REQUIRED provenance so the
                 // generalization is reproducible from the file alone.
                 junction_angle: Some(options.coalesce_junction_angle),
@@ -7780,8 +7711,7 @@ pub(super) fn build_generalization(
                 coalesced_count_column: COALESCED_COUNT_COLUMN.to_string(),
                 // Known only once the chain tables are built, which happens
                 // after the writer (and so this block) exists: pass 2 fills
-                // it in via `record_coalesce_merged` before the footer is
-                // written.
+                // it in before the footer is written.
                 merged: None,
             })
         } else {
@@ -7831,14 +7761,6 @@ pub(crate) fn clustering_provenance(options: &ConvertOptions) -> Option<Clusteri
 /// Whether any chain table joined two or more segments (#379 / #541 review).
 pub(super) fn coalesce_table_merged(table: &CoalesceTable) -> bool {
     table.values().any(|&(_, count)| count > 1)
-}
-
-/// Record the #541-review `merged` flag on a generalization block's
-/// coalescing provenance, when that block is present.
-pub(super) fn record_coalesce_merged(generalization: Option<&mut Generalization>, merged: bool) {
-    if let Some(c) = generalization.and_then(|g| g.coalescing.as_mut()) {
-        c.merged = Some(merged);
-    }
 }
 
 /// Provenance for a categorical class ranking, echoing the map when small.

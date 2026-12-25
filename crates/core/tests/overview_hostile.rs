@@ -43,7 +43,7 @@ use tylertoo_core::internal::overview::convert::{
     convert_to_overviews, ConvertError, ConvertOptions, InvalidOption, LevelPlan,
 };
 use tylertoo_core::internal::overview::export::{export_pmtiles, ExportError, ExportOptions};
-use tylertoo_core::internal::overview::reader::{OverviewReader, ReaderError};
+use tylertoo_core::internal::overview::reader::ReaderError;
 use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions};
 
 // Shared fixture writers, compiled straight from the crate's in-tree test
@@ -92,16 +92,12 @@ fn read_level_ids_geoms(path: &Path, level: usize) -> Vec<(i64, Geometry<f64>)> 
     use geoarrow::array::from_arrow_array;
     use tylertoo_core::internal::batch_processor::extract_geometries_from_array;
 
-    // Partitioning still writes the level-banded format.
-    let batches: Vec<RecordBatch> = match Levels::open(path) {
-        Ok(reader) => reader.read_level(level, None).unwrap().collect(),
-        Err(_) => {
-            let reader = OverviewReader::open(path).unwrap();
-            let read = reader.read_level(level, None).unwrap();
-            Ok(read.map(Result::unwrap).collect())
-        }
-    }
-    .unwrap();
+    let reader = Levels::open(path).unwrap();
+    let batches: Vec<RecordBatch> = reader
+        .read_level(level, None)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     let mut out = Vec::new();
     for batch in batches {
         let schema = batch.schema();
@@ -2045,6 +2041,33 @@ fn export_footer_data_mismatch_errors() {
     let tout = tempfile::NamedTempFile::new().unwrap();
     let err = export_pmtiles(tbad.path(), tout.path(), &ExportOptions::default()).unwrap_err();
     assert!(matches!(err, ExportError::Reader(_)), "got: {err}");
+}
+
+/// A file of the format before this one is refused by export and by
+/// `validate`, each saying what to do.
+#[test]
+fn a_file_of_the_older_format_is_refused_with_what_to_do() {
+    let tovr = tempfile::NamedTempFile::new().unwrap();
+    make_valid_overview(tovr.path());
+    let told = tempfile::NamedTempFile::new().unwrap();
+    rewrite_with_tampered_footer(tovr.path(), told.path(), |v| {
+        *v = serde_json::json!({
+            "version": "0.2.0", "mode": "duplicating", "canonical_level": 0,
+            "levels": [{"row_group_end": 0, "gsd": 1000.0, "zoom": 4}],
+        });
+    });
+    let want = "overview format 0.2.0 is older than this build reads (0.3): \
+                convert the source again to get a current file";
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    let err = export_pmtiles(told.path(), tout.path(), &ExportOptions::default()).unwrap_err();
+    assert!(matches!(err, ExportError::Reader(_)), "got: {err}");
+    assert!(err.to_string().contains(want), "{err}");
+    let report = validate_file(told.path()).unwrap();
+    let failed: Vec<_> = report.failures().map(|c| c.message.as_str()).collect();
+    assert_eq!(failed, [want]);
+    // As a source it would give every feature once per level.
+    let err = convert_to_overviews(told.path(), tout.path(), &opts()).unwrap_err();
+    assert!(err.to_string().contains(want), "{err}");
 }
 
 // ============================================================================
