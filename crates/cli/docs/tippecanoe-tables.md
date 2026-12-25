@@ -41,6 +41,7 @@ Preset defaults compared with tippecanoe v2.82.0.
 | Flag | tylertoo default | With `--preset tippecanoe` | tippecanoe source |
 | --- | --- | --- | --- |
 | `--drop-rate` | `1.75` | `2.5` | `main.cpp:3191` |
+| `--drop-tile-target` | `4,000` | `0` | `main.cpp:3191 (the rate applies however few features a tile keeps)` |
 | `--simplify-factor` | unset | `0.25` | `main.cpp:83,3707; geometry.cpp:220 (tile units converted to ground sample distance)` |
 | `--max-compressed-tile-size` | `512,000` | `500,000` | `main.cpp:85 (compressed bytes)` |
 | `--max-tile-size` | `2,097,152` | no cap | `tile.cpp:2871-2891 (only compressed bytes are capped)` |

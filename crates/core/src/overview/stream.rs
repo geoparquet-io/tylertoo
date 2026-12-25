@@ -61,7 +61,9 @@ use super::convert::{
     KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
 };
 use super::junction::{JunctionNodes, Occurrence};
-use super::level::{ClusterCategories, Crs, EntryZoomProvenance, Mode, RankingProvenance};
+use super::level::{
+    ClusterCategories, Crs, EntryZoomProvenance, Mode, RankingProvenance, GSD_TILE_BASE,
+};
 use super::memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis};
 use super::pipe::{for_each_window_on_pool, scoped_pipe, split_in_flight, WindowStats};
 use super::pipeline;
@@ -78,8 +80,8 @@ use super::read::{
 #[cfg(test)]
 use super::simplify::CollapseMode;
 use super::simplify::{
-    carrier_square, simplify_cascade_pinned, CascadeFold, CascadeStep, FoldStep, Representation,
-    Simplified, SimplifyOptions,
+    carrier_square, export_zoom, simplify_cascade_pinned, CascadeFold, CascadeStep, FoldStep,
+    Representation, Simplified, SimplifyOptions,
 };
 use super::source::BatchSource;
 #[cfg(test)]
@@ -1531,6 +1533,9 @@ fn build_level_ctxs<'a>(
                 cascade_chain: &inputs.cascade_chains[i],
                 carriers: &inputs.carriers[e.orig as usize],
                 pins: inputs.pins,
+                exported_zoom: Some(export_zoom(e.gsd, e.zoom) as u8)
+                    .filter(|&z| z >= options.shard.map_or(0, |s| s.pivot_zoom()))
+                    .filter(|&z| inputs.diagnostics.zooms.contains(&z)),
             }
         })
         .collect()
@@ -2635,6 +2640,11 @@ fn resolve_winner_tables(
             &options.assign,
             &options.density,
             crs,
+            // A `--gsd` plan's levels export at the zooms of the default base.
+            match options.levels {
+                super::convert::LevelPlan::ZoomRange { .. } => options.gsd_base,
+                super::convert::LevelPlan::Gsds(_) => GSD_TILE_BASE,
+            },
         );
     }
     log::debug!(
@@ -4274,6 +4284,7 @@ pub(crate) fn run_stages(
         "pass 2 left a chain rep unemitted"
     );
     drop(ctxs);
+    diagnostics.log_polygons_as_points();
     // Per table: flattening the maps into one Vec would add a copy of every
     // entry at the end of the run.
     release_in_parallel(coalesce_tables);
@@ -7371,9 +7382,27 @@ pub(super) struct LevelStreamCtx<'a> {
     carriers: &'a CarrierRows,
     /// #802: the dataset's junction pins, kept by every simplification.
     pins: Option<&'a JunctionNodes>,
+    /// The zoom this level's tiles get; `None` for one that a shard job
+    /// or tile range does not export.
+    exported_zoom: Option<u8>,
 }
 
 impl LevelStreamCtx<'_> {
+    /// Count this level's polygons written as points (#947).
+    fn record_polygon_points(&self, count: usize) {
+        if let Some(zoom) = self.exported_zoom {
+            let zooms = [zoom].into();
+            self.diagnostics
+                .record(crate::diagnostics::Diagnostic::PolygonsAsPoints { count, zooms });
+        }
+    }
+
+    /// Did `source`, a polygon, become the point `written`?
+    fn is_polygon_point(source: &Geometry<f64>, written: &Geometry<f64>) -> bool {
+        matches!(written, Geometry::Point(_))
+            && matches!(source, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
+    }
+
     /// Is row `g` emitted at this level: a winner-table member, or a
     /// tiny-polygon carrier (#384)?
     #[inline]
@@ -7721,16 +7750,19 @@ pub(super) fn process_level_batch(
             })
             .collect();
         let mut out = Vec::with_capacity(selected.len());
-        for (s, &i) in simplified.into_iter().zip(&selected) {
+        let mut points = 0;
+        for ((s, g), &i) in simplified.into_iter().zip(&geoms).zip(&selected) {
             match s {
                 Simplified::Keep(s) => {
                     verts += count_vertices(&s);
+                    points += usize::from(LevelStreamCtx::is_polygon_point(g, &s));
                     kept_idx.push(i);
                     out.push(s);
                 }
                 Simplified::Dropped => {}
             }
         }
+        ctx.record_polygon_points(points);
         if out.is_empty() {
             Pass2Timers::add(&timers.simplify, t_simplify);
             return Ok(None);
@@ -8107,6 +8139,7 @@ pub(super) fn process_batch_cascade(
             let mut kept_idx: Vec<usize> = Vec::new();
             let mut kept_geoms: Vec<Arc<Geometry<f64>>> = Vec::new();
             let mut verts = 0usize;
+            let mut points = 0;
             for (i, &pos) in pos_of_row.iter().enumerate() {
                 let g = row_offset + i;
                 if let Some(table) = ctx.coalesce_table {
@@ -8123,6 +8156,8 @@ pub(super) fn process_batch_cascade(
                     debug_assert_ne!(pos, u32::MAX, "member row missing from cascade superset");
                     if let Some(SharedStep::Keep(s)) = folds[pos as usize].get(depth) {
                         verts += count_vertices(s);
+                        let source = geoms[pos as usize].as_ref();
+                        points += usize::from(LevelStreamCtx::is_polygon_point(source, s));
                         kept_idx.push(i);
                         // Cheap: a refcount bump, not a deep clone — the
                         // whole point of `SharedStep` (#499).
@@ -8141,6 +8176,7 @@ pub(super) fn process_batch_cascade(
                     }
                 }
             }
+            ctx.record_polygon_points(points);
             (kept_idx, kept_geoms, verts)
         })
         .collect();
@@ -8298,6 +8334,7 @@ pub(super) mod tests {
             cascade_chain,
             carriers: &carriers,
             pins: None,
+            exported_zoom: None,
         };
         // Coarse→fine; each level's chain runs from the finest down to it.
         let ctxs = [level(0, coarse, &chain[..]), level(1, fine, &chain[..1])];
@@ -10919,6 +10956,7 @@ pub(super) mod tests {
             cascade_chain: &[],
             carriers: &CarrierRows::Narrow(Vec::new()),
             pins: None,
+            exported_zoom: None,
         };
         let tuning = ReadTuning {
             budget: MemoryBudget::with_available(None),
@@ -12219,6 +12257,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             options.assign.polygon_thinning = thinning;
+            options.density.tile_target = 0;
             options.assign.point_thinning = 0.0;
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
@@ -12238,6 +12277,7 @@ pub(super) mod tests {
                 &options.assign,
                 &options.density,
                 Crs::Epsg3857,
+                GSD_TILE_BASE,
             );
             assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
             assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);

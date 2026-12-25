@@ -501,6 +501,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-no-density-drop"></a>`--no-density-drop` | `density_drop=False` | Turn off the per-level density budget, leaving cell-winner thinning only. |
 | <a id="option-drop-rate"></a>`--drop-rate <F>` | `drop_rate` | Density budget decay: each coarser level keeps the next finer level's budget divided by this rate. Larger values thin mid zooms more. A rate at or below one silently disables the budget. Default: `1.75`. |
 | <a id="option-drop-gamma"></a>`--drop-gamma <F>` | `drop_gamma` | Sparse-area protection, at least 1: 1 reduces every neighborhood equally; larger values protect sparse areas more. Smaller values are rejected. Default: `1`. |
+| <a id="option-drop-tile-target"></a>`--drop-tile-target <N>` | `drop_tile_target` | About how many points the busiest tile of a zoom keeps before the budget thins it further; other tiles keep the same share of theirs. 0 lets --drop-rate decide alone, as do --drop-lines and --drop-polygons. Default: `4000`. |
 | <a id="option-drop-lines"></a>`--drop-lines` | `drop_lines` | Apply the density budget to lines as well as points: smaller, faster tiles that drop line features at coarse zooms (tippecanoe's `--drop-lines`). |
 | <a id="option-drop-polygons"></a>`--drop-polygons` | `drop_polygons` | Apply the density budget to polygons as well as points. Removing a polygon leaves a hole in a coverage such as admin areas or parcels, so the budget excludes polygons by default (tippecanoe's `--drop-polygons`). Polygons too small to see (outside `square` representation bands), or removed by `--polygon-thinning`, still become placeholder squares, so coarse zooms can hold more features than the budget; `--no-collapse` removes them outside `square` bands. |
 
@@ -549,7 +550,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | Option | Python | Description |
 | --- | --- | --- |
 | <a id="option-bbox"></a>`--bbox <XMIN,YMIN,XMAX,YMAX>` | `bbox` | Convert features whose bbox intersects this lon/lat box, or would one ±360° wrap away (0..360 data). Skips row groups outside the box. |
-| `--preset <tippecanoe>` | `preset` | Start from another tool's defaults instead of tylertoo's; options you pass still override them. `tippecanoe` sets its drop rate, gamma and simplification, and with `tiles` its tile buffer, size caps, size valve, one valve threshold per zoom and max-zoom simplification: <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>. Possible values: `tippecanoe`. |
+| `--preset <tippecanoe>` | `preset` | Start from another tool's defaults instead of tylertoo's; options you pass still override them. `tippecanoe` sets its drop rate, gamma, tile target and simplification, and with `tiles` its tile buffer, size caps, size valve, one valve threshold per zoom and max-zoom simplification: <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>. Possible values: `tippecanoe`. |
 
 ### Filtering
 

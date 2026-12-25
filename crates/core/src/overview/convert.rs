@@ -1767,9 +1767,10 @@ mod generalization_override_tests {
             (
                 o.assign.point_thinning,
                 o.density.drop_rate,
-                o.density.gamma
+                o.density.gamma,
+                o.density.tile_target
             ),
-            (2.0, 1.75, 1.0)
+            (2.0, 1.75, 1.0, 4000)
         );
         assert!(!o.density.kinds.lines && !o.density.kinds.polygons);
         assert_eq!(
@@ -1926,6 +1927,7 @@ impl ConvertOptions {
         o.assign.line_visibility = 2.0;
         o.density.drop_rate = 2.5;
         o.density.gamma = 1.5;
+        o.density.tile_target = 0;
         o.simplify.factor = Some(1.0);
         o.coalesce_snap = 1.0;
         o.coalesce_junction_angle = 0.0;
@@ -8108,6 +8110,8 @@ pub(super) fn build_generalization(
                 drop_lines: options.density.kinds.lines,
                 drop_polygons: options.density.kinds.polygons,
                 gamma: options.density.gamma,
+                // A setting, like the rest; absent when the options turn it off.
+                tile_target: options.density.active_tile_target(),
                 supercell_gsd_factor: SUPERCELL_GSD_FACTOR,
             })
         } else {
@@ -13446,6 +13450,7 @@ mod tests {
         let d = density_provenance_of(tout.path()).expect("default run records density_drop");
         assert_eq!(d.drop_rate, DensityBudgetConfig::default().drop_rate);
         assert_eq!(d.gamma, DensityBudgetConfig::default().gamma);
+        assert_eq!(d.tile_target, Some(4000));
         assert_eq!(d.supercell_gsd_factor, SUPERCELL_GSD_FACTOR);
     }
 
@@ -13490,6 +13495,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 8,
             },
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         let on = convert_to_overviews(tin.path(), tout_on.path(), &base).unwrap();
@@ -14148,6 +14154,74 @@ mod tests {
         assert_streaming_equivalent(tin.path(), &base);
     }
 
+    /// #947: a fill layer draws no point, so the run names the zooms whose
+    /// polygons became points, in both simplification paths.
+    #[test]
+    fn polygons_written_as_points_name_their_zooms() {
+        // About 110 m across: under half a GSD to z7, plain polygons past it.
+        let geoms: Vec<Geometry<f64>> = (0..3)
+            .map(|i| {
+                let x = f64::from(i) * 5.0;
+                let square = geo::Rect::new((x, 0.0), (x + 0.001, 0.001));
+                Geometry::Polygon(square.to_polygon())
+            })
+            .collect();
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        write_input(tin.path(), &geoms, false, None);
+        for cascade in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan = Some(dir.path().join("convert.plan"));
+            let run = |collapse, shard: Option<crate::shard::TileRange>| {
+                let (save_plan, plan) = match shard {
+                    None => (plan.clone(), None),
+                    Some(_) => (None, plan.clone()),
+                };
+                let mut options = ConvertOptions {
+                    shard,
+                    save_plan,
+                    plan,
+                    levels: LevelPlan::ZoomRange {
+                        min_zoom: 5,
+                        max_zoom: 10,
+                    },
+                    simplify: SimplifyOptions {
+                        collapse,
+                        cascade,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                options.assign.polygon_visibility = 0.0;
+                let tout = tempfile::NamedTempFile::new().unwrap();
+                let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+                report
+                    .diagnostics
+                    .into_iter()
+                    .find(|d| matches!(d, crate::diagnostics::Diagnostic::PolygonsAsPoints { .. }))
+            };
+            let event = run(CollapseMode::Point, None).unwrap();
+            assert_eq!(event.count(), 9, "{cascade}");
+            let line = event.to_string();
+            assert!(line.contains("at z5, z6, z7;"), "{cascade}: {line}");
+            // A data shard exports nothing below its pivot.
+            let shard = crate::shard::TileRange::whole_zoom(6).unwrap();
+            let line = run(CollapseMode::Point, Some(shard)).unwrap().to_string();
+            assert!(line.contains("at z6, z7;"), "{cascade}: {line}");
+            assert_eq!(run(CollapseMode::Square, None), None, "{cascade}");
+        }
+        // A `--gsd` plan names the zooms its levels export at.
+        let mut options = ConvertOptions {
+            levels: LevelPlan::Gsds(vec![1000.0, 10.0]),
+            ..Default::default()
+        };
+        options.assign.polygon_visibility = 0.0;
+        options.simplify.collapse = CollapseMode::Point;
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let report = convert_to_overviews(tin.path(), tout.path(), &options).unwrap();
+        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z5;");
+        assert!(report.diagnostics.iter().any(named));
+    }
+
     #[test]
     fn streaming_matches_in_memory_partitioning() {
         let geoms = synthetic_geometries();
@@ -14179,6 +14253,7 @@ mod tests {
                 max_zoom: 8,
             },
             read_batch_size: 7,
+            density: DensityBudgetConfig::default().with_tile_target(0),
             ..Default::default()
         };
         assert_streaming_equivalent(tin.path(), &base);
@@ -14555,6 +14630,8 @@ mod tests {
                             ..Default::default()
                         };
                         opts.density.enabled = density;
+                        // Or 300 points never reach the budget (#947).
+                        opts.density.tile_target = 0;
                         opts.assign.point_thinning = thinning;
                         let label =
                             format!("streaming={streaming} density={density} thinning={thinning}");

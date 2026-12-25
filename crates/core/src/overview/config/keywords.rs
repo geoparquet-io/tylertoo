@@ -552,8 +552,8 @@ pub fn pyramid(
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ConvertSyntax {
     /// Start from another tool's defaults instead of tylertoo's; options you
-    /// pass still override them. `tippecanoe` sets its drop rate, gamma and
-    /// simplification, and with `tiles` its tile buffer, size caps, size
+    /// pass still override them. `tippecanoe` sets its drop rate, gamma, tile
+    /// target and simplification, and with `tiles` its tile buffer, size caps, size
     /// valve, one valve threshold per zoom and max-zoom simplification:
     /// <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>.
     #[cfg_attr(

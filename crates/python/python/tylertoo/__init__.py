@@ -142,6 +142,7 @@ _DiagnosticDetails = TypedDict(  # noqa: UP013 - serialized report fields
         "input": "str",
         "total": "int",
         "levels": "list[int]",
+        "zooms": "list[int]",
         "gsd_min": "float",
         "gsd_max": "float",
         "input_features": "int",

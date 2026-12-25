@@ -57,6 +57,7 @@ use tylertoo_core::internal::overview::cluster::{
 use tylertoo_core::internal::overview::coalesce::{
     coalesce_level_lines, CoalesceInput, CoalesceParams,
 };
+use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).
 fn table(feats: &[AssignFeature]) -> FeatureTable {
@@ -346,8 +347,8 @@ proptest! {
         crs in crs(),
     ) {
         let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
-        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
+        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
         prop_assert_eq!(out.assignments.clone(), out2.assignments.clone(), "budget must be deterministic");
 
         prop_assert_eq!(out.assignments.len(), feats.len());
@@ -420,13 +421,69 @@ proptest! {
             .with_drop_rate(drop_rate)
             .with_gamma(gamma)
             .with_kinds(kinds);
-        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), crs);
-        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), crs);
+        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), crs, GSD_TILE_BASE);
+        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), crs, GSD_TILE_BASE);
         for level in 0..gsds.len() as u8 {
             prop_assert!(
                 strict.duplicating_at_level(level).len() <= loose.duplicating_at_level(level).len(),
                 "a stricter drop_rate must never yield MORE rows at level {level}"
             );
+        }
+    }
+
+    /// #947: at every level each tile keeps the share of its points that
+    /// brings the busiest one to the target, whatever coarser levels hold.
+    #[test]
+    fn tile_target_fills_the_busiest_tile_at_every_level(
+        spread in prop::collection::vec((-1.9e7..1.9e7f64, -1.9e7..1.9e7f64), 300..900),
+        city in prop::collection::vec((0.0..5.0e5f64, 0.0..5.0e5f64), 300..900),
+        thinning in 0.0..40.0f64,
+        target in 20usize..200,
+    ) {
+        let feats: Vec<AssignFeature> = spread
+            .into_iter()
+            .chain(city)
+            .enumerate()
+            .map(|(index, (x, y))| AssignFeature {
+                index,
+                bbox: [x, y, x, y],
+                kind: FeatureKind::Point,
+                sort_key: None,
+                entry_level: None,
+            })
+            .collect();
+        let gsds: Vec<f64> = (0..12).map(gsd).collect();
+        let config = AssignConfig::default().with_point_thinning(thinning);
+        let budget = DensityBudgetConfig::default()
+            .with_drop_rate(100.0)
+            .with_tile_target(target);
+        let cw = assign_levels(&table(&feats), &gsds, &config, Crs::Epsg3857);
+        let out = apply_density_budget(
+            &cw, &table(&feats), &gsds, &config, &budget, Crs::Epsg3857, GSD_TILE_BASE,
+        );
+        for level in 0..gsds.len() as u8 {
+            let per_tile = |a: &Assignment| {
+                let side = 40_075_016.685_578_49 / f64::from(1u32 << level);
+                let mut tiles: HashMap<(i64, i64), usize> = HashMap::new();
+                for i in a.duplicating_at_level(level) {
+                    let [x, y, ..] = feats[i].bbox;
+                    let at = |v: f64| ((v + 20_037_508.342_789_244) / side).floor() as i64;
+                    *tiles.entry((at(x), at(y))).or_default() += 1;
+                }
+                tiles
+            };
+            let (pool, kept) = (per_tile(&cw), per_tile(&out));
+            let busiest = *pool.values().max().unwrap();
+            let share = (target as f64 / busiest as f64).min(1.0);
+            for (tile, &n) in &pool {
+                let want = share * n as f64;
+                let got = kept.get(tile).copied().unwrap_or(0) as f64;
+                // The shares are rounded on a running total.
+                prop_assert!(
+                    got >= want - 2.0,
+                    "z{level} {tile:?}: kept {got} of {n}, share {share}"
+                );
+            }
         }
     }
 }
@@ -466,7 +523,7 @@ proptest! {
         seed_values in prop::collection::vec(prop::option::of(-1e6..1e6f64), 0..(3 * 48)),
     ) {
         let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
         let min_levels: Vec<u8> = out.assignments.iter().map(|a| a.min_level).collect();
 
         // Per-spec value columns, parallel to features (cycled from the pool).
