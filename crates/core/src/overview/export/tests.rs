@@ -3633,6 +3633,20 @@ fn scan_reads_and_sizes_a_band_in_parallel() {
     assert_eq!(readers, 1, "bounded keeps the one scan reader");
     assert_eq!(flushes, 5, "bounded sizes batch by batch");
     assert_eq!(auto, bounded);
+    // A level's tiles are read by several under both (#870).
+    for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
+        let band = BandRead {
+            profile,
+            ..test_band(&reader)
+        };
+        let groups = reader.row_groups(0, None);
+        let go = |_, _| Ok(super::super::read::ReadFlow::Continue);
+        let readers = pool.install(|| {
+            read_overview(band, 0, &groups, None, ReadPass::Level, 4, go).unwrap();
+            super::super::read::last_read_workers()
+        });
+        assert_eq!(readers > 1, several, "{profile:?}: {readers} reader(s)");
+    }
 }
 
 /// #768: 6,000 small squares in each of two z2 tiles under a 20 kB raw

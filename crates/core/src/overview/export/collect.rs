@@ -828,13 +828,15 @@ fn tuning_at(
     ReadTuning {
         budget: band.budget,
         batch_size: EXPORT_BATCH_SIZE,
-        // `bounded` reads with one worker: concurrent level reads each size
-        // their read-ahead from the same budget, uncharged.
-        workers: match band.profile {
-            MemoryProfile::Bounded => 1,
-            MemoryProfile::Auto | MemoryProfile::Speed => {
-                resolve_pass_read_workers(pass, READ_WORKERS_AUTO)
-            }
+        // `bounded` scans with one worker: concurrent reads each size their
+        // read-ahead from the same budget, uncharged. It reads its levels one
+        // at a time.
+        // PERF (#870): with one worker there too, each read of a level of 3.7M
+        // segments kept 15 of 16 cores waiting for 3 to 5 s; with four, `tiles`
+        // took two thirds of the time at the same peak.
+        workers: match (band.profile, pass) {
+            (MemoryProfile::Bounded, ReadPass::Scan | ReadPass::Build) => 1,
+            _ => resolve_pass_read_workers(pass, READ_WORKERS_AUTO),
         },
         avg_geom_bytes: None,
         footer,
