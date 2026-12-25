@@ -8,7 +8,7 @@ use proptest::prelude::*;
 
 use super::super::convert::{convert_to_overviews_shape, ConvertOptions};
 use super::super::levels::writer::Layout;
-use super::super::pass2_tests::{clustered, fixture, shape, square, write, zooms};
+use super::super::pass2_tests::{cases, clustered, fixture, input, shape, square, write, zooms};
 use super::super::simplify::CollapseMode;
 use super::super::stream::FileShape;
 use super::*;
@@ -180,9 +180,19 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
     assert!(merged > 500, "the valve never ran");
 }
 
+/// [`cases`] for partitions of a few rows.
+fn small_partitions(n: u32) -> ProptestConfig {
+    if cfg!(debug_assertions) {
+        // Waiting workers nest other partitions, past 2 MiB of debug frames.
+        let workers = rayon::ThreadPoolBuilder::new().stack_size(16 << 20);
+        let _ = workers.build_global();
+    }
+    cases(n)
+}
+
 proptest! {
     // Two converts and exports a case.
-    #![proptest_config(ProptestConfig::with_cases(8))]
+    #![proptest_config(small_partitions(8))]
     #[test]
     fn any_input_and_options_give_one_archive(
         geoms in proptest::collection::vec(shape(), 1..60),
@@ -432,4 +442,38 @@ fn the_coarse_store_holds_no_more_than_its_grant() {
     }
     let (_, speed) = coarse_backing(MemoryProfile::Speed, 1, true);
     assert!(matches!(speed.backing, SinkBacking::Ram));
+}
+
+proptest! {
+    #![proptest_config(small_partitions(4))]
+    /// #870: a wave is charged no less than its members hold, whatever they
+    /// carry, with a read that levels share (the working layout) and without.
+    #[test]
+    fn every_wave_is_charged_what_it_holds(
+        input in input(5..30),
+        copies in 5usize..30,
+        (max_row_group_size, target) in (20usize..400, 5usize..100),
+        limit in proptest::option::of(500usize..5000),
+    ) {
+        let mut input = input;
+        input.geoms = vec![input.geoms; copies].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let source = input.write(dir.path());
+        let convert = ConvertOptions { max_row_group_size, ..zooms(0, 4) };
+        let options = ExportOptions {
+            layer_name: "l".into(),
+            tile_size_limit: limit,
+            ..Default::default()
+        };
+        let knobs = Pass2Knobs {
+            budget_available: Some(64 << 30),
+            ..super::tests::knobs(false, None, true)
+        };
+        for file in Overviews::new(&source.whole, &convert, 4096).files.into_iter().flatten() {
+            let run = export_pmtiles_run(file, dir.path().join("out"), &options, target, &knobs);
+            let charges = run.unwrap().work.wave_charges;
+            prop_assert!(!charges.is_empty());
+            prop_assert!(charges.iter().all(|&(charged, held)| charged >= held), "{:?}", charges);
+        }
+    }
 }

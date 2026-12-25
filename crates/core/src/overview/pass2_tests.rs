@@ -1,7 +1,8 @@
 //! Pass 2 of a conversion (#840): the rows, values and geometries of every
 //! level, and what the file declares about them.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -17,6 +18,7 @@ use proptest::prelude::*;
 
 use super::cluster::{AccumulateOp, AccumulateSpec};
 use super::convert::{convert_to_overviews_shape, ConvertOptions, LevelPlan, RepresentationBand};
+use super::level::Crs;
 use super::levels::reader::LevelsReader;
 use super::levels::writer::Layout;
 use super::memory::MemoryBudget;
@@ -48,7 +50,8 @@ fn primary(path: &Path) -> Vec<(u64, Vec<u8>)> {
         let g = b.column_by_name("geometry").unwrap();
         let rows = b
             .column_by_name("input_row")
-            .map(|r| r.as_primitive::<UInt64Type>().clone());
+            // A source may have one that is not the format's.
+            .and_then(|r| r.as_primitive_opt::<UInt64Type>().cloned());
         for i in 0..b.num_rows() {
             let row = rows.as_ref().map_or(out.len() as u64, |rows| rows.value(i));
             out.push((row, g.as_binary::<i32>().value(i).to_vec()));
@@ -144,6 +147,21 @@ fn convert(
 /// batched changes neither; the product passes its own check; and the finest
 /// level is the input's rows as they are.
 fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) -> Vec<(usize, usize)> {
+    let source = Written {
+        path: input.into(),
+        whole: input.into(),
+        crs: Some(Crs::Epsg4326),
+    };
+    check_written(&source, options, seen)
+}
+
+/// [`check`], for an input of any parts and CRS.
+fn check_written(
+    source: &Written,
+    options: &ConvertOptions,
+    seen: &mut Seen,
+) -> Vec<(usize, usize)> {
+    let input = &source.path;
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
     let other = ConvertOptions {
@@ -181,23 +199,24 @@ fn check(input: &Path, options: &ConvertOptions, seen: &mut Seen) -> Vec<(usize,
         // Every row pass 1 took is there once, with its source geometry.
         let stored = primary(&path("product"));
         assert_eq!(stored.len(), product.facts.input_features);
-        let source = primary(input);
+        let Some(crs) = source.crs else {
+            return working.facts.drawn;
+        };
+        let rows = primary(&source.whole);
         for (row, wkb) in &stored {
-            assert_eq!(
-                (*row, wkb),
-                (source[*row as usize].0, &source[*row as usize].1)
-            );
+            assert_eq!((*row, wkb), (rows[*row as usize].0, &rows[*row as usize].1));
         }
         if options.filter.is_none() && options.bbox.is_none() {
-            verbatim(input, &path("product"), working.levels.last().unwrap());
+            let finest = working.levels.last().unwrap();
+            verbatim((&source.whole, crs), &path("product"), finest);
         }
     }
     working.facts.drawn
 }
 
 /// Whether `finest`, the last level of the file at `out`, draws every row of
-/// `input` that has a geometry, as it is.
-fn verbatim(input: &Path, out: &Path, finest: &RecordBatch) {
+/// `input`, in `crs`, that has a geometry, as it is.
+fn verbatim((input, crs): (&Path, Crs), out: &Path, finest: &RecordBatch) {
     let grid = LevelsReader::open(out).unwrap().meta().grid();
     let file = tylertoo_io::open_parquet(std::fs::File::open(input).unwrap()).unwrap();
     let schema = file.schema().clone();
@@ -211,10 +230,10 @@ fn verbatim(input: &Path, out: &Path, finest: &RecordBatch) {
     for (row, wkb) in wkb.iter().enumerate() {
         let Some(wkb) = wkb else { continue };
         let g = crate::wkb::wkb_to_geometry(wkb).unwrap();
-        let g = super::level::Crs::Epsg4326.geometry_to_mercator(g);
-        if geo::CoordsIter::coords_count(&g) == 0 {
+        if !is_drawable(&Some(g.clone())) {
             continue;
         }
+        let g = crs.geometry_to_mercator(g);
         rows.push(row as u64);
         let mut bytes = Vec::new();
         super::convert::with_member(&g, |g| {
@@ -1248,66 +1267,424 @@ fn a_shard_writes_the_levels_it_owns() {
     assert!(seen.levels == 6 && seen.rows > 50, "{seen:?}");
 }
 
+/// `cases` of a property, or `PROPTEST_CASES`; a failure shrinks for a minute.
+pub(super) fn cases(cases: u32) -> ProptestConfig {
+    let asked = std::env::var("PROPTEST_CASES").ok();
+    ProptestConfig {
+        cases: asked.and_then(|n| n.parse().ok()).unwrap_or(cases),
+        max_shrink_iters: 2_000,
+        max_shrink_time: 60_000,
+        ..Default::default()
+    }
+}
+
 /// A geometry on a coarse lattice, so that lines share ends and polygons
-/// share cells.
+/// share cells, or at an edge of the world, alone or in collections; one with
+/// no vertex, or with one that is nowhere.
 pub(super) fn shape() -> impl Strategy<Value = Option<Geometry<f64>>> {
-    let at = || (-18i32..=18, -8i32..=8).prop_map(|(x, y)| (f64::from(x), f64::from(y)));
+    let lattice = (-18i32..=18, -8i32..=8).prop_map(|(x, y)| (f64::from(x), f64::from(y)));
+    let edge = (
+        prop::sample::select(vec![-190.0, -180.0, -179.99, 0.0, 179.99, 180.0, 186.0]),
+        prop::sample::select(vec![-90.0, -89.95, -85.06, 0.0, 85.06, 89.95, 90.0]),
+    );
+    let at = prop_oneof![12 => lattice, 1 => edge].boxed();
     let half = (-3.0f64..1.2).prop_map(|e| 10f64.powf(e));
     let one = prop_oneof![
-        at().prop_map(|(x, y)| Geometry::Point(Point::new(x, y))),
-        proptest::collection::vec(at(), 2..5)
+        8 => at.clone().prop_map(|(x, y)| Geometry::Point(Point::new(x, y))),
+        8 => proptest::collection::vec(at.clone(), 2..5)
             .prop_map(|line| Geometry::LineString(LineString::from(line))),
-        (at(), half).prop_map(|((x, y), half)| square(x, y, half).into()),
+        8 => (at.clone(), half).prop_map(|((x, y), half)| square(x, y, half).into()),
+        1 => proptest::collection::vec(at.clone(), 0..4)
+            .prop_map(|all| Geometry::MultiPoint(all.into())),
+        1 => proptest::collection::vec(at.clone(), 0..4).prop_map(|all| {
+            let all = all.into_iter().map(|(x, y)| square(x, y, 0.4)).collect();
+            Geometry::MultiPolygon(MultiPolygon(all))
+        }),
+        1 => at.prop_map(|(x, y)| {
+            let hole = square(x, y, 0.3).exterior().clone();
+            Polygon::new(square(x, y, 1.0).exterior().clone(), vec![hole]).into()
+        }),
     ];
-    let one = one.boxed();
+    let one = one.prop_recursive(2, 8, 4, |inner| {
+        proptest::collection::vec(inner, 0..4)
+            .prop_map(|parts| Geometry::GeometryCollection(GeometryCollection(parts)))
+    });
     prop_oneof![
         1 => Just(None),
-        20 => one.clone().prop_map(Some),
-        2 => proptest::collection::vec(one, 1..4)
-            .prop_map(|parts| Some(Geometry::GeometryCollection(GeometryCollection(parts)))),
+        1 => Just(Some(Geometry::Point(Point::new(f64::NAN, 1.0)))),
+        30 => one.prop_map(Some),
     ]
 }
 
-/// Names a second geometry, a covering or the format itself would take, each
-/// for a second geometry or for text.
-fn others() -> impl Strategy<Value = Vec<(&'static str, bool)>> {
-    let names = ["geography", "bbox", "c2", "c2_bbox", "extent", "level"];
-    let of = |name| proptest::option::of(any::<bool>().prop_map(move |geometry| (name, geometry)));
-    names
-        .map(of)
-        .prop_map(|all| all.into_iter().flatten().collect())
+/// Whether a conversion takes `geom`: it has a vertex, and all are somewhere.
+pub(super) fn is_drawable(geom: &Option<Geometry<f64>>) -> bool {
+    use geo::CoordsIter;
+    geom.as_ref().is_some_and(|g| {
+        g.coords_count() > 0 && g.coords_iter().all(|c| c.x.is_finite() && c.y.is_finite())
+    })
 }
 
-/// [`write`], with the columns of [`others`].
-fn write_with(path: &Path, geoms: &[Option<Geometry<f64>>], others: &[(&str, bool)]) {
-    let (mut extra, mut declared) = (properties(geoms.len()), serde_json::json!({}));
-    for &(name, geometry) in others {
-        let n = 0..geoms.len();
-        extra.push(if geometry {
-            declared[name] = serde_json::json!({"encoding": "WKB", "geometry_types": []});
-            // Not all of them geometries.
-            let values: BinaryArray = n.map(|i| (i % 3 > 0).then_some([i as u8; 5])).collect();
-            (
-                Field::new(name, DataType::Binary, true),
-                Arc::new(values) as ArrayRef,
-            )
-        } else {
-            let values: StringArray = n.map(|i| Some(i.to_string())).collect();
-            (
-                Field::new(name, DataType::Utf8, true),
-                Arc::new(values) as ArrayRef,
-            )
-        });
+/// What the `geo` key says of a second geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Declared {
+    Plain,
+    Utm,
+    Unknown,
+    Spherical,
+}
+
+impl Declared {
+    fn entry(self) -> serde_json::Value {
+        let mut entry = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+        match self {
+            Self::Plain => {}
+            Self::Utm => {
+                entry["crs"] = serde_json::json!({"type": "ProjectedCRS",
+                "id": {"authority": "EPSG", "code": 32633}})
+            }
+            Self::Unknown => entry["crs"] = serde_json::Value::Null,
+            Self::Spherical => entry["edges"] = "spherical".into(),
+        }
+        entry
     }
-    write_declared(path, geoms, extra, declared);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Column {
+    Text,
+    /// Long text, few values.
+    Dictionary,
+    List,
+    Number,
+    /// Bytes, not all of them a geometry.
+    Geometry(Declared),
+}
+
+impl Column {
+    fn values(self, name: &str, rows: usize) -> (Field, ArrayRef) {
+        use arrow_array::types::{Int32Type, Int64Type};
+        let n = 0..rows;
+        let array: ArrayRef = match self {
+            // Long in every third run of 32 rows.
+            Self::Text => Arc::new(
+                n.map(|i| {
+                    (i % 6 > 0).then(|| format!("{name} {i}{:1$}", "", i / 32 % 3 / 2 * 900))
+                })
+                .collect::<StringArray>(),
+            ),
+            Self::Dictionary => {
+                let values = ["a".repeat(300), "b".into()];
+                let of = |i: usize| (!i.is_multiple_of(5)).then(|| values[i % 2].as_str());
+                Arc::new(
+                    n.map(of)
+                        .collect::<arrow_array::DictionaryArray<Int32Type>>(),
+                )
+            }
+            Self::List => {
+                let of = |i: usize| {
+                    (!i.is_multiple_of(4)).then(|| (0..i % 4).map(move |j| Some((i * j) as i64)))
+                };
+                Arc::new(arrow_array::ListArray::from_iter_primitive::<Int64Type, _, _>(n.map(of)))
+            }
+            Self::Number => Arc::new(
+                n.map(|i| (i % 7 > 0).then_some(i as f64 * 0.5))
+                    .collect::<Float64Array>(),
+            ),
+            Self::Geometry(_) => Arc::new(
+                n.map(|i| (i % 3 > 0).then_some([i as u8; 5]))
+                    .collect::<BinaryArray>(),
+            ),
+        };
+        (Field::new(name, array.data_type().clone(), true), array)
+    }
+}
+
+/// Names that a covering or the format takes, or that differ from one it takes
+/// in case or underscores.
+const NAMES: [&str; 17] = [
+    "geography",
+    "bbox",
+    "bbox_",
+    "c2",
+    "c2_bbox",
+    "extent",
+    "Extent",
+    "extent_",
+    "level",
+    "LEVEL",
+    "level_",
+    "levels",
+    "input_row",
+    "point_count",
+    "levels_point_count",
+    "coalesced_count",
+    "levels_height",
+];
+
+/// A source: any geometries in any CRS, columns under any name, in any parts
+/// and row groups. Its `id` counts the rows of all parts.
+#[derive(Debug, Clone)]
+pub(super) struct Input {
+    pub(super) geoms: Vec<Option<Geometry<f64>>>,
+    /// Lon/lat when `None`.
+    pub(super) crs: Option<&'static str>,
+    pub(super) others: Vec<(&'static str, Column)>,
+    /// What the last part says of its second geometries, unless as the others.
+    odd: Option<Declared>,
+    rows_a_group: usize,
+    parts: usize,
+}
+
+/// An [`Input`] on disk.
+pub(super) struct Written {
+    /// What to convert: a file, or a folder of parts.
+    pub(super) path: PathBuf,
+    /// Every row in one file.
+    pub(super) whole: PathBuf,
+    /// The CRS a conversion reads it in; `None` when it reprojects.
+    crs: Option<Crs>,
+}
+
+pub(super) fn input(rows: std::ops::Range<usize>) -> impl Strategy<Value = Input> {
+    let declared = || {
+        prop::sample::select(vec![
+            Declared::Plain,
+            Declared::Utm,
+            Declared::Unknown,
+            Declared::Spherical,
+        ])
+    };
+    let column = prop_oneof![
+        1 => Just(Column::Text),
+        1 => Just(Column::Dictionary),
+        1 => Just(Column::List),
+        1 => Just(Column::Number),
+        3 => declared().prop_map(Column::Geometry),
+    ];
+    let others = (
+        prop::sample::subsequence(NAMES.to_vec(), 0..7).prop_shuffle(),
+        proptest::collection::vec(column, 7),
+    );
+    let crs = prop_oneof![
+        3 => Just(None),
+        1 => Just(Some("EPSG:3857")),
+        1 => Just(Some("EPSG:32633")),
+    ];
+    (
+        proptest::collection::vec(shape(), rows),
+        crs,
+        others.prop_map(|(names, columns)| names.into_iter().zip(columns).collect()),
+        proptest::option::weighted(0.4, declared()),
+        prop_oneof![Just(1000), 1usize..20],
+        prop_oneof![Just(1), 2usize..4],
+    )
+        .prop_map(|(geoms, crs, others, odd, rows_a_group, parts)| Input {
+            geoms,
+            crs,
+            others,
+            odd,
+            rows_a_group,
+            parts,
+        })
+}
+
+impl Input {
+    pub(super) fn write(&self, dir: &Path) -> Written {
+        let to_crs = |c: geo::Coord<f64>| match self.crs {
+            None => c,
+            Some("EPSG:3857") => crate::world::lnglat_to_metres(c.x, c.y).into(),
+            Some(_) => (500_000.0 + c.x * 2_000.0, c.y * 100_000.0).into(),
+        };
+        let geoms: Vec<_> = (self.geoms.iter())
+            .map(|g| g.as_ref().map(|g| g.map_coords(to_crs)))
+            .collect();
+        let (mut extra, mut declared) = (properties(geoms.len()), serde_json::json!({}));
+        for &(name, column) in &self.others {
+            extra.push(column.values(name, geoms.len()));
+            if let Column::Geometry(says) = column {
+                declared[name] = says.entry();
+            }
+        }
+        let mut primary = Declared::Plain.entry();
+        if let Some(crs) = self.crs {
+            primary["crs"] = crs.into();
+        }
+        if self.others.iter().all(|(name, _)| *name != "bbox") {
+            let side = |side: &str| serde_json::json!(["bbox", side]);
+            primary["covering"] = serde_json::json!({"bbox": {"xmin": side("xmin"),
+                "ymin": side("ymin"), "xmax": side("xmax"), "ymax": side("ymax")}});
+        }
+        declared["geometry"] = primary;
+        let (whole, path) = (dir.join("whole.parquet"), dir.join("parts"));
+        write_declared(&whole, &geoms, extra, declared);
+        self.split(&whole, &path);
+        Written {
+            path,
+            whole,
+            crs: match self.crs {
+                None => Some(Crs::Epsg4326),
+                Some("EPSG:3857") => Some(Crs::Epsg3857),
+                Some(_) => None,
+            },
+        }
+    }
+
+    /// The rows of `whole` in the parts and row groups of this input.
+    fn split(&self, whole: &Path, dir: &Path) {
+        std::fs::create_dir(dir).unwrap();
+        let file = tylertoo_io::open_parquet(std::fs::File::open(whole).unwrap()).unwrap();
+        let schema = file.schema().clone();
+        let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+        let rows = joined(&schema, &batches);
+        let step = rows.num_rows().div_ceil(self.parts).max(1);
+        let starts: Vec<_> = (0..rows.num_rows()).step_by(step).collect();
+        for (part, &start) in starts.iter().enumerate() {
+            let mut geo = geo_key(whole);
+            if part > 0 && part + 1 == starts.len() {
+                for (name, column) in &self.others {
+                    if let (Column::Geometry(_), Some(odd)) = (column, self.odd) {
+                        geo["columns"][*name] = odd.entry();
+                    }
+                }
+            }
+            let props = tylertoo_io::test_support::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(self.rows_a_group))
+                .set_key_value_metadata(Some(vec![tylertoo_io::KeyValue::new(
+                    "geo".into(),
+                    geo.to_string(),
+                )]))
+                .build();
+            let part = dir.join(format!("{part}.parquet"));
+            let part = std::fs::File::create(part).unwrap();
+            let mut writer =
+                tylertoo_io::test_support::ArrowWriter::try_new(part, schema.clone(), Some(props))
+                    .unwrap();
+            let end = rows.num_rows().min(start + step);
+            // It recurses once for each row group of a batch.
+            for at in (start..end).step_by(self.rows_a_group) {
+                let n = self.rows_a_group.min(end - at);
+                writer.write(&rows.slice(at, n)).unwrap();
+            }
+            writer.close().unwrap();
+        }
+    }
+
+    /// The second geometries, and what all parts say of each, if they agree.
+    fn second_geometries(&self) -> impl Iterator<Item = (&str, Declared, Option<Declared>)> {
+        let step = self.geoms.len().div_ceil(self.parts).max(1);
+        let odd = self.odd.filter(|_| self.geoms.len() > step);
+        self.others
+            .iter()
+            .filter_map(move |&(name, column)| match column {
+                Column::Geometry(says) => Some((name, says, odd.filter(|&odd| odd != says))),
+                _ => None,
+            })
+    }
+
+    /// The columns that hold numbers.
+    pub(super) fn numbers(&self) -> Vec<&'static str> {
+        let others = self.others.iter();
+        let numbers = others.filter(|(_, column)| matches!(column, Column::Number));
+        ["id", "height"]
+            .into_iter()
+            .chain(numbers.map(|(name, _)| *name))
+            .collect()
+    }
+
+    /// The rows a conversion takes.
+    pub(super) fn drawable(&self) -> Vec<i64> {
+        let rows = self.geoms.iter().enumerate();
+        rows.filter(|(_, g)| is_drawable(g))
+            .map(|(i, _)| i as i64)
+            .collect()
+    }
+}
+
+fn geo_key(path: &Path) -> serde_json::Value {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let keys = file.metadata().file_metadata().key_value_metadata();
+    let geo = keys.unwrap().iter().find(|k| k.key == "geo").unwrap();
+    serde_json::from_str(geo.value.as_ref().unwrap()).unwrap()
+}
+
+/// The rows of `whole` whose `id`s are `ids`, in that order.
+pub(super) fn reordered(whole: &Path, to: &Path, ids: &[i64]) {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(whole).unwrap()).unwrap();
+    let schema = file.schema().clone();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    let ids = arrow_array::UInt64Array::from_iter_values(ids.iter().map(|&id| id as u64));
+    let rows = arrow_select::take::take_record_batch(&joined(&schema, &batches), &ids).unwrap();
+    let to = std::fs::File::create(to).unwrap();
+    let mut writer = tylertoo_io::test_support::ArrowWriter::try_new(to, schema, None).unwrap();
+    writer.write(&rows).unwrap();
+    let geo = geo_key(whole).to_string();
+    writer.append_key_value_metadata(tylertoo_io::KeyValue::new("geo".into(), geo));
+    writer.close().unwrap();
+}
+
+/// The `id`s of the file at `path`, in its order.
+pub(super) fn ids(path: &Path) -> Vec<i64> {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let ids = |b: RecordBatch| {
+        let ids = b.column_by_name("id").unwrap();
+        ids.as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .to_vec()
+    };
+    file.build()
+        .unwrap()
+        .flat_map(|b| ids(b.unwrap()))
+        .collect()
+}
+
+/// The values of `column` as text, whatever holds them.
+pub(super) fn shown(column: &ArrayRef) -> Vec<String> {
+    let options = arrow_cast::display::FormatOptions::new().with_null("null");
+    let values = arrow_cast::display::ArrayFormatter::try_new(column, &options).unwrap();
+    (0..column.len())
+        .map(|i| values.value(i).to_string())
+        .collect()
+}
+
+/// The data of the file at `path`, by `id`: every column but coverings and the
+/// format's own, by the name its source has for it, and `geometry` only when
+/// `exact`.
+pub(super) fn data(path: &Path, exact: bool) -> BTreeMap<i64, BTreeMap<String, String>> {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let names = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+    let mut out = BTreeMap::new();
+    for b in file.build().unwrap() {
+        let b = b.unwrap();
+        let ids = b.column_by_name("id").unwrap();
+        let ids = ids.as_primitive::<arrow_array::types::Int64Type>();
+        let mut rows = vec![BTreeMap::new(); b.num_rows()];
+        for (field, column) in b.schema().fields().iter().zip(b.columns()) {
+            let name = field.name();
+            if super::levels::is_own_column(field)
+                || matches!(field.data_type(), DataType::Struct(_))
+                || name == "geometry" && !exact
+            {
+                continue;
+            }
+            let source = names.renames().get(name).unwrap_or(name);
+            for (row, value) in rows.iter_mut().zip(shown(column)) {
+                let twice = row.insert(source.clone(), value);
+                assert_eq!(twice, None, "two columns are {source:?}");
+            }
+        }
+        for (id, row) in ids.values().iter().zip(rows) {
+            assert!(out.insert(*id, row).is_none(), "row {id} is stored twice");
+        }
+    }
+    out
 }
 
 proptest! {
-    // Four converts a case.
-    #![proptest_config(ProptestConfig::with_cases(12))]
+    // Six converts a case.
+    #![proptest_config(cases(12))]
     #[test]
     fn any_input_and_options_give_one_set_of_levels(
-        geoms in proptest::collection::vec(shape(), 1..60),
+        input in input(1..60),
         (min_zoom, more) in (0u8..3, 0u8..6),
         (cluster, coalesce_lines, cascade, full) in any::<(bool, bool, bool, bool)>(),
         collapse in prop_oneof![
@@ -1318,11 +1695,9 @@ proptest! {
         ceiling in proptest::option::of(0u8..8),
         thinning_base in proptest::option::of(0u8..8),
         (read_batch_size, max_row_group_size) in (1usize..70, 1usize..40),
-        others in others(),
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.parquet");
-        write_with(&input, &geoms, &others);
+        let source = input.write(dir.path());
         let max_zoom = min_zoom + more;
         let mut options = ConvertOptions {
             coalesce_lines,
@@ -1338,12 +1713,61 @@ proptest! {
         if cluster {
             options = clustered(options);
         }
-        check(&input, &options, &mut Seen::default());
-        let product = |name: &str| {
+        let product = |from: &Path, name: &str| {
             let out = dir.path().join(name);
-            convert_to_overviews_shape(&input, &out, &options, once(Layout::Product)).ok()?;
-            Some(std::fs::read(out).unwrap())
+            convert_to_overviews_shape(from, &out, &options, once(Layout::Product))
+                .map(|_| out)
+                .map_err(|e| e.to_string())
         };
-        prop_assert!(product("one") == product("two"), "the same file each time");
+        // Its values pass through under their names, whatever holds them.
+        let out = match product(&source.path, "one") {
+            Ok(out) => out,
+            Err(e) => {
+                let edges = |(_, a, b): (&str, _, Option<_>)| {
+                    b.is_some_and(|b| (a == Declared::Spherical) != (b == Declared::Spherical))
+                };
+                let nothing = input.drawable().is_empty() || options.zoom_ceiling.is_some();
+                let known = nothing && e.contains("no output rows")
+                    || input.second_geometries().any(edges) && e.contains("edges")
+                    // 99 of 100 rows reach past the edge of the world.
+                    || e.contains("nothing left to tile");
+                prop_assert!(known, "{}", e);
+                return Ok(());
+            }
+        };
+        let (rows, exact) = (data(&source.whole, source.crs.is_some()), source.crs.is_some());
+        let stored = data(&out, exact);
+        for (id, row) in &stored {
+            prop_assert_eq!(row, &rows[id]);
+        }
+        let whole = options.zoom_ceiling.is_none_or(|c| c >= max_zoom);
+        if whole {
+            prop_assert_eq!(stored.keys().copied().collect::<Vec<_>>(), input.drawable());
+        }
+        let schema = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+        let schema = crate::resolved_schema::ResolvedSchema::from_metadata(schema.metadata()).unwrap();
+        let geo = geo_key(&out);
+        for (name, says, odd) in input.second_geometries() {
+            let renamed = schema.renames().iter().find(|(_, from)| *from == name);
+            let got = &geo["columns"][renamed.map_or(name, |(to, _)| to)];
+            let want = odd.map_or(says, |_| Declared::Unknown).entry();
+            prop_assert_eq!(got.get("crs"), want.get("crs"), "{}: {}", name, geo);
+            let says = says.entry();
+            prop_assert_eq!(got.get("edges"), says.get("edges"), "{}: {}", name, geo);
+        }
+        let twice = product(&source.path, "two").unwrap();
+        prop_assert!(std::fs::read(&out).unwrap() == std::fs::read(twice).unwrap(), "each time");
+        check_written(&source, &options, &mut Seen::default());
+        // The file is a source like the one it was made from, or none.
+        let again = product(&out, "again");
+        prop_assert_eq!(again.is_ok(), whole, "{:?}", again);
+        if let Ok(again) = again {
+            prop_assert_eq!(data(&again, true), data(&out, true));
+            let (columns, was) = (geo_key(&again)["columns"].clone(), &geo["columns"]);
+            for (name, entry) in was.as_object().unwrap() {
+                prop_assert_eq!(columns[name].get("crs"), entry.get("crs"), "{}", name);
+                prop_assert_eq!(columns[name].get("edges"), entry.get("edges"), "{}", name);
+            }
+        }
     }
 }

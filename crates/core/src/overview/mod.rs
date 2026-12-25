@@ -55,6 +55,8 @@ mod procmem;
 mod procstat;
 pub mod properties;
 pub mod reader;
+#[cfg(test)]
+mod route_tests;
 pub mod simplify;
 mod source;
 mod stream;
