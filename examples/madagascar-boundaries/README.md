@@ -105,10 +105,11 @@ tylertoo draws polygons that are too small to see as small squares.
 
 ## 3. Build and validate the overview
 
-tylertoo writes all ten levels to one GeoParquet file and uses the `level`
-column to identify them. In this file, `level = 0` corresponds to zoom
-level 1. The lower zooms use simplified geometry, and the highest zoom keeps
-the original boundaries.
+tylertoo writes one row for each boundary to one GeoParquet file. The row holds
+the original geometry, and the `levels` column holds the geometry to draw at
+each of the ten zooms. The lower zooms use simplified geometry. The `level`
+column names the first level that draws the boundary. In this file,
+`level = 0` corresponds to zoom level 1.
 
 File: `03-overview.sh`
 
@@ -143,8 +144,8 @@ Validating madagascar-ov.parquet
 ✓ valid overview file (6 checks passed)
 ```
 
-`tylertoo validate` checks the overview's metadata and structure, including
-how levels map to zooms. Look for `valid overview file` before exporting.
+`tylertoo validate` checks the overview's metadata, that each row matches the
+levels that the metadata lists, and that every stored geometry decodes. Look for `valid overview file` before exporting.
 
 ## 4. Export PMTiles
 
