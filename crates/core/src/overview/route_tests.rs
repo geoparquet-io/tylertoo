@@ -224,7 +224,12 @@ proptest! {
             std::fs::read(at("overview")).unwrap() == std::fs::read(at("kept")).unwrap(),
             "the kept file"
         );
-        let mut export = ExportOptions { layer_name: "l".into(), ..options.export.clone() };
+        let mut export = ExportOptions {
+            layer_name: "l".into(),
+            // The file lists no zoom at which nothing draws.
+            min_zoom: Some(asked.zooms.0),
+            ..options.export.clone()
+        };
         export_pmtiles(at("kept"), at("steps"), &export).unwrap();
         prop_assert!(std::fs::read(at("steps")).unwrap() == want.0, "in two steps");
 
