@@ -1365,9 +1365,12 @@ impl Column {
         use arrow_array::types::{Int32Type, Int64Type};
         let n = 0..rows;
         let array: ArrayRef = match self {
+            // Long in every third run of 32 rows.
             Self::Text => Arc::new(
-                n.map(|i| (i % 6 > 0).then(|| format!("{name} {i}")))
-                    .collect::<StringArray>(),
+                n.map(|i| {
+                    (i % 6 > 0).then(|| format!("{name} {i}{:1$}", "", i / 32 % 3 / 2 * 900))
+                })
+                .collect::<StringArray>(),
             ),
             Self::Dictionary => {
                 let values = ["a".repeat(300), "b".into()];

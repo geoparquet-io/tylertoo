@@ -2183,7 +2183,7 @@ const PASS2_PATHS: [(bool, Option<SinkBacking>); 3] = [
 
 /// Test knobs with the checkpoint throttle at zero, so a checkpoint is
 /// due after every level.
-fn knobs(
+pub(super) fn knobs(
     per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
     concurrent_levels: bool,
