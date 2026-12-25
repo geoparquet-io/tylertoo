@@ -115,6 +115,7 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
         zoom_ceiling: Some(2),
         ..base.clone()
     };
+    let range = |tiles| Some(crate::shard::TileRange::parse(tiles).unwrap());
     let clustered = clustered(base.clone());
     let [base, one_step, ceiling, clustered] =
         [base, one_step, ceiling, clustered].map(|o| Overviews::new(&input, &o, 8192));
@@ -155,11 +156,24 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
         ),
         ("fill", &base, export(&|o| o.coverage_fill = true)),
         ("depth", &base, export(&|o| o.variable_depth = true)),
+        ("range", &base, export(&|o| o.tile_range = range("5..20"))),
+        ("part", &base, export(&|o| o.tile_range = range("5..12"))),
     ];
+    let logging = crate::test_log::install();
     let mut merged = 0;
     for (name, overviews, options) in cases {
         println!("{name}");
+        let _ = crate::test_log::take_thread_lines();
         let report = overviews.check(&options, 300).unwrap();
+        // The working layout's, so that the product's is an oracle for it.
+        let shared = crate::test_log::take_thread_lines();
+        let shared = shared
+            .iter()
+            .filter(|l| l.contains("coarse levels read at once"));
+        assert!(
+            !logging || shared.count() == usize::from(name != "depth"),
+            "{name}: one export shares its read"
+        );
         assert!(report.total_tiles > 10, "{name}");
         merged += report.merged_features;
     }
@@ -184,6 +198,7 @@ proptest! {
         order in prop_oneof![
             Just("input"), Just("height"), Just("height:desc"), Just("kind"), Just("level:desc"),
         ],
+        range in proptest::option::of((1u8..5, any::<[prop::sample::Index; 2]>())),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
@@ -198,8 +213,15 @@ proptest! {
         if cluster {
             convert = clustered(convert);
         }
+        let tile_range = range.map(|(zoom, ends)| {
+            let mut ends = ends.map(|end| end.index(1 << (2 * zoom)) as u64);
+            ends.sort_unstable();
+            let [lo, hi] = ends.map(|end| crate::tile::hilbert_zoom_base(zoom) + end);
+            crate::shard::TileRange::new(zoom, lo, hi).unwrap()
+        });
         let options = ExportOptions {
             layer_name: "l".into(),
+            tile_range,
             tile_size_limit: limit,
             valve_scope: if tile_scope { ValveScope::Tile } else { ValveScope::Smooth },
             size_valve: if drop { SizeValve::Drop } else { SizeValve::Merge },
@@ -369,6 +391,9 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     assert_eq!(coarse(&[1, 2, 100, 4]), 2);
     assert_eq!(coarse(&[1, 100, 3]), 0, "one level saves nothing");
     assert_eq!(coarse(&[0, 0, 5]), 0);
+    // A tile range draws nothing above its split.
+    assert_eq!(coarse(&[0, 0, 5, 9]), 0);
+    assert_eq!(coarse(&[0, 0, 5, 9, 12]), 4);
     // A coarse shard plans no tile below its split: those levels are not read.
     assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), 3);
     assert_eq!(coarse(&[1, 0, 2, 0, 0]), 3);

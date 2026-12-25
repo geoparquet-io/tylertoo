@@ -201,18 +201,20 @@ impl OverviewFile {
     }
 
     /// Read once, in input order, the rows of the first `levels` levels, each
-    /// of which [`Self::drawn_at`] picks its own from. `tuning` is asked for
-    /// how to read at a price.
+    /// of which [`Self::drawn_at`] picks its own from, but for the row groups
+    /// that touch none of `boxes`. `tuning` is asked for how to read at a
+    /// price.
     pub(super) fn read_coarse(
         &self,
         levels: usize,
+        boxes: (&[TileBounds], FilePlane),
         tuning: impl FnOnce(Option<FooterPrice>) -> ReadTuning,
         ahead: usize,
         mut on_batch: impl FnMut(RecordBatch, Duration) -> Result<ReadFlow, ConvertError>,
     ) -> Result<(), ConvertError> {
         let last = self.levels[levels - 1];
         let source = self.reader.coarse_source(last + 1)?;
-        let groups = RowGroupSelection::from_parts(vec![self.reader.row_groups(last, None)]);
+        let groups = RowGroupSelection::from_parts(vec![self.row_groups(levels - 1, Some(boxes))]);
         let every: Vec<usize> = (0..self.schema().fields().len()).collect();
         let columns = self.reader.file_columns(&every);
         let price = footer_price(&source, Some(&groups), columns.iter().copied())?;
