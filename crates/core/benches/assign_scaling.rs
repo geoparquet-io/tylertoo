@@ -40,6 +40,8 @@
 //! against thread count on one large input, not a distribution over many small
 //! runs, and a 20M-row table is far too big to sample repeatedly.
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::time::Instant;
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).

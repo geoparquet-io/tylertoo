@@ -89,7 +89,7 @@ pub fn gsd(z: u8) -> f64 {
 /// `z = log2(40_075_016.69 / 1024 / gsd)`. Returns a float; callers that need
 /// an integer band should round/floor per their selection policy.
 pub fn zoom_for_gsd(target_gsd: f64) -> f64 {
-    (WEBMERC_CIRCUMFERENCE_M / GSD_TILE_BASE / target_gsd).log2()
+    libm::log2(WEBMERC_CIRCUMFERENCE_M / GSD_TILE_BASE / target_gsd)
 }
 
 /// How much memory every phase may hold.

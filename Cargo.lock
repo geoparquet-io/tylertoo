@@ -4893,6 +4893,7 @@ dependencies = [
  "i_overlay 9.1.0",
  "libc",
  "libdeflater",
+ "libm",
  "libmimalloc-sys",
  "log",
  "memory-stats",

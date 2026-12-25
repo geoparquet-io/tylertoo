@@ -58,7 +58,7 @@ fn near_area<G: GeometryTrait<T = f64>>(
     [x0, y0, x1, y1]: [f64; 4],
 ) -> Option<(f64, f64)> {
     let (lng, lat) = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
-    let (sin, cos) = lat.to_radians().sin_cos();
+    let (sin, cos) = libm::sincos(lat.to_radians());
     let (s, t) = (cos.recip(), sin / cos);
     // The first term left out is under `R (s d)^5 / 5`: 1.3 nm.
     let far = |d: f64| d * s > 1e-3;

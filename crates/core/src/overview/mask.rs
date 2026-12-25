@@ -323,9 +323,9 @@ fn bend_m(edge: Line<f64>) -> f64 {
     }
     let lat = edge.start.y.abs().max(edge.end.y.abs());
     let lat = lat.min(crate::world::MAX_LAT).to_radians();
-    let off_y = WEBMERC_HALF_M / PI * lat.tan() / lat.cos() * h * h / 8.0;
+    let off_y = WEBMERC_HALF_M / PI * libm::tan(lat) / libm::cos(lat) * h * h / 8.0;
     let [a, b] = [edge.start, edge.end].map(|c| Crs::Epsg4326.to_mercator(c.x, c.y));
-    off_y * ((b.0 - a.0) / (b.0 - a.0).hypot(b.1 - a.1)).abs()
+    off_y * ((b.0 - a.0) / libm::hypot(b.0 - a.0, b.1 - a.1)).abs()
 }
 
 /// Load `source` for an input in `crs`, project it

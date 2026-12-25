@@ -385,7 +385,7 @@ pub(super) const MAX_PROJECTED_PASSES: f64 = 4.0;
 /// pass shrinks the tile by a few percent.
 pub(super) fn stalled(prev_fit: f64, fit: f64) -> bool {
     let rate = fit / prev_fit;
-    rate <= 1.0 || (1.0 / fit).ln() / rate.ln() > MAX_PROJECTED_PASSES
+    rate <= 1.0 || libm::log(1.0 / fit) / libm::log(rate) > MAX_PROJECTED_PASSES
 }
 
 /// The merge valve (#745): merge members whose gap is below the threshold

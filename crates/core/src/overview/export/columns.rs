@@ -1534,8 +1534,5 @@ pub(super) fn write_json_str(out: &mut Vec<u8>, s: &str) {
 #[inline]
 pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
     let lng = x / WEBMERC_HALF_M * 180.0;
-    let lat = (2.0 * (y / WEBMERC_HALF_M * std::f64::consts::PI).exp().atan()
-        - std::f64::consts::FRAC_PI_2)
-        .to_degrees();
-    (lng, lat)
+    (lng, crate::world::mercator_lat(y / WEBMERC_HALF_M))
 }

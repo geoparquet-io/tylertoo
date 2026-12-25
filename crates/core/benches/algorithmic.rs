@@ -16,6 +16,8 @@
 //! pairs at z14..3 happen outside the measured loops. No FIFO controls or
 //! test-only observers are needed; Criterion owns repetition and measurement.
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 #[path = "support/fixtures.rs"]
 mod fixtures;
 

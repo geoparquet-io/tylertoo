@@ -32,6 +32,8 @@
 //! Run with:
 //!   cargo test --package tylertoo-core --test `line_clip_pinned` -- --nocapture
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::path::PathBuf;
 
 use geo::{CoordsIter, Geometry, LineString, MultiLineString};

@@ -5,6 +5,8 @@
 //
 // Run with: cargo bench --package tylertoo-core -- clipping
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 #[path = "support/fixtures.rs"]
 mod fixtures;
 

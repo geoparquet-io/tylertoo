@@ -42,9 +42,17 @@ pub const HALF_WORLD: f64 = WORLD / 2.0;
 pub(crate) const MAX_LAT: f64 = 89.9;
 
 /// Mercator y of a latitude in half worlds: 1 at the world's north edge.
+/// `libm`, as std's functions round differently from one C library to the next.
 #[inline]
-fn mercator_y(lat: f64) -> f64 {
-    lat.clamp(-MAX_LAT, MAX_LAT).to_radians().tan().asinh() / PI
+pub(crate) fn mercator_y(lat: f64) -> f64 {
+    let half = lat.clamp(-MAX_LAT, MAX_LAT).to_radians() / 2.0;
+    2.0 * libm::atanh(libm::tan(half)) / PI
+}
+
+/// The latitude of a Mercator y in half worlds: [`mercator_y`]'s inverse.
+#[inline]
+pub(crate) fn mercator_lat(y: f64) -> f64 {
+    libm::atan(libm::sinh(PI * y)).to_degrees()
 }
 
 /// A lon/lat position in world units.
@@ -86,8 +94,10 @@ pub fn to_lnglat(c: Coord<f64>) -> (f64, f64) {
 /// `y` growing south: tippecanoe's `tile2lonlat`.
 #[inline]
 pub(crate) fn corner_to_lnglat(x: f64, y: f64) -> (f64, f64) {
-    let n = PI - 2.0 * PI * y / WORLD;
-    (x / WORLD * 360.0 - 180.0, n.sinh().atan().to_degrees())
+    (
+        x / WORLD * 360.0 - 180.0,
+        mercator_lat(1.0 - y / HALF_WORLD),
+    )
 }
 
 /// The finest grid: 16 worlds of its cells still have exact centres in `f64`.
@@ -850,6 +860,29 @@ mod tests {
 
     /// Index 0 is the north-west corner; the far edge is in the last cell,
     /// and what lies past it keeps its own.
+    /// The same bits on every platform (#870): std's `asinh` calls the C
+    /// library, whose last bit differs between glibc 2.39 and 2.43.
+    #[test]
+    fn the_projection_is_pinned_to_the_bit() {
+        for (lat, y, back) in [
+            (0.0, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+            (1e-7, 0x3e03_16b7_e580_7ca5, 0x3e7a_d7f2_9abc_af48),
+            (2.0, 0x3f86_c29b_0890_a463, 0x4000_0000_0000_0000),
+            (33.3, 0x3fc9_2359_7dfb_6744, 0x4040_a666_6666_6666),
+            (47.0105, 0x3fd2_fc09_6012_6771, 0x4047_8158_1062_4dd3),
+            (51.4778, 0x3fd5_6b79_f258_4559, 0x4049_bd28_8ce7_03b0),
+            (66.51326, 0x3fdf_ffff_f95e_1976, 0x4050_a0d9_4078_9614),
+            (85.0511287798, 0x3fef_ffff_ffff_f10e, 0x4055_4345_b1a5_4806),
+            (89.95, 0x4001_eff2_8448_ec16, 0x4056_7999_9999_999a),
+        ] {
+            let got = mercator_y(lat);
+            assert_eq!(got.to_bits(), y, "{lat}: {:#x}", got.to_bits());
+            assert_eq!(mercator_y(-lat).to_bits(), (-got).to_bits());
+            let got = mercator_lat(got);
+            assert_eq!(got.to_bits(), back, "{lat}: {:#x}", got.to_bits());
+        }
+    }
+
     #[test]
     fn cells_count_from_the_north_west_corner() {
         let grid = Grid::for_tiles(14, 4096);

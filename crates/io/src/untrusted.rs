@@ -4380,6 +4380,7 @@ mod tests {
     /// #955 review: an outline snapped to a coarse grid, its duplicate points
     /// kept, reads at past the 1,750x measured on real-size ones.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "#870: shapes a test input")]
     fn a_grid_snapped_outline_past_the_bound_reads() {
         use arrow_array::builder::{Float64Builder, ListBuilder};
         let mut xs = ListBuilder::new(Float64Builder::new());

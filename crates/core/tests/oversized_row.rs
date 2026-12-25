@@ -10,6 +10,7 @@ use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions};
 use tylertoo_io::test_support::{ArrowWriter, KeyValue, WriterProperties};
 
 /// WKB of a circle of `n` distinct vertices plus the closing one.
+#[expect(clippy::disallowed_methods, reason = "#870: shapes a test input")]
 fn circle_wkb(n: u32) -> Vec<u8> {
     let mut wkb = Vec::with_capacity(13 + 16 * (n as usize + 1));
     wkb.push(1);

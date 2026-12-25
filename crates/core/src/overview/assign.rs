@@ -2637,7 +2637,7 @@ fn water_level(lo: &[usize], hi: &[usize], budget: usize, alpha: f64) -> Vec<f64
     let clamp_at = |lambda: f64| -> Vec<f64> {
         lo.iter()
             .zip(hi)
-            .map(|(&l, &h)| (lambda * (h as f64).powf(alpha)).clamp(l as f64, h as f64))
+            .map(|(&l, &h)| (lambda * libm::pow(h as f64, alpha)).clamp(l as f64, h as f64))
             .collect()
     };
     let sum_lo: usize = lo.iter().sum();
@@ -2650,7 +2650,7 @@ fn water_level(lo: &[usize], hi: &[usize], budget: usize, alpha: f64) -> Vec<f64
     // (λ, slope change, constant change) where a cell turns linear or full.
     let mut events: Vec<(f64, f64, f64)> = Vec::with_capacity(2 * hi.len());
     for (&l, &h) in lo.iter().zip(hi).filter(|&(_, &h)| h > 0) {
-        let w = (h as f64).powf(alpha);
+        let w = libm::pow(h as f64, alpha);
         events.push((l as f64 / w, w, -(l as f64)));
         events.push((h as f64 / w, -w, h as f64));
     }

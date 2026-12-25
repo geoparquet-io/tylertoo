@@ -416,7 +416,7 @@ pub(crate) fn morton_key(cx: f64, cy: f64) -> u64 {
 /// The coarsest zoom whose tiles, `units` to a side, have a unit no larger
 /// than `step_m`.
 fn zoom_for_step(step_m: f64, units: f64, ceiling: u8) -> u8 {
-    let z = (WEBMERC_CIRCUMFERENCE_M / units / step_m).log2().ceil();
+    let z = libm::log2(WEBMERC_CIRCUMFERENCE_M / units / step_m).ceil();
     // A subnormal `step_m` gives `+inf`, which the cast saturates.
     (z as u8).min(ceiling)
 }
@@ -626,7 +626,7 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
 fn vertex_gaps(geometries: Vec<Option<geo::Geometry<f64>>>, crs: Crs, gaps: &mut Thinned<f64>) {
     for g in geometries.into_iter().flatten() {
         each_segment(&crs.geometry_to_mercator(g), &mut |l| {
-            let gap = l.dx().hypot(l.dy());
+            let gap = libm::hypot(l.dx(), l.dy());
             if gap.is_finite() && gap > 0.0 {
                 gaps.push(gap);
             }
@@ -960,7 +960,7 @@ fn estimate_under(
                 }
                 kept.push(row);
                 let (cx, cy) = ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5);
-                signals.push(((bb[2] - bb[0]).hypot(bb[3] - bb[1]), (cx, cy)));
+                signals.push((libm::hypot(bb[2] - bb[0], bb[3] - bb[1]), (cx, cy)));
             }
             if let Some(gaps) = gaps.as_deref_mut() {
                 let kept =
@@ -1068,7 +1068,7 @@ fn morton_gaps_m(mut centers: Vec<(f64, f64)>) -> Vec<f64> {
     centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy));
     centers
         .windows(2)
-        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+        .map(|w| libm::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1))
         .collect()
 }
 

@@ -5341,7 +5341,7 @@ impl RowOrder {
     fn observe(&mut self, b: &[f64; 4]) {
         let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
         if let Some(p) = self.prev {
-            self.gap_sum += (c[0] - p[0]).hypot(c[1] - p[1]);
+            self.gap_sum += libm::hypot(c[0] - p[0], c[1] - p[1]);
             self.gaps += 1;
         }
         self.prev = Some(c);

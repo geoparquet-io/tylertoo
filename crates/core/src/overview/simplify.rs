@@ -290,7 +290,7 @@ pub(crate) fn export_zoom(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// smaller extent draws it under one unit, where the cleaner keeps it with
 /// probability `side²` as it did before the floor.
 pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
-    WEBMERC_CIRCUMFERENCE_M / export_zoom(gsd_meters, zoom).exp2() / f64::from(DEFAULT_EXTENT)
+    WEBMERC_CIRCUMFERENCE_M / libm::exp2(export_zoom(gsd_meters, zoom)) / f64::from(DEFAULT_EXTENT)
 }
 
 /// Side of a level's placeholder square in coordinate units: one GSD (a
@@ -1049,7 +1049,7 @@ impl<'p> CascadeFold<'p> {
 /// Bounding-box diagonal of a `Rect` in coordinate units.
 #[inline]
 fn rect_diag(r: Rect<f64>) -> f64 {
-    r.width().hypot(r.height())
+    libm::hypot(r.width(), r.height())
 }
 
 /// Minimum retained vertices RDP will not cull below, for an open LineString
@@ -1059,6 +1059,11 @@ const RDP_MIN_LINE: usize = 2;
 /// Minimum retained vertices RDP will not cull below, for a Polygon ring
 /// (`geo`'s `POLYGON_INITIAL_MIN`).
 const RDP_MIN_RING: usize = 4;
+
+/// Distances within one step of `epsilon / 1024` tie. Outlines traced from a
+/// raster are full of equal distances, which the last bit of a projected
+/// coordinate would otherwise order.
+const RDP_TIE_STEPS: f64 = 1024.0;
 
 #[cfg(test)]
 thread_local! {
@@ -1086,12 +1091,13 @@ thread_local! {
 ///
 /// # Output identity
 ///
-/// Bit-for-bit `geo`'s result, deliberately:
+/// `geo`'s result but for ties:
 ///
 /// - the farthest-vertex scan runs over the same half-open interior range and
-///   keeps the LAST maximum (`>=`), seeded at distance `0.0`;
-/// - distances are `geo`'s point-to-segment `Euclidean.distance`, bit for bit
-///   ([`segment_distance`]), so no comparison can land differently;
+///   keeps the LAST maximum (`>=`), seeded at distance `0.0`, but compares
+///   distances in steps of [`RDP_TIE_STEPS`] (#870);
+/// - distances are `geo`'s point-to-segment `Euclidean.distance`
+///   ([`segment_distance`]);
 /// - the `> epsilon` split test is strict, as there;
 /// - `initial_min` reproduces geo's `INITIAL_MIN` floor, including that it is
 ///   threaded through a single running length in depth-first, left-to-right
@@ -1099,13 +1105,12 @@ thread_local! {
 ///   which makes the pop order a pre-order DFS and visits leaves left to
 ///   right, exactly as the recursion did.
 ///
-/// A differential test (`rdp_matches_geo_*`) pins all of this against
-/// `geo::Simplify` over random and adversarial shapes.
+/// A differential test (`rdp_matches_the_recursion_*`) pins all of this against
+/// `geo`'s recursion over random and adversarial shapes.
 //
 // DIVERGENCE FROM TIPPECANOE: tippecanoe's `douglas_peucker` (clip.cpp) is
 // itself iterative (an explicit `std::stack`), so running on the heap
-// matches it. Its split rules differ, and this keeps `geo`'s because it must
-// reproduce the pre-#575 output byte for byte. Tippecanoe measures distance
+// matches it. Its split rules differ, and this keeps `geo`'s. Tippecanoe measures distance
 // on integer tile coordinates rounded to 1/16 (`distance_from_line`), breaks
 // distance ties toward the lexicographically smallest vertex, scanning from
 // the smaller endpoint so the result does not depend on winding, and keeps a
@@ -1129,6 +1134,7 @@ fn rdp_coords(
         let (visits, pushes) = work.get();
         work.set((visits, pushes + 1));
     });
+    let steps = RDP_TIE_STEPS / epsilon;
     let mut keep = vec![true; coords.len()];
     let mut retained = coords.len();
     let mut stack: Vec<(usize, usize)> = vec![(0, coords.len() - 1)];
@@ -1142,15 +1148,18 @@ fn rdp_coords(
             work.set((visits + (b - a - 1) as u64, pushes));
         });
         let distance = segment_distance(coords[a], coords[b]);
-        // Seeded exactly as geo's fold: index `a` ("local 0"), distance 0.
+        // Seeded as geo's fold: index `a` ("local 0"), distance 0.
         let mut farthest = a;
         let mut farthest_dist = 0.0_f64;
+        let mut farthest_step = 0_i64;
         // `take(b).skip(a + 1)`: geo's own interior range, ascending.
         for (i, c) in coords.iter().enumerate().take(b).skip(a + 1) {
             let d = distance(*c);
-            if d >= farthest_dist {
+            let step = (d * steps) as i64;
+            if step >= farthest_step {
                 farthest = i;
-                farthest_dist = d;
+                farthest_dist = farthest_dist.max(d);
+                farthest_step = step;
             }
         }
         debug_assert_ne!(farthest, a, "an interior vertex is always the farthest");
@@ -1194,15 +1203,20 @@ fn rdp_coords(
 }
 
 /// `geo`'s `Euclidean.distance` from a point to the segment `start`-`end`, the
-/// same operations in the same order, so the same bits. PERF: the segment's
-/// length, a `hypot`, is taken once and not for every point.
+/// same operations in the same order, but for a square root in place of
+/// `hypot`, whose last bit depends on the platform. PERF: the segment's
+/// length is taken once and not for every point.
 fn segment_distance(
     start: geo::Coord<f64>,
     end: geo::Coord<f64>,
 ) -> impl Fn(geo::Coord<f64>) -> f64 {
     let (dx, dy) = (end.x - start.x, end.y - start.y);
-    let (d_squared, length) = (dx * dx + dy * dy, dx.hypot(dy));
-    let to = |p: geo::Coord<f64>, q: geo::Coord<f64>| (q.x - p.x).hypot(q.y - p.y);
+    let d_squared = dx * dx + dy * dy;
+    let length = d_squared.sqrt();
+    let to = |p: geo::Coord<f64>, q: geo::Coord<f64>| {
+        let (dx, dy) = (q.x - p.x, q.y - p.y);
+        (dx * dx + dy * dy).sqrt()
+    };
     move |p| {
         if start == end {
             return to(p, start);
@@ -1986,7 +2000,8 @@ fn polygon_anchor(poly: &Polygon<f64>) -> Option<Point<f64>> {
 }
 
 /// Deterministic per-feature dither value, uniform in `[0, 1)`, keyed on the
-/// anchor point's coordinate bit patterns (splitmix64 finalizer).
+/// world cell of the anchor, in meters (splitmix64 finalizer): hashing the
+/// coordinate's bits would re-roll on a flipped last bit.
 ///
 /// # Why a per-feature hash instead of tippecanoe's accumulator
 ///
@@ -2017,7 +2032,8 @@ fn polygon_anchor(poly: &Polygon<f64>) -> Option<Point<f64>> {
 /// so `u` stays fixed while `a/T` shrinks 4× per zoom — survival is
 /// monotone fine→coarse, matching the cascade's drop monotonicity.
 pub(super) fn dither_u01(x: f64, y: f64) -> f64 {
-    let mut z = x.to_bits() ^ y.to_bits().rotate_left(32);
+    let at = crate::world::from_metres(x, y);
+    let mut z = (at.x.floor() as i64 ^ (at.y.floor() as i64).rotate_left(32)) as u64;
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -2342,6 +2358,15 @@ mod tests {
         // Default base and extent: a unit is a quarter of a GSD.
         assert!((tile_unit_meters(gsd(9), Some(9)) - gsd(9) / 4.0).abs() < 1e-9);
         assert_eq!(export_zoom(1e9, None), 0.0, "floored at z0");
+    }
+
+    /// The dither reads the anchor's world cell, not its bits (#870).
+    #[test]
+    fn a_last_bit_does_not_reroll_the_dither() {
+        let (x, y) = (3_211_987.123, 5_912_345.678);
+        let u = dither_u01(x, y);
+        assert_eq!(dither_u01(x.next_up(), y.next_down()), u);
+        assert_ne!(dither_u01(x, y + 1.0), u);
     }
 
     /// The `--collapse-square` dither emits one-GSD squares whatever the
@@ -3662,6 +3687,62 @@ mod rdp_tests {
     /// The #575 shape: a regular zigzag of amplitude `amp`, the worst case for
     /// RDP's split depth (the farthest vertex is always next to an end, so
     /// every split peels off one vertex — O(n) deep, O(n²) work).
+    /// `geo`'s recursive RDP with [`rdp_coords`]' distance and tie rule.
+    fn recursive_rdp(coords: &[Coord<f64>], epsilon: f64, min: usize) -> Vec<Coord<f64>> {
+        fn split(c: &[Coord<f64>], epsilon: f64, min: usize, len: &mut usize) -> Vec<Coord<f64>> {
+            if c.len() < 3 {
+                return c.to_vec();
+            }
+            let last = c.len() - 1;
+            let distance = segment_distance(c[0], c[last]);
+            let step = |i: usize| (distance(c[i]) * (RDP_TIE_STEPS / epsilon)) as i64;
+            let far = (1..last).max_by_key(|&i| step(i)).unwrap();
+            if (1..last).any(|i| distance(c[i]) > epsilon) {
+                let mut out = split(&c[..=far], epsilon, min, len);
+                out.pop();
+                out.extend(split(&c[far..], epsilon, min, len));
+                return out;
+            }
+            if *len - (last - 1) < min {
+                return c.to_vec();
+            }
+            *len -= last - 1;
+            vec![c[0], c[last]]
+        }
+        if epsilon <= 0.0 {
+            return coords.to_vec();
+        }
+        split(coords, epsilon, min, &mut coords.len())
+    }
+
+    fn recursive_polygon(poly: &Polygon<f64>, epsilon: f64) -> Polygon<f64> {
+        let ring =
+            |r: &LineString<f64>| LineString::new(recursive_rdp(&r.0, epsilon, RDP_MIN_RING));
+        Polygon::new(
+            ring(poly.exterior()),
+            poly.interiors().iter().map(ring).collect(),
+        )
+    }
+
+    /// Vertices whose distances differ by less than a projected coordinate's
+    /// last bit give one result, whichever of them that bit favours (#870).
+    #[test]
+    fn a_last_bit_does_not_choose_the_farthest_vertex() {
+        let run = |a: f64, b: f64| {
+            let ys = [0.0, a, 0.0, b, 0.0];
+            let line = (0..5).map(|i| Coord {
+                x: f64::from(i) * 10.0,
+                y: 5.0e6 + ys[i as usize],
+            });
+            let kept = rdp_coords(&line.collect::<Vec<_>>(), 6.0, RDP_MIN_LINE);
+            kept.iter().map(|c| c.x).collect::<Vec<_>>()
+        };
+        let bit = 5.0e6f64.next_up() - 5.0e6;
+        assert_eq!(run(8.0, 8.0), [0.0, 30.0, 40.0]);
+        assert_eq!(run(8.0 + bit, 8.0), run(8.0, 8.0));
+        assert_eq!(run(8.0, 8.0 + bit), run(8.0, 8.0));
+    }
+
     fn zigzag(n: usize, amp: f64, step: f64) -> LineString<f64> {
         LineString::new(
             (0..n)
@@ -3699,7 +3780,7 @@ mod rdp_tests {
     /// recursive RDP, over shapes that exercise culling, the `INITIAL_MIN`
     /// floor, and the pathological split depth.
     #[test]
-    fn rdp_matches_geo_on_lines() {
+    fn rdp_matches_the_recursion_on_lines() {
         let mut cases: Vec<LineString<f64>> = vec![
             LineString::new(vec![]),
             LineString::new(vec![Coord { x: 0.0, y: 0.0 }]),
@@ -3740,8 +3821,8 @@ mod rdp_tests {
             ] {
                 assert_eq!(
                     rdp_linestring(ls, tol),
-                    ls.simplify(tol),
-                    "case {c} (n={}) diverged from geo at tol {tol}",
+                    LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE)),
+                    "case {c} (n={}) diverged from the recursion at tol {tol}",
                     ls.0.len()
                 );
             }
@@ -3753,7 +3834,7 @@ mod rdp_tests {
     /// depth-first leaf order, so this is the case an iterative rewrite is
     /// most likely to get wrong.
     #[test]
-    fn rdp_matches_geo_on_polygons() {
+    fn rdp_matches_the_recursion_on_polygons() {
         let ring = |coords: Vec<Coord<f64>>| LineString::new(coords);
         let mut cases: Vec<Polygon<f64>> = vec![
             Polygon::new(
@@ -3802,8 +3883,8 @@ mod rdp_tests {
             for &tol in &[0.0, 1e-9, 0.01, 0.04, 0.05, 0.06, 0.5, 2.0, 100.0] {
                 assert_eq!(
                     rdp_polygon(poly, tol, None),
-                    poly.simplify(tol),
-                    "polygon case {c} diverged from geo at tol {tol}"
+                    recursive_polygon(poly, tol),
+                    "polygon case {c} diverged from the recursion at tol {tol}"
                 );
             }
         }
@@ -3889,7 +3970,7 @@ mod rdp_tests {
                 let ours = rdp_linestring(&ls, tol);
                 let ms_ours = t.elapsed().as_secs_f64() * 1e3;
                 let t = Instant::now();
-                let theirs = ls.simplify(tol);
+                let theirs = LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
                 let ms_geo = t.elapsed().as_secs_f64() * 1e3;
                 assert_eq!(ours, theirs);
                 println!(
@@ -3911,38 +3992,36 @@ mod rdp_tests {
                 .all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits())
     }
 
-    /// Run `f` and capture a panic as `None`. `geo` and [`rdp_coords`] both
-    /// carry the same `debug_assert` on an all-NaN interior (no distance is
-    /// `>= 0.0`), so in a debug build "both panic" is agreement too.
+    /// Run `f` and capture a panic as `None`.
     fn outcome<F: FnOnce() -> Vec<Coord<f64>>>(f: F) -> Option<Vec<Coord<f64>>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
     }
 
     /// Differential check of both floors: the open-line floor against
-    /// `LineString::simplify`, the ring floor against `Polygon::simplify`
+    /// [`recursive_rdp`], the ring floor against [`recursive_polygon`]
     /// (whose exterior is the same coordinates, closed by `Polygon::new` on
     /// both sides).
-    fn assert_matches_geo(coords: &[Coord<f64>], tol: f64) -> Result<(), String> {
+    fn assert_matches_recursion(coords: &[Coord<f64>], tol: f64) -> Result<(), String> {
         let ls = LineString::new(coords.to_vec());
         let ours = outcome(|| rdp_linestring(&ls, tol).0);
-        let geo_out = outcome(|| ls.simplify(tol).0);
-        match (&ours, &geo_out) {
+        let recursive = outcome(|| recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
+        match (&ours, &recursive) {
             (Some(a), Some(b)) if same_bits(a, b) => {}
             (None, None) => {}
             _ => {
                 return Err(format!(
-                    "line floor diverged at tol {tol} on {coords:?}: ours {ours:?}, geo {geo_out:?}"
+                    "line floor diverged at tol {tol} on {coords:?}: ours {ours:?}, recursion {recursive:?}"
                 ))
             }
         }
         let poly = Polygon::new(ls.clone(), vec![]);
         let ours = outcome(|| rdp_polygon(&poly, tol, None).exterior().0.clone());
-        let geo_out = outcome(|| poly.simplify(tol).exterior().0.clone());
-        match (&ours, &geo_out) {
+        let recursive = outcome(|| recursive_polygon(&poly, tol).exterior().0.clone());
+        match (&ours, &recursive) {
             (Some(a), Some(b)) if same_bits(a, b) => Ok(()),
             (None, None) => Ok(()),
             _ => Err(format!(
-                "ring floor diverged at tol {tol} on {coords:?}: ours {ours:?}, geo {geo_out:?}"
+                "ring floor diverged at tol {tol} on {coords:?}: ours {ours:?}, recursion {recursive:?}"
             )),
         }
     }
@@ -3967,7 +4046,7 @@ mod rdp_tests {
         /// and duplicate-consecutive vertices, collinear runs and closed
         /// rings — where a changed tie-break or floor order would show.
         #[test]
-        fn rdp_matches_geo_on_integer_grids(
+        fn rdp_matches_the_recursion_on_integer_grids(
             pts in proptest::collection::vec((-3i8..=3, -3i8..=3), 0..40),
             dup_every in 0usize..4,
             close in proptest::bool::ANY,
@@ -3986,7 +4065,7 @@ mod rdp_tests {
                     coords.push(first);
                 }
             }
-            if let Err(e) = assert_matches_geo(&coords, tol) {
+            if let Err(e) = assert_matches_recursion(&coords, tol) {
                 return Err(proptest::test_runner::TestCaseError::fail(e));
             }
         }
@@ -3994,7 +4073,7 @@ mod rdp_tests {
         /// Arbitrary finite and non-finite coordinates: NaN and ±inf
         /// vertices and endpoints, huge magnitudes, signed zeros.
         #[test]
-        fn rdp_matches_geo_on_non_finite_coords(
+        fn rdp_matches_the_recursion_on_non_finite_coords(
             pts in proptest::collection::vec(
                 (
                     proptest::prop_oneof![
@@ -4013,7 +4092,7 @@ mod rdp_tests {
         ) {
             let coords: Vec<Coord<f64>> =
                 pts.iter().map(|&(x, y)| Coord { x, y }).collect();
-            if let Err(e) = assert_matches_geo(&coords, tol) {
+            if let Err(e) = assert_matches_recursion(&coords, tol) {
                 return Err(proptest::test_runner::TestCaseError::fail(e));
             }
         }
@@ -4021,7 +4100,7 @@ mod rdp_tests {
 
     /// Deterministic edge shapes the property tests may not land on.
     #[test]
-    fn rdp_matches_geo_on_edge_shapes() {
+    fn rdp_matches_the_recursion_on_edge_shapes() {
         let c = |x: f64, y: f64| Coord { x, y };
         let shapes: Vec<Vec<Coord<f64>>> = vec![
             vec![],
@@ -4054,7 +4133,7 @@ mod rdp_tests {
         ];
         for s in &shapes {
             for &tol in &[-1.0, 0.0, 0.5, 1.0, 1.5, f64::NAN, f64::INFINITY] {
-                assert_matches_geo(s, tol).unwrap();
+                assert_matches_recursion(s, tol).unwrap();
             }
         }
     }
@@ -4065,7 +4144,7 @@ mod rdp_tests {
     /// zigzag at a tolerance above its amplitude (one scan culls it all),
     /// and a jittered straight line (culled everywhere but the floor).
     #[test]
-    fn rdp_matches_geo_on_million_vertex_strokes() {
+    fn rdp_matches_the_recursion_on_million_vertex_strokes() {
         let big = std::thread::Builder::new()
             .stack_size(1 << 30)
             .spawn(|| {
@@ -4075,7 +4154,7 @@ mod rdp_tests {
                 let flat = noisy_line(n, 99, 1e-9);
                 for (ls, tol) in [(&walk, 2.0), (&walk, 50.0), (&zig, 0.00021), (&flat, 1e-3)] {
                     let ours = rdp_linestring(ls, tol);
-                    let theirs = ls.simplify(tol);
+                    let theirs = LineString::new(recursive_rdp(&ls.0, tol, RDP_MIN_LINE));
                     assert!(
                         same_bits(&ours.0, &theirs.0),
                         "diverged on an n={} stroke at tol {tol}",
@@ -4615,7 +4694,7 @@ mod validity_tests {
     }
 
     #[test]
-    fn segment_distance_is_geos_bit_for_bit() {
+    fn segment_distance_is_geos_but_for_the_last_bits() {
         use geo::Distance;
         let mut r = Lcg(41);
         for i in 0..200_000 {
@@ -4628,7 +4707,8 @@ mod validity_tests {
             };
             let (p, a, b) = (c(), c(), c());
             let want: f64 = geo::Euclidean.distance(p, &geo::Line::new(a, b));
-            assert_eq!(segment_distance(a, b)(p).to_bits(), want.to_bits());
+            let got = segment_distance(a, b)(p);
+            assert!((got - want).abs() <= want * 4e-16, "{got} against {want}");
         }
     }
 

@@ -527,7 +527,7 @@ fn piece_direction(c: &[geo::Coord<f64>], end: End) -> Option<(f64, f64)> {
 /// right-angle turn.
 fn continuation_deviation_deg(a: (f64, f64), b: (f64, f64)) -> f64 {
     let dot = (a.0 * b.0 + a.1 * b.1).clamp(-1.0, 1.0);
-    180.0 - dot.acos().to_degrees()
+    180.0 - libm::acos(dot).to_degrees()
 }
 
 /// `[xmin, ymin, xmax, ymax]` of a geometry (`[0;4]` when undefined).
@@ -1147,7 +1147,7 @@ impl<'a> JunctionIndex<'a> {
         let mut angles: Vec<_> = dirs
             .iter()
             .enumerate()
-            .filter_map(|(i, d)| d.map(|(x, y)| (y.atan2(x), i)))
+            .filter_map(|(i, d)| d.map(|(x, y)| (libm::atan2(y, x), i)))
             .collect();
         angles.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let order: Vec<_> = angles.into_iter().map(|(_, i)| i).collect();

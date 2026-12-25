@@ -381,7 +381,7 @@ pub(crate) const FLOOR_ENTRY_BYTES: u64 = 52;
 pub(crate) fn no_op_floor(valve: SizeValve, zoom: u8) -> u64 {
     match valve {
         SizeValve::Drop => KEEP_ALL,
-        SizeValve::Merge => px2_log2(zoom).exp2() as u64,
+        SizeValve::Merge => libm::exp2(px2_log2(zoom)) as u64,
     }
 }
 
@@ -404,7 +404,7 @@ pub(crate) fn floors(
     for (&(z, x, y), &m) in need {
         let n = 1i64 << z;
         let stop = stop(z);
-        let reach = (stop.max(1) as f64 / m as f64).powf(1.0 / (MAX_RINGS + 1) as f64);
+        let reach = libm::pow(stop.max(1) as f64 / m as f64, 1.0 / (MAX_RINGS + 1) as f64);
         let factor = factor.min(reach);
         for d in 0..=MAX_RINGS {
             let v = (m as f64 * factor.powi(d as i32)) as u64;
@@ -433,7 +433,7 @@ pub(crate) fn floors(
 
 /// The histogram bucket of `gap` at `zoom`.
 pub(crate) fn bucket(gap: u64, zoom: u8) -> usize {
-    let b = 2.0 * ((gap.max(1) as f64).log2() - px2_log2(zoom)) + BUCKET_OFFSET;
+    let b = 2.0 * (libm::log2(gap.max(1) as f64) - px2_log2(zoom)) + BUCKET_OFFSET;
     b.floor().clamp(0.0, (BUCKETS - 1) as f64) as usize
 }
 
@@ -451,7 +451,7 @@ pub(crate) fn quantile(hist: &[u32; BUCKETS], q: f64, zoom: u8) -> Option<u64> {
         if c > 0.0 && below + c >= rank {
             let t = ((rank - below) / c).clamp(0.0, 1.0);
             let log2 = (b as f64 + t - BUCKET_OFFSET) / 2.0 + px2_log2(zoom);
-            return Some(log2.exp2() as u64);
+            return Some(libm::exp2(log2) as u64);
         }
         below += c;
     }
@@ -887,7 +887,7 @@ pub(crate) fn predict_need(
     if fit >= PREDICT_BELOW_FIT {
         return None;
     }
-    let keep = (0.8 * fit.powf(KEEP_EXP)).min(0.8);
+    let keep = (0.8 * libm::pow(fit, KEEP_EXP)).min(0.8);
     // The valve's threshold is one above the quantile gap.
     quantile(hist, 1.0 - keep, zoom).map(|g| g.saturating_add(1))
 }
