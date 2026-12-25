@@ -865,7 +865,7 @@ fn a_member_cap_charges_the_encode_for_the_densest_tiles_only() {
     let member = MemberPrice {
         held: 1_000,
         encode: 3_000,
-        packed: 0,
+        measured: 0,
     };
     let budget = MemoryBudget::with_available(Some(80_000_000));
     let bytes = export_collect_bytes(MemoryProfile::Auto, &budget);
@@ -1776,7 +1776,7 @@ fn write_named(path: &Path, rows: &[usize], text: impl Fn(usize) -> String) {
     let batches = rows.iter().map(|&n| {
         let at = |k: usize| Point::new(-170.0 + (k % 340) as f64, -60.0 + (k / 340) as f64);
         let points: Vec<_> = (0..n).map(|k| Geometry::Point(at(k))).collect();
-        let ids: Vec<i64> = (0..n as i64).collect();
+        let ids: Vec<i64> = (0..n as i64).map(|k| k + (1 << 60)).collect();
         let mut columns = batch(&schema, &ids, &points).columns().to_vec();
         columns[1] = Arc::new(StringArray::from_iter_values((0..n).map(&text)));
         RecordBatch::try_new(schema.clone(), columns).unwrap()
@@ -1793,8 +1793,11 @@ fn a_member_of_repeated_strings_is_priced_at_its_bytes() {
     });
     let reader = OverviewFile::open(input.path()).unwrap();
     assert!(reader.finest_level_mean_row_bytes().unwrap() < 200);
-    let sampled = sampled_member_bytes(&reader, &PublishedNames::identity()).unwrap();
+    let published = PublishedNames::identity();
+    let sampled = sampled_member_bytes(&reader, &published).unwrap();
     assert!(sampled.unwrap() > 4_000);
+    let reported = published.wide_columns.lock().unwrap();
+    assert!(reported.is_empty(), "a sample is not an export");
 }
 
 /// #870: no wave is charged less than its members hold, also where they
@@ -10180,6 +10183,8 @@ fn member_store_buffer_is_priced_from_measured_members() {
         held_member_bytes(Some(&store), priced),
         Some(per_member as u64)
     );
+    let dearer = priced.map(|p| p.at_least(Some(20_000)));
+    assert_eq!(held_member_bytes(Some(&store), dearer), Some(20_000));
     let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None);
     assert_eq!(held_member_bytes(Some(&empty), priced), Some(4_999));
     assert_eq!(held_member_bytes(None, None), None);
@@ -11982,12 +11987,12 @@ fn a_measured_member_raises_its_price_and_never_lowers_it() {
     let price = MemberPrice {
         held: 615,
         encode: 1_295,
-        packed: 300,
+        measured: 300,
     };
     let dearer = MemberPrice {
         held: 800,
         encode: 1_480,
-        packed: 800,
+        measured: 800,
     };
     assert_eq!(price.at_least(Some(800)), dearer);
     assert_eq!(price.at_least(Some(255)), price);
@@ -12060,7 +12065,7 @@ fn a_level_store_grant_covers_the_tiles_that_encode_while_it_fills() {
         member: Some(MemberPrice {
             held: 100,
             encode: 900,
-            packed: 0,
+            measured: 0,
         }),
         encoding: 5_000,
         profile: MemoryProfile::Auto,

@@ -2782,6 +2782,11 @@ fn sampled_member_bytes(
     reader: &OverviewFile,
     published: &PublishedNames,
 ) -> Result<Option<u64>, ExportError> {
+    // Not the export's own: a sampled row may lie outside its tile range.
+    let published = &PublishedNames {
+        wide_columns: Arc::default(),
+        ..published.clone()
+    };
     let level = reader.num_levels() - 1;
     let groups = reader.rows_of_groups(level);
     let Some(group) = groups.get(groups.len() / 2) else {
