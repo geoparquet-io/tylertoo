@@ -120,6 +120,7 @@ Args:
     line_visibility: See `overview()`.
     polygon_visibility: See `overview()`.
     drop_rate: See `overview()`.
+    drop_tile_target: See `overview()`.
     drop_gamma: See `overview()`.
     density_drop: See `overview()`.
     drop_lines: See `overview()`.

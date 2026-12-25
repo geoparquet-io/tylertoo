@@ -58,7 +58,7 @@ use super::convert::{
 use super::disk::GeometrySizes;
 use super::entry::RowLevels;
 use super::junction::{JunctionNodes, Occurrence};
-use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenance};
+use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenance, GSD_TILE_BASE};
 use super::levels::writer::{GroupCap, Layout, LevelsWriter, LevelsWriterOptions};
 use super::levels::FileLevel;
 use super::memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis};
@@ -74,7 +74,7 @@ use super::read::read_in_order;
 use super::read::{
     footer_price, grant_read_ahead, read_batch_price, ReadFlow, ReadPass, ReadTuning,
 };
-use super::simplify::{CascadeStep, Representation};
+use super::simplify::{export_zoom, CascadeStep, Representation};
 #[cfg(test)]
 use super::simplify::{CollapseMode, SimplifyOptions};
 use super::source::BatchSource;
@@ -1830,6 +1830,11 @@ fn resolve_winner_tables(
             thinned_gsds,
             &options.assign,
             &options.density,
+            // A `--gsd` plan's levels export at the zooms of the default base.
+            match options.levels {
+                super::convert::LevelPlan::ZoomRange { .. } => options.gsd_base,
+                super::convert::LevelPlan::Gsds(_) => GSD_TILE_BASE,
+            },
         );
     }
     log::debug!(
@@ -3306,7 +3311,16 @@ pub(crate) fn run_stages(
             chains,
             emitted: &indices,
         },
-        levels: row_levels(emitted, &cascades[first..], cluster_tables.as_ref(), finest),
+        levels: row_levels(
+            emitted,
+            &cascades[first..],
+            cluster_tables.as_ref(),
+            finest,
+            |zoom| {
+                zoom >= options.shard.map_or(0, |s| s.pivot_zoom())
+                    && diagnostics.zooms.contains(&zoom)
+            },
+        ),
         clustering: options.cluster.then(|| ClusterColumns {
             schema: super::convert::append_point_count_field(&schema, categories.as_ref()),
             accumulated: &preflight.acc_cols,
@@ -3482,6 +3496,7 @@ fn row_levels<'a>(
     cascades: &'a [Vec<CascadeStep>],
     cluster_tables: Option<&'a ClusterTables>,
     finest: usize,
+    exports: impl Fn(u8) -> bool,
 ) -> Vec<RowLevel<'a>> {
     emitted
         .iter()
@@ -3491,6 +3506,7 @@ fn row_levels<'a>(
             RowLevel {
                 gsd_m: e.gsd,
                 zoom: e.zoom,
+                exported_zoom: Some(export_zoom(e.gsd, e.zoom) as u8).filter(|&z| exports(z)),
                 verbatim: level == finest,
                 chain,
                 clusters: cluster_tables
@@ -9954,13 +9970,20 @@ pub(super) mod tests {
                 ..Default::default()
             };
             options.assign.polygon_thinning = thinning;
+            options.density.tile_target = 0;
             options.assign.point_thinning = 0.0;
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
             let reprs = [Representation::Geometry; 2];
             let cw = assign_levels_bounded(&features, &gsds, &options.assign, u64::MAX, &reprs);
-            let budgeted =
-                apply_density_budget(&cw, &features, &gsds, &options.assign, &options.density);
+            let budgeted = apply_density_budget(
+                &cw,
+                &features,
+                &gsds,
+                &options.assign,
+                &options.density,
+                GSD_TILE_BASE,
+            );
             assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
             assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);
             let levels: Vec<u8> = budgeted.assignments.iter().map(|a| a.min_level).collect();

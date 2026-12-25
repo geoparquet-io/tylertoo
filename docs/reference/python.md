@@ -51,6 +51,7 @@ overview(
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
     drop_rate: float = 1.75,
+    drop_tile_target: int = 4000,
     drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
@@ -110,7 +111,7 @@ The file keeps the values of the source columns. A source column named `level`, 
 * `class_ranks`: Finite priority per class; higher values win.
 * `class_rank_unknown`: Priority of unlisted classes, or `None` to rank them last.
 * `no_auto_rank`: Skip automatic ranking of Overture roads and places.
-* `preset`: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default), and tippecanoe's simplification; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
+* `preset`: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default), drop tile target 0, and tippecanoe's simplification; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
 
 #### Geometry and thinning
 
@@ -128,6 +129,7 @@ The file keeps the values of the source columns. A source column named `level`, 
 * `line_visibility`: Smallest line bounding-box diagonal kept, in GSDs, or `None` for 12.0 (zero with `verbatim`).
 * `polygon_visibility`: Smallest polygon bounding-box diagonal kept, in GSDs, or `None` for 2.0 (zero with `verbatim`).
 * `drop_rate`: Ratio between feature budgets of adjacent levels.
+* `drop_tile_target`: About how many points the busiest tile of a zoom keeps before the budget thins it further; other tiles keep the same share of theirs. `0` lets `drop_rate` decide alone, as do `drop_lines` and `drop_polygons`.
 * `drop_gamma`: How strongly the budget spares sparse areas.
 * `density_drop`: Apply the per-level feature budget, or `None` for `True` (off with `verbatim`). It thins points only unless `drop_lines` or `drop_polygons` is set.
 * `drop_lines`: Apply the feature budget to lines too.
@@ -631,6 +633,7 @@ convert(
     line_visibility: float | None = None,
     polygon_visibility: float | None = None,
     drop_rate: float = 1.75,
+    drop_tile_target: int = 4000,
     drop_gamma: float = 1.0,
     density_drop: bool | None = None,
     drop_lines: bool = False,
@@ -726,6 +729,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `line_visibility`: See `overview()`.
 * `polygon_visibility`: See `overview()`.
 * `drop_rate`: See `overview()`.
+* `drop_tile_target`: See `overview()`.
 * `drop_gamma`: See `overview()`.
 * `density_drop`: See `overview()`.
 * `drop_lines`: See `overview()`.
@@ -836,6 +840,7 @@ class Diagnostic(TypedDict):
     input: NotRequired[str]
     total: NotRequired[int]
     levels: NotRequired[list[int]]
+    zooms: NotRequired[list[int]]
     gsd_min: NotRequired[float]
     gsd_max: NotRequired[float]
     input_features: NotRequired[int]

@@ -32,13 +32,15 @@ use super::simplify::{
     SimplifyOptions,
 };
 use super::stream::{decode_selected_geometries, Pass2Timers, StreamRead};
-use crate::diagnostics::Diagnostics;
+use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::world::{from_metres, Grid};
 
 /// How one emitted level draws its rows.
 pub(super) struct RowLevel<'a> {
     pub(super) gsd_m: f64,
     pub(super) zoom: Option<u8>,
+    /// The zoom its tiles get; `None` for one this run does not export.
+    pub(super) exported_zoom: Option<u8>,
     /// The canonical level: rows as they are.
     pub(super) verbatim: bool,
     /// The fine-to-coarse steps ending at this level (#218): its own alone
@@ -238,6 +240,32 @@ impl RowPass<'_> {
         (start..out.packed.len(), vertices)
     }
 
+    /// Count the polygons that a level draws as points (#947).
+    fn record_polygons_as_points(
+        &self,
+        drawn: &[Drawn],
+        place: &[Option<usize>],
+        geoms: &[Arc<Geometry<f64>>],
+    ) {
+        let polygons: Vec<&Drawn> = (drawn.iter().zip(place))
+            .filter(|(_, at)| {
+                let geom = at.map(|at| geoms[at].as_ref());
+                matches!(geom, Some(Geometry::Polygon(_) | Geometry::MultiPolygon(_)))
+            })
+            .map(|(d, _)| d)
+            .collect();
+        for (j, level) in self.levels.iter().enumerate() {
+            let Some(zoom) = level.exported_zoom.filter(|_| !level.verbatim) else {
+                continue;
+            };
+            // Only a point has one vertex.
+            let count = polygons.iter().filter(|d| d.levels[j].1 == 1).count();
+            let zooms = [zoom].into();
+            self.diagnostics
+                .record(Diagnostic::PolygonsAsPoints { count, zooms });
+        }
+    }
+
     /// The rows of `batch` the file may hold, with what they draw, and the
     /// vertices drawn at each level.
     fn process(
@@ -281,6 +309,7 @@ impl RowPass<'_> {
             .zip(&place)
             .map(|(&i, at)| self.draw(row_offset + i, at.map(|at| &geoms[at])))
             .collect();
+        self.record_polygons_as_points(&drawn, &place, &geoms);
         drop(geoms);
         let (shared, steps) = drawn
             .iter()
@@ -394,6 +423,7 @@ impl RowPass<'_> {
                 Ok(())
             },
         )?;
+        self.diagnostics.log_polygons_as_points();
         Ok(vertices)
     }
 }

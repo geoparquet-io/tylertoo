@@ -862,6 +862,15 @@ enum Run {
     PlanOnly,
 }
 
+/// The finest zoom a coarse shard job exports; `None` for any other run.
+fn coarse_ceiling(options: &TilesOptions) -> Option<u8> {
+    options.shard.as_ref().and_then(|job| {
+        job.range
+            .is_none()
+            .then(|| job.pivot_zoom.saturating_sub(1))
+    })
+}
+
 /// The export tile range for a run: a shard's own range where it has one,
 /// otherwise the caller's hand-written `export.tile_range`.
 ///
@@ -1509,7 +1518,10 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // volume; log spill and intermediate projections at info level. Logged here
     // and carried in the report; a caller that must surface it before the
     // run (#709: Python's `UserWarning`) calls `intermediate_space_preflight`.
-    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let diagnostics = crate::diagnostics::Diagnostics::for_zooms(
+        tile_range.as_ref().map_or(0, TileRange::pivot_zoom)
+            ..=coarse_ceiling(options).unwrap_or(u8::MAX),
+    );
     let space_warning = super::disk::DiskFootprint::conversion(
         &source,
         None,
@@ -1665,11 +1677,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         // shard (or a hand-written tile range) takes its range; the coarse
         // job takes everything below the pivot.
         tile_range,
-        zoom_ceiling: options.shard.as_ref().and_then(|job| {
-            job.range
-                .is_none()
-                .then(|| job.pivot_zoom.saturating_sub(1))
-        }),
+        zoom_ceiling: coarse_ceiling(options),
         // #427: one scratch knob — the export's member spill goes where the
         // convert's spill (and the intermediate overview) go.
         spill_dir: options.convert.spill_dir.clone(),
@@ -2509,6 +2517,47 @@ mod tests {
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(&bytes[..8], b"PMTiles\x03", "a valid, readable archive");
         assert_grid_metadata(&output);
+    }
+
+    /// #947: a hand-written range exports nothing below its pivot, so the
+    /// points line names no zoom there.
+    #[test]
+    fn a_tile_range_names_only_its_own_zooms_for_polygon_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let square = geo::Rect::new((0.0, 0.0), (0.001, 0.001)).to_polygon();
+        write_input(&input, &[Some(Geometry::Polygon(square))], false, None);
+        let mut options = zoomed_options(5, 10);
+        options.convert.assign.polygon_visibility = 0.0;
+        options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Point;
+        options.export.tile_range = Some(TileRange::whole_zoom(6).unwrap());
+        let output = dir.path().join("out.pmtiles");
+        let input = TilesInput::Path(input);
+        let outcome = convert_to_pmtiles(&input, &output, &options).unwrap();
+        let TilesOutcome::Converted(report) = outcome else {
+            panic!("{outcome:?}")
+        };
+        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z6, z7;");
+        let events = &report.convert.diagnostics;
+        assert!(events.iter().any(named), "{events:?}");
+
+        // A coarse job that fills coverage converts every level.
+        options.export.tile_range = None;
+        options.export.coverage_fill = true;
+        options.shard = Some(TilesShard {
+            role: ShardRole::Coarse,
+            range: None,
+            pivot_zoom: 7,
+            cut_digest: "0123456789abcdef".into(),
+            binding: None,
+        });
+        let outcome = convert_to_pmtiles(&input, &output, &options).unwrap();
+        let TilesOutcome::Converted(report) = outcome else {
+            panic!("{outcome:?}")
+        };
+        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z5, z6;");
+        let events = &report.convert.diagnostics;
+        assert!(events.iter().any(named), "{events:?}");
     }
 
     #[test]

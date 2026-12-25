@@ -29,6 +29,11 @@ pub const TIPPECANOE_VERSION: &str = "v2.82.0";
 pub const TIPPECANOE_SOURCES: &[(&str, &str, &str)] = &[
     ("drop_rate", "--drop-rate", "main.cpp:3191"),
     (
+        "drop_tile_target",
+        "--drop-tile-target",
+        "main.cpp:3191 (the rate applies however few features a tile keeps)",
+    ),
+    (
         "simplify_factor",
         "--simplify-factor",
         "main.cpp:83,3707; geometry.cpp:220 (tile units converted to ground sample distance)",
@@ -67,6 +72,7 @@ impl Preset {
         if preset == Some(Self::Tippecanoe) {
             base.density.drop_rate = 2.5;
             base.density.gamma = 1.0;
+            base.density.tile_target = 0;
             base.simplify.factor = Some(0.25);
         }
         base
@@ -103,7 +109,7 @@ mod tests {
         keywords::tiles(map(value)).unwrap()
     }
 
-    /// The nine values the tippecanoe preset sets, in one tuple.
+    /// The ten values the tippecanoe preset sets, in one tuple.
     type PresetFields = (
         f64,
         f64,
@@ -114,6 +120,7 @@ mod tests {
         SizeValve,
         Option<f64>,
         ValveScope,
+        usize,
     );
 
     fn preset_fields(o: &TilesOptions) -> PresetFields {
@@ -127,6 +134,7 @@ mod tests {
             o.export.size_valve,
             o.export.max_zoom_simplify_factor,
             o.export.valve_scope,
+            o.convert.density.tile_target,
         )
     }
 
@@ -145,12 +153,14 @@ mod tests {
                 SizeValve::Drop,
                 Some(0.25),
                 ValveScope::Zoom,
+                0,
             )
         );
         // The preset's max zoom is fixed, as tippecanoe's is.
         let mut expected = tiles(json!({"max_zoom": 14}));
         expected.convert.density.drop_rate = 2.5;
         expected.convert.density.gamma = 1.0;
+        expected.convert.density.tile_target = 0;
         expected.convert.simplify.factor = Some(0.25);
         expected.export.tile_buffer = 5;
         expected.export.compressed_tile_size_limit = Some(500_000);
@@ -187,6 +197,7 @@ mod tests {
             ("size_valve", json!("merge")),
             ("max_zoom_simplify_factor", json!(0.5)),
             ("valve_scope", json!("smooth")),
+            ("drop_tile_target", json!(4000)),
         ] {
             let mut keywords = map(json!({"preset": "tippecanoe"}));
             keywords.insert(key.into(), value);
@@ -201,7 +212,8 @@ mod tests {
                 "tile_size_limit" => expected.5 = Some(4_000_000),
                 "size_valve" => expected.6 = SizeValve::Merge,
                 "max_zoom_simplify_factor" => expected.7 = Some(0.5),
-                _ => expected.8 = ValveScope::Smooth,
+                "valve_scope" => expected.8 = ValveScope::Smooth,
+                _ => expected.9 = 4000,
             }
             assert_eq!(got, expected, "{key}");
         }
