@@ -662,12 +662,18 @@ impl TilesOptions {
         // #386/#443: the property selection is applied at convert, so an
         // excluded column is already gone from the intermediate before export
         // would sort or id by it. An included `level_` may be an overview's
-        // name for `level`: `with_first_names` decides that one.
+        // name for `level`, and `level_:b` a count of it: `with_first_names`
+        // decides those.
+        let column = |name: &str| {
+            let column = name.split(':').next().unwrap_or(name);
+            column.trim_matches('_').to_string()
+        };
         let include = self.convert.properties.include.iter().flatten();
-        let bare = |name: &str| name.trim_end_matches('_').to_string();
-        let included: Vec<String> = include.map(|name| bare(name)).collect();
+        let included: Vec<String> = (include.chain(&self.convert.cluster_categories))
+            .map(|name| column(name))
+            .collect();
         check_kept_columns(&self.convert, &self.export, |name| {
-            self.convert.properties.keeps(name) || included.contains(&bare(name))
+            self.convert.properties.keeps(name) || included.contains(&column(name))
         })?;
         if run == Run::PlanOnly && self.convert.save_plan.is_none() {
             return Err(ConfigError::PlanOnlyWithoutSavePlan.into());

@@ -5950,8 +5950,12 @@ fn a_product_as_input_publishes_the_first_names() {
                 },
                 ..Default::default()
             };
-            let counts = tiles(counted.clone(), by_count).unwrap();
-            assert!(counts.contains(&"extent:e1".to_string()), "{counts:?}");
+            let mut selected = counted.clone();
+            selected.properties.include = Some(vec![name.into(), kind.into()]);
+            for counted in [&counted, &selected] {
+                let counts = tiles(counted.clone(), by_count.clone()).unwrap();
+                assert!(counts.contains(&"extent:e1".to_string()), "{counts:?}");
+            }
         }
         // The layer's own column is not published, and the id is no property.
         let layers = tiles_by(
