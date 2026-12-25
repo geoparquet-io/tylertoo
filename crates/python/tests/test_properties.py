@@ -230,9 +230,11 @@ def _untimed(report: str) -> Any:
 
 
 @settings(max_examples=12, deadline=None)
-@given(options=_BUILD)
-def test_the_binding_builds_what_the_cli_does(options: dict[str, Any]) -> None:
-    """The same options give the same archive and the same report, or both fail."""
+@given(options=_BUILD, workers=st.integers(1, 8))
+def test_the_binding_builds_what_the_cli_does(
+    options: dict[str, Any], workers: int
+) -> None:
+    """Same archive and report, whatever the workers, or both fail."""
     flags = []
     for keyword, value in options.items():
         flag = "--" + _FLAGS.get(keyword, keyword).replace("_", "-")
@@ -242,7 +244,7 @@ def test_the_binding_builds_what_the_cli_does(options: dict[str, Any]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         ours, theirs, report = (Path(tmp) / n for n in ("a", "b", "report"))
         args = ["tiles", str(FIXTURE), str(theirs), "--max-zoom=14", *flags]
-        cli = test_cli.tylertoo(*args, f"--report={report}")
+        cli = test_cli.tylertoo(*args, f"--report={report}", f"--workers={workers}")
         try:
             built = tylertoo.convert(str(FIXTURE), str(ours), max_zoom=14, **options)
         except (RuntimeError, ValueError) as e:

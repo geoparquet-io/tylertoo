@@ -121,7 +121,6 @@ impl Asked {
 struct Run {
     profile: MemoryProfile,
     limit_mb: Option<usize>,
-    workers: Option<usize>,
     batch: usize,
     in_flight: usize,
 }
@@ -133,16 +132,12 @@ fn run() -> impl Strategy<Value = Run> {
         Just(MemoryProfile::Speed),
     ];
     let limit = proptest::option::of(200usize..4000);
-    let workers = proptest::option::of(1usize..5);
-    (profile, limit, workers, 1usize..70, 0usize..3).prop_map(
-        |(profile, limit_mb, workers, batch, in_flight)| Run {
-            profile,
-            limit_mb,
-            workers,
-            batch,
-            in_flight,
-        },
-    )
+    (profile, limit, 1usize..70, 0usize..3).prop_map(|(profile, limit_mb, batch, in_flight)| Run {
+        profile,
+        limit_mb,
+        batch,
+        in_flight,
+    })
 }
 
 impl Run {
@@ -150,7 +145,6 @@ impl Run {
         ConvertOptions {
             profile: self.profile,
             memory_limit: self.limit_mb.map(|mb| mb << 20),
-            workers: self.workers,
             read_batch_size: self.batch,
             in_flight_batches: self.in_flight,
             ..options
