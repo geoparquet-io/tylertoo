@@ -527,6 +527,53 @@ fn every_level_draws_what_it_did_before() {
     }
 }
 
+/// Two source columns that differ only in case are both renamed, and an option
+/// means the one it spells, on the source and on its overview.
+#[test]
+fn an_option_means_the_column_it_spells() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+    let geoms = fixture();
+    let column = |name: &str, of: fn(usize) -> f64| {
+        let values = Float64Array::from_iter_values((0..geoms.len()).map(of));
+        (
+            Field::new(name, DataType::Float64, true),
+            Arc::new(values) as ArrayRef,
+        )
+    };
+    let columns = vec![
+        column("LEVEL", |_| 0.0),
+        column("level", |i| if i < 5 { 9.0 } else { 1.0 }),
+    ];
+    super::testutil::write_input_columns(&input, &geoms, true, columns);
+    convert_to_overviews_shape(&input, &out, &zooms(0, 6), once(Layout::Product)).unwrap();
+    for source in [&input, &out] {
+        let kept = |filter: &str| {
+            let options = ConvertOptions {
+                filter: Some(filter.into()),
+                ..zooms(0, 6)
+            };
+            let to = dir.path().join("kept");
+            let report = convert_to_overviews_shape(source, &to, &options, once(Layout::Product));
+            report.map(|r| r.input_features).unwrap_or_default()
+        };
+        assert_eq!(kept("level > 5"), 5, "{source:?}");
+        assert_eq!(kept("LEVEL > 5"), 0, "{source:?}");
+    }
+    let source = crate::input_set::ConvertSource::resolve_path(&input).unwrap();
+    let mut options = ConvertOptions {
+        sort_key: Some("level".into()),
+        ..zooms(0, 6)
+    };
+    let (schema, _) = super::convert::resolve_reserved_column_collisions(
+        source.resolved_schema().unwrap(),
+        &mut options,
+    );
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let level = names.iter().rfind(|n| n.starts_with("level")).unwrap();
+    assert_eq!(options.sort_key.as_deref(), Some(*level), "{names:?}");
+}
+
 /// A source column whose name the format takes is kept under another one, and
 /// one that only looks like it keeps its own.
 #[test]

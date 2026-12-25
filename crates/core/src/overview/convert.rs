@@ -7293,12 +7293,8 @@ pub(super) fn resolve_reserved_column_collisions(
     // A by-name option that pointed at a renamed column must follow the rename,
     // or a supported invocation (`--sort-key level`) would fail with
     // `*ColumnMissing` (or, for coalesce grouping, panic) downstream.
-    let remap = |col: &str| -> Option<String> {
-        renames
-            .iter()
-            .find(|(old, _)| col.eq_ignore_ascii_case(old))
-            .map(|(_, new)| new.clone())
-    };
+    let remap =
+        |col: &str| -> Option<String> { rename_of(&renames, col).map(|(_, new)| new.clone()) };
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
@@ -7312,6 +7308,18 @@ pub(super) fn resolve_reserved_column_collisions(
     }
     let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The entry of `renames` that an option's `name` means: its own, else one
+/// that differs only in case.
+pub(super) fn rename_of<'a>(
+    renames: &'a [(String, String)],
+    name: &str,
+) -> Option<&'a (String, String)> {
+    let any_case = || (renames.iter()).find(|(old, _)| name.eq_ignore_ascii_case(old));
+    (renames.iter())
+        .find(|(old, _)| name == old)
+        .or_else(any_case)
 }
 
 /// The `geo` key `json` with its columns under their new names, so that what
