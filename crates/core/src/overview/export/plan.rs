@@ -437,23 +437,29 @@ pub(super) fn memory_safe_wave_members(
 
 /// Packed member bytes a level group holds in flight per wave slot under
 /// `auto` and `speed`, so they follow the cores as the wave width does
-/// ([`level_group_member_cap`]). On 16 cores NZ parcels (307 B a member)
-/// took 50.7 s with one full wave, 47.8 s with 18 MiB a slot, 44.8 s with 21
-/// and 39.7 s with 24 or more. Moldova parcels without simplification are
-/// 800 B a member, and what they hold past one wave adds to the
-/// peak of their giant tiles, so they keep the full wave.
-pub(super) const GROUP_SLOT_BYTES: u64 = 24 << 20;
+/// ([`level_group_member_cap`]). Medians of 3 to 5 runs on 16 cores, for NZ
+/// parcels (307 B a member) and for Moldova parcels without simplification
+/// (800 B, main's peak 2.6 GB):
+///
+/// | MiB a slot | NZ | Moldova |
+/// |---|---|---|
+/// | one full wave | 50.7 s, 2.8 GB | 15.1 s, 2.7 GB |
+/// | 24 | 42.5 s, 2.9 GB | 17.4 s, 2.6 GB |
+/// | 32 | 39.3 s, 3.3 GB | 15.0 s, 2.7 GB |
+/// | 40 | 39.8 s, 3.5 GB | 12.9 s, 2.6 GB |
+/// | 48 | 39.2 s, 3.4 GB | 12.7 s, 3.4 GB |
+pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
 
 /// The packed bytes a member of the level groups holds: what the coarse
-/// levels' shared read measured, or else the footers' estimate, which was 2
-/// to 2.4 times that on parcels.
+/// levels' shared read measured, or else half the footers' estimate, which
+/// was 2 to 2.4 times what that read measured on parcels.
 pub(super) fn held_member_bytes(
     store: Option<&MemberStore>,
     member: Option<MemberPrice>,
 ) -> Option<u64> {
     store
         .and_then(MemberStore::mean_member_bytes)
-        .or(member.map(|m| m.held))
+        .or(member.map(|m| m.held / 2))
 }
 
 /// The most members one concurrent level group (#647) may hold at once.

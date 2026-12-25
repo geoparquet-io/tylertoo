@@ -2034,7 +2034,11 @@ fn level_group_member_cap_respects_the_wave_ram_budget() {
             16 * GROUP_SLOT_BYTES / 300,
             "{profile:?}"
         );
-        assert_eq!(cap(Some(800), usize::MAX, profile), wave, "{profile:?}");
+        assert_eq!(cap(Some(2_000), usize::MAX, profile), wave, "{profile:?}");
+        // An unmeasured member keeps room past one wave too: NZ parcels'
+        // estimate.
+        let estimate = held_member_bytes(None, Some(MemberPrice::flat(1_022)));
+        assert!(cap(estimate, usize::MAX, profile) > 2 * wave, "{profile:?}");
     }
     assert_eq!(cap(Some(300), usize::MAX, MemoryProfile::Bounded), wave);
     // Tight RAM narrows it: 1 GiB x 0.5 / 2000 B resident = 268_435.
@@ -9605,7 +9609,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         Some(per_member as u64)
     );
     let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None).unwrap();
-    assert_eq!(held_member_bytes(Some(&empty), priced), Some(9_999));
+    assert_eq!(held_member_bytes(Some(&empty), priced), Some(4_999));
     assert_eq!(held_member_bytes(None, None), None);
     store.finish_fill().unwrap();
     let mut seen = 0;
