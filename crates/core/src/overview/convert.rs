@@ -3840,18 +3840,26 @@ pub(super) fn with_file_names(
     options: &ConvertOptions,
 ) -> Result<ConvertOptions, ConvertError> {
     let schema = source.file_schema()?;
-    let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
     let mut options = options.clone();
-    rename_columns(&mut options, &named);
+    rename_columns(
+        &mut options,
+        &|name| crate::resolved_schema::file_name(&schema, name),
+        &|name| crate::resolved_schema::exact_file_name(&schema, name),
+    );
     Ok(options)
 }
 
-/// [`rename_option_columns`], and the property selection's.
-pub(super) fn rename_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+/// [`rename_option_columns`], and the property selection's, which on a source
+/// have to be exact.
+pub(super) fn rename_columns(
+    options: &mut ConvertOptions,
+    new: &dyn Fn(&str) -> Option<String>,
+    new_property: &dyn Fn(&str) -> Option<String>,
+) {
     rename_option_columns(options, new);
     let selection = &mut options.properties;
     for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
-        if let Some(new) = new(name) {
+        if let Some(new) = new_property(name) {
             *name = new;
         }
     }
@@ -6486,6 +6494,100 @@ pub(super) fn other_geometries(
         .collect()
 }
 
+/// Leave in `declared`, the first part's [`other_geometries`] under their names
+/// in the file of `schema`, only what every part of `source` says: one
+/// declaration stands for the rows of all. A part that does not call the column
+/// a geometry says nothing of it. `renames` has the (input, file) names that
+/// differ.
+///
+/// # Errors
+/// Edges that differ: a file cannot say that they are unknown.
+pub(super) fn settle_other_geometries(
+    source: &ConvertSource,
+    (schema, renames): (&Schema, &[(String, String)]),
+    declared: &mut Vec<(String, serde_json::Value)>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(), ConvertError> {
+    let parts = source.resolved_schemas()?;
+    let said = parts.iter().map(|part| {
+        let primary = part.geometry_name();
+        let primary = primary.and_then(|n| part.schema().index_of(n).ok());
+        other_geometries(part.schema(), primary.unwrap_or(usize::MAX))
+    });
+    let said: Vec<Vec<_>> = said.collect();
+    // The first part may be the one that says nothing.
+    for (input, entry) in said.iter().skip(1).flatten() {
+        let name = renames.iter().find(|(from, _)| from == input);
+        let name = name.map_or(input, |(_, to)| to);
+        if declared.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        match schema.field_with_name(name) {
+            Ok(field) if is_bytes(field) => declared.push((name.clone(), entry.clone())),
+            Ok(_) => diagnostics.warn(format!(
+                "[convert] only some input files declare column {input:?} a geometry, and the \
+                 first does not: the overview file keeps it as plain data"
+            )),
+            Err(_) => {}
+        }
+    }
+    for (name, entry) in declared {
+        let input = renames.iter().find(|(_, to)| to == name);
+        let input = input.map_or(&*name, |(from, _)| from);
+        let of = |part: &[(String, serde_json::Value)]| {
+            let entry = part.iter().find(|(n, _)| n == input);
+            entry.map(|(_, e)| e.clone())
+        };
+        let entries: Vec<_> = said.iter().map(|part| of(part)).collect();
+        let spherical = |e: &Option<serde_json::Value>| {
+            e.as_ref()
+                .is_some_and(|e| e["edges"].as_str() == Some("spherical"))
+        };
+        let differs = |e| spherical(e) != spherical(&entries[0]);
+        if let Some(i) = entries.iter().position(differs) {
+            return Err(crate::input::InputError::IncompatiblePartition {
+                first: source.parts()[0].display_name(),
+                offender: source.parts()[i].display_name(),
+                detail: format!(
+                    "geometry column {input:?} has different `edges` in its geo metadata \
+                     (an overview file declares one kind of edges for all rows)"
+                ),
+            }
+            .into());
+        }
+        let mut unknown = false;
+        for other in &entries {
+            let get = |key| other.as_ref().and_then(|o| o.get(key));
+            unknown |= other.is_none()
+                || !same_crs(entry.get("crs"), get("crs"))
+                || entry.get("epoch") != get("epoch");
+            if entry.get("orientation") != get("orientation") {
+                entry.as_object_mut().map(|e| e.remove("orientation"));
+            }
+        }
+        if unknown {
+            diagnostics.warn(format!(
+                "[convert] the input files do not declare one CRS and epoch for geometry column \
+                 {input:?}: the overview file declares its CRS as unknown (`\"crs\": null`). Its \
+                 values are copied as they are"
+            ));
+            entry["crs"] = serde_json::Value::Null;
+            entry.as_object_mut().map(|e| e.remove("epoch"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two `crs` values of a `geo` key declare the same one. None is
+/// OGC:CRS84, and `null` an unknown one.
+fn same_crs(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    use crate::quality::{classify_crs_projjson, CrsKind};
+
+    let kind = |v: Option<&serde_json::Value>| v.map_or(CrsKind::Wgs84, classify_crs_projjson);
+    let id = |v: Option<&serde_json::Value>| v.and_then(|v| v.get("id")).cloned();
+    a == b || kind(a) == kind(b) && kind(a) != CrsKind::Unknown || id(a).is_some() && id(a) == id(b)
+}
+
 /// The field `index`, marked as a geometry in the CRS `projjson`, with the
 /// edges it or the `geo` key declares.
 fn geometry_field(
@@ -7212,12 +7314,8 @@ pub(super) fn resolve_reserved_column_collisions(
     // A by-name option that pointed at a renamed column must follow the rename,
     // or a supported invocation (`--sort-key level`) would fail with
     // `*ColumnMissing` (or, for coalesce grouping, panic) downstream.
-    let remap = |col: &str| -> Option<String> {
-        renames
-            .iter()
-            .find(|(old, _)| col.eq_ignore_ascii_case(old))
-            .map(|(_, new)| new.clone())
-    };
+    let remap =
+        |col: &str| -> Option<String> { rename_of(&renames, col).map(|(_, new)| new.clone()) };
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
@@ -7231,6 +7329,21 @@ pub(super) fn resolve_reserved_column_collisions(
     }
     let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The entry of `renames` that an option's `name` means: its own, else the one
+/// that differs only in case.
+pub(super) fn rename_of<'a>(
+    renames: &'a [(String, String)],
+    name: &str,
+) -> Option<&'a (String, String)> {
+    let any_case = || {
+        let mut found = (renames.iter()).filter(|(old, _)| name.eq_ignore_ascii_case(old));
+        found.next().filter(|_| found.next().is_none())
+    };
+    (renames.iter())
+        .find(|(old, _)| name == old)
+        .or_else(any_case)
 }
 
 /// The `geo` key `json` with its columns under their new names, so that what

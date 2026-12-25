@@ -773,6 +773,19 @@ pub(crate) fn write_cell_tables(
     Ok(())
 }
 
+/// The options of a `--cluster` with the columns of `rollup`, under the names
+/// the file has for them.
+fn rollup_options(schema: &Schema, rollup: CellRollup<'_>) -> ConvertOptions {
+    let named = |name: &str| crate::resolved_schema::exact_file_name(schema, name);
+    let mut options = ConvertOptions {
+        accumulate: rollup.accumulate.to_vec(),
+        cluster_categories: rollup.categories.map(str::to_string),
+        ..ConvertOptions::default()
+    };
+    super::convert::rename_columns(&mut options, &named, &named);
+    options
+}
+
 /// Read `source` once into the cell map at `max_zoom`'s resolution, the
 /// rows `gates` keep only. Returns the map, its category counts keyed by
 /// category slot, the slot labels, the budget it was charged to, and its
@@ -803,12 +816,7 @@ fn aggregate(
         .geometry_index()
         .ok_or(ConvertError::NoGeometryColumn { input })?;
     // The rollup columns are checked exactly as `--cluster` checks them.
-    let check = ConvertOptions {
-        accumulate: rollup.accumulate.to_vec(),
-        cluster_categories: rollup.categories.map(str::to_string),
-        ..ConvertOptions::default()
-    };
-    let check = super::convert::with_file_names(source, &check)?;
+    let check = rollup_options(&*source.file_schema()?, rollup);
     // A cell table drops the input's other columns: they cannot collide.
     let acc_idx = super::convert::validate_rollup_columns(descriptor.schema(), &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);

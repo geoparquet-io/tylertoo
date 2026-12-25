@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray, StructArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::{
     Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon, Validation,
@@ -527,6 +529,56 @@ fn every_level_draws_what_it_did_before() {
     }
 }
 
+/// Two source columns that differ only in case are both renamed, and an option
+/// means the one it spells, on the source and on its overview.
+#[test]
+fn an_option_means_the_column_it_spells() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+    let geoms = fixture();
+    let column = |name: &str, of: fn(usize) -> f64| {
+        let values = Float64Array::from_iter_values((0..geoms.len()).map(of));
+        (
+            Field::new(name, DataType::Float64, true),
+            Arc::new(values) as ArrayRef,
+        )
+    };
+    let columns = vec![
+        column("LEVEL", |_| 0.0),
+        column("level", |i| if i < 5 { 9.0 } else { 1.0 }),
+    ];
+    super::testutil::write_input_columns(&input, &geoms, true, columns);
+    let again = dir.path().join("again");
+    for (from, to) in [(&input, &out), (&out, &again)] {
+        convert_to_overviews_shape(from, to, &zooms(0, 6), once(Layout::Product)).unwrap();
+    }
+    for source in [&input, &out, &again] {
+        let kept = |filter: &str| {
+            let options = ConvertOptions {
+                filter: Some(filter.into()),
+                ..zooms(0, 6)
+            };
+            let to = dir.path().join("kept");
+            let report = convert_to_overviews_shape(source, &to, &options, once(Layout::Product));
+            report.map(|r| r.input_features).unwrap_or_default()
+        };
+        assert_eq!(kept("level > 5"), 5, "{source:?}");
+        assert_eq!(kept("LEVEL > 5"), 0, "{source:?}");
+    }
+    let source = crate::input_set::ConvertSource::resolve_path(&input).unwrap();
+    let mut options = ConvertOptions {
+        sort_key: Some("level".into()),
+        ..zooms(0, 6)
+    };
+    let (schema, _) = super::convert::resolve_reserved_column_collisions(
+        source.resolved_schema().unwrap(),
+        &mut options,
+    );
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let level = names.iter().rfind(|n| n.starts_with("level")).unwrap();
+    assert_eq!(options.sort_key.as_deref(), Some(*level), "{names:?}");
+}
+
 /// A source column whose name the format takes is kept under another one, and
 /// one that only looks like it keeps its own.
 #[test]
@@ -997,6 +1049,146 @@ fn the_product_declares_the_other_geometries() {
         source.sort();
         assert_eq!(stored, source, "its bytes pass through");
     }
+}
+
+/// A second geometry has one declaration for the rows of every part. A CRS
+/// that is not the same in each is unknown, never the first part's; edges have
+/// no such value.
+#[test]
+fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
+    let geoms: Vec<_> = (0..10)
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
+        .collect();
+    let centres: ArrayRef = Arc::new((0..10).map(|_| Some([1u8])).collect::<BinaryArray>());
+    let id = |code: u32| serde_json::json!({"id": {"authority": "EPSG", "code": code}});
+    let named = |code: u32| {
+        let mut crs = id(code);
+        crs["name"] = "another spelling".into();
+        crs
+    };
+    // The declared `crs` of the output, or the error, and whether it warns.
+    let run_all = |declared: Vec<serde_json::Value>| {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        for (i, declared) in declared.into_iter().enumerate() {
+            let name = format!("{i}.parquet");
+            let field = Field::new("centre", DataType::Binary, true);
+            let others = match declared {
+                serde_json::Value::Null => serde_json::json!({}),
+                declared => serde_json::json!({"centre": declared}),
+            };
+            write_declared(
+                &parts.join(name),
+                &geoms,
+                vec![(field, centres.clone())],
+                others,
+            );
+        }
+        let out = dir.path().join("out");
+        let report =
+            convert_to_overviews_shape(parts, out.clone(), &zooms(2, 5), once(Layout::Product))
+                .map_err(|e| e.to_string())?;
+        let file = tylertoo_io::open_parquet(std::fs::File::open(out).unwrap()).unwrap();
+        let keys = file.metadata().file_metadata().key_value_metadata();
+        let geo = keys.unwrap().iter().find(|kv| kv.key == "geo").unwrap();
+        let geo: serde_json::Value = serde_json::from_str(geo.value.as_deref().unwrap()).unwrap();
+        let warns = (report.diagnostics.iter()).any(|d| d.to_string().contains("\"centre\""));
+        assert_eq!(geo["columns"]["centre"].get("epoch"), None);
+        assert_eq!(geo["columns"]["centre"].get("orientation"), None);
+        Ok::<_, String>((geo["columns"]["centre"].get("crs").cloned(), warns))
+    };
+    let run = |a, b| run_all(vec![a, b]);
+    let with = |key: &str, value: serde_json::Value| {
+        let mut entry = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+        entry[key] = value;
+        entry
+    };
+    let plain = serde_json::json!({"encoding": "WKB", "geometry_types": []});
+    let unknown = with("crs", serde_json::Value::Null);
+    for (a, b, declared) in [
+        (with("crs", id(2154)), with("crs", id(3857)), None),
+        // No CRS is lon/lat, `null` an unknown one.
+        (plain.clone(), unknown.clone(), None),
+        (with("crs", id(2154)), plain.clone(), None),
+        (with("epoch", 2020.5.into()), plain.clone(), None),
+        // One part does not say that it is a geometry, and may be the first.
+        (
+            serde_json::Value::Null,
+            with("orientation", "counterclockwise".into()),
+            None,
+        ),
+        (
+            with("orientation", "counterclockwise".into()),
+            serde_json::Value::Null,
+            None,
+        ),
+        (with("crs", id(2154)), serde_json::Value::Null, None),
+        (
+            with("crs", id(2154)),
+            with("crs", named(2154)),
+            Some(Some(id(2154))),
+        ),
+        (plain.clone(), with("crs", id(4326)), Some(None)),
+        (
+            unknown.clone(),
+            unknown,
+            Some(Some(serde_json::Value::Null)),
+        ),
+    ] {
+        let (crs, warns) = run(a.clone(), b.clone()).unwrap();
+        let want = declared.clone().unwrap_or(Some(serde_json::Value::Null));
+        assert_eq!((crs, warns), (want, declared.is_none()), "{a} {b}");
+    }
+    let round = with("edges", "spherical".into());
+    let silent = serde_json::Value::Null;
+    for (a, b) in [(&round, &plain), (&round, &silent), (&silent, &round)] {
+        let err = run(a.clone(), b.clone()).unwrap_err();
+        assert!(err.contains("\"centre\"") && err.contains("edges"), "{err}");
+    }
+    // The file that differs is the one named.
+    let err = run_all(vec![silent.clone(), silent, round]).unwrap_err();
+    assert!(
+        err.contains("2.parquet") && !err.contains("1.parquet"),
+        "{err}"
+    );
+}
+
+/// A native geometry that only a later part declares stays the data it is in
+/// the first one, with a warning.
+#[test]
+fn a_native_geometry_the_first_part_does_not_declare_stays_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = dir.path().join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    let geoms: Vec<_> = (0..10)
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
+        .collect();
+    let axis = |name: &str| {
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0; 10]));
+        (Arc::new(Field::new(name, DataType::Float64, false)), values)
+    };
+    let centres: ArrayRef = Arc::new(StructArray::from(vec![axis("x"), axis("y")]));
+    let field = Field::new("centre", centres.data_type().clone(), true);
+    let declared = serde_json::json!({"centre": {"encoding": "point", "geometry_types": []}});
+    for (name, others) in [
+        ("a.parquet", serde_json::json!({})),
+        ("b.parquet", declared),
+    ] {
+        let column = (field.clone(), centres.clone());
+        write_declared(&parts.join(name), &geoms, vec![column], others);
+    }
+    let out = dir.path().join("out");
+    let report =
+        convert_to_overviews_shape(parts, &out, &zooms(2, 5), once(Layout::Product)).unwrap();
+    let warned = report.diagnostics.iter().map(ToString::to_string);
+    let warned = warned.filter(|d| d.contains("\"centre\"") && d.contains("plain data"));
+    assert_eq!(warned.count(), 1);
+    let file = tylertoo_io::open_parquet(std::fs::File::open(out).unwrap()).unwrap();
+    let resolved = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+    assert_eq!(resolved.geometry_columns(), ["geometry"]);
+    let kept = file.schema().field_with_name("centre").unwrap();
+    assert_eq!(kept.data_type(), field.data_type());
 }
 
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the

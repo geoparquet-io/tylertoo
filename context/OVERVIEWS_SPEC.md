@@ -139,7 +139,10 @@ A source MAY have other geometry columns besides the primary one. The file
 copies them as they are. They have no packed geometry and no covering.
 tylertoo copies WKB columns without reading the values, so their entry in
 the `geo` metadata has an empty `geometry_types` list, which in GeoParquet
-means that the types are not known, and no `bbox`.
+means that the types are not known, and no `bbox`. When the input files
+declare different CRSs or epochs for such a column, tylertoo writes
+`"crs": null`, which in GeoParquet means that the CRS is not known. It refuses
+files that declare different `edges`.
 
 ---
 
@@ -228,14 +231,14 @@ level, so §2.3 does not hold for it, and features that only finer levels
 draw are not in it. A validator that recognizes the member MUST report the
 file as not conforming, and a consumer that recognizes it MUST NOT treat the
 file as the whole dataset (§5.3). Producers SHOULD treat partial files as
-intermediates, not as published artifacts.
+intermediates, not as published artifacts. tylertoo refuses one as input data.
 
 The `source_subset` member marks the file of one data shard. The file holds
 the features near the shard's tiles, and only the levels at or finer than the
 zoom where the build is divided. Neighboring shards overlap: a row can be in
 several files, and the points of its cluster can be in another one. The
 accounting and sum rules of §12.1 therefore apply neither to one shard file
-nor to a sum over the shard files.
+nor to a sum over the shard files. tylertoo refuses one as input data.
 
 ```
 Provenance := {
