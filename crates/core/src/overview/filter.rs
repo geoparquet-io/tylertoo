@@ -910,7 +910,7 @@ pub(crate) fn resolve_column(schema: &Schema, name: &str) -> Option<usize> {
 pub(crate) fn data_column_names(schema: &Schema) -> String {
     (schema.fields().iter())
         .filter(|f| !super::levels::is_own_column(f))
-        .map(|f| f.name().as_str())
+        .map(|f| crate::resolved_schema::data_name(schema, f.name()))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -921,9 +921,10 @@ fn bind_expr(
     renames: &[(String, String)],
     columns: &mut Vec<usize>,
 ) -> Result<BoundExpr, FilterError> {
+    use crate::resolved_schema::{data_name, file_name};
     let bind_col = |name: &str, columns: &mut Vec<usize>| -> Result<BoundCol, FilterError> {
         // The name the file has for it, if an earlier convert moved it (#840).
-        let moved = crate::resolved_schema::file_name(schema, name);
+        let moved = file_name(schema, name);
         let name = moved.as_deref().unwrap_or(name);
         // A filter naming a reserved-renamed input column (#288) follows the
         // rename for schema resolution; pushdown keeps the file-side name.
@@ -941,7 +942,7 @@ fn bind_expr(
         let dt = schema.field(idx).data_type();
         let Some(kind) = column_kind(dt) else {
             return Err(FilterError::UnsupportedColumnType {
-                name: name.to_string(),
+                name: data_name(schema, name),
                 data_type: format!("{dt}"),
             });
         };
@@ -965,14 +966,14 @@ fn bind_expr(
                 match arrow_cast::parse::string_to_timestamp_nanos(s) {
                     Ok(ns) => Ok(Literal::Timestamp(ns)),
                     Err(e) => Err(FilterError::TimestampLiteral {
-                        name: col.parquet_name.clone(),
+                        name: data_name(schema, &col.parquet_name),
                         literal: s.clone(),
                         msg: e.to_string(),
                     }),
                 }
             }
             _ => Err(FilterError::TypeMismatch {
-                name: col.parquet_name.clone(),
+                name: data_name(schema, &col.parquet_name),
                 kind: col.kind.name(),
                 literal: lit.describe(),
             }),
@@ -985,7 +986,7 @@ fn bind_expr(
             let value = coerce_literal(&col, value)?;
             if col.kind == ColKind::Bool && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 return Err(FilterError::BooleanOrdering {
-                    name: col.parquet_name,
+                    name: data_name(schema, &col.parquet_name),
                 });
             }
             Ok(BoundExpr::Compare {
@@ -1027,7 +1028,7 @@ fn bind_expr(
             let lit = Literal::String(pattern.clone());
             if col.kind != ColKind::Str {
                 return Err(FilterError::TypeMismatch {
-                    name: col.parquet_name,
+                    name: data_name(schema, &col.parquet_name),
                     kind: col.kind.name(),
                     literal: lit.describe(),
                 });

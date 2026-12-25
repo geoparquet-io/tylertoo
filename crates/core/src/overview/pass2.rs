@@ -73,6 +73,9 @@ pub(super) struct RowPass<'a> {
     pub(super) clustering: Option<ClusterColumns<'a>>,
     /// Whether lines were coalesced, and `coalesced_count` is written.
     pub(super) coalesced: bool,
+    /// Whether a zoom ceiling cut levels: a row the kept ones do not draw is
+    /// not written.
+    pub(super) partial: bool,
 }
 
 /// Where a geometry lies in [`Drawn::packed`], and its vertices.
@@ -273,7 +276,7 @@ impl RowPass<'_> {
         Pass2Timers::add(&timers.decode, t_decode);
 
         let t_simplify = Instant::now();
-        let drawn: Vec<Drawn> = kept
+        let mut drawn: Vec<Drawn> = kept
             .par_iter()
             .zip(&place)
             .map(|(&i, at)| self.draw(row_offset + i, at.map(|at| &geoms[at])))
@@ -284,6 +287,14 @@ impl RowPass<'_> {
             .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
         timers.record_cascade_steps(shared, steps);
         Pass2Timers::add(&timers.simplify, t_simplify);
+        if self.partial {
+            (kept, drawn) = (kept.into_iter().zip(drawn))
+                .filter(|(_, d)| d.extent.is_some())
+                .unzip();
+            if kept.is_empty() {
+                return Ok(None);
+            }
+        }
 
         let t_build = Instant::now();
         // The input's columns, then the row numbers the read added.

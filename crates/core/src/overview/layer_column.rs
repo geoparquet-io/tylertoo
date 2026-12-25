@@ -537,7 +537,7 @@ fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, 
     let field = schema.field(idx);
     if !routable(field.data_type()) {
         return Err(LayerColumnError::UnsupportedType {
-            name: field.name().clone(),
+            name: crate::resolved_schema::data_name(schema, field.name()),
             data_type: field.data_type().to_string(),
         });
     }

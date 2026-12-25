@@ -3313,6 +3313,7 @@ pub(crate) fn run_stages(
             category: cluster_category_column(&schema, options),
         }),
         coalesced: options.coalesce_lines,
+        partial: truncated_at.is_some(),
         schema,
     };
 

@@ -761,6 +761,13 @@ pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
     })
 }
 
+/// The name the column `file` of the overview `schema` has in its data, for a
+/// message.
+pub(crate) fn data_name(schema: &Schema, file: &str) -> String {
+    let source = schema_renames(schema).remove(file);
+    source.unwrap_or_else(|| file.to_owned())
+}
+
 /// The columns `name` may mean, by the names they have in the data of
 /// `schema`, if none has that name and more than one differs from it only in
 /// case.
