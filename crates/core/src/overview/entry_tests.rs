@@ -7,8 +7,7 @@ use geo::{LineString, Point, Polygon};
 use proptest::prelude::*;
 
 /// Points in clumps, three chains of short segments, dust polygons and large
-/// ones, interleaved, one row group each. Row 5 is empty and rows 40.. are
-/// what the `filter` case drops.
+/// ones, interleaved, one row group each. Row 5 is empty.
 fn fixture() -> Vec<Geometry<f64>> {
     let square = |x: f64, y: f64, half: f64| {
         Geometry::Polygon(Polygon::new(
