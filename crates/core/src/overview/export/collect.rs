@@ -224,11 +224,14 @@ pub(super) fn fill_coarse_levels(
         let clipped: Vec<Option<ClippedGroup>> = crate::tile_trace::wait("fill_clip", |site| {
             let clip = |ctx: &LevelCtx<'_>| {
                 let wave = &plans[ctx.level_idx].partitions;
+                if wave.is_empty() {
+                    return Ok(None);
+                }
                 let mut drawn: Vec<RecordBatch> = (batches.par_iter())
                     .map(|b| reader.drawn_at(b, ctx.level_idx))
                     .collect::<Result<_, _>>()?;
                 drawn.retain(|b| b.num_rows() > 0);
-                if wave.is_empty() || drawn.is_empty() {
+                if drawn.is_empty() {
                     return Ok(None);
                 }
                 clip_group(ctx, wave, drawn, site, diagnostics).map(Some)
