@@ -2459,15 +2459,25 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
+    // `concurrent_levels: false` (cap 0) is the serial test oracle.
+    let group_cap = |held: Option<u64>| {
+        if !knobs.concurrent_levels {
+            return 0;
+        }
+        level_group_member_cap(
+            ceiling_wave,
+            partition_target,
+            held.filter(|_| auto_wave),
+            affordable,
+            options.profile,
+        )
+    };
     // The coarse levels of a file in input order share one read. Not with a
     // tile range, whose reads skip most row groups, nor with variable depth,
     // which plans its finer levels as it goes.
     let mut coarse_grant = None;
-    if let Some(member) = member.filter(|_| {
-        level_read.is_some()
-            && reader.shares_reads()
-            && options.tile_range.is_none()
-            && !options.variable_depth
+    if let Some((read, member)) = level_read.zip(member).filter(|_| {
+        reader.shares_reads() && options.tile_range.is_none() && !options.variable_depth
     }) {
         // `bounded` is granted nothing, so it takes the levels that fit the
         // store's buffer: with more, a Moldova export without simplification
@@ -2478,18 +2488,11 @@ fn export_pmtiles_validated(
         };
         let (coarse, members_mib) = coarse_levels(&plans, member, limit);
         if coarse > 0 {
-            let grant = budget.fit(
-                options.profile,
-                MemoryPhase::ExportCollect,
-                Price::model(1 << 20),
-                members_mib,
-                0,
-            );
-            let backing = StoreBacking {
-                backing: SinkBacking::Spill,
-                ram_budget: store_ram,
-                resident: usize::try_from(grant.bytes()).unwrap_or(usize::MAX),
-            };
+            // The most the levels hold as they drain the store, before their
+            // members are measured. Without it a run under a memory limit
+            // held the store and a whole drain's members, each priced alone.
+            let drain = group_cap(held_member_bytes(None, Some(member)));
+            let (backing, grant) = coarse_read_backing(read, member, members_mib, drain, budget);
             coarse_grant = Some(grant);
             store = Some(fill_coarse_levels(
                 &levels[..coarse],
@@ -2500,18 +2503,7 @@ fn export_pmtiles_validated(
             )?);
         }
     }
-    // `concurrent_levels: false` (cap 0) is the serial test oracle.
-    let group_cap = if knobs.concurrent_levels {
-        level_group_member_cap(
-            ceiling_wave,
-            partition_target,
-            held_member_bytes(store.as_ref(), member).filter(|_| auto_wave),
-            affordable,
-            options.profile,
-        )
-    } else {
-        0
-    };
+    let group_cap = group_cap(held_member_bytes(store.as_ref(), member));
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),

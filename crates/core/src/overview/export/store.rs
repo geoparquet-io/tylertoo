@@ -550,6 +550,45 @@ pub(super) fn level_read_backing(
     (backing, vec![wave, level])
 }
 
+/// The backing of the coarse levels' shared store
+/// ([`fill_coarse_levels`](super::collect::fill_coarse_levels)): it spills
+/// past the buffer and what the budget affords of `members_mib`, after the
+/// `drain` members that the levels hold while they encode, as in
+/// [`level_read_backing`]. Returns the grant for what stays resident.
+pub(super) fn coarse_read_backing(
+    read: LevelRead,
+    member: MemberPrice,
+    members_mib: usize,
+    drain: usize,
+    budget: &mut MemoryBudget,
+) -> (StoreBacking, Grant) {
+    let members = ((members_mib as u64) << 20) / member.held.max(1);
+    let drain = drain.min(usize::try_from(members).unwrap_or(usize::MAX));
+    let wave = budget.fit(
+        read.profile,
+        MemoryPhase::ExportCollect,
+        Price::new(member.mean(drain, read.encoding), PriceBasis::Footer),
+        drain,
+        drain,
+    );
+    // At least one unit: with nothing left, 1 MiB still stays resident.
+    let grant = budget.fit(
+        read.profile,
+        MemoryPhase::ExportCollect,
+        Price::model(1 << 20),
+        members_mib,
+        0,
+    );
+    // The levels' own stores charge the drain again as they fill.
+    budget.release(wave);
+    let backing = StoreBacking {
+        backing: SinkBacking::Spill,
+        ram_budget: read.ram_budget,
+        resident: usize::try_from(grant.bytes()).unwrap_or(usize::MAX),
+    };
+    (backing, grant)
+}
+
 /// Bounded-channel depth between the band reader thread and the clip/route
 /// consumer of the coarse levels' shared fill — the read/compute overlap and
 /// backpressure knob.
