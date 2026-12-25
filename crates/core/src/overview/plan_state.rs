@@ -1776,7 +1776,7 @@ impl ConvertPlan {
         } else {
             None
         };
-        // #870: pass 2 indexes the row tables by these rows (`RowLevels::entries`).
+        // #870: pass 2 indexes the row tables by these rows (`RowLevels::draw`).
         let chain_reps = chains.iter().flat_map(|c| &c.entries).map(|c| c.rep);
         let named = carriers
             .iter()

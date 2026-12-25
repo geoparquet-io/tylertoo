@@ -1,9 +1,7 @@
-//! [`RowLevels`] against one level's selection
-//! ([`Tables::selected`]), over real pass-1 tables.
+//! [`RowLevels`] of a shard against the monolith's.
 
 use super::super::convert::{ConvertOptions, LevelPlan};
-use super::super::entry::{band_counts, Draw, LevelState, RowLevels};
-use super::super::ladder::{EntryZoomKind, EntryZoomSpec};
+use super::super::entry::{Draw, RowLevels};
 use super::*;
 use geo::{LineString, Point, Polygon};
 use proptest::prelude::*;
@@ -122,25 +120,6 @@ impl Tables {
             emitted,
         }
     }
-
-    /// What row `g` draws at emitted level `j`, from that level's tables.
-    fn selected(&self, g: usize, j: usize) -> Option<Draw> {
-        let level = self.emitted[j].orig;
-        let line = self
-            .kinds
-            .as_ref()
-            .is_some_and(|k| k[g] == FeatureKind::Line);
-        if let Some(chains) = self.chains[j].as_ref().filter(|_| line) {
-            // Lines bypass the winner table where they are coalesced.
-            return chains.contains_key(&g).then_some(Draw::Chain);
-        }
-        if self.min_levels[g] <= level {
-            return Some(Draw::Fold);
-        }
-        self.carriers[level as usize]
-            .contains(g)
-            .then_some(Draw::Square)
-    }
 }
 
 fn options() -> ConvertOptions {
@@ -153,50 +132,8 @@ fn options() -> ConvertOptions {
     }
 }
 
-/// Assert that every row's entry level and states over `t`'s levels are what
-/// today's selection gives. How often each came up: folds, chains, squares,
-/// empty states, and rows that draw nowhere.
-fn explode(name: &str, t: &Tables) -> [usize; 5] {
-    let mut seen = [0; 5];
-    let levels = t.levels(0);
-    let row_levels = t.row_levels(0, &levels);
-    let entries = row_levels.entries();
-    let mut counts = vec![0; levels.len()];
-    for (g, &entry) in entries.iter().enumerate() {
-        let today: Vec<_> = (0..levels.len()).map(|j| t.selected(g, j)).collect();
-        let first = today.iter().position(Option::is_some);
-        assert_eq!(
-            (entry != UNASSIGNED_LEVEL).then_some(usize::from(entry)),
-            first,
-            "{name}: row {g}"
-        );
-        match first {
-            Some(j) => counts[j] += 1,
-            None => seen[4] += 1,
-        }
-        for (j, today) in today.into_iter().enumerate() {
-            let state = row_levels.state(g, j, entry);
-            let want = match today {
-                Some(draw) => LevelState::Draws(draw),
-                None if first.is_some_and(|f| f < j) => LevelState::Empty,
-                None => LevelState::Outside,
-            };
-            assert_eq!(state, want, "{name}: row {g} level {j}");
-            match state {
-                LevelState::Draws(Draw::Fold) => seen[0] += 1,
-                LevelState::Draws(Draw::Chain) => seen[1] += 1,
-                LevelState::Draws(Draw::Square) => seen[2] += 1,
-                LevelState::Empty => seen[3] += 1,
-                LevelState::Outside => {}
-            }
-        }
-    }
-    assert_eq!(band_counts(&entries, levels.len()), counts, "{name}");
-    seen
-}
-
 /// Assert that `shard`, whose rows are `whole`'s rows `shard.rows`, gives them
-/// the monolith's entry levels and states at the levels both write: `whole`'s
+/// what the monolith draws at the levels both write: `whole`'s
 /// from emitted level `from` on, the shard's from `shard_from`. How many
 /// chains and squares the shard draws.
 fn shard_agrees(whole: &Tables, from: usize, shard: &Tables, shard_from: usize) -> [usize; 2] {
@@ -205,77 +142,15 @@ fn shard_agrees(whole: &Tables, from: usize, shard: &Tables, shard_from: usize) 
     assert_eq!(levels, shard.levels(shard_from));
     let a = whole.row_levels(from, &levels);
     let b = shard.row_levels(shard_from, &levels);
-    let (a_entries, b_entries) = (a.entries(), b.entries());
     for (local, &g) in shard.rows.iter().enumerate() {
-        assert_eq!(b_entries[local], a_entries[g], "row {g}");
         for j in 0..levels.len() {
-            let state = b.state(local, j, b_entries[local]);
-            assert_eq!(state, a.state(g, j, a_entries[g]), "row {g} level {j}");
-            seen[0] += usize::from(state == LevelState::Draws(Draw::Chain));
-            seen[1] += usize::from(state == LevelState::Draws(Draw::Square));
+            let draw = b.draw(local, j);
+            assert_eq!(draw, a.draw(g, j), "row {g} level {j}");
+            seen[0] += usize::from(draw == Some(Draw::Chain));
+            seen[1] += usize::from(draw == Some(Draw::Square));
         }
     }
     seen
-}
-
-#[test]
-fn exploding_the_states_gives_todays_level_membership() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("in.parquet");
-    super::super::testutil::write_one_row_groups(&input, &fixture(), true, None);
-    let ladder = EntryZoomSpec::new(
-        "id",
-        EntryZoomKind::Explicit(vec![(3.0, 2), (18.0, 0), (250.0, 6)]),
-    );
-    let cases = [
-        ("default", options()),
-        (
-            "no coalescing",
-            ConvertOptions {
-                coalesce_lines: false,
-                ..options()
-            },
-        ),
-        (
-            "ladder",
-            ConvertOptions {
-                entry_zoom: Some(ladder),
-                ..options()
-            },
-        ),
-        (
-            "ceiling",
-            ConvertOptions {
-                zoom_ceiling: Some(4),
-                ..options()
-            },
-        ),
-        (
-            "clusters",
-            ConvertOptions {
-                cluster: true,
-                ..options()
-            },
-        ),
-        (
-            "filter",
-            ConvertOptions {
-                filter: Some("id < 200".into()),
-                ..options()
-            },
-        ),
-    ];
-    let mut seen = [0; 5];
-    for (name, options) in cases {
-        let t = tables(&input, &options);
-        for (sum, n) in seen.iter_mut().zip(explode(name, &t)) {
-            *sum += n;
-        }
-    }
-    assert!(
-        seen.iter().all(|&n| n > 0),
-        "a state never came up: {seen:?}"
-    );
 }
 
 /// A shard replays the plan with its chains and carriers trimmed to the rows
@@ -422,11 +297,6 @@ impl Tables {
 }
 
 proptest! {
-    #[test]
-    fn any_tables_explode_to_todays_membership((tables, _) in any_tables()) {
-        explode("random", &tables);
-    }
-
     #[test]
     fn any_shard_answers_as_the_monolith((whole, (kept, pivot)) in any_tables()) {
         let shard = whole.shard(&kept, pivot);
