@@ -31,6 +31,18 @@ fn bytes_field(tag: u32, bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
+/// A `Value` of a layer's table, as prost writes it. PERF (#870): most values
+/// are strings, which prost takes owned.
+fn value_field(value: PropertyRef<'_>, out: &mut Vec<u8>) {
+    let PropertyRef::String(s) = value else {
+        return message::encode(4, &value.to_mvt_value(), out);
+    };
+    encode_key(4, WireType::LengthDelimited, out);
+    let len = s.len() as u64;
+    encode_varint(1 + encoded_len_varint(len) as u64 + len, out);
+    bytes_field(1, s.as_bytes(), out);
+}
+
 /// A packed `repeated uint32` as prost writes it, by way of `varints`; no
 /// values are no field. PERF (#870): prost walks the values twice, first to
 /// know their length.
@@ -89,7 +101,7 @@ impl<'a> StreamingLayerBuilder<'a> {
                     properties,
                     Cow::Borrowed,
                     |key| bytes_field(3, key.as_bytes(), &mut self.keys),
-                    |value| message::encode(4, &value.to_mvt_value(), &mut self.values),
+                    |value| value_field(value, &mut self.values),
                 );
                 for (commands, kind) in parts {
                     self.feature.clear();
@@ -174,6 +186,8 @@ mod tests {
     fn serialized_layer_is_byte_identical_to_materialized_layer() {
         let props: Vec<_> = vec![
             PropertyValue::String("same".into()),
+            PropertyValue::String(String::new()),
+            PropertyValue::String("é".repeat(100)),
             PropertyValue::UInt(u64::MAX),
             PropertyValue::Int(-1),
             PropertyValue::Double(-0.0),
