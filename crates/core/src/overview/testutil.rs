@@ -21,8 +21,8 @@ use std::sync::Arc;
 use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use geo::Geometry;
-use geoarrow::array::GeometryBuilder;
-use geoarrow::datatypes::GeometryType;
+use geoarrow::array::{GeometryBuilder, WkbBuilder};
+use geoarrow::datatypes::{GeometryType, WkbType};
 use geoarrow_array::GeoArrowArray;
 use geoparquet::writer::{
     GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptionsBuilder,
@@ -70,9 +70,10 @@ pub(crate) fn write_input_as(
     let id = Int64Array::from((0..n as i64).collect::<Vec<_>>());
     let name = StringArray::from((0..n).map(|i| format!("f{i}")).collect::<Vec<_>>());
 
-    let typ = GeometryType::new(Default::default());
-    let mut b = GeometryBuilder::new(typ).with_prefer_multi(false);
-    b.extend_from_iter(geoms.iter().map(|g| g.as_ref()));
+    // As WKB: a native column takes no nested collections.
+    let mut b = WkbBuilder::<i32>::new(WkbType::new(Default::default()));
+    b.extend_from_iter(geoms.iter().map(|g| g.as_ref()))
+        .unwrap();
     let geom_arr = b.finish();
     let geom_field = geom_arr.data_type().to_field("geometry", true);
 

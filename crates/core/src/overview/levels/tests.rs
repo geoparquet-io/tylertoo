@@ -4,14 +4,18 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type, Int8Type, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayAccessor, ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array,
+    RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use proptest::prelude::*;
 
+use super::super::convert::{convert_to_overviews_shape, ConvertOptions};
 use super::super::memory::MemoryBudget;
+use super::super::pass2_tests::{cases, clustered, input, zooms};
 use super::super::read::{read_in_order, ReadFlow, ReadTuning};
+use super::super::stream::FileShape;
 use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
@@ -705,21 +709,57 @@ fn rows_out_of_order_are_an_error() {
     assert!(e.contains("does not ascend"), "{e}");
 }
 
+/// The rows of `batch` first shown at `level`.
+fn entering(batch: &RecordBatch, level: i32) -> RecordBatch {
+    let levels = batch.column_by_name("level").unwrap();
+    let levels = levels.as_primitive::<Int32Type>().values();
+    let rows: Vec<u32> = (0..levels.len() as u32)
+        .filter(|&r| levels[r as usize] == level)
+        .collect();
+    arrow_select::take::take_record_batch(batch, &arrow_array::UInt32Array::from(rows)).unwrap()
+}
+
+/// Two groups whose rows interleave, below a footer that says one ends too
+/// soon or begins too late.
+#[test]
+fn rows_outside_the_range_the_footer_states_are_an_error() {
+    let (batch, meta) = whole_file();
+    let (coarse, fine) = (entering(&batch, 2), entering(&batch, 5));
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&coarse, &fine], &meta, "");
+    let rows = fine.column_by_name("input_row").unwrap();
+    let rows = rows.as_primitive::<UInt64Type>().values();
+    let (first, last) = (rows[0], rows[rows.len() - 1]);
+    let whole = std::fs::read(path.path()).unwrap();
+    for (bound, stated) in [(last, last - 1), (first, first + 1)] {
+        let mut bytes = whole.clone();
+        let end = bytes.len() - 8;
+        let length = u32::from_le_bytes(bytes[end..][..4].try_into().unwrap());
+        let mut lies = 0;
+        for at in end - length as usize..end {
+            if bytes[at..][..8] == bound.to_le_bytes() {
+                bytes[at..][..8].copy_from_slice(&stated.to_le_bytes());
+                lies += 1;
+            }
+        }
+        assert!(lies > 0, "the footer states {bound}");
+        std::fs::write(path.path(), bytes).unwrap();
+        let reader = LevelsReader::open(path.path()).unwrap();
+        let e = read(&reader, 2, &[0, 1], &[], 1).err();
+        assert!(
+            e.as_ref()
+                .is_some_and(|e| e.to_string().contains("does not ascend")),
+            "{bound} stated as {stated}: {e:?}"
+        );
+    }
+}
+
 /// Two files put together repeat an input row in groups of different levels:
 /// an error to the reader, which has no order for them, and to the check.
 #[test]
 fn an_input_row_in_two_groups_is_an_error() {
     let (batch, meta) = whole_file();
-    let of = |level: i32| {
-        let levels = batch.column_by_name("level").unwrap();
-        let levels = levels.as_primitive::<Int32Type>().values();
-        let rows: Vec<u32> = (0..levels.len() as u32)
-            .filter(|&r| levels[r as usize] == level)
-            .collect();
-        arrow_select::take::take_record_batch(&batch, &arrow_array::UInt32Array::from(rows))
-            .unwrap()
-    };
-    let (coarse, fine) = (of(2), of(5));
+    let (coarse, fine) = (entering(&batch, 2), entering(&batch, 5));
     let mut rows = fine
         .column_by_name("input_row")
         .unwrap()
@@ -982,6 +1022,147 @@ fn check_finds_each_kind_of_damaged_row() {
     let failed = failures(path.path());
     let miscounted = "level 3 says it draws 1199 feature(s), but draws 1200";
     assert!(failed.iter().any(|(_, m)| m == miscounted), "{failed:?}");
+}
+
+/// `batch` with `value` as row `r` of child `l` of its column `name`.
+fn with_child<T, A>(
+    batch: &RecordBatch,
+    name: &str,
+    (l, r): (usize, usize),
+    value: Option<T>,
+) -> RecordBatch
+where
+    A: Array + FromIterator<Option<T>> + Clone + 'static,
+    for<'a> &'a A: IntoIterator<Item = Option<<&'a A as ArrayAccessor>::Item>> + ArrayAccessor,
+    for<'a> <&'a A as ArrayAccessor>::Item: Into<T>,
+    T: Clone,
+{
+    let column = batch.column_by_name(name).unwrap().as_struct();
+    let mut children = column.columns().to_vec();
+    let child = children[l].as_any().downcast_ref::<A>().unwrap();
+    let edited = child.into_iter().enumerate();
+    let edited: A = edited
+        .map(|(i, v)| {
+            if i == r {
+                value.clone()
+            } else {
+                v.map(Into::into)
+            }
+        })
+        .collect();
+    children[l] = Arc::new(edited);
+    let column =
+        arrow_array::StructArray::new(column.fields().clone(), children, column.nulls().cloned());
+    let field = batch.schema().field_with_name(name).unwrap().clone();
+    replace(batch, name, field, Arc::new(column))
+}
+
+proptest! {
+    // Some thirty changes a case.
+    #![proptest_config(cases(5))]
+    #[test]
+    fn a_product_with_one_value_changed_fails_its_check(
+        input in input(5..40),
+        (min_zoom, more, max_row_group_size) in (0u8..3, 0u8..5, 1usize..20),
+        cluster in any::<bool>(),
+        at in any::<[prop::sample::Index; 3]>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut asked = ConvertOptions { max_row_group_size, ..zooms(min_zoom, min_zoom + more) };
+        if cluster {
+            asked = clustered(asked);
+        }
+        let shape = FileShape { layout: Layout::Product, extent: 4096 };
+        let source = input.write(dir.path()).whole;
+        if let Err(e) = convert_to_overviews_shape(&source, &path, &asked, shape) {
+            let e = e.to_string();
+            let known = e.contains("no output rows") || e.contains("nothing left to tile");
+            prop_assert!(known, "{}", e);
+            return Ok(());
+        }
+        let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+        let meta = overviews_json(file.metadata()).unwrap().to_string();
+        let groups = file.metadata().num_row_groups();
+        let groups: Vec<_> = (0..groups)
+            .map(|g| {
+                let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+                let rows: Vec<_> = file.with_row_groups(vec![g]).build().unwrap().map(Result::unwrap).collect();
+                let bare = Arc::new(Schema::new(rows[0].schema().fields().clone()));
+                let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+                RecordBatch::try_new(bare, rows.columns().to_vec()).unwrap()
+            })
+            .collect();
+        let g = at[0].index(groups.len());
+        let group = &groups[g];
+        let r = at[1].index(group.num_rows());
+        let failed = |group: &RecordBatch, meta: &str| {
+            let mut groups: Vec<_> = groups.iter().collect();
+            groups[g] = group;
+            raw(&path, &groups, meta, "");
+            failures(&path)
+        };
+        let known = failed(group, &meta);
+        let field = |name: &str| group.schema().field_with_name(name).unwrap().clone();
+        let mut changed = Vec::new();
+
+        let mut levels = group.column_by_name("level").unwrap().as_primitive::<Int32Type>().values().to_vec();
+        let mut level_of: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        for by in [-1, 1] {
+            levels[r] += by;
+            let edited = Arc::new(Int32Array::from(levels.clone()));
+            changed.push((format!("level {by:+}"), replace(group, "level", field("level"), edited), meta.clone()));
+            levels[r] -= by;
+        }
+        let rows_of = |b: &RecordBatch| {
+            b.column_by_name("input_row").unwrap().as_primitive::<UInt64Type>().values().to_vec()
+        };
+        let every: Vec<u64> = groups.iter().flat_map(&rows_of).collect();
+        let (mut rows, other) = (rows_of(group), every[at[2].index(every.len())]);
+        if rows[r] != other {
+            rows[r] = other;
+            let edited = Arc::new(arrow_array::UInt64Array::from(rows));
+            changed.push((format!("input row {other}"), replace(group, "input_row", field("input_row"), edited), meta.clone()));
+        }
+        let extent = group.column_by_name("extent").unwrap().as_struct();
+        for side in (0..4).filter(|_| extent.is_valid(r)) {
+            let value = extent.column(side).as_primitive::<Int64Type>().value(r) + 1;
+            let edited = with_child::<i64, Int64Array>(group, "extent", (side, r), Some(value));
+            changed.push((format!("extent {side}"), edited, meta.clone()));
+        }
+        let geometry = group.column_by_name("levels").unwrap().as_struct();
+        let geometry: Vec<Option<Vec<u8>>> = geometry
+            .columns()
+            .iter()
+            .map(|c| c.is_valid(r).then(|| c.as_binary::<i32>().value(r).to_vec()))
+            .collect();
+        let drawn = geometry.iter().flatten().find(|g| !g.is_empty()).cloned();
+        for (l, was) in geometry.iter().enumerate() {
+            let short = was.clone().map(|mut was| {
+                was.pop();
+                was
+            });
+            let some = was.as_ref().is_none_or(Vec::is_empty).then(|| drawn.clone()).flatten();
+            for is in [None, Some(Vec::new()), short, some.or_else(|| was.clone())] {
+                if is != *was {
+                    let edited = with_child::<Vec<u8>, BinaryArray>(group, "levels", (l, r), is.clone());
+                    changed.push((format!("level {l}: {was:?} to {is:?}"), edited, meta.clone()));
+                }
+            }
+            level_of["levels"][l]["features"] = (level_of["levels"][l]["features"].as_u64().unwrap() + 1).into();
+            changed.push((format!("features of {l}"), group.clone(), level_of.to_string()));
+            level_of = serde_json::from_str(&meta).unwrap();
+            if cluster && was.as_ref().is_some_and(|was| !was.is_empty()) {
+                for is in [None, Some(0)] {
+                    let edited = with_child::<i64, Int64Array>(group, "levels_point_count", (l, r), is);
+                    changed.push((format!("points at {l}: {is:?}"), edited, meta.clone()));
+                }
+            }
+        }
+        for (what, group, meta) in changed {
+            prop_assert!(failed(&group, &meta) != known, "row {} of group {}: {}", r, g, what);
+        }
+    }
 }
 
 /// Input order reads a level by decoding only the rows in at it, whatever row

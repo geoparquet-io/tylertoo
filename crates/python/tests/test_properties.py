@@ -9,6 +9,7 @@ input is read; an accepted value fails later, on the missing input.
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_cli
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -181,3 +183,77 @@ def test_what_remains_never_mentions_a_removed_option(others: dict[str, Any]) ->
     ):
         tylertoo.overview(MISSING, str(Path(tmp) / "out.parquet"), **others)
     assert "removed" not in str(e.value)
+
+
+# Keyword -> values that change what the archive holds.
+_BUILD = st.fixed_dictionaries(
+    {},
+    optional={
+        "min_zoom": st.integers(0, 12),
+        "cluster": st.booleans(),
+        "coverage_fill": st.booleans(),
+        "simplify_factor": st.floats(min_value=0, max_value=4),
+        "polygon_visibility": st.floats(min_value=0, max_value=8),
+        "point_thinning": st.floats(min_value=0, max_value=4),
+        "drop_gamma": st.floats(min_value=1, max_value=3),
+        "collapse": st.booleans(),
+        "collapse_square": st.booleans(),
+        "tile_buffer": st.integers(0, 256),
+        "extent": st.integers(9, 13).map(lambda bits: 1 << bits),
+        "tile_size_limit": st.integers(0, 20_000),
+        "size_valve": st.sampled_from(["merge", "drop"]),
+        "valve_scope": st.sampled_from(["smooth", "tile", "zoom"]),
+        "sort_key": st.sampled_from(["confidence", "area_in_meters"]),
+        "filter": st.sampled_from(["confidence > 0.7", "area_in_meters <= 100"]),
+        "exclude_properties": st.lists(
+            st.sampled_from(["full_plus_code", "area_in_meters"]), max_size=2
+        ),
+        "read_batch_size": st.integers(1, 5_000),
+        "row_group_size": st.integers(1, 5_000),
+    },
+)
+_FLAGS = {
+    "tile_size_limit": "max-tile-size",
+    "exclude_properties": "exclude-property",
+}
+
+
+def _untimed(report: str) -> Any:
+    """`report` without its times and the free memory, which vary by run."""
+
+    def kept(fields: dict[str, Any]) -> dict[str, Any] | None:
+        if fields.get("kind") == "memory_budget":
+            return None
+        return {k: v for k, v in fields.items() if not k.endswith("_secs")}
+
+    return json.loads(report, object_hook=kept)
+
+
+@settings(max_examples=12, deadline=None)
+@given(options=_BUILD, workers=st.integers(1, 8))
+def test_the_binding_builds_what_the_cli_does(
+    options: dict[str, Any], workers: int
+) -> None:
+    """Same archive and report, whatever the workers, or both fail."""
+    flags = []
+    for keyword, value in options.items():
+        flag = "--" + _FLAGS.get(keyword, keyword).replace("_", "-")
+        for one in value if isinstance(value, list) else [value]:
+            if one is not False:
+                flags.append(flag if one is True else f"{flag}={one}")
+    with tempfile.TemporaryDirectory() as tmp:
+        ours, theirs, report = (Path(tmp) / n for n in ("a", "b", "report"))
+        args = ["tiles", str(FIXTURE), str(theirs), "--max-zoom=14", *flags]
+        cli = test_cli.tylertoo(*args, f"--report={report}", f"--workers={workers}")
+        try:
+            built = tylertoo.convert(str(FIXTURE), str(ours), max_zoom=14, **options)
+        except (RuntimeError, ValueError) as e:
+            built, code = None, 2 if isinstance(e, tylertoo.ConfigError) else 1
+        else:
+            code = 0
+        assert cli.returncode == code, cli.stderr
+        assert theirs.exists() == (built is not None)
+        if built is None:
+            return
+        assert ours.read_bytes() == theirs.read_bytes()
+        assert _untimed(report.read_text()) == _untimed(json.dumps(built))

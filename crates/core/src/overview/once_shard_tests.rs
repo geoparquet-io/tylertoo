@@ -7,13 +7,12 @@ use std::path::Path;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use proptest::prelude::*;
-use tylertoo_io::test_support::{ArrowWriter, WriterProperties};
 
 use super::convert::ConvertOptions;
 use super::export::{ExportOptions, ValveScope};
 use super::levels::reader::LevelsReader;
 use super::memory::MemoryBudget;
-use super::pass2_tests::{clustered, shape, write, zooms};
+use super::pass2_tests::{cases, clustered, input, shown, zooms};
 use super::read::{ReadFlow, ReadTuning};
 use super::simplify::CollapseMode;
 use super::tiles::{
@@ -26,23 +25,7 @@ use crate::merge::{merge_shards, MergeOptions};
 use crate::shard::{ShardPlan, ShardRole};
 use crate::MemoryProfile;
 
-/// `from` in row groups of `rows`, so that a shard can skip some.
-fn regroup(from: &Path, to: &Path, rows: usize) {
-    let file = tylertoo_io::open_parquet(std::fs::File::open(from).unwrap()).unwrap();
-    let metadata = file.metadata().file_metadata().key_value_metadata();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(rows))
-        .set_key_value_metadata(metadata.cloned())
-        .build();
-    let (schema, to) = (file.schema().clone(), std::fs::File::create(to).unwrap());
-    let mut writer = ArrowWriter::try_new(to, schema, Some(props)).unwrap();
-    for batch in file.build().unwrap() {
-        writer.write(&batch.unwrap()).unwrap();
-    }
-    writer.close().unwrap();
-}
-
-fn tiles(path: &Path) -> BTreeMap<u64, Vec<u8>> {
+pub(super) fn tiles(path: &Path) -> BTreeMap<u64, Vec<u8>> {
     let index = ArchiveIndex::open(path).unwrap();
     let refs: Vec<_> = index.tiles().map(|t| t.unwrap()).collect();
     refs.into_iter()
@@ -54,15 +37,20 @@ fn tiles(path: &Path) -> BTreeMap<u64, Vec<u8>> {
 /// what every level draws of it, the columns that level gives it included.
 #[derive(Default)]
 struct Rows {
-    first: u8,
+    /// The first and last level of the file.
+    levels: (i32, i32),
     entry: BTreeMap<u64, i32>,
-    drawn: BTreeMap<(u8, u64), String>,
+    drawn: BTreeMap<(u8, u64), Vec<String>>,
 }
 
 fn rows(path: &Path) -> Rows {
     let reader = LevelsReader::open(path).unwrap();
     let mut out = Rows {
-        first: reader.meta().levels[0].index,
+        levels: {
+            let levels = &reader.meta().levels;
+            let last = levels.last().unwrap();
+            (levels[0].index.into(), last.index.into())
+        },
         ..Default::default()
     };
     let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
@@ -89,9 +77,13 @@ fn rows(path: &Path) -> Rows {
         reader
             .read_level(level, &groups, &columns, (tuning, None), |b, _| {
                 let rows = b.column(last - 1).as_primitive::<UInt64Type>().values();
-                for (i, &row) in rows.iter().enumerate() {
-                    out.drawn
-                        .insert((facts.index, row), format!("{:?}", b.slice(i, 1).columns()));
+                for &row in rows {
+                    out.drawn.insert((facts.index, row), Vec::new());
+                }
+                for value in b.columns().iter().map(shown) {
+                    for (row, value) in rows.iter().zip(value) {
+                        out.drawn.get_mut(&(facts.index, *row)).unwrap().push(value);
+                    }
                 }
                 Ok(ReadFlow::Continue)
             })
@@ -102,12 +94,12 @@ fn rows(path: &Path) -> Rows {
 
 proptest! {
     // A whole build, a coarse job and up to three shards a case.
-    #![proptest_config(ProptestConfig::with_cases(6))]
+    #![proptest_config(cases(6))]
     #[test]
     fn any_shards_merge_to_the_unsharded_archive(
-        geoms in proptest::collection::vec(shape(), 10..60),
+        input in input(10..60),
         (pivot, more, shards) in (1u8..7, 0u8..2, 1usize..4),
-        (cluster, coalesce_lines, keep, tile_scope, row_groups) in any::<(bool, bool, bool, bool, bool)>(),
+        (cluster, coalesce_lines, keep, tile_scope) in any::<(bool, bool, bool, bool)>(),
         collapse in prop_oneof![
             Just(CollapseMode::Drop), Just(CollapseMode::Point), Just(CollapseMode::Square),
         ],
@@ -116,9 +108,7 @@ proptest! {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
-        let input = at("in.parquet");
-        write(&at("one"), &geoms);
-        regroup(&at("one"), &input, if row_groups { 2 } else { 1 << 20 });
+        let input = input.write(dir.path()).path;
         let mut convert = ConvertOptions {
             coalesce_lines,
             max_row_group_size,
@@ -149,6 +139,8 @@ proptest! {
         match run("whole", None, (None, None)) {
             // No feature to draw.
             Err(TilesError::Convert(e)) if convert_produced_nothing(&e) => return Ok(()),
+            // The files of an input disagree on a second geometry's edges.
+            Err(e) if keep && e.to_string().contains("edges") => return Ok(()),
             whole => drop(whole.unwrap()),
         }
         let cut = ShardPlan::compute(
@@ -185,10 +177,16 @@ proptest! {
             }
             let whole = rows(&at("whole.parquet"));
             for (part, _) in parts.iter().zip(converted).filter(|(_, c)| *c) {
-                let part = rows(&part.with_extension("parquet"));
+                let part = part.with_extension("parquet");
+                // It lacks rows or levels, so it is no source for another build.
+                let again = TilesOptions { convert: zooms(0, 1), ..Default::default() };
+                let again = convert_to_pmtiles(&TilesInput::Path(part.clone()), &at("again"), &again);
+                prop_assert!(again.is_err(), "{:?} taken for a whole file", part);
+                let part = rows(&part);
                 for (row, level) in &part.entry {
-                    let first = i32::from(part.first);
-                    prop_assert_eq!(*level, whole.entry[row].max(first), "row {}", row);
+                    let first = whole.entry[row].max(part.levels.0);
+                    // A partial file may keep a row that it draws nowhere.
+                    prop_assert_eq!(*level, first.min(part.levels.1), "row {}", row);
                 }
                 for (at, drawn) in &part.drawn {
                     prop_assert_eq!(Some(drawn), whole.drawn.get(at), "{:?}", at);
