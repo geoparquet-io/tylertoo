@@ -176,19 +176,19 @@ pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize
 /// rows are most of the file.
 pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: usize) -> usize {
     let members = |plan: &LevelPlan| plan.partitions.iter().map(|p| p.members).sum::<usize>();
-    let (mut coarse, mut held) = (0, 0);
+    let (mut coarse, mut held, mut drawing) = (0, 0, 0);
     for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
         let with = held + member.held.saturating_mul(members(plan) as u64);
         if with > (limit as u64) << 20 {
             break;
         }
         // A level with no members is read only on the way to a finer one: a
-        // coarse shard plans none past its split.
+        // coarse shard plans none past its split, a tile range none above it.
         if with > held {
-            (coarse, held) = (level + 1, with);
+            (coarse, held, drawing) = (level + 1, with, drawing + 1);
         }
     }
-    if coarse < 2 {
+    if drawing < 2 {
         return 0;
     }
     coarse
@@ -224,11 +224,14 @@ pub(super) fn fill_coarse_levels(
         let clipped: Vec<Option<ClippedGroup>> = crate::tile_trace::wait("fill_clip", |site| {
             let clip = |ctx: &LevelCtx<'_>| {
                 let wave = &plans[ctx.level_idx].partitions;
+                if wave.is_empty() {
+                    return Ok(None);
+                }
                 let mut drawn: Vec<RecordBatch> = (batches.par_iter())
                     .map(|b| reader.drawn_at(b, ctx.level_idx))
                     .collect::<Result<_, _>>()?;
                 drawn.retain(|b| b.num_rows() > 0);
-                if wave.is_empty() || drawn.is_empty() {
+                if drawn.is_empty() {
                     return Ok(None);
                 }
                 clip_group(ctx, wave, drawn, site, diagnostics).map(Some)
@@ -263,6 +266,11 @@ pub(super) fn fill_coarse_levels(
         }
         Ok(Some(held))
     };
+    // What any of the levels draws: a tile range leaves most of the file out.
+    let boxes: Vec<TileBounds> = (ctxs.iter().zip(plans))
+        .filter(|(_, plan)| !plan.partitions.is_empty())
+        .flat_map(|(ctx, plan)| read_boxes(ctx, &plan.partitions))
+        .collect();
     let mut group = CollectGroup::sized(band.profile, &band.budget);
     let ahead = group.max_rows.div_ceil(EXPORT_BATCH_SIZE);
     let mut rows_read = 0;
@@ -280,6 +288,7 @@ pub(super) fn fill_coarse_levels(
             reader
                 .read_coarse(
                     levels.len(),
+                    (&boxes, first.plane),
                     |p| tuning_at(band, ReadPass::Level, p),
                     ahead,
                     send,
@@ -311,16 +320,9 @@ pub(super) fn fill_coarse_levels(
     Ok(store)
 }
 
-/// Read the band once, pruned to `wave`'s partitions, and clip and route
-/// their members into `sink`. Returns the rows read.
-pub(super) fn collect_into(
-    ctx: &LevelCtx<'_>,
-    wave: &[Partition],
-    sink: &mut dyn MemberSink,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<u64, ExportError> {
-    debug_assert!(!wave.is_empty(), "wave must be non-empty");
-
+/// Where the rows that `wave` of a level draws may lie: what a read of the
+/// level prunes its row groups to.
+fn read_boxes(ctx: &LevelCtx<'_>, wave: &[Partition]) -> Vec<TileBounds> {
     // Prune row groups to the *union* of the wave's partition regions (each
     // side of the prime meridian on its own, see [`PruneRegion`]), and of that
     // union shifted a world either way: the export draws a feature stored one
@@ -344,11 +346,23 @@ pub(super) fn collect_into(
             .collect(),
         None => vec![region],
     };
-    let boxes: Vec<TileBounds> = regions
+    regions
         .iter()
         .flat_map(PruneRegion::rects)
         .flat_map(|b| [0.0, -WORLD, WORLD].map(|dx| shift_bbox(&b, dx)))
-        .collect();
+        .collect()
+}
+
+/// Read the band once, pruned to `wave`'s partitions, and clip and route
+/// their members into `sink`. Returns the rows read.
+pub(super) fn collect_into(
+    ctx: &LevelCtx<'_>,
+    wave: &[Partition],
+    sink: &mut dyn MemberSink,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<u64, ExportError> {
+    debug_assert!(!wave.is_empty(), "wave must be non-empty");
+
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
     // `clip_group` and `finish_group` charge their own `decode`/`clip`.
@@ -361,7 +375,7 @@ pub(super) fn collect_into(
     // Output is unchanged: the batches arrive in read order.
     let selected = ctx
         .reader
-        .row_groups(ctx.level_idx, Some((&boxes, ctx.plane)));
+        .row_groups(ctx.level_idx, Some((&read_boxes(ctx, wave), ctx.plane)));
     let mut rows_read = 0u64;
     // PERF (#817): a group's ordered finish (member routing and the
     // sink appends) runs alongside the next group's decode and clip,

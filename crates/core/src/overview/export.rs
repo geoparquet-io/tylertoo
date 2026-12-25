@@ -2454,15 +2454,11 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
-    // The coarse levels of a file in input order share one read. Not with a
-    // tile range, whose reads skip most row groups, nor with variable depth,
-    // which plans its finer levels as it goes.
-    if let Some(member) = member.filter(|_| {
-        level_read.is_some()
-            && reader.shares_reads()
-            && options.tile_range.is_none()
-            && !options.variable_depth
-    }) {
+    // The coarse levels of a file in input order share one read. Not with
+    // variable depth, which plans its finer levels as it goes.
+    if let Some(member) =
+        member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
+    {
         let (limit, backing) = coarse_backing(options.profile, store_ram);
         let coarse = coarse_levels(&plans, member, limit);
         if coarse > 0 {
