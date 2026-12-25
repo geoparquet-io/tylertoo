@@ -1251,7 +1251,6 @@ pub(super) fn resolve_on_source<'a>(
     // The estimate's staged sample lands in the spill; place it where the
     // conversion will (#272) before the first chunk creates the file.
     super::convert::place_staging(source, &convert);
-    super::convert::refuse_format_columns(source, &convert).map_err(TilesError::Convert)?;
     let convert = match super::auto_zoom::resolve_auto_max_zoom(source, &convert) {
         Ok(Some(resolved)) => Cow::Owned(resolved),
         Ok(None) => convert,

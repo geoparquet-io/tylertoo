@@ -91,20 +91,15 @@ impl ResolvedSchema {
             .iter()
             .filter_map(|&i| schema.index_of(&name(self.schema.field(i).name())).ok())
             .collect();
-        // A column an earlier convert renamed keeps its first name (#840),
-        // unless a column of the data has that name by now.
-        let of_the_data = |source: &str| {
-            (self.schema.fields().iter())
-                .any(|f| f.name() == source && !crate::overview::levels::is_own_column(f))
-        };
+        // A column an earlier convert renamed keeps its first name (#840).
         result.facts.renames = (renames.iter())
             .map(|(from, to)| (to.clone(), from.clone()))
             .collect();
-        let earlier = self.renames().iter();
-        for (output, source) in earlier.filter(|(_, source)| !of_the_data(source)) {
-            let output = name(output);
+        let earlier = publication_names(&self.schema, self.renames(), &HashSet::new());
+        for (output, source) in earlier {
+            let output = name(&output);
             if schema.index_of(&output).is_ok() {
-                result.facts.renames.insert(output, source.clone());
+                result.facts.renames.insert(output, source);
             }
         }
         if let Some(geo) = schema.metadata().get("geo") {
@@ -729,6 +724,25 @@ fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
         .and_then(|j| serde_json::from_str::<Value>(j).ok())
         .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
         .unwrap_or_default()
+}
+
+/// The columns of the overview `schema` an earlier convert renamed, with the
+/// name each publishes under: its first, where no other column has that.
+pub(crate) fn first_names(schema: &Schema) -> HashMap<String, String> {
+    publication_names(schema, &schema_renames(schema), &HashSet::new())
+}
+
+/// The name the overview `schema` has for the column that is `name` in its
+/// data; `None` if that is `name` itself, or no column of it.
+pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
+    let is =
+        |f: &arrow_schema::Field| f.name() == name && !crate::overview::levels::is_own_column(f);
+    if schema.fields().iter().any(|f| is(f)) {
+        return None;
+    }
+    (first_names(schema).into_iter())
+        .find(|(_, first)| first.eq_ignore_ascii_case(name))
+        .map(|(file, _)| file)
 }
 
 fn primary_name(geo: &Value) -> Option<&str> {

@@ -907,6 +907,9 @@ fn bind_expr(
     columns: &mut Vec<usize>,
 ) -> Result<BoundExpr, FilterError> {
     let bind_col = |name: &str, columns: &mut Vec<usize>| -> Result<BoundCol, FilterError> {
+        // The name the file has for it, if an earlier convert moved it (#840).
+        let moved = crate::resolved_schema::file_name(schema, name);
+        let name = moved.as_deref().unwrap_or(name);
         // A filter naming a reserved-renamed input column (#288) follows the
         // rename for schema resolution; pushdown keeps the file-side name.
         let (schema_name, parquet_name) = match renames

@@ -3825,6 +3825,7 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         // contributes no required columns.
         if let Ok(expr) = super::filter::parse_filter(f) {
             for c in expr.column_names() {
+                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
                 let c = super::filter::resolve_column(schema, &c)
                     .map_or(c, |i| schema.field(i).name().clone());
                 out.push((c, "--filter".to_string()));
@@ -3834,41 +3835,42 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
     out
 }
 
-/// Refuse an option of `options` that names a column the format added to
-/// `source`, an overview read as ordinary data (#840). The data has none such,
-/// or has it under the name an earlier convert moved it to.
-pub(super) fn refuse_format_columns(
+/// `options` with the columns of `source`, an overview read as ordinary data,
+/// under the names its file has for them (#840): an earlier convert moved the
+/// data's `level` to `level_`, and an option may name either.
+pub(super) fn with_file_names(
     source: &ConvertSource,
     options: &ConvertOptions,
-) -> Result<(), ConvertError> {
+) -> Result<ConvertOptions, ConvertError> {
     let schema = source.file_schema()?;
-    let own = |name: &str| {
-        (schema.fields().iter())
-            .any(|f| super::levels::is_own_column(f) && f.name().eq_ignore_ascii_case(name))
-    };
-    let (include, exclude) = (&options.properties.include, &options.properties.exclude);
-    let include = (include.iter().flatten()).map(|n| (n.clone(), "--include-property".into()));
-    let exclude = (exclude.iter()).map(|n| (n.clone(), "--exclude-property".into()));
-    let named = (knob_columns(options, &schema).into_iter())
-        .chain(include)
-        .chain(exclude);
-    let resolved = source.resolved_schema()?;
-    for (name, knob) in named {
-        let of_the_data = |f: &Field| *f.name() == name && !super::levels::is_own_column(f);
-        if !own(&name) || schema.fields().iter().any(|f| of_the_data(f)) {
-            continue;
+    let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
+    let mut options = options.clone();
+    rename_option_columns(&mut options, &named);
+    let selection = &mut options.properties;
+    for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
+        if let Some(new) = named(name) {
+            *name = new;
         }
-        let renamed = (resolved.renames().iter())
-            .find(|(_, source)| source.eq_ignore_ascii_case(&name))
-            .map(|(output, _)| output.clone());
-        return Err(super::properties::PropertySelectionError::FormatColumn {
-            name,
-            knob,
-            renamed,
-        }
-        .into());
     }
-    Ok(())
+    Ok(options)
+}
+
+/// Rename each column an option of `options` names, where `new` has a name for
+/// it, but for the `--filter` ([`super::filter::BoundFilter::bind`]) and the
+/// property selection.
+fn rename_option_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+    let ranking = options.class_ranking.as_mut().map(|r| &mut r.column);
+    let entry = options.entry_zoom.as_mut().map(|e| &mut e.column);
+    for column in (options.sort_key.iter_mut())
+        .chain(ranking)
+        .chain(entry)
+        .chain(options.accumulate.iter_mut().map(|a| &mut a.column))
+        .chain(&mut options.cluster_categories)
+    {
+        if let Some(new) = new(column) {
+            *column = new;
+        }
+    }
 }
 
 /// Every column auto-rank probes (Q1 tier 3, as [`super::stream`]'s rank
@@ -4461,16 +4463,16 @@ pub(super) fn normalize_convert_options(
     validate_options(options)?;
     // Before the `auto` estimate, whose staged sample lands in the same spill.
     place_staging(source, options);
-    refuse_format_columns(source, options)?;
     // #444: `--max-zoom auto` estimates over this same source, before the
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
     let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
-    let options = resolved.as_ref().unwrap_or(options);
+    let named = with_file_names(source, resolved.as_ref().unwrap_or(options))?;
+    let options = &named;
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
     apply_property_selection(source, options, diagnostics)?;
-    Ok(adjusted_for_ladder_and_mode(options).or(resolved))
+    Ok(Some(adjusted_for_ladder_and_mode(options).unwrap_or(named)))
 }
 
 pub(crate) fn convert_to_overviews_source_shape(
@@ -7025,7 +7027,7 @@ pub(crate) fn predicted_overview(
     let Some(geom_idx) = resolved.geometry_index() else {
         return Ok(None);
     };
-    refuse_format_columns(source, options)?;
+    let options = &with_file_names(source, options)?;
     let any_own = (file_schema.fields().iter()).any(|f| super::levels::is_own_column(f));
     let input_schema = if options.properties.is_identity() && !any_own {
         file_schema
@@ -7209,30 +7211,10 @@ pub(super) fn resolve_reserved_column_collisions(
             .find(|(old, _)| col.eq_ignore_ascii_case(old))
             .map(|(_, new)| new.clone())
     };
-    if let Some(new) = options.sort_key.as_deref().and_then(remap) {
-        options.sort_key = Some(new);
-    }
-    if let Some(cr) = options.class_ranking.as_mut() {
-        if let Some(new) = remap(&cr.column) {
-            cr.column = new;
-        }
-    }
-    for spec in &mut options.accumulate {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
-        }
-    }
-    if let Some(new) = options.cluster_categories.as_deref().and_then(remap) {
-        options.cluster_categories = Some(new);
-    }
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
-    if let Some(spec) = options.entry_zoom.as_mut() {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
-        }
-    }
+    rename_option_columns(options, &remap);
 
     let mut metadata = input_schema.metadata().clone();
     for (_, json) in (metadata.iter_mut()).filter(|(key, _)| key.eq_ignore_ascii_case("geo")) {

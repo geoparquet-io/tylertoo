@@ -5791,8 +5791,8 @@ fn archive_fields(path: &Path) -> HashMap<String, String> {
 }
 
 /// A product read as ordinary data is its data: a column convert renamed goes
-/// back to its first name, and an option that names a column of the format is
-/// refused, with the name the file has for the data's own.
+/// back to its first name, and an option may use that name or the file's. A
+/// column of the format is no column of the data.
 #[test]
 fn a_product_as_input_publishes_the_first_names() {
     use crate::ConvertOptions;
@@ -5808,12 +5808,13 @@ fn a_product_as_input_publishes_the_first_names() {
         .map(|i| Some(geo::Point::new(f64::from(i), 1.0).into()))
         .collect();
     let named = ["extent", "id", "level", "levels", "levels_x"];
-    super::super::testutil::write_input_columns(
-        &path("in"),
-        &geoms,
-        true,
-        named.map(ints).to_vec(),
+    let kinds: StringArray = (0..40).map(|i| Some(format!("e{}", i % 3))).collect();
+    let mut columns = named.map(ints);
+    columns[0] = (
+        Field::new("extent", arrow_schema::DataType::Utf8, true),
+        Arc::new(kinds),
     );
+    super::super::testutil::write_input_columns(&path("in"), &geoms, true, columns.to_vec());
     let convert = ConvertOptions {
         levels: super::super::convert::LevelPlan::ZoomRange {
             min_zoom: 0,
@@ -5824,11 +5825,12 @@ fn a_product_as_input_publishes_the_first_names() {
     let overview = |from: &str, to: &str| {
         super::super::convert::convert_to_overviews(path(from), path(to), &convert).unwrap()
     };
-    let tiles = |options: ConvertOptions, export: ExportOptions| {
+    let tiles_by = |options: ConvertOptions, export: ExportOptions, by: Option<&str>| {
         let options = super::super::tiles::TilesOptions {
             convert: options,
             export,
-            layer_name: Some("x".into()),
+            layer_name: by.is_none().then(|| "x".into()),
+            layer_column: by.map(str::to_owned),
             ..Default::default()
         };
         let input = super::super::tiles::TilesInput::Path(path("ov"));
@@ -5836,6 +5838,7 @@ fn a_product_as_input_publishes_the_first_names() {
             .map(|_| decoded_property_names(&path("tiles")))
             .map_err(|e| e.to_string())
     };
+    let tiles = |options, export| tiles_by(options, export, None);
     overview("in", "ov");
     let all = [&named[..], &["name"]].concat();
     assert_eq!(
@@ -5845,21 +5848,6 @@ fn a_product_as_input_publishes_the_first_names() {
     overview("ov", "ov2");
     export_pmtiles(path("ov2"), path("tiles"), &ExportOptions::default()).unwrap();
     assert_eq!(decoded_property_names(&path("tiles")), all);
-    // The name the file has works, and so does the first one on the export.
-    let by_file_name = ConvertOptions {
-        sort_key: Some("level_".into()),
-        filter: Some("level_ < 10".into()),
-        properties: crate::overview::properties::PropertySelection {
-            include: Some(vec!["level_".into()]),
-            ..Default::default()
-        },
-        ..convert.clone()
-    };
-    assert_eq!(
-        tiles(by_file_name, ExportOptions::default()).unwrap(),
-        ["level"]
-    );
-
     let selection = |include: Option<&str>, exclude: Option<&str>| ConvertOptions {
         properties: crate::overview::properties::PropertySelection {
             include: include.map(|name| vec![name.into()]),
@@ -5868,38 +5856,74 @@ fn a_product_as_input_publishes_the_first_names() {
         },
         ..convert.clone()
     };
-    for (options, why) in [
-        (
-            ConvertOptions {
-                sort_key: Some("level".into()),
-                ..convert.clone()
+    let by_level = || ExportOptions {
+        feature_id: Some("level".into()),
+        ..Default::default()
+    };
+    for (name, kind) in [("level", "extent"), ("level_", "extent_")] {
+        let reads = ConvertOptions {
+            sort_key: Some(name.into()),
+            filter: Some(format!("{} < 10", name.to_uppercase())),
+            ..selection(Some(name), None)
+        };
+        assert_eq!(tiles(reads, ExportOptions::default()).unwrap(), ["level"]);
+        let without = tiles(selection(None, Some(name)), ExportOptions::default()).unwrap();
+        assert_eq!(without, ["extent", "id", "levels", "levels_x", "name"]);
+        let filtered = ConvertOptions {
+            filter: Some(format!("{name} < 10")),
+            auto_max_zoom: true,
+            ..convert.clone()
+        };
+        assert_eq!(tiles(filtered, ExportOptions::default()).unwrap(), all);
+        let counted = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some(kind.into()),
+            accumulate: vec![crate::AccumulateSpec {
+                column: name.into(),
+                op: crate::AccumulateOp::Sum,
+            }],
+            ..convert.clone()
+        };
+        let by_count = ExportOptions {
+            feature_order: FeatureOrder::Column {
+                name: "extent:e1".into(),
+                descending: false,
             },
-            r#"--sort-key names "level""#,
-        ),
-        (
-            ConvertOptions {
-                filter: Some("LEVEL > 3".into()),
-                auto_max_zoom: true,
-                ..convert.clone()
-            },
-            r#"--filter names "level""#,
-        ),
-        (
-            selection(Some("level"), None),
-            r#"--include-property names "level""#,
-        ),
-        (
-            selection(None, Some("level")),
-            r#"--exclude-property names "level""#,
-        ),
-    ] {
-        let error = tiles(options, ExportOptions::default()).unwrap_err();
-        assert!(error.contains(why), "{error}");
-        assert!(error.contains(r#"is "level_" there"#), "{error}");
+            ..Default::default()
+        };
+        let counts = tiles(counted, by_count).unwrap();
+        assert!(counts.contains(&"extent:e1".to_string()), "{counts:?}");
+        // The layer's own column is not published, and the id is no property.
+        let layers = tiles_by(
+            selection(Some(name), None),
+            ExportOptions::default(),
+            Some(kind),
+        );
+        assert_eq!(layers.unwrap(), ["level"]);
     }
+    let export = ExportOptions {
+        feature_order: FeatureOrder::Column {
+            name: "level".into(),
+            descending: false,
+        },
+        string_properties: vec!["level".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        tiles(selection(Some("level"), None), export).unwrap(),
+        ["level"]
+    );
+    assert_eq!(
+        tiles(selection(Some("level"), None), by_level()).unwrap(),
+        [""; 0]
+    );
+    let layers = tiles_by(selection(Some("level"), None), by_level(), Some("extent"));
+    assert_eq!(layers.unwrap(), [""; 0]);
+    let error = tiles_by(convert.clone(), by_level(), Some("LEVEL")).unwrap_err();
+    assert!(error.contains("--feature-id"), "{error}");
     let error = tiles(selection(Some("input_row"), None), ExportOptions::default()).unwrap_err();
     assert!(
-        error.ends_with("a column the overview format added to the input"),
+        error.contains(r#""input_row" is not a column of the input"#),
         "{error}"
     );
 }
