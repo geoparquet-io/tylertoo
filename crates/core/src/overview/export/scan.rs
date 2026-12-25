@@ -944,6 +944,23 @@ pub(super) fn shed_over_budget(
     }
 }
 
+/// The most the members of a chunk of sampled tiles are priced at under
+/// `bounded`. On NZ parcels, 1,264 tiles at once peaked at 2.4 GB, twice the
+/// rest of the export; ten chunks take 1.5 s of 90 more.
+const BOUNDED_SAMPLE_BYTES: u64 = 1 << 30;
+
+/// How many tiles, whose samples cost `price` each, to sample at once.
+pub(super) fn tiles_a_chunk(profile: MemoryProfile, budget: &MemoryBudget, price: Price) -> usize {
+    let affordable = budget.affordable(profile, MemoryPhase::ExportCollect, price);
+    match profile {
+        MemoryProfile::Bounded => {
+            let most = usize::try_from(BOUNDED_SAMPLE_BYTES / price.bytes.max(1));
+            affordable.min(most.unwrap_or(usize::MAX).max(1))
+        }
+        MemoryProfile::Auto | MemoryProfile::Speed => affordable,
+    }
+}
+
 /// #768 `--valve-scope smooth|zoom`: each tile's predicted need, priced by
 /// real encodes of samples of its own members, and the floors they put on
 /// the tiles ([`valve_predict::Scan::floors`]).
@@ -968,7 +985,7 @@ fn predict_floors(
          members: usize,
          rows: &dyn Fn(&[valve_predict::SampleAt]) -> Result<SampleRows, ExportError>| {
             let price = Price::model(member.saturating_mul(members as u64));
-            let chunk = budget.affordable(options.profile, MemoryPhase::ExportCollect, price);
+            let chunk = tiles_a_chunk(options.profile, budget, price);
             // #919: a row sampled by tiles in several chunks is clipped once
             // a chunk, so a tight budget can still make this slow; say so.
             log::info!(
