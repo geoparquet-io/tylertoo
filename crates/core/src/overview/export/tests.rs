@@ -7915,7 +7915,7 @@ fn only_the_converts_marked_input_row_column_is_a_rank() {
         if marked {
             row = row.with_metadata(
                 [(
-                    super::super::writer::INPUT_ROW_MARKER.to_string(),
+                    super::super::levels::INPUT_ROW_MARKER.to_string(),
                     "1".into(),
                 )]
                 .into(),

@@ -86,7 +86,7 @@ use std::{
 };
 
 #[cfg(test)]
-use super::writer::LEVEL_COLUMN;
+use super::levels::LEVEL_COLUMN;
 #[cfg(test)]
 use crate::mvt::PropertyValue;
 #[cfg(test)]
@@ -115,7 +115,7 @@ use super::{
     },
     junction::{self, JunctionNodes},
     level::{zoom_for_gsd, MemoryProfile},
-    levels::LevelsMeta,
+    levels::{LevelsMeta, INPUT_ROW_COLUMN},
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
     memory_limit::{
         available_memory_bytes, memory_limit_in_force, probe_oom_memory_limit, MemoryLimit,
@@ -130,7 +130,6 @@ use super::{
         write_export_profile_json, ExportPhaseWalls, ExportProfileJsonInputs, ExportTimers,
         ExportZoomProfile, RssSampler, RssSamplerReport,
     },
-    writer::INPUT_ROW_COLUMN,
 };
 #[cfg(test)]
 use crate::compression;

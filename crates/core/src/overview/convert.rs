@@ -60,13 +60,14 @@ use super::level::{
     GeneralizationLevel, MemoryProfile, RankingProvenance, RepresentationBandProvenance,
     GSD_TILE_BASE,
 };
+use super::levels::LEVEL_COLUMN;
 use super::memory_limit::{MemoryLimit, MemoryLimitSource};
 use super::properties::{PropertySelection, PropertySelectionError};
 use super::read::ReadPass;
 use super::simplify::{
     simplify_for_level, CollapseMode, Representation, Simplified, SimplifyOptions,
 };
-use super::writer::{RowGroupSizePolicy, WriterError, LEVEL_COLUMN};
+use super::writer::{RowGroupSizePolicy, WriterError};
 
 /// How the caller specifies the overview levels.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -7212,7 +7213,7 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
     let counts = || counts.into_iter().filter(|c| c.0).map(|c| c.1);
     if let Some(name) = [
         LEVEL_COLUMN,
-        super::writer::INPUT_ROW_COLUMN,
+        super::levels::INPUT_ROW_COLUMN,
         super::levels::EXTENT_COLUMN,
         super::levels::LEVELS_COLUMN,
     ]

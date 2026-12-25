@@ -42,7 +42,7 @@ use arrow_schema::{DataType, Schema};
 use crate::mvt::PropertyValue;
 
 use super::super::level::ClusteringProvenance;
-use super::super::writer::LEVEL_COLUMN;
+use super::super::levels::LEVEL_COLUMN;
 use super::{
     file, file::OverviewFile, is_supported_scalar, read_overview, BandRead, ExportError,
     ExportOptions, PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
@@ -191,7 +191,7 @@ pub(super) fn resolve_feature_id(
         schema.fields().iter().enumerate().filter(|&(i, f)| {
             i != geom_idx
                 && !f.name().eq_ignore_ascii_case(LEVEL_COLUMN)
-                && !super::super::writer::is_input_row_column(f)
+                && !super::super::levels::is_input_row_column(f)
         })
     };
     let Some((idx, field)) = candidates().find(|(_, f)| published.publish(f.name()) == name) else {
