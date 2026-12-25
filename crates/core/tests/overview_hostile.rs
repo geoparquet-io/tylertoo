@@ -2087,6 +2087,30 @@ fn a_file_of_the_older_format_is_refused_with_what_to_do() {
     assert!(err.to_string().contains(want), "{err}");
 }
 
+/// A conversion that fails while it writes leaves the file that was there, and
+/// nothing beside it.
+#[test]
+fn a_failed_conversion_leaves_the_overview_that_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+    write_input(&input, &spread_points(6), true, None);
+    convert_to_overviews(&input, &out, &opts()).unwrap();
+    let before = std::fs::read(&out).unwrap();
+    // Only the pass that writes reads the attributes.
+    let metadata = open_parquet(std::fs::File::open(&input).unwrap()).unwrap();
+    let group = metadata.metadata().row_group(0);
+    let name = group.columns().iter();
+    let name = name.filter(|c| c.column_path().string() == "name");
+    let (start, len) = name.last().unwrap().byte_range();
+    let mut bytes = std::fs::read(&input).unwrap();
+    bytes[start as usize..(start + len) as usize].fill(0xff);
+    std::fs::write(&input, bytes).unwrap();
+    let err = convert_to_overviews(&input, &out, &opts()).unwrap_err();
+    assert!(!matches!(err, ConvertError::NoData), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{err}");
+}
+
 /// An overview that holds only a part of the features is no source: the output
 /// would pass for the whole dataset.
 #[test]
