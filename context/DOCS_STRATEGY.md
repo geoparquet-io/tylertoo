@@ -1085,7 +1085,6 @@ so `--collapse`, `--collapse-square`, and `--no-collapse` are three options.
 | B2 | max zoom | cli.rs:623 (O), :684 (T) | 6 convert.rs:1772; 14 on `tiles` ov/tiles.rs:45 | `--max-zoom N\|auto\|auto:N` | `max_zoom` | T O / ov cv | Finest zoom, or estimate it (ceiling `AUTO_MAX_ZOOM_CEILING`=16 ov/auto_zoom.rs:79) | 308, 340 | ✓ |
 | B3 | explicit GSDs | cli.rs:628, :689 → `LevelPlan::Gsds` | none | `--gsd` | `gsds` | T O / ov cv | Per-level GSDs; override the zooms | 308 | ✓ |
 | B4 | GSD base | `ConvertOptions.gsd_base` convert.rs:545 | 1024 `GSD_TILE_BASE` ov/level.rs:40 | `--gsd-base` | `gsd_base` | T O / ov cv | `gsd(z)=40075016.69/base/2^z`; larger keeps more detail | 308 | ✓ |
-| B5 | mode | `.mode` convert.rs:449 | duplicating :1769 | `--mode` | `mode` | O / ov | Duplicating (each level complete) or partitioning (each feature once) | mentions only | n/a |
 
 #### C. Which features survive (thinning, visibility, ranking)
 
@@ -1151,7 +1150,6 @@ so `--collapse`, `--collapse-square`, and `--no-collapse` are three options.
 | G1 | row group size | `ConvertOptions.max_row_group_size` convert.rs:560 | 10,000 ov/writer.rs:131 | `--row-group-size` | `row_group_size` | T O / ov cv | Max rows per row group | 2022 | ✓ |
 | G2 | row group policy | convert.rs:573 | constant :1786 | `--row-group-size-policy` | `row_group_size_policy` | T O / ov cv | Constant or doubles per coarser zoom | 2050 | ✓ |
 | G3 | full column stats | convert.rs:581 | `false` :1787 | `--full-column-stats` | `full_column_stats` | T O / ov cv | Keep min/max stats on big columns | 2066 | ✓ |
-| G4 | cogp footer | `.cogp_compat_key` convert.rs:551 | `false` :1784 | `--cogp-compat` | `cogp_compat` | O / ov | Third-party footer key, partitioning only | mention | n/a |
 | G5 | temp compression | `TilesOptions.temp_compression` ov/tiles.rs:329 | lz4 tiles.rs:372 | `--temp-compression` | `temp_compression` | T / cv | Codec of the temporary overview | 2305 | ✓ default; numbers hand-measured |
 | G6 | keep overview | `TilesOptions.keep_overview` tiles.rs:321 | `None` | `--keep-overview` | `keep_overview` | T / cv | Save the intermediate overview | 425 | not audited |
 
@@ -1426,7 +1424,7 @@ Do section 4's work list first, because the guide links to the regenerated `cli.
 4. Add the `<!-- check:filter -->` block and its core parser test. Write the test first.
 5. Delete `docs/OVERVIEW_TUNING.md` and update `mkdocs.yml:86` and every inbound link: the URLs in section 4's Cut list;
    `docs/guides/tippecanoe.md`, `examples/*/README.md`, `CONTRIBUTING.md`, and
-   `context/{ARCHITECTURE,PROFILING,GEO_OVERVIEWS_ONEPAGER}.md`; `crates/core/src/diagnostics.rs:519`; the comments at
+   `context/{ARCHITECTURE,PROFILING}.md`; `crates/core/src/diagnostics.rs:519`; the comments at
    `ov/level.rs:79`, `ov/stream.rs:5625`, `ov/filter.rs:1920`, `ov/coalesce.rs:102, 134`, `ov/convert.rs:1901`,
    `crates/core/src/shard.rs:118`, `crates/core/tests/overview_hostile.rs:969`,
    `crates/cli/tests/thread_count_determinism.rs:33`, and `crates/python/tests/test_properties.py:4`; and

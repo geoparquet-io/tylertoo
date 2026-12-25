@@ -191,7 +191,7 @@ pub(super) fn write_levels(
             zstd_level: 3,
             full_column_stats: false,
             primary_column: Some("geometry".into()),
-            unknown_crs: Vec::new(),
+            other_geometries: Vec::new(),
             encode_concurrency: 1,
             row_group_size_policy: RowGroupSizePolicy::Constant,
             row_group: GroupCap {
@@ -5897,6 +5897,144 @@ fn archive_fields(path: &Path) -> HashMap<String, String> {
         .collect()
 }
 
+/// A product read as ordinary data is its data: a column convert renamed goes
+/// back to its first name, and an option may use that name or the file's. A
+/// column of the format is no column of the data.
+#[test]
+fn a_product_as_input_publishes_the_first_names() {
+    use crate::ConvertOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let ints = |name: &str| {
+        let values: arrow_array::Int64Array = (0..40).map(Some).collect();
+        let field = arrow_schema::Field::new(name, arrow_schema::DataType::Int64, true);
+        (field, Arc::new(values) as arrow_array::ArrayRef)
+    };
+    let geoms: Vec<_> = (0..40)
+        .map(|i| Some(geo::Point::new(f64::from(i), 1.0).into()))
+        .collect();
+    let named = ["extent", "id", "level", "levels", "levels_x"];
+    let kinds: StringArray = (0..40).map(|i| Some(format!("e{}", i % 3))).collect();
+    let mut columns = named.map(ints);
+    columns[0] = (
+        Field::new("extent", arrow_schema::DataType::Utf8, true),
+        Arc::new(kinds),
+    );
+    super::super::testutil::write_input_columns(&path("in"), &geoms, true, columns.to_vec());
+    let convert = ConvertOptions {
+        levels: super::super::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 4,
+        },
+        ..Default::default()
+    };
+    let overview = |from: &str, to: &str| {
+        super::super::convert::convert_to_overviews(path(from), path(to), &convert).unwrap()
+    };
+    let tiles_by = |options: ConvertOptions, export: ExportOptions, by: Option<&str>| {
+        let options = super::super::tiles::TilesOptions {
+            convert: options,
+            export,
+            layer_name: by.is_none().then(|| "x".into()),
+            layer_column: by.map(str::to_owned),
+            ..Default::default()
+        };
+        let input = super::super::tiles::TilesInput::Path(path("ov"));
+        super::super::tiles::convert_to_pmtiles(&input, &path("tiles"), &options)
+            .map(|_| decoded_property_names(&path("tiles")))
+            .map_err(|e| e.to_string())
+    };
+    let tiles = |options, export| tiles_by(options, export, None);
+    overview("in", "ov");
+    let all = [&named[..], &["name"]].concat();
+    assert_eq!(
+        tiles(convert.clone(), ExportOptions::default()).unwrap(),
+        all
+    );
+    overview("ov", "ov2");
+    export_pmtiles(path("ov2"), path("tiles"), &ExportOptions::default()).unwrap();
+    assert_eq!(decoded_property_names(&path("tiles")), all);
+    let selection = |include: Option<&str>, exclude: Option<&str>| ConvertOptions {
+        properties: crate::overview::properties::PropertySelection {
+            include: include.map(|name| vec![name.into()]),
+            exclude: exclude.map(str::to_owned).into_iter().collect(),
+            ..Default::default()
+        },
+        ..convert.clone()
+    };
+    let by_level = || ExportOptions {
+        feature_id: Some("level".into()),
+        ..Default::default()
+    };
+    for (name, kind) in [("level", "extent"), ("level_", "extent_")] {
+        let reads = ConvertOptions {
+            sort_key: Some(name.into()),
+            filter: Some(format!("{} < 10", name.to_uppercase())),
+            ..selection(Some(name), None)
+        };
+        assert_eq!(tiles(reads, ExportOptions::default()).unwrap(), ["level"]);
+        let without = tiles(selection(None, Some(name)), ExportOptions::default()).unwrap();
+        assert_eq!(without, ["extent", "id", "levels", "levels_x", "name"]);
+        let filtered = ConvertOptions {
+            filter: Some(format!("{name} < 10")),
+            auto_max_zoom: true,
+            ..convert.clone()
+        };
+        assert_eq!(tiles(filtered, ExportOptions::default()).unwrap(), all);
+        let counted = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some(kind.into()),
+            accumulate: vec![crate::AccumulateSpec {
+                column: name.into(),
+                op: crate::AccumulateOp::Sum,
+            }],
+            ..convert.clone()
+        };
+        let by_count = ExportOptions {
+            feature_order: FeatureOrder::Column {
+                name: "extent:e1".into(),
+                descending: false,
+            },
+            ..Default::default()
+        };
+        let counts = tiles(counted, by_count).unwrap();
+        assert!(counts.contains(&"extent:e1".to_string()), "{counts:?}");
+        // The layer's own column is not published, and the id is no property.
+        let layers = tiles_by(
+            selection(Some(name), None),
+            ExportOptions::default(),
+            Some(kind),
+        );
+        assert_eq!(layers.unwrap(), ["level"]);
+    }
+    let export = ExportOptions {
+        feature_order: FeatureOrder::Column {
+            name: "level".into(),
+            descending: false,
+        },
+        string_properties: vec!["level".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        tiles(selection(Some("level"), None), export).unwrap(),
+        ["level"]
+    );
+    assert_eq!(
+        tiles(selection(Some("level"), None), by_level()).unwrap(),
+        [""; 0]
+    );
+    let layers = tiles_by(selection(Some("level"), None), by_level(), Some("extent"));
+    assert_eq!(layers.unwrap(), [""; 0]);
+    let error = tiles_by(convert.clone(), by_level(), Some("LEVEL")).unwrap_err();
+    assert!(error.contains("--feature-id"), "{error}");
+    let error = tiles(selection(Some("input_row"), None), ExportOptions::default()).unwrap_err();
+    assert!(
+        error.contains(r#""input_row" is not a column of the input"#),
+        "{error}"
+    );
+}
+
 /// The decoded parquet's property column names (everything `decode`
 /// adds and the geometry left out).
 fn decoded_property_names(pmtiles: &Path) -> Vec<String> {
@@ -9959,6 +10097,7 @@ fn coalescing_generalization(renames: Option<BTreeMap<String, String>>) -> Gener
         }),
         renamed_columns: renames,
         zoom_ceiling: None,
+        source_subset: false,
     }
 }
 

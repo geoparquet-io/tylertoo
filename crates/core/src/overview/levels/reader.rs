@@ -440,6 +440,21 @@ impl LevelsReader {
         arrow_select::filter::filter_record_batch(&batch, &drawn)
     }
 
+    /// Whether `level` draws anything, whatever the footer counts.
+    pub(in crate::overview) fn draws_any(&self, level: usize) -> Result<bool, ConvertError> {
+        let mut any = false;
+        let groups = self.row_groups(level, None);
+        self.read_level(level, &groups, &[], (one_by_one(), None), |batch, _| {
+            any |= batch.num_rows() > 0;
+            Ok(if any {
+                ReadFlow::Stop
+            } else {
+                ReadFlow::Continue
+            })
+        })?;
+        Ok(any)
+    }
+
     /// Every level's selection, statistics and rows, as the export asks for
     /// them. Returns the rows read ([`super::super::reader::fuzz_overview_file`]).
     #[cfg(feature = "fuzzing")]
@@ -452,15 +467,7 @@ impl LevelsReader {
         for level in 0..self.views.len() {
             let _ = self.row_groups(level, Some(&[[0, 0, 1 << 31, 1 << 31]]));
             let groups = self.row_groups(level, None);
-            let tuning = ReadTuning {
-                budget: super::super::memory::MemoryBudget::with_available(None),
-                batch_size: 256,
-                workers: 1,
-                avg_geom_bytes: None,
-                footer: None,
-                profile: MemoryProfile::Bounded,
-            };
-            self.read_level(level, &groups, &every, (tuning, None), |batch, _| {
+            self.read_level(level, &groups, &every, (one_by_one(), None), |batch, _| {
                 rows += batch.num_rows();
                 Ok(ReadFlow::Continue)
             })?;
@@ -674,6 +681,18 @@ fn input_rows(batch: &RecordBatch) -> &[u64] {
         .column(batch.num_columns() - 2)
         .as_primitive::<UInt64Type>()
         .values()
+}
+
+/// A read with one worker and small batches.
+fn one_by_one() -> ReadTuning {
+    ReadTuning {
+        budget: super::super::memory::MemoryBudget::with_available(None),
+        batch_size: 256,
+        workers: 1,
+        avg_geom_bytes: None,
+        footer: None,
+        profile: MemoryProfile::Bounded,
+    }
 }
 
 /// Which rows draw something.

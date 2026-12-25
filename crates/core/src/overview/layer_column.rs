@@ -191,6 +191,7 @@ fn stage_columns(
     routing: usize,
     filter: Option<&super::filter::BoundFilter>,
 ) -> Result<super::properties::PropertySelection, ConvertError> {
+    let convert = &super::convert::with_file_names(source, convert)?;
     let selection = &convert.properties;
     let schema = source.file_schema()?;
     let column = schema.field(routing).name();
@@ -219,10 +220,13 @@ fn stage_columns(
     keep.sort_unstable();
     keep.dedup();
     source.restrict_columns(keep)?;
+    let first = crate::resolved_schema::first_names(&schema);
     layer.include = Some(
         kept.iter()
             .filter(|&&i| i != geom && i != routing)
-            .map(|&i| schema.field(i).name().clone())
+            .map(|&i| schema.field(i).name())
+            // What the export options may name it by.
+            .map(|name| first.get(name).unwrap_or(name).clone())
             .collect(),
     );
     layer.exclude.clear();
@@ -524,17 +528,19 @@ fn split(
 /// The index of the routing column in `schema`, refusing a missing column or
 /// one whose values cannot name a layer.
 fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, LayerColumnError> {
-    let idx = super::filter::resolve_column(schema, column).ok_or_else(|| {
-        LayerColumnError::MissingColumn {
+    // An overview read as data: its format's columns are none of the data's.
+    let of_the_data = |f: &&arrow_schema::FieldRef| !super::levels::is_own_column(f);
+    let moved = crate::resolved_schema::file_name(schema, column);
+    let idx = super::filter::resolve_column(schema, moved.as_deref().unwrap_or(column))
+        .filter(|&i| of_the_data(&&schema.fields()[i]))
+        .ok_or_else(|| LayerColumnError::MissingColumn {
             name: column.to_string(),
-            available: schema
-                .fields()
-                .iter()
+            available: (schema.fields().iter())
+                .filter(of_the_data)
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
-        }
-    })?;
+        })?;
     let field = schema.field(idx);
     if !routable(field.data_type()) {
         return Err(LayerColumnError::UnsupportedType {
@@ -720,6 +726,7 @@ pub(super) fn convert_by_layer(
         .file_schema()
         .map_err(|e| TilesError::Convert(e.into()))?;
     let idx = routing_column(&file_schema, column)?;
+    let asked = column;
     // The schema's own spelling: the property selection matches names exactly.
     let column = file_schema.field(idx).name().as_str();
     // The filter runs once, here, so it may read the routing column and the
@@ -728,7 +735,9 @@ pub(super) fn convert_by_layer(
         .map_err(TilesError::Convert)?;
     let mut convert = convert;
     convert.filter = None;
-    check_knobs(&convert, &options.export, column, Some(&file_schema))?;
+    for name in [column, asked] {
+        check_knobs(&convert, &options.export, name, Some(&file_schema))?;
+    }
     convert.properties =
         stage_columns(&source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
     super::tiles::check_export_columns(&source, &convert, &options.export)?;

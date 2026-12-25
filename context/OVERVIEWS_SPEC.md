@@ -465,53 +465,33 @@ informative: tylertoo emits the object map as of PR #190; its reader
 additionally accepts the legacy array-of-pairs shape written by
 earlier versions.)
 
-### 3.6 Example — `duplicating` mode
+### 3.6 Example
 
 ```json
 {
-  "version": "0.2.0",
-  "mode": "duplicating",
-  "canonical_level": 2,
+  "version": "0.3.0",
+  "grid_bits": 32,
   "levels": [
-    { "row_group_end": 1,  "gsd": 9783.94, "zoom": 2 },
-    { "row_group_end": 5,  "gsd": 2445.98, "zoom": 4 },
-    { "row_group_end": 14, "gsd": 611.50,  "zoom": 6 }
+    {"index": 0, "gsd": 9.554628536701202, "zoom": 12, "features": 831},
+    {"index": 1, "gsd": 4.777314268350601, "zoom": 13, "features": 989},
+    {"index": 2, "gsd": 2.3886571341753005, "zoom": 14, "features": 1000}
   ],
   "generalization": {
-    "engine": "tylertoo 0.6.0",
+    "engine": "tylertoo 0.9.2",
     "levels": [
-      { "simplify_tolerance_m": 4000, "thinning_factor": 4.0,
-        "visibility_gate_m": 9784, "geometry_types": ["Point","Polygon"] },
-      { "simplify_tolerance_m": 1000, "thinning_factor": 2.0,
-        "visibility_gate_m": 2446, "geometry_types": ["Polygon"] },
-      { "simplify_tolerance_m": 0,    "thinning_factor": 1.0,
-        "visibility_gate_m": 0,    "geometry_types": ["Polygon"] }
+      {"simplify_tolerance_m": 9.554628536701202, "thinning_factor": 0.0, "visibility_gate_m": 19.109257073402404, "geometry_types": []},
+      {"simplify_tolerance_m": 4.777314268350601, "thinning_factor": 0.0, "visibility_gate_m": 9.554628536701202, "geometry_types": []},
+      {"simplify_tolerance_m": 2.3886571341753005, "thinning_factor": 0.0, "visibility_gate_m": 4.777314268350601, "geometry_types": []}
     ],
-    "ranking": { "mode": "size-fallback" },
-    "density_drop": { "drop_rate": 2.5, "gamma": 1.5,
-                      "supercell_gsd_factor": 128.0 }
+    "cascade": true,
+    "collapse": "square",
+    "ranking": {"mode": "size-fallback"},
+    "density_drop": {"drop_rate": 1.75, "gamma": 1.0, "supercell_gsd_factor": 128.0},
+    "line_thinning": 0.0,
+    "coalescing": {"enabled": true, "snap_tolerance_gsd_factor": 0.0, "junction_angle": 60.0, "max_level_rows": 10000000, "coalesced_count_column": "coalesced_count", "merged": false}
   }
 }
 ```
-
-### 3.7 Example — `partitioning` mode
-
-```json
-{
-  "version": "0.2.0",
-  "mode": "partitioning",
-  "canonical_level": null,
-  "levels": [
-    { "row_group_end": 0,  "gsd": 1000, "zoom": 6 },
-    { "row_group_end": 3,  "gsd": 500,  "zoom": 7 },
-    { "row_group_end": 12, "gsd": 100,  "zoom": 9 }
-  ]
-}
-```
-
-If the writer also emits the optional `cogp` compatibility key
-(§3.1), it contains the `version` and `levels[].{row_group_end, gsd}`
-subset of the above.
 
 ### 3.8 Versioning
 
@@ -684,20 +664,18 @@ a single predicate:
 Example DuckDB SQL:
 
 ```sql
--- duplicating mode: exact source data (canonical_level = 2)
-SELECT * FROM 'overview.parquet' WHERE level = 2;
+-- the source data: one row per source feature
+SELECT * EXCLUDE (level, input_row, extent, levels, levels_coalesced_count)
+FROM 'overview.parquet'
+ORDER BY input_row;
 
--- duplicating mode: a coarse overview for a bbox at level 0
-SELECT * FROM 'overview.parquet'
-WHERE level = 0
-  AND bbox.xmin < :xmax AND bbox.xmax > :xmin
-  AND bbox.ymin < :ymax AND bbox.ymax > :ymin;
-
--- partitioning mode: exact source data (no level filter)
-SELECT * FROM 'overview.parquet';
-
--- partitioning mode: coarse overview = prefix of levels
-SELECT * FROM 'overview.parquet' WHERE level <= 0;
+-- level 1 inside a viewport given as grid cells (packed geometry)
+SELECT input_row, levels.l1
+FROM 'overview.parquet'
+WHERE level <= 1
+  AND octet_length(levels.l1) > 0
+  AND extent.xmin <= :maxx AND extent.xmax >= :minx
+  AND extent.ymin <= :maxy AND extent.ymax >= :miny;
 ```
 
 DuckDB with the parquet reader will use row-group `level` and `bbox`
@@ -896,24 +874,23 @@ A tiny buildings dataset, generalized into 3 levels at z2/z4/z6, written
 
 ```json
 {
-  "version": "0.2.0",
-  "mode": "duplicating",
-  "canonical_level": 2,
+  "version": "0.3.0",
+  "grid_bits": 32,
   "levels": [
-    { "row_group_end": 1,  "gsd": 9783.94, "zoom": 2 },
-    { "row_group_end": 5,  "gsd": 2445.98, "zoom": 4 },
-    { "row_group_end": 14, "gsd": 611.50,  "zoom": 6 }
+    {"index": 0, "gsd": 9.554628536701202, "zoom": 12, "features": 831},
+    {"index": 1, "gsd": 4.777314268350601, "zoom": 13, "features": 989},
+    {"index": 2, "gsd": 2.3886571341753005, "zoom": 14, "features": 1000}
   ]
 }
 ```
 
 ### 9.2 Row-group table
 
-| level | zoom | RG indices | rows/RG (approx) | bbox extent (lng/lat)      |
-|-------|------|------------|------------------|----------------------------|
-| 0     | 2    | 0–1        | ~200             | full dataset, heavily thinned + simplified |
-| 1     | 4    | 2–5        | ~500             | full dataset, moderately generalized       |
-| 2     | 6    | 6–14       | ~800             | full dataset, canonical (verbatim source)  |
+| level | zoom | row group | rows entering | row groups a reader needs | features drawn |
+|---|---|---|---|---|---|
+| 0 | 12 | 0 | 831 | 0 | 831 |
+| 1 | 13 | 1 | 158 | 0–1 | 989 |
+| 2 | 14 | 2 | 11 | 0–2 | 1000 |
 
 Each level's row groups are Hilbert-sorted, so RG-level bbox extents form a
 spatial tiling of the full dataset extent (e.g. RG 6 covers the
@@ -928,12 +905,13 @@ Target zoom 2 → `target_gsd ≈ 9783.94` → `duplicating` selects level 0
 viewport bbox:
 
 ```sql
--- Renderer at z2, viewport bbox (minx,miny,maxx,maxy)
-SELECT geometry, name
+-- level 0 (z12) inside a viewport given as grid cells
+SELECT boundary_id, levels.l0
 FROM 'buildings_overview.parquet'
-WHERE level = 0
-  AND bbox.xmin < :maxx AND bbox.xmax > :minx
-  AND bbox.ymin < :maxy AND bbox.ymax > :miny;
+WHERE level <= 0
+  AND octet_length(levels.l0) > 0
+  AND extent.xmin <= :maxx AND extent.xmax >= :minx
+  AND extent.ymin <= :maxy AND extent.ymax >= :miny;
 ```
 
 Over HTTP the client would instead read the footer, map level 0 →
@@ -945,8 +923,9 @@ only the surviving row groups.
 Recover the exact source dataset (canonical level = 2):
 
 ```sql
-SELECT * FROM 'buildings_overview.parquet' WHERE level = 2;
--- row count == source row count; geometry + attributes verbatim
+SELECT * EXCLUDE (level, input_row, extent, levels, levels_coalesced_count)
+FROM 'buildings_overview.parquet'
+ORDER BY input_row;
 ```
 
 ---

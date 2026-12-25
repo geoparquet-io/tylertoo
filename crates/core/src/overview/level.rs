@@ -286,6 +286,10 @@ pub struct Generalization {
     /// keeps their footers byte-identical to before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_ceiling: Option<u8>,
+    /// Whether the file holds one data shard's rows. A cluster's members can
+    /// then lie in another shard, so the levels' point totals differ.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_subset: bool,
 }
 
 /// How line coalescing was applied for a conversion (Q3, spec §13 draft).

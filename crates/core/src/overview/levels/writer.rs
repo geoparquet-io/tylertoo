@@ -23,10 +23,10 @@ use tylertoo_io::{
 
 use super::super::level::{Generalization, OVERVIEWS_KEY};
 use super::super::writer::{
-    align_to_target_schema, catch_encode_panic, covering_name_for, effective_rg_cap,
-    encode_row_group, fold_geo_metadata, geo_metadata_json_deterministic, geoparquet_options,
-    is_bbox_covering_struct, is_covering_column, poisoned_writer_error, recv_in_pool,
-    wkb_encode_chunk, OverviewCodec, RowGroupSizePolicy, WriterError,
+    catch_encode_panic, covering_name_for, effective_rg_cap, encode_row_group, fold_geo_metadata,
+    geo_metadata_json_deterministic, geoparquet_options, is_bbox_covering_struct,
+    is_covering_column, poisoned_writer_error, recv_in_pool, wkb_encode_chunk, OverviewCodec,
+    RowGroupSizePolicy, WriterError,
 };
 use super::{attribute_column, reserved_columns, FileLevel, LevelsMeta, MetaError, LEVELS_COLUMN};
 use crate::resolved_schema::ResolvedSchema;
@@ -60,9 +60,9 @@ pub(in crate::overview) struct LevelsWriterOptions {
     pub full_column_stats: bool,
     /// The source's `geo` primary column.
     pub primary_column: Option<String>,
-    /// The other geometry columns whose source says their CRS is not known,
-    /// where declaring none would claim lon/lat.
-    pub unknown_crs: Vec<String>,
+    /// The other geometry columns, with what the footer's `geo` key says of
+    /// each. The product copies those stored as bytes, whatever they hold.
+    pub other_geometries: Vec<(String, serde_json::Value)>,
     /// Row groups that may encode at once.
     pub encode_concurrency: usize,
     /// How [`GroupCap::rows`] varies by level in the product, whose groups
@@ -173,6 +173,8 @@ pub(in crate::overview) struct LevelsWriter {
     inflight: VecDeque<Receiver<Encoded>>,
     groups_submitted: usize,
     geo: Option<GeoParquetMetadata>,
+    /// The primary geometry and its covering, both columns of the product.
+    covered: Option<(String, String)>,
     last_input_row: Option<u64>,
     rows: u64,
     drawn: Vec<u64>,
@@ -378,25 +380,34 @@ impl LevelsWriter {
         }
         let resolved = ResolvedSchema::resolve(source_schema)
             .map_err(|e| WriterError::GeoParquet(e.to_string()))?;
-        let geometry = resolved.geometry_columns();
+        let others = || options.other_geometries.iter().map(|(name, _)| name);
+        let mut geometry = resolved.geometry_columns().to_vec();
+        geometry.extend(others().cloned());
         let product = options.layout == Layout::Product;
-        if product && geometry.is_empty() {
+        let primary = options.primary_column.as_deref();
+        let primary = primary.or(resolved.geometry_name());
+        if product && primary.is_none() {
             return Err(WriterError::NoGeometryColumn);
         }
-        let coverings: Vec<String> = geometry.iter().map(|g| covering_name_for(g)).collect();
+        let mut covering = primary.map(covering_name_for).unwrap_or_default();
+        // The encoder computes a covering of its own (§4.4).
+        let replaced = source_schema
+            .index_of(&covering)
+            .ok()
+            .filter(|&i| product && is_bbox_covering_struct(source_schema.field(i)));
         let keep: Vec<usize> = source_schema
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, f)| match options.layout {
-                // The encoder computes a covering of its own (§4.4).
-                Layout::Product => !(coverings.contains(f.name()) && is_bbox_covering_struct(f)),
+                Layout::Product => true,
                 Layout::Working => {
                     !geometry.contains(f.name())
                         && !is_covering_column(f, resolved.geometry_name(), None)
                 }
             })
             .map(|(i, _)| i)
+            .filter(|&i| Some(i) != replaced)
             .collect();
         let mut fields: Vec<Arc<Field>> = keep
             .iter()
@@ -415,18 +426,20 @@ impl LevelsWriter {
                 .into_iter()
                 .map(Arc::new),
         );
+        while (fields.iter()).any(|f| f.name().eq_ignore_ascii_case(&covering)) {
+            covering.push('_');
+        }
+        let covered = primary.map(|p| (p.to_string(), covering));
         let mut metadata = source_schema.metadata().clone();
         metadata.remove(OVERVIEWS_KEY);
         let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
-        let file_schema = if product {
-            GeoParquetRecordBatchEncoder::try_new(
-                &schema,
-                &geoparquet_options(options.primary_column.as_deref()),
-            )
-            .map_err(|e| WriterError::GeoParquet(e.to_string()))?
-            .target_schema()
-        } else {
-            schema.clone()
+        let file_schema = match &covered {
+            Some((p, c)) if product => {
+                GeoParquetRecordBatchEncoder::try_new(&schema, &geoparquet_options((p, c)))
+                    .map_err(|e| WriterError::GeoParquet(e.to_string()))?
+                    .target_schema()
+            }
+            _ => schema.clone(),
         };
 
         let blob_leaves = options
@@ -440,8 +453,8 @@ impl LevelsWriter {
                 OverviewCodec::Lz4 => OverviewCompression::Lz4,
             },
             full_column_stats: options.full_column_stats,
-            geometry_columns: geometry.to_vec(),
-            covering_columns: coverings,
+            geometry_columns: geometry,
+            covering_columns: covered.iter().map(|(_, c)| c.clone()).collect(),
             blob_leaves,
         };
         let (file, output) = crate::atomic_output::create(path)?;
@@ -477,6 +490,7 @@ impl LevelsWriter {
             inflight: VecDeque::new(),
             groups_submitted: 0,
             geo: None,
+            covered,
             last_input_row: None,
             rows: 0,
             failed: false,
@@ -610,7 +624,7 @@ impl LevelsWriter {
         let writers = self.factory.create_column_writers(ordinal)?;
         let (schema, file_schema) = (self.shaper.schema.clone(), self.file_schema.clone());
         let product = self.options.layout == Layout::Product;
-        let primary = self.options.primary_column.clone();
+        let covered = self.covered.clone().filter(|_| product);
         let (tx, rx) = bounded::<Encoded>(1);
         #[cfg(test)]
         let panics = std::mem::take(&mut self.panic_in_encode);
@@ -622,12 +636,12 @@ impl LevelsWriter {
                 assert!(!panics, "injected encode panic");
                 let mut geo = None;
                 let mut batches = group.batches;
-                if product {
+                if let Some((primary, covering)) = &covered {
                     for batch in &mut batches {
-                        let (encoded, meta) = wkb_encode_chunk(&schema, primary.as_deref(), batch)?;
+                        let (encoded, meta) =
+                            wkb_encode_chunk(&schema, (primary, covering), batch)?;
                         fold_group(&mut geo, meta)?;
-                        *batch = align_to_target_schema(encoded, &file_schema)
-                            .map_err(|e| e.to_string())?;
+                        *batch = encoded;
                     }
                 }
                 let chunks =
@@ -689,13 +703,9 @@ impl LevelsWriter {
             self.writer
                 .append_key_value_metadata(KeyValue::new(key.to_string(), value));
         };
-        if let Some(geo) = &mut self.geo {
-            for name in &self.options.unknown_crs {
-                if let Some(column) = geo.columns.get_mut(name) {
-                    column.crs = Some(serde_json::Value::Null);
-                }
-            }
-            put("geo", geo_metadata_json_deterministic(geo)?);
+        if let Some(geo) = &self.geo {
+            let others = std::mem::take(&mut self.options.other_geometries);
+            put("geo", geo_metadata_json_deterministic(geo, others)?);
         }
         put(OVERVIEWS_KEY, serde_json::to_string(&self.meta)?);
         self.writer.close()?;

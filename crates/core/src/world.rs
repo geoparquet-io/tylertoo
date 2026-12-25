@@ -541,10 +541,20 @@ impl Unpacker<'_> {
         n: u64,
         mut one: impl FnMut(&mut Self) -> Result<T, GridError>,
     ) -> Result<Vec<T>, GridError> {
-        (0..n)
-            .map(|_| one(self))
-            .filter(|g| !g.as_ref().is_ok_and(HasDimensions::is_empty))
-            .collect()
+        let mut members = Vec::new();
+        for _ in 0..n {
+            let member = one(self)?;
+            if member.is_empty() {
+                continue;
+            }
+            // Doubled from one, as a vector starts at four: 224 bytes for each
+            // of the two-byte collections of one that a crafted file nests.
+            if members.len() == members.capacity() {
+                members.reserve_exact(members.len().max(1));
+            }
+            members.push(member);
+        }
+        Ok(members)
     }
 
     fn polygon(&mut self) -> Result<Polygon<f64>, GridError> {
@@ -911,6 +921,14 @@ mod tests {
             };
             assert_eq!(m.0.len(), 1);
         }
+        let Geometry::GeometryCollection(nested) = one(vec![7, 1], &[7, 1, 0, 0, 0]) else {
+            panic!("no collection");
+        };
+        assert_eq!(nested.0.capacity(), 1);
+        let Geometry::GeometryCollection(two) = one(vec![7, 2], &[0, 0, 0, 0, 0, 0]) else {
+            panic!("no collection");
+        };
+        assert_eq!(two.0.capacity(), 2);
         for empty in [
             &[2, 0][..],
             &[3, 2, 0, 0],

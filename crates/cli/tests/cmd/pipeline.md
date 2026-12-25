@@ -21,7 +21,7 @@ The same conversion in two steps: build the overview file, check it, export it.
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
 ✓ Overview overture-names.parquet → ov.parquet
-  20 input features → 58 rows across 7 levels in [..]s
+  20 input features → 58 drawn across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           1  [..]
     1      19567.88           3           3  [..]
@@ -39,9 +39,11 @@ Validating ov.parquet
   [PASS] geo_overviews_valid: version 0.3.0, 7 level(s), 2^32 grid
   [PASS] source_geometry: source geometry "geometry" with its bbox covering
   [PASS] entry_pure_row_groups: each row group holds one level
+  [PASS] coalesce_count_column: "coalesced_count" is one Int32 per level
   [PASS] rows_match_footer: 20 row(s) ascend, agree with their level and decode
+  [PASS] coalesce_count_values: at least 1 where drawn, 1 at a whole file's finest level
 
-✓ valid overview file (4 checks passed)
+✓ valid overview file (6 checks passed)
 
 ```
 

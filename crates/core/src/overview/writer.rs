@@ -289,17 +289,17 @@ pub(super) fn encode_row_group(
 }
 
 /// The geoparquet encoder options every overview encoder shares: WKB encoding
-/// (GeoParquet 1.0/1.1-safe), bbox covering generation (§4.4), and the pinned
-/// `LevelsWriterOptions::primary_column`.
-pub(super) fn geoparquet_options(primary_column: Option<&str>) -> GeoParquetWriterOptions {
-    let builder = GeoParquetWriterOptionsBuilder::default()
+/// (GeoParquet 1.0/1.1-safe), and a bbox covering (§4.4) for the primary column
+/// alone, under the name given with it. The encoder adds coverings in the order
+/// of a hash map, so with two the file would change from run to run.
+pub(super) fn geoparquet_options((primary, covering): (&str, &str)) -> GeoParquetWriterOptions {
+    GeoParquetWriterOptionsBuilder::default()
         .set_encoding(GeoParquetWriterEncoding::WKB)
-        .set_generate_covering(true);
-    match primary_column {
-        Some(name) => builder.set_primary_column(name.to_string()),
-        None => builder,
-    }
-    .build()
+        .set_primary_column(primary.to_string())
+        .set_generate_covering(false)
+        .set_column_generate_covering(primary.to_string(), true)
+        .set_column_covering_name(primary.to_string(), covering.to_string())
+        .build()
 }
 
 /// One WKB-encode task (#304): GeoParquet-encode one chunk with a task-local
@@ -308,45 +308,20 @@ pub(super) fn geoparquet_options(primary_column: Option<&str>) -> GeoParquetWrit
 /// the Rayon pool.
 pub(super) fn wkb_encode_chunk(
     augmented_schema: &SchemaRef,
-    primary_column: Option<&str>,
+    primary: (&str, &str),
     chunk: &RecordBatch,
 ) -> WkbEncodeResult {
     // Identical options to the writer's shared encoder,
     // so every task-local encoder derives the identical target schema and
     // per-column encoding. The encode itself is a pure per-row transform (WKB
     // bytes + covering bbox per row), so chunk outputs match a serial encode.
-    let gpq_options = geoparquet_options(primary_column);
+    let gpq_options = geoparquet_options(primary);
     let mut encoder = GeoParquetRecordBatchEncoder::try_new(augmented_schema, &gpq_options)
         .map_err(|e| e.to_string())?;
     let encoded = encoder
         .encode_record_batch(chunk)
         .map_err(|e| e.to_string())?;
     Ok((encoded, encoder.into_geoparquet_metadata()))
-}
-
-/// Re-align an encoded chunk to the writer's target schema, if needed.
-///
-/// Task-local encoders rebuild the output schema from scratch; with a single
-/// geometry column the result is identical to the writer's, but with several
-/// geometry columns the generated covering columns can be appended in a
-/// different order (`HashMap` iteration inside the geoparquet metadata
-/// builder). Row-group encoding maps columns to parquet leaves positionally
-/// against the writer's `target_schema`, so reorder by (unique) field name
-/// when the layouts differ.
-pub(super) fn align_to_target_schema(
-    encoded: RecordBatch,
-    target: &SchemaRef,
-) -> Result<RecordBatch, WriterError> {
-    if encoded.schema().as_ref() == target.as_ref() {
-        return Ok(encoded);
-    }
-    let src = encoded.schema();
-    let columns = target
-        .fields()
-        .iter()
-        .map(|f| Ok(encoded.column(src.index_of(f.name())?).clone()))
-        .collect::<Result<Vec<_>, arrow_schema::ArrowError>>()?;
-    Ok(RecordBatch::try_new(target.clone(), columns)?)
 }
 
 /// Fold one chunk's `geo` covering contribution into the accumulator (#304):
@@ -418,6 +393,9 @@ pub(crate) fn fold_geo_metadata(
 /// array alphabetically before the final string encode, so the same input
 /// always produces the same footer bytes.
 ///
+/// `others` are the entries of columns the encoder did not write; each takes
+/// the place of one of its own.
+///
 /// Used by [`crate::decode`] too: the decode writer emits its own GeoParquet
 /// footer, and a decoded archive is the common MIXED-geometry case (points,
 /// lines and polygons from one PMTiles archive all land in one file), so it
@@ -433,8 +411,12 @@ pub(crate) fn fold_geo_metadata(
 /// guarantee.)
 pub(crate) fn geo_metadata_json_deterministic(
     geo_meta: &GeoParquetMetadata,
+    others: impl IntoIterator<Item = (String, serde_json::Value)>,
 ) -> Result<String, WriterError> {
     let mut value = serde_json::to_value(geo_meta)?;
+    if let Some(cols) = value.get_mut("columns").and_then(|c| c.as_object_mut()) {
+        cols.extend(others);
+    }
     value.sort_all_objects();
     if let Some(cols) = value.get_mut("columns").and_then(|c| c.as_object_mut()) {
         for col in cols.values_mut() {

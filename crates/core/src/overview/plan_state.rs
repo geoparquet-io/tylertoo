@@ -3647,7 +3647,7 @@ mod tests {
             "{name}: the overview GeoParquet must be byte-identical"
         );
         assert_eq!(report_a.input_features, report_b.input_features, "{name}");
-        assert_eq!(report_a.total_rows, report_b.total_rows, "{name}");
+        assert_eq!(report_a.drawn_features, report_b.drawn_features, "{name}");
         assert_eq!(report_a.total_vertices, report_b.total_vertices, "{name}");
         assert_eq!(report_a.levels.len(), report_b.levels.len(), "{name}");
         assert_eq!(
@@ -3658,7 +3658,10 @@ mod tests {
             report_a.wrapped_features, report_b.wrapped_features,
             "{name}"
         );
-        assert!(report_a.total_rows > 0, "{name}: the fixture produced rows");
+        assert!(
+            report_a.drawn_features > 0,
+            "{name}: the fixture produced rows"
+        );
 
         // ...and the archive exported from each is byte-identical too.
         let pm_a = dir.path().join("a.pmtiles");

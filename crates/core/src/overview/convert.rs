@@ -848,7 +848,9 @@ pub struct ConvertOptions {
     /// mask; touching counts. Accepts a GeoJSON (`.geojson` or `.json`,
     /// lon/lat per RFC 7946) or GeoParquet file.
     /// A GeoParquet mask uses its declared CRS and the same reprojection
-    /// rules as input. The mask's edges are straight in its own CRS.
+    /// rules as input. The mask's edges are straight in lon/lat, or in Web
+    /// Mercator for an EPSG:3857 mask; one in another CRS is reprojected to
+    /// lon/lat vertex by vertex.
     /// The mask's bbox skips row groups like [`bbox`](Self::bbox).
     /// Combines with `bbox` and [`filter`](Self::filter) by AND.
     /// A feature also matches when its copy one world width away (±360°)
@@ -858,7 +860,7 @@ pub struct ConvertOptions {
     /// otherwise lon/lat EPSG:4326, including for reprojected input.
     /// Default `None` (no mask).
     #[cfg_attr(feature = "cli", arg(value_parser = super::mask::parse_mask, long, value_name = "PATH", help_heading = "Filtering"))]
-    #[cfg_attr(feature = "cli", arg(help = "Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in its own CRS. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.", long_help = None))]
     pub mask: Option<super::mask::MaskSource>,
     /// Attribute filter (#315): a SQL-WHERE-style predicate over the input's
     /// property columns (`--filter` / `--where`), e.g. `confidence > 0.8`,
@@ -2085,8 +2087,8 @@ pub struct ConvertReport {
     pub skipped_empty_levels: Vec<SkippedLevelReport>,
     /// Number of source features read from the input.
     pub input_features: usize,
-    /// Total rows written across all levels.
-    pub total_rows: usize,
+    /// Features drawn, summed over the levels. The file holds each row once.
+    pub drawn_features: usize,
     /// Total vertices written across all levels.
     pub total_vertices: usize,
     /// Total compressed output size (bytes) across all levels.
@@ -3822,6 +3824,7 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         // contributes no required columns.
         if let Ok(expr) = super::filter::parse_filter(f) {
             for c in expr.column_names() {
+                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
                 let c = super::filter::resolve_column(schema, &c)
                     .map_or(c, |i| schema.field(i).name().clone());
                 out.push((c, "--filter".to_string()));
@@ -3829,6 +3832,44 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         }
     }
     out
+}
+
+/// `options` with the columns of `source`, an overview read as ordinary data,
+/// under the names its file has for them (#840): an earlier convert moved the
+/// data's `level` to `level_`, and an option may name either.
+pub(super) fn with_file_names(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<ConvertOptions, ConvertError> {
+    let schema = source.file_schema()?;
+    let named = |name: &str| crate::resolved_schema::file_name(&schema, name);
+    let mut options = options.clone();
+    rename_option_columns(&mut options, &named);
+    let selection = &mut options.properties;
+    for name in (selection.include.iter_mut().flatten()).chain(&mut selection.exclude) {
+        if let Some(new) = named(name) {
+            *name = new;
+        }
+    }
+    Ok(options)
+}
+
+/// Rename each column an option of `options` names, where `new` has a name for
+/// it, but for the `--filter` ([`super::filter::BoundFilter::bind`]) and the
+/// property selection.
+fn rename_option_columns(options: &mut ConvertOptions, new: &dyn Fn(&str) -> Option<String>) {
+    let ranking = options.class_ranking.as_mut().map(|r| &mut r.column);
+    let entry = options.entry_zoom.as_mut().map(|e| &mut e.column);
+    for column in (options.sort_key.iter_mut())
+        .chain(ranking)
+        .chain(entry)
+        .chain(options.accumulate.iter_mut().map(|a| &mut a.column))
+        .chain(&mut options.cluster_categories)
+    {
+        if let Some(new) = new(column) {
+            *column = new;
+        }
+    }
 }
 
 /// Every column auto-rank probes (Q1 tier 3, as [`super::stream`]'s rank
@@ -4425,11 +4466,12 @@ pub(super) fn normalize_convert_options(
     // property selection narrows it (the estimate reads the covering or the
     // geometry, which the selection may drop).
     let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
-    let options = resolved.as_ref().unwrap_or(options);
+    let named = with_file_names(source, resolved.as_ref().unwrap_or(options))?;
+    let options = &named;
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
     apply_property_selection(source, options, diagnostics)?;
-    Ok(adjusted_for_ladder_and_mode(options).or(resolved))
+    Ok(Some(adjusted_for_ladder_and_mode(options).unwrap_or(named)))
 }
 
 pub(crate) fn convert_to_overviews_source_shape(
@@ -6342,10 +6384,13 @@ fn geo_column(schema: &Schema, index: usize) -> Option<serde_json::Value> {
 }
 
 /// The input's columns for a file that keeps its geometries as they are
-/// (#840). Often only the `geo` key, or the name, says that a column is one;
-/// here each one's field says so. The primary declares `crs`, the one its rows
-/// are delivered in: a part of another CRS is reprojected as it is read
-/// (#670). Any other geometry is passed through and keeps its own.
+/// (#840). Often only the `geo` key, or the name, says that a column is one.
+/// The primary's field says so here, and declares `crs`, the one its rows are
+/// delivered in: a part of another CRS is reprojected as it is read (#670).
+///
+/// Any other geometry is copied, never read: its bytes are a plain column's
+/// here, and [`other_geometries`] has what the footer says of it. One that is
+/// not stored as bytes is encoded, so its field is marked.
 pub(super) fn source_geometry_schema(
     schema: &Schema,
     geom_idx: usize,
@@ -6365,31 +6410,79 @@ pub(super) fn source_geometry_schema(
         if i == geom_idx {
             return geometry_field(schema, i, projjson.clone());
         }
-        // A field that says it is a geometry has said the rest too, and text
-        // is published as text whatever the key calls it.
-        if field.metadata().contains_key("ARROW:extension:name")
-            || field.data_type().is_string()
-            || geo_column(schema, i).is_none()
-        {
+        if !is_other_geometry(schema, i) || is_geoarrow(field) && !is_bytes(field) {
             return Ok(field.clone());
         }
-        // The key may name a column of no geometry type: then it is data.
-        Ok(geometry_field(schema, i, declared_projjson(schema, i)).unwrap_or(field.clone()))
+        if is_bytes(field) {
+            let mut plain = field.metadata().clone();
+            plain.retain(|key, _| !key.starts_with("ARROW:extension:"));
+            return Ok(Arc::new(field.as_ref().clone().with_metadata(plain)));
+        }
+        geometry_field(schema, i, None)
     });
     Ok(Schema::new(
         fields.collect::<Result<Vec<_>, ConvertError>>()?,
     ))
 }
 
-/// The geometries besides the primary whose `geo` entry says, with a null,
-/// that their CRS is not known.
-pub(super) fn unknown_crs_columns(schema: &Schema, geom_idx: usize) -> Vec<String> {
+fn is_geoarrow(field: &Field) -> bool {
+    let name = field.metadata().get("ARROW:extension:name");
+    name.is_some_and(|n| n.starts_with("geoarrow"))
+}
+
+fn is_bytes(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+/// Whether the column `index`, not the primary, is a geometry. Its field or
+/// the `geo` key says so. Text only its field can: the key may be wrong, and
+/// then it is data, like a column of no geometry type.
+fn is_other_geometry(schema: &Schema, index: usize) -> bool {
+    let field = schema.field(index);
+    is_geoarrow(field)
+        || geo_column(schema, index).is_some()
+            && !field.data_type().is_string()
+            && geometry_field(schema, index, None).is_ok()
+}
+
+/// The geometries besides the primary, each with what the footer's `geo` key
+/// says of it: the source's own words, but for what only its values could
+/// confirm, and its covering, which is a column of its own.
+pub(super) fn other_geometries(
+    schema: &Schema,
+    geom_idx: usize,
+) -> Vec<(String, serde_json::Value)> {
+    use geoarrow::datatypes::{Edges, Metadata};
+
     (0..schema.fields().len())
-        .filter(|&i| i != geom_idx && declared_projjson(schema, i).is_none())
-        .filter(|&i| {
-            geo_column(schema, i).is_some_and(|c| c.get("crs").is_some_and(|crs| crs.is_null()))
+        .filter(|&i| i != geom_idx && is_other_geometry(schema, i))
+        .map(|i| {
+            let mut entry = match geo_column(schema, i) {
+                Some(serde_json::Value::Object(entry)) => entry,
+                _ => serde_json::Map::new(),
+            };
+            let field = Metadata::try_from(schema.field(i)).unwrap_or_default();
+            entry.remove("bbox");
+            entry.remove("covering");
+            entry.insert("encoding".into(), "WKB".into());
+            entry.insert("geometry_types".into(), serde_json::json!([]));
+            if let Some(crs) = field.crs().crs_value() {
+                // A CRS that is no PROJJSON cannot be declared: it is unknown,
+                // where saying nothing would claim lon/lat.
+                let crs = Some(crs).filter(|c| c.is_object()).cloned();
+                match crs {
+                    Some(crs) => drop(entry.insert("crs".into(), crs)),
+                    None => drop(entry.entry("crs").or_insert(serde_json::Value::Null)),
+                }
+            }
+            if field.edges() == Some(Edges::Spherical) {
+                entry.insert("edges".into(), "spherical".into());
+            }
+            (schema.field(i).name().clone(), entry.into())
         })
-        .map(|i| schema.field(i).name().clone())
         .collect()
 }
 
@@ -6941,7 +7034,9 @@ pub(crate) fn predicted_overview(
     let Some(geom_idx) = resolved.geometry_index() else {
         return Ok(None);
     };
-    let input_schema = if options.properties.is_identity() {
+    let options = &with_file_names(source, options)?;
+    let any_own = (file_schema.fields().iter()).any(|f| super::levels::is_own_column(f));
+    let input_schema = if options.properties.is_identity() && !any_own {
         file_schema
     } else {
         let knobs = knob_columns(options, &file_schema);
@@ -7123,36 +7218,36 @@ pub(super) fn resolve_reserved_column_collisions(
             .find(|(old, _)| col.eq_ignore_ascii_case(old))
             .map(|(_, new)| new.clone())
     };
-    if let Some(new) = options.sort_key.as_deref().and_then(remap) {
-        options.sort_key = Some(new);
-    }
-    if let Some(cr) = options.class_ranking.as_mut() {
-        if let Some(new) = remap(&cr.column) {
-            cr.column = new;
-        }
-    }
-    for spec in &mut options.accumulate {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
-        }
-    }
-    if let Some(new) = options.cluster_categories.as_deref().and_then(remap) {
-        options.cluster_categories = Some(new);
-    }
     // #364: the motivating ladder column is literally named `level` (#359's
     // reporter and #364's are the same dataset), so a ladder is the
     // single most likely option to name a reserved column.
-    if let Some(spec) = options.entry_zoom.as_mut() {
-        if let Some(new) = remap(&spec.column) {
-            spec.column = new;
+    rename_option_columns(options, &remap);
+
+    let mut metadata = input_schema.metadata().clone();
+    for (_, json) in (metadata.iter_mut()).filter(|(key, _)| key.eq_ignore_ascii_case("geo")) {
+        if let Some(renamed) = rename_geo_columns(json, &renames) {
+            *json = renamed;
         }
     }
-
-    let schema = Arc::new(Schema::new_with_metadata(
-        new_fields,
-        input_schema.metadata().clone(),
-    ));
+    let schema = Arc::new(Schema::new_with_metadata(new_fields, metadata));
     (schema, renames)
+}
+
+/// The `geo` key `json` with its columns under their new names, so that what
+/// it says of one is still found. `None`: it is not a GeoParquet key.
+fn rename_geo_columns(json: &str, renames: &[(String, String)]) -> Option<String> {
+    let mut geo: serde_json::Value = serde_json::from_str(json).ok()?;
+    let columns = geo.get_mut("columns")?.as_object_mut()?;
+    for (old, new) in renames {
+        if let Some(entry) = columns.remove(old) {
+            columns.insert(new.clone(), entry);
+        }
+    }
+    let primary = geo["primary_column"].as_str();
+    if let Some((_, new)) = renames.iter().find(|(old, _)| primary == Some(old)) {
+        geo["primary_column"] = new.as_str().into();
+    }
+    Some(geo.to_string())
 }
 
 /// The writer schema with the trailing `coalesced_count` INT32 NOT NULL
@@ -7770,6 +7865,7 @@ pub(super) fn build_generalization(
         // #541: set by the streaming pipeline only when a zoom ceiling
         // actually truncated the level plan (see `Generalization::zoom_ceiling`).
         zoom_ceiling: None,
+        source_subset: options.shard.is_some(),
     }
 }
 
@@ -12941,10 +13037,10 @@ mod tests {
         // The budget removes mid-level features that cell-winner alone retained:
         // the on-budget run writes strictly fewer total rows than the off run.
         assert!(
-            on.total_rows < off.total_rows,
+            on.drawn_features < off.drawn_features,
             "density budget should thin mid levels: on={} off={}",
-            on.total_rows,
-            off.total_rows
+            on.drawn_features,
+            off.drawn_features
         );
         // Counts remain monotone non-decreasing coarse→fine under the budget.
         for w in on.levels.windows(2) {
@@ -12985,7 +13081,7 @@ mod tests {
 
         // Reports agree on everything but duration.
         assert_eq!(mem.input_features, strm.input_features);
-        assert_eq!(mem.total_rows, strm.total_rows);
+        assert_eq!(mem.drawn_features, strm.drawn_features);
         assert_eq!(mem.total_vertices, strm.total_vertices);
         assert_eq!(mem.levels.len(), strm.levels.len());
         for (a, b) in mem.levels.iter().zip(&strm.levels) {
@@ -15866,7 +15962,7 @@ mod tests {
                 convert_to_overviews_source(&source, tout_remote.path(), &opts).unwrap();
 
             assert_eq!(report_remote.input_features, report_local.input_features);
-            assert_eq!(report_remote.total_rows, report_local.total_rows);
+            assert_eq!(report_remote.drawn_features, report_local.drawn_features);
             assert_eq!(
                 read_all_ids(&Levels::open(tout_remote.path()).unwrap()),
                 read_all_ids(&Levels::open(tout_local.path()).unwrap()),
@@ -16509,7 +16605,7 @@ mod tests {
             assert_eq!(report.levels[0].level, 0);
             assert_eq!(report.levels[0].zoom, Some(4));
             assert_eq!(report.levels[0].feature_count, geoms.len());
-            assert_eq!(report.total_rows, geoms.len());
+            assert_eq!(report.drawn_features, geoms.len());
 
             // The skipped planned levels are recorded coarse→fine with their
             // planned zoom and a positive GSD.

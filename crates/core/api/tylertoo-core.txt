@@ -2474,6 +2474,7 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ConvertOptions
 pub tylertoo_core::ConvertReport::antimeridian_suspect_features: usize
 pub tylertoo_core::ConvertReport::crs_assumed_wgs84: bool
 pub tylertoo_core::ConvertReport::diagnostics: alloc::vec::Vec<tylertoo_core::Diagnostic>
+pub tylertoo_core::ConvertReport::drawn_features: usize
 pub tylertoo_core::ConvertReport::duration_secs: f64
 pub tylertoo_core::ConvertReport::effective_max_row_group_size: core::option::Option<usize>
 pub tylertoo_core::ConvertReport::geo_version: tylertoo_core::GeoVersion
@@ -2489,7 +2490,6 @@ pub tylertoo_core::ConvertReport::skipped_empty_levels: alloc::vec::Vec<tylertoo
 pub tylertoo_core::ConvertReport::source_losses: tylertoo_core::SourceLosses
 pub tylertoo_core::ConvertReport::source_row_ranges: alloc::vec::Vec<(u64, u64)>
 pub tylertoo_core::ConvertReport::total_compressed_bytes: i64
-pub tylertoo_core::ConvertReport::total_rows: usize
 pub tylertoo_core::ConvertReport::total_vertices: usize
 pub tylertoo_core::ConvertReport::unprojectable_features: usize
 pub tylertoo_core::ConvertReport::wrapped_features: usize

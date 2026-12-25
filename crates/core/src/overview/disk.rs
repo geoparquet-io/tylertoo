@@ -221,8 +221,8 @@ impl DiskFootprint {
     }
 
     /// The footprint after the assignment, from the rows it kept. The file
-    /// holds `rows` rows of `price` bytes, however many of the levels'
-    /// `level_rows` they draw; the archive and the export's members grow with
+    /// holds `rows` rows of `price` bytes, and `geometry` bytes for each of the
+    /// levels' `level_rows`; the archive and the export's members grow with
     /// the level rows, at `drawn_price`. Fully staged input already occupies
     /// disk, so the probe's free bytes account for it; rolling windows were
     /// freed after pass 1 and are staged again by the read.
@@ -232,7 +232,7 @@ impl DiskFootprint {
         options: &ConvertOptions,
         (overview, archive): (&Path, Option<&Path>),
         (rows, price): (usize, u64),
-        (level_rows, drawn_price): (&[usize], u64),
+        (level_rows, drawn_price, geometry): (&[usize], u64, u64),
     ) -> Result<Self, ConvertError> {
         let raw = RawSinkSize::from_source(source, selection, options)?;
         let bytes = |rows: usize, price: u64| (rows as u64).saturating_mul(price);
@@ -250,7 +250,10 @@ impl DiskFootprint {
             let staged = super::read::rolling_peak_bytes(&part_bytes, window);
             footprint.add_phased(&scratch, "staged input", staged, vec![staged, 0]);
         }
-        let file = stored(bytes(rows, price));
+        let drawn = level_rows
+            .iter()
+            .fold(0, |n: usize, &l| n.saturating_add(l));
+        let file = stored(bytes(rows, price).saturating_add(bytes(drawn, geometry)));
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -258,9 +261,6 @@ impl DiskFootprint {
             vec![file; 2],
         );
         if let Some(archive) = archive {
-            let drawn = level_rows
-                .iter()
-                .fold(0, |n: usize, &l| n.saturating_add(l));
             let output = stored(bytes(drawn, drawn_price))
                 .div_ceil(OUTPUT_PER_INTERMEDIATE.1)
                 .saturating_mul(OUTPUT_PER_INTERMEDIATE.0);
@@ -292,9 +292,9 @@ impl DiskFootprint {
                 .iter()
                 .filter(|c| self.post_pass1 || c.projected)
                 .map(|c| format!(
-                    "{} {:.3} GiB in {}",
+                    "{} {:.3} MiB in {}",
                     c.name,
-                    c.bytes as f64 / (1u64 << 30) as f64,
+                    c.bytes as f64 / (1u64 << 20) as f64,
                     c.dir.display()
                 ))
                 .collect::<Vec<_>>()
@@ -456,7 +456,7 @@ mod tests {
         price: u64,
     ) -> DiskFootprint {
         let kept = level_rows.iter().copied().max().unwrap_or(0);
-        let (rows, drawn) = ((kept, price), (level_rows, price));
+        let (rows, drawn) = ((kept, price), (level_rows, price, 0));
         DiskFootprint::rows_once(source, selection, options, paths, rows, drawn).unwrap()
     }
 
@@ -503,8 +503,8 @@ mod tests {
         assert!(actual < file && file < copies, "{actual} {file} {copies}");
     }
 
-    /// #840: the file holds a row once whatever it draws, so only the export's
-    /// parts grow with the levels.
+    /// #840: the file holds a row once, and grows with the levels only by the
+    /// geometry they draw; the export's parts grow with all of a row.
     #[test]
     fn a_feature_once_file_is_priced_by_its_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -528,7 +528,7 @@ mod tests {
                 &options,
                 (&out, archive),
                 (100_000, 1_600),
-                (level_rows, 400),
+                (level_rows, 400, 100),
             )
             .unwrap();
             let of = |name| part(&disk, name);
@@ -541,11 +541,87 @@ mod tests {
         let archive = dir.path().join("out.pmtiles");
         let few = priced(&[10, 100_000], Some(&archive));
         let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
-        assert_eq!(few.0, many.0);
+        let added = |rows: u64| rows * 100;
+        assert_eq!(many.0 - few.0, added(300_000 - 100_010));
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
         assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
         let (file, no_archive, no_members) = priced(&[10, 100_000], None);
         assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
+    }
+
+    /// What is left out of the price after pass 1 is a disk that fills up
+    /// near the end of a run that was told it would fit.
+    #[test]
+    fn a_kept_file_is_smaller_than_its_price_after_pass_1() {
+        use super::super::convert::LevelPlan;
+        if !crate::test_log::install() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+        let at = |i: u32| (f64::from(i % 50) * 0.1, f64::from(i / 50) * 0.1);
+        // Coordinates that do not compress, and ones that do.
+        let ring = |i: u32, wobble: bool| {
+            let (x, y) = at(i);
+            let point = |k: u32| {
+                let t = f64::from(k) * std::f64::consts::TAU / 200.0;
+                let r = if wobble {
+                    0.04 + 0.004 * (f64::from(i * 200 + k) * 12.9898).sin()
+                } else {
+                    0.04
+                };
+                (x + r * t.cos(), y + r * t.sin())
+            };
+            Some(geo::Geometry::Polygon(geo::Polygon::new(
+                (0..200).map(point).collect(),
+                vec![],
+            )))
+        };
+        let chained = |i: u32| {
+            let (x, y) = at(i);
+            let vertex = |k: u32| (x + f64::from(k) * 0.01, y + 0.001 * f64::from(k % 2));
+            Some(geo::Geometry::LineString((0..=10).map(vertex).collect()))
+        };
+        let inputs: [(&str, Vec<_>); 4] = [
+            ("rough", (0..500).map(|i| ring(i, true)).collect()),
+            ("smooth", (0..500).map(|i| ring(i, false)).collect()),
+            ("lines", (0..5_000).map(chained).collect()),
+            (
+                "points",
+                (0..20_000)
+                    .map(|i| {
+                        let (x, y) = (f64::from(i).sin() * 9.0, f64::from(i).cos() * 9.0);
+                        Some(geo::Geometry::Point(geo::Point::new(x, y)))
+                    })
+                    .collect(),
+            ),
+        ];
+        let defaults = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 14,
+        });
+        let runs = [
+            ("defaults", defaults.clone()),
+            ("verbatim", defaults.verbatim()),
+        ];
+        for (name, geoms) in &inputs {
+            super::super::testutil::write_input(&input, geoms, true, None);
+            for (mode, options) in &runs {
+                crate::test_log::take_thread_lines();
+                crate::convert_to_overviews(&input, &out, options).unwrap();
+                let lines = crate::test_log::take_thread_lines();
+                let priced = lines
+                    .iter()
+                    .find_map(|l| {
+                        let part = l.split_once("after pass 1 projected footprint: ")?.1;
+                        let size = part.strip_prefix("intermediate overview ")?;
+                        size.split_once(" MiB")?.0.parse::<f64>().ok()
+                    })
+                    .unwrap_or_else(|| panic!("{lines:#?}"));
+                let written = std::fs::metadata(&out).unwrap().len() as f64 / f64::from(1 << 20);
+                assert!(written <= priced, "{name} {mode}: {written} > {priced} MiB");
+            }
+        }
     }
 
     #[test]

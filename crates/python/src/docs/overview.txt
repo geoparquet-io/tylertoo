@@ -134,7 +134,9 @@ Args:
         `bbox`. The mask's bbox skips row groups like `bbox`.
         Combines with `bbox` and `filter` by AND.
         A GeoParquet mask uses its declared CRS and the same reprojection
-        rules as input. The mask's edges are straight in its own CRS.
+        rules as input. The mask's edges are straight in lon/lat, or in Web
+        Mercator for an EPSG:3857 mask; one in another CRS is reprojected
+        to lon/lat vertex by vertex.
         WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input,
         otherwise lon/lat EPSG:4326, including for reprojected input.
     filter: SQL-style predicate, such as `"confidence > 0.8"`.

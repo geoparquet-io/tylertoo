@@ -3323,7 +3323,7 @@ pub(crate) fn run_stages(
         options,
         (output_path, archive),
         (rows, price),
-        (&level_rows, drawn_price),
+        (&level_rows, drawn_price, avg_geom_bytes.unwrap_or(0)),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {
         diagnostics.disk_shortage(message);
@@ -3405,7 +3405,7 @@ pub(crate) fn run_stages(
         diagnostics,
     );
     skipped.sort_by_key(|s| s.planned_level);
-    let total_rows = level_reports.iter().map(|l| l.feature_count).sum();
+    let drawn_features = level_reports.iter().map(|l| l.feature_count).sum();
 
     emit_profile_json(
         ProfileJsonContext {
@@ -3415,7 +3415,7 @@ pub(crate) fn run_stages(
             pass1_stage_secs: plan.pass1_stage_secs,
             assign_wall: plan.assign_wall,
             pass2_wall,
-            pass2_rows: total_rows,
+            pass2_rows: drawn_features,
             pass2_engine_timers: &timers,
             writer_finish_wall,
             start,
@@ -3431,7 +3431,7 @@ pub(crate) fn run_stages(
     );
     build_report(ConvertReportInputs {
         source,
-        total_rows,
+        drawn_features,
         total_vertices: level_reports.iter().map(|l| l.vertex_count).sum(),
         total_compressed_bytes: metadata
             .row_groups()
@@ -3584,7 +3584,7 @@ fn create_levels_writer(
             zstd_level: super::writer::DEFAULT_ZSTD_LEVEL,
             full_column_stats: options.full_column_stats,
             primary_column: preflight.descriptor.geometry_name().map(str::to_owned),
-            unknown_crs: super::convert::unknown_crs_columns(
+            other_geometries: super::convert::other_geometries(
                 preflight.descriptor.schema(),
                 preflight.geom_idx,
             ),
@@ -3653,7 +3653,7 @@ struct ConvertReportInputs<'a> {
     skipped: Vec<SkippedLevelReport>,
     num_features: usize,
     num_rows: usize,
-    total_rows: usize,
+    drawn_features: usize,
     total_vertices: usize,
     total_compressed_bytes: i64,
     row_groups_total: usize,
@@ -3675,7 +3675,7 @@ fn build_report(inputs: ConvertReportInputs<'_>) -> ConvertReport {
         skipped_empty_levels: inputs.skipped,
         input_features: inputs.num_features,
         input_rows: inputs.num_rows,
-        total_rows: inputs.total_rows,
+        drawn_features: inputs.drawn_features,
         total_vertices: inputs.total_vertices,
         total_compressed_bytes: inputs.total_compressed_bytes,
         row_groups_total: inputs.row_groups_total,

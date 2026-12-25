@@ -465,7 +465,13 @@ pub(crate) fn check_columns(
         return Ok(Ok(()));
     };
     // The tiles restore a renamed column's name where it is free (#359).
-    let options = without_category_counts(options, &[convert, &renamed]);
+    let mut first = renamed.clone();
+    if let Some(column) = &mut first.cluster_categories {
+        if let Some(source) = overview.renames().get(column) {
+            column.clone_from(source);
+        }
+    }
+    let options = without_category_counts(options, &[convert, &renamed, &first]);
     let clustering = clustering_provenance(&renamed);
     let resolve = |suppressed: HashSet<String>| {
         let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
