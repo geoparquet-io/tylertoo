@@ -9842,6 +9842,7 @@ fn coalescing_generalization(renames: Option<BTreeMap<String, String>>) -> Gener
         }),
         renamed_columns: renames,
         zoom_ceiling: None,
+        source_subset: false,
     }
 }
 

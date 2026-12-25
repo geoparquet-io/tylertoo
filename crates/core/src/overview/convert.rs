@@ -7765,6 +7765,7 @@ pub(super) fn build_generalization(
         // #541: set by the streaming pipeline only when a zoom ceiling
         // actually truncated the level plan (see `Generalization::zoom_ceiling`).
         zoom_ceiling: None,
+        source_subset: options.shard.is_some(),
     }
 }
 

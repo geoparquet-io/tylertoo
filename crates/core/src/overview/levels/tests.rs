@@ -1591,3 +1591,150 @@ fn batches_shaped_out_of_order_make_the_same_file() {
         assert!(std::fs::read(&one).unwrap() == std::fs::read(&two).unwrap());
     }
 }
+
+/// A conversion of clustered points, joined lines and small polygons, as one
+/// batch in input order, and its footer object.
+fn counted_file() -> (RecordBatch, String) {
+    use super::super::pass2_tests::{clustered, fixture, write, zooms};
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in"), dir.path().join("out"));
+    write(&input, &fixture());
+    let options = clustered(crate::ConvertOptions {
+        coalesce_lines: true,
+        ..zooms(2, 5)
+    });
+    let shape = super::super::stream::FileShape {
+        layout: Layout::Working,
+        extent: 4096,
+    };
+    super::super::convert::convert_to_overviews_shape(&input, &out, &options, shape).unwrap();
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
+    let meta = overviews_json(file.metadata()).unwrap().to_string();
+    let schema = file.schema().clone();
+    let batches: Vec<_> = file.build().unwrap().map(Result::unwrap).collect();
+    (concat_batches(&schema, &batches).unwrap(), meta)
+}
+
+/// What the check `rule` says of [`counted_file`] with `edit` made to child
+/// `level` of the count `column`; its footer has `meta.0` replaced by `meta.1`.
+fn of_counts(
+    rule: &str,
+    (column, level): (&str, usize),
+    edit: impl Fn(usize, Option<i64>) -> Option<i64>,
+    meta: (&str, &str),
+) -> Option<(bool, String)> {
+    let (batch, footer) = counted_file();
+    assert!(footer.contains(meta.0), "{footer}");
+    let schema = batch.schema();
+    let counts = batch.column_by_name(column).unwrap().as_struct();
+    let mut children = counts.columns().to_vec();
+    let own = children[level].data_type().clone();
+    let wide = arrow_cast::cast(&children[level], &DataType::Int64).unwrap();
+    let wide = wide.as_primitive::<Int64Type>();
+    let edited: Int64Array = (0..batch.num_rows())
+        .map(|r| edit(r, wide.is_valid(r).then(|| wide.value(r))))
+        .collect();
+    children[level] = arrow_cast::cast(&edited, &own).unwrap();
+    let field = schema.field_with_name(column).unwrap().clone();
+    let edited = arrow_array::StructArray::new(counts.fields().clone(), children, None);
+    let batch = replace(&batch, column, field, Arc::new(edited));
+    let path = tempfile::NamedTempFile::new().unwrap();
+    raw(path.path(), &[&batch], &footer.replace(meta.0, meta.1), "");
+    let report = crate::overview::check::validate_file(path.path()).unwrap();
+    let rows = report.check_passed("rows_match_footer");
+    assert_eq!(rows, Some(true), "{:?}", report.checks);
+    let check = report.checks.into_iter().find(|c| c.name == rule);
+    check.map(|c| (c.passed, c.message))
+}
+
+const POINTS: &str = "levels_point_count";
+const LINES: &str = "levels_coalesced_count";
+
+fn fails(found: Option<(bool, String)>, want: &str) {
+    let (passed, message) = found.expect("the check ran");
+    assert!(!passed && message.contains(want), "{message}\nwant {want}");
+}
+
+#[test]
+fn check_wants_a_count_of_at_least_one_where_a_row_draws() {
+    let zero = |_: usize, n: Option<i64>| n.map(|_| 0);
+    let of = |rule, at| of_counts(rule, at, zero, ("", ""));
+    let points = of("cluster_point_count_values", (POINTS, 0));
+    fails(points, "point_count is 0, below 1");
+    let lines = of("coalesce_count_values", (LINES, 0));
+    fails(lines, "coalesced_count is 0, below 1");
+    let none = of_counts("coalesce_count_values", (LINES, 1), |_, _| None, ("", ""));
+    fails(none, "no coalesced_count");
+}
+
+/// A file cut by a zoom ceiling ends at a level of clusters and chains.
+#[test]
+fn check_wants_a_count_of_one_at_a_whole_files_finest_level() {
+    let two = |_: usize, n: Option<i64>| n.map(|_| 2);
+    let rules = [
+        ("cluster_point_count_values", POINTS),
+        ("coalesce_count_values", LINES),
+    ];
+    for (rule, column) in rules {
+        let whole = of_counts(rule, (column, 3), two, ("", ""));
+        fails(whole, "is 2, but the finest level");
+        let cut = (r#""engine":"#, r#""zoom_ceiling":5,"engine":"#);
+        let (passed, message) = of_counts(rule, (column, 3), two, cut).unwrap();
+        assert!(passed, "{message}");
+    }
+}
+
+/// A shard's clusters can have members in another, so its levels differ.
+#[test]
+fn check_wants_every_level_to_stand_for_the_same_points() {
+    let rule = "cluster_sum_invariant";
+    let more = |_: usize, n: Option<i64>| n.map(|n| n + 1);
+    fails(
+        of_counts(rule, (POINTS, 1), more, ("", "")),
+        "level 1 stands for",
+    );
+    let huge = |_: usize, n: Option<i64>| n.map(|_| i64::MAX);
+    fails(of_counts(rule, (POINTS, 1), huge, ("", "")), "overflow");
+    let shard = (r#""engine":"#, r#""source_subset":true,"engine":"#);
+    let (passed, message) = of_counts(rule, (POINTS, 1), more, shard).unwrap();
+    assert!(passed, "{message}");
+    let cut = (r#""engine":"#, r#""zoom_ceiling":5,"engine":"#);
+    assert_eq!(of_counts(rule, (POINTS, 1), more, cut), None);
+}
+
+#[test]
+fn check_wants_categories_that_sum_to_their_count() {
+    let rule = "cluster_category_counts";
+    let of = |edit: &dyn Fn(usize, Option<i64>) -> Option<i64>| {
+        of_counts(rule, ("levels_kind:a", 0), edit, ("", ""))
+    };
+    fails(of(&|_, n| n.map(|n| n + 1)), "its categories sum to");
+    fails(of(&|_, n| n.map(|_| -1)), "\"kind:a\" is -1, below 0");
+}
+
+#[test]
+fn check_wants_the_count_columns_its_footer_names() {
+    let same = |_: usize, n: Option<i64>| n;
+    let named = [
+        (
+            "cluster_point_count_column",
+            r#""point_count_column":"point_count""#,
+        ),
+        (
+            "coalesce_count_column",
+            r#""coalesced_count_column":"coalesced_count""#,
+        ),
+    ];
+    for (rule, name) in named {
+        let other = name
+            .replace(r#"count""#, r#"count_""#)
+            .replace("column_", "column");
+        fails(
+            of_counts(rule, (POINTS, 0), same, (name, &other)),
+            "no column holds",
+        );
+    }
+    let values = (r#""values":["#, r#""values":["z","#);
+    let categories = of_counts("cluster_category_counts", (POINTS, 0), same, values);
+    fails(categories, "\"kind:z\"");
+}
