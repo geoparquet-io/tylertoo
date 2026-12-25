@@ -283,13 +283,23 @@ fn tiles_keep_overview_retains_and_matches_two_step() {
 /// the same archive: merged polygons, lines, and clustered points.
 #[test]
 fn the_three_ways_to_make_tiles_agree() {
-    let cases: [(&str, u8, &[&str]); 3] = [
-        ("ftw-moldova-z10.parquet", 6, &[]),
-        ("road-detections.parquet", 10, &["--profile", "bounded"]),
-        ("open-buildings.parquet", 10, &["--cluster"]),
+    type Case = (Option<std::path::PathBuf>, u8, &'static [&'static str]);
+    let cases: [Case; 3] = [
+        (fixture::realdata("ftw-moldova-z10.parquet"), 6, &[]),
+        (
+            fixture::realdata("road-detections.parquet"),
+            10,
+            &["--profile", "bounded"],
+        ),
+        // 9,598 points, 2 clusters at z0; committed, like the golden files.
+        (
+            Some(fixture::golden("../variable-depth/points.parquet")),
+            6,
+            &["--cluster"],
+        ),
     ];
-    for (name, max_zoom, flags) in cases {
-        let Some(input) = fixture::realdata(name) else {
+    for (input, max_zoom, flags) in cases {
+        let Some(input) = input else {
             continue;
         };
         let dir = tempfile::tempdir().expect("tempdir");
@@ -321,8 +331,11 @@ fn the_three_ways_to_make_tiles_agree() {
         .concat());
         let read = |path: &str| std::fs::read(path).expect("read the archive");
         let expected = read(&plain);
-        assert!(read(&kept) == expected, "{name} {flags:?}: --keep-overview");
-        assert!(read(&two_step) == expected, "{name} {flags:?}: two steps");
+        assert!(
+            read(&kept) == expected,
+            "{input} {flags:?}: --keep-overview"
+        );
+        assert!(read(&two_step) == expected, "{input} {flags:?}: two steps");
     }
 }
 
