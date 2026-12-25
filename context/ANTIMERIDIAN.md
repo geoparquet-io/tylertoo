@@ -58,6 +58,7 @@ group's statistics describe the stored coordinates, one world width
 from the tiles its wrapped copies land in. Convert counts a feature as out of
 range only past ±540° longitude, the reach of one wrap (for EPSG:3857, past
 ±3 × 20,037,508.34 m in x), so wrapped
+features are neither warned about as lost nor fatal to the all-lost
 gate. They are reported instead (#644): `ConvertReport::wrapped_features`
 counts every feature past ±180° but within ±540°, one `log::info!` names
 the first few rows and coordinates, and the CLI and Python reports show

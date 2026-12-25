@@ -36,6 +36,7 @@ memory-bounded (convert ~0.4 GB for a z0–6 pyramid, ~1.4 GB for z0–14; expor
 ladder (ranking, density budget, clustering, coalescing) the tile path never
 got. See `context/TILE_SIMPLIFY_POSTMORTEM.md` for why the tile-path quality
 work had already been excised.
+
 What survives:
 
 - **The `tiles` CLI subcommand** (and the bare `tylertoo in.parquet
@@ -130,7 +131,7 @@ confirmed this decision:
 | Profile | Grant | Meaning |
 | --- | --- | --- |
 | `speed` | `want` | No limit: export's stores in RAM, every knob at its maximum |
-| `bounded` | `auto`'s grant, cut to the phase's cap | Smallest footprint: at most 4 readers 4 batches deep, at most 4 batches in flight through pass 2 whatever `--in-flight-batches` asks for, 4 row-group encodes, export at its floors with one reader per level, and export's member stores spilled |
+| `bounded` | `auto`'s grant, cut to the phase's cap | Smallest footprint: at most 4 readers 4 batches deep, at most 4 batches in flight through pass 2 whatever `--in-flight-batches` asks for, 4 row-group encodes, export at its floors with one reader for the scan and at most 4 for a level, and export's member stores spilled |
 | `auto` (default) | what the phase's share affords, within `[floor, want]` | Sized to the machine: every decision fits the allowance, and an export store spills what does not |
 
 In one sentence: **`bounded` caps each phase at or below what the release
@@ -680,7 +681,10 @@ separate the levels.
 
 Every other level reads by itself, with `cores / 4` readers up to
 `LEVEL_READERS_MAX` (8), twice convert's limit, because such a read decodes
-many rows for each one it keeps. `bounded` uses one.
+many rows for each one it keeps. `bounded` uses at most 4
+(`READ_WORKERS_BOUNDED_MAX`), and one for the scan. With one reader per level,
+a level of 3.7M segments left 15 of 16 cores waiting; four readers took two thirds of the time
+at the same peak.
 
 **Property rows are packed bytes (#874).** Each source row's properties
 live in one immutable byte buffer, `PackedProps` in

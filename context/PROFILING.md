@@ -60,8 +60,8 @@ These are budget calculations, not a promise about total process memory.
 - `auto` sizes concurrency to the allowance. Export spills the members that
   do not fit.
 - `bounded` caps the read at 4 readers and 4 batches per reader, pass 2 at 4
-  batches in flight, and the writer at 4 row-group encodes. Export reads with
-  one reader and spills its member stores.
+  batches in flight, and the writer at 4 row-group encodes. Export scans with
+  one reader, reads a level with at most 4, and spills its member stores.
 - `speed` takes the requested concurrency and keeps export's members in RAM.
 
 All profiles retain minimum working units. A read or compute window needs
@@ -179,11 +179,13 @@ in memory and spills nothing.
 [`read.rs`](../crates/core/src/overview/read.rs) prices a decoded input row
 as `p = 2 × ceil(selected column bytes / selected rows) + 8 × columns`.
 It uses uncompressed footer bytes, or larger raw byte-array sizes.
-Generated integer count columns add 8 B each plus validity bits. A read
+Generated integer columns, such as the point count, add 8 B plus validity bits
+for each level. A read
 batch costs roughly `batch_rows × p`, capped at the reader's decoded-batch
 limit for admission. Each reader also holds its largest selected row group.
 The compute window prices a batch at `batch_rows × (1 + fanout) × p`.
-Here `fanout` counts planned output rows per input row across the levels.
+Here `fanout` is the price of an output row over the price of an input row:
+1, plus the share of the generated columns.
 
 The rows that wait are bounded by `GroupCap`
 ([`levels/writer.rs`](../crates/core/src/overview/levels/writer.rs)): when
@@ -218,8 +220,8 @@ held     = stored bytes/row + 224 + 24 × published properties
 encoding = 2 × stored bytes/row + 224 + 120 × published properties
 ```
 
-The default merge valve adds 400 B to `encoding`. At most one tile per core
-encodes at once, so a wave is priced at `held` for all its members and at
+The default merge valve adds 400 B to `encoding`. About one tile per core
+encodes at once, and a worker that waits inside a tile can start another. So a wave is priced at `held` for all its members and at
 `encoding` for those of its densest tiles, one per core plus a quarter. For a
 100-byte stored row with four properties, `held` = 420 B and `encoding` =
 1304 B with the merge valve. A million members then cost 0.42 GB while they
@@ -957,7 +959,7 @@ missing export line after a failed run is expected, not a profiling bug.
     "peak_rss_mib": 812.4,         // BOUNDARY-sampled peak (see below); null if unavailable
     "rss_sampler": {                // #571: the CONTINUOUS background sampler
       "interval_ms": 250,
-      "true_peak_mib": 940.7,      // max over EVERY sample of the export
+      "true_peak_mib": 880.2,      // max over EVERY sample of the export
       "phase_peaks_mib": {         // max RSS while each phase was current
         "scan": 210.5,
         "levels": 880.2,
