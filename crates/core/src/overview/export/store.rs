@@ -217,7 +217,7 @@ impl PruneRegion {
 
 /// Shared per-level context for partition processing.
 /// Deterministic work counts the #788 export tests pin (test builds only):
-/// what the duplicating-mode wave collect does, independent of timing.
+/// what the wave collect does, independent of timing.
 #[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub(super) struct ExportWorkTally {
@@ -552,7 +552,7 @@ pub(super) fn level_read_backing(
 
 /// Bounded-channel depth between the band reader thread and the clip/route
 /// consumer of the coarse levels' shared fill — the read/compute overlap and
-/// backpressure knob, mirroring `overview/pipeline.rs`.
+/// backpressure knob.
 pub(super) const SINGLE_READ_IN_FLIGHT: usize = 4;
 
 /// Bounded-channel depth between the reader thread and the consumer of one
@@ -876,7 +876,7 @@ impl MemberStore {
         let spill = match backing {
             SinkBacking::Ram => None,
             SinkBacking::Spill => {
-                let temp = super::super::pipeline::spill_temp_file(spill_dir)?;
+                let temp = spill_temp_file(spill_dir)?;
                 let writer = BufWriter::new(temp.reopen()?);
                 let read = temp.reopen()?;
                 Some(MemberSpill {
@@ -1212,4 +1212,30 @@ pub(super) fn encode_buckets(
             })
             .collect::<Result<_, _>>()
     })
+}
+
+/// Where a store holds its members until their tiles are built.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SinkBacking {
+    Ram,
+    /// A temporary file.
+    Spill,
+}
+
+/// A spill file under `spill_dir`, or the process temp dir when none is
+/// given (#427). Named so a leftover from a killed run is recognizable.
+pub(super) fn spill_temp_file(
+    spill_dir: Option<&Path>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = spill_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    tempfile::Builder::new()
+        .prefix("tylertoo-spill-")
+        .suffix(".arrow")
+        .tempfile_in(&dir)
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot create a spill file in {}: {e}", dir.display()),
+            )
+        })
 }

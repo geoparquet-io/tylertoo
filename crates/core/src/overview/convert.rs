@@ -21,9 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use arrow_select::take::take;
 use geo::BoundingRect;
 use geo::Geometry;
 use geo_traits::to_geo::ToGeoGeometry;
@@ -32,10 +31,6 @@ use geo_traits::{
     LineStringTrait, MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait,
     PolygonTrait,
 };
-use geoarrow::array::GeometryBuilder;
-use geoarrow::datatypes::GeometryType;
-use geoarrow_array::capacity::GeometryCapacity;
-use geoarrow_array::GeoArrowArray;
 
 use crate::input::InputSource;
 use crate::input_set::ConvertSource;
@@ -65,7 +60,7 @@ use super::level::{
     GeneralizationLevel, MemoryProfile, RankingProvenance, RepresentationBandProvenance,
     GSD_TILE_BASE,
 };
-use super::pipeline::{MemoryLimit, MemoryLimitSource};
+use super::memory_limit::{MemoryLimit, MemoryLimitSource};
 use super::properties::{PropertySelection, PropertySelectionError};
 use super::read::ReadPass;
 use super::simplify::{
@@ -733,7 +728,7 @@ pub struct ConvertOptions {
     /// in-order merge re-chunks their output into exactly the batch sequence
     /// one reader would have produced. Explicit values are honoured up to
     /// [`read_workers_ceiling`] and clamped (with a warning) above it. Ignored
-    /// for remote inputs (see `super::pipeline`).
+    /// for remote inputs.
     #[cfg_attr(feature = "cli", arg(
         long,
         value_name = "N|auto",
@@ -1316,7 +1311,7 @@ pub(super) fn run_cores_with(cores: usize, workers: Option<usize>) -> usize {
 /// CLI and Python do, before any I/O. Nested checks (`check()`) never apply:
 ///
 /// - `memory_limit`, when set, becomes the memory figure every probe reads
-///   ([`super::pipeline::set_memory_limit_option`]); unset leaves the
+///   ([`super::memory_limit::set_memory_limit_option`]); unset leaves the
 ///   figure as it was, so a run's internal options cannot clear it.
 /// - The global pool is built for `profile` and `workers`
 ///   ([`init_worker_pool`]) by the first call off any Rayon pool; a pool a
@@ -1331,7 +1326,7 @@ pub(super) fn apply_run_resources(
     workers: Option<usize>,
     memory_limit: Option<usize>,
 ) {
-    super::pipeline::set_memory_limit_option(memory_limit);
+    super::memory_limit::set_memory_limit_option(memory_limit);
     // `build_global` is itself once-only and synchronised: a concurrent
     // second caller waits for the first build, then keeps that pool.
     if rayon::current_thread_index().is_none() {
@@ -1376,7 +1371,7 @@ pub fn read_workers_ceiling() -> usize {
 /// the engine still bounds against the memory budget. Values above the
 /// ceiling are rejected by [`ConvertOptions::validate`].
 ///
-/// Output is byte-identical for every value — see `super::pipeline`'s
+/// Output is byte-identical for every value — see `super::read`'s
 /// in-order merge, and the `--read-workers 1` vs `4` byte comparison in
 /// `crates/cli/tests/thread_count_determinism.rs`.
 pub fn resolve_read_workers(requested: usize) -> usize {
@@ -3544,11 +3539,11 @@ pub fn convert_to_overviews(
     // downloaded at all.
     options.validate()?;
     let source = ConvertSource::resolve_path(input_path.as_ref())?;
-    convert_to_overviews_source_strategy(
+    convert_to_overviews_source_shape(
         &source,
         output_path.as_ref(),
         options,
-        super::stream::Pass2Strategy::product(),
+        super::stream::FileShape::product(),
     )
 }
 
@@ -3574,11 +3569,11 @@ pub fn convert_to_overviews_sources(
     output_path: &Path,
     options: &ConvertOptions,
 ) -> Result<ConvertReport, ConvertError> {
-    convert_to_overviews_source_strategy(
+    convert_to_overviews_source_shape(
         source,
         output_path,
         options,
-        super::stream::Pass2Strategy::product(),
+        super::stream::FileShape::product(),
     )
 }
 
@@ -3599,21 +3594,19 @@ pub fn convert_to_overviews_source(
     convert_to_overviews_sources(&ConvertSource::single(source.clone()), output_path, options)
 }
 
-/// [`convert_to_overviews`] over a path with an explicit pass-2
-/// [`Pass2Strategy`] — tests pin the serial reference strategy through the
-/// exact production setup.
+/// [`convert_to_overviews`] over a path to a file of any [`FileShape`].
 ///
-/// [`Pass2Strategy`]: super::stream::Pass2Strategy
+/// [`FileShape`]: super::stream::FileShape
 #[cfg(test)]
-pub(crate) fn convert_to_overviews_strategy(
+pub(crate) fn convert_to_overviews_shape(
     input_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
     let source = ConvertSource::resolve_path(input_path.as_ref())?;
-    convert_to_overviews_source_strategy(&source, output_path.as_ref(), options, strategy)
+    convert_to_overviews_source_shape(&source, output_path.as_ref(), options, shape)
 }
 
 /// Why the requested line coalescing will not run, or `None` when it will or
@@ -4477,7 +4470,7 @@ pub(super) fn rolling_window_bytes() -> u64 {
 /// the mode-combination checks, and the ladder/mode rewrites.
 ///
 /// Returns `Some(adjusted)` when a rewrite applied, `None` to use the options
-/// as given. Shared by [`convert_to_overviews_source_strategy`] and
+/// as given. Shared by [`convert_to_overviews_source_shape`] and
 /// [`write_convert_plan_sources`] (#560) so a plan-only run reaches pass 1
 /// through exactly the options a full run would — which is what makes the
 /// plan artifact byte-identical.
@@ -4501,17 +4494,17 @@ pub(super) fn normalize_convert_options(
     Ok(adjusted_for_ladder_and_mode(options).or(resolved))
 }
 
-pub(crate) fn convert_to_overviews_source_strategy(
+pub(crate) fn convert_to_overviews_source_shape(
     source: &ConvertSource,
     output_path: &Path,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
 ) -> Result<ConvertReport, ConvertError> {
     convert_to_overviews_source_diagnostics(
         source,
         output_path,
         options,
-        strategy,
+        shape,
         &crate::diagnostics::Diagnostics::default(),
         None,
     )
@@ -4531,7 +4524,7 @@ pub(crate) fn convert_to_overviews_for_archive(
         &ConvertSource::resolve_path(input)?,
         output_path,
         options,
-        super::stream::Pass2Strategy::of(false, extent),
+        super::stream::FileShape::of(false, extent),
         &crate::diagnostics::Diagnostics::default(),
         Some(archive),
     )
@@ -4541,7 +4534,7 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     source: &ConvertSource,
     output_path: &Path,
     options: &ConvertOptions,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
@@ -4551,26 +4544,19 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     let adjusted = normalize_convert_options(source, options, diagnostics)?;
     let options = adjusted.as_ref().unwrap_or(options);
     let validated = options.validate()?;
-    convert_to_overviews_validated(
-        source,
-        output_path,
-        &validated,
-        strategy,
-        diagnostics,
-        archive,
-    )
+    convert_to_overviews_validated(source, output_path, &validated, shape, diagnostics, archive)
 }
 
 fn convert_to_overviews_validated(
     source: &ConvertSource,
     output_path: &Path,
     config: &super::config::ValidatedConfig<'_, ConvertOptions>,
-    strategy: super::stream::Pass2Strategy,
+    shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
     archive: Option<&Path>,
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
-    super::stream::run_stages(source, output_path, config, strategy, diagnostics, archive)
+    super::stream::run_stages(source, (output_path, archive), config, shape, diagnostics)
 }
 
 /// Snapshot (and `log::info!`) the remote fetch counters at the end of a
@@ -5944,7 +5930,7 @@ pub fn pass1_memory_messages_for_docs() -> [String; 2] {
 /// #543 preflight: warn or fail fast when the pass-1 feature table (and the
 /// job around it) cannot fit. Everything is a parameter so tests never read
 /// the environment or a real probe; production passes
-/// [`super::pipeline::probe_preflight_memory_limit`] and
+/// [`super::memory_limit::probe_preflight_memory_limit`] and
 /// [`skip_memory_preflight_from_env`] through the shared preflight.
 ///
 /// Returns the verdict on the paths that survive it (#626 item 4): the
@@ -6384,47 +6370,6 @@ fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
     }
 }
 
-/// The CRS to stamp on the OUTPUT geometry field, as geoarrow extension
-/// metadata.
-///
-/// This is the ONLY thing that tells the overview file what coordinate system
-/// its numbers are in: the writer regenerates the file-level `geo` JSON from
-/// the schema it is handed, so a geometry field built with
-/// `Default::default()` metadata produces an overview with no `crs` key —
-/// which GeoParquet *defines* to mean OGC:CRS84 (#519). The overview stores
-/// EPSG:3857 whatever the input's CRS (#870), so that is a silent lie: the
-/// export reads metres as degrees, every feature falls outside the lon/lat
-/// world, and a *successful, empty* archive comes out.
-///
-/// The result is always PROJJSON, because
-/// `geoparquet`'s `DefaultCrsTransform` **silently drops** any other CRS
-/// representation on write (it does no conversion). So:
-///
-/// 1. an input `crs` that is already EPSG:3857 PROJJSON is carried verbatim —
-///    from the
-///    geometry field's own geoarrow extension metadata (a natively
-///    GeoArrow-typed input) or, far more commonly, from the file-level `geo`
-///    JSON's `columns[<name>].crs` (a WKB GeoParquet input, whose Arrow
-///    geometry field is a plain binary field);
-/// 2. anything else gets canonical EPSG:3857 PROJJSON.
-///
-/// `edges` is deliberately NOT carried: every generalization step (simplify,
-/// clip, coalesce, cluster) is planar, so the geometry this writes has planar
-/// edges whatever the input declared.
-pub(super) fn geometry_field_metadata(
-    schema: &Schema,
-    geom_idx: usize,
-) -> Arc<geoarrow::datatypes::Metadata> {
-    use geoarrow::datatypes::{Crs as GeoCrs, Metadata};
-
-    let projjson = declared_projjson(schema, geom_idx)
-        .filter(|v| {
-            crate::quality::classify_crs_projjson(v) == crate::quality::CrsKind::WebMercator
-        })
-        .unwrap_or_else(web_mercator_projjson);
-    Arc::new(Metadata::new(GeoCrs::from_projjson(projjson), None))
-}
-
 /// The CRS the geometry column `index` declares, when it is PROJJSON: in its
 /// field's extension metadata, or else in the `geo` key.
 fn declared_projjson(schema: &Schema, index: usize) -> Option<serde_json::Value> {
@@ -6547,20 +6492,6 @@ fn web_mercator_projjson() -> serde_json::Value {
     })
 }
 
-/// A mixed-`Geometry` GeoArrow field carrying the geoarrow extension metadata
-/// (`metadata`: the input geometry field's own CRS/edges, see
-/// [`geometry_field_metadata`] — never `Default::default()` for a real
-/// conversion).
-pub(super) fn mixed_geometry_field(
-    name: &str,
-    metadata: Arc<geoarrow::datatypes::Metadata>,
-) -> Arc<Field> {
-    use geoarrow_array::GeoArrowArray;
-    let typ = GeometryType::new(metadata);
-    let empty = GeometryBuilder::new(typ).with_prefer_multi(false).finish();
-    Arc::new(empty.data_type().to_field(name, true))
-}
-
 /// Build the writer source schema: original fields, geometry field replaced by
 /// the geoarrow-typed field, then the `input_row` field pass 2 appends (#768);
 /// no file-level metadata (the encoder regenerates it).
@@ -6588,187 +6519,12 @@ pub(super) fn build_source_schema(
     Schema::new(fields)
 }
 
-/// Assemble one level's record batch: non-geometry columns via `take` on the
-/// selected indices (preserving input order), geometry rebuilt from `geoms`.
-///
-/// `geoms` is `Arc<Geometry<f64>>` rather than an owned `Geometry<f64>`
-/// (#499): the pipelined cascade fold ([`super::stream::process_batch_cascade`])
-/// shares one allocation across every ladder level a feature survives
-/// unchanged, and this assembly step only ever needs a `&Geometry<f64>` to
-/// feed the Arrow builder — taking ownership here would force a clone right
-/// back out of the very allocation the fold shared to avoid.
-pub(super) fn build_level_batch(
-    source_schema: &Schema,
-    full: &RecordBatch,
-    non_geom_cols: &[usize],
-    geom_idx: usize,
-    indices: &[usize],
-    geoms: &[impl std::borrow::Borrow<Geometry<f64>>],
-) -> Result<RecordBatch, ConvertError> {
-    let take_idx = UInt32Array::from(indices.iter().map(|&i| i as u32).collect::<Vec<_>>());
-
-    // Build columns in the source schema order (geometry field kept in place).
-    let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(source_schema.fields().len());
-    let mut non_geom_iter = non_geom_cols.iter();
-    for i in 0..source_schema.fields().len() {
-        if i == geom_idx {
-            columns.push(build_geometry_column(source_schema, geom_idx, geoms)?);
-        } else {
-            let src_col = *non_geom_iter.next().expect("non-geom column index");
-            let taken = take(full.column(src_col).as_ref(), &take_idx, None)?;
-            columns.push(taken);
-        }
-    }
-    Ok(RecordBatch::try_new(
-        Arc::new(source_schema.clone()),
-        columns,
-    )?)
-}
-
-/// One level batch's geometry column, typed as `source_schema`'s geometry
-/// field.
-pub(super) fn build_geometry_column(
-    source_schema: &Schema,
-    geom_idx: usize,
-    geoms: &[impl std::borrow::Borrow<Geometry<f64>>],
-) -> Result<Arc<dyn Array>, ConvertError> {
-    // Same extension metadata as the field it fills (which
-    // `mixed_geometry_field` already stamped), so the array and the
-    // schema can never disagree about the CRS (#519).
-    let typ = GeometryType::new(Arc::new(
-        geoarrow::datatypes::Metadata::try_from(source_schema.field(geom_idx)).unwrap_or_default(),
-    ));
-    let invalid =
-        |e: &dyn std::fmt::Display| arrow_schema::ArrowError::InvalidArgumentError(e.to_string());
-    // Sized up front, so the coordinate buffers never grow by doubling: this
-    // runs once per level batch and per shared geometry pool (#852). A nested
-    // collection is flattened once per pass and dropped after its row, so a
-    // batch of them never holds a second copy of its coordinates.
-    let mut capacity = GeometryCapacity::new_empty();
-    for g in geoms {
-        with_member(g.borrow(), |m| capacity.add_geometry(Some(m))).map_err(|e| invalid(&e))?;
-    }
-    let mut b = GeometryBuilder::with_capacity(typ, capacity).with_prefer_multi(false);
-    for g in geoms {
-        with_member(g.borrow(), |m| b.push_geometry(Some(m))).map_err(|e| invalid(&e))?;
-    }
-    Ok(b.finish().to_array_ref())
-}
-
 /// `f` over `g` as the geometry column holds it: a nested collection
 /// flattened ([`flatten_nested_collections`]) for the call only.
 pub(super) fn with_member<R>(g: &Geometry<f64>, f: impl FnOnce(&Geometry<f64>) -> R) -> R {
     match flatten_nested_collections(g) {
-        Some(flat) => {
-            #[cfg(test)]
-            let _live = geometry_column_tests::LiveFlat::enter();
-            f(&flat)
-        }
+        Some(flat) => f(&flat),
         None => f(g),
-    }
-}
-
-#[cfg(test)]
-mod geometry_column_tests {
-    use super::*;
-    use std::cell::Cell;
-
-    thread_local! {
-        /// Flattened collections alive now, and the most at once.
-        static LIVE_FLAT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    }
-
-    /// Counts one flattened collection alive while it is held.
-    pub(super) struct LiveFlat;
-
-    impl LiveFlat {
-        pub(super) fn enter() -> Self {
-            LIVE_FLAT.with(|c| {
-                let (live, peak) = c.get();
-                c.set((live + 1, peak.max(live + 1)));
-            });
-            Self
-        }
-    }
-
-    impl Drop for LiveFlat {
-        fn drop(&mut self) {
-            LIVE_FLAT.with(|c| {
-                let (live, peak) = c.get();
-                c.set((live - 1, peak));
-            });
-        }
-    }
-
-    /// Codex review C1: a batch of nested collections is flattened one row
-    /// at a time, not held flattened while the whole column fills.
-    #[test]
-    fn a_batch_of_nested_collections_holds_one_flattened_row_at_a_time() {
-        let schema = Schema::new(vec![mixed_geometry_field("geometry", Default::default())]);
-        let p = |x: f64| Geometry::Point(geo::Point::new(x, 0.0));
-        let gc = |members| Geometry::GeometryCollection(geo::GeometryCollection::new_from(members));
-        let geoms: Vec<Geometry<f64>> = (0..100)
-            .map(|i| gc(vec![p(f64::from(i)), gc(vec![p(1.0), p(2.0)])]))
-            .collect();
-        LIVE_FLAT.with(|c| c.set((0, 0)));
-        build_geometry_column(&schema, 0, &geoms).unwrap();
-        assert_eq!(LIVE_FLAT.with(Cell::get), (0, 1));
-    }
-
-    /// The geometry column is sized from its geometries up front, so its
-    /// buffers never grow by doubling. A
-    /// level batch and the shared geometry pool (#852) both build here, once
-    /// per batch, and doubling was 4-30% of pass 2's allocation churn.
-    #[test]
-    fn the_geometry_column_holds_no_spare_capacity() {
-        let schema = Schema::new(vec![mixed_geometry_field("geometry", Default::default())]);
-        let geoms: Vec<Geometry<f64>> = (0..1000)
-            .map(|i| {
-                let x = f64::from(i);
-                match i % 3 {
-                    0 => Geometry::Point(geo::Point::new(x, 1.0)),
-                    1 => Geometry::LineString(geo::LineString::from(vec![
-                        (x, 0.0),
-                        (x + 1.0, 1.0),
-                        (x + 2.0, 0.5),
-                    ])),
-                    _ => Geometry::Polygon(geo::Polygon::new(
-                        geo::LineString::from(vec![
-                            (x, 0.0),
-                            (x + 1.0, 0.0),
-                            (x + 1.0, 1.0),
-                            (x, 0.0),
-                        ]),
-                        vec![],
-                    )),
-                }
-            })
-            .collect();
-        // A nested collection among them is flattened in place.
-        let mut geoms = geoms;
-        geoms[500] = Geometry::GeometryCollection(geo::GeometryCollection::new_from(vec![
-            Geometry::GeometryCollection(geo::GeometryCollection::new_from(vec![
-                Geometry::Point(geo::Point::new(1.0, 2.0)),
-                Geometry::Point(geo::Point::new(3.0, 4.0)),
-            ])),
-            Geometry::Point(geo::Point::new(5.0, 6.0)),
-        ]));
-        let column = build_geometry_column(&schema, 0, &geoms).unwrap();
-        let flat: Vec<Geometry<f64>> = geoms
-            .iter()
-            .map(|g| flatten_nested_collections(g).unwrap_or_else(|| g.clone()))
-            .collect();
-        let typ = GeometryType::new(Default::default());
-        let capacity = GeometryCapacity::from_geometries(flat.iter().map(Some)).unwrap();
-        let mut exact = GeometryBuilder::with_capacity(typ, capacity).with_prefer_multi(false);
-        exact.extend_from_iter(flat.iter().map(Some));
-        let exact = exact.finish().to_array_ref();
-        assert_eq!(column.as_ref(), exact.as_ref(), "the same geometries");
-        assert_eq!(
-            column.get_buffer_memory_size(),
-            exact.get_buffer_memory_size(),
-            "bytes held by the built column against one sized up front"
-        );
     }
 }
 
@@ -6951,7 +6707,7 @@ pub(super) fn append_point_count_field(
 /// Append the `point_count` column to a level batch and overwrite the
 /// accumulate columns for clustered rows (Q4).
 ///
-/// - `batch`: the level batch built by [`build_level_batch`] (base schema).
+/// - `batch`: the rows of one read batch (base schema).
 /// - `out_schema`: base schema + trailing `point_count` field.
 /// - `global_indices`: per batch row, the source-row index used as the
 ///   cluster-table key.
@@ -7445,21 +7201,6 @@ pub(super) fn append_coalesced_count_field(schema: &Schema) -> Schema {
         false,
     )));
     Schema::new(fields)
-}
-
-/// Append the `coalesced_count` column to a level batch: chain reps take
-/// their member count from `table`; every other row (non-lines, unmerged
-/// lines, canonical rows — `table` is `None` there) carries `1`.
-pub(super) fn apply_coalesced_count(
-    batch: RecordBatch,
-    out_schema: &Schema,
-    global_indices: &[usize],
-    table: Option<&CoalesceTable>,
-) -> Result<RecordBatch, ConvertError> {
-    debug_assert_eq!(batch.num_rows(), global_indices.len());
-    let mut columns: Vec<Arc<dyn Array>> = batch.columns().to_vec();
-    columns.push(coalesced_count_column(global_indices, table));
-    Ok(RecordBatch::try_new(Arc::new(out_schema.clone()), columns)?)
 }
 
 /// The `coalesced_count` column for rows `global_indices`: a chain rep's
@@ -8183,33 +7924,6 @@ fn find_confidence_column(
         }
     }
     None
-}
-
-/// Fill each level report's byte sizes by summing its row-group band from the
-/// output file's Parquet footer.
-pub(super) fn fill_level_bytes(
-    output_path: &Path,
-    meta: &super::level::OverviewsMeta,
-    reports: &mut [LevelReport],
-) -> Result<(), ConvertError> {
-    let file = std::fs::File::open(output_path)?;
-    let pmeta = tylertoo_io::read_parquet_metadata(&file)?;
-
-    let mut start = 0usize;
-    for (level, report) in meta.levels.iter().zip(reports.iter_mut()) {
-        let end = level.row_group_end as usize;
-        let mut uncompressed = 0i64;
-        let mut compressed = 0i64;
-        for rg in start..=end {
-            let rgm = pmeta.row_group(rg);
-            uncompressed += rgm.total_byte_size();
-            compressed += rgm.compressed_size();
-        }
-        report.uncompressed_bytes = uncompressed;
-        report.compressed_bytes = compressed;
-        start = end + 1;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -11100,9 +10814,9 @@ mod tests {
     /// FINER than the ceiling, so the unmaterialized prefix contains the
     /// cascade's revive-from-canonical branch: a small polygon drops at the
     /// finest geometry steps and is revived — from CANONICAL geometry — at
-    /// the band's first `Point` step, all inside the prefix the pipelined
-    /// engine folds before its first buffered level. Serial, Pipelined and
-    /// the full run must agree on every coarse level.
+    /// the band's first `Point` step, all inside the prefix that
+    /// pass 2 folds before the first level it writes. The capped and the full
+    /// run must agree on every coarse level.
     #[test]
     fn level_ceiling_matches_with_a_point_band_past_the_ceiling() {
         let dir = tempfile::tempdir().unwrap();
@@ -12449,7 +12163,7 @@ mod tests {
         );
     }
 
-    /// #519: whatever shape the input declares its CRS in, the OUTPUT
+    /// #519: whatever shape the input declares EPSG:3857 in, the output's
     /// geometry field must end up with PROJJSON — `geoparquet`'s default CRS
     /// transform silently drops every other representation on write, and a
     /// dropped 3857 declaration is the silent-empty-archive bug itself.
@@ -12472,18 +12186,16 @@ mod tests {
                 [("geo".to_string(), geo.to_string())].into_iter().collect(),
             )
         }
-        let projjson_of = |md: &geoarrow::datatypes::Metadata| -> Option<serde_json::Value> {
-            match md.crs().crs_value() {
-                Some(v @ serde_json::Value::Object(_)) => Some(v.clone()),
-                _ => None,
-            }
+        let written = |s: &Schema, crs: Crs| -> Option<serde_json::Value> {
+            let out = source_geometry_schema(s, 1, crs).unwrap();
+            let md = geoarrow::datatypes::Metadata::try_from(out.field(1)).unwrap();
+            md.crs().crs_value().cloned()
         };
 
         // A string CRS cannot survive the writer, so it is re-expressed as
         // canonical PROJJSON for the CRS the conversion ran in.
         let s = schema_with_crs(Some(serde_json::json!("EPSG:3857")));
-        let md = geometry_field_metadata(&s, 1);
-        let v = projjson_of(&md).expect("a 3857 overview must declare its CRS as PROJJSON");
+        let v = written(&s, Crs::Epsg3857).expect("a 3857 overview must declare its CRS");
         assert_eq!(
             crate::quality::classify_crs_projjson(&v),
             crate::quality::CrsKind::WebMercator
@@ -12497,23 +12209,23 @@ mod tests {
             "scope": "Web mapping and visualisation."
         });
         let s = schema_with_crs(Some(rich.clone()));
-        assert_eq!(projjson_of(&geometry_field_metadata(&s, 1)), Some(rich));
+        assert_eq!(written(&s, Crs::Epsg3857), Some(rich));
 
         // null / absent, 3857 session ⇒ still declared.
         for declared in [Some(serde_json::Value::Null), None] {
             let s = schema_with_crs(declared);
             assert!(
-                projjson_of(&geometry_field_metadata(&s, 1)).is_some(),
+                written(&s, Crs::Epsg3857).is_some(),
                 "a 3857 conversion must never emit an undeclared overview"
             );
         }
-        // A lon/lat input's own declaration does not describe the overview.
+        // A declaration of another CRS than the rows come in is not carried.
         let s = schema_with_crs(Some(serde_json::json!({
             "type": "GeographicCRS",
             "name": "WGS 84",
             "id": { "authority": "OGC", "code": "CRS84" }
         })));
-        let v = projjson_of(&geometry_field_metadata(&s, 1)).unwrap();
+        let v = written(&s, Crs::Epsg3857).unwrap();
         assert_eq!(
             crate::quality::classify_crs_projjson(&v),
             crate::quality::CrsKind::WebMercator

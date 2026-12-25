@@ -1211,7 +1211,7 @@ struct ZoomBuilder {
 impl ZoomBuilder {
     fn new(opts: &super::ExportOptions) -> Result<Self, super::ExportError> {
         Ok(Self {
-            writer: std::io::BufWriter::new(super::super::pipeline::spill_temp_file(
+            writer: std::io::BufWriter::new(super::store::spill_temp_file(
                 opts.spill_dir.as_deref(),
             )?),
             index: Vec::new(),
@@ -1543,8 +1543,7 @@ impl SpillBuckets {
         if new == 1 {
             self.tiles.insert(
                 key,
-                super::super::pipeline::spill_temp_file(self.spill_dir.as_deref())?
-                    .into_temp_path(),
+                super::store::spill_temp_file(self.spill_dir.as_deref())?.into_temp_path(),
             );
         }
         Ok(())

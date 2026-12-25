@@ -390,7 +390,7 @@ pub(super) fn memory_safe_wave(profile: MemoryProfile, budget: &MemoryBudget) ->
 }
 
 /// The auto partition-wave decision (#303): pure so it is unit-testable
-/// across the core-count × RAM grid, mirroring #294's `auto_backing`.
+/// across the core-count × RAM grid.
 ///
 /// `max(PARTITION_WAVE_MIN, min(cores, memory_safe_wave))` — cores are the
 /// useful upper bound (a wave wider than the core count gains nothing), the

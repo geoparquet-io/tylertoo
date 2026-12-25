@@ -1,5 +1,5 @@
-//! [`RowLevels`] against today's per-level selection
-//! ([`LevelStreamCtx::selects`]), over real pass-1 tables.
+//! [`RowLevels`] against one level's selection
+//! ([`Tables::selected`]), over real pass-1 tables.
 
 use super::super::convert::{ConvertOptions, LevelPlan};
 use super::super::entry::{band_counts, Draw, LevelState, RowLevels};
@@ -124,52 +124,23 @@ impl Tables {
         }
     }
 
-    /// What pass 2 draws for row `g` at emitted level `j` today.
-    fn today(&self, g: usize, j: usize) -> Option<Draw> {
-        let schema = Schema::empty();
-        let diagnostics = crate::diagnostics::Diagnostics::default();
-        let simplify = SimplifyOptions::default();
-        let level = &self.emitted[j];
-        let ctx = LevelStreamCtx {
-            diagnostics: &diagnostics,
-            source_schema: &schema,
-            cluster_schema: &schema,
-            out_schema: &schema,
-            non_geom_cols: &[],
-            geom_idx: 0,
-            min_levels: &self.min_levels,
-            orig_level: level.orig,
-            duplicating: true,
-            verbatim: false,
-            gsd_m: level.gsd,
-            zoom: level.zoom,
-            repr: Representation::Geometry,
-            crs: Crs::Epsg4326,
-            simplify: &simplify,
-            cluster_enabled: false,
-            cluster_table: None,
-            acc_cols: &[],
-            category_col: None,
-            coalesce_enabled: self.kinds.is_some(),
-            kinds: self.kinds.as_deref(),
-            coalesce_table: self.chains[j].as_ref(),
-            cascade_chain: &[],
-            carriers: &self.carriers[level.orig as usize],
-            pins: None,
-        };
+    /// What row `g` draws at emitted level `j`, from that level's tables.
+    fn selected(&self, g: usize, j: usize) -> Option<Draw> {
+        let level = self.emitted[j].orig;
         let line = self
             .kinds
             .as_ref()
             .is_some_and(|k| k[g] == FeatureKind::Line);
-        ctx.selects(g).then(|| {
-            if line && self.chains[j].is_some() {
-                Draw::Chain
-            } else if ctx.is_carrier_row(g) {
-                Draw::Square
-            } else {
-                Draw::Fold
-            }
-        })
+        if let Some(chains) = self.chains[j].as_ref().filter(|_| line) {
+            // Lines bypass the winner table where they are coalesced.
+            return chains.contains_key(&g).then_some(Draw::Chain);
+        }
+        if self.min_levels[g] <= level {
+            return Some(Draw::Fold);
+        }
+        self.carriers[level as usize]
+            .contains(g)
+            .then_some(Draw::Square)
     }
 }
 
@@ -193,7 +164,7 @@ fn explode(name: &str, t: &Tables) -> [usize; 5] {
     let entries = row_levels.entries();
     let mut counts = vec![0; levels.len()];
     for (g, &entry) in entries.iter().enumerate() {
-        let today: Vec<_> = (0..levels.len()).map(|j| t.today(g, j)).collect();
+        let today: Vec<_> = (0..levels.len()).map(|j| t.selected(g, j)).collect();
         let first = today.iter().position(Option::is_some);
         assert_eq!(
             (entry != UNASSIGNED_LEVEL).then_some(usize::from(entry)),

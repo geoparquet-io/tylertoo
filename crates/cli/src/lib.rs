@@ -3601,7 +3601,7 @@ mod tests {
     }
 
     /// Build convert options for `tiles` with the given flags, on a plain
-    /// duplicating z0-6 plan.
+    /// z0-6 plan.
     fn verbatim_opts(flags: &[&str]) -> tylertoo_core::internal::overview::convert::ConvertOptions {
         parse_tiles(flags)
             .tuning

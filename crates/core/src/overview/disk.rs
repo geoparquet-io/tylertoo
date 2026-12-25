@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::convert::{ConvertError, ConvertOptions};
-use super::level::{MemoryProfile, Mode};
+use super::level::MemoryProfile;
 use super::memory::MemoryBudget;
-use super::pipeline::{spill_bytes_per_arrow_byte, spill_codec};
-use super::stream::{select_row_groups_streaming, Pass2Strategy};
+use super::stream::select_row_groups_streaming;
 use super::tiles::SpaceRemedies;
 
 const MARGIN_DENOM: u64 = 20;
@@ -30,9 +29,6 @@ const OUTPUT_PER_INTERMEDIATE: (u64, u64) = (1, 2);
 // Upgrade by pricing `Partition::members` and the member codec at export.
 const MEMBER_SPILL_FACTOR: u64 = 3;
 
-/// One slot per buffered level; the separately streamed canonical is absent.
-pub(super) type DiskCheck<'a> = dyn FnMut(&[Option<u64>]) -> Result<(), ConvertError> + 'a;
-
 /// Warnings core emits through diagnostics reach both frontends.
 pub(super) const CORE_REMEDIES: SpaceRemedies<'_> = SpaceRemedies {
     spill_dir: "--spill-dir (CLI) or spill_dir (Python)",
@@ -45,80 +41,13 @@ pub(super) struct DiskFootprint {
     post_pass1: bool,
 }
 
-/// The same kept-row footprint, repriced when pass 2 first measures the
-/// selected properties. Both checks share one warning allowance.
-pub(super) struct DiskRecheck<'a> {
-    pub(super) source: &'a ConvertSource,
-    pub(super) selection: Option<&'a RowGroupSelection>,
-    pub(super) options: &'a ConvertOptions,
-    pub(super) overview: &'a Path,
-    pub(super) archive: Option<&'a Path>,
-    pub(super) level_rows: &'a [usize],
-    pub(super) spilling_levels: usize,
-    /// Original pass-1 whole-population price, retained for unseen levels.
-    pub(super) price: u64,
-    pub(super) prices: Vec<u64>,
-    pub(super) warned: bool,
-}
-
-impl DiskRecheck<'_> {
-    pub(super) fn check(
-        &mut self,
-        measured: &[Option<u64>],
-    ) -> Result<Option<String>, ConvertError> {
-        self.check_with(measured, |disk| disk.warning(CORE_REMEDIES))
-    }
-
-    pub(super) fn check_with(
-        &mut self,
-        measured: &[Option<u64>],
-        warning: impl FnOnce(&DiskFootprint) -> Option<String>,
-    ) -> Result<Option<String>, ConvertError> {
-        // Cheap coarse rows cannot discount unseen detail or filtered properties.
-        let fallback = measured
-            .iter()
-            .flatten()
-            .copied()
-            .fold(self.price, u64::max);
-        let mut prices: Vec<_> = (0..self.level_rows.len())
-            .map(|li| measured.get(li).copied().flatten().unwrap_or(fallback))
-            .collect();
-        if measured.len() + 1 == prices.len()
-            && self.level_rows[measured.len()] as u64
-                == self.source.selected_row_count(self.selection)?.max(0) as u64
-        {
-            // An unchanged whole source population retains its pass-1 bound;
-            // coalesced coarse rows can be much larger individually.
-            prices[measured.len()] = self.price;
-        }
-        if prices == self.prices {
-            return Ok(None);
-        }
-        let footprint = DiskFootprint::post_pass1(
-            self.source,
-            self.selection,
-            self.options,
-            (self.overview, self.archive),
-            self.level_rows,
-            self.spilling_levels,
-            &prices,
-        )?;
-        self.prices = prices;
-        // Constructing the footprint still logs its [disk] info line, even
-        // when the earlier check already warned.
-        let message = (!self.warned).then(|| warning(&footprint)).flatten();
-        self.warned |= message.is_some();
-        Ok(message)
-    }
-}
-
 #[derive(Debug)]
 struct Component {
     dir: PathBuf,
     name: &'static str,
     bytes: u64,
     projected: bool,
-    /// Coexistent bytes: pre-drain, each level's drain, then export.
+    /// Coexistent bytes: while the overview is written, then the export.
     /// Empty means this component is resident throughout.
     phases: Vec<u64>,
 }
@@ -162,11 +91,8 @@ impl RawSinkSize {
         let avg_geometry = geometry
             .filter(|_| rows > 0)
             .map(|bytes| bytes.div_ceil(rows));
-        let sink = MemoryBudget::with_available(None).sink_estimate(
-            Mode::Duplicating,
-            usize::try_from(rows).unwrap_or(usize::MAX),
-            avg_geometry,
-            None,
+        let sink = rows.saturating_mul(
+            MemoryBudget::with_available(None).output_row_bytes(avg_geometry, None),
         );
         // Arrow's native geometry and property buffers can exceed their
         // encoded Parquet weights. Never size from compressed input bytes.
@@ -222,13 +148,12 @@ fn intermediate_bytes_per_arrow_byte(compressed: u64, uncompressed: u64) -> f64 
 }
 
 impl DiskFootprint {
-    /// The footprint before anything is read, for an overview at a path that
-    /// the strategy writes.
+    /// The footprint before anything is read, for an overview at `overview`.
     pub(super) fn conversion(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
-        overview: Option<(&Path, Pass2Strategy)>,
+        overview: Option<&Path>,
     ) -> Result<Self, ConvertError> {
         // The `tiles` facade sizes before the passes select (#817 R1): select
         // here as they will, or a `--bbox` is sized as the whole input.
@@ -266,7 +191,7 @@ impl DiskFootprint {
             None => part_bytes.iter().fold(0, |a: u64, &b| a.saturating_add(b)),
         };
         footprint.add(&scratch, "staged input", staged, false);
-        if let Some((output, strategy)) = overview {
+        if let Some(output) = overview {
             let levels = options.levels.resolve(options.gsd_base)?;
             let retained: Vec<_> = levels
                 .iter()
@@ -276,31 +201,12 @@ impl DiskFootprint {
                         .is_none_or(|ceiling| zoom.is_none_or(|z| z <= ceiling))
                 })
                 .collect();
-            let canonical = retained.len() == levels.len();
-            let buffered = retained.len().saturating_sub(usize::from(canonical));
             let raw = RawSinkSize::from_source(source, selection, options)?;
             // Each row once and nothing spilled (#840), with the geometry that
             // each level draws, which is no larger packed than in the input.
             // The cluster counts are not known yet.
-            let (spill, intermediate) = if matches!(strategy, Pass2Strategy::RowsOnce { .. }) {
-                let drawn = raw.geometry.saturating_mul(retained.len() as u64);
-                (0, raw.bytes(1, 1).saturating_add(drawn))
-            } else {
-                let copies = |n: usize| {
-                    if matches!(Mode::Duplicating, Mode::Partitioning) {
-                        usize::from(n > 0)
-                    } else {
-                        n
-                    }
-                };
-                (
-                    raw.bytes(copies(buffered), buffered),
-                    raw.bytes(copies(retained.len()), retained.len()),
-                )
-            };
-            if spill > 0 && !matches!(options.profile, MemoryProfile::Speed) {
-                footprint.add(&scratch, "pass-2 spill", spill, true);
-            }
+            let drawn = raw.geometry.saturating_mul(retained.len() as u64);
+            let intermediate = raw.bytes(1, 1).saturating_add(drawn);
             // Raw bytes: an upper bound for either temp codec and a kept
             // ZSTD overview alike.
             footprint.add(
@@ -314,148 +220,12 @@ impl DiskFootprint {
         Ok(footprint)
     }
 
-    /// Recheck after assignment using kept rows and the spill reservation's
-    /// output-row price. Fully staged input already occupies disk, so the
-    /// probe's free bytes account for it; rolling windows were freed after
-    /// pass 1 and are staged again by each pass-2 read. Keep the raw framing
-    /// bound for both codecs.
-    pub(super) fn post_pass1(
-        source: &ConvertSource,
-        selection: Option<&RowGroupSelection>,
-        options: &ConvertOptions,
-        (overview, archive): (&Path, Option<&Path>),
-        level_rows: &[usize],
-        buffered_levels: usize,
-        output_row_bytes: &[u64],
-    ) -> Result<Self, ConvertError> {
-        let raw = RawSinkSize::from_source(source, selection, options)?;
-        debug_assert_eq!(level_rows.len(), output_row_bytes.len());
-        let bytes = |rows: usize, price: u64, factor: f64| {
-            ((rows as u64).saturating_mul(price) as f64 * factor).ceil() as u64
-        };
-        let intermediate: Vec<_> = level_rows
-            .iter()
-            .zip(output_row_bytes)
-            .map(|(&rows, &price)| {
-                bytes(rows, price, raw.intermediate_factor).saturating_add(raw.framing)
-            })
-            .collect();
-        let spill: Vec<_> = level_rows
-            .iter()
-            .zip(output_row_bytes)
-            .enumerate()
-            .map(|(li, (&rows, &price))| {
-                if li < buffered_levels && !matches!(options.profile, MemoryProfile::Speed) {
-                    bytes(
-                        rows,
-                        price,
-                        spill_bytes_per_arrow_byte(spill_codec(options.profile)),
-                    )
-                    .saturating_add(raw.framing)
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let sum = |bytes: &[u64]| bytes.iter().fold(0u64, |sum, &n| sum.saturating_add(n));
-        let mut remaining = sum(&spill);
-        let total = sum(&intermediate);
-        let output = total
-            .div_ceil(OUTPUT_PER_INTERMEDIATE.1)
-            .saturating_mul(OUTPUT_PER_INTERMEDIATE.0);
-        // run_pass2_buffered drains in order; drain_sink drops its NamedTempFile
-        // before advancing. run_pass2_levels streams canonical after the drain.
-        // Keep the current spill until its entire intermediate prefix is written.
-        let mut spill_phases = vec![remaining];
-        let mut intermediate_phases = vec![0];
-        let mut prefix = 0u64;
-        for (&s, &i) in spill.iter().zip(&intermediate) {
-            prefix = prefix.saturating_add(i);
-            spill_phases.push(remaining);
-            intermediate_phases.push(prefix);
-            remaining = remaining.saturating_sub(s);
-        }
-        spill_phases.push(0);
-        intermediate_phases.push(total);
-        // Only the export phase (the last) holds the archive and the member spill.
-        let phase_count = intermediate_phases.len();
-        let export_only = |bytes: u64| {
-            let mut phases = vec![0; phase_count];
-            *phases.last_mut().unwrap() = bytes;
-            phases
-        };
-        // `bounded` spills export's members: every level of a partitioning
-        // export, and any multi-wave level (fewer cores or less free RAM
-        // mean more waves) otherwise. Price the worst case: all levels'
-        // members (partitioning) or the largest level's, at the row price
-        // times [`MEMBER_SPILL_FACTOR`]; a feature split across partitions
-        // adds copies the row count does not see.
-        // shortcut: `auto` also spills when free RAM at export time is short,
-        // which the preflight cannot know; it is not priced. Upgrade with an
-        // export-time recheck.
-        let member_levels: Vec<u64> = level_rows
-            .iter()
-            .zip(output_row_bytes)
-            .map(|(&rows, &price)| {
-                (rows as u64)
-                    .saturating_mul(price)
-                    .saturating_mul(MEMBER_SPILL_FACTOR)
-            })
-            .collect();
-        let members = if !matches!(options.profile, MemoryProfile::Bounded) {
-            0
-        } else if matches!(Mode::Duplicating, Mode::Partitioning) {
-            sum(&member_levels)
-        } else {
-            member_levels.iter().copied().max().unwrap_or(0)
-        };
-        let mut footprint = Self {
-            post_pass1: true,
-            ..Self::default()
-        };
-        let scratch = options.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
-        if let Some(window) = source.rolling_stage_window() {
-            let part_bytes = source.staging_plan(selection)?.part_bytes();
-            let staged = super::read::rolling_peak_bytes(&part_bytes, window);
-            // The buffered levels share the first phase's read; each level
-            // past them reads the input again in its own phase.
-            let reads =
-                |phase| phase == 0 || (buffered_levels + 1..=level_rows.len()).contains(&phase);
-            let phases = (0..phase_count).map(|p| if reads(p) { staged } else { 0 });
-            footprint.add_phased(&scratch, "staged input", staged, phases.collect());
-        }
-        if !matches!(options.profile, MemoryProfile::Speed) {
-            footprint.add_phased(&scratch, "pass-2 spill", spill_phases[0], spill_phases);
-        }
-        footprint.add_phased(
-            parent_dir(overview),
-            "intermediate overview",
-            total,
-            intermediate_phases,
-        );
-        // A convert-only run never exports, so it has neither.
-        if let Some(archive) = archive {
-            footprint.add_phased(
-                parent_dir(archive),
-                "output archive",
-                output,
-                export_only(output),
-            );
-            footprint.add_phased(
-                &scratch,
-                "export member spill",
-                members,
-                export_only(members),
-            );
-        }
-        footprint.log_projection();
-        Ok(footprint)
-    }
-
-    /// [`post_pass1`](Self::post_pass1) for a feature-once file (#840): one
-    /// read, no spill, and `rows` rows of `price` bytes in the file, however
-    /// many of the levels' `level_rows` they draw. The archive and the
-    /// export's members still grow with the level rows, at `drawn_price`.
+    /// The footprint after the assignment, from the rows it kept. The file
+    /// holds `rows` rows of `price` bytes, however many of the levels'
+    /// `level_rows` they draw; the archive and the export's members grow with
+    /// the level rows, at `drawn_price`. Fully staged input already occupies
+    /// disk, so the probe's free bytes account for it; rolling windows were
+    /// freed after pass 1 and are staged again by the read.
     pub(super) fn rows_once(
         source: &ConvertSource,
         selection: Option<&RowGroupSelection>,
@@ -564,14 +334,6 @@ impl DiskFootprint {
         if bytes > 0 {
             self.components.last_mut().unwrap().phases = phases;
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn spill_bytes(&self) -> u64 {
-        self.components
-            .iter()
-            .filter(|c| c.name == "pass-2 spill")
-            .fold(0, |sum, c| sum.saturating_add(c.bytes))
     }
 
     pub(super) fn warning(&self, remedies: SpaceRemedies<'_>) -> Option<String> {
@@ -683,8 +445,29 @@ mod tests {
         keep_overview: "--keep-overview",
     };
 
-    /// #840: before the passes too, a feature-once file is priced without a
-    /// spill, above what it takes and below a copy of every row a level.
+    /// The footprint after pass 1 of rows of `price` bytes, every one of them
+    /// drawn at the level with the most.
+    fn after(
+        source: &ConvertSource,
+        selection: Option<&RowGroupSelection>,
+        options: &ConvertOptions,
+        paths: (&Path, Option<&Path>),
+        level_rows: &[usize],
+        price: u64,
+    ) -> DiskFootprint {
+        let kept = level_rows.iter().copied().max().unwrap_or(0);
+        let (rows, drawn) = ((kept, price), (level_rows, price));
+        DiskFootprint::rows_once(source, selection, options, paths, rows, drawn).unwrap()
+    }
+
+    /// The bytes of the component `name`, 0 where there is none.
+    fn part(disk: &DiskFootprint, name: &str) -> u64 {
+        let found = disk.components.iter().find(|c| c.name == name);
+        found.map_or(0, |c| c.bytes)
+    }
+
+    /// #840: before the passes too, the file is priced above what it takes and
+    /// below a copy of every row a level.
     #[test]
     fn a_feature_once_file_is_priced_before_the_passes() {
         use super::super::levels::writer::Layout;
@@ -706,26 +489,18 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 10,
             });
-        let once = Pass2Strategy::RowsOnce {
+        let source = ConvertSource::resolve_path(&input).unwrap();
+        let disk = DiskFootprint::conversion(&source, None, &options, Some(&out)).unwrap();
+        let file = part(&disk, "intermediate overview");
+        let raw = RawSinkSize::from_source(&source, None, &options).unwrap();
+        let shape = super::super::stream::FileShape {
             layout: Layout::Product,
             extent: 4096,
         };
-        let priced = |strategy| {
-            let source = ConvertSource::resolve_path(&input).unwrap();
-            let disk = DiskFootprint::conversion(&source, None, &options, Some((&out, strategy)));
-            let disk = disk.unwrap();
-            let file = disk
-                .components
-                .iter()
-                .find(|c| c.name == "intermediate overview");
-            (disk.spill_bytes(), file.unwrap().bytes)
-        };
-        let ((spill, file), old) = (priced(once), priced(Pass2Strategy::Pipelined));
-        super::super::convert::convert_to_overviews_strategy(&input, &out, &options, once).unwrap();
+        super::super::convert::convert_to_overviews_shape(&input, &out, &options, shape).unwrap();
         let actual = std::fs::metadata(&out).unwrap().len();
-        assert_eq!(spill, 0);
-        assert!(old.0 > 0);
-        assert!(actual < file && file < old.1, "{actual} {file} {old:?}");
+        let copies = raw.bytes(11, 11);
+        assert!(actual < file && file < copies, "{actual} {file} {copies}");
     }
 
     /// #840: the file holds a row once whatever it draws, so only the export's
@@ -756,15 +531,11 @@ mod tests {
                 (level_rows, 400),
             )
             .unwrap();
-            let of = |name| {
-                let found = disk.components.iter().find(|c| c.name == name);
-                found.map_or(0, |c| c.bytes)
-            };
+            let of = |name| part(&disk, name);
             (
                 of("intermediate overview"),
                 of("output archive"),
                 of("export member spill"),
-                of("pass-2 spill"),
             )
         };
         let archive = dir.path().join("out.pmtiles");
@@ -772,8 +543,8 @@ mod tests {
         let many = priced(&[100_000, 100_000, 100_000], Some(&archive));
         assert_eq!(few.0, many.0);
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
-        assert_eq!((few.2, few.3), (100_000 * 400 * MEMBER_SPILL_FACTOR, 0));
-        let (file, no_archive, no_members, _) = priced(&[10, 100_000], None);
+        assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
+        let (file, no_archive, no_members) = priced(&[10, 100_000], None);
         assert_eq!((file, no_archive, no_members), (few.0, 0, 0));
     }
 
@@ -790,16 +561,14 @@ mod tests {
         );
         let source = ConvertSource::resolve_path(&input).unwrap();
         crate::test_log::take_thread_lines();
-        let disk = DiskFootprint::post_pass1(
+        let disk = after(
             &source,
             None,
             &ConvertOptions::default(),
             (&dir.path().join("out.parquet"), None),
             &[1_000, 40_000],
-            1,
-            &[1_600; 2],
-        )
-        .unwrap();
+            1_600,
+        );
         assert!(!disk
             .components
             .iter()
@@ -835,16 +604,14 @@ mod tests {
                 profile,
                 ..ConvertOptions::default()
             };
-            DiskFootprint::post_pass1(
+            after(
                 &source,
                 None,
                 &options,
                 (&dir.path().join("out.parquet"), Some(&archive)),
                 &[1_000, 40_000],
-                1,
-                &[1_600; 2],
+                1_600,
             )
-            .unwrap()
             .components
             .iter()
             .find(|c| c.name == "export member spill")
@@ -863,7 +630,7 @@ mod tests {
     fn projection_log_does_not_claim_a_cross_volume_peak() {
         let logging = crate::test_log::install();
         let mut disk = DiskFootprint::default();
-        disk.add(Path::new("/scratch"), "pass-2 spill", 100, true);
+        disk.add(Path::new("/scratch"), "export member spill", 100, true);
         disk.add(Path::new("/output"), "intermediate overview", 200, true);
         disk.add(Path::new("/staging"), "staged input", 300, false);
         crate::test_log::take_thread_lines();
@@ -874,178 +641,14 @@ mod tests {
                 .iter()
                 .find(|line| line.starts_with("[disk]"))
                 .unwrap();
-            assert!(line.contains("pass-2 spill") && line.contains("intermediate overview"));
+            assert!(line.contains("export member spill") && line.contains("intermediate overview"));
             assert!(!line.contains("staged input"), "{line}");
             assert!(!line.contains("simultaneous peak"), "{line}");
         }
     }
 
     #[test]
-    fn measured_prices_weight_levels_and_protect_unseen_and_canonical_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.parquet");
-        super::super::testutil::write_input(
-            &input,
-            &vec![Some(geo::Geometry::Point(geo::Point::new(1., 2.))); 10],
-            false,
-            None,
-        );
-        let source = ConvertSource::resolve_path(&input).unwrap();
-        let options = ConvertOptions::default();
-        let output = dir.path().join("out.parquet");
-        let framing = RawSinkSize::from_source(&source, None, &options)
-            .unwrap()
-            .framing;
-        let mut recheck = DiskRecheck {
-            source: &source,
-            selection: None,
-            options: &options,
-            overview: &output,
-            archive: None,
-            level_rows: &[2, 3, 5, 7],
-            spilling_levels: 3,
-            price: 100,
-            prices: Vec::new(),
-            warned: false,
-        };
-        for (measured, expected) in [
-            ([Some(10), None, Some(20)], [10, 100, 20, 100]),
-            ([Some(10), None, Some(200)], [10, 200, 200, 200]),
-        ] {
-            recheck
-                .check_with(&measured, |disk| {
-                    assert_eq!(
-                        disk.spill_bytes(),
-                        2 * expected[0] + 3 * expected[1] + 5 * expected[2] + 3 * framing
-                    );
-                    assert_eq!(
-                        disk.components
-                            .iter()
-                            .find(|c| c.name == "intermediate overview")
-                            .unwrap()
-                            .bytes,
-                        2 * expected[0]
-                            + 3 * expected[1]
-                            + 5 * expected[2]
-                            + 7 * expected[3]
-                            + 4 * framing
-                    );
-                    None
-                })
-                .unwrap();
-            assert_eq!(recheck.prices, expected);
-        }
-        // The final level is separately streamed and retains ALL source rows.
-        recheck.level_rows = &[2, 3, 5, 10];
-        recheck
-            .check_with(&[Some(10), None, Some(200)], |_| None)
-            .unwrap();
-        assert_eq!(recheck.prices, [10, 200, 200, 100]);
-    }
-
-    #[test]
-    fn lifecycle_keeps_the_current_spill_through_its_drain() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.parquet");
-        super::super::testutil::write_input(
-            &input,
-            &[Some(geo::Geometry::Point(geo::Point::new(1., 2.)))],
-            false,
-            None,
-        );
-        let source = ConvertSource::resolve_path(&input).unwrap();
-        let options = ConvertOptions::default();
-        let raw = RawSinkSize::from_source(&source, None, &options).unwrap();
-        let disk = DiskFootprint::post_pass1(
-            &source,
-            None,
-            &options,
-            (&dir.path().join("out.parquet"), None),
-            &[40_000, 1_000, 1],
-            2,
-            &[1_600; 3],
-        )
-        .unwrap();
-        // The first drain dominates: both spills still exist when I_0 finishes.
-        let peak = disk.spill_bytes()
-            + (40_000.0 * 1_600.0 * raw.intermediate_factor).ceil() as u64
-            + raw.framing;
-        let need = peak + peak / MARGIN_DENOM;
-        assert!(disk
-            .warning_with(REMEDIES, |_| Some(("same".into(), need)))
-            .is_none());
-        assert!(disk
-            .warning_with(REMEDIES, |_| Some(("same".into(), need - 1)))
-            .is_some());
-    }
-
-    #[test]
-    fn lifecycle_releases_spill_before_canonical_and_groups_each_volume() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.parquet");
-        super::super::testutil::write_input(
-            &input,
-            &[Some(geo::Geometry::Point(geo::Point::new(1., 2.)))],
-            false,
-            None,
-        );
-        let source = ConvertSource::resolve_path(&input).unwrap();
-        let options = ConvertOptions {
-            spill_dir: Some(dir.path().join("scratch")),
-            ..Default::default()
-        };
-        let mut disk = DiskFootprint::post_pass1(
-            &source,
-            None,
-            &options,
-            (&dir.path().join("out.parquet"), None),
-            &[1_000, 2_000, 40_000],
-            2,
-            &[1_600; 3],
-        )
-        .unwrap();
-        let intermediate = disk
-            .components
-            .iter()
-            .find(|c| c.name == "intermediate overview")
-            .unwrap()
-            .bytes;
-        let need = intermediate + intermediate / MARGIN_DENOM;
-        assert!(disk
-            .warning_with(REMEDIES, |_| Some(("same".into(), need)))
-            .is_none());
-        assert!(disk
-            .warning_with(REMEDIES, |_| Some(("same".into(), need - 1)))
-            .is_some());
-        let spill = disk.spill_bytes();
-        // Spill on its own volume needs its full maximum, independently of I.
-        let separate = |p: &Path| {
-            let bytes = if p == options.spill_dir.as_ref().unwrap() {
-                spill
-            } else {
-                intermediate
-            };
-            Some((p.display().to_string(), bytes + bytes / MARGIN_DENOM))
-        };
-        assert!(disk.warning_with(REMEDIES, separate).is_none());
-        assert!(disk
-            .warning_with(REMEDIES, |p| {
-                let (key, free) = separate(p).unwrap();
-                Some((
-                    key,
-                    free - u64::from(p == options.spill_dir.as_ref().unwrap()),
-                ))
-            })
-            .is_some());
-        // Fixed staging remains resident at every phase.
-        disk.add(dir.path(), "staged layers", 100, false);
-        assert!(disk
-            .warning_with(REMEDIES, |_| Some(("same".into(), need)))
-            .is_some());
-    }
-
-    #[test]
-    fn export_output_exceeds_the_intermediate_dominated_conversion_peak() {
+    fn the_export_needs_its_output_beside_the_whole_intermediate() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("input.parquet");
         super::super::testutil::write_input(
@@ -1056,16 +659,14 @@ mod tests {
         );
         let source = ConvertSource::resolve_path(&input).unwrap();
         let archive = dir.path().join("tiles/out.pmtiles");
-        let disk = DiskFootprint::post_pass1(
+        let mut disk = after(
             &source,
             None,
             &ConvertOptions::default(),
             (&dir.path().join("out.parquet"), Some(archive.as_path())),
-            &[1_000, 40_000],
-            1,
-            &[1_600; 2],
-        )
-        .unwrap();
+            &[40_000],
+            1_600,
+        );
         let intermediate = disk
             .components
             .iter()
@@ -1113,10 +714,15 @@ mod tests {
         assert!(disk
             .warning_with(REMEDIES, |_| Some(("same".into(), peak + peak / 20 - 1)))
             .is_some());
+        // Fixed staging stays through every phase.
+        disk.add(dir.path(), "staged layers", 100, false);
+        assert!(disk
+            .warning_with(REMEDIES, |_| Some(("same".into(), peak + peak / 20)))
+            .is_some());
     }
 
     #[test]
-    fn recheck_warning_names_cli_and_python_remedies() {
+    fn the_warning_after_pass1_names_cli_and_python_remedies() {
         use crate::diagnostics::{Diagnostic, Diagnostics};
 
         let logging = crate::test_log::install();
@@ -1131,57 +737,49 @@ mod tests {
         let source = ConvertSource::resolve_path(&input).unwrap();
         let options = ConvertOptions::default();
         let output = dir.path().join("out.parquet");
-        // Exercise both the initial and measured-price rechecks. A huge
-        // synthetic row price forces a warning without writing any output.
-        for price in [0, 1_600] {
-            let mut recheck = DiskRecheck {
-                source: &source,
-                selection: None,
-                options: &options,
-                overview: &output,
-                archive: None,
-                level_rows: &[1, 1],
-                spilling_levels: 1,
-                price,
-                prices: Vec::new(),
-                warned: false,
-            };
-            let warning = recheck.check(&[Some(u64::MAX / 4); 2]).unwrap().unwrap();
-            assert!(warning.contains("after pass 1"), "{warning}");
-            assert!(
-                warning.contains("--spill-dir (CLI) or spill_dir (Python)"),
-                "{warning}"
-            );
-            assert!(
-                warning.contains("--keep-overview (CLI) or keep_overview (Python)"),
-                "{warning}"
-            );
-            let diagnostics = Diagnostics::default();
-            crate::test_log::take_thread_lines();
-            diagnostics.disk_shortage(warning.clone());
-            diagnostics.disk_shortage(warning.clone());
-            assert!(recheck.check(&[Some(u64::MAX / 2); 2]).unwrap().is_none());
+        // A huge row price forces a warning without writing any output.
+        let disk = after(
+            &source,
+            None,
+            &options,
+            (&output, None),
+            &[1, 1],
+            u64::MAX / 4,
+        );
+        let warning = disk.warning(CORE_REMEDIES).unwrap();
+        assert!(warning.contains("after pass 1"), "{warning}");
+        assert!(
+            warning.contains("--spill-dir (CLI) or spill_dir (Python)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("--keep-overview (CLI) or keep_overview (Python)"),
+            "{warning}"
+        );
+        let diagnostics = Diagnostics::default();
+        crate::test_log::take_thread_lines();
+        diagnostics.disk_shortage(warning.clone());
+        diagnostics.disk_shortage(warning.clone());
+        assert_eq!(
+            diagnostics.snapshot(),
+            vec![Diagnostic::DiskShortage {
+                count: 1,
+                message: warning.clone(),
+            }]
+        );
+        assert!(diagnostics.snapshot_for_plan().is_empty());
+        assert_eq!(
+            serde_json::to_value(&diagnostics.snapshot()[0]).unwrap(),
+            serde_json::json!({"kind": "disk_shortage", "count": 1, "message": warning})
+        );
+        if logging {
             assert_eq!(
-                diagnostics.snapshot(),
-                vec![Diagnostic::DiskShortage {
-                    count: 1,
-                    message: warning.clone(),
-                }]
+                crate::test_log::take_thread_lines()
+                    .iter()
+                    .filter(|line| line.contains("may not fit"))
+                    .count(),
+                1
             );
-            assert!(diagnostics.snapshot_for_plan().is_empty());
-            assert_eq!(
-                serde_json::to_value(&diagnostics.snapshot()[0]).unwrap(),
-                serde_json::json!({"kind": "disk_shortage", "count": 1, "message": warning})
-            );
-            if logging {
-                assert_eq!(
-                    crate::test_log::take_thread_lines()
-                        .iter()
-                        .filter(|line| line.contains("may not fit"))
-                        .count(),
-                    1
-                );
-            }
         }
         assert!(!output.exists());
     }
@@ -1201,22 +799,16 @@ mod tests {
         let options = ConvertOptions::default();
         let output = dir.path().join("out.parquet");
         crate::test_log::take_thread_lines();
-        let mut before = DiskFootprint::conversion(
-            &source,
-            None,
-            &options,
-            Some((&output, Pass2Strategy::Pipelined)),
-        )
-        .unwrap();
+        let mut before = DiskFootprint::conversion(&source, None, &options, Some(&output)).unwrap();
         assert!(before
             .warning_with(REMEDIES, |_| Some(("one".into(), 0)))
             .is_none());
         if logging {
             let lines = crate::test_log::take_thread_lines();
             assert!(
-                lines.iter().any(|line| line.starts_with("[disk]")
-                    && line.contains("pass-2 spill")
-                    && line.contains("intermediate overview")),
+                lines.iter().any(
+                    |line| line.starts_with("[disk]") && line.contains("intermediate overview")
+                ),
                 "{lines:#?}"
             );
         }
@@ -1238,108 +830,16 @@ mod tests {
                 .unwrap();
             assert!(warning.contains("staged input") && warning.contains("staged layers"));
             assert!(warning.contains(remedies.spill_dir));
-            assert!(
-                !warning.contains("pass-2 spill") && !warning.contains("intermediate overview")
-            );
+            assert!(!warning.contains("intermediate overview"), "{warning}");
         }
         // The unfiltered run still gets a shortage warning before pass 2.
-        let after = DiskFootprint::post_pass1(
-            &source,
-            None,
-            &options,
-            (&output, None),
-            &[1, 1],
-            1,
-            &[1_600; 2],
-        )
-        .unwrap();
-        let warning = after
+        let warning = after(&source, None, &options, (&output, None), &[1, 1], 1_600)
             .warning_with(REMEDIES, |_| Some(("one".into(), 0)))
             .unwrap();
         assert!(warning.contains("after pass 1"), "{warning}");
-        assert!(warning.contains("pass-2 spill") && warning.contains("intermediate overview"));
+        assert!(warning.contains("intermediate overview"), "{warning}");
         assert!(warning.contains("need approximately"), "{warning}");
         assert!(!output.exists(), "the recheck precedes pass-2 output");
-    }
-
-    #[test]
-    fn post_pass1_counts_only_spilling_levels() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.parquet");
-        super::super::testutil::write_input(
-            &input,
-            &[Some(geo::Geometry::Point(geo::Point::new(1.0, 2.0)))],
-            false,
-            None,
-        );
-        let source = ConvertSource::resolve_path(&input).unwrap();
-        let options = ConvertOptions {
-            profile: MemoryProfile::Auto,
-            ..ConvertOptions::default()
-        };
-        let output = dir.path().join("out.parquet");
-        for buffered_levels in [0, 1] {
-            let footprint = DiskFootprint::post_pass1(
-                &source,
-                None,
-                &options,
-                (&output, None),
-                &[1, 1],
-                buffered_levels,
-                &[1_600; 2],
-            )
-            .unwrap();
-            assert_eq!(
-                footprint
-                    .components
-                    .iter()
-                    .any(|c| c.name == "pass-2 spill"),
-                buffered_levels > 0
-            );
-            assert!(footprint
-                .components
-                .iter()
-                .any(|c| c.name == "intermediate overview"));
-        }
-    }
-
-    #[test]
-    fn post_pass1_spill_uses_the_shared_codec_price_and_raw_framing() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.parquet");
-        super::super::testutil::write_input(
-            &input,
-            &[Some(geo::Geometry::Point(geo::Point::new(1.0, 2.0)))],
-            false,
-            None,
-        );
-        let source = ConvertSource::resolve_path(&input).unwrap();
-        for profile in [MemoryProfile::Auto, MemoryProfile::Bounded] {
-            let options = ConvertOptions {
-                profile,
-                ..ConvertOptions::default()
-            };
-            let framing = RawSinkSize::from_source(&source, None, &options)
-                .unwrap()
-                .framing;
-            let footprint = DiskFootprint::post_pass1(
-                &source,
-                None,
-                &options,
-                (&dir.path().join("out.parquet"), None),
-                &[10, 20],
-                1,
-                &[1_600; 2],
-            )
-            .unwrap();
-            let factor = super::super::pipeline::spill_bytes_per_arrow_byte(
-                super::super::pipeline::spill_codec(profile),
-            );
-            assert_eq!(
-                footprint.spill_bytes(),
-                (16_000.0 * factor) as u64 + framing
-            );
-        }
     }
 
     #[test]
@@ -1358,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn post_pass1_intermediate_prices_selected_compressed_payload() {
+    fn the_intermediate_prices_the_selected_compressed_payload() {
         use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
         use std::sync::Arc;
         use tylertoo_io::{OverviewCompression, OverviewWriteOptions};
@@ -1413,16 +913,14 @@ mod tests {
         assert!(source.selected_column_bytes(Some(&selection), 0).unwrap() > uncompressed);
         let options = ConvertOptions::default();
         let raw = RawSinkSize::from_source(&source, Some(&selection), &options).unwrap();
-        let footprint = DiskFootprint::post_pass1(
+        let footprint = after(
             &source,
             Some(&selection),
             &options,
             (&dir.path().join("out.parquet"), None),
             &[80, 90],
-            1,
-            &[1_600; 2],
-        )
-        .unwrap();
+            1_600,
+        );
         let intermediate = footprint
             .components
             .iter()
@@ -1431,13 +929,13 @@ mod tests {
         let factor = (2.0 * compressed as f64 / uncompressed as f64).min(1.0);
         assert_eq!(
             intermediate.bytes,
-            (170.0 * 1_600.0 * factor).ceil() as u64 + 2 * raw.framing
+            (90.0 * 1_600.0 * factor).ceil() as u64 + raw.framing
         );
     }
 
     #[test]
-    fn post_pass1_auto_ram_run_has_no_spill_component() {
-        use super::super::convert::{convert_to_overviews_strategy, LevelPlan};
+    fn a_run_logs_its_footprint_after_pass1() {
+        use super::super::convert::{convert_to_overviews_shape, LevelPlan};
 
         let logging = crate::test_log::install();
         let dir = tempfile::tempdir().unwrap();
@@ -1457,30 +955,25 @@ mod tests {
         };
         crate::test_log::take_thread_lines();
         let out = dir.path().join("out.parquet");
-        convert_to_overviews_strategy(&input, out, &options, Pass2Strategy::Pipelined).unwrap();
+        let shape = super::super::stream::FileShape::of(true, 4096);
+        convert_to_overviews_shape(&input, out, &options, shape).unwrap();
         if logging {
             let lines = crate::test_log::take_thread_lines();
-            let backing = lines
-                .iter()
-                .position(|line| line.starts_with("[convert] pass2 auto") && line.contains("→ Ram"))
-                .unwrap_or_else(|| panic!("{lines:#?}"));
             let recheck = lines
                 .iter()
                 .position(|line| line.starts_with("[disk] after pass 1 projected footprint:"))
                 .unwrap();
             let footprint = &lines[recheck];
             assert!(footprint.contains("intermediate overview"), "{footprint}");
-            assert!(!footprint.contains("pass-2 spill"), "{footprint}");
             assert!(!footprint.contains("output archive"), "{footprint}");
-            assert!(backing < recheck, "{lines:#?}");
         }
     }
 
-    /// Rolling windows are gone by the recheck and come back with every
-    /// pass-2 read, so it counts them next to what is on disk by then.
+    /// Rolling windows are gone after pass 1 and come back with pass 2's read,
+    /// so they count next to what is on disk by then.
     #[cfg(feature = "remote")]
     #[test]
-    fn post_pass1_counts_the_rolling_windows_pass_2_stages() {
+    fn the_rolling_windows_that_pass_2_stages_count() {
         use super::super::convert::LevelPlan;
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
@@ -1499,10 +992,7 @@ mod tests {
         let staged = |window| {
             source.set_rolling_stage_window(window);
             let paths = (output.as_path(), None);
-            let rows = [10; 3];
-            let footprint =
-                DiskFootprint::post_pass1(&source, None, &options, paths, &rows, 2, &[100; 3])
-                    .unwrap();
+            let footprint = after(&source, None, &options, paths, &[10; 3], 100);
             let part = footprint
                 .components
                 .into_iter()
@@ -1511,12 +1001,12 @@ mod tests {
         };
         assert_eq!(staged(None), None);
         let window = source.bytes_to_stage(None).unwrap();
-        // Two buffered levels, then the canonical one, then the export.
-        assert_eq!(staged(Some(1)), Some(vec![window, 0, 0, window, 0]));
+        // The read that writes the file, then the export.
+        assert_eq!(staged(Some(1)), Some(vec![window, 0]));
     }
 
     #[test]
-    fn post_pass1_uses_kept_level_rows_and_still_warns_on_a_small_volume() {
+    fn the_footprint_after_pass1_uses_the_kept_rows_and_still_warns_on_a_small_volume() {
         use super::super::convert::LevelPlan;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1534,69 +1024,23 @@ mod tests {
             filter: Some("id < 100".into()),
             ..ConvertOptions::default()
         };
-        let before = DiskFootprint::conversion(
-            &source,
-            None,
-            &options,
-            Some((&output, Pass2Strategy::Pipelined)),
-        )
-        .unwrap();
-        // 1,000 emitted rows over ten levels, rather than 10,000 input rows
-        // copied to every level. The finest level streams without spilling.
-        let rows = [100; 10];
-        let row_bytes = 1_600;
-        let after = DiskFootprint::post_pass1(
-            &source,
-            None,
-            &options,
-            (&output, None),
-            &rows,
-            9,
-            &[row_bytes; 10],
-        )
-        .unwrap();
+        let before = DiskFootprint::conversion(&source, None, &options, Some(&output)).unwrap();
+        // The 100 rows that the filter kept, not the 10,000 of the input.
+        let disk = after(&source, None, &options, (&output, None), &[100; 10], 1_600);
         let framing = RawSinkSize::from_source(&source, None, &options)
             .unwrap()
             .framing;
-        assert_eq!(after.spill_bytes(), 900 * row_bytes + 9 * framing);
-        let intermediate = after
-            .components
-            .iter()
-            .find(|c| c.name == "intermediate overview")
-            .unwrap();
-        assert_eq!(intermediate.bytes, 1_000 * row_bytes + 10 * framing);
-        assert_eq!(intermediate.dir, dir.path());
-        assert_eq!(
-            after.components[0].dir,
-            options.spill_dir.as_ref().unwrap().as_path()
-        );
-        assert!(after.spill_bytes() * 4 < before.spill_bytes());
-        assert!(after
+        let kept = part(&disk, "intermediate overview");
+        assert_eq!(kept, 100 * 1_600 + framing);
+        assert_eq!(disk.components[0].dir, dir.path());
+        assert!(kept * 4 < part(&before, "intermediate overview"));
+        assert!(disk
             .warning_with(REMEDIES, |_| Some(("one".into(), u64::MAX)))
             .is_none());
-        let warning = after
+        let warning = disk
             .warning_with(REMEDIES, |_| Some(("one".into(), 1)))
             .unwrap();
         assert!(warning.contains("after pass 1"), "{warning}");
-        assert!(!warning.contains("is rechecked after pass 1"), "{warning}");
-        let speed = ConvertOptions {
-            profile: MemoryProfile::Speed,
-            ..options
-        };
-        assert_eq!(
-            DiskFootprint::post_pass1(
-                &source,
-                None,
-                &speed,
-                (&output, None),
-                &rows,
-                9,
-                &[row_bytes; 10],
-            )
-            .unwrap()
-            .spill_bytes(),
-            0
-        );
     }
 
     #[test]
@@ -1615,10 +1059,10 @@ mod tests {
             &source,
             None,
             &ConvertOptions::default(),
-            Some((&dir.path().join("out.parquet"), Pass2Strategy::Pipelined)),
+            Some(&dir.path().join("out.parquet")),
         )
         .unwrap();
-        assert!(disk.spill_bytes() > 0);
+        assert!(part(&disk, "intermediate overview") > 0);
     }
 
     /// #817 R1: the `tiles` facade sizes the footprint with no selection; a
@@ -1640,22 +1084,16 @@ mod tests {
         );
         let source = ConvertSource::resolve_path(&input).unwrap();
         let out = dir.path().join("out.parquet");
-        let spill = |bbox| {
+        let priced = |bbox| {
             let options = ConvertOptions {
                 bbox,
                 ..ConvertOptions::default()
             };
-            DiskFootprint::conversion(
-                &source,
-                None,
-                &options,
-                Some((&out, Pass2Strategy::Pipelined)),
-            )
-            .unwrap()
-            .spill_bytes()
+            let disk = DiskFootprint::conversion(&source, None, &options, Some(&out)).unwrap();
+            part(&disk, "intermediate overview")
         };
-        let whole = spill(None);
-        let clipped = spill(Some([0.0, -1.0, 5.0, 1.0]));
+        let whole = priced(None);
+        let clipped = priced(Some([0.0, -1.0, 5.0, 1.0]));
         assert!(clipped > 0 && clipped * 3 < whole, "{clipped} vs {whole}");
     }
 
@@ -1690,7 +1128,7 @@ mod tests {
     fn same_volume_components_share_one_margin() {
         let mut disk = DiskFootprint::default();
         disk.add(Path::new("/scratch"), "staged input", 100, false);
-        disk.add(Path::new("/scratch"), "pass-2 spill", 200, false);
+        disk.add(Path::new("/scratch"), "export member spill", 200, false);
         disk.add(Path::new("/output"), "intermediate overview", 300, false);
         assert!(disk
             .warning_with(REMEDIES, |_| Some(("one".into(), 630)))
@@ -1700,7 +1138,7 @@ mod tests {
             .unwrap();
         for name in [
             "staged input",
-            "pass-2 spill",
+            "export member spill",
             "intermediate overview",
             "--spill-dir",
             "/output",
@@ -1714,7 +1152,12 @@ mod tests {
     fn the_warning_states_its_sizes_in_gib() {
         const GIB: u64 = 1 << 30;
         let mut disk = DiskFootprint::default();
-        disk.add(Path::new("/scratch"), "pass-2 spill", 10 * GIB, false);
+        disk.add(
+            Path::new("/scratch"),
+            "export member spill",
+            10 * GIB,
+            false,
+        );
         let warning = disk
             .warning_with(REMEDIES, |_| Some(("one".into(), 4 * GIB)))
             .unwrap();
@@ -1733,7 +1176,7 @@ mod tests {
     #[test]
     fn separate_volumes_are_not_summed_and_unknown_probe_is_quiet() {
         let mut disk = DiskFootprint::default();
-        disk.add(Path::new("/scratch"), "pass-2 spill", 200, false);
+        disk.add(Path::new("/scratch"), "export member spill", 200, false);
         disk.add(Path::new("/output"), "intermediate overview", 300, false);
         assert!(disk
             .warning_with(REMEDIES, |p| Some((p.display().to_string(), 315)))

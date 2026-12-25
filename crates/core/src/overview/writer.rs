@@ -702,46 +702,6 @@ impl<W: Write + Send> OverviewWriter<W> {
         self.options.levels.len()
     }
 
-    /// Row groups that may encode at once (#296), as granted.
-    pub(super) fn encode_concurrency(&self) -> usize {
-        self.options.encode_concurrency
-    }
-
-    /// Re-grant the encode concurrency between levels (#817 B1): pass 2's
-    /// drain reuses the bytes its finished read held. Boundaries are decided
-    /// serially, so the file is identical at any value. Lowering it appends
-    /// the oldest in-flight row groups until at most `units` remain, so the
-    /// memory a wider grant priced is free once this returns.
-    ///
-    /// Once a level is written, the concurrency stays on its side of 1: the
-    /// serial encode accumulates the `geo` metadata in [`Self::encoder`] and
-    /// the parallel one in [`Self::geo_meta_acc`], and [`Self::finish`]
-    /// reads only one of them. Pass 2's drain never crosses (its encode
-    /// grant is at least 2 units on 2+ threads, and its width is 1 on one).
-    ///
-    /// # Errors
-    ///
-    /// A drained row group's encode or append failed (the writer is poisoned).
-    ///
-    /// # Panics
-    ///
-    /// If `units` crosses between serial (1) and parallel (2+) after a level.
-    pub(super) fn set_encode_concurrency(&mut self, units: usize) -> Result<(), WriterError> {
-        let units = units.max(1);
-        assert!(
-            self.next_level_idx == 0 || (units > 1) == (self.options.encode_concurrency > 1),
-            "encode concurrency {} -> {units} would mix the serial and parallel geo metadata",
-            self.options.encode_concurrency
-        );
-        self.options.encode_concurrency = units;
-        while self.rg_inflight.len() > self.options.encode_concurrency {
-            if let Some((_, rx)) = self.rg_inflight.pop_front() {
-                self.drain_encoded(rx)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Test-only: arm the encode-task fault injection (#426).
     #[cfg(test)]
     pub(super) fn set_encode_faults(&mut self, faults: EncodeFaults) {
@@ -3656,62 +3616,6 @@ mod tests {
                 assert!(!dest.exists(), "nothing published");
             },
         );
-    }
-
-    /// #817 review: lowering the encode concurrency drains the in-flight
-    /// row groups down to it, so encodes a wider drain left running are not
-    /// still holding memory once its caller hands that memory back.
-    #[test]
-    fn lowering_encode_concurrency_drains_down_to_it() {
-        within("lowering_encode_concurrency_drains_down_to_it", || {
-            let schema = Arc::new(source_schema());
-            let mut opts = duplicating_options();
-            opts.encode_concurrency = 4;
-            opts.overlap_levels = true;
-            opts.row_group_size_policy = RowGroupSizePolicy::Constant;
-            opts.max_row_group_size = 1;
-            let tmp = tempfile::NamedTempFile::new().unwrap();
-            let mut writer = OverviewWriter::create(tmp.path(), &schema, opts).unwrap();
-            let ids: Vec<i64> = (0..4).collect();
-            writer
-                .write_level(
-                    0,
-                    Some(ids.len()),
-                    vec![source_batch(&schema, &ids)].into_iter(),
-                )
-                .map(drop)
-                .unwrap();
-            assert!(
-                writer.rg_inflight.len() > 1,
-                "the fixture must leave several in flight"
-            );
-            writer.set_encode_concurrency(2).unwrap();
-            assert!(
-                writer.rg_inflight.len() <= 2,
-                "{} in flight",
-                writer.rg_inflight.len()
-            );
-        });
-    }
-
-    /// #817 review: the serial and parallel encodes accumulate the `geo`
-    /// metadata in different places and `finish` reads one, so a written
-    /// level pins which side of 1 the concurrency stays on.
-    #[test]
-    #[should_panic(expected = "serial and parallel")]
-    fn encode_concurrency_cannot_cross_serial_after_a_level() {
-        let schema = Arc::new(source_schema());
-        let mut opts = duplicating_options();
-        opts.encode_concurrency = 1;
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut writer = OverviewWriter::create(tmp.path(), &schema, opts).unwrap();
-        writer.set_encode_concurrency(4).unwrap();
-        writer.set_encode_concurrency(1).unwrap();
-        writer
-            .write_level(0, Some(2), vec![source_batch(&schema, &[0, 1])].into_iter())
-            .map(drop)
-            .unwrap();
-        writer.set_encode_concurrency(4).unwrap();
     }
 
     /// #817: without `overlap_levels` (bounded) a level drains

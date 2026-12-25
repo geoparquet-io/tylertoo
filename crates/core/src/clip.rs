@@ -114,7 +114,7 @@ fn has_structural_issues(poly: &Polygon<f64>, assume_simple: bool) -> bool {
 /// a sort-by-x scan with a y check), instead of the O(n²) pairwise scan. This
 /// replaced geo's `sweep::Intersections` (#241), which ran the robust
 /// `line_intersection` on every x-overlapping pair, adjacent edges included;
-/// that was most of the export fill workers' time in partitioning mode (#832).
+/// that was most of the export fill workers' time (#832).
 ///
 /// ## Byte-identical decision
 ///

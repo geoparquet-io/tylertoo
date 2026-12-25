@@ -1165,7 +1165,7 @@ pub(super) struct ConvertPlan {
     pub fingerprint: Fingerprint,
     /// The resolved level plan: `(gsd, zoom)` per planned level.
     pub level_specs: Vec<(f64, Option<u8>)>,
-    /// Per-level winner counts, cumulative in duplicating mode.
+    /// Per-level winner counts, cumulative.
     pub counts: Vec<usize>,
     /// Index of the canonical (finest) planned level.
     pub finest: usize,

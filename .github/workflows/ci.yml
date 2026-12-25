@@ -490,7 +490,7 @@ jobs:
   #   rest         everything else in the slow set
   # `rest` is defined as "not the other one", so a new slow binary lands
   # there with no edit here. Before #950 took dhat out of these builds,
-  # sink_downgrade and thread_count_determinism each needed a shard.
+  # more binaries each needed a shard.
   #
   # The golden-tile guard (`convert_guard_golden`, #558) lives in this set,
   # in `rest`, and gates merges through `CI passed`. If Slow Tests ever drops

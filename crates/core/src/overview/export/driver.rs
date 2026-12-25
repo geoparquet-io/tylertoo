@@ -353,7 +353,7 @@ impl ExportProfile {
 /// include/exclude, matched on the published names. #443: `--feature-id` is
 /// resolved (withholding its column from the tile properties and
 /// `vector_layers`) and every row of the file checked, so a bad id fails in
-/// seconds with its true overview-file row, not after the coarser levels
+/// seconds with its row in the converted input, not after the coarser levels
 /// export.
 pub(super) fn resolve_export_columns(
     (reader, band): (&OverviewFile, BandRead<'_>),

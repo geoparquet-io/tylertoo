@@ -5,7 +5,7 @@
 //! input, the pass-1 feature table) [`reserve`](MemoryBudget::reserve)s it
 //! and fails with [`ConvertError::BudgetExceeded`] when it cannot fit. A phase
 //! whose footprint is a choice (how many read-ahead batches, how wide the
-//! pass-2 window, how many row groups the drain encodes at once) asks
+//! pass-2 window, how many row groups the writer encodes at once) asks
 //! [`fit`](MemoryBudget::fit) how many units of its [`Price`] it may hold.
 //! Both charge the budget, so every phase sized afterwards sees only what is
 //! left.
@@ -23,13 +23,10 @@
 
 use super::assign::FeatureTable;
 use super::convert::ConvertError;
-use super::level::{MemoryProfile, Mode};
-use super::pipeline::{probe_preflight_memory_limit, MemoryLimit};
+use super::level::MemoryProfile;
+use super::memory_limit::{probe_preflight_memory_limit, MemoryLimit};
 
 pub(super) const SINK_ROW_ALLOC_OVERHEAD_BYTES: u64 = 256;
-/// What a shared output row (#852) holds besides its geometry: its `u32`
-/// positions in the shared rows and geometries, and a `coalesced_count`.
-const SHARED_OUTPUT_ROW_BYTES: u64 = 16;
 
 /// Share of the probed memory a non-`speed` run may hold resident. The rest
 /// is headroom for what no phase prices: allocator retention, thread stacks,
@@ -40,8 +37,7 @@ const ALLOWANCE_FRACTION: f64 = 0.6;
 const FALLBACK_ALLOWANCE_BYTES: u64 = 4 << 30;
 
 /// Share of the allowance the read-ahead may hold (#494). Small on purpose:
-/// it competes with the pass-2 output sink, which is what the allowance is
-/// mostly for (#294).
+/// its phase competes with the encodes and the rows waiting for them.
 const READ_SHARE: f64 = 0.10;
 
 /// What each extra column-split decode thread adds to resident memory
@@ -61,8 +57,7 @@ const BOUNDED_IN_FLIGHT_BATCHES: usize = 4;
 const COMPUTE_SHARE: f64 = 0.10;
 
 /// Share of the allowance the writer's concurrent row-group encodes may hold
-/// (#545). They are resident beside the sink they drain, so they take a
-/// quarter and leave the rest to it.
+/// (#545).
 const ENCODE_SHARE: f64 = 0.25;
 
 /// Share of the available memory the Python-facing loss list may hold
@@ -70,7 +65,7 @@ const ENCODE_SHARE: f64 = 0.25;
 const PYTHON_LOSS_SHARE: f64 = 0.10;
 
 /// Fewest row groups a non-`speed` writer encodes at once, pool permitting:
-/// #545's A/B kept 4 as the point below which the drain serializes.
+/// #545's A/B kept 4 as the point below which the writes serialize.
 pub(super) const ENCODE_FLOOR: usize = 4;
 
 /// Fraction of the probed memory export's waves, level stores and tile
@@ -94,13 +89,10 @@ pub(super) enum MemoryPhase {
     Stage,
     Read,
     Compute,
-    /// The drain's concurrent row-group encodes (#545).
+    /// The writer's concurrent row-group encodes (#545).
     Encode,
-    /// The pass-2 output sink (it takes [`MemoryBudget::remaining`]).
+    /// The rows waiting in the writer.
     Write,
-    /// Spill queues (track C1), and under a cgroup limit the page cache a
-    /// spilling pass 2 reads its spill back through (#716).
-    Spill,
     /// Export's tile collection (track E1).
     ExportCollect,
     /// Export's concurrent tile encodes (track E1).
@@ -111,7 +103,7 @@ pub(super) enum MemoryPhase {
 
 impl MemoryPhase {
     /// Number of phases: the length of the per-phase ledger.
-    const COUNT: usize = 11;
+    const COUNT: usize = 10;
     const ALL: [Self; Self::COUNT] = [
         Self::Scan,
         Self::Assign,
@@ -120,7 +112,6 @@ impl MemoryPhase {
         Self::Compute,
         Self::Encode,
         Self::Write,
-        Self::Spill,
         Self::ExportCollect,
         Self::ExportEncode,
         Self::Fill,
@@ -135,7 +126,6 @@ impl MemoryPhase {
             Self::Compute => "pass-2 compute",
             Self::Encode => "pass-2 encode",
             Self::Write => "writer",
-            Self::Spill => "spill",
             Self::ExportCollect => "export collect",
             Self::ExportEncode => "export encode",
             Self::Fill => "coverage fill",
@@ -160,9 +150,7 @@ impl MemoryPhase {
         match self {
             Self::Encode | Self::ExportCollect | Self::ExportEncode | Self::Fill => floor,
             Self::Stage => stage_units.min(want),
-            Self::Scan | Self::Assign | Self::Read | Self::Compute | Self::Write | Self::Spill => {
-                want
-            }
+            Self::Scan | Self::Assign | Self::Read | Self::Compute | Self::Write => want,
         }
     }
 
@@ -173,7 +161,7 @@ impl MemoryPhase {
             Self::Compute => COMPUTE_SHARE,
             Self::Encode => ENCODE_SHARE,
             Self::ExportCollect | Self::ExportEncode => EXPORT_SHARE,
-            Self::Scan | Self::Assign | Self::Stage | Self::Write | Self::Spill | Self::Fill => 1.0,
+            Self::Scan | Self::Assign | Self::Stage | Self::Write | Self::Fill => 1.0,
         }
     }
 }
@@ -272,7 +260,7 @@ impl MemoryBudget {
     pub(super) fn with_available(available: Option<u64>) -> Self {
         Self::from_limit(available.map(|bytes| MemoryLimit {
             bytes,
-            source: super::pipeline::MemoryLimitSource::MemAvailable,
+            source: super::memory_limit::MemoryLimitSource::MemAvailable,
         }))
     }
     /// The probed figure minus every reservation and grant. `None` when
@@ -297,7 +285,7 @@ impl MemoryBudget {
         }
     }
     /// The non-`speed` allowance still ungranted: what a phase sized last
-    /// (the pass-2 sink) may take.
+    /// may take.
     pub(super) fn remaining(&self) -> u64 {
         let base = self.limit.map_or(FALLBACK_ALLOWANCE_BYTES, |l| {
             (l.bytes.saturating_sub(sum(&self.reserved)) as f64 * ALLOWANCE_FRACTION) as u64
@@ -319,7 +307,6 @@ impl MemoryBudget {
             | MemoryPhase::Compute
             | MemoryPhase::Stage
             | MemoryPhase::Encode
-            | MemoryPhase::Spill
             | MemoryPhase::ExportCollect
             | MemoryPhase::ExportEncode
             | MemoryPhase::Fill => 4096u64.saturating_add(
@@ -333,68 +320,14 @@ impl MemoryBudget {
         };
         rows.saturating_mul(per_row)
     }
-    /// What one buffered pass-2 output row holds (#852): the footers'
-    /// decoded input row when known, since every level keeps the row's
-    /// properties and simplifying only shrinks its geometry; otherwise the
-    /// per-mode model from the geometry weight. The one price of an output
-    /// row: the sink decision, the spill reservation and the writer's
-    /// encodes all read it.
-    pub(super) fn output_row_bytes(
-        self,
-        mode: Mode,
-        geometry: Option<u64>,
-        row_bytes: Option<u64>,
-    ) -> u64 {
-        if let Some(row) = row_bytes.filter(|r| *r > 0) {
-            return row;
-        }
-        if matches!(mode, Mode::Duplicating) {
-            self.estimate(MemoryPhase::Write, 1, geometry)
-        } else {
-            geometry.filter(|b| *b > 0).map_or(16384, |b| {
-                SINK_ROW_ALLOC_OVERHEAD_BYTES.saturating_add(b.saturating_mul(4))
-            })
-        }
-    }
-    /// The buffered output of `rows` rows ([`Self::output_row_bytes`]).
-    pub(super) fn sink_estimate(
-        self,
-        mode: Mode,
-        rows: usize,
-        geometry: Option<u64>,
-        row_bytes: Option<u64>,
-    ) -> u64 {
-        (rows as u64).saturating_mul(self.output_row_bytes(mode, geometry, row_bytes))
-    }
-    /// The buffered output of `rows` rows held in RAM. When its levels share
-    /// their rows' properties (#852) out of `shared_from` input rows, a kept
-    /// input row is held once, at the footers' row price plus the sink's
-    /// [`SINK_ROW_ALLOC_OVERHEAD_BYTES`] floor as the pass-2 measurement
-    /// charges it; every further output row adds only its geometry, and every
-    /// output row [`SHARED_OUTPUT_ROW_BYTES`] of positions and counts. Never
-    /// above [`Self::sink_estimate`]: the footer row already overstates a
-    /// decoded row, so that price held without a floor. Without footer bytes,
-    /// or for a sink that does not share, [`Self::sink_estimate`].
-    pub(super) fn ram_sink_estimate(
-        self,
-        mode: Mode,
-        rows: usize,
-        shared_from: Option<usize>,
-        geometry: Option<u64>,
-        row_bytes: Option<u64>,
-    ) -> u64 {
-        let per_row = self.sink_estimate(mode, rows, geometry, row_bytes);
-        match (shared_from, row_bytes.filter(|r| *r > 0)) {
-            (Some(input), Some(row)) => {
-                let kept = rows.min(input) as u64;
-                let further = rows as u64 - kept;
-                kept.saturating_mul(row.saturating_add(SINK_ROW_ALLOC_OVERHEAD_BYTES))
-                    .saturating_add(further.saturating_mul(geometry.unwrap_or(row)))
-                    .saturating_add((rows as u64).saturating_mul(SHARED_OUTPUT_ROW_BYTES))
-                    .min(per_row)
-            }
-            _ => per_row,
-        }
+    /// What one pass-2 output row holds (#852): the footers' decoded input row
+    /// when known, since a level keeps the row's properties and simplifying
+    /// only shrinks its geometry; otherwise the model from the geometry
+    /// weight.
+    pub(super) fn output_row_bytes(self, geometry: Option<u64>, row_bytes: Option<u64>) -> u64 {
+        row_bytes
+            .filter(|r| *r > 0)
+            .unwrap_or_else(|| self.estimate(MemoryPhase::Write, 1, geometry))
     }
     /// Units of `price` that `phase` may hold under `profile`, at least 1. A
     /// query: it charges nothing. `speed` affords everything; `auto` and
@@ -499,20 +432,15 @@ impl MemoryBudget {
         let slot = &mut self.granted[grant.phase as usize];
         *slot = slot.saturating_sub(grant.bytes());
     }
-    /// The price of one pass-2 window batch (#716): the input batch plus
-    /// what it fans out to across the levels being built, `fanout` output
-    /// rows per input row (the plan's per-level winner counts over the input
-    /// rows). From `batch_bytes` when the footers price the input batch
-    /// (`read::read_batch_price`, never past what the reader delivers, #938);
-    /// an output row is priced as an average input row, since every level
-    /// copies the properties and only simplifies the geometry. Without footer
-    /// bytes, the per-row model at every level, as before.
+    /// The price of one pass-2 window batch (#716): the input batch plus the
+    /// rows built from it, `fanout` times its bytes. From `batch_bytes` when
+    /// the footers price the input batch (`read::read_batch_price`, never
+    /// past what the reader delivers, #938); without, the per-row model.
     pub(super) fn window_price(
         &self,
         batch_rows: usize,
         batch_bytes: Option<u64>,
         fanout: f64,
-        levels: usize,
         geometry: Option<u64>,
     ) -> Price {
         match batch_bytes {
@@ -522,7 +450,6 @@ impl MemoryBudget {
             }
             None => Price::model(
                 self.estimate(MemoryPhase::Compute, batch_rows as u64, geometry)
-                    .saturating_mul(levels.max(1) as u64)
                     .max(1),
             ),
         }
@@ -584,88 +511,6 @@ impl MemoryBudget {
             price,
             threads,
             threads.min(ENCODE_FLOOR),
-        )
-    }
-    /// Row groups pass 2's buffered drain may encode at once (#817 B1): the
-    /// writer's `encode` grant plus as many more slots of `slot_bytes` (at
-    /// least the grant's own unit) as `reused` bytes hold, at most `threads`.
-    /// `reused` is what the finished read's read-ahead and compute window
-    /// actually held (empty by the drain), capped at their grants: the
-    /// grants alone overstate it, and spending them raises the run's peak. It is
-    /// also capped at `below_peak` (how far the process sits below its peak
-    /// RSS) less the `encode` grant's own slots, which the drain spends
-    /// anyway, so the whole drain fits under the peak.
-    pub(super) fn drain_encodes(
-        encode: Grant,
-        slot_bytes: u64,
-        reused: u64,
-        below_peak: u64,
-        threads: usize,
-    ) -> usize {
-        let slot = slot_bytes.max(encode.unit_bytes).max(1);
-        let reused =
-            reused.min(below_peak.saturating_sub((encode.units as u64).saturating_mul(slot)));
-        let extra = usize::try_from(reused / slot).unwrap_or(usize::MAX);
-        encode
-            .units
-            .saturating_add(extra)
-            .min(threads.max(encode.units))
-    }
-    /// Share existing grants between indexed decoders and encodes. Prefer
-    /// the encode grant's slots above its floor, then the completed read's
-    /// still-held grants. Every borrowed byte leaves the encoder allowance.
-    pub(super) fn drain_widths(
-        encode: Grant,
-        slot_bytes: u64,
-        reused: u64,
-        max_batch: u64,
-        below_peak: u64,
-        threads: usize,
-    ) -> (usize, usize, u64) {
-        let encode_floor = (encode.units as u64).saturating_mul(slot_bytes.max(encode.unit_bytes));
-        if max_batch > 0 {
-            for decodes in [4, 2].into_iter().filter(|&n| n <= threads) {
-                // A full decoding window can overlap one queued batch and
-                // one in the writer from the previous window. Include codec
-                // buffers and the existing decode helper's explicit stacks.
-                let bytes = max_batch
-                    .saturating_add(tylertoo_io::IPC_CODEC_SCRATCH_BYTES)
-                    .saturating_mul(decodes as u64 + 2)
-                    .saturating_add(
-                        (decodes as u64)
-                            .saturating_mul(crate::decode::DECODE_THREAD_STACK_BYTES as u64),
-                    );
-                let slots =
-                    usize::try_from(bytes.div_ceil(encode.unit_bytes.max(1))).unwrap_or(usize::MAX);
-                if slots <= encode.units.saturating_sub(ENCODE_FLOOR) {
-                    let encodes = Self::drain_encodes(
-                        Grant {
-                            units: encode.units - slots,
-                            ..encode
-                        },
-                        slot_bytes,
-                        reused,
-                        below_peak.saturating_sub(bytes),
-                        threads,
-                    );
-                    return (encodes, decodes, bytes);
-                }
-                if bytes <= reused.min(below_peak.saturating_sub(encode_floor)) {
-                    let encodes = Self::drain_encodes(
-                        encode,
-                        slot_bytes,
-                        reused - bytes,
-                        below_peak - bytes,
-                        threads,
-                    );
-                    return (encodes, decodes, bytes);
-                }
-            }
-        }
-        (
-            Self::drain_encodes(encode, slot_bytes, reused, below_peak, threads),
-            1,
-            0,
         )
     }
 
@@ -828,167 +673,14 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
-    fn drain_decoders_can_borrow_encode_slots_without_growing_the_grant() {
-        let mib = 1 << 20;
-        let encode = Grant {
-            phase: MemoryPhase::Encode,
-            units: 16,
-            unit_bytes: mib,
-        };
-        // An auto encode grant can already cover decode: no extra read bytes
-        // or RSS headroom are available. Keep at least the encode floor.
-        let (encodes, decodes, bytes) = MemoryBudget::drain_widths(encode, mib, 0, mib, 0, 64);
-        assert!(decodes > 1, "existing encode grant can fund two decoders");
-        assert!(encodes >= ENCODE_FLOOR);
-        assert!(encodes as u64 * mib + bytes <= encode.bytes());
-    }
-
-    #[test]
-    fn drain_decode_admission_includes_queued_and_writer_batches() {
-        let mib = 1 << 20;
-        let encode = Grant {
-            phase: MemoryPhase::Encode,
-            units: 4,
-            unit_bytes: mib,
-        };
-        // Two decoders, their stacks and the depth-one queue fit in 8 MiB,
-        // but the writer can still hold a batch from the previous window.
-        let (_, decodes, bytes) =
-            MemoryBudget::drain_widths(encode, mib, 8 * mib, mib, 12 * mib, 64);
-        assert_eq!((decodes, bytes), (1, 0));
-        // With that batch funded too, the same two decoders are admitted.
-        let reused = 8 * mib + mib / 2;
-        assert_eq!(
-            MemoryBudget::drain_widths(encode, mib, reused, mib, encode.bytes() + reused, 64),
-            (4, 2, reused)
-        );
-    }
-
-    #[test]
-    fn drain_decode_and_encode_cannot_spend_the_read_grant_twice() {
-        let mib = 1 << 20;
-        let encode = Grant {
-            phase: MemoryPhase::Encode,
-            units: 4,
-            unit_bytes: mib,
-        };
-        let reused = 10 * mib;
-        let peak = encode.bytes() + reused;
-        let (encodes, workers, decoded) =
-            MemoryBudget::drain_widths(encode, mib, reused, mib, peak, 64);
-        assert_eq!(workers, 2);
-        assert!(encodes as u64 * mib + decoded <= peak);
-        assert_eq!(
-            {
-                let (_, n, b) = MemoryBudget::drain_widths(encode, mib, decoded - 1, mib, peak, 64);
-                (n, b)
-            },
-            (1, 0)
-        );
-        assert_eq!(
-            {
-                let (_, n, b) = MemoryBudget::drain_widths(
-                    encode,
-                    mib,
-                    reused,
-                    mib,
-                    encode.bytes() + decoded - 1,
-                    64,
-                );
-                (n, b)
-            },
-            (1, 0)
-        );
-        assert_eq!(
-            {
-                let (_, n, b) = MemoryBudget::drain_widths(encode, mib, reused, mib, peak, 1);
-                (n, b)
-            },
-            (1, 0)
-        );
-    }
-
-    #[test]
-    fn drain_encodes_adds_what_the_reused_bytes_hold_up_to_the_threads() {
-        let encode = Grant {
-            phase: MemoryPhase::Encode,
-            units: 4,
-            unit_bytes: 100,
-        };
-        assert_eq!(MemoryBudget::drain_encodes(encode, 0, 0, u64::MAX, 64), 4);
-        assert_eq!(MemoryBudget::drain_encodes(encode, 0, 399, u64::MAX, 64), 7);
-        assert_eq!(
-            MemoryBudget::drain_encodes(encode, 0, 1 << 40, u64::MAX, 64),
-            64
-        );
-        // A slot costing more than the grant's unit (a WKB chunk) buys fewer.
-        assert_eq!(
-            MemoryBudget::drain_encodes(encode, 200, 399, u64::MAX, 64),
-            5
-        );
-        // The whole drain, the grant's own 4 included, fits below the peak.
-        assert_eq!(MemoryBudget::drain_encodes(encode, 0, 1 << 40, 500, 64), 5);
-        assert_eq!(MemoryBudget::drain_encodes(encode, 0, 1 << 40, 300, 64), 4);
-        // The grant's own slots also admit WKB chunks, so they cost `slot` too.
-        assert_eq!(
-            MemoryBudget::drain_encodes(encode, 200, 1 << 40, 600, 64),
-            4
-        );
-        assert_eq!(
-            MemoryBudget::drain_encodes(encode, 200, 1 << 40, 1_000, 64),
-            5
-        );
-        // Never below the writer's own grant, even on fewer threads.
-        assert_eq!(
-            MemoryBudget::drain_encodes(encode, 0, 1 << 40, u64::MAX, 2),
-            4
-        );
-    }
-
-    /// #852: a buffered row is priced at the footers' decoded row when it is
+    /// #852: an output row is priced at the footers' decoded row when it is
     /// known, not at its geometry alone (119 B/row on Overture segments,
-    /// where the sink measured 987 B/row and the footers said 988).
+    /// where it measured 987 B/row and the footers said 988).
     #[test]
-    fn a_footer_row_prices_the_sink_over_the_geometry_model() {
-        let budget = MemoryBudget::with_available(None);
-        for mode in [Mode::Duplicating, Mode::Partitioning] {
-            assert_eq!(
-                budget.sink_estimate(mode, 1_000, Some(119), Some(988)),
-                988_000
-            );
-            assert_eq!(
-                budget.sink_estimate(mode, 1_000, Some(119), None),
-                budget.sink_estimate(mode, 1_000, Some(119), Some(0)),
-            );
-        }
-    }
-
-    /// #852 review F2: a shared RAM sink holds each kept input row once, at
-    /// the footer row plus the sink floor, and every output row its geometry
-    /// past those and its positions; never more than the per-row price.
-    #[test]
-    fn a_shared_ram_sink_prices_each_input_row_once() {
-        let budget = MemoryBudget::with_available(None);
-        let dup = Mode::Duplicating;
-        assert_eq!(
-            budget.ram_sink_estimate(dup, 4_000, Some(1_000), Some(100), Some(1_000)),
-            1_000 * (1_000 + SINK_ROW_ALLOC_OVERHEAD_BYTES)
-                + 3_000 * 100
-                + 4_000 * SHARED_OUTPUT_ROW_BYTES
-        );
-        // As many input rows as output rows: the per-row price is the lower.
-        assert_eq!(
-            budget.ram_sink_estimate(dup, 1_000, Some(5_000), Some(100), Some(1_000)),
-            budget.sink_estimate(dup, 1_000, Some(100), Some(1_000))
-        );
-        // A sink that does not share, or no footer price: the per-row price.
-        for (shared, row) in [(None, Some(1_000)), (Some(1_000), None)] {
-            assert_eq!(
-                budget.ram_sink_estimate(dup, 4_000, shared, Some(100), row),
-                budget.sink_estimate(dup, 4_000, Some(100), row)
-            );
-        }
+    fn a_footer_row_prices_an_output_row_over_the_geometry_model() {
+        let row = |footer| MemoryBudget::with_available(None).output_row_bytes(Some(119), footer);
+        assert_eq!(row(Some(988)), 988);
+        assert_eq!(row(Some(0)), row(None));
     }
 
     #[test]
@@ -1001,10 +693,10 @@ mod tests {
             3,
             1,
         );
-        budget.reserve_up_to(MemoryPhase::Spill, 50);
+        budget.reserve_up_to(MemoryPhase::Scan, 50);
         let json = budget.ledger_json();
         assert_eq!(json["granted"]["read-ahead"], 300);
-        assert_eq!(json["reserved"]["spill"], 50);
+        assert_eq!(json["reserved"]["pass-1 scan"], 50);
         assert_eq!(json["total_granted"], 300);
         assert_eq!(json["total_reserved"], 50);
         assert!(json["granted"].get("writer").is_none());
@@ -1041,7 +733,7 @@ mod tests {
     #[test]
     fn retained_input_reduces_every_later_allowance() {
         let mut budget = MemoryBudget::with_available(Some(1000));
-        assert_eq!(budget.reserve_up_to(MemoryPhase::Spill, 600), 600);
+        assert_eq!(budget.reserve_up_to(MemoryPhase::Scan, 600), 600);
         assert_eq!(budget.available(), Some(400));
         assert_eq!(budget.allowance(MemoryProfile::Bounded), 240);
         assert!(budget.require(MemoryPhase::Scan, 401).is_err());
@@ -1054,7 +746,7 @@ mod tests {
         batch_rows: usize,
         levels: usize,
     ) -> usize {
-        let price = budget.window_price(batch_rows, None, 0.0, levels, Some(600));
+        let price = budget.window_price(batch_rows * levels, None, 0.0, Some(600));
         budget
             .compute_window(MemoryProfile::Auto, requested, price)
             .units
@@ -1148,7 +840,7 @@ mod tests {
             budget.affordable(MemoryProfile::Auto, MemoryPhase::Read, Price::model(unit)),
             4
         );
-        assert_eq!(budget.reserve_up_to(MemoryPhase::Spill, u64::MAX), 0);
+        assert_eq!(budget.reserve_up_to(MemoryPhase::Scan, u64::MAX), 0);
         assert_eq!(budget.remaining(), FALLBACK_ALLOWANCE_BYTES);
         assert_eq!(budget.available(), None);
     }
@@ -1216,9 +908,9 @@ mod tests {
     #[test]
     fn reserve_up_to_takes_what_is_available() {
         let mut budget = MemoryBudget::with_available(Some(10_000));
-        assert_eq!(budget.reserve_up_to(MemoryPhase::Spill, 4_000), 4_000);
+        assert_eq!(budget.reserve_up_to(MemoryPhase::Scan, 4_000), 4_000);
         assert_eq!(budget.remaining(), 3_600);
-        assert_eq!(budget.reserve_up_to(MemoryPhase::Spill, u64::MAX), 6_000);
+        assert_eq!(budget.reserve_up_to(MemoryPhase::Scan, u64::MAX), 6_000);
         assert_eq!((budget.available(), budget.remaining()), (Some(0), 0));
         let floor = budget.fit(
             MemoryProfile::Auto,
@@ -1229,7 +921,7 @@ mod tests {
         );
         assert_eq!(floor.units, 2, "grants fall to their floors");
         assert_eq!(
-            MemoryBudget::with_available(None).reserve_up_to(MemoryPhase::Spill, 9),
+            MemoryBudget::with_available(None).reserve_up_to(MemoryPhase::Scan, 9),
             0
         );
     }
@@ -1331,7 +1023,6 @@ mod tests {
             MemoryPhase::Compute,
             MemoryPhase::Encode,
             MemoryPhase::Write,
-            MemoryPhase::Spill,
             MemoryPhase::ExportCollect,
             MemoryPhase::ExportEncode,
             MemoryPhase::Fill,
@@ -1425,18 +1116,18 @@ mod tests {
     }
 
     /// #716: with footer bytes, a window batch is priced as its input rows
-    /// plus `fanout` output rows per input row, each a whole input row.
+    /// plus `fanout` times their bytes for the rows built from them.
     #[test]
     fn a_footer_priced_window_charges_input_and_fanout_rows() {
         let budget = MemoryBudget::with_available(Some(1 << 30));
-        // 10 input rows fanning out to 1.5 output rows each: 25 rows of 100 B.
+        // 1,000 B of input and 1.5 times that built.
         assert_eq!(
-            budget.window_price(10, Some(1_000), 1.5, 3, None),
+            budget.window_price(10, Some(1_000), 1.5, None),
             Price::new(2_500, PriceBasis::Footer)
         );
         // A negative fanout counts as none: the input batch alone.
         assert_eq!(
-            budget.window_price(10, Some(1_000), -2.0, 3, None),
+            budget.window_price(10, Some(1_000), -2.0, None),
             Price::new(1_000, PriceBasis::Footer)
         );
     }

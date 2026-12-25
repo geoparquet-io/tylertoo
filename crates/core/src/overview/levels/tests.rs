@@ -1330,3 +1330,28 @@ fn a_merge_builds_ahead_only_as_wide_as_its_read() {
     assert_eq!(ahead(3, MemoryProfile::Speed), 3);
     assert_eq!(ahead(16, MemoryProfile::Speed), 8);
 }
+
+/// #426: a panic inside a detached row group encode is the writer's error, not
+/// an abort of the process. The writer is then unusable, even for groups that
+/// would encode, and nothing is published.
+#[test]
+fn a_panic_in_an_encode_surfaces_and_poisons_the_writer() {
+    for layout in [Layout::Working, Layout::Product] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let mut writer = LevelsWriter::create(&out, &source_schema(), options(layout)).unwrap();
+        writer.panic_in_encode = true;
+        let mut results = (0..ROWS).map(|i| writer.write(batch(i..i + 1)));
+        let err = results.find_map(Result::err).expect("a panic").to_string();
+        assert!(
+            err.contains("overview row group 0 encode") && err.contains("injected encode panic"),
+            "{err}"
+        );
+        let next = results.next().expect("rows are left").unwrap_err();
+        assert!(next.to_string().contains("writer is poisoned"), "{next}");
+        drop(results);
+        let end = writer.finish().unwrap_err();
+        assert!(end.to_string().contains("writer is poisoned"), "{end}");
+        assert!(!out.exists(), "nothing published");
+    }
+}

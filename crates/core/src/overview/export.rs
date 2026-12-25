@@ -117,10 +117,10 @@ use super::{
     level::{zoom_for_gsd, MemoryProfile},
     levels::LevelsMeta,
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
-    pipe::scoped_pipe,
-    pipeline::{
-        available_memory_bytes, probe_oom_memory_limit, MemoryLimit, MemoryLimitSource, SinkBacking,
+    memory_limit::{
+        available_memory_bytes, probe_oom_memory_limit, MemoryLimit, MemoryLimitSource,
     },
+    pipe::scoped_pipe,
     properties::PropertySelection,
     read::{footer_price, read_in_order_capped, ReadFlow, ReadPass, ReadTuning},
     reader::ReaderError,
@@ -692,7 +692,7 @@ pub struct ExportOptions {
     /// `0..=u64::MAX` -- MVT's feature id is `uint64`. The whole column is
     /// checked up front, before any tile is written; a violation is an
     /// [`ExportError::FeatureIdColumn`] or [`ExportError::InvalidFeatureId`]
-    /// (naming the overview-file row and level), never a silent
+    /// (naming the converted input's row and the level), never a silent
     /// reinterpretation. String and float columns are rejected (a divergence
     /// from tippecanoe, which parses them): cast them to an integer first.
     ///
@@ -2064,7 +2064,7 @@ fn export_pmtiles_validated(
     shared_zooms: &[u8],
 ) -> Result<Pass2Run, ExportError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
-    super::pipeline::memory_diagnostic(diagnostics);
+    super::memory_limit::memory_diagnostic(diagnostics);
     diagnostics.set_python_loss_budget(budget.python_loss_allowance());
     let options = config.options();
     diagnostics.set_accounting_spill_dir(options.spill_dir.as_deref());

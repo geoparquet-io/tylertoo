@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use geo::{Geometry, LineString, Point};
 use proptest::prelude::*;
 
-use super::super::convert::{convert_to_overviews_strategy, ConvertOptions};
+use super::super::convert::{convert_to_overviews_shape, ConvertOptions};
 use super::super::levels::writer::Layout;
 use super::super::pass2_tests::{clustered, fixture, shape, square, write, zooms};
 use super::super::simplify::CollapseMode;
-use super::super::stream::Pass2Strategy;
+use super::super::stream::FileShape;
 use super::*;
 
 /// The overviews of one input: one in each layout.
@@ -22,14 +22,14 @@ struct Overviews {
 impl Overviews {
     fn new(input: &Path, options: &ConvertOptions, extent: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let once = |layout| Pass2Strategy::RowsOnce { layout, extent };
+        let once = |layout| FileShape { layout, extent };
         let files = [
             ("working", once(Layout::Working)),
             ("product", once(Layout::Product)),
         ]
         .map(|(name, strategy)| {
             let path = dir.path().join(name);
-            convert_to_overviews_strategy(input, &path, options, strategy)
+            convert_to_overviews_shape(input, &path, options, strategy)
                 .map(|_| path)
                 .map_err(|e| e.to_string())
         });
@@ -221,11 +221,11 @@ fn an_extent_finer_than_the_files_grid_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (input, overview) = (dir.path().join("in"), dir.path().join("ov"));
     write(&input, &fixture());
-    let strategy = Pass2Strategy::RowsOnce {
+    let strategy = FileShape {
         layout: Layout::Product,
         extent: 512,
     };
-    convert_to_overviews_strategy(&input, &overview, &zooms(0, 4), strategy).unwrap();
+    convert_to_overviews_shape(&input, &overview, &zooms(0, 4), strategy).unwrap();
     let file = OverviewFile::open(&overview).unwrap();
     let plane = |extent| {
         let options = ExportOptions {
@@ -258,11 +258,11 @@ fn a_bad_feature_id_is_named_by_its_level_and_input_row() {
     let mut convert = zooms(0, 14);
     convert.simplify.collapse = CollapseMode::Drop;
     for layout in [Layout::Working, Layout::Product] {
-        let strategy = Pass2Strategy::RowsOnce {
+        let strategy = FileShape {
             layout,
             extent: 4096,
         };
-        convert_to_overviews_strategy(&input, &overview, &convert, strategy).unwrap();
+        convert_to_overviews_shape(&input, &overview, &convert, strategy).unwrap();
         let options = ExportOptions {
             layer_name: "l".into(),
             feature_id: Some("fid".into()),

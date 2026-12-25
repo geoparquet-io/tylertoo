@@ -79,13 +79,13 @@ fn tile_memory_message_reports_its_estimate_and_remedies() {
 use crate::{
     mvt::{command_decode, zigzag_decode},
     overview::{
-        convert::convert_to_overviews_strategy,
+        convert::convert_to_overviews_shape,
         level::{gsd, ClusteringProvenance, CoalescingProvenance, Generalization},
         levels::{
             writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions},
             FileLevel, LevelsMeta,
         },
-        stream::Pass2Strategy,
+        stream::FileShape,
         writer::{OverviewCodec, RowGroupSizePolicy},
     },
     vector_tile::{tile::GeomType, Tile},
@@ -690,7 +690,7 @@ fn partitioned_export_is_partition_invariant() {
 }
 
 /// The auto memory preflight (#303): pure decision function, exercised
-/// across the RAM/core grid the way #294's `auto_backing` tests are.
+/// across the RAM/core grid.
 #[test]
 fn auto_partition_wave_memory_preflight() {
     const MIB: u64 = 1024 * 1024;
@@ -3407,11 +3407,11 @@ fn a_permuted_overview_exports_the_same_archive_and_losses() {
         );
         // The product groups its rows by their coarsest level.
         for (path, layout) in [(&ordered, Layout::Working), (&permuted, Layout::Product)] {
-            let strategy = Pass2Strategy::RowsOnce {
+            let strategy = FileShape {
                 layout,
                 extent: 4096,
             };
-            convert_to_overviews_strategy(&input, path, &convert, strategy).unwrap();
+            convert_to_overviews_shape(&input, path, &convert, strategy).unwrap();
         }
         let opts = ExportOptions {
             feature_id: Some("id".into()),

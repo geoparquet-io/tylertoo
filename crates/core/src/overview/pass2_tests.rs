@@ -14,22 +14,20 @@ use geo::{
 use proptest::prelude::*;
 
 use super::cluster::{AccumulateOp, AccumulateSpec};
-use super::convert::{
-    convert_to_overviews_strategy, ConvertOptions, LevelPlan, RepresentationBand,
-};
+use super::convert::{convert_to_overviews_shape, ConvertOptions, LevelPlan, RepresentationBand};
 use super::levels::reader::LevelsReader;
 use super::levels::writer::Layout;
 use super::memory::MemoryBudget;
 use super::read::{ReadFlow, ReadTuning};
 use super::simplify::{CollapseMode, Representation};
-use super::stream::Pass2Strategy;
+use super::stream::FileShape;
 use crate::world::from_metres;
 use crate::MemoryProfile;
 
 const EXTENT: u32 = 4096;
 
-fn once(layout: Layout) -> Pass2Strategy {
-    Pass2Strategy::RowsOnce {
+fn once(layout: Layout) -> FileShape {
+    FileShape {
         layout,
         extent: EXTENT,
     }
@@ -88,8 +86,8 @@ fn convert(
     options: &ConvertOptions,
     layout: Layout,
 ) -> Result<Out, String> {
-    let report = convert_to_overviews_strategy(input, out, options, once(layout))
-        .map_err(|e| e.to_string())?;
+    let report =
+        convert_to_overviews_shape(input, out, options, once(layout)).map_err(|e| e.to_string())?;
     assert!(report.levels.iter().all(|l| l.compressed_bytes > 0));
     let reader = LevelsReader::open(out).unwrap();
     let count = reader.schema().fields().len();
@@ -566,7 +564,7 @@ fn a_source_column_with_a_name_the_format_takes_is_kept() {
     check(&input, &options, &mut seen);
     assert!(seen.levels > 4 && seen.rows > 200, "{seen:?}");
 
-    convert_to_overviews_strategy(&input, &out, &options, once(Layout::Product)).unwrap();
+    convert_to_overviews_shape(&input, &out, &options, once(Layout::Product)).unwrap();
     let reader = LevelsReader::open(&out).unwrap();
     let renamed = reader.meta().generalization.clone().unwrap();
     let renamed: Vec<_> = renamed.renamed_columns.unwrap().into_iter().collect();
@@ -605,7 +603,7 @@ fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
             zoom_ceiling: ceiling,
             ..zooms(0, 6)
         };
-        convert_to_overviews_strategy(&input, &out, &options, once(Layout::Working)).unwrap();
+        convert_to_overviews_shape(&input, &out, &options, once(Layout::Working)).unwrap();
         let file = tylertoo_io::open_parquet(std::fs::File::open(&out).unwrap()).unwrap();
         let groups = file.metadata().row_groups();
         let largest = groups.iter().map(|g| g.num_rows()).max().unwrap();
@@ -636,7 +634,7 @@ fn every_memory_profile_writes_the_same_file() {
                 profile,
                 ..zooms(0, 6)
             };
-            convert_to_overviews_strategy(&input, &out, &options, once(layout)).unwrap();
+            convert_to_overviews_shape(&input, &out, &options, once(layout)).unwrap();
             std::fs::read(&out).unwrap()
         });
         assert!(auto == bounded && auto == speed, "{layout:?}");
@@ -737,7 +735,7 @@ fn the_product_declares_the_crs_of_its_coordinates() {
         ("EPSG:32633", super::level::Crs::Epsg4326, false),
     ] {
         unannotated(&path("written"), &path("in"), Known::Key(Some(code)));
-        convert_to_overviews_strategy(path("in"), path("out"), &zooms(4, 8), once(Layout::Product))
+        convert_to_overviews_shape(path("in"), path("out"), &zooms(4, 8), once(Layout::Product))
             .unwrap();
         let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
         let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
@@ -825,7 +823,7 @@ fn the_product_declares_the_other_geometries() {
             .map(|i| centre(i).map(|wkb| wkb[..if i == 31 { 9 } else { wkb.len() }].to_vec()));
         write(Some(Arc::new(cut.collect::<BinaryArray>())));
         let error =
-            convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
+            convert_to_overviews_shape(path("in"), path("out"), &options, once(Layout::Product))
                 .unwrap_err()
                 .to_string();
         assert!(
@@ -834,7 +832,7 @@ fn the_product_declares_the_other_geometries() {
         );
         write(None);
 
-        convert_to_overviews_strategy(path("in"), path("out"), &options, once(Layout::Product))
+        convert_to_overviews_shape(path("in"), path("out"), &options, once(Layout::Product))
             .unwrap();
         let file = tylertoo_io::open_parquet(std::fs::File::open(path("out")).unwrap()).unwrap();
         let out = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
@@ -895,7 +893,7 @@ fn a_level_ceiling_keeps_the_grid_of_the_whole_ladder() {
             zoom_ceiling,
             ..zooms(17, 22)
         };
-        convert_to_overviews_strategy(path("in"), path(name), &options, once(Layout::Working))
+        convert_to_overviews_shape(path("in"), path(name), &options, once(Layout::Working))
             .unwrap();
         let file = super::levels::reader::LevelsReader::open(&path(name)).unwrap();
         file.meta().grid()
@@ -919,7 +917,7 @@ fn a_shard_writes_the_levels_it_owns() {
         save_plan: Some(plan.clone()),
         ..options.clone()
     };
-    convert_to_overviews_strategy(
+    convert_to_overviews_shape(
         &input,
         dir.path().join("whole"),
         &save,

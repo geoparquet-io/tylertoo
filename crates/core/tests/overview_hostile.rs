@@ -78,7 +78,7 @@ fn spread_points(n: usize) -> Vec<Option<Geometry<f64>>> {
         .collect()
 }
 
-/// Default duplicating conversion options over a modest zoom range.
+/// Default conversion options over a modest zoom range.
 fn opts() -> ConvertOptions {
     ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
         min_zoom: 2,

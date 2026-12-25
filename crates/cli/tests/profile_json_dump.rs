@@ -212,46 +212,12 @@ fn check_convert_line(
             level["rows"].is_u64(),
             "level.rows must be a number: {value}"
         );
-        assert!(
-            level["spill_bytes"].is_u64(),
-            "level.spill_bytes must be a number: {value}"
-        );
     }
 
-    // --- #517 S1 regression guard: pass2.stage_secs must not silently omit
-    // the finest level. ---
-    //
-    // With this exact fixture (`open-buildings.parquet`, z0..z6) the pass-2
-    // plan resolves to exactly ONE overview level, so the "buffered"
-    // levels-0..n-1 engine never runs (`run_pass2_levels`'s Pipelined branch
-    // takes its `n == 1` arm) and every measured stage second comes from
-    // `write_level_streaming` alone. That makes this fixture/zoom-range combo
-    // the sharpest possible witness for the #517 bug: before the fix,
-    // `write_level_streaming` built its own *local* `Pass2Timers` that never
-    // reached the accumulator returned to `emit_profile_json`, so
-    // `pass2.stage_secs.{read,decode,simplify,build}` were not just small but
-    // *exactly* 0.0 — confirmed by re-running this exact scenario against the
-    // pre-fix code. `pass2.rows` and `phase_walls.pass2`, computed
-    // independently, were unaffected, which is exactly the inconsistency the
-    // issue named. A plain positivity check is deterministic (no timing
-    // threshold to tune, so it can't flake on a slow/loaded CI runner) and
-    // would have failed 100% of the time pre-fix.
-    // PRECONDITION for the guard below. The assertions that follow are sharp
-    // ONLY while this fixture/zoom-range plans exactly ONE level: with two or
-    // more levels the buffered engine also runs and contributes non-zero
-    // stage seconds of its own, so `> 0.0` would hold even with the finest
-    // level's timers dropped again (probed: all four assertions pass against
-    // the pre-fix code on a 6-level run). If this trips, re-pick the fixture
-    // or the zoom range to restore a single-level plan — do not relax the
-    // assertions. See the fixture comment above.
-    assert_eq!(
-        levels.len(),
-        1,
-        "the #517 S1 guard below is only sharp on a ONE-level plan (see the \
-         comment above): this run planned {} levels, so re-pick the fixture / \
-         zoom range rather than weakening the assertions: {value}",
-        levels.len()
-    );
+    // #517 S1: `pass2.stage_secs` must hold the work of every level. This
+    // fixture and zoom range plan one level, the canonical one, whose timers
+    // were once lost: all four stages were exactly 0.0.
+    assert_eq!(levels.len(), 1, "the guard below needs one level: {value}");
 
     let stage = &value["pass2"]["stage_secs"];
     let stage_field = |name: &str| -> f64 {
@@ -269,9 +235,7 @@ fn check_convert_line(
     assert!(
         stage_sum > 0.0,
         "pass2.stage_secs (read+decode+simplify+build) must be > 0 for a run \
-         that processed {} row(s) — 0.0 is the exact pre-#517-fix value when \
-         the (here, only) level streamed through write_level_streaming never \
-         folds its timers into the dump: {value}",
+         that processed {} row(s) (#517): {value}",
         value["pass2"]["rows"]
     );
     // `decode` (Arrow take + geometry decode) and `build` (output batch
@@ -372,7 +336,6 @@ fn check_convert_line(
             .is_some_and(|s| s >= 0.0),
         "pass2.writer_busy_secs must be a non-negative number (#810): {value}"
     );
-    check_sink_measurement(value);
     check_pass1_memory_preflight(value);
     check_pass2_windows(value);
     // #788: `pass0` is the remote staging record; a local input stages
@@ -416,55 +379,6 @@ fn check_pass2_windows(value: &serde_json::Value) {
         (mean - batches as f64 / windows as f64).abs() < 1e-9 && mean <= max_window as f64,
         "pass2.windows.mean_window ({mean}) must be batches/windows and <= max_window: {value}"
     );
-}
-
-/// #626: `pass2.sink` — the MEASURED retained cost of a buffered output row,
-/// which is what replaced the 4 KiB-per-row guess the `auto` sink estimate
-/// used to make about property width.
-///
-/// A `--max-zoom 6` run on this fixture emits a single level, so nothing is
-/// buffered and `bytes_per_row` is legitimately null; the shape is asserted
-/// either way, the arithmetic only when a sample exists.
-fn check_sink_measurement(value: &serde_json::Value) {
-    let sink = &value["pass2"]["sink"];
-    assert!(
-        sink.is_object(),
-        "pass2.sink must be an object (#626): {value}"
-    );
-    let sampled = sink["sampled_rows"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("pass2.sink.sampled_rows must be an integer: {value}"));
-    let projected = sink["projected_bytes"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("pass2.sink.projected_bytes must be an integer: {value}"));
-    assert!(
-        sink["budget_bytes"].is_u64(),
-        "pass2.sink.budget_bytes must be an integer: {value}"
-    );
-    assert!(
-        sink["downgraded_to_spill"].is_boolean(),
-        "pass2.sink.downgraded_to_spill must be a bool: {value}"
-    );
-    match sink["bytes_per_row"].as_u64() {
-        Some(per_row) => {
-            assert!(
-                sampled > 0,
-                "a measured pass2.sink.bytes_per_row implies sampled rows: {value}"
-            );
-            assert!(
-                per_row >= 256,
-                "pass2.sink.bytes_per_row ({per_row}) must include the allocator floor: {value}"
-            );
-            assert!(
-                projected > 0,
-                "a measured rate must project a non-zero buffered set: {value}"
-            );
-        }
-        None => assert!(
-            sink["bytes_per_row"].is_null() && sampled == 0 && projected == 0,
-            "pass2.sink.bytes_per_row is null only when nothing was buffered: {value}"
-        ),
-    }
 }
 
 /// #543 + #626 item 4: the pre-scan pass-1 memory verdict rides along in the
@@ -1182,9 +1096,8 @@ fn failed_run_leaves_no_zero_byte_profile_json() {
 ///
 /// This needs its own run because it needs a MULTI-level ladder. The
 /// `--max-zoom 6` run in `profile_json_written_and_parses` emits a single
-/// level for this fixture, so `run_pass2_buffered` (and with it
-/// `process_batch_cascade`, the only thing that moves these counters) never
-/// executes and the dump legitimately reports `0/0`. `--max-zoom 12` emits
+/// level for this fixture, which nothing is folded to, so the dump
+/// legitimately reports `0/0`. `--max-zoom 12` emits
 /// four levels, so the fold actually runs.
 #[test]
 fn profile_json_reports_cascade_identical_steps() {

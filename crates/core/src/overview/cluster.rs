@@ -6,7 +6,7 @@
 //! each present row represent (`point_count`), and what are the aggregated
 //! attribute values of the features it absorbed?*
 //!
-//! # Model (duplicating mode only)
+//! # Model
 //!
 //! At each overview level `L` the cell-winner assignment keeps one winner
 //! point per occupied grid cell; with clustering enabled the winner **absorbs**
