@@ -236,6 +236,7 @@ pub use tile_format::{MltProfile, TileFormat};
 /// supported API is the crate root.
 pub mod internal {
     pub use crate::overview::convert::pass1_memory_messages_for_docs;
+    pub use crate::overview::memory_limit_in_force;
     pub mod environment {
         pub use crate::environment::*;
     }

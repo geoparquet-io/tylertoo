@@ -39,6 +39,7 @@ mod levels_support;
 pub mod mask;
 mod memory;
 mod memory_limit;
+pub use memory_limit::memory_limit_in_force;
 #[cfg(test)]
 mod once_shard_tests;
 mod pass2;

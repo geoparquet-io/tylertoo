@@ -684,6 +684,29 @@ fn a_zoom_ceiling_sizes_row_groups_by_the_rows_that_draw() {
     }
 }
 
+/// Two specks far apart are as wide as a feature the coarse levels take, and
+/// draw nothing there: a file that ends at those levels does not hold them.
+#[test]
+fn a_file_cut_by_a_ceiling_holds_no_row_it_does_not_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.parquet"), dir.path().join("out"));
+    let specks = MultiPolygon(vec![square(-20.0, 1.0, 1e-4), square(20.0, 1.0, 1e-4)]);
+    write(
+        &input,
+        &[Some(specks.into()), Some(square(0.0, 1.0, 15.0).into())],
+    );
+    for (ceiling, want) in [(None, vec![0, 1]), (Some(3), vec![1])] {
+        let mut options = ConvertOptions {
+            zoom_ceiling: ceiling,
+            ..zooms(0, 6)
+        };
+        options.simplify.collapse = CollapseMode::Drop;
+        convert_to_overviews_shape(&input, &out, &options, once(Layout::Product)).unwrap();
+        let rows: Vec<_> = primary(&out).into_iter().map(|r| r.0).collect();
+        assert_eq!(rows, want, "{ceiling:?}");
+    }
+}
+
 /// A memory profile may not change a file's bytes: not where the rows of all
 /// levels together end a row group either.
 #[test]
@@ -914,6 +937,30 @@ fn a_second_geometry_is_copied_unread() {
     let first = run("out");
     for _ in 0..4 {
         assert!(run("again") == first, "the same file each time");
+    }
+    // A selection drops it: that is what an exclusion asks for.
+    for source in ["in", "out"] {
+        let select = |include: Option<Vec<String>>, exclude: Vec<String>| {
+            let options = ConvertOptions {
+                properties: super::properties::PropertySelection {
+                    include,
+                    exclude,
+                    ..Default::default()
+                },
+                ..options.clone()
+            };
+            let to = path("selected");
+            convert_to_overviews_shape(path(source), to, &options, once(Layout::Product))
+        };
+        let excluded = select(None, vec!["extent".into()]).unwrap().diagnostics;
+        let excluded = format!("{excluded:?}");
+        assert!(!excluded.contains("excluded property"), "{excluded}");
+        let included = select(Some(vec!["extent".into()]), vec![]).unwrap_err();
+        let included = included.to_string();
+        assert!(
+            included.contains(r#""extent" is a second geometry column"#),
+            "{included}"
+        );
     }
     let report = super::check::validate_file(path("out")).unwrap();
     assert!(report.is_valid(), "{report:?}");

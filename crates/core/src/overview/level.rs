@@ -101,7 +101,7 @@ pub fn zoom_for_gsd(target_gsd: f64) -> f64 {
 ///
 /// `bounded` keeps main's footprint *for the same allocator*. The CLI and
 /// Python extension also disable mimalloc's purge delay under `bounded`
-/// (#851). Eagerly committed arenas and transparent huge pages can still add
+/// (#851), and shorten it under a memory limit (#870). Eagerly committed arenas and transparent huge pages can still add
 /// overhead. A `--no-default-features` build uses the system allocator except
 /// on musl (#739, #788).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
