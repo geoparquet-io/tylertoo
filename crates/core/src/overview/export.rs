@@ -2338,16 +2338,11 @@ fn export_pmtiles_validated(
     // #647: consecutive small levels run as one concurrent group. On `auto`
     // the cap sizes from the same RAM budget as the #311 per-level guard.
     // An explicit wave sizes the cap from its width alone, as #311 does.
-    // What the budget
-    // affords is asked before the store's grant below, like every other plan
-    // decision; the cap itself waits for the coarse levels' measured members.
+    // What the budget affords is asked of it as it is before the store's
+    // grant below, like every other plan decision; the cap itself waits for
+    // the coarse levels' measured members.
     let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
-    let affordable = memory_safe_wave_members(
-        member.filter(|_| auto_wave),
-        encoding,
-        options.profile,
-        budget,
-    );
+    let ungranted = *budget;
     // The not-yet-flushed buffer of whichever member store runs: the coarse
     // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
@@ -2460,14 +2455,22 @@ fn export_pmtiles_validated(
         })
         .collect();
     // `concurrent_levels: false` (cap 0) is the serial test oracle.
-    let group_cap = |held: Option<u64>| {
+    let group_cap = |store: Option<&MemberStore>| {
         if !knobs.concurrent_levels {
             return 0;
         }
+        let member = member.filter(|_| auto_wave);
+        let measured = store.and_then(MemberStore::mean_member_bytes);
+        let affordable = memory_safe_wave_members(
+            member.map(|m| m.at_least(measured)),
+            encoding,
+            options.profile,
+            &ungranted,
+        );
         level_group_member_cap(
             ceiling_wave,
             partition_target,
-            held.filter(|_| auto_wave),
+            member.and_then(|_| held_member_bytes(store, member)),
             affordable,
             options.profile,
         )
@@ -2491,7 +2494,7 @@ fn export_pmtiles_validated(
             // The most the levels hold as they drain the store, before their
             // members are measured. Without it a run under a memory limit
             // held the store and a whole drain's members, each priced alone.
-            let drain = group_cap(held_member_bytes(None, Some(member)));
+            let drain = group_cap(None);
             let (backing, grant) = coarse_read_backing(read, member, members_mib, drain, budget);
             coarse_grant = Some(grant);
             store = Some(fill_coarse_levels(
@@ -2503,7 +2506,7 @@ fn export_pmtiles_validated(
             )?);
         }
     }
-    let group_cap = group_cap(held_member_bytes(store.as_ref(), member));
+    let group_cap = group_cap(store.as_ref());
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),
