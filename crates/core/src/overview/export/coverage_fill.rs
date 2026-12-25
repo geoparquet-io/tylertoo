@@ -1211,7 +1211,7 @@ struct ZoomBuilder {
 impl ZoomBuilder {
     fn new(opts: &super::ExportOptions) -> Result<Self, super::ExportError> {
         Ok(Self {
-            writer: std::io::BufWriter::new(super::super::pipeline::spill_temp_file(
+            writer: std::io::BufWriter::new(super::store::spill_temp_file(
                 opts.spill_dir.as_deref(),
             )?),
             index: Vec::new(),
@@ -1543,8 +1543,7 @@ impl SpillBuckets {
         if new == 1 {
             self.tiles.insert(
                 key,
-                super::super::pipeline::spill_temp_file(self.spill_dir.as_deref())?
-                    .into_temp_path(),
+                super::store::spill_temp_file(self.spill_dir.as_deref())?.into_temp_path(),
             );
         }
         Ok(())
@@ -2202,16 +2201,9 @@ fn seed_batch(
     let _seed = super::ExportTimers::scope(&timers.fill_seed);
     #[cfg(test)]
     cost_probe::update(|c| c.seed_windows += 1);
-    let schema = batch.schema();
     let geom_idx = super::batch_geometry_index(batch, geometry)?;
-    let geoms = super::decode_batch_geometries(
-        batch,
-        &schema,
-        geom_idx,
-        plane,
-        &super::ExportTimers::default(),
-        diagnostics,
-    )?;
+    let geoms =
+        super::decode_batch_geometries(batch, geom_idx, plane, &super::ExportTimers::default())?;
     *features += geoms.len();
     // A floor-sized window keeps the serial writes and frees: its few rows
     // and tiles do not repay three more parallel dispatches per window.
@@ -2497,15 +2489,14 @@ pub(super) fn build_fill_map(
     super::scoped_pipe(
         super::WAVE_READ_IN_FLIGHT,
         |tx: &super::Sender<super::RecordBatch>| -> Result<(), super::ExportError> {
-            // Only the geometry is needed: project the read to it, over the
-            // level's whole render set (its prefix in partitioning mode).
+            // Only the geometry is needed: project the read to it.
             let root = reader.geometry_index();
             super::read_overview(
                 level.band,
                 level_idx,
-                &reader.row_groups(level_idx, None)?,
-                root.as_ref().map(std::slice::from_ref),
-                super::ReadPass::Build,
+                &reader.row_groups(level_idx, None),
+                Some(&[root]),
+                super::ReadPass::Level,
                 super::BAND_READ_AHEAD_BATCHES,
                 |batch, _| {
                     // A closed channel is the consumer's error: stop cleanly.
@@ -2711,7 +2702,7 @@ pub(super) mod tests {
             },
             super::super::DEFAULT_PARTITION_TARGET,
             &super::super::Pass2Knobs {
-                force_legacy_pass2: false,
+                per_wave_reads: false,
                 backing_override: None,
                 concurrent_levels: true,
                 checkpoint_interval: super::super::CHECKPOINT_INTERVAL,
@@ -3002,7 +2993,7 @@ pub(super) mod tests {
                 },
                 super::super::DEFAULT_PARTITION_TARGET,
                 &super::super::Pass2Knobs {
-                    force_legacy_pass2: false,
+                    per_wave_reads: false,
                     backing_override: None,
                     concurrent_levels: true,
                     checkpoint_interval: super::super::CHECKPOINT_INTERVAL,
@@ -3590,17 +3581,18 @@ pub(super) mod tests {
 
     /// One geometry-column batch of `geoms`, as the level read hands it.
     fn geometry_batch(geoms: &[geo::Geometry<f64>]) -> super::super::RecordBatch {
-        use geoarrow::array::GeometryBuilder;
-        use geoarrow::datatypes::GeometryType;
-        use geoarrow_array::GeoArrowArray;
-        let mut builder =
-            GeometryBuilder::new(GeometryType::new(Default::default())).with_prefer_multi(false);
-        builder.extend_from_iter(geoms.iter().map(Some));
-        let array = builder.finish();
-        let field = array.data_type().to_field("geometry", true);
+        let packed = geoms.iter().map(|g| {
+            let mut bytes = Vec::new();
+            super::super::plane::lonlat::plane()
+                .grid
+                .pack(&mut bytes, &super::super::plane::lonlat::placed(g));
+            Some(bytes)
+        });
+        let array: arrow_array::BinaryArray = packed.collect();
+        let field = arrow_schema::Field::new("geometry", arrow_schema::DataType::Binary, true);
         super::super::RecordBatch::try_new(
             std::sync::Arc::new(arrow_schema::Schema::new(vec![field])),
-            vec![array.to_array_ref()],
+            vec![std::sync::Arc::new(array)],
         )
         .unwrap()
     }

@@ -9,12 +9,9 @@
 //! Given a coarse→fine list of level GSDs (ground sample distances, in meters,
 //! per spec §5.2) and a bounding box + geometry kind per feature, the engine
 //! assigns every feature a `min_level`: the **coarsest** level at which it
-//! appears. Consumers then expand that per mode (spec §2.2 / §2.3):
-//!
-//! - **`duplicating` mode**: a feature appears at *every* level `>= min_level`
-//!   (see [`Assignment::duplicating_at_level`]).
-//! - **`partitioning` mode**: a feature appears at *exactly* `min_level`
-//!   (see [`Assignment::partitioning_at_level`]).
+//! appears. It is drawn at that level and every finer one
+//! ([`Assignment::drawn_at_level`]), and stored once, among the rows that
+//! enter at it ([`Assignment::entering_at_level`]).
 //!
 //! # Algorithm (spec §5, cogp-rs reference)
 //!
@@ -816,7 +813,7 @@ pub struct AssignConfig {
     /// `diag >= polygon_visibility·gsd(z)`.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Thinning & visibility"))]
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().polygon_visibility))]
-    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. Rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
     pub polygon_visibility: f64,
     /// Whether larger or smaller `sort_key` wins.
     #[serde(
@@ -918,9 +915,9 @@ pub struct Assignment {
 }
 
 impl Assignment {
-    /// Feature indices present at `level` in **`duplicating` mode**: every
-    /// feature whose `min_level <= level` (spec §2.2). Returned in input order.
-    pub fn duplicating_at_level(&self, level: u8) -> Vec<usize> {
+    /// Feature indices drawn at `level`: every feature whose
+    /// `min_level <= level`. Returned in input order.
+    pub fn drawn_at_level(&self, level: u8) -> Vec<usize> {
         self.assignments
             .iter()
             .filter(|a| a.min_level <= level)
@@ -928,9 +925,9 @@ impl Assignment {
             .collect()
     }
 
-    /// Feature indices placed at `level` in **`partitioning` mode**: every
-    /// feature whose `min_level == level` (spec §2.3). Returned in input order.
-    pub fn partitioning_at_level(&self, level: u8) -> Vec<usize> {
+    /// Feature indices that `level` is the coarsest for: every feature whose
+    /// `min_level == level`. Returned in input order.
+    pub fn entering_at_level(&self, level: u8) -> Vec<usize> {
         self.assignments
             .iter()
             .filter(|a| a.min_level == level)
@@ -1779,7 +1776,7 @@ pub fn assign_levels(
 /// Lines and genuine points are unaffected at every level.
 ///
 /// Boundary-zoom note: winning a point-band cell lowers a polygon's
-/// `min_level` like any other win, so in duplicating mode a small polygon
+/// `min_level` like any other win, so a small polygon
 /// admitted to the band is also a *member* of the finer polygon levels down
 /// to canonical. Write-time simplification still applies its 1×GSD
 /// visibility gate there, so sub-visible polygons drop from those finer
@@ -1992,7 +1989,7 @@ pub fn assign_levels_bounded(
 //
 // Admission is greedy coarse→fine and a feature, once admitted, is never
 // dropped at a finer level (its `min_level` is the level it was admitted at).
-// This preserves duplicating monotonicity and — because the finest level admits
+// This keeps every level a superset of the coarser ones and — because the finest level admits
 // every remaining feature — the canonical level is never thinned (spec §2.4).
 
 /// Super-cell edge length for spatial-fairness budget allocation, as a multiple of the level GSD.
@@ -3297,8 +3294,8 @@ mod tests {
         let out = assign_levels(&table(&[]), &[gsd(4), gsd(6)], &AssignConfig::default());
         assert!(out.assignments.is_empty());
         assert_eq!(out.num_levels, 2);
-        assert!(out.duplicating_at_level(0).is_empty());
-        assert!(out.partitioning_at_level(1).is_empty());
+        assert!(out.drawn_at_level(0).is_empty());
+        assert!(out.entering_at_level(1).is_empty());
     }
 
     // ---- single-cell winner determinism -------------------------------------
@@ -3810,7 +3807,7 @@ mod tests {
             .collect();
         let gsds = [gsd(2), gsd(10)];
         let out = assign_levels(&table(&feats), &gsds, &thinning_cfg());
-        let at0 = out.duplicating_at_level(0);
+        let at0 = out.drawn_at_level(0);
         assert_eq!(at0.len(), 1, "one winner at coarsest level");
     }
 
@@ -3990,7 +3987,7 @@ mod tests {
     // ---- both mode expansions -----------------------------------------------
 
     #[test]
-    fn duplicating_vs_partitioning_expansion() {
+    fn drawn_and_entering_features_of_a_level() {
         // Construct a known assignment: three features at min_levels 0,1,2.
         let out = Assignment {
             assignments: vec![
@@ -4010,19 +4007,19 @@ mod tests {
             num_levels: 3,
         };
         // Duplicating: feature appears at every level >= min_level.
-        assert_eq!(out.duplicating_at_level(0), vec![10]);
-        assert_eq!(out.duplicating_at_level(1), vec![10, 11]);
-        assert_eq!(out.duplicating_at_level(2), vec![10, 11, 12]);
+        assert_eq!(out.drawn_at_level(0), vec![10]);
+        assert_eq!(out.drawn_at_level(1), vec![10, 11]);
+        assert_eq!(out.drawn_at_level(2), vec![10, 11, 12]);
         // Partitioning: feature appears at exactly min_level.
-        assert_eq!(out.partitioning_at_level(0), vec![10]);
-        assert_eq!(out.partitioning_at_level(1), vec![11]);
-        assert_eq!(out.partitioning_at_level(2), vec![12]);
+        assert_eq!(out.entering_at_level(0), vec![10]);
+        assert_eq!(out.entering_at_level(1), vec![11]);
+        assert_eq!(out.entering_at_level(2), vec![12]);
     }
 
     #[test]
-    fn every_feature_present_at_finest_level_duplicating() {
+    fn every_feature_is_drawn_at_the_finest_level() {
         // Canonical fidelity (spec §2.4): all features appear at the finest
-        // level in duplicating mode.
+        // level.
         let feats: Vec<AssignFeature> = (0..15)
             .map(|i| poly(i, 0.0, 0.0, 30_000.0, 30_000.0))
             .collect();
@@ -4030,7 +4027,7 @@ mod tests {
         let out = assign_levels(&table(&feats), &gsds, &AssignConfig::default());
         let finest = out.num_levels - 1;
         assert_eq!(
-            out.duplicating_at_level(finest).len(),
+            out.drawn_at_level(finest).len(),
             feats.len(),
             "all features present at finest level"
         );
@@ -4227,7 +4224,7 @@ mod tests {
         );
 
         let counts: Vec<usize> = (0..num_levels)
-            .map(|l| out.duplicating_at_level(l).len())
+            .map(|l| out.drawn_at_level(l).len())
             .collect();
         // Canonical keeps everything.
         assert_eq!(counts[finest], n, "canonical must keep all features");
@@ -4269,7 +4266,7 @@ mod tests {
         );
 
         // Budget(0) = 1024/2 = 512 < 1024 → binds.
-        assert_eq!(out.duplicating_at_level(0).len(), 512, "level-0 budget");
+        assert_eq!(out.drawn_at_level(0).len(), 512, "level-0 budget");
         // All high-key features present at the coarsest level.
         let high_at_0 = out
             .assignments
@@ -4347,7 +4344,7 @@ mod tests {
             &DensityBudgetConfig::default(),
         );
         assert_eq!(
-            out.duplicating_at_level(finest).len(),
+            out.drawn_at_level(finest).len(),
             n,
             "canonical level must contain every feature"
         );
@@ -4370,7 +4367,7 @@ mod tests {
             &DensityBudgetConfig::default(),
         );
         let counts: Vec<usize> = (0..num_levels)
-            .map(|l| out.duplicating_at_level(l).len())
+            .map(|l| out.drawn_at_level(l).len())
             .collect();
         // 10000/1.75^4 = 1066, /1.75^3 = 1866, /1.75^2 = 3265, /1.75 = 5714.
         assert_eq!(counts, vec![1066, 1866, 3265, 5714, n]);

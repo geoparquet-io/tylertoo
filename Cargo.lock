@@ -249,7 +249,6 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "flatbuffers",
- "lz4_flex",
 ]
 
 [[package]]
@@ -4935,7 +4934,6 @@ dependencies = [
  "arrow-select",
  "bytes",
  "log",
- "lz4_flex",
  "object_store",
  "parquet",
  "proptest",

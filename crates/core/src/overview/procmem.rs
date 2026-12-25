@@ -44,7 +44,7 @@
 //! report says `null`, never a misleading `0`. The parsers themselves are
 //! portable so they are tested everywhere.
 
-use super::pipeline::{proc_self_cgroup_path, CgroupSelector};
+use super::memory_limit::{proc_self_cgroup_path, CgroupSelector};
 
 /// The per-process memory counters from `/proc/self/status`, in KiB exactly
 /// as the kernel prints them.

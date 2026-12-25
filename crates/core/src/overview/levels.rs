@@ -31,7 +31,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use serde::{Deserialize, Serialize};
 use tylertoo_io::{ParquetMetaData, Statistics};
 
-use super::level::{semver_parts, Generalization, OVERVIEWS_KEY};
+use super::level::{Generalization, OVERVIEWS_KEY};
 use super::writer::{INPUT_ROW_COLUMN, LEVEL_COLUMN};
 use crate::world::Grid;
 
@@ -65,16 +65,6 @@ fn own(field: Field, publishes: &str) -> Field {
 /// The physical column of the per-level attribute `name`.
 fn attribute_column(name: &str) -> String {
     format!("{ATTRIBUTE_PREFIX}{name}")
-}
-
-/// Whether feature-once files, and no others, may take the column `name`,
-/// whatever its case.
-pub(crate) fn reserves(name: &str) -> bool {
-    name.eq_ignore_ascii_case(EXTENT_COLUMN)
-        || name.eq_ignore_ascii_case(LEVELS_COLUMN)
-        || name
-            .get(..ATTRIBUTE_PREFIX.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(ATTRIBUTE_PREFIX))
 }
 
 /// Every column name a file with the per-level attributes `attributes` takes:
@@ -145,22 +135,27 @@ fn invalid(message: impl Into<String>) -> MetaError {
 
 /// The version a `geo:overviews` object declares, if this module reads it.
 fn check_version(version: &str) -> Result<(), MetaError> {
-    let parsed: Option<Vec<u64>> =
-        semver_parts(version).and_then(|p| p.iter().map(|p| p.parse().ok()).collect());
+    // Three all-digit parts: the spec allows no pre-release or build suffix.
+    let number = |p: &str| {
+        let digits = p.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| p.parse().ok()).flatten()
+    };
+    let parsed: Option<Vec<u64>> = version.split('.').map(number).collect();
     match parsed.as_deref() {
         Some([0, minor, _]) if *minor >= MIN_MINOR => Ok(()),
-        Some([0, ..]) => Err(MetaError::Old(version.to_string())),
+        Some([0, _, _]) => Err(MetaError::Old(version.to_string())),
         _ => Err(MetaError::Unsupported(version.to_string())),
     }
 }
 
-/// Whether `json` declares this format rather than the level-banded one that
-/// came before it. A version nobody writes is left to the older reader.
-pub(super) fn is_feature_once(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v["version"].as_str().map(|v| check_version(v).is_ok()))
-        .unwrap_or(false)
+/// Why `metadata`'s file is no source: it is an overview of the older format,
+/// whose rows stand for one feature at each level it draws at. One of this
+/// format reads as the data it was made from.
+pub(crate) fn no_source(metadata: &ParquetMetaData) -> Option<String> {
+    match LevelsMeta::from_json(overviews_json(metadata)?) {
+        Err(e @ MetaError::Old(_)) => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 impl LevelsMeta {

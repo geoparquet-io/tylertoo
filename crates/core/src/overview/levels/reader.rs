@@ -184,6 +184,10 @@ impl LevelsReader {
                     Statistics::Int64(s) => (*s.min_opt()?, *s.max_opt()?),
                     _ => return None,
                 };
+                // An unsigned column's bounds, read as signed ones (#399).
+                if lo > hi {
+                    return None;
+                }
                 range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
             }
         }

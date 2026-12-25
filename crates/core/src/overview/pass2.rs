@@ -12,7 +12,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
-use geo::{BoundingRect, Coord, Geometry, MapCoords};
+use geo::{Coord, Geometry};
 use rayon::prelude::*;
 
 use super::cluster::ClusterEntry;
@@ -24,7 +24,7 @@ use super::convert::{
 use super::entry::{Draw, RowLevels};
 use super::junction::JunctionNodes;
 use super::level::Crs;
-use super::levels::writer::{LevelsBatch, LevelsWriter};
+use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
 use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
 use super::read::ReadFlow;
 use super::simplify::{
@@ -220,19 +220,16 @@ impl RowPass<'_> {
         let start = out.packed.len();
         // As the geometry column would hold it: export draws the same parts.
         let vertices = with_member(g, |g| {
-            let world = g.map_coords(|c| from_metres(c.x, c.y));
-            // No box: no vertex, so there is nothing to draw.
-            let Some(r) = world.bounding_rect() else {
+            let to_world = |c: Coord| from_metres(c.x, c.y);
+            let Some([x0, y0, x1, y1]) = self.grid.pack_from(&mut out.packed, g, to_world) else {
+                // No vertex, so nothing to draw.
+                out.packed.truncate(start);
                 return 0;
             };
-            let cell = |x, y| self.grid.cell(Coord { x, y });
-            let (x0, y0) = cell(r.min().x, r.max().y);
-            let (x1, y1) = cell(r.max().x, r.min().y);
             out.extent = Some(match out.extent {
                 None => [x0, y0, x1, y1],
                 Some(e) => [e[0].min(x0), e[1].min(y0), e[2].max(x1), e[3].max(y1)],
             });
-            self.grid.pack(&mut out.packed, &world);
             count_vertices(g)
         });
         (start..out.packed.len(), vertices)
@@ -244,8 +241,9 @@ impl RowPass<'_> {
         &self,
         batch: &RecordBatch,
         row_offset: usize,
+        shaper: &RowShaper,
         timers: &Pass2Timers,
-    ) -> Result<Option<(LevelsBatch, Vec<usize>)>, ConvertError> {
+    ) -> Result<Option<(ShapedRows, Vec<usize>)>, ConvertError> {
         let t_decode = Instant::now();
         // Rows that draw, those that draw their own geometry, and where each
         // of the first is among the second.
@@ -314,13 +312,13 @@ impl RowPass<'_> {
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
             .collect();
-        let out = LevelsBatch {
+        let out = shaper.shape(LevelsBatch {
             rows,
             input_rows,
             geometry,
             attributes,
             extents: drawn.iter().map(|d| d.extent).collect(),
-        };
+        })?;
         Pass2Timers::add(&timers.build, t_build);
         Ok(Some((out, vertices)))
     }
@@ -334,6 +332,7 @@ impl RowPass<'_> {
         timers: &Pass2Timers,
     ) -> Result<Vec<usize>, ConvertError> {
         let (read_depth, _) = split_in_flight(read.in_flight);
+        let shaper = writer.shaper();
         let mut vertices = vec![0; self.levels.len()];
         let mut last_progress = Instant::now();
         scoped_pipe(
@@ -357,7 +356,9 @@ impl RowPass<'_> {
                 let stats = for_each_window(
                     &rx,
                     read.window,
-                    |(batch, offset): &(RecordBatch, usize)| self.process(batch, *offset, timers),
+                    |(batch, offset): &(RecordBatch, usize)| {
+                        self.process(batch, *offset, &shaper, timers)
+                    },
                     |(batch, offset), out| {
                         if let Some((rows, drawn)) = out {
                             for (total, n) in vertices.iter_mut().zip(drawn) {

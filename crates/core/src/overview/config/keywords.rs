@@ -131,6 +131,20 @@ pub(super) fn deserialize<T: Serialize + DeserializeOwned>(
     })
 }
 
+/// Refuse a conversion keyword that an earlier release took, by name.
+///
+/// # Errors
+/// `values` holds one.
+pub fn refuse_removed(values: &Map<String, Value>) -> Result<(), ConfigError> {
+    match ["mode", "cogp_compat"]
+        .into_iter()
+        .find(|name| values.contains_key(*name))
+    {
+        Some(option) => Err(ConfigError::OptionRemoved { option }),
+        None => Ok(()),
+    }
+}
+
 /// Parse convert syntax, then deserialize ordinary keywords into core options.
 ///
 /// # Panics
@@ -145,9 +159,6 @@ pub fn convert(
     let verbatim = take::<bool>(&mut values, "verbatim")?;
     let preset: Option<super::Preset> = take(&mut values, "preset")?;
     base = super::Preset::convert(preset, base);
-    if let Some(mode) = values.get("mode") {
-        base.mode = serde_json::from_value(mode.clone()).map_err(|e| error("mode", e))?;
-    }
     if let Some(cluster) = values.get("cluster") {
         base.cluster = serde_json::from_value(cluster.clone()).map_err(|e| error("cluster", e))?;
     }
@@ -356,8 +367,6 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
         }
         "convert" => {
             let mut out = command_defaults("overview");
-            out.remove("mode");
-            out.remove("cogp_compat");
             let mut export = command_defaults("export_pmtiles");
             export.remove("min_zoom");
             export.remove("zoom_ceiling");
@@ -608,7 +617,7 @@ pub struct ConvertSyntax {
     pub collapse: bool,
     /// Replace polygons too small for a level, and those thinned out at
     /// coarse levels, with small placeholder squares marking their area.
-    /// This is the default in duplicating mode; output remains Polygon.
+    /// This is the default; output remains Polygon.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Generalization"))]
     pub collapse_square: bool,
     /// Drop polygons too small for a level instead of replacing them with
@@ -626,8 +635,7 @@ pub struct ConvertSyntax {
     )]
     pub representation: Option<String>,
     /// Deprecated no-op: coalescing is now the default. Kept so existing
-    /// invocations keep working; rejected with partitioning mode (where the
-    /// default silently disables instead).
+    /// invocations keep working.
     #[cfg_attr(
         feature = "cli",
         arg(

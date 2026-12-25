@@ -20,7 +20,7 @@ The same conversion in two steps: build the overview file, check it, export it.
 ```console
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
-✓ Overview overture-names.parquet → ov.parquet  (Duplicating mode)
+✓ Overview overture-names.parquet → ov.parquet
   20 input features → 58 rows across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
     0      39135.76           1           1  [..]
@@ -48,7 +48,7 @@ Validating ov.parquet
 ```console
 $ tylertoo export-pmtiles ov.parquet out.pmtiles
 Exporting ov.parquet → out.pmtiles
-  mode=duplicating zooms z0..z6
+  zooms z0..z6
   z0  (level 0):       1 tiles,         1 features
   z1  (level 1):       1 tiles,         3 features
   z2  (level 2):       1 tiles,         4 features

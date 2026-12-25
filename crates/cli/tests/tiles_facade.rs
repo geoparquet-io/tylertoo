@@ -249,7 +249,7 @@ fn tiles_keep_overview_retains_and_matches_two_step() {
         "stdout should name the intermediate's path, size, and fate: {stdout}"
     );
 
-    // Two-step by hand: overview (duplicating, same zooms) → export-pmtiles.
+    // Two-step by hand: overview (same zooms) → export-pmtiles.
     let two_step_overview = dir.path().join("two-step-overview.parquet");
     let two_step_out = dir.path().join("two-step.pmtiles");
     let status = Command::new(tylertoo_bin())

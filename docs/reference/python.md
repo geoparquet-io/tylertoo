@@ -23,7 +23,6 @@ overview(
     input: str | Sequence[str],
     output: str,
     *,
-    mode: Literal['duplicating', 'partitioning'] = "duplicating",
     min_zoom: int = 0,
     max_zoom: int | str = 6,
     gsds: Sequence[float] | None = None,
@@ -66,7 +65,6 @@ overview(
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
-    cogp_compat: bool = False,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -94,9 +92,8 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 * `input`: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly; `EPSG:3857` parts mixed with other CRSs are reprojected to `EPSG:4326`; other CRSs with an EPSG code and usable proj4 definition are reprojected to `EPSG:4326` as they are read, otherwise refused (use `gpio convert reproject` first). Reprojection uses no grid shifts: datum changes can differ from PROJ/pyproj by metres (around 100 m for EPSG:27700), while same-datum projections match to under a centimetre. Pass a file, directory, glob, `s3://`, `gs://`, or `https://` URL or prefix, or a list of files. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: Overview file to write.
-* `mode`: `"duplicating"` makes each level a complete map; `"partitioning"` stores each feature once.
 * `min_zoom`: Coarsest zoom.
-* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14. With `mode="partitioning"`, `"auto"` stops at the zoom that separates features, which can be coarser than z10.
+* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14.
 * `gsds`: Per-level GSDs in meters, coarse to fine, instead of zooms.
 * `gsd_base`: Pixels per tile edge when mapping zooms to GSDs. A larger base keeps more detail.
 
@@ -120,7 +117,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `collapse`: Represent small polygons as points instead of the default placeholder squares.
 * `collapse_square`: Represent small polygons as placeholder squares. Squares are the default except with an entry-zoom ladder, which uses points unless you set this option.
 * `no_collapse`: Drop small polygons instead of using placeholders. This was the default before #745. Output is smaller, but polygon coverages have holes at coarse zooms.
-* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically in duplicating mode with `simplify_factor` above 0. Defaults to `False`.
+* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically with `simplify_factor` above 0. Defaults to `False`.
 * `representation`: Geometry kind per zoom band, such as `"0-7:point,8-14:geom"`.
 * `cascade`: Speed up simplification by deriving each level from the next finer one.
 * `point_thinning`: Point grid cell size in GSDs, or `None` for 2.0 (16 with `cluster`, zero with `verbatim`).
@@ -142,7 +139,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Line coalescing
 
-* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`). `True` is refused in partitioning mode.
+* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`).
 * `coalesce_snap`: Largest gap between joined line ends, in GSDs.
 * `coalesce_junction_angle`: Largest turn through a junction, in degrees. Set `0` to stop at every junction.
 * `coalesce_max_level_rows`: Skip joining above this line count per level, or the corresponding geometry limit at 512 bytes per line. `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry. Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected memory or `memory_limit`; otherwise it is skipped with a warning. `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. With `None`, free memory can affect results. Pass 1 decides once; a saved plan carries the decision for shards and replays.
@@ -155,7 +152,6 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Output, filtering, and memory
 
-* `cogp_compat`: Write the third-party `cogp` footer key for readers of that overview format.
 * `row_group_size`: Maximum rows per output row group.
 * `row_group_size_policy`: `"constant"`, or `"zoom-scaled"` to double the row-group cap per zoom coarser than the finest.
 * `full_column_stats`: Keep Parquet statistics for every column.
@@ -787,7 +783,6 @@ class OverviewReport(TypedDict):
     source_losses: list[SourceLoss] | SpilledSourceLosses
     input_rows: int
     source_row_ranges: list[tuple[int, int]]
-    mode: Literal['duplicating', 'partitioning']
     levels: list[LevelReport]
     skipped_empty_levels: list[SkippedLevel]
     input_features: int
@@ -932,7 +927,6 @@ Exported tile counts and encoding diagnostics.
 class ExportReport(TypedDict):
     diagnostics: list[Diagnostic]
     source_losses: list[SourceLoss] | SpilledSourceLosses
-    mode: str
     min_zoom: int
     max_zoom: int
     zooms: list[ZoomReport]

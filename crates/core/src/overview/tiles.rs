@@ -1444,8 +1444,6 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         convert_options.to_mut().overview_codec = options.temp_compression;
     }
 
-    let strategy = intermediate_strategy(&convert_options, options);
-
     // Shared disk-footprint preflight: warn about staging on each destination
     // volume; log spill and intermediate projections at info level. Logged here
     // and carried in the report; a caller that must surface it before the
@@ -1455,7 +1453,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         None,
         &convert_options,
-        Some((&overview_path, strategy)),
+        Some(&overview_path),
     )
     .ok()
     .and_then(|footprint| footprint.warning(CLI_REMEDIES));
@@ -1467,7 +1465,8 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         &source,
         &overview_path,
         &convert_options,
-        strategy,
+        // Sorted for other readers if it is kept.
+        super::stream::FileShape::of(options.keep_overview.is_some(), options.export.extent),
         &diagnostics,
         Some(output),
     ) {
@@ -2123,18 +2122,6 @@ fn selected_convert(options: &TilesOptions) -> Cow<'_, ConvertOptions> {
     convert
 }
 
-/// How the intermediate is written: sorted for other readers if it is kept.
-fn intermediate_strategy(
-    convert: &ConvertOptions,
-    options: &TilesOptions,
-) -> super::stream::Pass2Strategy {
-    super::stream::Pass2Strategy::of(
-        convert,
-        options.keep_overview.is_some(),
-        options.export.extent,
-    )
-}
-
 /// [`intermediate_space_preflight`] on an open source, reading `selection`.
 /// A `--layer-column` run (#821) also stages its split copy of the input
 /// there and retains all layer overviews through the join. The whole input's
@@ -2152,10 +2139,7 @@ pub(super) fn space_preflight(
         source,
         selection,
         &convert,
-        Some((
-            &dir.join("overview.parquet"),
-            intermediate_strategy(&convert, options),
-        )),
+        Some(&dir.join("overview.parquet")),
     )
     .ok()?;
     if options.layer_column.is_some() {
@@ -2202,7 +2186,10 @@ mod tests {
             ..TilesOptions::default()
         };
         assert!(options.validate().is_err());
-        assert_ne!(super::super::pipeline::memory_limit_option(), LIMIT as u64);
+        assert_ne!(
+            super::super::memory_limit::memory_limit_option(),
+            LIMIT as u64
+        );
         let options = TilesOptions {
             export: ExportOptions::default().with_workers(Some(2)),
             ..TilesOptions::default()
@@ -3047,6 +3034,42 @@ mod tests {
             }
             // One layer per row, so two of the three have no `COL:b`.
             run(column, &present, Some("name".into())).0.unwrap();
+        }
+    }
+
+    /// A name only the temporary overview has is not worth a warning; one the
+    /// tiles or a kept overview shows is.
+    #[test]
+    fn a_rename_is_reported_only_where_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let geoms = [Some(Geometry::Point(Point::new(0.5, 0.5)))];
+        let warned = |columns: &[&str], keep: bool| {
+            let input = dir.path().join("in.parquet");
+            let extra = columns.iter().map(|&column| {
+                let field = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
+                let values = arrow_array::StringArray::from(vec!["a"]);
+                (field, std::sync::Arc::new(values) as arrow_array::ArrayRef)
+            });
+            crate::overview::testutil::write_input_columns(&input, &geoms, false, extra.collect());
+            let mut options = zoomed_options(0, 1);
+            options.convert.cluster = true;
+            options.keep_overview = keep.then(|| dir.path().join("kept.parquet"));
+            let output = dir.path().join("out.pmtiles");
+            let run = convert_to_pmtiles(&TilesInput::Path(input), &output, &options).unwrap();
+            let TilesOutcome::Converted(report) = run else {
+                panic!("tiles written")
+            };
+            format!("{:?}", report.convert.diagnostics).contains("reserved overview column")
+        };
+        for (columns, temporary) in [
+            (&["extent"][..], false),
+            (&["level"], false),
+            // Only one can have its name back.
+            (&["level", "LEVEL"], true),
+            (&["point_count"], true),
+        ] {
+            assert_eq!(warned(columns, false), temporary, "{columns:?}");
+            assert!(warned(columns, true), "{columns:?}");
         }
     }
 

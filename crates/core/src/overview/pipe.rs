@@ -1,11 +1,9 @@
 //! Scoped producer→consumer plumbing for the streaming engines (#362).
 //!
-//! Three places stream record batches from a dedicated producer thread into a
+//! Two places stream record batches from a dedicated producer thread into a
 //! consumer running on the calling thread, over a bounded channel:
-//! [`super::stream::write_level_streaming`] (finest-level read+process →
-//! parquet writer), [`super::pipeline`] (reader → per-level fan-out), and
-//! [`super::export`]'s single-read fill (band reader → member store). All
-//! three share one liveness contract that is easy to state and was easy to get
+//! [`super::pass2`] (reader → writer) and [`super::export`]'s single-read fill
+//! (band reader → member store). Both share one liveness contract that is easy to state and was easy to get
 //! wrong:
 //!
 //! > **The receiver must be dropped before the producer is joined.**
@@ -23,11 +21,10 @@
 //! returns, whatever path it returns by. Forgetting the drop is not
 //! expressible.
 //!
-//! "Whatever path" includes an **unwind**, which is why this is a fix for all
-//! three engines rather than just `stream.rs`. The two siblings dropped `rx`
-//! on the consumer's *error* path only; because the channel was bound outside
-//! `thread::scope`, a consumer **panic** left `rx` alive in the enclosing
-//! frame, and `thread::scope`'s join-on-drop then waited on a producer parked
+//! "Whatever path" includes an **unwind**, which is why the ownership matters. Dropping
+//! `rx` on the consumer's *error* path only is not enough: with the channel bound outside
+//! `thread::scope`, a consumer **panic** leaves `rx` alive in the enclosing
+//! frame, and `thread::scope`'s join-on-drop then waits on a producer parked
 //! in `send` — the same indefinite hang, reached by panic instead of by error.
 //! Both consumers run rayon work over hostile geometry (see `overview/hostile`
 //! and the clip paths they call), so that is a live path, not a theoretical
@@ -211,36 +208,6 @@ where
         |items| {
             let results = process_window(&items, &process);
             (items, results)
-        },
-        emit,
-    )
-}
-
-/// A helper thread's windows compute on the pool captured by the caller's
-/// `in_place_scope`, rather than selecting the global pool on the helper.
-/// Only compute runs there: receives and bounded output sends stay on the
-/// helper, so they cannot park the sole worker needed by the writer. Even
-/// one-item windows use the pool, rather than adding a helper compute thread.
-pub(super) fn for_each_window_on_pool<'scope, T, R, E>(
-    scope: &rayon::Scope<'scope>,
-    rx: &Receiver<T>,
-    window: usize,
-    process: &'scope (impl Fn(&T) -> Result<R, E> + Sync),
-    emit: impl FnMut(T, R) -> Result<ReadFlow, E>,
-) -> Result<WindowStats, E>
-where
-    T: Send + Sync + 'scope,
-    R: Send + 'scope,
-    E: Send + 'scope,
-{
-    for_each_window_with(
-        rx,
-        window,
-        |items| {
-            run_on_pool(scope, move || {
-                let results = process_window(&items, process);
-                (items, results)
-            })
         },
         emit,
     )
@@ -560,116 +527,6 @@ mod tests {
         assert_eq!(stats.items, 20);
         assert_eq!(stats.windows, 7, "20 items in windows of 3 is 6 full + 1");
         assert_eq!(stats.max_window, 3);
-    }
-
-    /// The helper may block on its output channel, but its compute must
-    /// stay on the caller's pool, even when that pool has only one worker.
-    #[test]
-    fn helper_windows_use_the_callers_pool_and_keep_order() {
-        for threads in [1, 2] {
-            let got = within(
-                "helper_windows_use_the_callers_pool_and_keep_order",
-                move || {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .build()
-                        .unwrap();
-                    let process = |&i: &usize| -> Result<usize, ()> {
-                        assert!(pool.current_thread_index().is_some(), "wrong pool");
-                        Ok(i * 10)
-                    };
-                    pool.install(|| {
-                        rayon::in_place_scope(|scope| {
-                            scoped_pipe(
-                                1,
-                                |tx| -> Result<(), ()> {
-                                    for_each_window_on_pool(
-                                        scope,
-                                        &prefilled(20),
-                                        3,
-                                        &process,
-                                        |i, r| {
-                                            Ok(if tx.send((i, r)).is_ok() {
-                                                ReadFlow::Continue
-                                            } else {
-                                                ReadFlow::Stop
-                                            })
-                                        },
-                                    )?;
-                                    Ok(())
-                                },
-                                |rx| {
-                                    let mut got = Vec::new();
-                                    while let Ok(item) = super::super::writer::recv_in_pool(&rx) {
-                                        got.push(item);
-                                    }
-                                    Ok(got)
-                                },
-                            )
-                            .unwrap()
-                        })
-                    })
-                },
-            );
-            assert_eq!(got, (0..20).map(|i| (i, i * 10)).collect::<Vec<_>>());
-        }
-    }
-
-    #[test]
-    fn helper_window_errors_and_panics_reach_the_caller() {
-        for panics in [false, true] {
-            let outcome = within(
-                "helper_window_errors_and_panics_reach_the_caller",
-                move || {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(1)
-                        .build()
-                        .unwrap();
-                    let process = |&i: &usize| -> Result<(), &str> {
-                        if i == 4 {
-                            assert!(!panics, "window panicked");
-                            return Err("window failed");
-                        }
-                        Ok(())
-                    };
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        pool.install(|| {
-                            rayon::in_place_scope(|scope| {
-                                scoped_pipe(
-                                    1,
-                                    |tx| {
-                                        for_each_window_on_pool(
-                                            scope,
-                                            &prefilled(20),
-                                            3,
-                                            &process,
-                                            |i, ()| {
-                                                Ok(if tx.send(i).is_ok() {
-                                                    ReadFlow::Continue
-                                                } else {
-                                                    ReadFlow::Stop
-                                                })
-                                            },
-                                        )?;
-                                        Ok(())
-                                    },
-                                    |rx| {
-                                        while super::super::writer::recv_in_pool(&rx).is_ok() {}
-                                        Ok(())
-                                    },
-                                )
-                            })
-                        })
-                    }))
-                },
-            );
-            if panics {
-                let payload = outcome.expect_err("the process panic must propagate");
-                assert_eq!(payload.downcast_ref::<&str>(), Some(&"window panicked"));
-            } else {
-                assert_eq!(outcome.unwrap(), Err("window failed"));
-            }
-        }
     }
 
     /// The point of the window: items in one window are processed at the same

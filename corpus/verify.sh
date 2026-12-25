@@ -3,24 +3,21 @@
 # verify.sh - V1 correctness suite for the GeoParquet overview pipeline.
 #
 # For every gpio-optimized corpus dataset (corpus/data/gpio/*.parquet) this:
-#   1. runs `tylertoo overview` in BOTH modes (duplicating + partitioning)
-#      into corpus/data/overviews/, capturing wall time + peak RSS and a
-#      --report JSON, using the dataset's tippecanoe zoom range from
-#      manifest.json (default 0..14).
+#   1. runs `tylertoo overview` into corpus/data/overviews/, capturing wall
+#      time + peak RSS and a --report JSON, using the dataset's tippecanoe
+#      zoom range from manifest.json (default 0..14).
 #   2. runs the correctness checks per output file:
 #        - `tylertoo validate` (exit 0)
-#        - DuckDB spatial: opens as parquet; count at canonical level ==
-#          input (duplicating) / total == input (partitioning); a
-#          bbox+level predicate returns plausible results; WKB decode works.
+#        - DuckDB spatial: opens as parquet; one row per input feature; a
+#          bbox predicate returns plausible results; WKB decode works.
 #        - GDAL ogrinfo -so -al: feature count + geometry type, no error.
-#        - Canonical fidelity (duplicating): count, sum(ST_NPoints), a
+#        - Fidelity: count, sum(ST_NPoints), a
 #          coordinate-sensitive envelope aggregate, and an id-column
 #          checksum (order-independent bit_xor) all match input exactly.
-#        - Monotonicity (from report JSON): feature/vertex counts
-#          non-decreasing coarse->fine (duplicating); per-level counts sum
-#          to input (partitioning).
+#        - Monotonicity (from report JSON): feature counts non-decreasing
+#          coarse->fine.
 #   3. a determinism check: converts one dataset twice and cmp's the bytes;
-#      on mismatch, compares content (per-level counts) via DuckDB.
+#      on mismatch, compares row and vertex counts via DuckDB.
 #
 # Output: corpus/data/overviews/results.tsv (machine-readable) and
 #         corpus/V1_RESULTS.md (human report). Re-runnable & idempotent
@@ -77,15 +74,6 @@ id_col() {
   done
   echo "$cols" | head -1
 }
-# level column SQL name: 'level_1' when the source case-collides (DuckDB
-# renames the overview column), else 'level'.
-level_sql_col() {
-  local f="$1"
-  duckdb -noheader -list -c \
-    "SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('$f'));" \
-    2>/dev/null | grep -qx 'level_1' && echo 'level_1' || echo 'level'
-}
-
 # zoom range from manifest (fallback 0..14).
 zoom_range() {
   local id="$1" mn mx
@@ -99,23 +87,23 @@ zoom_range() {
 pass_fail() { [ "$1" = "$2" ] && echo PASS || echo "FAIL($1!=$2)"; }
 
 # ---- results header ---------------------------------------------
-printf 'dataset\tmode\tinput_feat\ttotal_rows\tcanon\tnlevels\twall_s\trss_mb\tout_mb\tin_mb\tvalidate\tduck_open\tduck_canon_cnt\tduck_npoints\tduck_env\tduck_idchk\tduck_wkb\tduck_bbox_pred\togr_fcount\togr_geom\tmono\tnotes\n' \
+printf 'dataset\tinput_feat\ttotal_rows\tnlevels\twall_s\trss_mb\tout_mb\tin_mb\tvalidate\tduck_open\tduck_canon_cnt\tduck_npoints\tduck_env\tduck_idchk\tduck_wkb\tduck_bbox_pred\togr_fcount\togr_geom\tmono\tnotes\n' \
   > "$RESULTS_TSV"
 
-# ---- per (dataset, mode) run ------------------------------------
+# ---- per dataset run --------------------------------------------
 run_one() {
-  local f="$1" mode="$2"
+  local f="$1"
   local id; id=$(basename "$f" .parquet)
   local gc; gc=$(geom_col "$f")
   local idc; idc=$(id_col "$f")
   read -r mnz mxz < <(zoom_range "$id")
-  local out="$OUT/$id.${mode:0:3}.parquet"
-  local rep="$OUT/$id.${mode:0:3}.report.json"
-  local tlog="$OUT/$id.${mode:0:3}.time.txt"
+  local out="$OUT/$id.parquet"
+  local rep="$OUT/$id.report.json"
+  local tlog="$OUT/$id.time.txt"
   local in_mb; in_mb=$(du -m "$f" | cut -f1)
   local notes=""
 
-  echo "== [$id] mode=$mode zoom=$mnz..$mxz geom=$gc id=$idc"
+  echo "== [$id] zoom=$mnz..$mxz geom=$gc id=$idc"
   # convert with time+RSS capture (idempotent: reuse an up-to-date output
   # unless GPQ_FORCE is set, so re-runs re-check without reconverting).
   if [ -z "${GPQ_FORCE:-}" ] && [ -f "$out" ] && [ -f "$rep" ] \
@@ -123,14 +111,14 @@ run_one() {
     echo "   (reusing existing conversion)"
   else
     /usr/bin/time -v -o "$tlog" \
-      "$BIN" overview "$f" "$out" --mode "$mode" \
+      "$BIN" overview "$f" "$out" \
       --min-zoom "$mnz" --max-zoom "$mxz" --report "$rep" \
-      >/dev/null 2>"$OUT/$id.${mode:0:3}.convert.log"
+      >/dev/null 2>"$OUT/$id.convert.log"
     local conv_rc=$?
     if [ $conv_rc -ne 0 ]; then
-      printf '%s\t%s\tCONVERT_FAILED rc=%d\n' "$id" "$mode" "$conv_rc" \
+      printf '%s\tCONVERT_FAILED rc=%d\n' "$id" "$conv_rc" \
         >> "$RESULTS_TSV"
-      echo "   CONVERT FAILED rc=$conv_rc (see $OUT/$id.${mode:0:3}.convert.log)"
+      echo "   CONVERT FAILED rc=$conv_rc (see $OUT/$id.convert.log)"
       return
     fi
   fi
@@ -141,19 +129,15 @@ run_one() {
   local out_mb; out_mb=$(du -m "$out" | cut -f1)
 
   # report-derived numbers
-  local input_feat total_rows nlevels canon
+  local input_feat total_rows nlevels
   input_feat=$(jq '.input_features' "$rep")
   total_rows=$(jq '.total_rows' "$rep")
   nlevels=$(jq '.levels|length' "$rep")
-  canon=$((nlevels-1))
 
   # validate
   local validate; if "$BIN" validate "$out" >/dev/null 2>&1; then
     validate=PASS; else validate=FAIL; fi
 
-  # level SQL col (collision-aware) + geometry expr
-  local lvlc; lvlc=$(level_sql_col "$out")
-  [ "$lvlc" = "level_1" ] && notes="${notes}level-name-collision(uses $lvlc);"
   # duplicate bbox covering column? (writer covering name collides with the
   # gpio input's pre-existing bbox column when geom col is named 'geometry')
   duckdb -noheader -list -c \
@@ -172,78 +156,39 @@ run_one() {
     FROM read_parquet('$out') LIMIT 1;")
   [[ "$wkb" == *[A-Z]* ]] && wkb=PASS || wkb=FAIL
 
-  # input aggregates; convert clamps latitudes to 89.9 (`world::lnglat_to_metres`)
+  # input aggregates
   local in_cnt in_np in_env in_idh
   read -r in_cnt in_np in_env in_idh < <(dq \
     "SELECT count(*)||' '||coalesce(sum(ST_NPoints($gc)),0)||' '|| \
-     round(coalesce(sum(ST_XMin($gc)+greatest(-89.9,ST_YMin($gc)) \
-       +ST_XMax($gc)+least(89.9,ST_YMax($gc))),0)::DOUBLE,2)||' '|| \
+     round(coalesce(sum(ST_XMin($gc)+ST_YMin($gc) \
+       +ST_XMax($gc)+ST_YMax($gc)),0)::DOUBLE,2)||' '|| \
      coalesce(bit_xor(hash($idc)),0) FROM read_parquet('$f');")
 
-  # Convert stores EPSG:3857 (#870): sum the output's envelopes as lon/lat.
-  local half=20037508.342789244
-  local out_env="(ST_XMin($gc)+ST_XMax($gc))/$half*180 \
-    +degrees(atan(sinh(ST_YMin($gc)/$half*pi()))) \
-    +degrees(atan(sinh(ST_YMax($gc)/$half*pi())))"
-
   local duck_canon duck_np duck_env duck_idchk duck_bbox mono
-  if [ "$mode" = "duplicating" ]; then
-    # canonical-level aggregates
-    local c_cnt c_np c_env c_idh
-    read -r c_cnt c_np c_env c_idh < <(dq \
-      "SELECT count(*)||' '||coalesce(sum(ST_NPoints($gc)),0)||' '|| \
-       round(coalesce(sum($out_env),0)::DOUBLE,2)||' '|| \
-       coalesce(bit_xor(hash($idc)),0) \
-       FROM read_parquet('$out') WHERE $lvlc=$canon;")
-    duck_canon=$(pass_fail "$c_cnt" "$in_cnt")
-    duck_np=$(pass_fail "$c_np" "$in_np")
-    duck_env=$(pass_fail "$c_env" "$in_env")
-    duck_idchk=$(pass_fail "$c_idh" "$in_idh")
-    # monotonicity: feature_count MUST be non-decreasing coarse->fine
-    # (thinning semantics, spec 2.2 — a feature visible at level k appears at
-    # all finer levels). vertex_count is expected to trend up but MAY dip when
-    # a finer level adds many small features (not a spec requirement); reported
-    # as an informational note, not a failure.
-    mono=$(jq -r '
-      (.levels|sort_by(.level)) as $l
-      | [range(1; ($l|length)) as $i
-         | ($l[$i].feature_count >= $l[$i-1].feature_count)]
-      | all | if . then "PASS" else "FAIL" end' "$rep")
-    local vmono
-    vmono=$(jq -r '
-      (.levels|sort_by(.level)) as $l
-      | [range(1; ($l|length)) as $i
-         | ($l[$i].vertex_count >= $l[$i-1].vertex_count)]
-      | all | if . then "ok" else "dip" end' "$rep")
-    [ "$vmono" = "dip" ] && \
-      notes="${notes}vertex-count-non-monotonic(wide-feature-size-dist);"
-  else
-    # partitioning: whole table is canonical
-    local t_cnt t_np t_env t_idh
-    read -r t_cnt t_np t_env t_idh < <(dq \
-      "SELECT count(*)||' '||coalesce(sum(ST_NPoints($gc)),0)||' '|| \
-       round(coalesce(sum($out_env),0)::DOUBLE,2)||' '|| \
-       coalesce(bit_xor(hash($idc)),0) FROM read_parquet('$out');")
-    duck_canon=$(pass_fail "$t_cnt" "$in_cnt")
-    duck_np=$(pass_fail "$t_np" "$in_np")
-    duck_env=$(pass_fail "$t_env" "$in_env")
-    duck_idchk=$(pass_fail "$t_idh" "$in_idh")
-    # per-level counts sum to input
-    local sum_lvls; sum_lvls=$(jq '[.levels[].feature_count]|add' "$rep")
-    mono=$(pass_fail "$sum_lvls" "$input_feat")
-  fi
+  # each feature once, with the source geometry: the whole table is the input
+  local t_cnt t_np t_env t_idh
+  read -r t_cnt t_np t_env t_idh < <(dq \
+    "SELECT count(*)||' '||coalesce(sum(ST_NPoints($gc)),0)||' '|| \
+     round(coalesce(sum(ST_XMin($gc)+ST_YMin($gc)+ST_XMax($gc)+ST_YMax($gc)),0)::DOUBLE,2)||' '|| \
+     coalesce(bit_xor(hash($idc)),0) FROM read_parquet('$out');")
+  duck_canon=$(pass_fail "$t_cnt" "$in_cnt")
+  duck_np=$(pass_fail "$t_np" "$in_np")
+  duck_env=$(pass_fail "$t_env" "$in_env")
+  duck_idchk=$(pass_fail "$t_idh" "$in_idh")
+  # a feature visible at level k appears at all finer levels (spec 2.2)
+  mono=$(jq -r '
+    [.levels|sort_by(.level)[].feature_count] as $n
+    | [range(1; ($n|length)) as $i | $n[$i] >= $n[$i-1]]
+    | all | if . then "PASS" else "FAIL" end' "$rep")
 
-  # bbox+level predicate plausibility: level 0 west of the level-0 midpoint
-  # returns between 0 and the level-0 total (query executes; predicate prunes).
-  # Uses geometry-derived bbox (ST_XMin) to avoid the duplicate-bbox-column
-  # ambiguity; the covering column itself is exercised by `validate`.
-  local l0tot bboxsel
-  l0tot=$(dq "SELECT count(*) FROM read_parquet('$out') WHERE $lvlc=0;")
-  bboxsel=$(dq "SELECT count(*) FROM read_parquet('$out') WHERE $lvlc=0 \
-    AND ST_XMin($gc) < (SELECT (min(ST_XMin($gc))+max(ST_XMax($gc)))/2 \
-      FROM read_parquet('$out') WHERE $lvlc=0);")
-  if [[ "$bboxsel" =~ ^[0-9]+$ ]] && [ "$bboxsel" -le "${l0tot:-0}" ]; then
-    duck_bbox="PASS($bboxsel/$l0tot)"; else duck_bbox="FAIL($bboxsel/$l0tot)"; fi
+  # bbox predicate plausibility: west of the midpoint returns between 0 and
+  # the total (query executes; predicate prunes).
+  local bboxsel
+  bboxsel=$(dq "SELECT count(*) FROM read_parquet('$out') \
+    WHERE ST_XMin($gc) < (SELECT (min(ST_XMin($gc))+max(ST_XMax($gc)))/2 \
+      FROM read_parquet('$out'));")
+  if [[ "$bboxsel" =~ ^[0-9]+$ ]] && [ "$bboxsel" -le "${cnt_out:-0}" ]; then
+    duck_bbox="PASS($bboxsel/$cnt_out)"; else duck_bbox="FAIL($bboxsel/$cnt_out)"; fi
 
   # ogrinfo
   local ogr_out ogr_fcount ogr_geom
@@ -253,8 +198,8 @@ run_one() {
   [ -z "$ogr_fcount" ] && { ogr_fcount="ERR"; notes="${notes}ogr-no-fcount;"; }
   [ -z "$ogr_geom" ] && ogr_geom="?"
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$id" "$mode" "$input_feat" "$total_rows" "$canon" "$nlevels" \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$id" "$input_feat" "$total_rows" "$nlevels" \
     "${wall:-?}" "$rss_mb" "$out_mb" "$in_mb" \
     "$validate" "$duck_open" "$duck_canon" "$duck_np" "$duck_env" \
     "$duck_idchk" "$wkb" "$duck_bbox" "${ogr_fcount}" "${ogr_geom}" \
@@ -269,24 +214,23 @@ determinism_check() {
   read -r mnz mxz < <(zoom_range "$id")
   local a="$OUT/$id.det-a.parquet" b="$OUT/$id.det-b.parquet"
   echo "== determinism [$id]"
-  "$BIN" overview "$f" "$a" --mode duplicating \
+  "$BIN" overview "$f" "$a" \
     --min-zoom "$mnz" --max-zoom "$mxz" >/dev/null 2>&1
-  "$BIN" overview "$f" "$b" --mode duplicating \
+  "$BIN" overview "$f" "$b" \
     --min-zoom "$mnz" --max-zoom "$mxz" >/dev/null 2>&1
   local verdict
   if cmp -s "$a" "$b"; then
     verdict="byte-identical"
   else
-    # content compare: per-level feature counts + total npoints
+    # content compare: row count + total npoints
     local gc; gc=$(geom_col "$a")
-    local lvlc; lvlc=$(level_sql_col "$a")
     local ca cb
-    ca=$(dq "SELECT $lvlc||':'||count(*) FROM read_parquet('$a') GROUP BY $lvlc ORDER BY $lvlc;" | tr '\n' ',')
-    cb=$(dq "SELECT $lvlc||':'||count(*) FROM read_parquet('$b') GROUP BY $lvlc ORDER BY $lvlc;" | tr '\n' ',')
+    ca=$(dq "SELECT count(*)||':'||sum(ST_NPoints($gc)) FROM read_parquet('$a');")
+    cb=$(dq "SELECT count(*)||':'||sum(ST_NPoints($gc)) FROM read_parquet('$b');")
     if [ "$ca" = "$cb" ]; then verdict="content-identical(bytes differ)"
     else verdict="NON-DETERMINISTIC"; fi
   fi
-  echo "$id ($mnz..$mxz, duplicating): $verdict" >> "$OUT/determinism.txt"
+  echo "$id ($mnz..$mxz): $verdict" >> "$OUT/determinism.txt"
   echo "   $verdict"
   rm -f "$a" "$b"
 }
@@ -301,8 +245,7 @@ for f in "${FILES[@]}"; do
   if [ -n "${GPQ_ONLY:-}" ]; then
     echo " $GPQ_ONLY " | grep -q " $id " || continue
   fi
-  run_one "$f" duplicating
-  run_one "$f" partitioning
+  run_one "$f"
 done
 
 # determinism: a pass-through dataset (points) and a simplification dataset
@@ -319,25 +262,22 @@ done
   echo "Generated by \`corpus/verify.sh\` on $(date -u '+%Y-%m-%d %H:%M UTC')."
   echo "Binary: \`$BIN\` (\`$("$BIN" --version 2>/dev/null)\`)."
   echo "Datasets: gpio-optimized corpus under \`corpus/data/gpio/\`."
-  echo "Every dataset converted in BOTH modes with its manifest tippecanoe"
+  echo "Every dataset converted with its manifest tippecanoe"
   echo "zoom range (default 0..14); checked with \`tylertoo validate\`,"
   echo "DuckDB (spatial ext) and GDAL \`ogrinfo\`."
   echo
-  echo "## Summary (dataset x mode)"
+  echo "## Summary"
   echo
-  echo "| dataset | mode | in feat | out rows | levels | wall | RSS MB | out MB | in MB | overhead | validate | duck open | canon cnt | npoints | envelope | id chk | wkb | bbox pred | ogr fcount | ogr geom | mono |"
-  echo "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|--:|---|:-:|"
+  echo "| dataset | in feat | out rows | levels | wall | RSS MB | out MB | in MB | overhead | validate | duck open | canon cnt | npoints | envelope | id chk | wkb | bbox pred | ogr fcount | ogr geom | mono |"
+  echo "|---|--:|--:|--:|--:|--:|--:|--:|--:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|--:|---|:-:|"
   awk -F'\t' 'NR>1 {
-    ov = ($10>0) ? sprintf("%+.0f%%", 100*($9-$10)/$10) : "-";
-    printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-      $1,$2,$3,$4,$6,$7,$8,$9,$10,ov,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+    ov = ($8>0) ? sprintf("%+.0f%%", 100*($7-$8)/$8) : "-";
+    printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+      $1,$2,$3,$4,$5,$6,$7,$8,ov,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19
   }' "$RESULTS_TSV"
   echo
   echo "**Storage overhead** = (overview bytes - input bytes) / input bytes."
-  echo "For **duplicating** it is the cost of embedding all coarser levels"
-  echo "alongside the canonical (verbatim) data — the headline number."
-  echo "For **partitioning** it is small and positive (each feature once, but"
-  echo "the file gains a \`level\` column + a freshly generated bbox covering)."
+  echo "It is the cost of what each feature draws at every level."
   echo
   echo "Note: the **levels** count can be smaller than the requested zoom span"
   echo "when coarse levels would be empty or identical — the writer merges/omits"
@@ -350,10 +290,10 @@ done
   cat "$OUT/determinism.txt" 2>/dev/null || echo "(not run)"
   echo '```'
   echo
-  echo "## Per-level feature / vertex counts (duplicating)"
-  for rep in "$OUT"/*.dup.report.json; do
+  echo "## Per-level feature / vertex counts"
+  for rep in "$OUT"/*.report.json; do
     [ -f "$rep" ] || continue
-    id=$(basename "$rep" .dup.report.json)
+    id=$(basename "$rep" .report.json)
     echo
     echo "### $id"
     echo
@@ -388,22 +328,7 @@ done
   echo "\`preexisting_bbox_covering_is_not_duplicated\` and end-to-end here (no"
   echo "\`bbox_1\` in any output; covering matches simplified geometry)."
   echo
-  echo "### F2 (OPEN, design) — \`level\` column name vs. source \`LEVEL\` attribute"
-  echo
-  echo "The spec mandates a column named exactly \`level\` (§4.1). The writer only"
-  echo "rejects a source column named \`level\` **case-sensitively**, so a source"
-  echo "attribute differing only in case (Natural Earth admin \`LEVEL\`) passes"
-  echo "through and coexists with the overview \`level\`. Footer/parquet readers"
-  echo "(case-sensitive) are fine, but **DuckDB is case-insensitive**: \`WHERE"
-  echo "level = <canonical>\` binds to the *original* \`LEVEL\` attribute and"
-  echo "returns wrong/zero rows — silently defeating the spec's one-predicate"
-  echo "analysis contract (§5.3). Only \`monster-admin\` is affected in this corpus."
-  echo "This is a design decision (error out? auto-rename the clashing source"
-  echo "column? spec guidance?), not a local writer bug, so it is documented"
-  echo "rather than fixed. \`verify.sh\` works around it by using DuckDB's"
-  echo "disambiguated \`level_1\` and flags the collision in the notes."
-  echo
-  echo "### F3 (INFORMATIONAL) — vertex-count non-monotonicity"
+  echo "### F2 (INFORMATIONAL) — vertex-count non-monotonicity"
   echo
   echo "For \`polygons-ftw-moldova-large\` total vertex count dips once"
   echo "coarse→fine (level 7→8) even though feature count rises. This is a wide"
@@ -412,9 +337,9 @@ done
   echo "requires that a feature visible at level *k* appears at all finer levels"
   echo "(feature-count monotonicity, which holds). Recorded as a note."
   echo
-  echo "## Raw notes (per dataset x mode)"
+  echo "## Raw notes (per dataset)"
   echo
-  awk -F'\t' 'NR>1 && $22!="none" {print "- **"$1" / "$2"**: "$22}' "$RESULTS_TSV" \
+  awk -F'\t' 'NR>1 && $20!="none" {print "- **"$1"**: "$20}' "$RESULTS_TSV" \
     | sort -u
 } > "$RESULTS_MD"
 

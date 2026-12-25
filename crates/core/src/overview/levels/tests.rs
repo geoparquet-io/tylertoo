@@ -15,7 +15,7 @@ use super::super::read::{read_in_order, ReadFlow, ReadTuning};
 use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
-use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
+use super::writer::{rows_at, GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
 use super::*;
 use crate::input_set::{ConvertSource, RowGroupSelection};
 use crate::MemoryProfile;
@@ -164,7 +164,6 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         full_column_stats: false,
         primary_column: Some("geometry".into()),
         unknown_crs: Vec::new(),
-        source_is_subset: false,
         encode_concurrency: 2,
         row_group_size_policy: RowGroupSizePolicy::Constant,
         row_group: GroupCap {
@@ -174,12 +173,15 @@ fn options(layout: Layout) -> LevelsWriterOptions {
     }
 }
 
+fn put(writer: &mut LevelsWriter, batch: LevelsBatch) -> Result<(), WriterError> {
+    let rows = writer.shaper().shape(batch)?;
+    writer.write(rows)
+}
+
 fn write(path: &Path, options: LevelsWriterOptions, step: usize) -> super::writer::Written {
     let mut writer = LevelsWriter::create(path, &source_schema(), options).unwrap();
     for start in (0..ROWS).step_by(step) {
-        writer
-            .write(batch(start..(start + step).min(ROWS)))
-            .unwrap();
+        put(&mut writer, batch(start..(start + step).min(ROWS))).unwrap();
     }
     writer.finish().unwrap()
 }
@@ -450,7 +452,7 @@ fn a_group_built_from_single_rows_is_sound() {
     for i in 0..1000 {
         let mut one = batch(i..i + 1);
         one.rows = one.rows.project(&plain).unwrap();
-        w.write(one).unwrap();
+        put(&mut w, one).unwrap();
     }
     assert_eq!(w.finish().unwrap().rows, 1000);
     assert_eq!(failures(&path), []);
@@ -524,9 +526,7 @@ fn the_version_decides_before_the_fields() {
             1,
             "{version}"
         );
-        assert!(is_feature_once(&with));
     }
-    assert!(!is_feature_once(old));
     for version in [
         "1.0.0",
         "2.3.0",
@@ -761,7 +761,7 @@ fn merged_lists_of_narrow_dictionaries_split() {
         let mut columns = b.rows.columns().to_vec();
         columns[4] = lists(start..start + 20);
         b.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
-        w.write(b).unwrap();
+        put(&mut w, b).unwrap();
     }
     w.finish().unwrap();
     let reader = LevelsReader::open(&path).unwrap();
@@ -794,11 +794,11 @@ fn the_writer_refuses_what_it_cannot_store() {
     let started =
         || LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
     let mut w = started();
-    w.write(batch(10..20)).unwrap();
-    let e = w.write(batch(19..30)).unwrap_err().to_string();
+    put(&mut w, batch(10..20)).unwrap();
+    let e = put(&mut w, batch(19..30)).unwrap_err().to_string();
     assert!(e.contains("input row 38 came out of order"), "{e}");
     assert!(
-        w.write(batch(30..40)).is_err(),
+        put(&mut w, batch(30..40)).is_err(),
         "a failed writer stays failed"
     );
     assert!(w.finish().is_err());
@@ -806,15 +806,18 @@ fn the_writer_refuses_what_it_cannot_store() {
     let mut w = started();
     let mut wrong = batch(0..10);
     wrong.extents[0] = None;
-    assert!(w.write(wrong).unwrap_err().to_string().contains("extent"));
+    assert!(put(&mut w, wrong)
+        .unwrap_err()
+        .to_string()
+        .contains("extent"));
     let mut w = started();
     let mut wrong = batch(0..10);
     wrong.geometry.pop();
-    assert!(w.write(wrong).is_err());
+    assert!(put(&mut w, wrong).is_err());
 
     // Row 5 draws nowhere.
     let mut w = started();
-    w.write(batch(5..6)).unwrap();
+    put(&mut w, batch(5..6)).unwrap();
     assert!(matches!(
         w.finish(),
         Err(WriterError::AllLevelsEmpty { expected: 3 })
@@ -835,7 +838,7 @@ fn bytes_under_a_null_are_not_written() {
     b.geometry[2] = BinaryArray::new(all_offsets, all_values, b.geometry[2].nulls().cloned());
     drop(offsets);
     let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
-    w.write(b).unwrap();
+    put(&mut w, b).unwrap();
     assert_eq!(w.finish().unwrap().drawn[2], 8);
     let reader = LevelsReader::open(&path).unwrap();
     let rows: usize = read(&reader, 2, &reader.row_groups(2, None), &[], 1)
@@ -861,7 +864,7 @@ fn a_constant_attribute_is_known_without_reading() {
         .map(|_| Arc::new(Int32Array::from(vec![1; 50])) as ArrayRef)
         .collect();
     let mut w = LevelsWriter::create(&path, &source_schema(), options(Layout::Product)).unwrap();
-    w.write(b).unwrap();
+    put(&mut w, b).unwrap();
     w.finish().unwrap();
     let reader = LevelsReader::open(&path).unwrap();
     assert_eq!(reader.attribute_constant("point_count"), Some(1));
@@ -985,16 +988,12 @@ fn a_working_file_decodes_only_the_rows_in_at_a_level() {
 }
 
 /// A level is priced by its own child, and the footer's facts reach the
-/// export: the grid, whether the file is a shard's, and its renames.
+/// export: the grid and its renames.
 #[test]
 fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("levels.parquet");
-    let shard = LevelsWriterOptions {
-        source_is_subset: true,
-        ..options(Layout::Product)
-    };
-    write(&path, shard, 700);
+    write(&path, options(Layout::Product), 700);
     let reader = LevelsReader::open(&path).unwrap();
     assert_eq!(reader.meta().grid(), grid());
     let mut expected = levels();
@@ -1002,7 +1001,6 @@ fn a_level_costs_its_own_child_and_the_footer_is_exposed() {
         level.features = rows;
     }
     assert_eq!(reader.meta().levels, expected);
-    assert!(reader.resolved_schema().source_is_subset());
     let geometry = *reader.file_columns(&[]).last().unwrap();
     let cost: Vec<u64> = (0..3)
         .map(|l| {
@@ -1219,20 +1217,23 @@ fn check_case(case: &Case) {
         let range = start..(start + step).min(rows.len());
         start = range.end;
         let these = &rows[range.clone()];
-        w.write(LevelsBatch {
-            input_rows: these.iter().map(|r| r.0).collect(),
-            geometry: (0..case.levels)
-                .map(|l| these.iter().map(|r| r.1[l].blob()).collect())
-                .collect(),
-            attributes: vec![(0..case.levels)
-                .map(|l| {
-                    let values = these.iter().map(|r| r.0 as i64 * 10 + l as i64);
-                    Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
-                })
-                .collect()],
-            extents: these.iter().map(|r| hull(r.1)).collect(),
-            ..batch(range)
-        })
+        put(
+            &mut w,
+            LevelsBatch {
+                input_rows: these.iter().map(|r| r.0).collect(),
+                geometry: (0..case.levels)
+                    .map(|l| these.iter().map(|r| r.1[l].blob()).collect())
+                    .collect(),
+                attributes: vec![(0..case.levels)
+                    .map(|l| {
+                        let values = these.iter().map(|r| r.0 as i64 * 10 + l as i64);
+                        Arc::new(Int64Array::from_iter_values(values)) as ArrayRef
+                    })
+                    .collect()],
+                extents: these.iter().map(|r| hull(r.1)).collect(),
+                ..batch(range)
+            },
+        )
         .unwrap();
     }
     let drawn: Vec<u64> = (0..case.levels)
@@ -1329,4 +1330,264 @@ fn a_merge_builds_ahead_only_as_wide_as_its_read() {
     assert_eq!(ahead(1, MemoryProfile::Auto), 1);
     assert_eq!(ahead(3, MemoryProfile::Speed), 3);
     assert_eq!(ahead(16, MemoryProfile::Speed), 8);
+}
+
+/// #426: a panic inside a detached row group encode is the writer's error, not
+/// an abort of the process. The writer is then unusable, even for groups that
+/// would encode, and nothing is published.
+#[test]
+fn a_panic_in_an_encode_surfaces_and_poisons_the_writer() {
+    for layout in [Layout::Working, Layout::Product] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::write(&out, b"an earlier run's").unwrap();
+        let mut writer = LevelsWriter::create(&out, &source_schema(), options(layout)).unwrap();
+        writer.panic_in_encode = true;
+        let shaper = writer.shaper();
+        let mut results = (0..ROWS).map(|i| writer.write(shaper.shape(batch(i..i + 1)).unwrap()));
+        let err = results.find_map(Result::err).expect("a panic").to_string();
+        assert!(
+            err.contains("overview row group 0 encode") && err.contains("injected encode panic"),
+            "{err}"
+        );
+        let next = results.next().expect("rows are left").unwrap_err();
+        assert!(next.to_string().contains("writer is poisoned"), "{next}");
+        drop(results);
+        let end = writer.finish().unwrap_err();
+        assert!(end.to_string().contains("writer is poisoned"), "{end}");
+        let kept = std::fs::read(&out).unwrap();
+        assert_eq!(kept, b"an earlier run's", "nothing published");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
+    }
+}
+
+/// The paths of the columns that carry statistics in every row group.
+fn with_statistics(path: &Path) -> Vec<String> {
+    let file = tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let groups = file.metadata().row_groups();
+    let stated = |g: &tylertoo_io::RowGroupMetaData, c: usize| {
+        let s = g.column(c).statistics();
+        s.is_some_and(|s| s.min_bytes_opt().is_some())
+    };
+    (0..groups[0].num_columns())
+        .filter(|&c| groups.iter().all(|g| stated(g, c)))
+        .map(|c| groups[0].column(c).column_path().string())
+        .collect()
+}
+
+/// H1: text and geometry state no statistics, which nothing reads and which
+/// swell the footer, unless `full_column_stats` asks for them.
+#[test]
+fn text_and_geometry_state_no_statistics_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let stated = with_statistics(&path);
+    for column in ["id", "level", "input_row", "bbox.xmin", "extent.ymax"] {
+        assert!(stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+    for column in ["geom_source", "geometry"] {
+        assert!(!stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+    let full = LevelsWriterOptions {
+        full_column_stats: true,
+        ..options(Layout::Product)
+    };
+    write(&path, full, 700);
+    let stated = with_statistics(&path);
+    for column in ["id", "geom_source", "geometry", "bbox.xmin"] {
+        assert!(stated.iter().any(|c| c == column), "{column}: {stated:?}");
+    }
+}
+
+/// A covering the source brings is dropped for one computed from the
+/// geometry, so a stale one cannot reach a reader's pruning.
+#[test]
+fn a_stale_source_covering_is_replaced() {
+    let sides = ["xmin", "ymin", "xmax", "ymax"];
+    let fields: Fields = sides
+        .map(|n| Field::new(n, DataType::Float64, false))
+        .to_vec()
+        .into();
+    let mut batch = batch(0..50);
+    let stale = [-999.0, -999.0, 999.0, 999.0]
+        .map(|v| Arc::new(arrow_array::Float64Array::from(vec![v; 50])) as ArrayRef)
+        .to_vec();
+    let mut columns = batch.rows.columns().to_vec();
+    columns.push(Arc::new(arrow_array::StructArray::new(
+        fields.clone(),
+        stale,
+        None,
+    )));
+    let mut all = batch.rows.schema().fields().to_vec();
+    all.push(Arc::new(Field::new(
+        "bbox",
+        DataType::Struct(fields),
+        false,
+    )));
+    let schema: SchemaRef = Arc::new(Schema::new(all));
+    batch.rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    let mut writer = LevelsWriter::create(&path, &schema, options(Layout::Product)).unwrap();
+    let shaped = writer.shaper().shape(batch).unwrap();
+    writer.write(shaped).unwrap();
+    writer.finish().unwrap();
+
+    let file = tylertoo_io::open_parquet(std::fs::File::open(&path).unwrap()).unwrap();
+    for group in file.metadata().row_groups() {
+        for side in sides {
+            let path = format!("bbox.{side}");
+            let columns = group.columns().iter();
+            let found: Vec<_> = columns
+                .filter(|c| c.column_path().string() == path)
+                .collect();
+            let [column] = found[..] else {
+                panic!("{} columns {path}", found.len());
+            };
+            let Some(Statistics::Double(s)) = column.statistics() else {
+                panic!("{path} states no bounds");
+            };
+            let (min, max) = (*s.min_opt().unwrap(), *s.max_opt().unwrap());
+            assert!(min >= -170.0 && max <= 170.0, "{path}: {min} {max}");
+        }
+    }
+}
+
+/// Copy the overview `path`, its footer keys changed by `edit`.
+fn with_footer(
+    path: &Path,
+    edit: impl Fn(&str, &mut serde_json::Value),
+) -> tempfile::NamedTempFile {
+    use tylertoo_io::test_support::ArrowWriter;
+    let open = || tylertoo_io::open_parquet(std::fs::File::open(path).unwrap()).unwrap();
+    let file = open();
+    let keys = file.metadata().file_metadata().key_value_metadata();
+    let keys = keys.unwrap().clone();
+    let schema = Arc::new(Schema::new(file.schema().fields().clone()));
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let mut writer = ArrowWriter::try_new(out.reopen().unwrap(), schema.clone(), None).unwrap();
+    for group in 0..file.metadata().num_row_groups() {
+        for batch in open().with_row_groups(vec![group]).build().unwrap() {
+            let columns = batch.unwrap().columns().to_vec();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            writer.write(&batch).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+    for kv in keys.into_iter().filter(|kv| kv.key != "ARROW:schema") {
+        let mut value = serde_json::from_str(kv.value.as_deref().unwrap()).unwrap();
+        edit(&kv.key, &mut value);
+        writer.append_key_value_metadata(tylertoo_io::KeyValue::new(kv.key, value.to_string()));
+    }
+    writer.close().unwrap();
+    out
+}
+
+/// `check` refuses a rename of a column the file lacks; two of one source
+/// name, or onto a published one, are allowed.
+#[test]
+fn rename_provenance_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let cases = [
+        (serde_json::json!({"absent": "level"}), false),
+        (serde_json::json!({"id": "id"}), false),
+        (serde_json::json!({"id": "level"}), true),
+        (serde_json::json!({"id": "level", "kind": "level"}), true),
+        (serde_json::json!({"id": "kind"}), true),
+    ];
+    for (renames, sound) in cases {
+        let copy = with_footer(&path, |key, value| {
+            if key == OVERVIEWS_KEY {
+                value["generalization"] = serde_json::json!({
+                    "engine": "test", "levels": [], "renamed_columns": renames
+                });
+            }
+        });
+        let report = crate::overview::check::validate_file(copy.path()).unwrap();
+        let passed = report.check_passed("renamed_columns");
+        assert_eq!(passed, Some(sound), "{renames}: {report:?}");
+    }
+}
+
+/// #708: a `geo` version that is no string is not a version.
+#[test]
+fn check_fails_a_geo_version_that_is_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let copy = |version: serde_json::Value| {
+        with_footer(&path, move |key, value| {
+            if key == "geo" {
+                value["version"] = version.clone();
+            }
+        })
+    };
+    assert_eq!(failures(copy("1.1.0".into()).path()), []);
+    let failed = failures(copy(1.1.into()).path());
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, "source_geometry");
+}
+
+/// A row group mostly ends inside a batch. A long run of rows on either side
+/// keeps the batch's buffers. A short one, such as a coarse level's in the
+/// product, is copied, or it would hold the whole batch until its row group
+/// fills; so are scattered rows.
+#[test]
+fn a_run_of_rows_is_not_copied() {
+    let rows = batch(0..100).rows;
+    let shares = |taken: Vec<u32>| {
+        let out = rows_at(&rows, taken).unwrap();
+        let ids = |b: &RecordBatch| {
+            b.column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+                .as_ptr_range()
+        };
+        (ids(&rows).contains(&ids(&out).start), out)
+    };
+    for (from, to, share) in [
+        (0, 100, true),
+        (0, 25, true),
+        (40, 100, true),
+        (0, 24, false),
+        (99, 100, false),
+    ] {
+        let (shared, out) = shares((from..to).collect());
+        assert_eq!(shared, share, "{from}..{to}");
+        assert_eq!(out, rows.slice(from as usize, (to - from) as usize));
+    }
+    let taken = vec![1, 2, 4];
+    let (shared, out) = shares(taken.clone());
+    assert!(!shared);
+    let want = arrow_select::take::take_record_batch(&rows, &arrow_array::UInt32Array::from(taken))
+        .unwrap();
+    assert_eq!(out, want);
+}
+
+/// Pass 2 shapes a window's batches side by side: the file depends only on
+/// the order they are written in, and that order is still checked.
+#[test]
+fn batches_shaped_out_of_order_make_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for layout in [Layout::Working, Layout::Product] {
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        let want = write(&one, options(layout), 30);
+        let mut w = LevelsWriter::create(&two, &source_schema(), options(layout)).unwrap();
+        let shaper = w.shaper();
+        let starts: Vec<usize> = (0..ROWS).step_by(30).collect();
+        let shaped: Vec<_> = (starts.iter().rev())
+            .map(|&s| shaper.shape(batch(s..(s + 30).min(ROWS))).unwrap())
+            .collect();
+        for rows in shaped.into_iter().rev() {
+            w.write(rows).unwrap();
+        }
+        assert_eq!(w.finish().unwrap(), want);
+        assert!(std::fs::read(&one).unwrap() == std::fs::read(&two).unwrap());
+    }
 }

@@ -211,7 +211,6 @@ OverviewReport = TypedDict(  # noqa: UP013 - keys describe serialized report dat
         "source_losses": "list[SourceLoss] | SpilledSourceLosses",
         "input_rows": "int",
         "source_row_ranges": "list[tuple[int, int]]",
-        "mode": "Literal['duplicating', 'partitioning']",
         "levels": "list[LevelReport]",
         "skipped_empty_levels": "list[SkippedLevel]",
         "input_features": "int",
@@ -337,7 +336,6 @@ ExportReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
     {
         "diagnostics": "list[Diagnostic]",
         "source_losses": "list[SourceLoss] | SpilledSourceLosses",
-        "mode": "str",
         "min_zoom": "int",
         "max_zoom": "int",
         "zooms": "list[ZoomReport]",

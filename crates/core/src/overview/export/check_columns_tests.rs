@@ -15,7 +15,6 @@ use proptest::{prelude::*, sample::subsequence};
 use super::*;
 use crate::overview::{
     convert::{convert_to_overviews, ConvertOptions, LevelPlan},
-    level::Mode,
     properties::PropertySelection,
 };
 
@@ -177,14 +176,13 @@ proptest! {
     fn early_check_agrees_with_the_export(
         extra in subsequence(COLUMNS.to_vec(), 0..=6),
         (lines, joined, covering) in any::<(bool, bool, bool)>(),
-        (cluster, coalesce, partitioning) in any::<(bool, bool, bool)>(),
+        (cluster, coalesce) in any::<(bool, bool)>(),
         categories in proptest::option::of(0usize..6),
         kept in selection(),
         published in selection(),
     ) {
         // Counted by a column of any name, a reserved one too.
-        let clustered = cluster && !partitioning;
-        let categories = categories.filter(|_| clustered).and_then(|i| extra.get(i).copied());
+        let categories = categories.filter(|_| cluster).and_then(|i| extra.get(i).copied());
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
         let overview = dir.path().join("overview.parquet");
@@ -198,10 +196,9 @@ proptest! {
                 .collect(),
         );
         let convert = ConvertOptions {
-            cluster: clustered,
+            cluster,
             cluster_categories: categories.map(String::from),
             coalesce_lines: coalesce,
-            mode: if partitioning { Mode::Partitioning } else { Mode::Duplicating },
             properties: kept,
             ..ConvertOptions::default()
                 .with_levels(LevelPlan::ZoomRange { min_zoom: 0, max_zoom: 3 })

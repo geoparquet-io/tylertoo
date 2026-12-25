@@ -1,7 +1,6 @@
-//! The single owner of input schema interpretation and its persisted overview descriptor.
+//! The single owner of input schema interpretation.
 //!
-//! Only this module constructs `ResolvedSchema`. The serialized footer is decoded into
-//! private wire data and checked against the physical schema before it becomes a descriptor.
+//! Only this module constructs `ResolvedSchema`.
 use crate::covering::{CoveringSpec, RowGroupBounds};
 use crate::diagnostics::{CoveringWarning, CrsWarning, Diagnostic, Diagnostics};
 use crate::overview::level::Crs;
@@ -17,16 +16,9 @@ use tylertoo_io::ParquetMetaData;
 
 /// Canonical name for newly created geometry columns and the legacy name fallback.
 pub const DEFAULT_GEOMETRY_COLUMN: &str = "geometry";
-/// Private-format footer key for resolved schema facts. Older files resolve on open.
-pub const RESOLVED_SCHEMA_KEY: &str = "tylertoo:resolved_schema";
-/// A spatially cropped shard has no whole-source mass invariant across levels.
-pub(crate) const SOURCE_SUBSET_KEY: &str = "tylertoo:source_subset";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct SchemaFacts {
-    descriptor_version: u8,
-    source_is_subset: bool,
-    fields: Vec<String>,
     geometry_index: Option<usize>,
     geometry_name: Option<String>,
     primary_column: Option<String>,
@@ -41,8 +33,8 @@ struct SchemaFacts {
 
 /// Resolved, immutable interpretation of one input part.
 ///
-/// Fields and the wire type are private; callers cannot fabricate a descriptor,
-/// including through serde deserialization.
+/// Fields are private; callers cannot fabricate a descriptor, including through
+/// serde deserialization.
 ///
 /// ```compile_fail
 /// use tylertoo_core::internal::resolved_schema::ResolvedSchema;
@@ -85,7 +77,6 @@ impl ResolvedSchema {
                 .find(|(from, _)| from == old)
                 .map_or_else(|| old.to_owned(), |(_, to)| to.clone())
         };
-        result.facts.fields = schema.fields().iter().map(|f| f.name().clone()).collect();
         result.facts.geometry_name = self.geometry_name().map(name);
         result.facts.geometry_index = result.geometry_name().and_then(|n| schema.index_of(n).ok());
         result.facts.primary_column = self.primary_column().map(name);
@@ -150,12 +141,6 @@ impl ResolvedSchema {
             property_indices(schema, geometry_index, &geometry_columns, covering.as_ref());
         let mut result = Self {
             facts: SchemaFacts {
-                descriptor_version: 1,
-                source_is_subset: schema
-                    .metadata()
-                    .get(SOURCE_SUBSET_KEY)
-                    .is_some_and(|v| v == "true"),
-                fields,
                 geometry_index,
                 geometry_name,
                 primary_column,
@@ -184,10 +169,10 @@ impl ResolvedSchema {
         Ok(result)
     }
 
-    /// Resolve one Parquet part, using a persisted descriptor when present.
+    /// Resolve one Parquet part.
     ///
     /// # Errors
-    /// Returns an error for a malformed descriptor, schema or geo metadata.
+    /// Returns an error for a malformed schema or geo metadata.
     pub fn from_metadata(metadata: &ParquetMetaData) -> Result<Self> {
         let reader = tylertoo_io::reader_metadata(Arc::new(metadata.clone())).map_err(|e| {
             GeoParquetReadError::Schema {
@@ -200,26 +185,9 @@ impl ResolvedSchema {
     /// Resolve against an already decoded schema without constructing a reader.
     ///
     /// # Errors
-    /// Returns an error for malformed or inconsistent footer facts.
+    /// Returns an error for malformed geo metadata.
     pub(crate) fn from_parquet(schema: &Schema, metadata: &ParquetMetaData) -> Result<Self> {
-        let persisted = metadata
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| kv.iter().find(|kv| kv.key == RESOLVED_SCHEMA_KEY))
-            .and_then(|kv| kv.value.as_deref());
-        let Some(json) = persisted else {
-            return Self::resolve_with(schema, Some(metadata));
-        };
-        let facts: SchemaFacts =
-            serde_json::from_str(json).map_err(GeoParquetReadError::ResolvedSchemaJson)?;
-        // The resolver owns every fact, including fallback selection and
-        // physical indices. A cached footer is a claim to verify against it,
-        // never a second path for constructing a descriptor.
-        let resolved = Self::resolve_with(schema, Some(metadata))?;
-        if facts != resolved.facts {
-            return Err(GeoParquetReadError::ResolvedSchemaMismatch.into());
-        }
-        Ok(resolved)
+        Self::resolve_with(schema, Some(metadata))
     }
 
     /// Replay immutable schema warnings once into the current operation.
@@ -229,14 +197,6 @@ impl ResolvedSchema {
         }
     }
 
-    /// Serialize the output descriptor, including rename provenance.
-    ///
-    /// # Errors
-    /// Returns an error if serialization fails.
-    pub(crate) fn footer_json(&self) -> Result<String> {
-        serde_json::to_string(&self.facts)
-            .map_err(|e| GeoParquetReadError::ResolvedSchemaEncode(e).into())
-    }
     /// WKB geometry fields whose byte values need structural validation before encoding.
     pub(crate) fn wkb_columns(&self) -> Vec<(usize, String)> {
         self.schema
@@ -250,11 +210,6 @@ impl ResolvedSchema {
             })
             .map(|(i, f)| (i, f.name().clone()))
             .collect()
-    }
-
-    /// Whether levels were independently cropped to a shard's spatial domain.
-    pub(crate) fn source_is_subset(&self) -> bool {
-        self.facts.source_is_subset
     }
 
     /// Primary geometry column index in the full schema.
@@ -364,36 +319,9 @@ impl ResolvedSchema {
         &self.schema
     }
 
-    /// A bit-exact f64 bbox covering for the geometry column at `geom_idx`
-    /// (#693; also the export scan's bbox source since #730): the root (schema)
-    /// index of the covering struct column and its four child-field names, in
-    /// `xmin, ymin, xmax, ymax` order as spelled in the file's own schema.
-    ///
-    /// `None` — and the caller then reads the geometry itself — unless ALL of:
-    ///
-    /// - the schema carries "geo" metadata whose covering belongs to the geometry
-    ///   column the conversion reads ([`parse_covering_metadata`] enforces the
-    ///   per-column ownership, #519);
-    /// - every covering path is `[struct, field]` on one shared top-level struct
-    ///   (the only shape the GeoParquet 1.1 spec describes);
-    /// - all four fields are `Float64`. The spec allows `FLOAT` too (Overture
-    ///   writes f32), but an f32 bound is rounded to the nearest float32, NOT
-    ///   bit-identical to the f64 bbox the geometry scalars yield — centers and
-    ///   diagonals would shift and could move a marginal zoom. gpio (the
-    ///   documented input contract) writes f64, so the fast path covers it; an
-    ///   f32 covering simply keeps the exact geometry path;
-    /// - all four paths select distinct leaves.
-    ///
-    /// Name matching is case-insensitive, like
-    /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
-    pub(crate) fn f64_covering(&self) -> Option<(usize, [String; 4])> {
-        self.f64_covering_shape().ok()
-    }
-
     /// Auto-zoom additionally requires finite footer extrema within the CRS's
     /// drawable range (including longitude wrap) in every nonempty row group.
-    /// Eligibility is cached from the actual footer, including for persisted
-    /// descriptors. In-range stale values remain undetectable by this guard.
+    /// Eligibility is cached from the actual footer. In-range stale values remain undetectable by this guard.
     pub(crate) fn auto_zoom_covering<'a>(
         parts: impl IntoIterator<Item = &'a Self>,
         sink: &Diagnostics,
@@ -419,6 +347,27 @@ impl ResolvedSchema {
         covering.filter(|_| !rejected)
     }
 
+    /// A bit-exact f64 bbox covering for the geometry column (#693): the root
+    /// (schema) index of the covering struct column and its four child-field
+    /// names, in `xmin, ymin, xmax, ymax` order as spelled in the file's own
+    /// schema. An error, and the caller then reads the geometry itself, unless
+    /// ALL of:
+    ///
+    /// - the schema carries "geo" metadata whose covering belongs to the geometry
+    ///   column the conversion reads ([`parse_covering_metadata`] enforces the
+    ///   per-column ownership, #519);
+    /// - every covering path is `[struct, field]` on one shared top-level struct
+    ///   (the only shape the GeoParquet 1.1 spec describes);
+    /// - all four fields are `Float64`. The spec allows `FLOAT` too (Overture
+    ///   writes f32), but an f32 bound is rounded to the nearest float32, NOT
+    ///   bit-identical to the f64 bbox the geometry scalars yield: centers and
+    ///   diagonals would shift and could move a marginal zoom. gpio (the
+    ///   documented input contract) writes f64, so the fast path covers it; an
+    ///   f32 covering simply keeps the exact geometry path;
+    /// - all four paths select distinct leaves.
+    ///
+    /// Name matching is case-insensitive, like
+    /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
     fn f64_covering_shape(&self) -> std::result::Result<(usize, [String; 4]), CoveringWarning> {
         if self.to_lonlat.is_some() {
             return Err(CoveringWarning::Reprojected);
@@ -536,25 +485,14 @@ impl ResolvedSchema {
         Ok(finite)
     }
 
-    /// Validate output → source rename provenance against the physical fields.
-    /// A source name denotes the column the producer reserved in this file;
-    /// the original input schema is not part of an overview footer. A name only
-    /// feature-once files reserve may be absent: the per-level layout has no
-    /// such column, nor a file whose rows never had the label it would name.
+    /// Check output → source rename provenance against the physical fields.
+    /// The source name may be absent: it is one the file reserves only when it
+    /// needs the column.
     pub(crate) fn validate_renames(&self) -> std::result::Result<(), String> {
         let mut problems = Vec::new();
         for (output, source) in self.renames() {
             if self.schema().column_with_name(output).is_none() {
                 problems.push(format!("output column {output:?} is absent"));
-            }
-            if !crate::overview::levels::reserves(source)
-                && !self
-                    .schema()
-                    .fields()
-                    .iter()
-                    .any(|f| f.name().eq_ignore_ascii_case(source))
-            {
-                problems.push(format!("source column {source:?} is absent"));
             }
             if output.eq_ignore_ascii_case(source) {
                 problems.push(format!("{output:?} maps to itself"));
@@ -565,10 +503,6 @@ impl ResolvedSchema {
         } else {
             Err(problems.join("; "))
         }
-    }
-    /// Another annotated geometry field selected by the legacy name heuristic.
-    pub(crate) fn geometry_name_disagreement(&self) -> Option<&str> {
-        geometry_name_disagreement(self.schema(), self.geometry_index()?)
     }
 
     /// Select the groups that reach any of `boxes` (Web Mercator meters),
@@ -1198,17 +1132,6 @@ pub(crate) fn publication_names(
     }
 
     restored
-}
-
-pub(crate) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Option<&str> {
-    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    let by_name = geometry_column_by_name(&names)?;
-    let annotated = schema.field_with_name(by_name).is_ok_and(|f| {
-        f.metadata()
-            .get("ARROW:extension:name")
-            .is_some_and(|n| n.starts_with("geoarrow"))
-    });
-    (Some(by_name) != names.get(geom_idx).copied() && annotated).then_some(by_name)
 }
 
 #[cfg(test)]

@@ -212,46 +212,12 @@ fn check_convert_line(
             level["rows"].is_u64(),
             "level.rows must be a number: {value}"
         );
-        assert!(
-            level["spill_bytes"].is_u64(),
-            "level.spill_bytes must be a number: {value}"
-        );
     }
 
-    // --- #517 S1 regression guard: pass2.stage_secs must not silently omit
-    // the finest level. ---
-    //
-    // With this exact fixture (`open-buildings.parquet`, z0..z6) the pass-2
-    // plan resolves to exactly ONE overview level, so the "buffered"
-    // levels-0..n-1 engine never runs (`run_pass2_levels`'s Pipelined branch
-    // takes its `n == 1` arm) and every measured stage second comes from
-    // `write_level_streaming` alone. That makes this fixture/zoom-range combo
-    // the sharpest possible witness for the #517 bug: before the fix,
-    // `write_level_streaming` built its own *local* `Pass2Timers` that never
-    // reached the accumulator returned to `emit_profile_json`, so
-    // `pass2.stage_secs.{read,decode,simplify,build}` were not just small but
-    // *exactly* 0.0 — confirmed by re-running this exact scenario against the
-    // pre-fix code. `pass2.rows` and `phase_walls.pass2`, computed
-    // independently, were unaffected, which is exactly the inconsistency the
-    // issue named. A plain positivity check is deterministic (no timing
-    // threshold to tune, so it can't flake on a slow/loaded CI runner) and
-    // would have failed 100% of the time pre-fix.
-    // PRECONDITION for the guard below. The assertions that follow are sharp
-    // ONLY while this fixture/zoom-range plans exactly ONE level: with two or
-    // more levels the buffered engine also runs and contributes non-zero
-    // stage seconds of its own, so `> 0.0` would hold even with the finest
-    // level's timers dropped again (probed: all four assertions pass against
-    // the pre-fix code on a 6-level run). If this trips, re-pick the fixture
-    // or the zoom range to restore a single-level plan — do not relax the
-    // assertions. See the fixture comment above.
-    assert_eq!(
-        levels.len(),
-        1,
-        "the #517 S1 guard below is only sharp on a ONE-level plan (see the \
-         comment above): this run planned {} levels, so re-pick the fixture / \
-         zoom range rather than weakening the assertions: {value}",
-        levels.len()
-    );
+    // #517 S1: `pass2.stage_secs` must hold the work of every level. This
+    // fixture and zoom range plan one level, the canonical one, whose timers
+    // were once lost: all four stages were exactly 0.0.
+    assert_eq!(levels.len(), 1, "the guard below needs one level: {value}");
 
     let stage = &value["pass2"]["stage_secs"];
     let stage_field = |name: &str| -> f64 {
@@ -269,9 +235,7 @@ fn check_convert_line(
     assert!(
         stage_sum > 0.0,
         "pass2.stage_secs (read+decode+simplify+build) must be > 0 for a run \
-         that processed {} row(s) — 0.0 is the exact pre-#517-fix value when \
-         the (here, only) level streamed through write_level_streaming never \
-         folds its timers into the dump: {value}",
+         that processed {} row(s) (#517): {value}",
         value["pass2"]["rows"]
     );
     // `decode` (Arrow take + geometry decode) and `build` (output batch
@@ -372,7 +336,6 @@ fn check_convert_line(
             .is_some_and(|s| s >= 0.0),
         "pass2.writer_busy_secs must be a non-negative number (#810): {value}"
     );
-    check_sink_measurement(value);
     check_pass1_memory_preflight(value);
     check_pass2_windows(value);
     // #788: `pass0` is the remote staging record; a local input stages
@@ -416,55 +379,6 @@ fn check_pass2_windows(value: &serde_json::Value) {
         (mean - batches as f64 / windows as f64).abs() < 1e-9 && mean <= max_window as f64,
         "pass2.windows.mean_window ({mean}) must be batches/windows and <= max_window: {value}"
     );
-}
-
-/// #626: `pass2.sink` — the MEASURED retained cost of a buffered output row,
-/// which is what replaced the 4 KiB-per-row guess the `auto` sink estimate
-/// used to make about property width.
-///
-/// A `--max-zoom 6` run on this fixture emits a single level, so nothing is
-/// buffered and `bytes_per_row` is legitimately null; the shape is asserted
-/// either way, the arithmetic only when a sample exists.
-fn check_sink_measurement(value: &serde_json::Value) {
-    let sink = &value["pass2"]["sink"];
-    assert!(
-        sink.is_object(),
-        "pass2.sink must be an object (#626): {value}"
-    );
-    let sampled = sink["sampled_rows"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("pass2.sink.sampled_rows must be an integer: {value}"));
-    let projected = sink["projected_bytes"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("pass2.sink.projected_bytes must be an integer: {value}"));
-    assert!(
-        sink["budget_bytes"].is_u64(),
-        "pass2.sink.budget_bytes must be an integer: {value}"
-    );
-    assert!(
-        sink["downgraded_to_spill"].is_boolean(),
-        "pass2.sink.downgraded_to_spill must be a bool: {value}"
-    );
-    match sink["bytes_per_row"].as_u64() {
-        Some(per_row) => {
-            assert!(
-                sampled > 0,
-                "a measured pass2.sink.bytes_per_row implies sampled rows: {value}"
-            );
-            assert!(
-                per_row >= 256,
-                "pass2.sink.bytes_per_row ({per_row}) must include the allocator floor: {value}"
-            );
-            assert!(
-                projected > 0,
-                "a measured rate must project a non-zero buffered set: {value}"
-            );
-        }
-        None => assert!(
-            sink["bytes_per_row"].is_null() && sampled == 0 && projected == 0,
-            "pass2.sink.bytes_per_row is null only when nothing was buffered: {value}"
-        ),
-    }
 }
 
 /// #543 + #626 item 4: the pre-scan pass-1 memory verdict rides along in the
@@ -783,9 +697,8 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             .as_f64()
             .unwrap_or_else(|| panic!("export.stage_secs.{name} must be a number: {export_value}"))
     };
-    // `tiles` exports a duplicating-mode overview, so every stage of the
-    // per-wave path runs; the partitioning-only ones (`spill_*`) are present
-    // but 0 here — see `profile_json_export_line_partitioning_mode`.
+    // Every stage of the per-wave path runs; whether members spill depends
+    // on free memory.
     // The level scan's own stages (#730) run on every export.
     for name in [
         "band_read",
@@ -808,7 +721,6 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             "export.stage_secs.{name} must be a non-negative number: {export_value}"
         );
     }
-    assert_eq!(export["mode"], "duplicating", "{export_value}");
     check_export_phase_walls(export_value);
     // `checkpoint` is legitimately 0.0 on a short run that never crosses
     // `CHECKPOINT_INTERVAL` (this fixture's z0..z6 export is far too fast to),
@@ -958,128 +870,13 @@ fn check_export_phase_walls(export_value: &serde_json::Value) -> &serde_json::Va
         total > 0.0,
         "export.phase_walls.total must be > 0: {export_value}"
     );
-    let sum = wall("scan") + wall("fill") + wall("levels") + wall("finalize");
+    let sum = wall("scan") + wall("levels") + wall("finalize");
     assert!(
         sum <= total * 1.01,
-        "export.phase_walls must be disjoint windows: scan+fill+levels+finalize \
+        "export.phase_walls must be disjoint windows: scan+levels+finalize \
          ({sum:.6}s) exceeds total ({total:.6}s): {export_value}"
     );
     walls
-}
-
-/// #535 review: the partitioning-mode export path — the single-read fill
-/// (`fill_member_store` / `fanout_batch_members`) and the per-wave drain from
-/// the member store (`encode_wave_from_store`) — which `tiles` never takes
-/// (it always converts in duplicating mode). Two-step by hand: `overview
-/// --mode partitioning`, then a separate `export-pmtiles` process, both
-/// appending to the same `TYLERTOO_PROFILE_JSON`.
-#[test]
-fn profile_json_export_line_partitioning_mode() {
-    let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
-        return;
-    };
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let overview = dir.path().join("overview.parquet");
-    let out = dir.path().join("out.pmtiles");
-    let profile_json = dir.path().join("profile.jsonl");
-    for args in [
-        vec![
-            "overview",
-            fixture.to_str().unwrap(),
-            overview.to_str().unwrap(),
-            "--mode",
-            "partitioning",
-            "--min-zoom",
-            "0",
-            "--max-zoom",
-            "12",
-        ],
-        vec![
-            "export-pmtiles",
-            overview.to_str().unwrap(),
-            out.to_str().unwrap(),
-        ],
-    ] {
-        let output = Command::new(tylertoo_bin())
-            .args(&args)
-            .env("TYLERTOO_PROFILE_JSON", &profile_json)
-            .output()
-            .expect("run tylertoo");
-        assert!(
-            output.status.success(),
-            "{} exited with {}: {}",
-            args[0],
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let contents = std::fs::read_to_string(&profile_json).expect("read TYLERTOO_PROFILE_JSON");
-    let lines: Vec<serde_json::Value> = contents
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("every profile line must be valid JSON"))
-        .collect();
-    let of_phase = |phase: &str| -> Vec<&serde_json::Value> {
-        lines.iter().filter(|v| v["phase"] == phase).collect()
-    };
-    let (converts, exports) = (of_phase("convert"), of_phase("export"));
-    assert_eq!(
-        (lines.len(), converts.len(), exports.len()),
-        (2, 1, 1),
-        "overview + export-pmtiles must write exactly one convert and one export line: {contents}"
-    );
-    let export_value = exports[0];
-    // Two processes, two runs: `run_id` must tell them apart.
-    assert_ne!(
-        converts[0]["run_id"], export_value["run_id"],
-        "separate processes must get distinct run_ids: {contents}"
-    );
-    assert!(
-        export_value["run_id"]
-            .as_str()
-            .is_some_and(|r| !r.is_empty()),
-        "export line must carry a run_id: {export_value}"
-    );
-
-    let export = &export_value["export"];
-    assert_eq!(export["mode"], "partitioning", "{export_value}");
-    let stage = |name: &str| -> f64 {
-        export["stage_secs"][name]
-            .as_f64()
-            .unwrap_or_else(|| panic!("export.stage_secs.{name} must be a number: {export_value}"))
-    };
-    for name in [
-        "band_read",
-        "decode",
-        "clip",
-        "encode",
-        "spool_write",
-        "scan_read",
-        "scan_decode",
-        "scan_size",
-    ] {
-        assert!(
-            stage(name) > 0.0,
-            "export.stage_secs.{name} must be > 0 on the partitioning path: {export_value}"
-        );
-    }
-    assert!(stage("spill_read") >= 0.0 && stage("spill_write") >= 0.0);
-    let walls = check_export_phase_walls(export_value);
-    assert!(
-        walls["fill"].as_f64().is_some_and(|f| f > 0.0),
-        "phase_walls.fill must be > 0: the single-read fill must have run: {export_value}"
-    );
-    assert!(
-        export["per_zoom"].as_array().is_some_and(|z| z.len() > 1),
-        "this test needs a multi-level export: {export_value}"
-    );
-    check_rss_sampler(
-        export_value,
-        export,
-        &["scan", "fill", "levels", "finalize"],
-    );
-    check_rss_sampler(converts[0], converts[0], &CONVERT_PHASES);
 }
 
 /// #571 review: a `--plan` convert runs no pass 1 and no assignment; the
@@ -1299,9 +1096,8 @@ fn failed_run_leaves_no_zero_byte_profile_json() {
 ///
 /// This needs its own run because it needs a MULTI-level ladder. The
 /// `--max-zoom 6` run in `profile_json_written_and_parses` emits a single
-/// level for this fixture, so `run_pass2_buffered` (and with it
-/// `process_batch_cascade`, the only thing that moves these counters) never
-/// executes and the dump legitimately reports `0/0`. `--max-zoom 12` emits
+/// level for this fixture, which nothing is folded to, so the dump
+/// legitimately reports `0/0`. `--max-zoom 12` emits
 /// four levels, so the fold actually runs.
 #[test]
 fn profile_json_reports_cascade_identical_steps() {
@@ -1563,4 +1359,17 @@ fn tile_trace_has_one_tile_event_per_written_tile_and_changes_no_byte() {
             );
         }
     }
+}
+
+/// #938: pass 2 prices its window at the rows the input has, not at a full
+/// read batch of them. These 3 rows decode to about 3 MB each.
+#[test]
+fn a_window_over_few_heavy_rows_is_priced_at_those_rows() {
+    let Some(input) = fixture::realdata("fieldmaps-boundaries.parquet") else {
+        return;
+    };
+    let (_dir, _, convert, _) = run_tiles_with_profile(&input, "0", "3", Some("4"), &[]);
+    let granted = &convert["pass2"]["budget"]["granted"]["pass-2 compute"];
+    let bytes = granted.as_u64().unwrap();
+    assert!((1..40_000_000).contains(&bytes), "{convert}");
 }

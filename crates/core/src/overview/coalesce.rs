@@ -10,7 +10,7 @@
 //! artery. That ordering — chain first, gate/thin the *chains* — is the
 //! entire payoff.
 //!
-//! # Model (duplicating mode, non-canonical levels only)
+//! # Model (non-canonical levels only)
 //!
 //! Per overview level:
 //!
@@ -36,9 +36,7 @@
 //!    merged chains (gate on the chain's bbox diagonal; one chain per
 //!    `line_thinning × GSD` grid cell, best `Priority` wins).
 //!
-//! The canonical level is NEVER coalesced (spec §2.4 value fidelity), and
-//! coalescing is INERT in partitioning mode (merged geometries violate
-//! §2.3's feature-once / geometry-verbatim contract; spec §13.5).
+//! The canonical level is NEVER coalesced (spec §2.4 value fidelity).
 //! Coalescing is ON by default in the conversion options (maintainer
 //! render review 2026-07-03: defaults should look right), with an opt-out.
 //!

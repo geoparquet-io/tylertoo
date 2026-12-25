@@ -30,8 +30,7 @@
 //! (`ConvertOptions::thinning_base_zoom`, tippecanoe's base zoom): coarse
 //! zooms keep the features they had (lines and polygons there are simplified
 //! from a deeper level, so a few vertices move), and every zoom from the
-//! estimate down keeps every feature and only removes vertices. Partitioning mode takes the estimate alone:
-//! it stores each feature once, unsimplified, so a deeper level would be empty.
+//! estimate down keeps every feature and only removes vertices.
 //!
 //! With neither signal (a single location, or only empty geometries) the
 //! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does; the
@@ -87,7 +86,7 @@ use crate::input_set::{ConvertSource, ReadPlan, RowGroupSelection};
 
 use super::convert::{prepare_staging, validate_options, ConvertError, ConvertOptions, LevelPlan};
 use super::filter::{parse_filter, BoundFilter};
-use super::level::{Crs, Mode, WEBMERC_CIRCUMFERENCE_M};
+use super::level::{Crs, WEBMERC_CIRCUMFERENCE_M};
 use super::memory::MemoryBudget;
 use super::read::{read_staged, ReadFlow};
 use super::stream::reserve_rolling_stage;
@@ -786,11 +785,7 @@ pub fn estimate_max_zoom(
     let LevelPlan::ZoomRange { min_zoom, .. } = options.levels else {
         return Err(super::convert::InvalidOption::AutoMaxZoomNeedsZoomRange.into());
     };
-    let estimate = estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)?;
-    Ok(match options.mode {
-        Mode::Duplicating => estimate.deepen(),
-        Mode::Partitioning => estimate,
-    })
+    Ok(estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)?.deepen())
 }
 
 /// [`estimate_under`] with its inputs spelled out (tests pin the ceiling).
@@ -1078,15 +1073,13 @@ fn morton_gaps_m(mut centers: Vec<(f64, f64)>) -> Vec<f64> {
 }
 
 /// Whether measuring shapes can change the pick: points have none, and nothing
-/// deepens partitioning mode or an estimate already at the cap.
+/// deepens an estimate already at the cap.
 fn detail_can_deepen(evidence: &AutoZoomEvidence, ceiling: u8, options: &ConvertOptions) -> bool {
     let cap = match options.levels {
         LevelPlan::ZoomRange { max_zoom, .. } => ceiling.min(max_zoom),
         LevelPlan::Gsds(_) => ceiling,
     };
-    evidence.typical_extent_m > 0.0
-        && evidence.estimate_zoom < cap
-        && matches!(options.mode, Mode::Duplicating)
+    evidence.typical_extent_m > 0.0 && evidence.estimate_zoom < cap
 }
 
 /// The shape sample: at most [`DETAIL_ROW_GROUPS`] of the selected row groups,
@@ -2807,40 +2800,17 @@ mod tests {
         assert_eq!(gap(Some("v >= 0")), gap(None));
     }
 
-    /// No geometry is read when the shapes cannot change the pick: in
-    /// partitioning mode, or with the estimate already at `auto:N`'s cap.
+    /// No geometry is read when the shapes cannot change the pick: with
+    /// the estimate already at `auto:N`'s cap.
     #[test]
     fn shapes_are_not_measured_when_they_cannot_matter() {
         let dir = tempfile::tempdir().unwrap();
         let source = write_covered(&dir, "lines.parquet", &dense_lines(300, 0.01));
         let free = estimate_max_zoom(&source, &auto_options(16)).unwrap();
         assert!(free.vertex_gap_m.is_some(), "{free:?}");
-        let partitioning = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..auto_options(16)
-        };
-        for options in [partitioning, auto_options(free.estimate_zoom)] {
-            let ev = estimate_max_zoom(&source, &options).unwrap();
-            assert_eq!(ev.vertex_gap_m, None);
-            assert_eq!(ev.estimate_zoom, free.estimate_zoom);
-        }
-    }
-
-    /// Partitioning stores each feature once, unsimplified: deeper levels
-    /// would be empty, so the estimate stands.
-    #[test]
-    fn partitioning_keeps_the_estimate() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = write(&dir, "p.parquet", &point_grid(10, 1.0));
-        let mut options = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..auto_options(16)
-        };
-        let ev = estimate_max_zoom(&source, &options).unwrap();
-        assert_eq!(ev.chosen_zoom, ev.estimate_zoom);
-        assert!(ev.estimate_zoom < 10);
-        MaxZoom::Auto.resolve(&source, &mut options, None).unwrap();
-        assert_eq!(options.thinning_base_zoom, None);
+        let ev = estimate_max_zoom(&source, &auto_options(free.estimate_zoom)).unwrap();
+        assert_eq!(ev.vertex_gap_m, None);
+        assert_eq!(ev.estimate_zoom, free.estimate_zoom);
     }
 
     /// Levels as `(zoom, features)`.

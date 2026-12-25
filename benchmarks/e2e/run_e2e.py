@@ -568,7 +568,7 @@ def machine_info() -> dict:
 # one row per {fixture, settings, zoom, invariant, issue}.
 #
 # The settings are the ones users run that the structural guard
-# (ci_guard.py, defaults + --mode duplicating) never does: #749 needs
+# (ci_guard.py, defaults) never does: #749 needs
 # --polygon-visibility 0, #758 --simplify-factor 0, #750/#762 the coverage
 # fill. `--tier pr` runs defaults plus each dataset's most bug-prone setting;
 # `--tier full` the whole matrix (push to main, nightly).
