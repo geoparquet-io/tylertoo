@@ -148,14 +148,33 @@ pub(super) fn fill_level_store(
 /// The most the members of the coarse levels may take ([`fill_coarse_levels`]).
 pub(super) const COARSE_MEMBERS_MIB: usize = 512;
 
-/// How many of the coarsest `plans` to read at once, and the MiB their members
-/// are priced at, up to `limit` MiB: at least two, or none, and never the
-/// finest, whose rows are most of the file.
-pub(super) fn coarse_levels(
-    plans: &[LevelPlan],
-    member: MemberPrice,
-    limit: usize,
-) -> (usize, usize) {
+/// The most MiB of members the coarse levels' shared store takes, and what
+/// backs it. `speed` keeps them all in RAM. The others hold no more than
+/// `store_ram`, the store grant: with 512 MiB of its own, Moldova without
+/// simplification peaked at 2.7 to 4.0 GB under `auto` where main peaks at
+/// 2.6, and a run under a memory limit held that on top of the level groups,
+/// priced at the same limit. `auto` keeps half of the grant once the store is
+/// filled, which spares a small file most of the spill. `bounded` takes the
+/// levels that fit the grant: with more, that Moldova export peaked a quarter
+/// above main's.
+pub(super) fn coarse_backing(profile: MemoryProfile, store_ram: usize) -> (usize, StoreBacking) {
+    let (limit, backing, resident) = match profile {
+        MemoryProfile::Bounded => (store_ram >> 20, SinkBacking::Spill, 0),
+        MemoryProfile::Auto => (COARSE_MEMBERS_MIB, SinkBacking::Spill, store_ram / 2),
+        MemoryProfile::Speed => (COARSE_MEMBERS_MIB, SinkBacking::Ram, 0),
+    };
+    let backing = StoreBacking {
+        backing,
+        ram_budget: store_ram - resident,
+        resident,
+    };
+    (limit, backing)
+}
+
+/// How many of the coarsest `plans` to read at once, their members priced at
+/// `limit` MiB or less: at least two, or none, and never the finest, whose
+/// rows are most of the file.
+pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: usize) -> usize {
     let members = |plan: &LevelPlan| plan.partitions.iter().map(|p| p.members).sum::<usize>();
     let (mut coarse, mut held) = (0, 0);
     for (level, plan) in plans[..plans.len().saturating_sub(1)].iter().enumerate() {
@@ -169,10 +188,10 @@ pub(super) fn coarse_levels(
             (coarse, held) = (level + 1, with);
         }
     }
-    if coarse < 2 || held == 0 {
-        return (0, 0);
+    if coarse < 2 {
+        return 0;
     }
-    (coarse, held.div_ceil(1 << 20) as usize)
+    coarse
 }
 
 /// Read the rows of the coarse `levels` in one pass over a file in input

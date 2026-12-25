@@ -22,7 +22,6 @@ pub mod coalesce;
 pub mod config;
 pub mod convert;
 mod disk;
-#[cfg_attr(not(test), expect(dead_code, reason = "#870 S7 wires it into pass 2"))]
 mod entry;
 pub mod export;
 pub mod filter;
@@ -32,10 +31,6 @@ mod junction;
 pub mod ladder;
 pub mod layer_column;
 pub mod level;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#840 S7 wires it into convert and export")
-)]
 pub(crate) mod levels;
 #[cfg(test)]
 #[path = "../../tests/levels_support/mod.rs"]
