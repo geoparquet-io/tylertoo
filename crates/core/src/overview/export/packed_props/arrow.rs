@@ -23,6 +23,10 @@ pub(in crate::overview::export) struct Row {
 }
 
 impl Row {
+    pub(in crate::overview::export) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(in crate::overview::export) fn finish(self, names: Arc<[Arc<str>]>) -> PackedProps {
         // The trusted scan reads one tag per name; a table of another width
         // would misparse the bytes into an unvalidated UTF-8 view.

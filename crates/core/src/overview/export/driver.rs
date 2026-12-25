@@ -1033,7 +1033,7 @@ pub(super) fn export_level_group(
                         drop(in_flight.wait_for(|held| held == 0));
                     });
                 }
-                let held = gate_wait(("admit_wait", level, w), &in_flight, || {
+                let mut held = gate_wait(("admit_wait", level, w), &in_flight, || {
                     in_flight.admit(wave.iter().map(|p| p.members).sum())
                 });
                 // The level's wall starts with its fill.
@@ -1057,6 +1057,9 @@ pub(super) fn export_level_group(
                     diagnostics,
                 )
                 .map_err(|e| (i, e))?;
+                held.collected(&buckets);
+                #[cfg(test)]
+                tally_charge(level.work, &held, &buckets);
                 trace_wave("collected", level, w);
                 // The fill is timed on its own: an early one does not count
                 // the waits between it and the wave's admission.
@@ -1147,6 +1150,18 @@ pub(super) fn export_level_group(
         commit.fail(i, e);
     }
     commit.into_reports()
+}
+
+/// [`ExportWorkTally::wave_charges`].
+#[cfg(test)]
+fn tally_charge(work: &Mutex<ExportWorkTally>, held: &Admitted<'_>, buckets: &[Vec<PackedMember>]) {
+    let QueueCharge::Bytes(price) = held.gate.queue else {
+        return;
+    };
+    let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+    let charge = (held.charged() as u64 * price, bytes as u64);
+    let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
+    work.wave_charges.push(charge);
 }
 
 /// [`Pass2Knobs::hold_for_fill`]: wait up to 2 s for level `next`'s store
@@ -1316,6 +1331,8 @@ pub(super) struct InFlight {
     pub(super) freed: std::sync::Condvar,
     /// What an encoded partition keeps of the cap until written.
     pub(super) queue: QueueCharge,
+    /// The mean bytes of the last collected wave's members, 0 before one.
+    pub(super) measured: Mutex<u64>,
 }
 
 /// What an encoded partition keeps of a level group's [`InFlight`] cap until
@@ -1346,6 +1363,8 @@ impl QueueCharge {
 /// encode's tail; the rest when its encode task drops it, panicking or not.
 pub(super) struct Admitted<'g> {
     pub(super) gate: &'g InFlight,
+    /// The mean bytes its members are charged at.
+    pub(super) mean: u64,
     pub(super) remaining: Mutex<usize>,
     /// The encoded partitions' share of the cap, not yet taken by
     /// [`Self::take_queued`].
@@ -1353,6 +1372,25 @@ pub(super) struct Admitted<'g> {
 }
 
 impl Admitted<'_> {
+    /// Charge the wave what its collected members weigh, not what they were
+    /// admitted at.
+    pub(super) fn collected(&mut self, buckets: &[Vec<PackedMember>]) {
+        let members: usize = buckets.iter().map(Vec::len).sum();
+        if members == 0 || !matches!(self.gate.queue, QueueCharge::Bytes(_)) {
+            return;
+        }
+        let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+        self.mean = (bytes as u64).div_ceil(members as u64);
+        *self.gate.lock_mean() = self.mean;
+        let charge = self.gate.charge(members, self.mean);
+        let remaining = self
+            .remaining
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.gate
+            .settle(std::mem::replace(remaining, charge), charge);
+    }
+
     /// Release up to `members` of the admitted members (a partition's
     /// collected count can differ from its planned one) once they encoded
     /// to `tiles`, keeping their [`InFlight::queued_share`] of the cap in
@@ -1362,11 +1400,20 @@ impl Admitted<'_> {
             .remaining
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let freed = members.min(*remaining);
+        let freed = self.gate.charge(members, self.mean).min(*remaining);
         *remaining -= freed;
         let share = self.gate.queued_share(freed, tiles);
         *self.queued.lock().unwrap_or_else(PoisonError::into_inner) += share;
         self.gate.settle(freed, share);
+    }
+
+    /// What the wave still takes of the cap.
+    #[cfg(test)]
+    pub(super) fn charged(&self) -> usize {
+        *self
+            .remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The encoded partitions' share of the cap, which the caller now
@@ -1401,6 +1448,19 @@ impl InFlight {
             held: Mutex::new(0),
             freed: std::sync::Condvar::new(),
             queue: QueueCharge::Off,
+            measured: Mutex::new(0),
+        }
+    }
+
+    /// What `members` of `mean` bytes take of the cap: more than their number
+    /// when they are dearer than the price behind it.
+    pub(super) fn charge(&self, members: usize, mean: u64) -> usize {
+        match self.queue {
+            QueueCharge::Bytes(price) if mean > price => {
+                let bytes = (members as u64).saturating_mul(mean);
+                usize::try_from(bytes.div_ceil(price)).unwrap_or(usize::MAX)
+            }
+            _ => members,
         }
     }
 
@@ -1450,13 +1510,21 @@ impl InFlight {
         held
     }
 
+    pub(super) fn lock_mean(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.measured.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Admit a wave of `members`, charged as the last one until [`Admitted::collected`].
     pub(super) fn admit(&self, members: usize) -> Admitted<'_> {
-        let mut held = self.wait_for(|h| h == 0 || h.saturating_add(members) <= self.cap);
-        *held += members;
+        let mean = *self.lock_mean();
+        let charge = self.charge(members, mean);
+        let mut held = self.wait_for(|h| h == 0 || h.saturating_add(charge) <= self.cap);
+        *held = held.saturating_add(charge);
         drop(held);
         Admitted {
             gate: self,
-            remaining: Mutex::new(members),
+            mean,
+            remaining: Mutex::new(charge),
             queued: Mutex::new(0),
         }
     }
