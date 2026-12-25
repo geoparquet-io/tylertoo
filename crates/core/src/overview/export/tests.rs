@@ -3833,7 +3833,7 @@ fn spans_that_do_not_meet_are_sampled_apart() {
         [vec![1, 2, 3], vec![4], vec![0]]
     );
     // One group is decoded whole however few of its rows are wanted.
-    assert_eq!(sets(&[group(0)]), [vec![0, 1, 2, 3, 4]]);
+    assert_eq!(sets(&[group(0)]), [vec![1, 2, 3, 4, 0]]);
 }
 
 /// Tiles whose spans share row groups are sampled from one read of each, and
@@ -3897,6 +3897,130 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
                 rows(tile).take(sample).collect::<Vec<_>>(),
                 "{sample}"
             );
+        }
+    }
+}
+
+/// Rows in no order at all put every tile's span over the whole input. A row
+/// is then tested against the tiles it reaches, not against every open one.
+#[test]
+fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
+    let opts = ExportOptions::default();
+    let (rows, zoom) = (4_000u64, 5);
+    // The golden ratio's steps: points spread over the world in no order.
+    let at = |i: u64, step: f64| (i as f64 * step).fract() * 2.0 - 1.0;
+    let boxes: Vec<_> = (0..rows)
+        .map(|i| {
+            let (x, y) = (at(i, 0.754_877_666) * 170.0, at(i, 0.569_840_291) * 80.0);
+            boxed(x, y, x, y)
+        })
+        .collect();
+    let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (id, b) in (0..).zip(&boxes) {
+        for_each_member_key(b, zoom, &opts, |key| {
+            members.entry(key).or_default().push(id)
+        });
+    }
+    let tiles: Vec<_> = members
+        .keys()
+        .map(|&key| valve_predict::SampleAt {
+            level: 0,
+            key,
+            row: 0,
+            last: rows - 1,
+        })
+        .collect();
+    assert!(tiles.len() > 500, "{}", tiles.len());
+    let serve: Vec<_> = (0..tiles.len()).map(|i| (i, usize::MAX)).collect();
+    let mut found = vec![Vec::new(); tiles.len()];
+    let ids: Vec<u64> = (0..rows).collect();
+    let before = SAMPLE_TILE_TESTS.with(std::cell::Cell::get);
+    take_member_rows(
+        &ids,
+        |k| Ok(Some(boxes[k])),
+        (&tiles, &serve),
+        (&opts, zoom),
+        &mut found,
+    )
+    .unwrap();
+    let tests = SAMPLE_TILE_TESTS.with(std::cell::Cell::get) - before;
+    assert_eq!(found, members.into_values().collect::<Vec<_>>());
+    // A buffered point reaches four tiles at most.
+    assert!(tests <= 4 * rows as usize, "{tests} tests of {rows} rows");
+}
+
+proptest::proptest! {
+    /// Each tile takes the first of its members in its span, whatever the
+    /// rows' sizes and order, the tiles sharing them and the batches they come
+    /// in, and the read goes on exactly while one of them wants more.
+    #[test]
+    fn a_tile_takes_its_first_members_in_its_span(
+        zoom in 0u8..7,
+        rows in proptest::collection::vec(
+            (1u64..4, proptest::option::weighted(0.95, (
+                -190.0f64..190.0, -88.0f64..88.0, 0.0f64..1.0, 0.0f64..1.0,
+            ))),
+            1..120,
+        ),
+        extra in proptest::collection::vec(proptest::prelude::any::<u32>(), 0..8),
+        picks in proptest::collection::vec(
+            (0.0f64..1.0, 0.0f64..1.0, 1usize..12, 0.0f64..1.0), 1..60,
+        ),
+        batch in 1usize..50,
+    ) {
+        let opts = ExportOptions::default();
+        let mut id = 0;
+        let (ids, boxes): (Vec<u64>, Vec<Option<TileBounds>>) = rows
+            .iter()
+            .map(|&(gap, b)| {
+                id += gap;
+                // Mostly small, some as wide as the world.
+                let size = |s: f64| 360.0 * s.powi(12);
+                (id, b.map(|(x, y, w, h)| {
+                    boxed(x, y, x + size(w), (y + size(h)).min(89.0))
+                }))
+            })
+            .unzip();
+        // Tiles that the rows reach, and some they may not.
+        let mut keys = std::collections::BTreeSet::new();
+        for b in boxes.iter().flatten() {
+            for_each_member_key(b, zoom, &opts, |key| {
+                if keys.len() < 200 {
+                    keys.insert(key);
+                }
+            });
+        }
+        keys.extend(extra.iter().map(|x| {
+            let side = 1 << zoom;
+            tile_key(x % side, (x >> 8) % side, zoom)
+        }));
+        let mut picks: Vec<_> = picks.iter().zip(&keys).map(|(&(a, b, limit, _), &key)| {
+            let at = |f: f64| (f * (id + 2) as f64) as u64;
+            (at(a.min(b)), at(a.max(b)), limit, key)
+        }).collect();
+        picks.sort_unstable();
+        let tiles: Vec<_> = picks.iter().map(|&(row, last, _, key)| {
+            valve_predict::SampleAt { level: 0, key, row, last }
+        }).collect();
+        let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
+        let mut found = vec![Vec::new(); tiles.len()];
+        for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
+            let more = take_member_rows(
+                ids, |k| Ok(boxes[k]), (&tiles, &serve), (&opts, zoom), &mut found,
+            ).unwrap();
+            let wants = tiles.iter().zip(&serve).zip(&found).any(|((t, &(_, limit)), found)| {
+                found.len() < limit && *ids.last().unwrap() < t.last
+            });
+            proptest::prop_assert_eq!(more, wants);
+        }
+        for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(found) {
+            let own: Vec<u64> = ids.iter().zip(&boxes)
+                .filter(|&(id, _)| (t.row..=t.last).contains(id))
+                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
+                .map(|(&id, _)| id)
+                .take(limit)
+                .collect();
+            proptest::prop_assert_eq!(found, own, "{:?}", t);
         }
     }
 }

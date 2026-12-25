@@ -452,7 +452,9 @@ pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
 
 /// The packed bytes a member of the level groups holds: what the coarse
 /// levels' shared read measured, or else half the footers' estimate, which
-/// was 2 to 2.4 times what that read measured on parcels.
+/// was 2 to 2.4 times what that read measured on parcels. On Overture
+/// segments, with 20 properties, it is 1.3 times a member, so half of it lets
+/// in half as much again as a slot is priced at.
 pub(super) fn held_member_bytes(
     store: Option<&MemberStore>,
     member: Option<MemberPrice>,

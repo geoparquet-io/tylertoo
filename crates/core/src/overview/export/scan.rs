@@ -687,6 +687,8 @@ thread_local! {
     /// Chunks this thread's [`predict_floors`] sampled tiles in (test
     /// counter, #768).
     pub(super) static SAMPLE_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tiles this thread's [`take_member_rows`] tested rows against.
+    pub(super) static SAMPLE_TILE_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Vertices of the geometries this thread's [`valve_sample_bytes`]
     /// clipped (test counter, #919).
     pub(super) static SAMPLE_CLIP_COORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -765,15 +767,16 @@ fn stored_sample_rows(
 /// The tiles of `serve`, by their place in `tiles`, in the sets that each read
 /// `run` once. A set's spans of rows meet, so what lies between two sets is not
 /// read; a run of one group is read whole for any tile, so there is one set.
+/// Each set is ordered by its tiles' first rows.
 pub(super) fn split_apart(
     tiles: &[valve_predict::SampleAt],
     run: &[file::GroupRows],
     mut serve: Vec<(usize, usize)>,
 ) -> Vec<Vec<(usize, usize)>> {
+    serve.sort_unstable_by_key(|&(i, _)| tiles[i].row);
     if run.len() == 1 {
         return vec![serve];
     }
-    serve.sort_unstable_by_key(|&(i, _)| tiles[i].row);
     let mut sets: Vec<Vec<_>> = Vec::new();
     let mut reach = 0;
     for tile in serve {
@@ -785,6 +788,86 @@ pub(super) fn split_apart(
         reach = reach.max(span.last);
     }
     sets
+}
+
+/// Give each tile of `serve` (its place in `tiles`, and the most rows it
+/// takes, ordered by its span's first row) the rows of a batch that are its
+/// members, in order, until it has its fill. `ids` are the rows, ascending,
+/// and `box_of` boxes one. Whether a tile still wants a row past these.
+///
+/// PERF: each row looks up the tiles it reaches among the open ones, or is
+/// tested against those if they are fewer. Testing it against every open tile
+/// was 34 of 40 s for 3M points in no order at z13, where every tile's span is
+/// the whole file. The lookup holds a few words for each tile the caller
+/// already priced at a sample of its members ([`tiles_a_chunk`]).
+pub(super) fn take_member_rows(
+    ids: &[u64],
+    mut box_of: impl FnMut(usize) -> Result<Option<TileBounds>, ExportError>,
+    (tiles, serve): (&[valve_predict::SampleAt], &[(usize, usize)]),
+    (opts, zoom): (&ExportOptions, u8),
+    found: &mut [Vec<u64>],
+) -> Result<bool, ExportError> {
+    let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+        return Ok(true);
+    };
+    let wants = |s: usize, found: &[Vec<u64>]| found[s].len() < serve[s].1;
+    let span = |s: usize| &tiles[serve[s].0];
+    let here: Vec<usize> = (0..serve.partition_point(|&(i, _)| tiles[i].row <= last))
+        .filter(|&s| first <= span(s).last && wants(s, found))
+        .collect();
+    let mut next = here.iter().copied().peekable();
+    // By key, the tiles that take a row now; and where their spans end.
+    let mut open: HashMap<u64, usize> = HashMap::new();
+    let mut ends = std::collections::BinaryHeap::new();
+    for (k, &id) in ids.iter().enumerate() {
+        while let Some(s) = next.next_if(|&s| span(s).row <= id) {
+            open.insert(span(s).key, s);
+            ends.push(std::cmp::Reverse((span(s).last, span(s).key)));
+        }
+        while let Some(&std::cmp::Reverse((end, key))) = ends.peek() {
+            if id <= end {
+                break;
+            }
+            ends.pop();
+            open.remove(&key);
+        }
+        // A box takes a walk of the geometry's bytes, so only the rows some
+        // tile may take have theirs.
+        if open.is_empty() {
+            if next.peek().is_none() {
+                break;
+            }
+            continue;
+        }
+        let Some(bbox) = box_of(k)? else { continue };
+        if member_tiles_bound(&bbox, zoom, opts) > open.len() as u64 {
+            open.retain(|&key, &mut s| {
+                count_sample_test();
+                if is_member_key(&bbox, zoom, opts, key) {
+                    found[s].push(id);
+                }
+                wants(s, found)
+            });
+        } else {
+            for_each_member_key(&bbox, zoom, opts, |key| {
+                count_sample_test();
+                if let Some(&s) = open.get(&key) {
+                    found[s].push(id);
+                    if !wants(s, found) {
+                        open.remove(&key);
+                    }
+                }
+            });
+        }
+    }
+    Ok((0..serve.len()).any(|s| last < span(s).last && wants(s, found)))
+}
+
+/// Count a tile that a row was tested against, for the tests.
+#[inline]
+fn count_sample_test() {
+    #[cfg(test)]
+    SAMPLE_TILE_TESTS.with(|n| n.set(n.get() + 1));
 }
 
 /// #768: the rows [`valve_sample_bytes`] samples, per row group: each
@@ -806,8 +889,6 @@ pub(super) fn valve_sample_rows(
 ) -> Result<SampleRows, ExportError> {
     let projection = [reader.geometry_index()];
     let groups = groups_by_level(reader);
-    let is_member =
-        |t: &valve_predict::SampleAt, b: &TileBounds| is_member_key(b, zooms[t.level], opts, t.key);
     // Each level's groups in runs that follow each other in row order. The
     // groups of a kept overview interleave, so there a level is one run.
     let runs: Vec<Vec<&[file::GroupRows]>> = groups
@@ -825,31 +906,13 @@ pub(super) fn valve_sample_rows(
         reader.read_rows(level, &groups, Some(&projection), |batch, ids| {
             let geometry = batch_geometry_index(batch, published.geometry.as_deref())?;
             let column = batch.column(geometry);
-            // PERF: a box takes a walk of the geometry's bytes, so only the
-            // rows looked at have theirs.
-            let mut boxes: Vec<Option<Option<TileBounds>>> = vec![None; ids.len()];
-            let mut open = false;
-            for (&(i, limit), found) in serve.iter().zip(&mut found) {
-                let t = &tiles[i];
-                let from = ids.partition_point(|&id| id < t.row);
-                let to = ids.partition_point(|&id| id <= t.last);
-                for k in from..to {
-                    if found.len() == limit {
-                        break;
-                    }
-                    let bbox = match boxes[k] {
-                        Some(bbox) => bbox,
-                        None => {
-                            let bbox = file::packed_box_at(column.as_ref(), k, plane)?;
-                            *boxes[k].insert(bbox)
-                        }
-                    };
-                    if bbox.is_some_and(|b| is_member(t, &b)) {
-                        found.push(ids[k]);
-                    }
-                }
-                open |= found.len() < limit && ids.last().is_some_and(|&id| id < t.last);
-            }
+            let open = take_member_rows(
+                ids,
+                |k| file::packed_box_at(column.as_ref(), k, plane),
+                (tiles, serve),
+                (opts, zooms[level]),
+                &mut found,
+            )?;
             Ok(if open {
                 ReadFlow::Continue
             } else {
