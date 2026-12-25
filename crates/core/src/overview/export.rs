@@ -2338,22 +2338,16 @@ fn export_pmtiles_validated(
     // #647: consecutive small levels run as one concurrent group. On `auto`
     // the cap sizes from the same RAM budget as the #311 per-level guard.
     // An explicit wave sizes the cap from its width alone, as #311 does.
-    // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
-    // before the store's grant below, like every other plan decision.
+    // What the budget
+    // affords is asked before the store's grant below, like every other plan
+    // decision; the cap itself waits for the coarse levels' measured members.
     let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
-    let group_cap = level_group_member_cap(
-        ceiling_wave,
-        partition_target,
+    let affordable = memory_safe_wave_members(
         member.filter(|_| auto_wave),
         encoding,
         options.profile,
-        auto_wave.then_some(&*budget),
+        budget,
     );
-    let group_cap = if knobs.concurrent_levels {
-        group_cap
-    } else {
-        0
-    };
     // The not-yet-flushed buffer of whichever member store runs: the coarse
     // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
@@ -2506,6 +2500,18 @@ fn export_pmtiles_validated(
             )?);
         }
     }
+    // `concurrent_levels: false` (cap 0) is the serial test oracle.
+    let group_cap = if knobs.concurrent_levels {
+        level_group_member_cap(
+            ceiling_wave,
+            partition_target,
+            held_member_bytes(store.as_ref(), member).filter(|_| auto_wave),
+            affordable,
+            options.profile,
+        )
+    } else {
+        0
+    };
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),

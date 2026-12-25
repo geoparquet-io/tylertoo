@@ -146,14 +146,8 @@ fn valve_price_narrows_only_when_the_wave_or_group_does_not_fit() {
     }];
     let price = |bytes| Some(MemberPrice::flat(bytes));
     let cap = |bytes, budget: &MemoryBudget| {
-        level_group_member_cap(
-            8,
-            100_000,
-            price(bytes),
-            0,
-            MemoryProfile::Auto,
-            Some(budget),
-        )
+        let affordable = memory_safe_wave_members(price(bytes), 0, MemoryProfile::Auto, budget);
+        level_group_member_cap(8, 100_000, Some(bytes), affordable, MemoryProfile::Auto)
     };
     // The widest wave a level of eight such partitions cuts into at
     // ceiling 8 (#876).

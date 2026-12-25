@@ -960,14 +960,7 @@ pub(super) fn export_level_group(
         reports: Vec::with_capacity(levels.len()),
         error: None,
     });
-    let in_flight = InFlight {
-        queue: QueueCharge::new(gate.overlap, levels[0].member.map(|m| m.held)),
-        ..InFlight::new(if levels.iter().any(|level| level_waves(level.plan) > 1) {
-            gate.cap
-        } else {
-            gate.single_wave_cap
-        })
-    };
+    let in_flight = InFlight::for_group(levels, gate, store.as_deref());
     let collected = rayon::in_place_scope(|scope| -> Result<(), (usize, ExportError)> {
         // The group's ordinal of the next wave to collect.
         let mut unit = 0;
@@ -1383,6 +1376,24 @@ impl Admitted<'_> {
 }
 
 impl InFlight {
+    /// The gate of the group of `levels`, its queued tiles charged at what
+    /// its cap prices a member at.
+    fn for_group(
+        levels: &[ExportLevelCtx<'_>],
+        gate: GroupGate,
+        store: Option<&MemberStore>,
+    ) -> Self {
+        let multi_wave = levels.iter().any(|level| level_waves(level.plan) > 1);
+        Self {
+            queue: QueueCharge::new(gate.overlap, held_member_bytes(store, levels[0].member)),
+            ..Self::new(if multi_wave {
+                gate.cap
+            } else {
+                gate.single_wave_cap
+            })
+        }
+    }
+
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,

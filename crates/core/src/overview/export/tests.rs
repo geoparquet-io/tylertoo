@@ -2019,50 +2019,32 @@ fn early_fill_grant_covers_an_oversized_preceding_wave() {
 /// uses when the member size and RAM are both known.
 #[test]
 fn level_group_member_cap_respects_the_wave_ram_budget() {
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * MIB;
-    let price = |bytes| Some(MemberPrice::flat(bytes));
-    // Unknown member size or RAM: the wave-shaped cap alone.
-    assert_eq!(
-        level_group_member_cap(
-            6,
-            32_768,
-            None,
-            0,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
-        6 * 32_768
-    );
-    assert_eq!(
-        level_group_member_cap(6, 32_768, price(600), 0, MemoryProfile::Auto, None),
-        6 * 32_768
-    );
-    // Roomy RAM: a fixed number of packed bytes a slot, so cheap members
-    // leave room for the waves behind the one that encodes. Members too
-    // heavy for that keep the wave-shaped cap, and `bounded` always does.
-    let roomy = MemoryBudget::with_available(Some(256 * GIB));
+    const GIB: u64 = 1024 * 1024 * 1024;
     let cap =
-        |bytes, profile| level_group_member_cap(16, 32_768, price(bytes), 0, profile, Some(&roomy));
+        |held, affordable, profile| level_group_member_cap(16, 32_768, held, affordable, profile);
+    let wave = 16 * 32_768;
     for profile in [MemoryProfile::Auto, MemoryProfile::Speed] {
+        // Unknown member size: the wave-shaped cap alone.
+        assert_eq!(cap(None, usize::MAX, profile), wave, "{profile:?}");
+        // A fixed number of packed bytes a slot, so cheap members leave room
+        // for the waves behind the one that encodes. Members too heavy for
+        // that keep the wave-shaped cap, and `bounded` always does.
         assert_eq!(
-            cap(1024, profile) as u64,
-            16 * GROUP_SLOT_BYTES / 1024,
+            cap(Some(300), usize::MAX, profile) as u64,
+            16 * GROUP_SLOT_BYTES / 300,
             "{profile:?}"
         );
-        assert_eq!(cap(16 * 1024, profile), 16 * 32_768, "{profile:?}");
+        assert_eq!(cap(Some(800), usize::MAX, profile), wave, "{profile:?}");
     }
-    assert_eq!(cap(1024, MemoryProfile::Bounded), 16 * 32_768);
-    // Tight RAM narrows it: 1 GiB × 0.5 / 2000 B resident = 268_435.
+    assert_eq!(cap(Some(300), usize::MAX, MemoryProfile::Bounded), wave);
+    // Tight RAM narrows it: 1 GiB x 0.5 / 2000 B resident = 268_435.
+    let tight = MemoryBudget::with_available(Some(GIB));
+    let affordable = |bytes| {
+        let price = Some(MemberPrice::flat(bytes));
+        memory_safe_wave_members(price, 0, MemoryProfile::Auto, &tight)
+    };
     assert_eq!(
-        level_group_member_cap(
-            16,
-            32_768,
-            price(2000),
-            0,
-            MemoryProfile::Auto,
-            Some(&MemoryBudget::with_available(Some(GIB)))
-        ),
+        cap(Some(2000), affordable(2000), MemoryProfile::Auto),
         (GIB / 2 / 2000) as usize
     );
 }
@@ -9615,6 +9597,16 @@ fn member_store_buffer_is_priced_from_measured_members() {
     }
     assert!(store.buffer < MEMBER_STORE_RAM_BUDGET);
     assert!(store.spilled_bytes() > 0, "a full buffer must spill");
+    // The level groups hold members at that measured size too, and at the
+    // footers' estimate before anything is measured.
+    let priced = Some(MemberPrice::flat(9_999));
+    assert_eq!(
+        held_member_bytes(Some(&store), priced),
+        Some(per_member as u64)
+    );
+    let empty = MemberStore::new(&plans, SinkBacking::Ram, 0, None).unwrap();
+    assert_eq!(held_member_bytes(Some(&empty), priced), Some(9_999));
+    assert_eq!(held_member_bytes(None, None), None);
     store.finish_fill().unwrap();
     let mut seen = 0;
     for wave in 0..3 {
