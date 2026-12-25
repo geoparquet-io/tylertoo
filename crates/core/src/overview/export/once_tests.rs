@@ -8,7 +8,7 @@ use proptest::prelude::*;
 
 use super::super::convert::{convert_to_overviews_shape, ConvertOptions};
 use super::super::levels::writer::Layout;
-use super::super::pass2_tests::{clustered, fixture, shape, square, write, zooms};
+use super::super::pass2_tests::{cases, clustered, fixture, shape, square, write, zooms};
 use super::super::simplify::CollapseMode;
 use super::super::stream::FileShape;
 use super::*;
@@ -182,7 +182,7 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
 
 proptest! {
     // Two converts and exports a case.
-    #![proptest_config(ProptestConfig::with_cases(8))]
+    #![proptest_config(cases(8))]
     #[test]
     fn any_input_and_options_give_one_archive(
         geoms in proptest::collection::vec(shape(), 1..60),
