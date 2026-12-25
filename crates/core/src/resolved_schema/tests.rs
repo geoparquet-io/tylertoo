@@ -501,3 +501,35 @@ fn a_renamed_column_is_found_by_its_exact_name_first() {
     assert_eq!(named("Level").as_deref(), Some("LEVEL__"));
     assert_eq!(named("level_"), None);
 }
+
+/// Every earlier rename is carried over, also of names that differ only in
+/// case, but not over a column that has the name itself.
+#[test]
+fn a_transform_carries_every_earlier_name() {
+    let field = |name: &str| arrow_schema::Field::new(name, DataType::Int64, true);
+    let overviews = r#"{"generalization":{"renamed_columns":
+        {"Extent_":"Extent","extent__":"extent","kind_":"kind","gone_":"gone"}}}"#;
+    let geometry = arrow_schema::Field::new("geometry", DataType::Binary, true);
+    let schema = Schema::new_with_metadata(
+        vec![
+            field("Extent_"),
+            field("extent__"),
+            field("kind_"),
+            field("kind"),
+            geometry,
+        ],
+        [(
+            crate::overview::level::OVERVIEWS_KEY.to_owned(),
+            overviews.to_owned(),
+        )]
+        .into(),
+    );
+    let resolved = ResolvedSchema::resolve(&schema).unwrap();
+    let carried = resolved.transformed(schema.into(), &[]);
+    let carried: Vec<_> = carried
+        .renames()
+        .iter()
+        .map(|(to, from)| (&**to, &**from))
+        .collect();
+    assert_eq!(carried, [("Extent_", "Extent"), ("extent__", "extent")]);
+}

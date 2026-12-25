@@ -95,10 +95,15 @@ impl ResolvedSchema {
         result.facts.renames = (renames.iter())
             .map(|(from, to)| (to.clone(), from.clone()))
             .collect();
-        for (output, source) in first_names_of(self) {
-            let output = name(&output);
-            if schema.index_of(&output).is_ok() {
-                result.facts.renames.insert(output, source);
+        for (output, source) in self.renames() {
+            let taken = self
+                .schema
+                .fields()
+                .iter()
+                .any(|f| f.name() == source && !crate::overview::levels::is_own_column(f));
+            let output = name(output);
+            if !taken && schema.index_of(&output).is_ok() {
+                result.facts.renames.insert(output, source.clone());
             }
         }
         if let Some(geo) = schema.metadata().get("geo") {
@@ -729,11 +734,6 @@ fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
 /// name each publishes under: its first, where no other column has that.
 pub(crate) fn first_names(schema: &Schema) -> HashMap<String, String> {
     publication_names(schema, &schema_renames(schema), &HashSet::new())
-}
-
-/// [`first_names`] of the overview `resolved` describes.
-pub(crate) fn first_names_of(resolved: &ResolvedSchema) -> HashMap<String, String> {
-    publication_names(resolved.schema(), resolved.renames(), &HashSet::new())
 }
 
 /// The name the overview `schema` has for the column that is `name` in its

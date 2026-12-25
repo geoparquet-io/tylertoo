@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray, StructArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::{
     Geometry, GeometryCollection, LineString, MapCoords, MultiPolygon, Point, Polygon, Validation,
@@ -546,8 +548,11 @@ fn an_option_means_the_column_it_spells() {
         column("level", |i| if i < 5 { 9.0 } else { 1.0 }),
     ];
     super::testutil::write_input_columns(&input, &geoms, true, columns);
-    convert_to_overviews_shape(&input, &out, &zooms(0, 6), once(Layout::Product)).unwrap();
-    for source in [&input, &out] {
+    let again = dir.path().join("again");
+    for (from, to) in [(&input, &out), (&out, &again)] {
+        convert_to_overviews_shape(from, to, &zooms(0, 6), once(Layout::Product)).unwrap();
+    }
+    for source in [&input, &out, &again] {
         let kept = |filter: &str| {
             let options = ConvertOptions {
                 filter: Some(filter.into()),
@@ -1147,6 +1152,43 @@ fn parts_that_disagree_on_a_second_geometry_declare_no_crs() {
         err.contains("2.parquet") && !err.contains("1.parquet"),
         "{err}"
     );
+}
+
+/// A native geometry that only a later part declares stays the data it is in
+/// the first one, with a warning.
+#[test]
+fn a_native_geometry_the_first_part_does_not_declare_stays_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = dir.path().join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    let geoms: Vec<_> = (0..10)
+        .map(|i| Some(square(f64::from(i), 1.0, 0.4).into()))
+        .collect();
+    let axis = |name: &str| {
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0; 10]));
+        (Arc::new(Field::new(name, DataType::Float64, false)), values)
+    };
+    let centres: ArrayRef = Arc::new(StructArray::from(vec![axis("x"), axis("y")]));
+    let field = Field::new("centre", centres.data_type().clone(), true);
+    let declared = serde_json::json!({"centre": {"encoding": "point", "geometry_types": []}});
+    for (name, others) in [
+        ("a.parquet", serde_json::json!({})),
+        ("b.parquet", declared),
+    ] {
+        let column = (field.clone(), centres.clone());
+        write_declared(&parts.join(name), &geoms, vec![column], others);
+    }
+    let out = dir.path().join("out");
+    let report =
+        convert_to_overviews_shape(parts, &out, &zooms(2, 5), once(Layout::Product)).unwrap();
+    let warned = report.diagnostics.iter().map(ToString::to_string);
+    let warned = warned.filter(|d| d.contains("\"centre\"") && d.contains("plain data"));
+    assert_eq!(warned.count(), 1);
+    let file = tylertoo_io::open_parquet(std::fs::File::open(out).unwrap()).unwrap();
+    let resolved = crate::resolved_schema::ResolvedSchema::from_metadata(file.metadata()).unwrap();
+    assert_eq!(resolved.geometry_columns(), ["geometry"]);
+    let kept = file.schema().field_with_name("centre").unwrap();
+    assert_eq!(kept.data_type(), field.data_type());
 }
 
 /// Every job of a sharded build snaps to the grid of the whole pyramid, the
