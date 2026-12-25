@@ -2087,6 +2087,36 @@ fn a_file_of_the_older_format_is_refused_with_what_to_do() {
     assert!(err.to_string().contains(want), "{err}");
 }
 
+/// An overview that holds only a part of the features is no source: the output
+/// would pass for the whole dataset.
+#[test]
+fn an_overview_of_a_part_of_the_data_is_refused_as_a_source() {
+    let whole = tempfile::NamedTempFile::new().unwrap();
+    make_valid_overview(whole.path());
+    let out = tempfile::NamedTempFile::new().unwrap();
+    convert_to_overviews(whole.path(), out.path(), &opts()).unwrap();
+    let part = tempfile::NamedTempFile::new().unwrap();
+    for (key, value, want) in [
+        (
+            "zoom_ceiling",
+            serde_json::json!(4),
+            "the overview file is partial: it was built with a zoom ceiling of z4",
+        ),
+        (
+            "source_subset",
+            serde_json::json!(true),
+            "the overview file is one data shard of a sharded build",
+        ),
+    ] {
+        rewrite_with_tampered_footer(whole.path(), part.path(), |v| {
+            v["generalization"][key] = value.clone();
+        });
+        let err = convert_to_overviews(part.path(), out.path(), &opts()).unwrap_err();
+        assert!(err.to_string().contains(want), "{key}: {err}");
+        assert!(err.to_string().contains("source data"), "{key}: {err}");
+    }
+}
+
 // ============================================================================
 // Issue #188: antimeridian downstream behavior pins
 // ============================================================================

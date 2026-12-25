@@ -1367,10 +1367,10 @@ pub enum ExportError {
     /// canonical one. It can only be exported with a zoom ceiling at or
     /// coarser than `recorded`.
     #[error(
-        "the overview file is partial: it was built with a zoom ceiling of z{recorded} (the \
-         coarse job of a sharded build), so it holds no level finer than z{recorded}{}. Export \
+        "{}{}. Export \
          it with a zoom ceiling of at most z{recorded}, or re-run the convert without the \
          ceiling for a complete pyramid",
+        super::levels::partial(*recorded),
         match requested {
             Some(c) => format!(" and cannot be exported up to z{c}"),
             None => " and cannot be exported as a whole pyramid".to_string(),
