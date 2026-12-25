@@ -2210,7 +2210,9 @@ impl Default for DensityBudgetConfig {
             // by default (#745).
             drop_rate: 1.75,
             gamma: 1.0,
-            // #947, `corpus/SWEEPS.md` Decision 15.
+            // DIVERGENCE FROM TIPPECANOE: its `-r` applies however few points
+            // a tile holds. This stops a layer from leaving its coarse tiles
+            // nearly empty (#947, `corpus/SWEEPS.md` Decision 15).
             tile_target: 4000,
             kinds: BudgetKinds::default(),
         }

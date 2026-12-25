@@ -8110,7 +8110,7 @@ pub(super) fn build_generalization(
                 drop_lines: options.density.kinds.lines,
                 drop_polygons: options.density.kinds.polygons,
                 gamma: options.density.gamma,
-                // Recorded only when it applied.
+                // A setting, like the rest; absent when the options turn it off.
                 tile_target: options.density.active_tile_target(),
                 supercell_gsd_factor: SUPERCELL_GSD_FACTOR,
             })

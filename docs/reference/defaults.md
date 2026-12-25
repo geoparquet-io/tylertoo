@@ -78,7 +78,9 @@ memory on 2026-12-24.
 
 The two point rows predate [`--drop-tile-target`](cli.md#option-drop-tile-target).
 With it, coarse zooms keep more points: airports take 80 MB and earthquakes
-167 MB, and each build takes about 0.4 seconds longer.
+167 MB, and the builds take 0.4 and 0.6 seconds longer.
+That compares commits `16ec9cd6` and `2bfb50a9` on the same machine, with three
+builds per side.
 
 Part of the size reduction comes from the shallower deepest zoom.
 Builds take about 1.6 times as long on dense contours, about 20% longer on

@@ -457,7 +457,8 @@ pub struct DensityProvenance {
     /// (dense neighborhoods kept to the `1/gamma` power of their population).
     pub gamma: f64,
     /// Points the busiest tile of a level kept before the budget thinned it
-    /// further (#947); absent when the drop rate decided alone.
+    /// further (#947). The setting, whether or not a level reached it; absent
+    /// when it is 0 or the budget also thins lines or polygons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_target: Option<usize>,
     /// Super-cell edge length used for fairness, as a multiple of the level GSD.

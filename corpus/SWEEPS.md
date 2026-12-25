@@ -686,8 +686,12 @@ rendered. Contrast is the crowded tiles' density over the middle ones'.
 
 Archives grow where the target binds: airports from 64 to 80 MB, Boise places
 from 28 to 41 MB, and a mixed layer of 2.5M Swiss infrastructure features from
-779 to 933 MB (18 to 24 s). Large layers whose tiles were already full, such
+779 to 933 MB (19.0 to 23.4 s). Large layers whose tiles were already full, such
 as 7.4M Overture addresses, come out byte-identical.
+
+The Swiss times are medians of three alternating `tylertoo tiles IN OUT` runs
+with no flags, on main at `16ec9cd6` and on the change at `2bfb50a9`, on a
+64-core Arm Neoverse-V1 with 123 GiB of memory.
 
 **Decision (2026-12-25):** 4,000. 2,000 looks thin at world zooms, and turning
 the budget off flattens cities and shows tile edges, which #964 rejected.
