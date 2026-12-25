@@ -14,7 +14,7 @@ use super::tiles::SpaceRemedies;
 
 const MARGIN_DENOM: u64 = 20;
 /// A vertex in the source geometry: two doubles.
-const SOURCE_VERTEX_BYTES: f64 = 16.0;
+const SOURCE_VERTEX_BYTES: u64 = 16;
 /// A packed one ([`crate::world`]): two varints of the step from the vertex
 /// before it, 4 bytes each on a z14 grid whatever the step.
 const PACKED_VERTEX_BYTES: f64 = 8.0;
@@ -40,24 +40,30 @@ impl GeometrySizes {
 
     /// The share of one shard, which can hold the largest feature.
     pub(super) fn prorate(&mut self, ratio: f64) {
-        for (features, vertices) in &mut self.0 {
-            let share = (*features as f64 * ratio).ceil() as u64;
-            *vertices = share.saturating_mul(vertices.div_ceil((*features).max(1)));
-            *features = share;
+        let share = |n: u64| (n as f64 * ratio).ceil() as u64;
+        for (class, (features, vertices)) in self.0.iter_mut().enumerate() {
+            *features = share(*features);
+            *vertices = (*vertices).min(share(*vertices) + most_vertices(class));
         }
     }
 
-    /// The vertices of the `features` largest: coarse levels draw those, and
-    /// simplification only shrinks them.
+    /// The most vertices that `features` features have: coarse levels draw
+    /// the largest, and simplification only shrinks them.
     fn largest(&self, features: usize) -> u64 {
         let mut left = features as u64;
-        let vertices = self.0.iter().rev().map(|&(count, vertices)| {
+        let classes = self.0.iter().enumerate().rev();
+        let vertices = classes.map(|(class, &(count, vertices))| {
             let taken = left.min(count);
             left -= taken;
-            taken.saturating_mul(vertices.div_ceil(count.max(1)))
+            vertices.min(taken.saturating_mul(most_vertices(class)))
         });
         vertices.fold(0, u64::saturating_add)
     }
+}
+
+/// The largest vertex count in a class of [`GeometrySizes`].
+fn most_vertices(class: usize) -> u64 {
+    (2 << class) - 1
 }
 
 // shortcut: empirical export allowance, not a fanout/codec bound; upgrade
@@ -111,6 +117,8 @@ struct RawSinkSize {
     geometry: u64,
     framing: u64,
     intermediate_factor: f64,
+    /// The same of the geometry column alone.
+    geometry_factor: f64,
 }
 
 impl RawSinkSize {
@@ -124,16 +132,19 @@ impl RawSinkSize {
         let mut columns = 0u64;
         let mut compressed = 0u64;
         let mut uncompressed = 0u64;
+        let geometry_column =
+            (source.resolved_schema()?.geometry_name()).and_then(|name| schema.index_of(name).ok());
+        let mut geometry_factor = 1.0;
         for column in 0..schema.fields().len() {
             columns = columns.saturating_add(source.selected_column_bytes(selection, column)?);
             let (c, u) = source.selected_column_compression_bytes(selection, column)?;
             compressed = compressed.saturating_add(c);
             uncompressed = uncompressed.saturating_add(u);
+            if geometry_column == Some(column) {
+                geometry_factor = intermediate_bytes_per_arrow_byte(c, u);
+            }
         }
-        let geometry = source
-            .resolved_schema()?
-            .geometry_name()
-            .and_then(|name| schema.index_of(name).ok())
+        let geometry = geometry_column
             .map(|column| source.selected_column_bytes(selection, column))
             .transpose()?;
         let avg_geometry = geometry
@@ -175,6 +186,7 @@ impl RawSinkSize {
             geometry: geometry.unwrap_or(0),
             framing: schema_bytes.saturating_add(batches.saturating_mul(4096)),
             intermediate_factor: intermediate_bytes_per_arrow_byte(compressed, uncompressed),
+            geometry_factor,
         })
     }
 
@@ -308,15 +320,16 @@ impl DiskFootprint {
             .map(|&features| sizes.largest(features))
             .fold(0, u64::saturating_add);
         // Coordinates that compress in the input do so here too.
-        let vertex = (SOURCE_VERTEX_BYTES * raw.intermediate_factor).min(PACKED_VERTEX_BYTES);
-        let packed = (vertices as f64 * vertex).ceil() as u64;
+        let source_vertex = SOURCE_VERTEX_BYTES as f64 * raw.geometry_factor;
+        let priced = |vertices: u64, bytes: f64| (vertices as f64 * bytes).ceil() as u64;
+        let packed = priced(vertices, source_vertex.min(PACKED_VERTEX_BYTES));
         let kept = match layout {
             Layout::Working => 0,
-            Layout::Product => sizes
-                .largest(rows)
-                .saturating_mul(SOURCE_VERTEX_BYTES as u64),
+            Layout::Product => priced(sizes.largest(rows), source_vertex),
         };
-        let file = stored(attributes(rows, price).saturating_add(kept)).saturating_add(packed);
+        let file = stored(attributes(rows, price))
+            .saturating_add(kept)
+            .saturating_add(packed);
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -336,9 +349,7 @@ impl DiskFootprint {
             );
             if matches!(options.profile, MemoryProfile::Bounded) {
                 let largest = level_rows.iter().copied().max().unwrap_or(0);
-                let geometry = sizes
-                    .largest(largest)
-                    .saturating_mul(SOURCE_VERTEX_BYTES as u64);
+                let geometry = sizes.largest(largest).saturating_mul(SOURCE_VERTEX_BYTES);
                 let members = attributes(largest, drawn_price)
                     .saturating_add(geometry)
                     .saturating_mul(MEMBER_SPILL_FACTOR);
@@ -592,48 +603,57 @@ mod tests {
             ..Default::default()
         };
         let mut sizes = GeometrySizes::default();
-        (0..100_000).for_each(|_| sizes.note(10));
-        let priced = |level_rows: &[usize], archive: Option<&Path>, layout| {
-            let out = dir.path().join("out.parquet");
-            let disk = DiskFootprint::rows_once(
-                &source,
-                None,
-                &options,
-                (&out, archive, layout),
-                (100_000, 1_600),
-                (level_rows, 400),
-                (&sizes, 160),
-            )
-            .unwrap();
-            let of = |name| part(&disk, name);
-            (
-                of("intermediate overview"),
-                of("output archive"),
-                of("export member spill"),
-            )
-        };
+        (0..100_000).for_each(|_| sizes.note(15));
+        let priced =
+            |sizes: &GeometrySizes, level_rows: &[usize], archive: Option<&Path>, layout| {
+                let out = dir.path().join("out.parquet");
+                let disk = DiskFootprint::rows_once(
+                    &source,
+                    None,
+                    &options,
+                    (&out, archive, layout),
+                    (100_000, 1_600),
+                    (level_rows, 400),
+                    (sizes, 240),
+                )
+                .unwrap();
+                let of = |name| part(&disk, name);
+                (
+                    of("intermediate overview"),
+                    of("output archive"),
+                    of("export member spill"),
+                )
+            };
         let archive = dir.path().join("out.pmtiles");
-        let few = priced(&[10, 100_000], Some(&archive), Layout::Working);
+        let few = priced(&sizes, &[10, 100_000], Some(&archive), Layout::Working);
         let many = priced(
+            &sizes,
             &[100_000, 100_000, 100_000],
             Some(&archive),
             Layout::Working,
         );
-        let added = |rows: u64| rows * 80;
+        let added = |rows: u64| rows * 120;
         assert_eq!(many.0 - few.0, added(300_000 - 100_010));
         assert!(many.1 > 2 * few.1, "{few:?} {many:?}");
         assert_eq!(few.2, 100_000 * 400 * MEMBER_SPILL_FACTOR);
-        let (file, no_archive, no_members) = priced(&[10, 100_000], None, Layout::Product);
-        let source = 100_000 * 160;
+        let (file, no_archive, no_members) = priced(&sizes, &[10, 100_000], None, Layout::Product);
+        let source = 100_000 * 240;
         assert_eq!((file, no_archive, no_members), (few.0 + source, 0, 0));
+        // A level that draws 5 features can draw the 5 with all the vertices.
+        (0..5).for_each(|_| sizes.note(1 << 20));
+        let (_, output, members) = priced(&sizes, &[5], Some(&archive), Layout::Working);
+        let packed = 5 * (8 << 20);
+        assert!(
+            output >= packed / 2 && members >= packed,
+            "{output} {members}"
+        );
     }
 
     proptest::proptest! {
-        /// A level's price is that of its largest possible features, but for
-        /// the spread inside one power of two, and a shard's share of them
-        /// has no less.
+        /// A level is never priced under the largest features it can draw,
+        /// nor over twice them; a shard's share still holds the largest.
         #[test]
-        fn the_largest_features_are_priced_within_twice_their_size(
+        fn the_largest_features_are_never_underpriced(
             mut vertices in proptest::collection::vec(1u64..100_000, 1..200),
             drawn in 0usize..250,
             split in 0usize..200,
@@ -650,9 +670,9 @@ mod tests {
             vertices.sort_unstable_by(|a, b| b.cmp(a));
             let real = vertices.iter().take(drawn).sum::<u64>();
             let priced = sizes.largest(drawn);
-            proptest::prop_assert!(real <= 2 * priced && priced <= 2 * real + 200);
+            proptest::prop_assert!(real <= priced && priced <= 2 * real);
             sizes.prorate(0.1);
-            proptest::prop_assert!(sizes.largest(1) >= of(&vertices).largest(1));
+            proptest::prop_assert!(sizes.largest(1) >= vertices[0]);
         }
     }
 
@@ -691,7 +711,7 @@ mod tests {
         };
         // Nearly every vertex is in the few polygons that coarse levels draw.
         let skewed = |i: u32| {
-            let (n, r) = if i < 5 { (40_000, 5.0) } else { (4, 0.0001) };
+            let (n, r) = if i < 5 { (10_000, 5.0) } else { (4, 0.0001) };
             let (x, y) = at(i % 2_500);
             let point = |k: u32| {
                 let t = f64::from(k) * std::f64::consts::TAU / f64::from(n);
@@ -703,8 +723,10 @@ mod tests {
                 vec![],
             )))
         };
-        let inputs: [(&str, Vec<_>); 5] = [
+        let inputs: [(&str, Vec<_>); 6] = [
             ("skewed", (0..5_000).map(skewed).collect()),
+            // Its attributes compress far better than its geometry.
+            ("text", (0..5_000).map(skewed).collect()),
             ("rough", (0..500).map(|i| ring(i, true)).collect()),
             ("smooth", (0..500).map(|i| ring(i, false)).collect()),
             ("lines", (0..5_000).map(chained).collect()),
@@ -749,10 +771,32 @@ mod tests {
         ];
         let mut under = Vec::new();
         for (name, geoms) in &inputs {
-            super::super::testutil::write_input(&input, geoms, true, None);
+            let texts = (0..geoms.len()).map(|i| i.to_string() + &"a".repeat(4_000));
+            let text = (*name == "text").then(|| {
+                let field = arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false);
+                let column = arrow_array::StringArray::from_iter_values(texts);
+                (field, std::sync::Arc::new(column) as arrow_array::ArrayRef)
+            });
+            let zstd = tylertoo_io::test_support::WriterProperties::builder()
+                .set_compression(tylertoo_io::test_support::Compression::ZSTD(
+                    Default::default(),
+                ))
+                .build();
+            super::super::testutil::write_input_as(
+                &input,
+                geoms,
+                true,
+                text.into_iter().collect(),
+                Some(zstd),
+            );
             for (mode, options) in &runs {
-                // The other inputs draw little or nothing at z0.
-                if *mode == "one level" && *name != "skewed" {
+                // Most inputs draw nothing at z0, and text matters where few rows draw.
+                let skip = match *name {
+                    "skewed" => false,
+                    "text" => !["one level", "unsimplified ceiling"].contains(mode),
+                    _ => *mode == "one level",
+                };
+                if skip {
                     continue;
                 }
                 crate::test_log::take_thread_lines();

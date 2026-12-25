@@ -120,6 +120,8 @@ pub mod test_support {
     pub use parquet::arrow::arrow_writer::ArrowWriterOptions;
     /// Fixtures need raw encoding to construct deliberately malformed inputs.
     pub use parquet::arrow::ArrowWriter;
+    /// Fixtures compress columns, to exercise what is priced by their ratio.
+    pub use parquet::basic::Compression;
     /// Fixtures construct footer column chunks without allocating huge data pages.
     pub use parquet::file::metadata::ColumnChunkMetaData;
     /// Fixtures mutate offsets in existing footer chunks.

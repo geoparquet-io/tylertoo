@@ -6039,8 +6039,8 @@ struct FeatureScan {
     /// A bounding-rect coord was seen (exterior of polygons; every coord of
     /// other kinds). When false the bbox is undefined ([`geometry_bbox`] → 0s).
     bbox_seen: bool,
-    /// Coords seen; none is `usable_geometry`'s empty geometry.
-    vertices: u64,
+    /// Any coord at all was seen (matches `usable_geometry`'s non-empty test).
+    any_coord: bool,
     /// Every coord seen so far is finite (matches `usable_geometry`).
     finite: bool,
 }
@@ -6053,7 +6053,7 @@ impl FeatureScan {
             max_x: f64::NEG_INFINITY,
             max_y: f64::NEG_INFINITY,
             bbox_seen: false,
-            vertices: 0,
+            any_coord: false,
             finite: true,
         }
     }
@@ -6063,7 +6063,7 @@ impl FeatureScan {
     /// polygon *exterior* rings).
     #[inline]
     fn note_bbox(&mut self, x: f64, y: f64) {
-        self.vertices += 1;
+        self.any_coord = true;
         if !x.is_finite() || !y.is_finite() {
             self.finite = false;
             return;
@@ -6088,7 +6088,7 @@ impl FeatureScan {
     /// `usable_geometry` (via `coords_iter`) includes.
     #[inline]
     fn note_finite_only(&mut self, x: f64, y: f64) {
-        self.vertices += 1;
+        self.any_coord = true;
         if !x.is_finite() || !y.is_finite() {
             self.finite = false;
         }
@@ -6156,7 +6156,7 @@ fn scan_geometry_into(g: &Geometry<f64>, scan: &mut FeatureScan) {
 pub(crate) fn scan_feature(g: &Geometry<f64>) -> Option<(FeatureKind, [f64; 4])> {
     let mut scan = FeatureScan::new();
     scan_geometry_into(g, &mut scan);
-    if !scan.finite || scan.vertices == 0 {
+    if !scan.finite || !scan.any_coord {
         return None;
     }
     Some((feature_kind(g), scan.bbox()))
@@ -6202,66 +6202,64 @@ pub(crate) fn scan_feature_traits<G: GeometryTrait<T = f64>>(
         }
     };
     let mut scan = FeatureScan::new();
-    scan_traits_into(g, &mut scan)?;
-    if !scan.finite || scan.vertices == 0 {
+    let vertices = scan_traits_into(g, &mut scan)?;
+    if !scan.finite || !scan.any_coord {
         return None;
     }
-    Some((kind, scan.bbox(), scan.vertices))
+    Some((kind, scan.bbox(), vertices))
 }
 
-/// [`scan_geometry_into`] over `geo_traits`. `None` means an empty point was
+/// [`scan_geometry_into`] over `geo_traits`, and the vertices it read. `None` means an empty point was
 /// found, so `try_to_geometry` would have given no geometry at all.
-fn scan_traits_into<G: GeometryTrait<T = f64>>(g: &G, scan: &mut FeatureScan) -> Option<()> {
-    fn line<L: LineStringTrait<T = f64>>(ls: &L, scan: &mut FeatureScan) {
+fn scan_traits_into<G: GeometryTrait<T = f64>>(g: &G, scan: &mut FeatureScan) -> Option<u64> {
+    fn line<L: LineStringTrait<T = f64>>(ls: &L, scan: &mut FeatureScan) -> u64 {
         for c in ls.coords() {
             scan.note_bbox(c.x(), c.y());
         }
+        ls.num_coords() as u64
     }
-    fn polygon<P: PolygonTrait<T = f64>>(p: &P, scan: &mut FeatureScan) {
-        if let Some(ext) = p.exterior() {
-            line(&ext, scan);
-        }
+    fn polygon<P: PolygonTrait<T = f64>>(p: &P, scan: &mut FeatureScan) -> u64 {
+        let mut vertices = p.exterior().map_or(0, |ext| line(&ext, scan));
         for ring in p.interiors() {
+            vertices += ring.num_coords() as u64;
             for c in ring.coords() {
                 scan.note_finite_only(c.x(), c.y());
             }
         }
+        vertices
     }
-    match g.as_type() {
+    Some(match g.as_type() {
         TraitGeometryType::Point(p) => {
             let c = p.coord()?;
             scan.note_bbox(c.x(), c.y());
+            1
         }
         TraitGeometryType::MultiPoint(mp) => {
             for p in mp.points() {
                 let c = p.coord()?;
                 scan.note_bbox(c.x(), c.y());
             }
+            mp.num_points() as u64
         }
         TraitGeometryType::LineString(ls) => line(ls, scan),
-        TraitGeometryType::MultiLineString(ml) => {
-            for ls in ml.line_strings() {
-                line(&ls, scan);
-            }
-        }
+        TraitGeometryType::MultiLineString(ml) => ml.line_strings().map(|ls| line(&ls, scan)).sum(),
         TraitGeometryType::Polygon(p) => polygon(p, scan),
-        TraitGeometryType::MultiPolygon(mp) => {
-            for p in mp.polygons() {
-                polygon(&p, scan);
-            }
-        }
+        TraitGeometryType::MultiPolygon(mp) => mp.polygons().map(|p| polygon(&p, scan)).sum(),
         TraitGeometryType::GeometryCollection(gc) => {
+            let mut vertices = 0;
             for child in gc.geometries() {
-                scan_traits_into(&child, scan)?;
+                vertices += scan_traits_into(&child, scan)?;
             }
+            vertices
         }
         TraitGeometryType::Rect(_)
         | TraitGeometryType::Triangle(_)
         | TraitGeometryType::Line(_) => {
-            scan_geometry_into(&g.try_to_geometry()?, scan);
+            let g = g.try_to_geometry()?;
+            scan_geometry_into(&g, scan);
+            count_vertices(&g) as u64
         }
-    }
-    Some(())
+    })
 }
 
 /// Count coordinates (vertices) in a geometry.

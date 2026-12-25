@@ -55,6 +55,17 @@ pub(crate) fn write_input_columns(
     covering: bool,
     extra: Vec<(Field, Arc<dyn Array>)>,
 ) {
+    write_input_as(path, geoms, covering, extra, None);
+}
+
+/// [`write_input_columns`] with the writer's properties.
+pub(crate) fn write_input_as(
+    path: &Path,
+    geoms: &[Option<Geometry<f64>>],
+    covering: bool,
+    extra: Vec<(Field, Arc<dyn Array>)>,
+    props: Option<tylertoo_io::test_support::WriterProperties>,
+) {
     let n = geoms.len();
     let id = Int64Array::from((0..n as i64).collect::<Vec<_>>());
     let name = StringArray::from((0..n).map(|i| format!("f{i}")).collect::<Vec<_>>());
@@ -88,7 +99,7 @@ pub(crate) fn write_input_columns(
     let target_schema = encoder.target_schema();
 
     let file = std::fs::File::create(path).unwrap();
-    let mut writer = ArrowWriter::try_new(file, target_schema, None).unwrap();
+    let mut writer = ArrowWriter::try_new(file, target_schema, props).unwrap();
     let encoded = encoder.encode_record_batch(&batch).unwrap();
     writer.write(&encoded).unwrap();
     writer.append_key_value_metadata(encoder.into_keyvalue().unwrap());
