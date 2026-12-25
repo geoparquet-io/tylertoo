@@ -91,12 +91,20 @@ impl ResolvedSchema {
             .iter()
             .filter_map(|&i| schema.index_of(&name(self.schema.field(i).name())).ok())
             .collect();
-        // The new overview records this conversion's renames, as the writer
-        // did before descriptors were threaded through its stages.
-        result.facts.renames = renames
-            .iter()
+        // A column an earlier convert renamed keeps its first name (#840).
+        result.facts.renames = (renames.iter())
             .map(|(from, to)| (to.clone(), from.clone()))
             .collect();
+        let earlier = publication_names(&self.schema, self.renames(), &HashSet::new());
+        for (output, source) in earlier {
+            let output = name(&output);
+            if schema.index_of(&output).is_ok() {
+                result.facts.renames.insert(output, source);
+            }
+        }
+        if let Some(geo) = schema.metadata().get("geo") {
+            result.facts.geo_json = Some(geo.clone());
+        }
         result.schema = schema;
         result
     }
@@ -505,6 +513,29 @@ impl ResolvedSchema {
         }
     }
 
+    /// Whether each covering the `geo` key declares names one column of the
+    /// file, and no two the same one.
+    pub(crate) fn validate_coverings(&self) -> std::result::Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for geometry in self.geometry_columns() {
+            let geo = self.facts.geo_json.as_deref().unwrap_or("{}");
+            let covering = parse_covering_metadata(geo, Some(geometry));
+            let Some(covering) = covering.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            let Some(name) = covering.xmin_path.first() else {
+                continue;
+            };
+            let columns = self.schema.fields().iter().filter(|f| f.name() == name);
+            match columns.count() {
+                1 if seen.insert(name.clone()) => {}
+                1 => return Err(format!("{name:?} is the covering of two geometries")),
+                n => return Err(format!("{n} columns are named {name:?}, a covering")),
+            }
+        }
+        Ok(())
+    }
+
     /// Select the groups that reach any of `boxes` (Web Mercator meters),
     /// keeping groups without usable statistics.
     pub(crate) fn select_row_groups(&self, boxes: &[[f64; 4]]) -> Vec<usize> {
@@ -693,6 +724,25 @@ fn schema_renames(schema: &Schema) -> BTreeMap<String, String> {
         .and_then(|j| serde_json::from_str::<Value>(j).ok())
         .and_then(|m| serde_json::from_value(m["generalization"]["renamed_columns"].clone()).ok())
         .unwrap_or_default()
+}
+
+/// The columns of the overview `schema` an earlier convert renamed, with the
+/// name each publishes under: its first, where no other column has that.
+pub(crate) fn first_names(schema: &Schema) -> HashMap<String, String> {
+    publication_names(schema, &schema_renames(schema), &HashSet::new())
+}
+
+/// The name the overview `schema` has for the column that is `name` in its
+/// data; `None` if that is `name` itself, or no column of it.
+pub(crate) fn file_name(schema: &Schema, name: &str) -> Option<String> {
+    let is =
+        |f: &arrow_schema::Field| f.name() == name && !crate::overview::levels::is_own_column(f);
+    if schema.fields().iter().any(|f| is(f)) {
+        return None;
+    }
+    (first_names(schema).into_iter())
+        .find(|(_, first)| first.eq_ignore_ascii_case(name))
+        .map(|(file, _)| file)
 }
 
 fn primary_name(geo: &Value) -> Option<&str> {

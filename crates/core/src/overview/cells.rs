@@ -808,6 +808,7 @@ fn aggregate(
         cluster_categories: rollup.categories.map(str::to_string),
         ..ConvertOptions::default()
     };
+    let check = super::convert::with_file_names(source, &check)?;
     // A cell table drops the input's other columns: they cannot collide.
     let acc_idx = super::convert::validate_rollup_columns(descriptor.schema(), &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);

@@ -494,6 +494,7 @@ pub fn decode_pmtiles(
             geo_meta
                 .as_ref()
                 .ok_or_else(|| DecodeError::Write("no GeoParquet metadata".into()))?,
+            [],
         )
         .map_err(|e| DecodeError::Write(e.to_string()))?,
     ));

@@ -163,7 +163,7 @@ fn options(layout: Layout) -> LevelsWriterOptions {
         zstd_level: 3,
         full_column_stats: false,
         primary_column: Some("geometry".into()),
-        unknown_crs: Vec::new(),
+        other_geometries: Vec::new(),
         encode_concurrency: 2,
         row_group_size_policy: RowGroupSizePolicy::Constant,
         row_group: GroupCap {
@@ -1531,6 +1531,63 @@ fn check_fails_a_geo_version_that_is_a_number() {
     let failed = failures(copy(1.1.into()).path());
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].0, "source_geometry");
+}
+
+/// A covering is one column, of one geometry.
+#[test]
+fn check_refuses_a_covering_that_is_not_one_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let shared = with_footer(&path, |key, value| {
+        if key == "geo" {
+            value["columns"]["kind"] = value["columns"]["geometry"].clone();
+        }
+    });
+    let absent = with_footer(&path, |key, value| {
+        if key == "geo" {
+            let mut entry = value["columns"]["geometry"].clone();
+            for path in entry["covering"]["bbox"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                path[0] = "gone".into();
+            }
+            value["columns"]["kind"] = entry;
+        }
+    });
+    for (file, why) in [(shared, "two geometries"), (absent, "0 columns")] {
+        let failed = failures(file.path());
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "source_geometry");
+        assert!(failed[0].1.contains(why), "{failed:?}");
+    }
+}
+
+/// The export leaves out a level of no features: it must have none.
+#[test]
+fn a_level_that_wrongly_counts_no_feature_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("levels.parquet");
+    write(&path, options(Layout::Product), 700);
+    let edited = with_footer(&path, |key, value| {
+        if key == "geo:overviews" {
+            value["levels"][1]["features"] = 0.into();
+        }
+    });
+    let out = dir.path().join("out.pmtiles");
+    let export = |from: &Path| {
+        crate::overview::export::export_pmtiles(from, &out, &Default::default())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    export(&path).unwrap();
+    let error = export(edited.path()).unwrap_err();
+    assert!(
+        error.contains("says it draws no feature, but draws some"),
+        "{error}"
+    );
 }
 
 /// A row group mostly ends inside a batch. A long run of rows on either side

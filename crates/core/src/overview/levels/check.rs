@@ -42,10 +42,13 @@ pub(in crate::overview) fn validate(
         Some(_) if resolved.version().is_none() => {
             report.fail("source_geometry", "the 'geo' footer key names no version");
         }
-        Some(name) if resolved.covering().is_some() => report.pass(
-            "source_geometry",
-            format!("source geometry {name:?} with its bbox covering"),
-        ),
+        Some(name) if resolved.covering().is_some() => match resolved.validate_coverings() {
+            Ok(()) => report.pass(
+                "source_geometry",
+                format!("source geometry {name:?} with its bbox covering"),
+            ),
+            Err(message) => report.fail("source_geometry", message),
+        },
         Some(name) => report.fail("source_geometry", format!("{name:?} has no bbox covering")),
         None => report.fail(
             "source_geometry",

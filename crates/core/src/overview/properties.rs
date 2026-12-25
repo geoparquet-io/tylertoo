@@ -180,14 +180,14 @@ impl PropertySelection {
     ) -> Result<Vec<usize>, PropertySelectionError> {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let geom_name = names[geom_idx];
-        let has = |n: &str| names.contains(&n);
-        let properties = property_indices(schema, geom_idx);
-        let is_covering = |n: &str| {
-            names
-                .iter()
-                .position(|c| *c == n)
-                .is_some_and(|i| i != geom_idx && !properties.contains(&i))
+        // A column the overview format added to its file is none of the data's.
+        let position = |n: &str| {
+            (schema.fields().iter()).position(|f| f.name() == n && !super::levels::is_own_column(f))
         };
+        let has = |n: &str| position(n).is_some();
+        let properties = property_indices(schema, geom_idx);
+        let is_covering =
+            |n: &str| position(n).is_some_and(|i| i != geom_idx && !properties.contains(&i));
 
         if let Some(include) = &self.include {
             for name in include {
