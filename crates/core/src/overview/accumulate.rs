@@ -706,7 +706,7 @@ mod tests {
         );
     }
 
-    /// The per-level switch both engines share: a `point` band never
+    /// The per-level switch: a `point` band never
     /// accumulates, whatever the global disposition.
     #[test]
     fn point_bands_never_accumulate() {

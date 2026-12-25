@@ -1936,7 +1936,7 @@ fn resolve_winner_tables(
 
     // The ROW-indexed winner table pass 2 addresses (`row_offset + i`), one
     // byte per input row. Skipped-geometry rows keep the UNASSIGNED sentinel,
-    // which matches no level in either mode (the level plan is capped at
+    // which matches no level (the level plan is capped at
     // [`super::convert::MAX_LEVELS`] levels, so `finest < u8::MAX`).
     let mut min_levels = vec![UNASSIGNED_LEVEL; num_rows];
     for (&row, &ml) in features.indices().iter().zip(&feat_min_levels) {
@@ -4867,8 +4867,7 @@ struct Pass1Output {
 }
 
 /// CORE-SECONDS accumulators for pass-1 stages ([profile] logging), stored as
-/// nanoseconds — mirrors [`Pass2Timers`]'s atomics pattern (the two engines
-/// stay easy to reconcile), and as of #460 the mirroring is literal: `read`
+/// nanoseconds — mirrors [`Pass2Timers`]'s atomics pattern: `read`
 /// is timed on the dedicated reader thread while `decode`/`scan` run
 /// concurrently on the consumer's rayon chunks, so these are SUMMED
 /// core-seconds across threads, not wall-clock — `read + decode + scan +
@@ -5576,9 +5575,7 @@ fn extract_pass1_batch_keys(
 
     // Accumulate columns (Q4): per-spec source values, in row order.
     // `extract_numeric_values`, not `extract_sort_keys` — aggregating is not
-    // ranking, so ±inf is a summand and only NaN is skipped (#428). Must
-    // match `convert::extract_accumulate_values`, which the buffered engine
-    // uses: the two engines are byte-identical by contract.
+    // ranking, so ±inf is a summand and only NaN is skipped (#428).
     for (s, &idx) in acc_cols.iter().enumerate() {
         acc_values[s].extend(extract_numeric_values(batch.column(proj(idx)).as_ref()));
     }

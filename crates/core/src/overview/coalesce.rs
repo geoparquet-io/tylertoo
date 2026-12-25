@@ -158,9 +158,7 @@ pub(crate) const COALESCE_MODEL_COORD_BYTES: u64 = 16;
 ///
 /// Deliberately a *model*, not a measurement: it must be a pure function of
 /// the geometry so the [`super::convert::coalesce_effective`] verdict is
-/// identical on every platform, allocator, batch size and `geo` version (the
-/// streaming and buffered engines are byte-identical by contract, and both
-/// evaluate it). It undercounts the true resident cost — per-allocation
+/// identical on every platform, allocator, batch size and `geo` version. It undercounts the true resident cost — per-allocation
 /// malloc headers, `Vec` growth slack, and the parallel
 /// `rows`/`sort_keys`/`groups` side vectors (~100–120 B per line all told) —
 /// which the row limb of the ceiling covers.
