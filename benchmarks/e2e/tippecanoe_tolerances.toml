@@ -104,13 +104,14 @@ zoom_range = [0, 14]
 # coarse tiles that tippecanoe did not. Re-measured 2026-10-23 (CI, #770).
 # Since #749 placeholder squares thin toward z0 under the cascade (z0 4,219
 # instances -> 379), which takes features 1.009 -> 0.999 and distinct ids
-# 1.012 -> 0.982. Re-measured 2026-11-14 (local, aarch64).
+# 1.012 -> 0.982. Totals and z8-z14 re-measured 2026-12-25 (#870, against
+# 2.82.0, local, aarch64).
 [datasets."madagascar-adm4".totals]
-tiles = [0.99, 1.01]          # measured 1.000 (153,053 / 153,047): same pyramid
+tiles = [0.99, 1.01]          # measured 1.000 (153,048 / 153,047): same pyramid
 features = [0.97, 1.03]       # measured 0.999 (1.009 before #749; 0.922 with the raw cap)
-distinct_ids = [0.96, 1.01]   # measured 0.982 (1.012 before #749; 0.794 with the raw cap)
-vertices = [0.75, 0.82]       # measured 0.781: (B) at every zoom below z14
-bytes = [0.93, 1.02]          # measured 0.984 (archive size): (B)
+distinct_ids = [0.96, 1.01]   # measured 0.986 (1.012 before #749; 0.794 with the raw cap)
+vertices = [0.75, 0.82]       # measured 0.782: (B) at every zoom below z14
+bytes = [0.93, 1.02]          # measured 0.970 (archive size): (B)
 
 # z1-z2: polygons collapse at a 10-20 km GSD (A). Since #745 a collapsed
 # polygon becomes a placeholder square by default, as in tippecanoe, so
@@ -176,10 +177,10 @@ bytes = [0.74, 0.87]          # measured 0.803
 zooms = [8, 13]
 tiles = [0.99, 1.01]          # measured 1.000-1.001 (at most 2 tiles apart)
 features = [0.98, 1.02]       # measured 1.000-1.001 (1.001-1.004 before #870)
-distinct_ids = [0.99, 1.005]  # measured 0.999 (z8: 17,454/17,465), then 1.000
-vertices = [0.50, 0.80]       # measured 0.554 (z8) rising to 0.760 (z13): (B)
-bytes = [0.74, 1.00]          # measured 0.784 (z8) rising to 0.980 (z13)
-tile_features_median = [0.98, 1.02]  # measured 1.003 (z8), 1.000 (z9-z13)
+distinct_ids = [0.99, 1.005]  # measured 1.000 (z8: 17,460/17,465, then all)
+vertices = [0.50, 0.80]       # measured 0.562 (z8) rising to 0.761 (z13): (B)
+bytes = [0.74, 1.00]          # measured 0.765 (z8) rising to 0.971 (z13)
+tile_features_median = [0.98, 1.02]  # measured 1.000
 
 # z14, the canonical zoom: tylertoo verbatim, tippecanoe still simplified at
 # 1 tile unit, so vertices > 1.0 (B).
@@ -188,8 +189,8 @@ zooms = [14, 14]
 tiles = [0.99, 1.01]          # measured 1.000 (113,991 / 113,991)
 features = [0.99, 1.01]       # measured 1.000 (1.001 before #870)
 distinct_ids = [0.999, 1.001] # measured 1.000 (17,465 / 17,465): every feature
-vertices = [1.03, 1.13]       # measured 1.084
-bytes = [0.97, 1.05]          # measured 1.014
+vertices = [1.03, 1.13]       # measured 1.077
+bytes = [0.97, 1.05]          # measured 1.002
 tile_features_median = [0.99, 1.01]  # measured 1.000 over 113,991 shared tiles
 
 # ---------------------------------------------------------------------------
