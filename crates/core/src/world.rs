@@ -25,7 +25,7 @@
 
 use std::f64::consts::PI;
 
-use geo::{Coord, Geometry, LineString, Polygon};
+use geo::{Coord, Geometry, HasDimensions, LineString, Polygon};
 
 use crate::pmtiles_writer::{decode_varint, encode_varint};
 use crate::tile::WEBMERC_HALF_M;
@@ -192,7 +192,8 @@ impl Grid {
 
     /// Append `g`, in world units, to `buf`. Any geometry that is already on
     /// cell centres comes back from [`Self::unpack`] bit for bit, except a
-    /// ring of one vertex, which comes back closed by itself.
+    /// ring of one vertex, which comes back closed by itself, and the members
+    /// and interiors with no vertex, which are left out.
     pub fn pack(self, buf: &mut Vec<u8>, g: &Geometry<f64>) {
         self.pack_from(buf, g, |c| c);
     }
@@ -537,14 +538,18 @@ impl Unpacker<'_> {
         Ok(out)
     }
 
-    /// `n` members read by `one`, each of a byte or more. The vector grows as
-    /// they are read, so a false count reserves nothing.
-    fn many<T>(
+    /// The members of `n` read by `one` that have a vertex. The vector grows
+    /// as they are read, so a false count reserves nothing, and an empty
+    /// member, a byte or two here and up to 56 built, costs nothing.
+    fn many<T: HasDimensions>(
         &mut self,
+        n: u64,
         mut one: impl FnMut(&mut Self) -> Result<T, GridError>,
     ) -> Result<Vec<T>, GridError> {
-        let n = self.varint()?;
-        (0..n).map(|_| one(self)).collect()
+        (0..n)
+            .map(|_| one(self))
+            .filter(|g| !g.as_ref().is_ok_and(HasDimensions::is_empty))
+            .collect()
     }
 
     fn polygon(&mut self) -> Result<Polygon<f64>, GridError> {
@@ -553,9 +558,7 @@ impl Unpacker<'_> {
             return Err(GridError::Count(0));
         }
         let exterior = LineString(self.coords(true)?);
-        let interiors = (1..rings)
-            .map(|_| self.coords(true).map(LineString))
-            .collect::<Result<_, _>>()?;
+        let interiors = self.many(rings - 1, |u| u.coords(true).map(LineString))?;
         Ok(Polygon::new(exterior, interiors))
     }
 
@@ -568,19 +571,24 @@ impl Unpacker<'_> {
             2 => Geometry::LineString(LineString(self.coords(false)?)),
             3 => Geometry::Polygon(self.polygon()?),
             4 => Geometry::MultiPoint(self.coords(false)?.into_iter().map(geo::Point).collect()),
-            5 => Geometry::MultiLineString(geo::MultiLineString(
-                self.many(|u| u.coords(false).map(LineString))?,
-            )),
-            6 => Geometry::MultiPolygon(geo::MultiPolygon(self.many(Self::polygon)?)),
+            5 => {
+                let n = self.varint()?;
+                let lines = self.many(n, |u| u.coords(false).map(LineString))?;
+                Geometry::MultiLineString(geo::MultiLineString(lines))
+            }
+            6 => {
+                let n = self.varint()?;
+                Geometry::MultiPolygon(geo::MultiPolygon(self.many(n, Self::polygon)?))
+            }
             7 => {
                 // One more than the reader takes: the export wraps a date-line
                 // feature's two copies in a collection of their own.
                 if depth > MAX_NESTING_DEPTH {
                     return Err(GridError::TooDeep);
                 }
-                Geometry::GeometryCollection(geo::GeometryCollection(
-                    self.many(|u| u.geometry(depth + 1))?,
-                ))
+                let n = self.varint()?;
+                let members = self.many(n, |u| u.geometry(depth + 1))?;
+                Geometry::GeometryCollection(geo::GeometryCollection(members))
             }
             8 => Geometry::Rect(geo::Rect::new(self.coord()?, self.coord()?)),
             9 => Geometry::Triangle(geo::Triangle::new(
@@ -690,6 +698,29 @@ mod tests {
         ]
     }
 
+    fn without_empties(g: &Geometry<f64>) -> Geometry<f64> {
+        let full = |l: &&LineString<f64>| !l.0.is_empty();
+        let polygon = |p: &Polygon<f64>| {
+            let holes = p.interiors().iter().filter(full).cloned().collect();
+            Polygon::new(p.exterior().clone(), holes)
+        };
+        match g {
+            Geometry::Polygon(p) => polygon(p).into(),
+            Geometry::MultiLineString(m) => Geometry::MultiLineString(geo::MultiLineString(
+                m.iter().filter(full).cloned().collect(),
+            )),
+            Geometry::MultiPolygon(m) => {
+                let some = m.iter().filter(|p| !p.is_empty()).map(polygon);
+                Geometry::MultiPolygon(some.collect())
+            }
+            Geometry::GeometryCollection(m) => {
+                let some = m.iter().map(without_empties).filter(|g| !g.is_empty());
+                Geometry::GeometryCollection(some.collect())
+            }
+            g => g.clone(),
+        }
+    }
+
     fn geometry() -> impl Strategy<Value = Geometry<f64>> {
         leaf().prop_recursive(3, 12, 4, |g| {
             prop::collection::vec(g, 0..4)
@@ -698,11 +729,12 @@ mod tests {
     }
 
     proptest! {
-        /// Every kind of geometry comes back snapped, and only snapped.
+        /// Every kind of geometry comes back snapped, and only snapped, but
+        /// for its members with no vertex.
         #[test]
         fn a_packed_geometry_comes_back_snapped(grid in grid(), g in geometry()) {
             let snapped = g.map_coords(|c| grid.snap(c));
-            prop_assert_eq!(round_trip(grid, &g), snapped.clone());
+            prop_assert_eq!(round_trip(grid, &g), without_empties(&snapped));
             let span = snapped.coords_iter().map(|c| grid.cell(c)).fold(None, |s, (x, y)| {
                 let [x0, y0, x1, y1] = s.unwrap_or([x, y, x, y]);
                 Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)])
@@ -833,6 +865,58 @@ mod tests {
         ] {
             assert_eq!(grid.cell(c), cell);
             round_trip(grid, &Geometry::Point(c.into()));
+        }
+    }
+
+    /// A part without a vertex takes a byte or two packed and up to 56 built,
+    /// and draws nothing.
+    #[test]
+    fn parts_without_a_vertex_are_left_out() {
+        let grid = Grid::for_tiles(14, 4096);
+        let n = 100_000;
+        let many = |head: &[u8], part: &[u8]| {
+            let mut b = head.to_vec();
+            encode_varint(n + 1, &mut b);
+            (0..n).for_each(|_| b.extend(part));
+            b
+        };
+        // An exterior of three vertices, then the empty interiors.
+        let mut holes = many(&[3], &[]);
+        holes.extend([3, 2, 2, 4, 0, 0, 0xc6, 1]);
+        holes.resize(holes.len() + n as usize, 0);
+        let Ok(Geometry::Polygon(p)) = grid.unpack(&holes) else {
+            panic!("no polygon");
+        };
+        assert!(p.interiors().is_empty(), "{}", p.interiors().len());
+        assert_eq!(p.exterior().0.len(), 4);
+
+        let one = |mut b: Vec<u8>, last: &[u8]| {
+            b.extend(last);
+            grid.span(&b).unwrap().expect("a vertex");
+            grid.unpack(&b).unwrap()
+        };
+        let Geometry::MultiLineString(m) = one(many(&[5], &[0]), &[1, 0, 0]) else {
+            panic!("no lines");
+        };
+        assert_eq!(m.0.len(), 1);
+        for empty in [&[1, 0][..], &[3, 0, 0, 0]] {
+            let Geometry::MultiPolygon(m) = one(many(&[6], empty), &[1, 1, 0, 0]) else {
+                panic!("no polygons");
+            };
+            assert_eq!(m.0.len(), 1);
+        }
+        for empty in [
+            &[2, 0][..],
+            &[3, 2, 0, 0],
+            &[4, 0],
+            &[5, 1, 0],
+            &[6, 0],
+            &[7, 1, 7, 0],
+        ] {
+            let Geometry::GeometryCollection(m) = one(many(&[7], empty), &[0, 0, 0]) else {
+                panic!("no collection");
+            };
+            assert_eq!(m.0.len(), 1, "{empty:?}");
         }
     }
 
