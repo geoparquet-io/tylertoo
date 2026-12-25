@@ -102,6 +102,37 @@ pub(in crate::overview) struct LevelsBatch {
     pub extents: Vec<Option<[i64; 4]>>,
 }
 
+/// The part of a [`LevelsWriter`] that depends on no row before: it makes a
+/// [`LevelsBatch`] into rows of the file. Shared, so that batches are shaped
+/// side by side before the writer takes them one after the other.
+pub(in crate::overview) struct RowShaper {
+    layout: Layout,
+    levels: Vec<FileLevel>,
+    attributes: Vec<Field>,
+    source_schema: SchemaRef,
+    /// The source columns kept.
+    keep: Vec<usize>,
+    /// Source columns the geoparquet encoder reads as WKB.
+    wkb_columns: Vec<(usize, String)>,
+    /// The schema of the rows as they wait: kept source columns, then ours.
+    schema: SchemaRef,
+}
+
+/// What [`RowShaper::shape`] makes of a batch.
+pub(in crate::overview) struct ShapedRows {
+    /// In [`RowShaper::schema`].
+    rows: RecordBatch,
+    /// Each row's entry level as an index into the file's levels (`None`:
+    /// this layout leaves the row out).
+    entries: Vec<Option<usize>>,
+    /// What each counts for against [`GroupCap::bytes`].
+    weights: Vec<u64>,
+    /// Rows that draw something, per level.
+    drawn: Vec<u64>,
+    /// The first and last input row; `None` without rows.
+    span: Option<(u64, u64)>,
+}
+
 /// What [`LevelsWriter::finish`] wrote.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::overview) struct Written {
@@ -132,14 +163,8 @@ pub(in crate::overview) struct LevelsWriter {
     output: crate::atomic_output::PendingOutput,
     options: LevelsWriterOptions,
     meta: LevelsMeta,
-    source_schema: SchemaRef,
-    /// The source columns kept.
-    keep: Vec<usize>,
-    /// Source columns the geoparquet encoder reads as WKB.
-    wkb_columns: Vec<(usize, String)>,
-    /// The schema of the rows as they wait: kept source columns, then ours.
-    schema: SchemaRef,
-    /// The schema of the file: `schema`, or what the geoparquet encoder makes
+    shaper: Arc<RowShaper>,
+    /// The schema of the file: [`RowShaper::schema`], or what the geoparquet encoder makes
     /// of it.
     file_schema: SchemaRef,
     /// Whether waiting batches can be joined: two dictionaries need not fit
@@ -156,10 +181,146 @@ pub(in crate::overview) struct LevelsWriter {
     failed: bool,
 }
 
+impl RowShaper {
+    /// The rows `batch` adds to the file.
+    ///
+    /// # Errors
+    ///
+    /// The batch has another shape than the writer's options say, or its
+    /// input rows do not ascend.
+    pub(in crate::overview) fn shape(&self, batch: LevelsBatch) -> Result<ShapedRows, WriterError> {
+        self.check_shape(&batch)?;
+        let span = batch
+            .input_rows
+            .first()
+            .copied()
+            .zip(batch.input_rows.last().copied());
+        let n = batch.input_rows.len();
+        let finest = self.levels.len() - 1;
+        let draws: Vec<BooleanArray> = batch
+            .geometry
+            .iter()
+            .map(|c| {
+                (0..n)
+                    .map(|i| Some(c.is_valid(i) && c.value_length(i) > 0))
+                    .collect()
+            })
+            .collect();
+        let drawn = draws.iter().map(|d| d.true_count() as u64).collect();
+        let first: Vec<Option<usize>> = (0..n)
+            .map(|i| draws.iter().position(|d| d.value(i)))
+            .collect();
+        if let Some(i) = (0..n).find(|&i| first[i].is_some() != batch.extents[i].is_some()) {
+            return Err(refused(format!(
+                "input row {} must have an extent exactly when it draws",
+                batch.input_rows[i]
+            )));
+        }
+        let entries: Vec<Option<usize>> = match self.layout {
+            Layout::Working => first,
+            Layout::Product => first.iter().map(|e| Some(e.unwrap_or(finest))).collect(),
+        };
+        let mut columns: Vec<ArrayRef> = self
+            .keep
+            .iter()
+            .map(|&i| batch.rows.column(i).clone())
+            .collect();
+        columns.push(Arc::new(Int32Array::from_iter_values(
+            entries
+                .iter()
+                .map(|e| i32::from(self.levels[e.unwrap_or(finest)].index)),
+        )));
+        columns.push(Arc::new(UInt64Array::from(batch.input_rows)));
+        columns.push(Arc::new(extent_column(&batch.extents)));
+        let geometry = batch
+            .geometry
+            .into_iter()
+            .enumerate()
+            .map(|(level, child)| {
+                let within: Vec<bool> = entries
+                    .iter()
+                    .map(|e| e.is_some_and(|e| e <= level))
+                    .collect();
+                Arc::new(with_validity(child, within)) as ArrayRef
+            })
+            .collect();
+        columns.push(self.per_level(LEVELS_COLUMN, geometry)?);
+        for (field, values) in self.attributes.iter().zip(batch.attributes) {
+            let values = values
+                .iter()
+                .zip(&draws)
+                .map(|(v, d)| arrow_select::nullif::nullif(v, &arrow_arith::boolean::not(d)?))
+                .collect::<Result<_, _>>()?;
+            columns.push(self.per_level(&attribute_column(field.name()), values)?);
+        }
+        let rows = RecordBatch::try_new(self.schema.clone(), columns)?;
+        Ok(ShapedRows {
+            weights: weights(&rows),
+            rows,
+            entries,
+            drawn,
+            span,
+        })
+    }
+
+    fn check_shape(&self, batch: &LevelsBatch) -> Result<(), WriterError> {
+        let n = batch.rows.num_rows();
+        let levels = self.levels.len();
+        let shaped = batch.rows.schema().fields() == self.source_schema.fields()
+            && batch.input_rows.len() == n
+            && batch.extents.len() == n
+            && batch.geometry.len() == levels
+            && batch.geometry.iter().all(|c| c.len() == n)
+            && batch.attributes.len() == self.attributes.len()
+            && batch
+                .attributes
+                .iter()
+                .zip(&self.attributes)
+                .all(|(levels_of, f)| {
+                    levels_of.len() == levels
+                        && levels_of
+                            .iter()
+                            .all(|a| a.len() == n && a.data_type() == f.data_type())
+                });
+        if !shaped {
+            return Err(refused(
+                "a batch does not have the file's columns and levels",
+            ));
+        }
+        if let Some(w) = batch.input_rows.windows(2).find(|w| w[0] >= w[1]) {
+            return Err(out_of_order(w[1]));
+        }
+        for (i, name) in &self.wkb_columns {
+            check_wkb_column(batch.rows.column(*i).as_ref()).map_err(|(row, e)| {
+                WriterError::GeoParquet(format!(
+                    "invalid geometry in column {name:?} (input row {}): {e}",
+                    batch.input_rows[row]
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn per_level(&self, column: &str, children: Vec<ArrayRef>) -> Result<ArrayRef, WriterError> {
+        let DataType::Struct(fields) = self.schema.field_with_name(column)?.data_type() else {
+            unreachable!("a per-level column is a struct")
+        };
+        Ok(Arc::new(StructArray::try_new(
+            fields.clone(),
+            children,
+            None,
+        )?))
+    }
+}
+
 impl From<MetaError> for WriterError {
     fn from(e: MetaError) -> Self {
         WriterError::Overview(e.to_string())
     }
+}
+
+fn out_of_order(input_row: u64) -> WriterError {
+    refused(format!("input row {input_row} came out of order"))
 }
 
 fn refused(message: impl Into<String>) -> WriterError {
@@ -288,19 +449,24 @@ impl LevelsWriter {
             factory,
             output,
             drawn: vec![0; meta.levels.len()],
+            shaper: Arc::new(RowShaper {
+                layout: options.layout,
+                levels: options.levels.clone(),
+                attributes: options.attributes.clone(),
+                source_schema: source_schema.clone(),
+                keep,
+                wkb_columns: if product {
+                    resolved.wkb_columns()
+                } else {
+                    Vec::new()
+                },
+                schema: schema.clone(),
+            }),
             meta,
-            source_schema: source_schema.clone(),
-            keep,
-            wkb_columns: if product {
-                resolved.wkb_columns()
-            } else {
-                Vec::new()
-            },
             joinable: !schema
                 .flattened_fields()
                 .iter()
                 .any(|f| matches!(f.data_type(), DataType::Dictionary(..))),
-            schema,
             file_schema,
             pending: (0..bands).map(|_| Pending::default()).collect(),
             inflight: VecDeque::new(),
@@ -313,14 +479,19 @@ impl LevelsWriter {
         })
     }
 
+    /// What makes the rows [`Self::write`] takes.
+    pub(in crate::overview) fn shaper(&self) -> Arc<RowShaper> {
+        self.shaper.clone()
+    }
+
     /// Add rows, in input order. An error leaves the writer unusable.
     ///
     /// # Errors
     ///
-    /// The batch has another shape than the options say, its input rows do
-    /// not ascend, or a row group failed to encode or to be written.
-    pub(in crate::overview) fn write(&mut self, batch: LevelsBatch) -> Result<(), WriterError> {
-        self.guarded(|w| w.write_rows(batch))
+    /// The rows do not come after those before them, or a row group failed
+    /// to encode or to be written.
+    pub(in crate::overview) fn write(&mut self, rows: ShapedRows) -> Result<(), WriterError> {
+        self.guarded(|w| w.write_rows(rows))
     }
 
     fn guarded<T>(
@@ -335,13 +506,25 @@ impl LevelsWriter {
         out
     }
 
-    fn write_rows(&mut self, batch: LevelsBatch) -> Result<(), WriterError> {
-        self.check_shape(&batch)?;
-        if batch.input_rows.is_empty() {
+    fn write_rows(&mut self, shaped: ShapedRows) -> Result<(), WriterError> {
+        let ShapedRows {
+            rows,
+            entries,
+            weights,
+            drawn,
+            span,
+        } = shaped;
+        let Some((first, last)) = span else {
             return Ok(());
+        };
+        if self.last_input_row.is_some_and(|last| last >= first) {
+            return Err(out_of_order(first));
         }
-        let (rows, entries) = self.assemble(batch)?;
-        let weights = weights(&rows);
+        self.last_input_row = Some(last);
+        for (total, n) in self.drawn.iter_mut().zip(drawn) {
+            *total += n;
+        }
+        self.rows += entries.iter().flatten().count() as u64;
         let product = self.options.layout == Layout::Product;
         let cap = self.options.row_group;
         let caps: Vec<usize> = if product {
@@ -384,129 +567,6 @@ impl LevelsWriter {
         Ok(())
     }
 
-    fn check_shape(&mut self, batch: &LevelsBatch) -> Result<(), WriterError> {
-        let n = batch.rows.num_rows();
-        let levels = self.meta.levels.len();
-        let shaped = batch.rows.schema().fields() == self.source_schema.fields()
-            && batch.input_rows.len() == n
-            && batch.extents.len() == n
-            && batch.geometry.len() == levels
-            && batch.geometry.iter().all(|c| c.len() == n)
-            && batch.attributes.len() == self.options.attributes.len()
-            && batch
-                .attributes
-                .iter()
-                .zip(&self.options.attributes)
-                .all(|(levels_of, f)| {
-                    levels_of.len() == levels
-                        && levels_of
-                            .iter()
-                            .all(|a| a.len() == n && a.data_type() == f.data_type())
-                });
-        if !shaped {
-            return Err(refused(
-                "a batch does not have the file's columns and levels",
-            ));
-        }
-        for &row in &batch.input_rows {
-            if self.last_input_row.is_some_and(|last| last >= row) {
-                return Err(refused(format!("input row {row} came out of order")));
-            }
-            self.last_input_row = Some(row);
-        }
-        for (i, name) in &self.wkb_columns {
-            check_wkb_column(batch.rows.column(*i).as_ref()).map_err(|(row, e)| {
-                WriterError::GeoParquet(format!(
-                    "invalid geometry in column {name:?} (input row {}): {e}",
-                    batch.input_rows[row]
-                ))
-            })?;
-        }
-        Ok(())
-    }
-
-    /// The batch in [`Self::schema`], and each row's entry level as an index
-    /// into the file's levels (`None`: this layout leaves the row out).
-    fn assemble(
-        &mut self,
-        batch: LevelsBatch,
-    ) -> Result<(RecordBatch, Vec<Option<usize>>), WriterError> {
-        let n = batch.input_rows.len();
-        let finest = self.meta.levels.len() - 1;
-        let draws: Vec<BooleanArray> = batch
-            .geometry
-            .iter()
-            .map(|c| {
-                (0..n)
-                    .map(|i| Some(c.is_valid(i) && c.value_length(i) > 0))
-                    .collect()
-            })
-            .collect();
-        for (total, d) in self.drawn.iter_mut().zip(&draws) {
-            *total += d.true_count() as u64;
-        }
-        let first: Vec<Option<usize>> = (0..n)
-            .map(|i| draws.iter().position(|d| d.value(i)))
-            .collect();
-        if let Some(i) = (0..n).find(|&i| first[i].is_some() != batch.extents[i].is_some()) {
-            return Err(refused(format!(
-                "input row {} must have an extent exactly when it draws",
-                batch.input_rows[i]
-            )));
-        }
-        let entries: Vec<Option<usize>> = match self.options.layout {
-            Layout::Working => first,
-            Layout::Product => first.iter().map(|e| Some(e.unwrap_or(finest))).collect(),
-        };
-        self.rows += entries.iter().flatten().count() as u64;
-
-        let mut columns: Vec<ArrayRef> = self
-            .keep
-            .iter()
-            .map(|&i| batch.rows.column(i).clone())
-            .collect();
-        columns.push(Arc::new(Int32Array::from_iter_values(
-            entries
-                .iter()
-                .map(|e| i32::from(self.meta.levels[e.unwrap_or(finest)].index)),
-        )));
-        columns.push(Arc::new(UInt64Array::from(batch.input_rows)));
-        columns.push(Arc::new(extent_column(&batch.extents)));
-        let geometry = batch
-            .geometry
-            .into_iter()
-            .enumerate()
-            .map(|(level, child)| {
-                let within: Vec<bool> = entries
-                    .iter()
-                    .map(|e| e.is_some_and(|e| e <= level))
-                    .collect();
-                Arc::new(with_validity(child, within)) as ArrayRef
-            })
-            .collect();
-        columns.push(self.per_level(LEVELS_COLUMN, geometry)?);
-        for (field, values) in self.options.attributes.iter().zip(batch.attributes) {
-            let values = values
-                .iter()
-                .zip(&draws)
-                .map(|(v, d)| arrow_select::nullif::nullif(v, &arrow_arith::boolean::not(d)?))
-                .collect::<Result<_, _>>()?;
-            columns.push(self.per_level(&attribute_column(field.name()), values)?);
-        }
-        Ok((RecordBatch::try_new(self.schema.clone(), columns)?, entries))
-    }
-
-    fn per_level(&self, column: &str, children: Vec<ArrayRef>) -> Result<ArrayRef, WriterError> {
-        let DataType::Struct(fields) = self.schema.field_with_name(column)?.data_type() else {
-            unreachable!("a per-level column is a struct")
-        };
-        Ok(Arc::new(StructArray::try_new(
-            fields.clone(),
-            children,
-            None,
-        )?))
-    }
-
     /// Move rows `taken` of `rows` to `band`'s waiting ones.
     fn take(
         &mut self,
@@ -521,7 +581,10 @@ impl LevelsWriter {
         let p = &mut self.pending[band];
         p.batches.push(rows);
         if self.joinable && p.batches.len() >= MAX_FRAGMENTS {
-            p.batches = vec![tylertoo_io::concat_delivered(&self.schema, &p.batches)?];
+            p.batches = vec![tylertoo_io::concat_delivered(
+                &self.shaper.schema,
+                &p.batches,
+            )?];
         }
         Ok(())
     }
@@ -538,7 +601,7 @@ impl LevelsWriter {
         let ordinal = self.groups_submitted;
         self.groups_submitted += 1;
         let writers = self.factory.create_column_writers(ordinal)?;
-        let (schema, file_schema) = (self.schema.clone(), self.file_schema.clone());
+        let (schema, file_schema) = (self.shaper.schema.clone(), self.file_schema.clone());
         let product = self.options.layout == Layout::Product;
         let primary = self.options.primary_column.clone();
         let (tx, rx) = bounded::<Encoded>(1);
