@@ -940,9 +940,6 @@ pub tylertoo_core::ExportError::UnknownProperty::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::UnknownStringProperty
 pub tylertoo_core::ExportError::UnknownStringProperty::available: alloc::string::String
 pub tylertoo_core::ExportError::UnknownStringProperty::name: alloc::string::String
-#[non_exhaustive] pub tylertoo_core::ExportError::UnsupportedCrs
-pub tylertoo_core::ExportError::UnsupportedCrs::crs: alloc::string::String
-pub tylertoo_core::ExportError::UnsupportedCrs::path: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::UnsupportedProperty
 pub tylertoo_core::ExportError::UnsupportedProperty::data_type: alloc::string::String
 pub tylertoo_core::ExportError::UnsupportedProperty::name: alloc::string::String
@@ -1088,8 +1085,6 @@ pub tylertoo_core::GeoParquetReadError::AtRows::error: alloc::boxed::Box<tylerto
 pub tylertoo_core::GeoParquetReadError::AtRows::start: usize
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::CoveringFieldNotFloat64
 pub tylertoo_core::GeoParquetReadError::CoveringFieldNotFloat64::field: alloc::string::String
-#[non_exhaustive] pub tylertoo_core::GeoParquetReadError::CoveringNotF64Struct
-pub tylertoo_core::GeoParquetReadError::CoveringNotF64Struct::column: alloc::string::String
 pub tylertoo_core::GeoParquetReadError::CoveringNotStruct
 #[non_exhaustive] pub tylertoo_core::GeoParquetReadError::Decode
 pub tylertoo_core::GeoParquetReadError::Decode::message: alloc::string::String

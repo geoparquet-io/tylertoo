@@ -19,7 +19,8 @@ use rayon::prelude::*;
 use super::super::config::ConfigError;
 use super::super::convert::ConvertOptions;
 use super::super::ladder::EntryZoomLadder;
-use super::super::level::{Mode, OverviewsMeta, UNRECORDED_LINE_THINNING};
+use super::super::level::UNRECORDED_LINE_THINNING;
+use super::super::levels::LevelsMeta;
 use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::writer::recv_in_pool;
 use super::{
@@ -99,15 +100,13 @@ pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(
 /// # Errors
 ///
 /// [`ConfigError::VariableDepthConflict`] naming the first conflict.
-pub(crate) fn check_file(meta: &OverviewsMeta, mode: Mode) -> Result<(), ConfigError> {
+pub(super) fn check_file(meta: &LevelsMeta) -> Result<(), ConfigError> {
     let g = meta.generalization.as_ref();
     let unlisted_rungs = g
         .and_then(|g| g.entry_zoom.as_ref())
         .filter(|e| e.rungs.is_none());
     let density = g.and_then(|g| g.density_drop.as_ref());
-    let conflict = if mode == Mode::Partitioning {
-        Some("a partitioning-mode overview".to_string())
-    } else if let Some(z) = g.and_then(|g| g.zoom_ceiling) {
+    let conflict = if let Some(z) = g.and_then(|g| g.zoom_ceiling) {
         Some(format!(
             "a partial overview (written under a zoom ceiling of {z})"
         ))
@@ -175,26 +174,6 @@ impl Kinds {
     }
 }
 
-/// The file's geometry kinds, from its `geo` metadata's primary column.
-fn file_kinds(geo_json: Option<&str>) -> Kinds {
-    let types: Vec<String> = geo_json
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|geo| {
-            let primary = geo["primary_column"].as_str()?.to_string();
-            let types = geo["columns"][primary]["geometry_types"]
-                .as_array()?
-                .clone();
-            Some(
-                types
-                    .iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
-    Kinds::of(&types)
-}
-
 /// #794's hook: a rule that releases a canonical row only from some zoom on.
 /// A tile that would carry the row before its release cannot stop, so every
 /// tile a coarser level's buffer gives the row, and its ancestors, is
@@ -202,8 +181,8 @@ fn file_kinds(geo_json: Option<&str>) -> Kinds {
 pub(crate) trait RowRelease: Sync + Send {
     /// The canonical columns the rule reads, by name.
     fn columns(&self) -> &[String];
-    /// Each row's release zoom, row-aligned with `batch`: `0` for a row
-    /// present at every zoom. `bboxes` is row-aligned too; a row without one
+    /// Each row's release zoom, row-bboxes with `batch`: `0` for a row
+    /// present at every zoom. `bboxes` is row-bboxes too; a row without one
     /// is never drawn.
     ///
     /// # Errors
@@ -264,7 +243,7 @@ struct EntryRungs {
 impl EntryRungs {
     /// The ladder a footer records, or `None` without one. Rungs that do not
     /// parse are an error: the file would otherwise stop tiles early.
-    fn from_meta(meta: &OverviewsMeta) -> Result<Option<Self>, ExportError> {
+    fn from_meta(meta: &LevelsMeta) -> Result<Option<Self>, ExportError> {
         let Some(entry) = meta
             .generalization
             .as_ref()
@@ -427,16 +406,6 @@ fn add_runs(into: &mut [HashMap<u64, usize>], runs: Vec<Vec<Vec<(u64, usize)>>>)
     });
 }
 
-/// How [`VdScan::fold`] gets a batch's rows one by one when it needs them:
-/// row-aligned bboxes (`None` for a null row), or those and which are points.
-pub(super) struct RowSource<'a> {
-    pub(super) bboxes: &'a dyn Fn() -> Result<Vec<Option<TileBounds>>, ExportError>,
-    pub(super) kinds: &'a dyn Fn() -> Result<RowKinds, ExportError>,
-}
-
-/// Each row's box, `None` for a null row, and whether it is a point.
-pub(super) type RowKinds = (Vec<Option<TileBounds>>, Vec<bool>);
-
 /// The scan's variable-depth side: everything rule A′ needs, gathered in
 /// the scan's one read of every band. The canonical band is sized at every
 /// level's zoom; the other bands' point rows and clusters are counted at
@@ -485,19 +454,14 @@ pub(super) struct VdPlan {
 
 impl VdScan {
     /// The scan state for `meta`'s levels at `zooms`.
-    pub(super) fn new(
-        meta: &OverviewsMeta,
-        geo_json: Option<&str>,
-        zooms: Vec<u8>,
-    ) -> Result<Self, ExportError> {
+    pub(super) fn new(meta: &LevelsMeta, zooms: Vec<u8>) -> Result<Self, ExportError> {
         let n = zooms.len();
-        let file = file_kinds(geo_json);
         let g = meta.generalization.as_ref();
         let kinds = (0..n)
             .map(|k| {
                 g.and_then(|g| g.levels.get(k))
                     .filter(|l| !l.geometry_types.is_empty())
-                    .map_or(file, |l| Kinds::of(&l.geometry_types))
+                    .map_or(Kinds::Mixed, |l| Kinds::of(&l.geometry_types))
             })
             .collect();
         Ok(Self {
@@ -527,23 +491,6 @@ impl VdScan {
         })
     }
 
-    /// The same state, emptied: a scan pass that is abandoned and retried
-    /// starts over.
-    pub(super) fn reset(&mut self) {
-        let n = self.zooms.len();
-        self.canonical_counts = vec![HashMap::new(); n];
-        self.canonical_points = vec![HashMap::new(); n];
-        self.canonical_rows = Vec::new();
-        self.canonical_is_point = Vec::new();
-        self.level_points = vec![HashMap::new(); n];
-        self.bad.clear();
-    }
-
-    /// Whether some band's rows need their geometry decoded for their kind.
-    pub(super) fn needs_geometry(&self) -> bool {
-        self.kinds.contains(&Kinds::Mixed)
-    }
-
     /// The columns the scan must read besides the bbox, by name.
     pub(super) fn columns(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.cluster_column.iter().map(String::as_str).collect();
@@ -553,14 +500,14 @@ impl VdScan {
         out
     }
 
-    /// Fold one batch of band `j`. `bboxes` are the scan's own for the batch:
-    /// row-aligned unless the batch has null geometries.
+    /// Fold one batch of band `j`, whose rows have `bboxes`. `is_point` says
+    /// which of them are points.
     pub(super) fn fold(
         &mut self,
         j: usize,
         batch: &RecordBatch,
         bboxes: &[Option<TileBounds>],
-        rows: &RowSource<'_>,
+        is_point: impl Fn() -> Vec<bool>,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
         if j < self.first_probed {
@@ -568,20 +515,9 @@ impl VdScan {
         }
         let canonical = j == self.canonical;
         let mixed = self.kinds[j] == Kinds::Mixed;
-        let per_row = mixed
-            || (!canonical && self.cluster_column.is_some())
-            || (canonical && self.release.is_some());
-        // Row-aligned bboxes and point flags, decoded only when needed.
-        let decoded: Option<RowKinds> = if mixed {
-            Some((rows.kinds)()?)
-        } else if per_row && bboxes.len() != batch.num_rows() {
-            Some(((rows.bboxes)()?, Vec::new()))
-        } else {
-            None
-        };
-        let aligned = decoded.as_ref().map_or(bboxes, |d| d.0.as_slice());
+        let flags = if mixed { is_point() } else { Vec::new() };
         let points = |flags: &[bool]| -> Vec<Option<TileBounds>> {
-            aligned
+            bboxes
                 .iter()
                 .zip(flags)
                 .map(|(b, &p)| if p { *b } else { None })
@@ -590,9 +526,9 @@ impl VdScan {
         if canonical {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
-            self.canonical_rows.extend(aligned.iter().flatten());
-            if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
-                let drawn = aligned.iter().zip(flags).filter(|(b, _)| b.is_some());
+            self.canonical_rows.extend(bboxes.iter().flatten());
+            if mixed {
+                let drawn = bboxes.iter().zip(&flags).filter(|(b, _)| b.is_some());
                 self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
             }
             if let Some(release) = &self.release {
@@ -601,11 +537,11 @@ impl VdScan {
                 // ancestors: a coarser buffer reaches farther. Only level
                 // zooms are sized, so a rung past the finest level releases
                 // the row there, as convert clamps it.
-                let released = release.release_zooms(batch, aligned)?;
+                let released = release.release_zooms(batch, bboxes)?;
                 for &zoom in &self.zooms[self.first_probed..self.canonical] {
                     let early: Vec<Option<TileBounds>> = released
                         .iter()
-                        .zip(aligned)
+                        .zip(bboxes)
                         .filter(|&(&r, _)| r > zoom)
                         .map(|(_, b)| *b)
                         .collect();
@@ -618,10 +554,10 @@ impl VdScan {
             return Ok(());
         }
         let zoom = self.zooms[j];
-        if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
+        if mixed {
             add_counts(
                 &mut self.level_points[j],
-                tile_keys(&points(flags), zoom, opts),
+                tile_keys(&points(&flags), zoom, opts),
             );
         }
         if let Some(column) = &self.cluster_column {
@@ -630,7 +566,7 @@ impl VdScan {
                 .as_any()
                 .downcast_ref::<arrow_array::Int64Array>()
                 .expect("cast to Int64");
-            let clustered: Vec<Option<TileBounds>> = aligned
+            let clustered: Vec<Option<TileBounds>> = bboxes
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| counts.is_valid(*i) && counts.value(*i) > 1)
@@ -1306,7 +1242,7 @@ mod tests {
 
     use super::super::super::config::ConfigError;
     use super::super::super::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
-    use super::super::super::level::{EntryZoomProvenance, Mode};
+    use super::super::super::level::EntryZoomProvenance;
     use super::super::super::testutil;
     use super::super::super::tiles::{TilesError, TilesOptions};
     use super::super::{export_pmtiles, ExportError, ExportOptions};
@@ -1485,7 +1421,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ov = overview(dir.path(), 64, ConvertOptions::default());
         let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
-        super::check_file(&meta, Mode::Duplicating).expect("a default overview is accepted");
+        super::check_file(&meta).expect("a default overview is accepted");
 
         // #964: 1 was the default, so files do not record it; any other
         // value is recorded, and only one that drops more lines is refused.
@@ -1503,15 +1439,12 @@ mod tests {
                 meta.generalization.as_ref().unwrap().line_thinning,
                 recorded
             );
-            assert_eq!(
-                super::check_file(&meta, Mode::Duplicating).is_ok(),
-                accepted
-            );
+            assert_eq!(super::check_file(&meta).is_ok(), accepted);
         }
 
         let mut thinned = meta.clone();
         thinned.generalization.as_mut().unwrap().levels[0].thinning_factor = 1.0;
-        let err = super::check_file(&thinned, Mode::Duplicating).unwrap_err();
+        let err = super::check_file(&thinned).unwrap_err();
         assert!(err.to_string().contains("--polygon-thinning"), "{err}");
 
         let mut laddered = meta;
@@ -1524,7 +1457,7 @@ mod tests {
             rung_count: 65,
             rungs: None,
         });
-        let err = super::check_file(&laddered, Mode::Duplicating).unwrap_err();
+        let err = super::check_file(&laddered).unwrap_err();
         assert!(err.to_string().contains("65 rungs"), "{err}");
     }
 
@@ -1618,13 +1551,11 @@ mod tests {
         let meta = reader.meta().clone();
         let zooms = resolve_level_zooms(&meta, reader.num_levels()).unwrap();
         let finest = *zooms.last().unwrap();
-        let mut scan = VdScan::new(&meta, reader.geo_metadata_json(), zooms).unwrap();
+        let mut scan = VdScan::new(&meta, zooms).unwrap();
         let scans = scan_all_levels(
             &reader,
             test_band(&reader),
-            reader
-                .plane(finest, &vd(), &crate::diagnostics::Diagnostics::default())
-                .unwrap(),
+            reader.plane(finest, &vd()).unwrap(),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),
@@ -1921,7 +1852,7 @@ mod tests {
     use prost::Message;
 
     use super::super::{
-        buffer_at_zoom, export_pmtiles_with_partition_target, plane::lonlat::plane, tile_box,
+        buffer_at_zoom, export_pmtiles_with_partition_target, plane::lonlat::place, tile_box,
         ExportReport, VariableDepthReport,
     };
     use super::{candidate_extent, within_clamp};
@@ -2007,7 +1938,7 @@ mod tests {
         let inside: Vec<f64> = input
             .iter()
             .filter(|&&(x, y, _)| {
-                let p = plane().place(geo::Coord { x, y });
+                let p = place(geo::Coord { x, y });
                 (tb.lng_min - buf..=tb.lng_max + buf).contains(&p.x)
                     && (tb.lat_min - buf..=tb.lat_max + buf).contains(&p.y)
             })
@@ -2198,11 +2129,6 @@ mod tests {
             dir.path(),
             vec![line, square(-70.2, -30.2, 0.1), pt(-70.05, -30.05)],
             8,
-        );
-        let reader = super::OverviewFile::open(&ov).unwrap();
-        assert_eq!(
-            super::file_kinds(reader.geo_metadata_json()),
-            super::Kinds::Mixed
         );
         let stops = assert_stops_draw_the_finest(&ov, raw_cap(20_000), 8);
         assert_eq!(stops, vec![(1, 0, 1)]);
@@ -2443,10 +2369,8 @@ mod tests {
     }
 
     /// The export's diagnostics are the same with and without variable
-    /// depth, on a mixed file (so the scan decodes its geometry for rule
-    /// A′) with a non-finite row, a self-crossing polygon in a dense block
-    /// that never stops, and a sparse branch that does. Written directly:
-    /// convert would empty the non-finite row.
+    /// depth, on a mixed file with a self-crossing polygon in a dense block
+    /// that never stops, and a sparse branch that does.
     #[test]
     fn diagnostics_match_flag_off() {
         use std::sync::Arc;
@@ -2455,8 +2379,7 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
 
         use super::super::super::level::gsd;
-        use super::super::super::writer::{LevelSpec, OverviewWriter, OverviewWriterOptions};
-        use super::super::tests::{build_geometry_array, geometry_field};
+        use super::super::tests::{build_geometry_array, geometry_field, write_levels, Levels};
         use geoarrow_array::GeoArrowArray;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2464,7 +2387,6 @@ mod tests {
             .into_iter()
             .map(|(x, y, _)| pt(x, y))
             .collect();
-        geoms.push(pt(f64::NAN, 1.0));
         geoms.push(Geometry::Polygon(geo::Polygon::new(
             geo::LineString::from(vec![
                 (10.0, 45.0),
@@ -2480,28 +2402,22 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             geometry_field(),
         ]));
-        let specs = (0..=10).map(|z| LevelSpec::new(gsd(z), Some(z))).collect();
-        let mut writer = OverviewWriter::create(
-            &ov,
-            &schema,
-            OverviewWriterOptions::new(Mode::Duplicating, specs),
-        )
-        .unwrap();
-        for k in 0..=10 {
-            let n = geoms.len();
-            let batch = RecordBatch::try_new(
+        let n = geoms.len();
+        let batches = (0..=10).map(|_| {
+            RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     Arc::new(Int64Array::from((0..n as i64).collect::<Vec<_>>())),
                     Arc::new(build_geometry_array(&geoms).to_array_ref()),
                 ],
             )
-            .unwrap();
-            let _written = writer
-                .write_level(k, Some(n), std::iter::once(batch))
-                .unwrap();
-        }
-        writer.finish().unwrap();
+            .unwrap()
+        });
+        let file = Levels {
+            levels: (0..=10).map(|z| (gsd(z), Some(z))).collect(),
+            ..Levels::every_other(0)
+        };
+        write_levels(&ov, file, batches);
 
         let off = export_pmtiles(&ov, dir.path().join("off.pmtiles"), &raw_cap(20_000)).unwrap();
         let (on, tiles) = export_vd(&ov, raw_cap(20_000));
@@ -2514,14 +2430,12 @@ mod tests {
                 .collect()
         };
         let off_events = events(&off);
-        for kind in ["NonFiniteGeometry", "PolygonRepaired"] {
-            assert!(
-                off_events
-                    .iter()
-                    .any(|d| format!("{d:?}").starts_with(kind)),
-                "{kind} in {off_events:?}"
-            );
-        }
+        assert!(
+            off_events
+                .iter()
+                .any(|d| format!("{d:?}").starts_with("PolygonRepaired")),
+            "{off_events:?}"
+        );
         assert_eq!(events(&on), off_events);
     }
 

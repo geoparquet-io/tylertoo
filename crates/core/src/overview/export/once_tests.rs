@@ -1,5 +1,5 @@
-//! An archive exported from a feature-once file (#840) is, byte for byte, the
-//! one exported from the level-banded file it replaces.
+//! An archive is the same, byte for byte, whichever layout its overview has
+//! (#840).
 
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,10 @@ use super::super::simplify::CollapseMode;
 use super::super::stream::Pass2Strategy;
 use super::*;
 
-/// The overviews of one input: level-banded, then feature-once in both
-/// layouts.
+/// The overviews of one input: one in each layout.
 struct Overviews {
     dir: tempfile::TempDir,
-    files: [Result<PathBuf, String>; 3],
+    files: [Result<PathBuf, String>; 2],
 }
 
 impl Overviews {
@@ -25,7 +24,6 @@ impl Overviews {
         let dir = tempfile::tempdir().unwrap();
         let once = |layout| Pass2Strategy::RowsOnce { layout, extent };
         let files = [
-            ("bands", Pass2Strategy::Pipelined),
             ("working", once(Layout::Working)),
             ("product", once(Layout::Product)),
         ]
@@ -38,9 +36,9 @@ impl Overviews {
         Self { dir, files }
     }
 
-    /// Export all three alike; the report, or the error, they share.
+    /// Export both alike; the report, or the error, they share.
     fn check(&self, options: &ExportOptions, target: usize) -> Result<ExportReport, String> {
-        let [bands, working, product] = self.files.each_ref().map(|file| {
+        let [working, product] = self.files.each_ref().map(|file| {
             let out = self.dir.path().join("out");
             let report = export_pmtiles_with_partition_target(
                 file.as_ref().map_err(String::clone)?,
@@ -61,17 +59,15 @@ impl Overviews {
                 (r.merged_features, r.valve_dropped_features),
             )
         };
-        for (layout, once) in [("working", working), ("product", product)] {
-            match (&bands, once) {
-                (Ok((old, was)), Ok((new, is))) => {
-                    assert_eq!(facts(was), facts(&is), "{layout}");
-                    assert!(*old == new, "{layout}: the archives differ");
-                }
-                (Err(old), Err(new)) => assert_eq!(*old, new, "{layout}"),
-                (old, new) => panic!("{layout}: {:?}, {:?}", old.as_ref().err(), new.err()),
+        match (&working, product) {
+            (Ok((want, was)), Ok((got, is))) => {
+                assert_eq!(facts(was), facts(&is));
+                assert!(*want == got, "the archives differ");
             }
+            (Err(want), Err(got)) => assert_eq!(*want, got),
+            (want, got) => panic!("{:?}, {:?}", want.as_ref().err(), got.err()),
         }
-        bands.map(|(_, report)| report)
+        working.map(|(_, report)| report)
     }
 }
 
@@ -93,7 +89,7 @@ fn crowded() -> Vec<Option<Geometry<f64>>> {
 }
 
 #[test]
-fn an_archive_does_not_depend_on_the_overviews_format() {
+fn an_archive_does_not_depend_on_the_overviews_layout() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.parquet");
     write(&input, &crowded());
@@ -171,7 +167,7 @@ fn an_archive_does_not_depend_on_the_overviews_format() {
 }
 
 proptest! {
-    // Three converts and exports a case.
+    // Two converts and exports a case.
     #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]
     fn any_input_and_options_give_one_archive(
@@ -236,8 +232,7 @@ fn an_extent_finer_than_the_files_grid_is_refused() {
             extent,
             ..Default::default()
         };
-        file.plane(4, &options, &crate::diagnostics::Diagnostics::default())
-            .map_err(|e| e.to_string())
+        file.plane(4, &options).map_err(|e| e.to_string())
     };
     assert!(plane(512).is_ok() && plane(4096).is_ok());
     let error = plane(1 << 30).unwrap_err();

@@ -7,10 +7,9 @@
 //!    gates its type, rejects the pairings that cannot work, and withholds it
 //!    from the tile properties -- the id is moved, never copied.
 //! 2. [`validate_feature_id_column`] checks **every row of the overview
-//!    file**, all levels, in one column-projected read (row groups whose
-//!    Parquet statistics already prove validity are skipped), so a bad value
-//!    fails the export in seconds, naming its true overview-file row and
-//!    level, instead of after the coarser levels have been exported.
+//!    file**, level by level, in one column-projected read, so a bad value
+//!    fails the export in seconds, naming its input row and level, instead of
+//!    after the coarser levels have been exported.
 //! 3. Pass 2 reads the already-validated column per batch through
 //!    [`feature_id_values`].
 //!
@@ -38,7 +37,6 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Schema};
-use tylertoo_io::Statistics;
 
 #[cfg(test)]
 use crate::mvt::PropertyValue;
@@ -46,8 +44,8 @@ use crate::mvt::PropertyValue;
 use super::super::level::ClusteringProvenance;
 use super::super::writer::LEVEL_COLUMN;
 use super::{
-    file::OverviewFile, input_row_column, is_supported_scalar, read_overview, BandRead,
-    ExportError, ExportOptions, PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
+    file, file::OverviewFile, is_supported_scalar, read_overview, BandRead, ExportError,
+    ExportOptions, PublishedNames, ReadFlow, ReadPass, BAND_READ_AHEAD_BATCHES,
 };
 
 /// Why a `--feature-id` column cannot be used at all (#443); carried by
@@ -190,11 +188,11 @@ pub(super) fn resolve_feature_id(
         return Ok(None);
     };
     let candidates = || {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|&(i, f)| i != geom_idx && !f.name().eq_ignore_ascii_case(LEVEL_COLUMN))
+        schema.fields().iter().enumerate().filter(|&(i, f)| {
+            i != geom_idx
+                && !f.name().eq_ignore_ascii_case(LEVEL_COLUMN)
+                && !super::super::writer::is_input_row_column(f)
+        })
     };
     let Some((idx, field)) = candidates().find(|(_, f)| published.publish(f.name()) == name) else {
         let available = candidates()
@@ -336,98 +334,6 @@ fn decimal_out_of_range(negative: bool, value: String) -> InvalidFeatureIdReason
     }
 }
 
-/// One row group the up-front check has to read, and where its rows sit.
-struct Span {
-    rg: usize,
-    /// Overview-file row index of the row group's first row.
-    first_row: u64,
-    rows: u64,
-    level: usize,
-}
-
-/// Check every row of the overview file -- every level -- holds a valid
-/// `--feature-id` value, before any tile is clipped.
-///
-/// A column-projected read of only the row groups whose Parquet statistics
-/// do not already prove validity (a zero null count, plus a non-negative
-/// minimum for a signed column). The first bad value fails with its
-/// overview-file row index (0-based, the file's own row order -- not the
-/// source file's, which the convert reordered), or in a feature-once file
-/// (#840) its input row, and the level that owns it.
-pub(super) fn validate_feature_id_column(
-    (reader, band): (&OverviewFile, BandRead<'_>),
-    fid: &ResolvedFeatureId,
-    level_zooms: &[u8],
-) -> Result<(), ExportError> {
-    let bands = match reader {
-        OverviewFile::Bands(bands) => bands,
-        OverviewFile::Once(_) => return validate_level_by_level((reader, band), fid, level_zooms),
-    };
-    let md = bands.parquet_metadata();
-    let descr = md.file_metadata().schema_descr();
-    let leaf = (0..descr.num_columns()).find(|&i| descr.get_column_root_idx(i) == fid.idx);
-    let unsigned = matches!(
-        reader.schema().field(fid.idx).data_type(),
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-    );
-    let levels = &reader.meta().levels;
-
-    let mut spans = Vec::new();
-    let mut first_row = 0u64;
-    let mut level = 0usize;
-    for rg in 0..md.num_row_groups() {
-        while level + 1 < levels.len() && rg as i64 > levels[level].row_group_end {
-            level += 1;
-        }
-        let rgm = md.row_group(rg);
-        let rows = rgm.num_rows().max(0) as u64;
-        let proven = leaf.is_some_and(|l| stats_prove_valid(rgm.column(l).statistics(), unsigned));
-        if rows > 0 && !proven {
-            spans.push(Span {
-                rg,
-                first_row,
-                rows,
-                level,
-            });
-        }
-        first_row += rows;
-    }
-    if spans.is_empty() {
-        return Ok(());
-    }
-
-    let (mut span, mut in_span) = (0usize, 0u64);
-    read_overview(
-        band,
-        0,
-        &spans.iter().map(|s| s.rg).collect::<Vec<_>>(),
-        Some(&[fid.idx]),
-        ReadPass::Scan,
-        BAND_READ_AHEAD_BATCHES,
-        |batch, _| {
-            for value in integer_ids(&batch, fid)? {
-                // Batches may straddle row groups; step to the span holding this row.
-                while in_span == spans[span].rows {
-                    span += 1;
-                    in_span = 0;
-                }
-                if let Err(reason) = value {
-                    let s = &spans[span];
-                    return Err(ExportError::InvalidFeatureId {
-                        column: fid.name.clone(),
-                        level: s.level,
-                        zoom: level_zooms[s.level],
-                        row: s.first_row + in_span,
-                        reason,
-                    });
-                }
-                in_span += 1;
-            }
-            Ok(ReadFlow::Continue)
-        },
-    )
-}
-
 /// The ids in the first column of `batch`.
 fn integer_ids(
     batch: &RecordBatch,
@@ -440,13 +346,14 @@ fn integer_ids(
     })
 }
 
-/// [`validate_feature_id_column`] of a feature-once file, whose row groups
-/// can hold rows of several levels, and rows that draw at none.
+/// Check that every feature of every level holds a valid `--feature-id`
+/// value, before any tile is clipped. The first bad value fails with its
+/// input row and the level it was found at.
 ///
 /// shortcut: reads the column of every level, about twice its rows, even
 /// where statistics prove it valid; prove the plain columns from their row
 /// groups if a profile shows this read.
-fn validate_level_by_level(
+pub(super) fn validate_feature_id_column(
     (reader, band): (&OverviewFile, BandRead<'_>),
     fid: &ResolvedFeatureId,
     level_zooms: &[u8],
@@ -455,7 +362,7 @@ fn validate_level_by_level(
         read_overview(
             band,
             level,
-            &reader.row_groups(level, None)?,
+            &reader.row_groups(level, None),
             Some(&[fid.idx]),
             ReadPass::Scan,
             BAND_READ_AHEAD_BATCHES,
@@ -468,37 +375,17 @@ fn validate_level_by_level(
                 let Some((i, reason)) = bad else {
                     return Ok(ReadFlow::Continue);
                 };
-                let rows = input_row_column(&batch.schema()).expect("always read");
                 Err(ExportError::InvalidFeatureId {
                     column: fid.name.clone(),
                     level,
                     zoom,
-                    row: batch.column(rows).as_primitive::<UInt64Type>().value(i),
+                    row: file::input_rows(&batch)[i],
                     reason,
                 })
             },
         )?;
     }
     Ok(())
-}
-
-/// Whether a row group's column statistics alone prove every value is a
-/// valid id: no nulls, and (for a signed column) a non-negative minimum.
-fn stats_prove_valid(stats: Option<&Statistics>, unsigned: bool) -> bool {
-    let Some(stats) = stats else {
-        return false;
-    };
-    if stats.null_count_opt() != Some(0) {
-        return false;
-    }
-    if unsigned {
-        return true;
-    }
-    match stats {
-        Statistics::Int32(s) => s.min_opt().is_some_and(|m| *m >= 0),
-        Statistics::Int64(s) => s.min_opt().is_some_and(|m| *m >= 0),
-        _ => false,
-    }
 }
 
 /// Test-support: the [`super::encode_level_tiles`] reference path's id, read

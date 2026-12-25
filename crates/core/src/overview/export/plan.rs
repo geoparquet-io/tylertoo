@@ -29,7 +29,7 @@ use super::*;
 /// Returns [`ExportError::LevelGsdNotFinitePositive`] for a GSD that is zero,
 /// negative, or NaN, and [`ExportError::LevelZoomAboveCeiling`] for a level
 /// whose zoom is above [`MAX_ZOOM`].
-pub fn zoom_for_level(meta: &OverviewsMeta, level_idx: usize) -> Result<u8, ExportError> {
+pub(super) fn zoom_for_level(meta: &LevelsMeta, level_idx: usize) -> Result<u8, ExportError> {
     let level = &meta.levels[level_idx];
     let implied: i64 = match level.zoom {
         Some(z) => i64::from(z),
@@ -73,7 +73,7 @@ pub fn zoom_for_level(meta: &OverviewsMeta, level_idx: usize) -> Result<u8, Expo
 /// #506 follow-up — see the call site in `export_pmtiles_impl`). Pulled out
 /// of it to keep that function under clippy's function-length ceiling.
 pub(super) fn resolve_level_zooms(
-    meta: &OverviewsMeta,
+    meta: &LevelsMeta,
     num_levels: usize,
 ) -> Result<Vec<u8>, ExportError> {
     let level_zooms: Vec<u8> = (0..num_levels)
@@ -754,7 +754,7 @@ pub(super) fn plan_level(
 /// Returns the finest zoom the export emits: the file's finest level's zoom,
 /// capped by the export's own ceiling.
 pub(super) fn emitted_max_zoom(
-    meta: &OverviewsMeta,
+    meta: &LevelsMeta,
     options: &ExportOptions,
     finest_level_zoom: u8,
 ) -> Result<u8, ExportError> {

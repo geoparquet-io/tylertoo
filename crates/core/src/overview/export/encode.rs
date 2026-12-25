@@ -917,7 +917,7 @@ impl<'a> JoinedTileFitter<'a> {
                     profile: source.options.profile,
                 };
                 let columns = resolve_export_columns((&reader, band), &source.options, &zooms)?;
-                let plane = reader.plane(zooms[zooms.len() - 1], &source.options, replay)?;
+                let plane = reader.plane(zooms[zooms.len() - 1], &source.options)?;
                 let pins = finest_level_pins(
                     (&reader, band),
                     plane,

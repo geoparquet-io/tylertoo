@@ -3,47 +3,22 @@
 //! whose `lng_*` fields are world x and `lat_*` world y, growing north.
 
 use super::*;
-use crate::{
-    tile::{max_tile_index, WEBMERC_HALF_M},
-    world,
-};
+use crate::{tile::max_tile_index, world};
 
 pub(super) use crate::world::{Grid, HALF_WORLD, WORLD};
 
-/// How a file's coordinates reach the plane: their CRS and the export's grid.
+/// The plane of a file, whose coordinates are on its grid already (#840).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FilePlane {
-    /// `None`: they are on the grid already (a feature-once file, #840).
-    pub(super) crs: Option<Crs>,
     pub(super) grid: Grid,
 }
 
 impl FilePlane {
-    /// `finest_zoom` is the file's last planned level, whatever part of the
-    /// pyramid this run writes, so a shard snaps as the whole build does.
-    pub(super) fn new(crs: Crs, finest_zoom: u8, opts: &ExportOptions) -> Self {
-        Self {
-            crs: Some(crs),
-            grid: Grid::for_tiles(finest_zoom, opts.extent),
-        }
-    }
-
-    /// A file coordinate on the plane's grid.
-    #[inline]
-    pub(super) fn place(self, c: geo::Coord<f64>) -> geo::Coord<f64> {
-        match self.crs {
-            None => c,
-            Some(Crs::Epsg4326) => self.grid.snap(world::from_lnglat(c.x, c.y)),
-            Some(Crs::Epsg3857) => self.grid.snap(world::from_metres(c.x, c.y)),
-        }
-    }
-
-    /// Place every vertex. Consecutive ones that share a cell become one: the
-    /// clip sends a ring with a repeated vertex to its slow engine. A line or
-    /// ring too short without its repeats keeps them.
-    pub(super) fn place_geometry(self, g: &mut Geometry<f64>) {
+    /// Make one of the consecutive vertices that share a cell: the clip sends
+    /// a ring with a repeated vertex to its slow engine. A line or ring too
+    /// short without its repeats keeps them.
+    pub(super) fn join_repeats(self, g: &mut Geometry<f64>) {
         let line = |l: &mut geo::LineString<f64>, min: usize| {
-            l.0.iter_mut().for_each(|c| *c = self.place(*c));
             let distinct = 1 + l.0.windows(2).filter(|w| w[0] != w[1]).count();
             if (min..l.0.len()).contains(&distinct) {
                 l.0.dedup();
@@ -59,24 +34,10 @@ impl FilePlane {
             Geometry::Polygon(p) => polygon(p),
             Geometry::MultiPolygon(m) => m.0.iter_mut().for_each(polygon),
             Geometry::GeometryCollection(c) => {
-                c.0.iter_mut().for_each(|g| self.place_geometry(g));
+                c.0.iter_mut().for_each(|g| self.join_repeats(g));
             }
-            _ => g.map_coords_in_place(|c| self.place(c)),
+            _ => {}
         }
-    }
-
-    /// A box in the file's CRS. [`Self::place`] is monotone on each axis, so
-    /// this equals the box of the placed geometry bit for bit.
-    pub(super) fn place_box(self, x0: f64, y0: f64, x1: f64, y1: f64) -> TileBounds {
-        let min = self.place(geo::Coord { x: x0, y: y0 });
-        let max = self.place(geo::Coord { x: x1, y: y1 });
-        TileBounds::new(min.x, min.y, max.x, max.y)
-    }
-
-    /// [`Self::place_box`] of a geometry's box; `None` when it is empty.
-    pub(super) fn geometry_box(self, geom: &Geometry<f64>) -> Option<TileBounds> {
-        geom.bounding_rect()
-            .map(|r| self.place_box(r.min().x, r.min().y, r.max().x, r.max().y))
     }
 
     /// A box of snapped positions in lon/lat, holding what they were before
@@ -89,22 +50,6 @@ impl FilePlane {
             (b.lng_max + half).min(HALF_WORLD),
             b.lat_max + half,
         ))
-    }
-
-    /// A box of the plane in the file's CRS, `[xmin, ymin, xmax, ymax]`, to
-    /// prune row groups by.
-    pub(super) fn file_box(self, b: &TileBounds) -> [f64; 4] {
-        let out = |x: f64, y: f64| match self.crs {
-            None => (x, y),
-            Some(Crs::Epsg4326) => world::to_lnglat(geo::Coord { x, y }),
-            Some(Crs::Epsg3857) => (
-                x / HALF_WORLD * WEBMERC_HALF_M,
-                y / HALF_WORLD * WEBMERC_HALF_M,
-            ),
-        };
-        let (x0, y0) = out(b.lng_min, b.lat_min);
-        let (x1, y1) = out(b.lng_max, b.lat_max);
-        [x0, y0, x1, y1]
     }
 
     /// The cells a box of the plane reaches, `[xmin, ymin, xmax, ymax]`
@@ -167,11 +112,17 @@ pub(super) mod lonlat {
     use super::*;
 
     pub(in super::super) fn plane() -> FilePlane {
-        FilePlane::new(Crs::Epsg4326, 14, &ExportOptions::default())
+        FilePlane {
+            grid: Grid::for_tiles(14, ExportOptions::default().extent),
+        }
+    }
+
+    pub(in super::super) fn place(c: geo::Coord<f64>) -> geo::Coord<f64> {
+        plane().grid.snap(world::from_lnglat(c.x, c.y))
     }
 
     pub(in super::super) fn placed(g: &Geometry<f64>) -> Geometry<f64> {
-        g.map_coords(|c| plane().place(c))
+        g.map_coords(place)
     }
 
     /// The tile buffer at `zoom` in degrees of longitude.
@@ -180,7 +131,11 @@ pub(super) mod lonlat {
     }
 
     pub(in super::super) fn boxed(x0: f64, y0: f64, x1: f64, y1: f64) -> TileBounds {
-        plane().place_box(x0, y0, x1, y1)
+        let (min, max) = (
+            place(geo::Coord { x: x0, y: y0 }),
+            place(geo::Coord { x: x1, y: y1 }),
+        );
+        TileBounds::new(min.x, min.y, max.x, max.y)
     }
 }
 
@@ -193,14 +148,23 @@ mod tests {
     fn vertices_the_snap_joins_become_one() {
         let ring = |c: &[(f64, f64)]| geo::Polygon::new(geo::LineString::from(c.to_vec()), vec![]);
         // A cell's centre, so a nanodegree either way stays in the cell.
-        let (x, y) = world::to_lnglat(lonlat::plane().place(geo::Coord { x: 1.0, y: 2.0 }));
+        let (x, y) = world::to_lnglat(lonlat::place(geo::Coord { x: 1.0, y: 2.0 }));
         let d = 1e-9;
-        let mut g = Geometry::Polygon(ring(&[(0.0, 0.0), (x, y), (x + d, y - d), (0.0, 3.0)]));
-        lonlat::plane().place_geometry(&mut g);
+        let mut g = lonlat::placed(&Geometry::Polygon(ring(&[
+            (0.0, 0.0),
+            (x, y),
+            (x + d, y - d),
+            (0.0, 3.0),
+        ])));
+        lonlat::plane().join_repeats(&mut g);
         assert_eq!(geo::CoordsIter::coords_count(&g), 4);
         // Without its repeats this one is no ring; it keeps them.
-        let mut g = Geometry::Polygon(ring(&[(x, y), (x + d, y), (x + d, y + d)]));
-        lonlat::plane().place_geometry(&mut g);
+        let mut g = lonlat::placed(&Geometry::Polygon(ring(&[
+            (x, y),
+            (x + d, y),
+            (x + d, y + d),
+        ])));
+        lonlat::plane().join_repeats(&mut g);
         assert_eq!(geo::CoordsIter::coords_count(&g), 4);
     }
 

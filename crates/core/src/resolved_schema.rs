@@ -364,32 +364,6 @@ impl ResolvedSchema {
         &self.schema
     }
 
-    /// A bit-exact f64 bbox covering for the geometry column at `geom_idx`
-    /// (#693; also the export scan's bbox source since #730): the root (schema)
-    /// index of the covering struct column and its four child-field names, in
-    /// `xmin, ymin, xmax, ymax` order as spelled in the file's own schema.
-    ///
-    /// `None` — and the caller then reads the geometry itself — unless ALL of:
-    ///
-    /// - the schema carries "geo" metadata whose covering belongs to the geometry
-    ///   column the conversion reads ([`parse_covering_metadata`] enforces the
-    ///   per-column ownership, #519);
-    /// - every covering path is `[struct, field]` on one shared top-level struct
-    ///   (the only shape the GeoParquet 1.1 spec describes);
-    /// - all four fields are `Float64`. The spec allows `FLOAT` too (Overture
-    ///   writes f32), but an f32 bound is rounded to the nearest float32, NOT
-    ///   bit-identical to the f64 bbox the geometry scalars yield — centers and
-    ///   diagonals would shift and could move a marginal zoom. gpio (the
-    ///   documented input contract) writes f64, so the fast path covers it; an
-    ///   f32 covering simply keeps the exact geometry path;
-    /// - all four paths select distinct leaves.
-    ///
-    /// Name matching is case-insensitive, like
-    /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
-    pub(crate) fn f64_covering(&self) -> Option<(usize, [String; 4])> {
-        self.f64_covering_shape().ok()
-    }
-
     /// Auto-zoom additionally requires finite footer extrema within the CRS's
     /// drawable range (including longitude wrap) in every nonempty row group.
     /// Eligibility is cached from the actual footer, including for persisted
@@ -419,6 +393,27 @@ impl ResolvedSchema {
         covering.filter(|_| !rejected)
     }
 
+    /// A bit-exact f64 bbox covering for the geometry column (#693): the root
+    /// (schema) index of the covering struct column and its four child-field
+    /// names, in `xmin, ymin, xmax, ymax` order as spelled in the file's own
+    /// schema. An error, and the caller then reads the geometry itself, unless
+    /// ALL of:
+    ///
+    /// - the schema carries "geo" metadata whose covering belongs to the geometry
+    ///   column the conversion reads ([`parse_covering_metadata`] enforces the
+    ///   per-column ownership, #519);
+    /// - every covering path is `[struct, field]` on one shared top-level struct
+    ///   (the only shape the GeoParquet 1.1 spec describes);
+    /// - all four fields are `Float64`. The spec allows `FLOAT` too (Overture
+    ///   writes f32), but an f32 bound is rounded to the nearest float32, NOT
+    ///   bit-identical to the f64 bbox the geometry scalars yield: centers and
+    ///   diagonals would shift and could move a marginal zoom. gpio (the
+    ///   documented input contract) writes f64, so the fast path covers it; an
+    ///   f32 covering simply keeps the exact geometry path;
+    /// - all four paths select distinct leaves.
+    ///
+    /// Name matching is case-insensitive, like
+    /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
     fn f64_covering_shape(&self) -> std::result::Result<(usize, [String; 4]), CoveringWarning> {
         if self.to_lonlat.is_some() {
             return Err(CoveringWarning::Reprojected);
@@ -565,10 +560,6 @@ impl ResolvedSchema {
         } else {
             Err(problems.join("; "))
         }
-    }
-    /// Another annotated geometry field selected by the legacy name heuristic.
-    pub(crate) fn geometry_name_disagreement(&self) -> Option<&str> {
-        geometry_name_disagreement(self.schema(), self.geometry_index()?)
     }
 
     /// Select the groups that reach any of `boxes` (Web Mercator meters),
@@ -1198,17 +1189,6 @@ pub(crate) fn publication_names(
     }
 
     restored
-}
-
-pub(crate) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Option<&str> {
-    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    let by_name = geometry_column_by_name(&names)?;
-    let annotated = schema.field_with_name(by_name).is_ok_and(|f| {
-        f.metadata()
-            .get("ARROW:extension:name")
-            .is_some_and(|n| n.starts_with("geoarrow"))
-    });
-    (Some(by_name) != names.get(geom_idx).copied() && annotated).then_some(by_name)
 }
 
 #[cfg(test)]

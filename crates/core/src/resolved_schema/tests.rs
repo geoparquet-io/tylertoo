@@ -300,7 +300,7 @@ fn multipart_auto_zoom_requires_the_same_usable_covering_in_every_part() {
 }
 
 #[test]
-fn geometry_name_disagreement_identifies_only_an_annotated_alternative() {
+fn the_primary_column_wins_over_the_name_geometry() {
     use arrow_schema::Field;
     let resolve = |annotated| {
         let mut alternative = Field::new("geometry", DataType::Binary, true);
@@ -325,10 +325,8 @@ fn geometry_name_disagreement_identifies_only_an_annotated_alternative() {
     };
     let annotated = resolve(true);
     assert_eq!(annotated.geometry_name(), Some("SHAPE"));
-    assert_eq!(annotated.geometry_name_disagreement(), Some("geometry"));
     let property = resolve(false);
     assert_eq!(property.geometry_name(), Some("SHAPE"));
-    assert_eq!(property.geometry_name_disagreement(), None);
 }
 
 #[test]

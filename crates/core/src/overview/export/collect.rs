@@ -51,13 +51,6 @@ pub(super) fn process_wave(
     Ok(tiles)
 }
 
-/// Where a wave read is.
-pub(super) struct WaveRows {
-    pub(super) read: u64,
-    /// [`OverviewFile::first_row`] of the read.
-    pub(super) first: u64,
-}
-
 /// The read half of [`process_wave`]: the wave's members, bucketed per
 /// partition.
 pub(super) struct CollectedWave {
@@ -234,8 +227,6 @@ pub(super) fn fill_coarse_levels(
                 ctx,
                 &plan.partitions,
                 group,
-                // A feature-once file's rows name themselves.
-                &mut WaveRows { read: 0, first: 0 },
                 &mut LevelStoreSink {
                     store: &mut store,
                     level: ctx.level_idx,
@@ -347,17 +338,13 @@ pub(super) fn collect_into(
     // Output is unchanged: the batches arrive in read order.
     let selected = ctx
         .reader
-        .row_groups(ctx.level_idx, Some((&boxes, ctx.plane)))?;
-    let mut rows = WaveRows {
-        read: 0,
-        first: ctx.reader.first_row(&selected),
-    };
+        .row_groups(ctx.level_idx, Some((&boxes, ctx.plane)));
+    let mut rows_read = 0u64;
     // PERF (#817): a group's ordered finish (member routing and the
     // sink appends) runs alongside the next group's decode and clip,
     // so the pool is not idle while this thread walks the rows.
     let mut group = CollectGroup::sized(ctx.band.profile, &ctx.band.budget);
     let mut clipped: Option<ClippedGroup> = None;
-    let rows = &mut rows;
     // `bounded` finishes each group before clipping the next, so it never
     // holds two groups' geometry and members ([`COLLECT_GROUPS_HELD`]).
     let overlap = !matches!(ctx.band.profile, MemoryProfile::Bounded);
@@ -372,7 +359,6 @@ pub(super) fn collect_into(
                     ctx,
                     wave,
                     c,
-                    rows,
                     sink,
                     &mut tr.finish,
                     diagnostics,
@@ -394,8 +380,7 @@ pub(super) fn collect_into(
                     || {
                         let t = crate::tile_trace::mark();
                         let r = clipped.take().map_or(Ok(None), |c| {
-                            finish_group(ctx, wave, c, rows, sink, &mut tr.finish, diagnostics)
-                                .map(Some)
+                            finish_group(ctx, wave, c, sink, &mut tr.finish, diagnostics).map(Some)
                         });
                         (t, crate::tile_trace::since(t), r)
                     },
@@ -430,6 +415,7 @@ pub(super) fn collect_into(
         ctx.work,
         |batch| {
             tr.recv_ns += crate::tile_trace::since(last);
+            rows_read += batch.num_rows() as u64;
             let bytes = batch.get_array_memory_size();
             let r = group.push(batch, bytes, &mut step);
             last = crate::tile_trace::mark();
@@ -443,7 +429,7 @@ pub(super) fn collect_into(
     if let Some(c) = clipped.take() {
         let t = crate::tile_trace::mark();
         // It resizes nothing, but counts in the peaks.
-        let m = finish_group(ctx, wave, c, rows, sink, &mut tr.finish, diagnostics)?;
+        let m = finish_group(ctx, wave, c, sink, &mut tr.finish, diagnostics)?;
         group.rescale(m);
         tr.serial_ns += crate::tile_trace::since(t);
     }
@@ -467,12 +453,12 @@ pub(super) fn collect_into(
     #[cfg(test)]
     {
         let mut work = ctx.work.lock().unwrap_or_else(PoisonError::into_inner);
-        *work.band_rows_read.entry(ctx.level_idx).or_default() += rows.read;
+        *work.band_rows_read.entry(ctx.level_idx).or_default() += rows_read;
         work.collect_peak_scale = work.collect_peak_scale.max(group.peak_scale);
         work.collect_peak_arrow = work.collect_peak_arrow.max(group.peak_arrow as u64);
         work.collect_peak_members = work.collect_peak_members.max(group.peak_members as u64);
     }
-    Ok(rows.read)
+    Ok(rows_read)
 }
 
 /// #876: where a traced [`collect_into`]'s driving thread spent its wall,
@@ -777,7 +763,7 @@ pub(super) fn read_overview(
 
 /// Read every band of the overview, in band order, through
 /// [`read_overview`] and send each batch down `tx` tagged with its band:
-/// the scan's and the single-read fill's producer. Stops cleanly when the
+/// the scan's producer. Stops cleanly when the
 /// consumer hangs up.
 pub(super) fn send_bands(
     (reader, band): (&OverviewFile, BandRead<'_>),
@@ -792,7 +778,7 @@ pub(super) fn send_bands(
         read_overview(
             band,
             j,
-            &reader.band(j)?,
+            &reader.row_groups(j, None),
             roots,
             pass,
             BAND_READ_AHEAD_BATCHES,
@@ -960,53 +946,15 @@ pub(super) fn collect_chunks(
 /// concatenated in row order, so the result is the serial one.
 pub(super) fn decode_batch_geometries(
     batch: &RecordBatch,
-    schema: &Schema,
     geom_idx: usize,
     plane: FilePlane,
     timers: &ExportTimers,
-    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Geometry<f64>>, ExportError> {
     let column = batch.column(geom_idx).as_ref();
-    let garr: Option<Arc<dyn GeoArrowArray>> = plane
-        .crs
-        .map(|_| from_arrow_array(column, schema.field(geom_idx)))
-        .transpose()
-        .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
     let chunks: Vec<Vec<Geometry<f64>>> = collect_chunks(batch.num_rows())
-        .map(|range| {
-            ExportTimers::time(&timers.decode, || match &garr {
-                Some(garr) => decode_geometry_chunk(garr.as_ref(), range, plane, diagnostics),
-                None => file::unpack(column, range, plane),
-            })
-        })
+        .map(|range| ExportTimers::time(&timers.decode, || file::unpack(column, range, plane)))
         .collect::<Result<_, _>>()?;
     Ok(chunks.into_iter().flatten().collect())
-}
-
-/// One chunk of [`decode_batch_geometries`]: rows `range` of `garr`.
-pub(super) fn decode_geometry_chunk(
-    garr: &dyn GeoArrowArray,
-    range: std::ops::Range<usize>,
-    plane: FilePlane,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Geometry<f64>>, ExportError> {
-    let slice = garr.slice(range.start, range.len());
-    let mut rows = Vec::with_capacity(range.len());
-    crate::batch_processor::extract_geometries_opt_from_array(
-        slice.as_ref(),
-        &mut rows,
-        diagnostics,
-    )?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let mut g = row.unwrap_or_else(|| {
-                Geometry::GeometryCollection(geo::GeometryCollection::default())
-            });
-            plane.place_geometry(&mut g);
-            g
-        })
-        .collect())
 }
 
 /// The finest level's zoom and junction pins (#802), at which
@@ -1029,14 +977,13 @@ pub(super) fn finest_level_pins(
     budget: &mut MemoryBudget,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<JunctionNodes>, ExportError> {
-    let (Some(geometry), true) = (
-        reader.geometry_index(),
-        opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0),
-    ) else {
+    let pinned = opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0);
+    if !pinned {
         return Ok(None);
-    };
+    }
+    let geometry = reader.geometry_index();
     let finest = reader.num_levels() - 1;
-    let selected = reader.row_groups(finest, None)?;
+    let selected = reader.row_groups(finest, None);
     let timers = ExportTimers::default();
     let (mut occ, mut fits) = (Vec::new(), true);
     read_overview(
@@ -1047,10 +994,8 @@ pub(super) fn finest_level_pins(
         ReadPass::Scan,
         BAND_READ_AHEAD_BATCHES,
         |batch, _| {
-            let schema = batch.schema();
-            let geometry = batch_geometry_index(&batch, geometry_name(reader))?;
-            let geoms =
-                decode_batch_geometries(&batch, &schema, geometry, plane, &timers, diagnostics)?;
+            let geometry = batch_geometry_index(&batch, Some(reader.geometry_name()))?;
+            let geoms = decode_batch_geometries(&batch, geometry, plane, &timers)?;
             let mut chunks = junction::occurrences_of(&geoms);
             let fit = |bytes| budget.require(MemoryPhase::ExportCollect, bytes).is_ok();
             fits = junction::absorb(&mut occ, &mut chunks, fit, diagnostics);
@@ -1171,7 +1116,6 @@ pub(super) fn clip_group(
 ) -> Result<ClippedGroup, ExportError> {
     let key_lo = wave[0].key_lo;
     let key_hi = wave[wave.len() - 1].key_hi;
-    let timers = ctx.timers;
     let geom_idxs: Vec<usize> = batches
         .iter()
         .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
@@ -1189,73 +1133,32 @@ pub(super) fn clip_group(
         }
         members
     };
-    if ctx.plane.crs.is_none() {
-        let gaps = valve_merges(ctx.opts);
-        let clipped: Vec<(Vec<GapBox>, Vec<TileMembers>)> = batches
-            .par_iter()
-            .zip(&geom_idxs)
-            .map(|(b, &gi)| {
-                let packed = b.column(gi).as_binary::<i32>();
-                let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
-                    .into_par_iter()
-                    .map(|row| {
-                        clip_row(ctx, site, || {
-                            let (gap, members) = file::packed_tile_members(
-                                packed.value(row),
-                                finest_zoom,
-                                ctx.zoom,
-                                (ctx.plane, ctx.opts),
-                                (key_lo, key_hi),
-                                diagnostics,
-                            )?;
-                            Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
-                        })
-                    })
-                    .collect::<Result<_, ExportError>>()?;
-                Ok(rows.into_iter().unzip())
-            })
-            .collect::<Result<_, ExportError>>()?;
-        let (boxes, row_members) = clipped.into_iter().unzip();
-        return Ok(ClippedGroup {
-            batches,
-            geom_idxs,
-            boxes,
-            row_members,
-        });
-    }
-    let geoms: Vec<Vec<Geometry<f64>>> = batches
+    let gaps = valve_merges(ctx.opts);
+    let clipped: Vec<(Vec<GapBox>, Vec<TileMembers>)> = batches
         .par_iter()
         .zip(&geom_idxs)
         .map(|(b, &gi)| {
-            site.body(|| {
-                decode_batch_geometries(b, &b.schema(), gi, ctx.plane, timers, diagnostics)
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let boxes = geoms
-        .par_iter()
-        .map(|geoms| site.body(|| GapBox::rows(ctx.opts, geoms)))
-        .collect();
-    let row_members = geoms
-        .into_par_iter()
-        .map(|geoms| {
-            geoms
+            let packed = b.column(gi).as_binary::<i32>();
+            let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
                 .into_par_iter()
-                .map(|g| {
+                .map(|row| {
                     clip_row(ctx, site, || {
-                        keep(shared_tile_members(
-                            (&g, &mut None),
+                        let (gap, members) = file::packed_tile_members(
+                            packed.value(row),
                             finest_zoom,
                             ctx.zoom,
-                            (ctx.plane.grid, ctx.opts),
+                            (ctx.plane, ctx.opts),
                             (key_lo, key_hi),
                             diagnostics,
-                        ))
+                        )?;
+                        Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
                     })
                 })
-                .collect()
+                .collect::<Result<_, ExportError>>()?;
+            Ok(rows.into_iter().unzip())
         })
-        .collect();
+        .collect::<Result<_, ExportError>>()?;
+    let (boxes, row_members) = clipped.into_iter().unzip();
     Ok(ClippedGroup {
         batches,
         geom_idxs,
@@ -1271,7 +1174,6 @@ pub(super) fn finish_group(
     ctx: &LevelCtx<'_>,
     wave: &[Partition],
     group: ClippedGroup,
-    rows: &mut WaveRows,
     sink: &mut dyn MemberSink,
     tr: &mut FinishTrace,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -1300,7 +1202,6 @@ pub(super) fn finish_group(
 
     // Property extraction and member routing, per chunk in the pool. #535:
     // `decode`, timed per chunk and around the merge below.
-    let mut place = rows.first + rows.read;
     let attrs: Vec<AttrColumns<'_>> = batches
         .iter()
         .zip(&geom_idxs)
@@ -1313,18 +1214,13 @@ pub(super) fn finish_group(
         .iter()
         .zip(&attrs)
         .zip(&boxes)
-        .map(|((batch, attrs), boxes)| {
-            let input = ChunkInput {
-                #[cfg(test)]
-                work: ctx.work,
-                wave,
-                batch,
-                attrs,
-                boxes,
-                place,
-            };
-            place += batch.num_rows() as u64;
-            input
+        .map(|((batch, attrs), boxes)| ChunkInput {
+            #[cfg(test)]
+            work: ctx.work,
+            wave,
+            batch,
+            attrs,
+            boxes,
         })
         .collect();
     let t = crate::tile_trace::mark();
@@ -1395,7 +1291,6 @@ pub(super) fn finish_group(
         }
     }
     tr.append_ns += crate::tile_trace::since(t);
-    rows.read = place - rows.first;
     Ok(held)
 }
 
@@ -1452,8 +1347,6 @@ pub(super) struct ChunkInput<'a> {
     pub(super) batch: &'a RecordBatch,
     pub(super) attrs: &'a AttrColumns<'a>,
     pub(super) boxes: &'a [GapBox],
-    /// The batch's first row, as [`OverviewFile::first_row`] counts.
-    pub(super) place: u64,
 }
 
 /// One chunk's members, bucketed per wave partition, and the
@@ -1489,10 +1382,9 @@ pub(super) fn collect_member_chunk(
     };
     for (i, items) in items.iter_mut().enumerate() {
         let row = first + i;
-        let source_row = input.place + row as u64;
         let id = attrs.id(i)?;
         if let Some(id) = id {
-            out.losses.push((attrs.input_row(i, source_row), id));
+            out.losses.push((attrs.input_row(i), id));
         }
         if items.is_empty() {
             continue;
@@ -1501,8 +1393,8 @@ pub(super) fn collect_member_chunk(
         for (key, geom) in std::mem::take(items) {
             out.buckets[route_partition(input.wave, key)?].push(Member {
                 key,
-                seq: attrs.input_row(i, source_row),
-                rank: attrs.rank(i, source_row),
+                seq: attrs.input_row(i),
+                rank: attrs.rank(i),
                 geom,
                 props: props.clone(),
                 id,

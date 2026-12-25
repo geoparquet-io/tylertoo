@@ -299,30 +299,9 @@ pub(super) struct LevelCtx<'a> {
     pub(super) work: &'a Mutex<ExportWorkTally>,
 }
 
-/// The per-export constants the single-read fan-out reads for every batch:
-/// the file CRS, the level plans, the caller's export options, and the MVT
-/// key mapping (#359). Grouped because they are fixed for the whole fill —
-/// only the batch, its band, and the running sequence/sink vary. Mirrors
-/// [`LevelCtx`] for the legacy per-wave path.
-#[derive(Clone, Copy)]
-pub(super) struct FanoutCtx<'a> {
-    /// How the bands are read ([`send_bands`]).
-    pub(super) band: BandRead<'a>,
-    pub(super) plane: FilePlane,
-    pub(super) plans: &'a [LevelPlan],
-    pub(super) opts: &'a ExportOptions,
-    pub(super) published: &'a PublishedNames,
-    /// The resolved `--feature-id` column (#443), if any.
-    pub(super) feature_id: Option<&'a ResolvedFeatureId>,
-    /// Profiling stage timers (#535); diagnostics only.
-    pub(super) timers: &'a ExportTimers,
-    /// #802: the finest level's junction pins ([`finest_level_pins`]).
-    pub(super) pins: Option<&'a JunctionNodes>,
-}
-
 /// One level's precomputed pass-2 plan: its Web Mercator zoom, its planned
 /// partitions, and its resolved wave width. Computed once before pass 2 so the
-/// partitioning single-read fill (#235) and the drain loop agree exactly on
+/// member-store fills (#235) and the drain loop agree exactly on
 /// partition boundaries and wave chunking.
 pub(super) struct LevelPlan {
     pub(super) zoom: u8,
@@ -428,37 +407,32 @@ pub(super) fn cut_waves(
 }
 
 // ============================================================================
-// Pass-2 single-read fan-out for partitioning mode (issue #235)
+// Pass-2 member store (issues #235, #740)
 // ============================================================================
 //
-// In partitioning mode a level's render set is the accumulating row-group
-// prefix `0..=end_k` (spec §5.1), so the legacy pass 2 — one bbox-pruned
-// prefix read per wave per level — re-reads and re-decodes a coarse row group
-// once per finer level per wave. The machinery below reads each band exactly
-// once (the pass-2 analogue of #233's scan fix), clips every feature at every
-// including level's zoom during that single pass, and buffers the clipped
-// members in a per-(level, wave) [`MemberStore`] until the drain loop encodes
-// them in the historical level/partition/tile order.
+// A level of several waves, and the coarse levels together, are read once: that
+// read clips every feature at each level's zoom and buffers the clipped members
+// in a per-(level, wave) [`MemberStore`] until the drain loop encodes them in
+// level/partition/tile order.
 //
 // **Byte identity.** A tile member's clipped geometry is key-window
 // independent (pinned by `recursive_split_is_partition_range_invariant`), so
 // clipping once over the full key range and routing by key yields the same
 // members the per-wave range-restricted clips produced. Within-tile order is
-// carried by `seq` — here the global row index in band order, which restricts
-// to exactly the relative order the legacy pruned prefix reads yielded — and
+// carried by `seq`, the input row, and
 // `encode_members` sorts by the unique `(key, seq)` before grouping, so buffer
 // and spill order are irrelevant. The drain replays the identical ascending
 // (level, partition, tile) write order.
 //
 // **Memory.** The store's RAM footprint follows the converter's pass-2 sink
-// policy for the run's profile ([`fill_backing`], #788): `speed` RAM,
+// policy for the run's profile (#788): `speed` RAM,
 // `bounded` spill, `auto` keeps small buffered sets in RAM and spills large
 // ones' member records to one temp file. Under spill backing the in-RAM buckets are
 // bounded by [`MEMBER_STORE_RAM_BUDGET`] during the fill (largest buckets are
 // flushed first, in whole segments, so spill I/O stays chunky and sequential),
 // and every bucket is flushed at fill end. The drain then holds only one
 // wave's members at a time — the same `O(one wave of partitions)` ceiling as
-// the legacy path.
+// the per-wave read.
 
 /// In-RAM ceiling (estimated bytes) for the member store's not-yet-flushed
 /// buckets under spill backing. Crossing it flushes the largest buckets down
@@ -482,8 +456,7 @@ pub(super) struct StoreBacking {
     pub(super) resident: usize,
 }
 
-/// How a level of several waves reads its band when no export-wide member
-/// store is filled (#740): once, into a one-level [`MemberStore`].
+/// How a level of several waves reads its rows (#740): once, into a one-level [`MemberStore`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LevelRead {
     /// A backing the caller forced (tests), or `None` for the budget's
@@ -578,12 +551,12 @@ pub(super) fn level_read_backing(
 }
 
 /// Bounded-channel depth between the band reader thread and the clip/route
-/// consumer of the single-read fill — the read/compute overlap and
+/// consumer of the coarse levels' shared fill — the read/compute overlap and
 /// backpressure knob, mirroring `overview/pipeline.rs`.
 pub(super) const SINGLE_READ_IN_FLIGHT: usize = 4;
 
 /// Bounded-channel depth between the reader thread and the consumer of one
-/// **duplicating**-mode wave ([`process_wave`], #535) and of the fan-out bbox
+/// wave ([`process_wave`], #535) and of the bbox
 /// scan ([`scan_all_levels`]).
 ///
 /// Deliberately shallower than [`SINGLE_READ_IN_FLIGHT`]. The wave path also
@@ -850,8 +823,7 @@ pub(super) const SPILL_SEGMENT_MEMBERS: usize = 4096;
 /// decode: a bound on the read buffer next to the wave's decoded members.
 pub(super) const SPILL_READ_GROUP_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Per-(level, wave) buffered tile members for the partitioning single-read
-/// pass 2 (#235), with RAM or spill backing. See the section comment above for
+/// Per-(level, wave) buffered tile members, with RAM or spill backing. See the section comment above for
 /// the ordering and memory arguments.
 pub(super) struct MemberStore {
     /// `[level][wave]` in-RAM member buckets.
@@ -1149,208 +1121,6 @@ impl MemberStore {
     }
 }
 
-/// The single-read fill (#235): a producer thread streams every band once,
-/// in band order, over a bounded channel (mirroring `overview/pipeline.rs`),
-/// each band through the ordered parallel reader ([`send_bands`], #833); the
-/// consumer decodes each batch once and fans its clipped members to every
-/// level whose render set includes the band — in partitioning mode, band `j`
-/// feeds levels `{j..N}`.
-pub(super) fn fill_member_store(
-    reader: &OverviewFile,
-    ctx: &FanoutCtx<'_>,
-    backing: StoreBacking,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<MemberStore, ExportError> {
-    let timers = ctx.timers;
-    let plans = ctx.plans;
-    let num_levels = plans.len();
-    let mut store = MemberStore::new(
-        plans,
-        backing.backing,
-        backing.ram_budget,
-        ctx.opts.spill_dir.as_deref(),
-    )?;
-    let t_fill = Instant::now();
-    let mut seq = 0u64;
-    let store_ref = &mut store;
-    let seq_ref = &mut seq;
-    #[cfg(test)]
-    let mut readers = 0;
-    #[cfg(test)]
-    let readers_ref = &mut readers;
-    scoped_pipe(
-        SINGLE_READ_IN_FLIGHT,
-        |tx: &Sender<(usize, RecordBatch)>| -> Result<(), ExportError> {
-            // #535: `band_read` is the readers' time, not the `tx.send`
-            // (a bounded-channel send that can block on the consumer).
-            send_bands(
-                (reader, ctx.band),
-                None,
-                ReadPass::Build,
-                |read| add_nanos(&timers.band_read, read),
-                tx,
-                #[cfg(test)]
-                readers_ref,
-            )
-        },
-        // Consumer: batches arrive in band order (bands are contiguous
-        // ascending row groups), so the running `seq` is the global file row
-        // index.
-        |rx: Receiver<(usize, RecordBatch)>| -> Result<(), ExportError> {
-            for (band, batch) in rx.iter() {
-                fanout_batch_members(&batch, band, ctx, seq_ref, store_ref, diagnostics)?;
-            }
-            Ok(())
-        },
-    )?;
-    #[cfg(test)]
-    BAND_READ_WORKERS.with(|w| w.set(readers));
-    store.finish_fill()?;
-    // Every spill flush (during routing and the final one) → `spill_write`;
-    // `fanout_batch_members` already kept its share out of `decode`.
-    add_nanos(&timers.spill_write, store.flush_time);
-    log::info!(target: LOG_TARGET,
-        "[export] pass2 fill (#235): {seq} row(s) read once and fanned across \
-         {num_levels} level(s) in {:.2}s",
-        t_fill.elapsed().as_secs_f64(),
-    );
-    Ok(store)
-}
-
-/// Decode one band batch and fan its members out: per including level, clip
-/// every feature (in parallel) at the level's zoom over the level's planned
-/// keys, then route each member to its `(level, partition wave)` bucket
-/// before the next level is clipped, so one level's clipped batch is held at
-/// a time. A member the clip left whole shares the feature's packed
-/// geometry with every other level's (#815). The legacy analogue is
-/// [`finish_group`]; see the section comment for why the results are
-/// byte-identical.
-pub(super) fn fanout_batch_members(
-    batch: &RecordBatch,
-    band: usize,
-    ctx: &FanoutCtx<'_>,
-    seq: &mut u64,
-    store: &mut MemberStore,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<(), ExportError> {
-    let FanoutCtx {
-        plane,
-        plans,
-        opts,
-        published,
-        feature_id,
-        timers,
-        ..
-    } = *ctx;
-    let schema = batch.schema();
-    let geom_idx = batch_geometry_index(batch, published.geometry.as_deref())?;
-    let geoms = decode_batch_geometries(batch, &schema, geom_idx, plane, timers, diagnostics)?;
-    let boxes = ExportTimers::time(&timers.decode, || GapBox::rows(opts, &geoms));
-    // Each feature's packed whole, shared by every level that takes it whole.
-    let mut geoms: Vec<(Geometry<f64>, Option<MemberGeom>)> =
-        geoms.into_iter().map(|g| (g, None)).collect();
-
-    // Band `j` belongs to every level `k >= j`'s render set (partitioning
-    // prefix). A level with no planned partitions sized no tiles, so no
-    // feature in its render set can emit members — skip it (routing into an
-    // empty plan would be unreachable anyway).
-    let targets: Vec<usize> = (band..plans.len())
-        .filter(|&k| !plans[k].partitions.is_empty())
-        .collect();
-
-    // #535: property extraction and routing into the store are `decode`,
-    // minus any spill flush a `store.push` triggers, which the fill charges
-    // to `spill_write` instead.
-    let t_route = Instant::now();
-    let flushed_before = store.flush_time;
-    // Each row's properties, materialized once and shared via `Arc` by its
-    // members at every level (as the legacy path does per wave).
-    let cols = AttrColumns::new(&schema, geom_idx, published, feature_id);
-    let mut attrs = cols.extract(batch)?;
-    let ids: Vec<Option<u64>> = (0..batch.num_rows())
-        .map(|row| attrs.id(row))
-        .collect::<Result<_, _>>()?;
-    // Built at a row's first member, so a memberless row allocates none.
-    let mut row_props: Vec<Option<SharedProps>> = vec![None; batch.num_rows()];
-    for (row, id) in ids.iter().enumerate() {
-        if let Some(id) = *id {
-            for &k in &targets {
-                diagnostics.source_member_loss(
-                    attrs.input_row(row, *seq + row as u64),
-                    id,
-                    plans[k].zoom,
-                    crate::diagnostics::SourceLossCause::ClipDropped,
-                )?;
-            }
-        }
-    }
-    let mut routed = t_route.elapsed();
-    for &k in &targets {
-        let plan = &plans[k];
-        // A tile range plans a slice of the level: clip into that alone.
-        let window = (
-            plan.partitions[0].key_lo,
-            plan.partitions[plan.partitions.len() - 1].key_hi,
-        );
-        let finest = (k + 1 == plans.len()).then_some((plan.zoom, ctx.pins));
-        let clipped: RowMembers = geoms
-            .par_iter_mut()
-            .map(|(g, whole)| {
-                // #876: a clip a tile's thread runs is foreign to the tile.
-                crate::tile_trace::job(
-                    || crate::tile_trace::Ctx::zoom(plan.zoom),
-                    || {
-                        ExportTimers::time(&timers.clip, || {
-                            shared_tile_members(
-                                (g, whole),
-                                finest,
-                                plan.zoom,
-                                (plane.grid, opts),
-                                window,
-                                diagnostics,
-                            )
-                        })
-                    },
-                )
-            })
-            .collect();
-        let t_level = Instant::now();
-        for (row, items) in clipped.into_iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let props = row_props[row].get_or_insert_with(|| attrs.props(row));
-            let id = ids[row];
-            for (key, geom) in items {
-                let pidx = route_partition(&plan.partitions, key)?;
-                store.push(
-                    k,
-                    plan.wave_of(pidx),
-                    Member {
-                        key,
-                        seq: attrs.input_row(row, *seq + row as u64),
-                        rank: attrs.rank(row, *seq + row as u64),
-                        geom,
-                        props: props.clone(),
-                        id,
-                        bbox: boxes[row],
-                        layer: 0,
-                    },
-                )?;
-            }
-        }
-        routed += t_level.elapsed();
-    }
-    *seq += batch.num_rows() as u64;
-    let flushed = store.flush_time.saturating_sub(flushed_before);
-    add_nanos(&timers.decode, routed.saturating_sub(flushed));
-    Ok(())
-}
-
-/// Per row of a batch, the row's `(key, clipped geometry)` members at one
-/// target level.
-pub(super) type RowMembers = Vec<TileMembers>;
-
 /// A feature's MVT properties, shared across its tile members.
 ///
 /// One byte buffer per row, with names shared through a schema table.
@@ -1358,7 +1128,7 @@ pub(super) type RowMembers = Vec<TileMembers>;
 pub(super) type PropertyNames = Arc<[Arc<str>]>;
 pub(super) type SharedProps = packed_props::PackedProps;
 
-/// Pass-2 drain for one wave under the single-read path: take the wave's
+/// Pass-2 drain for one wave from a store: take the wave's
 /// buffered members, bucket them per partition (exactly as
 /// [`finish_group`] routes), and encode each partition as
 /// [`process_wave`] would — same parallel section, same ascending output
