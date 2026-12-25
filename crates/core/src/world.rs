@@ -547,10 +547,10 @@ impl Unpacker<'_> {
             if member.is_empty() {
                 continue;
             }
-            // A vector starts at four: 224 bytes for each of the two-byte
-            // collections of one that a crafted file nests.
-            if members.is_empty() {
-                members.reserve_exact(1);
+            // Doubled from one, as a vector starts at four: 224 bytes for each
+            // of the two-byte collections of one that a crafted file nests.
+            if members.len() == members.capacity() {
+                members.reserve_exact(members.len().max(1));
             }
             members.push(member);
         }
@@ -925,6 +925,10 @@ mod tests {
             panic!("no collection");
         };
         assert_eq!(nested.0.capacity(), 1);
+        let Geometry::GeometryCollection(two) = one(vec![7, 2], &[0, 0, 0, 0, 0, 0]) else {
+            panic!("no collection");
+        };
+        assert_eq!(two.0.capacity(), 2);
         for empty in [
             &[2, 0][..],
             &[3, 2, 0, 0],
