@@ -5,22 +5,25 @@ target. Every metric is computed per **corpus dataset** (see
 `manifest.json`) and, where relevant, per **overview level**.
 
 Terminology: an overview file has ordered **levels** coarse→fine.
-Each level has a ground sample distance `gsd(z)` and (in duplicating
-mode) is a self-contained generalized copy of the surviving features.
-The "canonical" level holds the unmodified input geometry.
+Each level has a ground sample distance `gsd(z)`. The file stores each
+feature once, with its source geometry and the geometry that each level
+draws. The "canonical" level is the finest one: it draws the source geometry
+on the file's grid, without simplification.
 
 ---
 
 ## 1. Per-level structural metrics (V2)
 
-Computed by scanning the overview file's `level` column + footer.
+Read from the overview file's footer and from the report that
+`tylertoo overview --report <path>` writes. The columns of `levels` hold
+packed geometry, which DuckDB reads as blobs (`OVERVIEWS_SPEC` §4.7).
 
 | Metric | Definition | How to compute |
 |--------|------------|----------------|
-| `features_per_level[z]` | count of features present at level z | `SELECT level, count(*) GROUP BY level` (DuckDB) |
-| `vertices_per_level[z]` | total coordinate count at level z | sum of `ST_NPoints(geometry)` per level |
+| `features_per_level[z]` | count of features that draw at level z | the footer's `levels[z].features`, or `SELECT count(*) FROM f WHERE octet_length(levels.l<z>) > 0` (DuckDB). `GROUP BY level` counts the features that **enter** at a level |
+| `vertices_per_level[z]` | total coordinate count at level z | the report's `levels[].vertex_count` |
 | `mean_vertices_per_feature[z]` | vertices / features at z | derived |
-| `level_band_bytes[z]` | on-disk compressed bytes of level z's row-group band | sum of row-group `total_compressed_size` for the level's RG range (parquet footer) |
+| `level_band_bytes[z]` | compressed bytes of the columns that only level z uses | the report's `levels[].compressed_bytes`: the level's children of `levels` and of each `levels_<name>` column, over all row groups |
 | `dropped_fraction[z]` | 1 − features_per_level[z] / features_per_level[canonical] | derived |
 | `vertex_reduction[z]` | 1 − vertices_per_level[z] / vertices_per_level[canonical] | derived |
 
@@ -31,8 +34,10 @@ Density histograms (for the human render gate):
   to thin.
 
 ### Canonical-fidelity check (also a V1 correctness gate)
-- `WHERE level = <canonical>` row count **must equal** input row
-  count, and geometry/attributes must be value-equal to the input.
+- The file's row count **must equal** the input row count, less the rows with
+  a null geometry and the rows that draw at no level. The source geometry and
+  attributes of each row must be value-equal to the input row that `input_row`
+  names. `WHERE level = <canonical>` selects only the features that enter there.
   Report as a boolean per dataset plus first mismatching feature id.
 
 ---
@@ -98,8 +103,8 @@ Per dataset, compare four artifacts:
 ## 4. Access metrics — bytes-fetched-per-viewport (V3)
 
 The headline benchmark: how many **bytes** and **HTTP requests** it
-takes to render a viewport, reading only the needed level band ∩
-bbox-pruned row groups. Measure over HTTP range requests
+takes to render a viewport, reading only the needed level's columns in the
+row groups that the entry level and the bbox leave. Measure over HTTP range requests
 (localhost first, then real S3/R2), for three canonical viewports:
 
 | Viewport | Definition | Target zoom | Example bbox |
@@ -123,9 +128,10 @@ Methodology (must be identical across artifacts for fairness):
   runs are reproducible; derive them from the dataset bbox (world =
   full; regional = centered 1/8 linear extent; street = centered
   fixed 0.02° box over the densest cell from §1 histograms).
-- Overview: footer → select level band by target zoom's gsd →
-  bbox-prune row groups via covering stats → issue range requests
-  for surviving row groups only. Count exactly those bytes/requests.
+- Overview: footer → select level `k` by target zoom's gsd → keep the row
+  groups whose `level` minimum is at most `k` and whose `extent` statistics
+  meet the viewport → issue range requests for the needed columns of those
+  row groups only. Count exactly those bytes/requests.
 - PMTiles: resolve the tiles covering the viewport bbox at the
   target zoom → range-request those tile blobs. Count bytes/requests.
 - COGP: prefix-read per its level layout for the target zoom.
