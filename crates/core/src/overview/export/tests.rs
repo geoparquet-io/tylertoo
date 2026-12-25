@@ -865,6 +865,7 @@ fn a_member_cap_charges_the_encode_for_the_densest_tiles_only() {
     let member = MemberPrice {
         held: 1_000,
         encode: 3_000,
+        packed: 0,
     };
     let budget = MemoryBudget::with_available(Some(80_000_000));
     let bytes = export_collect_bytes(MemoryProfile::Auto, &budget);
@@ -1706,6 +1707,123 @@ fn in_flight_admits_a_level_only_within_the_cap() {
     });
     drop(gate.admit(9));
     assert_eq!(*gate.held.lock().unwrap(), 0);
+}
+
+/// A point member of `row` property bytes.
+fn weighing(row: usize) -> PackedMember {
+    let text = PropertyValue::String("x".repeat(row));
+    packed(Member {
+        key: 0,
+        seq: 0,
+        rank: 0,
+        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
+        props: SharedProps::pack(vec![Arc::from("p")].into(), [Some(text)]),
+        id: None,
+        bbox: GapBox::NONE,
+        layer: 0,
+    })
+}
+
+proptest::proptest! {
+    /// Whatever its members weigh against the price behind the cap, a wave is
+    /// charged at least their bytes, so only the newest wave can pass the cap.
+    #[test]
+    fn in_flight_charges_the_bytes_its_members_hold(
+        waves in proptest::collection::vec(
+            proptest::collection::vec(proptest::collection::vec(0usize..3_000, 0..8), 1..4),
+            1..8,
+        ),
+        price in 1u64..2_000,
+        cap in 1usize..64,
+    ) {
+        let gate = InFlight {
+            queue: QueueCharge::Bytes(price),
+            ..InFlight::new(cap)
+        };
+        let mut open: Vec<(Admitted<'_>, Vec<usize>, usize)> = Vec::new();
+        for wave in waves {
+            let planned: usize = wave.iter().map(Vec::len).sum();
+            while !open.is_empty() && gate.held() + gate.charge(planned, *gate.lock_mean()) > cap {
+                let (admitted, parts, _) = open.remove(0);
+                parts.into_iter().for_each(|n| admitted.encoded(n, &[]));
+                proptest::prop_assert_eq!(admitted.charged(), 0);
+            }
+            let mut admitted = gate.admit(planned);
+            let buckets: Vec<Vec<PackedMember>> = wave
+                .iter()
+                .map(|part| part.iter().map(|&row| weighing(row)).collect())
+                .collect();
+            admitted.collected(&buckets);
+            let bytes = buckets.iter().flatten().map(member_bytes_estimate).sum();
+            let parts = buckets.iter().map(Vec::len).collect();
+            open.push((admitted, parts, bytes));
+            let held: usize = open.iter().map(|w| w.2).sum();
+            proptest::prop_assert!(gate.held() as u64 * price >= held as u64);
+            proptest::prop_assert!((held - bytes) as u64 <= cap as u64 * price);
+        }
+        drop(open);
+        proptest::prop_assert_eq!(gate.held(), 0);
+    }
+}
+
+/// Points whose `name` is `text(row)`, at levels of `rows` rows each.
+fn write_named(path: &Path, rows: &[usize], text: impl Fn(usize) -> String) {
+    let schema = Arc::new(source_schema());
+    let file = Levels {
+        row_group_rows: 512,
+        ..Levels::every_other(rows.len())
+    };
+    let batches = rows.iter().map(|&n| {
+        let at = |k: usize| Point::new(-170.0 + (k % 340) as f64, -60.0 + (k / 340) as f64);
+        let points: Vec<_> = (0..n).map(|k| Geometry::Point(at(k))).collect();
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let mut columns = batch(&schema, &ids, &points).columns().to_vec();
+        columns[1] = Arc::new(StringArray::from_iter_values((0..n).map(&text)));
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    });
+    write_levels(path, file, batches);
+}
+
+/// #870: the footer counts a repeated string once, a member each time.
+#[test]
+fn a_member_of_repeated_strings_is_priced_at_its_bytes() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    write_named(input.path(), &[10, 4_000], |k| {
+        format!("{}", k % 3).repeat(4_000)
+    });
+    let reader = OverviewFile::open(input.path()).unwrap();
+    assert!(reader.finest_level_mean_row_bytes().unwrap() < 200);
+    let sampled = sampled_member_bytes(&reader, &PublishedNames::identity()).unwrap();
+    assert!(sampled.unwrap() > 4_000);
+}
+
+/// #870: no wave is charged less than its members hold, also where they
+/// weigh more than the sampled ones.
+#[test]
+fn a_level_group_charges_every_wave_its_bytes() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    // Light where a price is measured: the coarse levels and the middle row group.
+    write_named(input.path(), &[40, 400, 6_000], |k| {
+        let heavy = k >= 400 && !(2_000..4_000).contains(&k);
+        "x".repeat(if heavy { 4_000 } else { 1 })
+    });
+    let opts = ExportOptions {
+        layer_name: "names".to_string(),
+        ..Default::default()
+    };
+    let run = |concurrent_levels: bool| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let knobs = Pass2Knobs {
+            budget_available: Some(64 << 30),
+            ..knobs(false, None, concurrent_levels)
+        };
+        let run = export_pmtiles_run(input.path(), out.path(), &opts, 500, &knobs).unwrap();
+        (std::fs::read(out.path()).unwrap(), run.work.wave_charges)
+    };
+    let (bytes, charges) = run(true);
+    assert!(charges.len() > 2, "{charges:?}");
+    assert!(charges.iter().all(|&(c, held)| c >= held), "{charges:?}");
+    assert_eq!(bytes, run(false).0);
 }
 
 /// #817: small single-wave levels whose summed members exceed the
@@ -9711,21 +9829,6 @@ fn missing_spill_dir_is_rejected_up_front() {
     assert!(!out.exists(), "nothing written");
 }
 
-/// A point member of `row` property bytes.
-fn weighing(row: usize) -> PackedMember {
-    let text = PropertyValue::String("x".repeat(row));
-    packed(Member {
-        key: 0,
-        seq: 0,
-        rank: 0,
-        geom: placed(&Geometry::Point(Point::new(0.0, 0.0))),
-        props: SharedProps::pack(vec![Arc::from("p")].into(), [Some(text)]),
-        id: None,
-        bbox: GapBox::NONE,
-        layer: 0,
-    })
-}
-
 /// #427: the member spill file lives under `ExportOptions::spill_dir`
 /// when one is given, and is removed with the store.
 #[test]
@@ -11879,10 +11982,12 @@ fn a_measured_member_raises_its_price_and_never_lowers_it() {
     let price = MemberPrice {
         held: 615,
         encode: 1_295,
+        packed: 300,
     };
     let dearer = MemberPrice {
         held: 800,
         encode: 1_480,
+        packed: 800,
     };
     assert_eq!(price.at_least(Some(800)), dearer);
     assert_eq!(price.at_least(Some(255)), price);
@@ -11955,6 +12060,7 @@ fn a_level_store_grant_covers_the_tiles_that_encode_while_it_fills() {
         member: Some(MemberPrice {
             held: 100,
             encode: 900,
+            packed: 0,
         }),
         encoding: 5_000,
         profile: MemoryProfile::Auto,

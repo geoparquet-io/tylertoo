@@ -2184,6 +2184,8 @@ fn export_pmtiles_validated(
     )?;
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
     let member = export_member_price(&reader, &published, mean_member_bytes, options);
+    let sampled = sampled_member_bytes(&reader, &published)?;
+    let member = member.map(|m| m.at_least(sampled));
 
     // Writer: field metadata + layer name are derived from the first level's
     // schema (property columns, level/covering excluded).
@@ -2772,6 +2774,30 @@ fn export_member_price(
 ) -> Option<MemberPrice> {
     let properties = published_properties(reader, published);
     mean_stored_bytes.map(|mean| MemberPrice::new(mean, properties, options))
+}
+
+/// The mean bytes of the finest level's members without their geometry, over
+/// one batch: the footer counts a repeated string once, every member holds it.
+fn sampled_member_bytes(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+) -> Result<Option<u64>, ExportError> {
+    let level = reader.num_levels() - 1;
+    let groups = reader.rows_of_groups(level);
+    let Some(group) = groups.get(groups.len() / 2) else {
+        return Ok(None);
+    };
+    let mut mean = None;
+    reader.read_rows(level, std::slice::from_ref(group), None, |batch, _| {
+        let geometry = reader.geometry_index();
+        let rows = AttrColumns::new(&batch.schema(), geometry, published, None).extract(batch)?;
+        let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
+        mean = bytes
+            .checked_div(batch.num_rows())
+            .map(|b| (b + std::mem::size_of::<PackedMember>()) as u64);
+        Ok(ReadFlow::Stop)
+    })?;
+    Ok(mean)
 }
 
 /// How many properties every member carries.

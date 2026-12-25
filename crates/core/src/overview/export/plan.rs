@@ -268,6 +268,8 @@ pub(super) const VALVE_TRANSIENT_BYTES_PER_MEMBER: u64 = 400;
 pub(super) struct MemberPrice {
     pub(super) held: u64,
     pub(super) encode: u64,
+    /// What the packed member likely weighs, `held` being the safe side.
+    pub(super) packed: u64,
 }
 
 impl MemberPrice {
@@ -298,6 +300,8 @@ impl MemberPrice {
         Self {
             held,
             encode: encoding.saturating_sub(held),
+            // The footers' estimate was 2 to 2.4 times a parcel member.
+            packed: held / 2,
         }
     }
 
@@ -312,13 +316,18 @@ impl MemberPrice {
             encode: self
                 .encode
                 .saturating_add(extra * (MEMBER_MEMORY_INFLATION - 1)),
+            packed: self.packed.max(measured.unwrap_or(0)),
         }
     }
 
     /// Test-support: a member that costs the same whether or not it encodes.
     #[cfg(test)]
     pub(super) fn flat(held: u64) -> Self {
-        Self { held, encode: 0 }
+        Self {
+            held,
+            encode: 0,
+            packed: held / 2,
+        }
     }
 
     /// The mean bytes of `members`, `encoding` of them in tiles that encode
@@ -465,17 +474,14 @@ pub(super) fn memory_safe_wave_members(
 pub(super) const GROUP_SLOT_BYTES: u64 = 40 << 20;
 
 /// The packed bytes a member of the level groups holds: what the coarse
-/// levels' shared read measured, or else half the footers' estimate, which
-/// was 2 to 2.4 times what that read measured on parcels. On Overture
-/// segments, with 20 properties, it is 1.3 times a member, so half of it lets
-/// in half as much again as a slot is priced at.
+/// levels' shared read measured, or else the price's.
 pub(super) fn held_member_bytes(
     store: Option<&MemberStore>,
     member: Option<MemberPrice>,
 ) -> Option<u64> {
     store
         .and_then(MemberStore::mean_member_bytes)
-        .or(member.map(|m| m.held / 2))
+        .or(member.map(|m| m.packed))
 }
 
 /// The most members one concurrent level group (#647) may hold at once.

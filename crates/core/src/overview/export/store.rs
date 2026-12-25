@@ -262,6 +262,9 @@ pub(super) struct ExportWorkTally {
     /// Per one-level store fill: the members in flight and the units of the
     /// wave grant sized for them.
     pub(super) fill_grants: Vec<(usize, usize)>,
+    /// Per wave a level group collected: the bytes the gate charged it and
+    /// the bytes its members hold.
+    pub(super) wave_charges: Vec<(u64, u64)>,
     /// [`Pass2Knobs::stall_first_wave`].
     pub(super) stall_first_wave: bool,
     /// The most encoded waves a level group held unwritten at once.
@@ -475,13 +478,9 @@ pub(super) struct LevelRead {
     pub(super) profile: MemoryProfile,
 }
 
-/// Choose a multi-wave level's store backing under `budget` (#740): RAM
-/// when the level's planned members fit [`MemoryPhase::ExportCollect`]
-/// after the drain's widest wave, otherwise spill, keeping as many bytes
-/// resident as the grant covers and spilling only the remainder. Members
-/// are priced packed, and the wave's encoding tiles at what that adds. Spills whole when RAM or
-/// the member size is unknown. Returns the grants the level holds until
-/// its last wave is written.
+/// A multi-wave level's store backing (#740): what `budget` affords beside the
+/// drain's widest wave stays in RAM, nothing under `bounded`, and the rest
+/// spills. Returns the grants the level holds until its last wave is written.
 pub(super) fn level_read_backing(
     read: LevelRead,
     plan: &LevelPlan,
@@ -521,13 +520,11 @@ pub(super) fn level_read_backing(
         level_members,
         0,
     );
+    let room = (affordable as u64).saturating_mul(per_member);
     let affordable = if affordable == usize::MAX {
         "unlimited".to_string()
     } else {
-        format!(
-            "{} MiB",
-            (affordable as u64).saturating_mul(per_member) >> 20
-        )
+        format!("{} MiB", room >> 20)
     };
     log::debug!(target: LOG_TARGET,
         "[profile]     z{} level store grants: wave {} MiB ({wave_members} members), \
@@ -538,14 +535,20 @@ pub(super) fn level_read_backing(
         level.bytes() >> 20,
         (level_members as u64).saturating_mul(per_member) >> 20,
     );
-    let backing = if level.units >= level_members {
-        StoreBacking {
-            backing: SinkBacking::Ram,
-            ..spill
-        }
+    // Members can weigh more than their price, so a level that fits is still held to `room`.
+    let resident = if level.units >= level_members {
+        room
     } else {
-        let resident = usize::try_from(level.bytes()).unwrap_or(usize::MAX);
-        StoreBacking { resident, ..spill }
+        level.bytes()
+    };
+    let backing = StoreBacking {
+        backing: if read.profile == MemoryProfile::Speed {
+            SinkBacking::Ram
+        } else {
+            SinkBacking::Spill
+        },
+        resident: usize::try_from(resident).unwrap_or(usize::MAX),
+        ..spill
     };
     (backing, vec![wave, level])
 }
