@@ -12,7 +12,7 @@ use arrow_array::{
     UInt32Array, UInt64Array,
 };
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use crossbeam_channel::{bounded, Receiver};
 use geoparquet::metadata::GeoParquetMetadata;
 use geoparquet::writer::GeoParquetRecordBatchEncoder;
@@ -517,13 +517,7 @@ impl LevelsWriter {
         if taken.is_empty() {
             return Ok(());
         }
-        let whole = taken.len() == rows.num_rows();
-        let taken = UInt32Array::from(std::mem::take(taken));
-        let rows = if whole {
-            rows.clone()
-        } else {
-            arrow_select::take::take_record_batch(rows, &taken)?
-        };
+        let rows = rows_at(rows, std::mem::take(taken))?;
         let p = &mut self.pending[band];
         p.batches.push(rows);
         if self.joinable && p.batches.len() >= MAX_FRAGMENTS {
@@ -680,6 +674,17 @@ fn extent_column(extents: &[Option<[i64; 4]>]) -> StructArray {
         (0..4).map(side).collect(),
         Some(extents.iter().map(Option::is_some).collect()),
     )
+}
+
+/// The rows of `rows` at `taken`, which ascends and is not empty. A run of
+/// rows shares the batch's buffers: nearly every batch of a working file is
+/// cut in two by the end of a row group.
+pub(super) fn rows_at(rows: &RecordBatch, taken: Vec<u32>) -> Result<RecordBatch, ArrowError> {
+    let (first, last) = (taken[0] as usize, taken[taken.len() - 1] as usize);
+    if last - first + 1 == taken.len() {
+        return Ok(rows.slice(first, taken.len()));
+    }
+    arrow_select::take::take_record_batch(rows, &UInt32Array::from(taken))
 }
 
 /// Bytes each row counts for against [`GroupCap::bytes`].

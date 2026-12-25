@@ -15,7 +15,7 @@ use super::super::read::{read_in_order, ReadFlow, ReadTuning};
 use super::super::writer::RowGroupSizePolicy;
 use super::super::writer::{OverviewCodec, WriterError};
 use super::reader::LevelsReader;
-use super::writer::{GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
+use super::writer::{rows_at, GroupCap, Layout, LevelsBatch, LevelsWriter, LevelsWriterOptions};
 use super::*;
 use crate::input_set::{ConvertSource, RowGroupSelection};
 use crate::MemoryProfile;
@@ -1329,4 +1329,33 @@ fn a_merge_builds_ahead_only_as_wide_as_its_read() {
     assert_eq!(ahead(1, MemoryProfile::Auto), 1);
     assert_eq!(ahead(3, MemoryProfile::Speed), 3);
     assert_eq!(ahead(16, MemoryProfile::Speed), 8);
+}
+
+/// A row group mostly ends inside a batch. The run of rows on either side
+/// keeps the batch's buffers; only scattered rows are copied.
+#[test]
+fn a_run_of_rows_is_not_copied() {
+    let rows = batch(0..100).rows;
+    let shares = |taken: Vec<u32>| {
+        let out = rows_at(&rows, taken).unwrap();
+        let ids = |b: &RecordBatch| {
+            b.column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+                .as_ptr_range()
+        };
+        (ids(&rows).contains(&ids(&out).start), out)
+    };
+    for (from, to) in [(0, 100), (0, 40), (40, 100), (99, 100)] {
+        let (shared, out) = shares((from..to).collect());
+        assert!(shared, "{from}..{to} was copied");
+        assert_eq!(out, rows.slice(from as usize, (to - from) as usize));
+    }
+    let taken = vec![1, 2, 4];
+    let (shared, out) = shares(taken.clone());
+    assert!(!shared);
+    let want = arrow_select::take::take_record_batch(&rows, &arrow_array::UInt32Array::from(taken))
+        .unwrap();
+    assert_eq!(out, want);
 }
