@@ -1467,13 +1467,123 @@ pub fn polygon_is_valid(p: &Polygon<f64>) -> bool {
     holes_valid(p)
 }
 
-/// How the edges of two rings with area meet, for [`holes_valid`].
+/// How two rings with area that passed the ring checks lie, for
+/// [`holes_valid`].
 #[derive(Clone, Copy, PartialEq)]
 enum Meet {
+    /// No edge meets one of the other ring.
     Apart,
+    /// They touch at points, each as a hole may.
     Touch,
-    /// Two edges cross inside both.
-    Cross,
+    /// They cross, share a length, or touch from the wrong side.
+    Invalid,
+    /// They touch where a ring repeats a vertex.
+    Unknown,
+}
+
+/// A ring's neighbours of `p`, a point on its edge `k`: the edge's own ends
+/// when `p` is inside it. `None` where a vertex repeats.
+fn around(ring: &[geo::Coord<f64>], k: usize, p: geo::Coord<f64>) -> Option<[geo::Coord<f64>; 2]> {
+    let n = ring.len() - 1;
+    let [prev, next] = if p == ring[k] {
+        [ring[(k + n - 1) % n], ring[k + 1]]
+    } else if p == ring[k + 1] {
+        [ring[k], ring[(k + 2) % n]]
+    } else {
+        [ring[k], ring[k + 1]]
+    };
+    (prev != p && next != p).then_some([prev, next])
+}
+
+/// Whether a ring's inside at `p`, between its neighbours `prev` and `next`
+/// there, holds the direction to `d`, which is along neither. Exact.
+fn inside_at(
+    ccw: bool,
+    [prev, next]: [geo::Coord<f64>; 2],
+    p: geo::Coord<f64>,
+    d: geo::Coord<f64>,
+) -> bool {
+    use geo::kernels::{Kernel, Orientation, RobustKernel};
+    let (prev, next) = if ccw { (prev, next) } else { (next, prev) };
+    let left = |a, b, c| RobustKernel::orient2d(a, b, c) == Orientation::CounterClockwise;
+    let (first, second) = (left(prev, p, d), left(p, next, d));
+    if left(prev, p, next) {
+        first && second
+    } else {
+        first || second
+    }
+}
+
+/// How the hole `b`, whose box is `b_box`, lies to `a`: the exterior if
+/// `within`, else another hole. `b_box` limits the edges of `a` paired.
+///
+/// Two simple rings that share no length and cross at no point, neither
+/// between vertices nor at one, lie on one side of each other. Where they
+/// touch, the neighbours of the touching point say which.
+fn meet(a: &LineString<f64>, b: &LineString<f64>, b_box: geo::Rect<f64>, within: bool) -> Meet {
+    use geo::Intersects;
+    let mut lines: Vec<(usize, geo::Line<f64>)> = a
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.bounding_rect().intersects(&b_box))
+        .collect();
+    let from_a = lines.len();
+    if from_a == 0 {
+        return Meet::Apart;
+    }
+    lines.extend(b.lines().enumerate());
+    let boxes: Vec<_> = lines
+        .iter()
+        .map(|(_, l)| {
+            let r = l.bounding_rect();
+            (r.min().x, r.min().y, r.max().x, r.max().y)
+        })
+        .collect();
+    let mut found = Meet::Apart;
+    let mut ccw: Option<[bool; 2]> = None;
+    let invalid = crate::box_pairs::any_box_pair(&boxes, |i, j| {
+        if (i < from_a) == (j < from_a) {
+            return false;
+        }
+        let ((ka, l), (kb, m)) = (lines[i.min(j)], lines[i.max(j)]);
+        count_validity_work(false);
+        if !l.intersects(&m) {
+            return false;
+        }
+        let ends = [(l.start, &m), (l.end, &m), (m.start, &l), (m.end, &l)];
+        let mut at = ends
+            .into_iter()
+            .filter_map(|(p, other)| other.intersects(&p).then_some(p));
+        // No end on the other edge: they cross.
+        let Some(p) = at.next() else {
+            return true;
+        };
+        if at.any(|q| q != p) {
+            return true;
+        }
+        let (Some(near_a), Some(near_b)) = (around(&a.0, ka, p), around(&b.0, kb, p)) else {
+            found = Meet::Unknown;
+            return false;
+        };
+        if found == Meet::Apart {
+            found = Meet::Touch;
+        }
+        let [a_ccw, b_ccw] = *ccw.get_or_insert_with(|| {
+            use geo::winding_order::{Winding, WindingOrder};
+            [a, b].map(|r| r.winding_order() == Some(WindingOrder::CounterClockwise))
+        });
+        let in_a = near_b.map(|d| inside_at(a_ccw, near_a, p, d));
+        if within {
+            in_a != [true, true]
+        } else {
+            in_a != [false, false] || near_a.iter().any(|&d| inside_at(b_ccw, near_b, p, d))
+        }
+    });
+    if invalid {
+        Meet::Invalid
+    } else {
+        found
+    }
 }
 
 /// geo 0.33's hole checks for a polygon whose rings passed: each hole lies
@@ -1484,10 +1594,9 @@ enum Meet {
 /// edges meets, by the exact predicate), the `relate` matrix is decided by
 /// whether one ring's vertex lies inside the other: a hole inside the
 /// exterior is contained with no shared boundary, and two holes neither of
-/// which holds the other's vertex are disjoint. When two edges cross inside
-/// both, each ring has area on both sides of the other, since rings that
-/// passed the ring checks are simple: the polygon is invalid. Every other case
-/// runs geo's `relate` exactly as geo does.
+/// which holds the other's vertex are disjoint. Rings that cross, share a
+/// length or touch at points are decided by [`meet`]. Every other case runs
+/// geo's `relate` exactly as geo does.
 fn holes_valid(p: &Polygon<f64>) -> bool {
     use geo::coordinate_position::{coord_pos_relative_to_ring, CoordPos};
     use geo::dimensions::Dimensions;
@@ -1496,55 +1605,6 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
     if p.interiors().iter().all(|r| r.0.is_empty()) {
         return true;
     }
-    let crosses = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
-        let sides = |l: &geo::Line<f64>, m: &geo::Line<f64>| {
-            let side = |q| RobustKernel::orient2d(l.start, l.end, q);
-            matches!(
-                (side(m.start), side(m.end)),
-                (Orientation::Clockwise, Orientation::CounterClockwise)
-                    | (Orientation::CounterClockwise, Orientation::Clockwise)
-            )
-        };
-        sides(l, m) && sides(m, l)
-    };
-    // How the edges of `a` and `b` (whose box is `b_box`) meet: the edges of
-    // `a` that reach `b_box`, then all of `b`'s, paired across the two rings
-    // by the crate's one box-pair sweep.
-    let meet = |a: &LineString<f64>, b: &LineString<f64>, b_box: Rect<f64>| {
-        let mut lines: Vec<geo::Line<f64>> = a
-            .lines()
-            .filter(|l| l.bounding_rect().intersects(&b_box))
-            .collect();
-        let from_a = lines.len();
-        if from_a == 0 {
-            return Meet::Apart;
-        }
-        lines.extend(b.lines());
-        let boxes: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                let r = l.bounding_rect();
-                (r.min().x, r.min().y, r.max().x, r.max().y)
-            })
-            .collect();
-        let mut touch = false;
-        let cross = crate::box_pairs::any_box_pair(&boxes, |i, j| {
-            (i < from_a) != (j < from_a) && {
-                let (l, m) = if i < from_a { (i, j) } else { (j, i) };
-                count_validity_work(false);
-                let met = lines[l].intersects(&lines[m]);
-                touch |= met;
-                met && crosses(&lines[l], &lines[m])
-            }
-        });
-        if cross {
-            Meet::Cross
-        } else if touch {
-            Meet::Touch
-        } else {
-            Meet::Apart
-        }
-    };
     // Some vertex off the line through the first two: the ring has area.
     let has_area = |r: &LineString<f64>| {
         let c = &r.0;
@@ -1565,18 +1625,18 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
         };
         let hole_area = has_area(hole);
         let met = if exterior_area && hole_area {
-            meet(p.exterior(), hole, hole_box)
+            meet(p.exterior(), hole, hole_box, true)
         } else {
-            Meet::Touch
+            Meet::Unknown
         };
-        if met == Meet::Cross {
+        if met == Meet::Invalid {
             return false;
         }
         if met == Meet::Apart {
             if coord_pos_relative_to_ring(hole.0[0], p.exterior()) != CoordPos::Inside {
                 return false;
             }
-        } else {
+        } else if met == Meet::Unknown {
             count_validity_work(true);
             let prepared =
                 prepared_exterior.get_or_insert_with(|| PreparedGeometry::from(&exterior));
@@ -1598,18 +1658,24 @@ fn holes_valid(p: &Polygon<f64>) -> bool {
                 continue;
             }
             let met = if hole_area && has_area(other) {
-                meet(hole, other, other_box)
+                meet(hole, other, other_box, false)
             } else {
-                Meet::Touch
+                Meet::Unknown
             };
-            if met == Meet::Cross {
+            if met == Meet::Invalid {
                 return false;
             }
-            if met == Meet::Apart
-                && coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
-                && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside
-            {
+            if met == Meet::Touch {
                 continue;
+            }
+            if met == Meet::Apart {
+                // Apart, or one inside the other.
+                if coord_pos_relative_to_ring(hole.0[0], other) == CoordPos::Outside
+                    && coord_pos_relative_to_ring(other.0[0], hole) == CoordPos::Outside
+                {
+                    continue;
+                }
+                return false;
             }
             count_validity_work(true);
             let other = Polygon::new(other.clone(), vec![]);
@@ -4433,8 +4499,7 @@ mod phase1_cost_tests {
 #[cfg(test)]
 mod validity_tests {
     use super::*;
-    use geo::Coord;
-    use geo::Validation;
+    use geo::{Coord, Intersects, Validation};
 
     struct Lcg(u64);
     impl Lcg {
@@ -4550,13 +4615,12 @@ mod validity_tests {
         assert!(valid && p.is_valid());
         assert_eq!(relates, 0);
 
-        // A hole touching the exterior along an edge still goes to `relate`,
-        // and is invalid as in geo.
+        // A hole touching the exterior along an edge is invalid as in geo.
         let touching = Polygon::new(square(0.0, 0.0, 100.0), vec![square(0.0, 10.0, 5.0)]);
         let (valid, (_, relates)) = validate_counted(&touching);
         assert_eq!(valid, touching.is_valid());
         assert!(!valid);
-        assert_eq!(relates, 1);
+        assert_eq!(relates, 0);
     }
 
     #[test]
@@ -4581,6 +4645,23 @@ mod validity_tests {
     /// vertex, are invalid without a `relate`.
     #[test]
     fn crossing_holes_need_no_relate() {
+        // Holes that touch the exterior and each other at a vertex, or at a
+        // point inside an edge, are valid without one.
+        let diamond = |x: f64, y: f64| {
+            LineString::from(vec![(x - 5.0, y), (x, y - 5.0), (x + 5.0, y), (x, y + 5.0)])
+        };
+        let holes = vec![diamond(5.0, 50.0), diamond(15.0, 50.0), diamond(12.5, 57.5)];
+        let mut p = Polygon::new(square(0.0, 0.0, 100.0), holes);
+        // The last shares half an edge with the second.
+        assert_eq!(
+            validate_counted(&p),
+            (p.is_valid(), (validate_counted(&p).1 .0, 0))
+        );
+        assert!(!p.is_valid());
+        p.interiors_mut(|holes| holes[2] = square(5.0, 55.0, 5.0));
+        assert_eq!(validate_counted(&p).1 .1, 0);
+        assert!(polygon_is_valid(&p) && p.is_valid());
+
         let mut repeated = square(25.0, 25.0, 10.0);
         repeated.0.insert(1, repeated.0[0]);
         for holes in [
@@ -4592,28 +4673,61 @@ mod validity_tests {
             assert_eq!((valid, relates), (false, 0));
             assert!(!p.is_valid());
         }
+    }
 
-        // Triangles, half of them with a spike at `tip`.
-        let mut r = Lcg(977);
-        let mut valid = 0;
-        for _ in 0..30_000 {
-            let mut corner = || (r.next(24) - 1.0, r.next(24) - 1.0);
-            let holes = (0..2)
-                .map(|_| {
-                    let (a, b, c, tip) = (corner(), corner(), corner(), corner());
-                    LineString::from(if (tip.0 + tip.1) % 2.0 == 0.0 {
-                        vec![a, b, c, a]
+    /// Concave and convex rings of either winding on a grid so small that
+    /// they touch at corners of every kind, in edges and along them.
+    #[test]
+    fn touching_rings_are_decided_as_geo_does() {
+        const SHAPES: [&[(f64, f64)]; 6] = [
+            &[(0., 0.), (2., 0.), (2., 2.), (0., 2.)],
+            &[(0., 0.), (4., 0.), (4., 2.), (2., 2.), (2., 4.), (0., 4.)],
+            &[(0., 0.), (4., 2.), (0., 4.), (1., 2.)],
+            &[(1., 0.), (2., 1.), (1., 2.), (0., 1.)],
+            &[(0., 0.), (3., 0.), (0., 3.)],
+            &[(0., 0.), (4., 0.), (4., 4.), (2., 1.), (0., 4.)],
+        ];
+        let mut r = Lcg(802);
+        let mut ring = |k: f64, room: u64| {
+            let shape = SHAPES[r.next(6) as usize];
+            let (dx, dy, turn) = (r.next(room), r.next(room), r.next(4));
+            let mut c: Vec<(f64, f64)> = shape
+                .iter()
+                .map(|&(x, y)| {
+                    let (x, y) = (x * k, y * k);
+                    let (x, y) = if turn >= 2.0 {
+                        (4.0 * k - x, y)
                     } else {
-                        vec![a, b, tip, b, c, a]
-                    })
+                        (x, y)
+                    };
+                    (x + dx, y + dy)
                 })
                 .collect();
-            let p = Polygon::new(square(0.0, 0.0, 20.0), holes);
+            if turn % 2.0 == 1.0 {
+                c.reverse();
+            }
+            let start = r.next(c.len() as u64) as usize;
+            c.rotate_left(start);
+            c.push(c[0]);
+            LineString::from(c)
+        };
+        let mut touching = [0; 2];
+        for i in 0..30_000 {
+            let mut holes = vec![ring(1.0, 11), ring(0.5, 13)];
+            // Either may hold the other.
+            holes.rotate_left(i % 2);
+            let p = Polygon::new(ring(3.0, 1), holes);
             let want = p.is_valid();
-            valid += usize::from(want);
-            assert_eq!(polygon_is_valid(&p), want, "{p:?}");
+            let (valid, (_, relates)) = validate_counted(&p);
+            assert_eq!(valid, want, "{p:?}");
+            assert_eq!(relates, 0, "{p:?}");
+            let [e, a, b] = [p.exterior(), &p.interiors()[0], &p.interiors()[1]];
+            if valid {
+                touching[0] += usize::from(e.intersects(a) || e.intersects(b));
+                touching[1] += usize::from(a.intersects(b));
+            }
         }
-        assert!(valid > 100, "{valid}");
+        assert!(touching.iter().all(|&n| n > 50), "{touching:?}");
     }
 
     #[test]

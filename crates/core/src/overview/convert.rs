@@ -7492,7 +7492,7 @@ fn reserved_as(options: &ConvertOptions, name: &str) -> Option<&'static str> {
 
 /// Warn of each of the `renames` that the run's output shows. The overview of
 /// a `temporary` run is gone at its end, and its tiles name a column as the
-/// input does, unless a count of ours has that name.
+/// input does, unless a count of ours or a second column has that name.
 pub(super) fn warn_renames(
     renames: &[(String, String)],
     options: &ConvertOptions,
@@ -7503,7 +7503,10 @@ pub(super) fn warn_renames(
         let Some(reserved) = reserved_as(options, old) else {
             continue;
         };
-        if temporary && ![POINT_COUNT_COLUMN, COALESCED_COUNT_COLUMN].contains(&reserved) {
+        let shared = || renames.iter().filter(|(o, _)| o.eq_ignore_ascii_case(old));
+        let shown = [POINT_COUNT_COLUMN, COALESCED_COUNT_COLUMN].contains(&reserved)
+            || shared().count() > 1;
+        if temporary && !shown {
             continue;
         }
         diagnostics.warn(format!(

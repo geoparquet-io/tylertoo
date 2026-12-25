@@ -3056,17 +3056,14 @@ mod tests {
     fn a_rename_is_reported_only_where_it_shows() {
         let dir = tempfile::tempdir().unwrap();
         let geoms = [Some(Geometry::Point(Point::new(0.5, 0.5)))];
-        let warned = |column: &str, keep: bool| {
+        let warned = |columns: &[&str], keep: bool| {
             let input = dir.path().join("in.parquet");
-            let field = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
-            let values: arrow_array::ArrayRef =
-                std::sync::Arc::new(arrow_array::StringArray::from(vec!["a"]));
-            crate::overview::testutil::write_input_columns(
-                &input,
-                &geoms,
-                false,
-                vec![(field, values)],
-            );
+            let extra = columns.iter().map(|&column| {
+                let field = arrow_schema::Field::new(column, arrow_schema::DataType::Utf8, false);
+                let values = arrow_array::StringArray::from(vec!["a"]);
+                (field, std::sync::Arc::new(values) as arrow_array::ArrayRef)
+            });
+            crate::overview::testutil::write_input_columns(&input, &geoms, false, extra.collect());
             let mut options = zoomed_options(0, 1);
             options.convert.cluster = true;
             options.keep_overview = keep.then(|| dir.path().join("kept.parquet"));
@@ -3077,9 +3074,15 @@ mod tests {
             };
             format!("{:?}", report.convert.diagnostics).contains("reserved overview column")
         };
-        for (column, temporary) in [("extent", false), ("level", false), ("point_count", true)] {
-            assert_eq!(warned(column, false), temporary, "{column}");
-            assert!(warned(column, true), "{column}");
+        for (columns, temporary) in [
+            (&["extent"][..], false),
+            (&["level"], false),
+            // Only one can have its name back.
+            (&["level", "LEVEL"], true),
+            (&["point_count"], true),
+        ] {
+            assert_eq!(warned(columns, false), temporary, "{columns:?}");
+            assert!(warned(columns, true), "{columns:?}");
         }
     }
 
