@@ -3322,7 +3322,7 @@ pub(crate) fn run_stages(
         preflight.selected_row_groups.as_ref(),
         options,
         (output_path, archive),
-        (rows, price),
+        (plan.num_features, price),
         (&level_rows, drawn_price, avg_geom_bytes.unwrap_or(0)),
     )?;
     if let Some(message) = disk.warning(super::disk::CORE_REMEDIES) {

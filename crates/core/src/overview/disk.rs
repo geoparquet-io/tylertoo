@@ -220,10 +220,11 @@ impl DiskFootprint {
         Ok(footprint)
     }
 
-    /// The footprint after the assignment, from the rows it kept. The file
-    /// holds `rows` rows of `price` bytes, and `geometry` bytes for each of the
-    /// levels' `level_rows`; the archive and the export's members grow with
-    /// the level rows, at `drawn_price`. Fully staged input already occupies
+    /// The footprint after the assignment, from the `kept` features. The file
+    /// holds a row of `price` bytes for each that draws at one of its levels,
+    /// and `geometry` bytes for each of the levels' `level_rows`; the archive
+    /// and the export's members grow with the level rows, at `drawn_price`.
+    /// Fully staged input already occupies
     /// disk, so the probe's free bytes account for it; rolling windows were
     /// freed after pass 1 and are staged again by the read.
     pub(super) fn rows_once(
@@ -231,7 +232,7 @@ impl DiskFootprint {
         selection: Option<&RowGroupSelection>,
         options: &ConvertOptions,
         (overview, archive): (&Path, Option<&Path>),
-        (rows, price): (usize, u64),
+        (kept, price): (usize, u64),
         (level_rows, drawn_price, geometry): (&[usize], u64, u64),
     ) -> Result<Self, ConvertError> {
         let raw = RawSinkSize::from_source(source, selection, options)?;
@@ -253,7 +254,16 @@ impl DiskFootprint {
         let drawn = level_rows
             .iter()
             .fold(0, |n: usize, &l| n.saturating_add(l));
-        let file = stored(bytes(rows, price).saturating_add(bytes(drawn, geometry)));
+        // Coarse levels draw the largest features, and unsimplified ones keep
+        // every vertex, so the average feature is too small a price for them.
+        let geometry = if options.simplify.factor == Some(0.0) {
+            bytes(kept, geometry).saturating_mul(level_rows.len() as u64)
+        } else {
+            bytes(drawn, geometry)
+        };
+        // Under a ceiling most features draw at no level the file has.
+        let rows = bytes(kept.min(drawn), price);
+        let file = stored(rows.saturating_add(geometry));
         footprint.add_phased(
             parent_dir(overview),
             "intermediate overview",
@@ -520,6 +530,18 @@ mod tests {
             profile: MemoryProfile::Bounded,
             ..Default::default()
         };
+        let unsimplified = options
+            .clone()
+            .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0)));
+        // A filter kept 10 rows of the input, and every level draws them all.
+        let filtered = |options: &ConvertOptions| {
+            let out = (dir.path().join("out.parquet"), None);
+            let drawn = (&[10, 10][..], 400, 100);
+            let disk =
+                DiskFootprint::rows_once(&source, None, options, (&out.0, out.1), (10, 1), drawn);
+            part(&disk.unwrap(), "intermediate overview")
+        };
+        assert_eq!(filtered(&unsimplified), filtered(&options));
         let priced = |level_rows: &[usize], archive: Option<&Path>| {
             let out = dir.path().join("out.parquet");
             let disk = DiskFootprint::rows_once(
@@ -582,7 +604,22 @@ mod tests {
             let vertex = |k: u32| (x + f64::from(k) * 0.01, y + 0.001 * f64::from(k % 2));
             Some(geo::Geometry::LineString((0..=10).map(vertex).collect()))
         };
-        let inputs: [(&str, Vec<_>); 4] = [
+        // Nearly every vertex is in the few polygons that coarse levels draw.
+        let skewed = |i: u32| {
+            let (n, r) = if i < 5 { (40_000, 5.0) } else { (4, 0.0001) };
+            let (x, y) = at(i % 2_500);
+            let point = |k: u32| {
+                let t = f64::from(k) * std::f64::consts::TAU / f64::from(n);
+                let r = r * (1.0 + 0.1 * (f64::from(i * 200 + k) * 12.9898).sin());
+                (x + r * t.cos(), y + r * t.sin())
+            };
+            Some(geo::Geometry::Polygon(geo::Polygon::new(
+                (0..n).map(point).collect(),
+                vec![],
+            )))
+        };
+        let inputs: [(&str, Vec<_>); 5] = [
+            ("skewed", (0..5_000).map(skewed).collect()),
             ("rough", (0..500).map(|i| ring(i, true)).collect()),
             ("smooth", (0..500).map(|i| ring(i, false)).collect()),
             ("lines", (0..5_000).map(chained).collect()),
@@ -600,8 +637,13 @@ mod tests {
             min_zoom: 0,
             max_zoom: 14,
         });
+        let unsimplified = defaults
+            .clone()
+            .with_simplify(crate::SimplifyOptions::default().with_factor(Some(0.0)));
         let runs = [
             ("defaults", defaults.clone()),
+            ("unsimplified", unsimplified.clone()),
+            ("ceiling", unsimplified.with_zoom_ceiling(Some(5))),
             ("verbatim", defaults.verbatim()),
         ];
         for (name, geoms) in &inputs {
