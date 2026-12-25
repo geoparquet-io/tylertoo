@@ -370,5 +370,8 @@ fn coarse_levels_stop_at_the_limit_and_the_finest() {
     assert_eq!(coarse(&[1, 2, 100, 4]), (2, 3));
     assert_eq!(coarse(&[1, 100, 3]), (0, 0), "one level saves nothing");
     assert_eq!(coarse(&[0, 0, 5]), (0, 0));
+    // A coarse shard plans no tile below its split: those levels are not read.
+    assert_eq!(coarse(&[1, 2, 3, 0, 0, 0]), (3, 6));
+    assert_eq!(coarse(&[1, 0, 2, 0, 0]), (3, 3));
     assert_eq!(coarse(&[]), (0, 0));
 }
