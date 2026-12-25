@@ -57,19 +57,14 @@ pub fn from_lnglat(lng: f64, lat: f64) -> Coord<f64> {
     }
 }
 
-/// An EPSG:3857 position in world units, `y` held to what [`from_lnglat`]
-/// can give.
+/// An EPSG:3857 position in world units. `y` has no limit but the grid's, 8
+/// worlds or more, as `x` has: a pole that a writer put 6 worlds out keeps its
+/// place, and the edges to it their slope.
 #[inline]
 pub fn from_metres(x: f64, y: f64) -> Coord<f64> {
-    let mut y = y / WEBMERC_HALF_M * HALF_WORLD;
-    // PERF: the limit costs a projection, and lies outside the world.
-    if y.abs() > HALF_WORLD {
-        let max = mercator_y(MAX_LAT) * HALF_WORLD;
-        y = y.clamp(-max, max);
-    }
     Coord {
         x: x / WEBMERC_HALF_M * HALF_WORLD,
-        y,
+        y: y / WEBMERC_HALF_M * HALF_WORLD,
     }
 }
 
@@ -785,6 +780,17 @@ mod tests {
             let (lng2, lat2) = to_lnglat(a);
             prop_assert!((lng - lng2).abs() < 1e-9);
             prop_assert!((lat.clamp(-MAX_LAT, MAX_LAT) - lat2).abs() < 1e-9);
+        }
+
+        /// Metres keep straight lines straight: no vertex the grid holds is
+        /// moved on one axis alone.
+        #[test]
+        fn metres_scale_alike_on_both_axes(x in -3e8..3e8f64, y in -3e8..3e8f64) {
+            let (a, b) = (from_metres(x, y), from_metres(y, x));
+            prop_assert_eq!((a.x, a.y), (b.y, b.x));
+            let grid = Grid::for_tiles(30, 1 << 20);
+            let s = grid.snap(a);
+            prop_assert!((s.x - a.x).abs() <= 1e-5 && (s.y - a.y).abs() <= 1e-5, "{:?} {:?}", s, a);
         }
 
         /// The short varints read by hand are the ones [`decode_varint`] reads.
