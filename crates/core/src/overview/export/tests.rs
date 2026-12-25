@@ -3817,6 +3817,26 @@ fn price_samples_are_chunked_by_the_budget_to_the_same_floors() {
     assert_eq!(tight, roomy);
 }
 
+/// Two far tiles of a kept overview, whose groups interleave, do not make the
+/// rows between them read.
+#[test]
+fn spans_that_do_not_meet_are_sampled_apart() {
+    let tiles = [(900, 950), (0, 90), (10, 20), (90, 120), (121, 130)].map(|(row, last)| {
+        valve_predict::SampleAt {
+            level: 0,
+            key: 0,
+            row,
+            last,
+        }
+    });
+    let sets = split_apart(&tiles, (0..5).map(|i| (i, 7)).collect());
+    let sets: Vec<Vec<usize>> = sets
+        .iter()
+        .map(|set| set.iter().map(|&(i, _)| i).collect())
+        .collect();
+    assert_eq!(sets, [vec![1, 2, 3], vec![4], vec![0]]);
+}
+
 /// Tiles whose spans share row groups are sampled from one read of each, and
 /// each gets the rows it would get alone: its first, in order.
 #[test]

@@ -762,6 +762,26 @@ fn stored_sample_rows(
     chosen
 }
 
+/// The tiles of `serve`, by their place in `tiles`, in sets whose spans of rows
+/// meet: a set is one read, and what lies between two sets is not read.
+pub(super) fn split_apart(
+    tiles: &[valve_predict::SampleAt],
+    mut serve: Vec<(usize, usize)>,
+) -> Vec<Vec<(usize, usize)>> {
+    serve.sort_unstable_by_key(|&(i, _)| tiles[i].row);
+    let mut sets: Vec<Vec<_>> = Vec::new();
+    let mut reach = 0;
+    for tile in serve {
+        let span = &tiles[tile.0];
+        match sets.last_mut() {
+            Some(set) if span.row <= reach => set.push(tile),
+            _ => sets.push(vec![tile]),
+        }
+        reach = reach.max(span.last);
+    }
+    sets
+}
+
 /// #768: the rows [`valve_sample_bytes`] samples, per row group: each
 /// tile's first `sample_members` member rows in its span, read from the
 /// geometry alone.
@@ -875,7 +895,11 @@ pub(super) fn valve_sample_rows(
                 }
             }
         }
-        let read = reads
+        let apart: Vec<_> = reads
+            .into_iter()
+            .flat_map(|(at, serve)| split_apart(tiles, serve).into_iter().map(move |s| (at, s)))
+            .collect();
+        let read = apart
             .into_par_iter()
             .map(|((level, run), serve)| Ok((run, read_run(level, run, &serve)?, serve)))
             .collect::<Result<Vec<_>, ExportError>>()?;
