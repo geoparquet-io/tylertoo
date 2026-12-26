@@ -1401,8 +1401,8 @@ proptest::proptest! {
             for &(members, tiles, bytes) in wave {
                 let tiles: Vec<EncodedTile> = (0..tiles).map(|_| tile(bytes)).collect();
                 let before = held();
-                admitted.encoded(members, &tiles);
                 let kept = gate.queued_share(members, &tiles);
+                proptest::prop_assert_eq!(admitted.encoded(members, &tiles), kept);
                 if overlap && price.unwrap_or(0) == 0 && !tiles.is_empty() {
                     proptest::prop_assert_eq!(kept, members);
                 }
@@ -1415,10 +1415,10 @@ proptest::proptest! {
             if k == failed {
                 let before = held();
                 drop(admitted);
+                gate.release(share);
                 proptest::prop_assert_eq!(held(), before - share);
             } else {
-                queued.push(admitted.take_queued());
-                proptest::prop_assert_eq!(*queued.last().unwrap(), share);
+                queued.push(share);
                 drop(admitted);
             }
         }
@@ -1745,7 +1745,7 @@ proptest::proptest! {
             let planned: usize = wave.iter().map(Vec::len).sum();
             while !open.is_empty() && gate.held() + gate.charge(planned, *gate.lock_mean()) > cap {
                 let (admitted, parts, _) = open.remove(0);
-                parts.into_iter().for_each(|n| admitted.encoded(n, &[]));
+                parts.into_iter().for_each(|n| _ = admitted.encoded(n, &[]));
                 proptest::prop_assert_eq!(admitted.charged(), 0);
             }
             let mut admitted = gate.admit(planned);

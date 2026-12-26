@@ -31,7 +31,7 @@ pub(super) fn process_wave(
     let t_encode = Instant::now();
     let tiles = encode_buckets(
         ctx.gzip_cache,
-        (buckets, None),
+        buckets,
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
         ctx.fills,

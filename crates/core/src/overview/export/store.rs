@@ -1183,7 +1183,7 @@ pub(super) fn encode_wave_from_store(
     })?;
     encode_buckets(
         ctx.gzip_cache,
-        (bucket_members(members, wave)?, None),
+        bucket_members(members, wave)?,
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
         ctx.fills,
@@ -1214,40 +1214,50 @@ pub(super) fn bucket_members(
 }
 
 /// Encode a wave's partition buckets in parallel. The tiles come back in
-/// ascending partition order. Each bucket's members are released from
-/// `admitted`, when given, as the bucket is encoded ([`InFlight`]).
+/// ascending partition order.
 pub(super) fn encode_buckets(
     gzip_cache: &Arc<TileGzipCache>,
-    (buckets, admitted): (Vec<Vec<PackedMember>>, Option<&Admitted<'_>>),
+    buckets: Vec<Vec<PackedMember>>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Vec<EncodedTile>>, ExportError> {
+    encode_buckets_each(
+        gzip_cache,
+        buckets,
+        zoom,
+        opts,
+        fills,
+        (timers, diagnostics),
+        |_, _, tiles| tiles,
+    )
+    .into_iter()
+    .collect()
+}
+
+/// [`encode_buckets`], handing each partition's index, member count and tiles
+/// to `done` on the thread that encoded it, as soon as it did.
+pub(super) fn encode_buckets_each<R: Send>(
+    gzip_cache: &Arc<TileGzipCache>,
+    buckets: Vec<Vec<PackedMember>>,
+    zoom: u8,
+    opts: &TileEncoding<'_>,
+    fills: Option<&coverage_fill::FillMap>,
+    (timers, diagnostics): (&ExportTimers, &crate::diagnostics::Diagnostics),
+    done: impl Fn(usize, usize, Result<Vec<EncodedTile>, ExportError>) -> R + Sync,
+) -> Vec<R> {
     let buckets = buckets.into_iter().enumerate().collect();
     crate::tile_trace::wait("encode_buckets", |site| {
         crate::owner_map::stealing_map(buckets, |(part, members): (usize, Vec<_>)| {
-            site.part(part, || {
-                let n = members.len();
-                let tiles = encode_layer_members(
-                    gzip_cache,
-                    members,
-                    zoom,
-                    opts,
-                    fills,
-                    timers,
-                    diagnostics,
-                );
-                if let Some(a) = admitted {
-                    a.encoded(n, tiles.as_deref().unwrap_or_default());
-                }
-                tiles
-            })
+            let n = members.len();
+            let tiles = site.part(part, || {
+                encode_layer_members(gzip_cache, members, zoom, opts, fills, timers, diagnostics)
+            });
+            done(part, n, tiles)
         })
     })
-    .into_iter()
-    .collect()
 }
 
 /// Where a store holds its members until their tiles are built.

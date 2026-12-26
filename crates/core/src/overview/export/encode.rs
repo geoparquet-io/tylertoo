@@ -1074,7 +1074,7 @@ impl<'a> JoinedTileFitter<'a> {
             // spatial stream (tile.cpp:1176-1195, 2016-2050).
             let encoded = encode_buckets(
                 &cache,
-                (buckets, None),
+                buckets,
                 zoom,
                 &TileEncoding {
                     layers: &layers,

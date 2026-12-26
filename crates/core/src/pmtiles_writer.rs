@@ -2336,6 +2336,12 @@ impl StreamingPmtilesWriter {
         &self.stats
     }
 
+    /// Whether [`Self::salvage_path`] is a readable archive now, which the next
+    /// new tile ends.
+    pub(crate) fn salvageable(&self) -> bool {
+        self.tail_checkpoints > 0 && !self.tail_dirty
+    }
+
     /// Make `<output>.partial` **detectably** invalid before the first tile
     /// byte that will overwrite a checkpoint's tail (#528 review, F1).
     ///
