@@ -353,7 +353,9 @@ def _write_wide_ids(path: Path) -> Path:
     points = [struct.pack("<BIdd", 1, 1, i * 0.01, 0.0) for i in range(8)]
     ids = pa.array([(1 << 62) + i for i in range(8)], type=pa.int64())
     pq.write_table(
-        pa.table({"geometry": points, "id": ids}).replace_schema_metadata(
+        pa.table(
+            {"geometry": points, "id": ids, "kind": ["a", "b"] * 4}
+        ).replace_schema_metadata(
             {b"geo": json.dumps(metadata).encode()}
         ),
         path,
@@ -382,18 +384,36 @@ def test_a_wide_integer_property_warns_once(tmp_path, command):
     assert len(_wide_warnings(list(raised))) == 1
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"string_properties": ["id"]}, {"tile_format": "mlt"}],
-    ids=["string-property", "mlt"],
-)
-def test_text_or_mlt_ids_do_not_warn(tmp_path, kwargs):
-    """#942: no warning once the id is text, or in MLT, which GL JS reads
-    as an exact 64-bit ``BigInt``."""
+def test_a_wide_feature_id_warns(tmp_path):
+    """#953: a feature id past 2^53 names the ``promoteId`` route."""
+    source = _write_wide_ids(tmp_path / "wide.parquet")
+    with pytest.warns(UserWarning, match="promoteId") as raised:
+        tylertoo.convert(
+            str(source), str(tmp_path / "wide.pmtiles"), max_zoom=4, feature_id="id"
+        )
+    assert len(_wide_warnings(list(raised))) == 1
+
+
+@pytest.mark.parametrize("command", ["pyramid", "layer_column"])
+def test_child_runs_share_one_wide_integer_warning(tmp_path, command):
+    """#953: a warning every band or layer has in common is raised once."""
+    source = str(_write_wide_ids(tmp_path / "wide.parquet"))
+    out = str(tmp_path / "o.pmtiles")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if command == "pyramid":
+            tylertoo.pyramid([f"{z}-{z}:{source}:pts" for z in range(3)], out)
+        else:
+            tylertoo.convert(source, out, max_zoom=4, layer_column="kind")
+    assert len(_wide_warnings(caught)) == 1
+
+
+def test_text_ids_do_not_warn(tmp_path):
+    """#942: no warning once the id is text."""
     source = _write_wide_ids(tmp_path / "wide.parquet")
     overview = tmp_path / "wide-ov.parquet"
     tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        tylertoo.export_pmtiles(str(overview), str(tmp_path / "wide.pmtiles"), **kwargs)
+        tylertoo.export_pmtiles(str(overview), str(tmp_path / "wide.pmtiles"), string_properties=["id"])
     assert _wide_warnings(caught) == []

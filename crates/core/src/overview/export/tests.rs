@@ -9574,7 +9574,14 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let (_, members) = export_pmtiles_for_join(input.path(), output.path(), &opts, &[2]).unwrap();
+    let (_, members) = export_pmtiles_for_join(
+        input.path(),
+        output.path(),
+        &opts,
+        &[2],
+        &crate::diagnostics::Diagnostics::default(),
+    )
+    .unwrap();
     let tiles = stored_tiles(&std::fs::read(output.path()).unwrap());
     let raw = compression::decompress(
         tiles.values().next().unwrap(),
@@ -12643,11 +12650,11 @@ fn wide_integer_property_is_reported_once_per_export() {
     assert_eq!(wide(&report), vec![]);
 }
 
-/// #942: an MLT tile keeps an integer past 2^53 as a 64-bit column, which
-/// GL JS reads exactly (as a `BigInt`), so the MVT-only warning stays quiet.
+/// #953: GL JS 6.21 and later turns an MLT `BigInt` property into a number,
+/// and every version does so for a feature id, so MLT warns as MVT does.
 #[cfg(feature = "mlt")]
 #[test]
-fn wide_integer_property_is_not_reported_for_mlt() {
+fn wide_integers_are_reported_for_mlt() {
     use crate::diagnostics::Diagnostic;
 
     let big = (1_i64 << 62) + 1;
@@ -12660,11 +12667,58 @@ fn wide_integer_property_is_not_reported_for_mlt() {
     let mlt = ExportOptions::default().with_tile_format(TileFormat::Mlt);
     let report = export_pmtiles(tin.path(), tout.path(), &mlt).unwrap();
     assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
         "{:?}",
         report.diagnostics
     );
+    let as_id = ExportOptions {
+        feature_id: Some("id".into()),
+        ..mlt
+    };
+    let report = export_pmtiles(tin.path(), tout.path(), &as_id).unwrap();
+    assert!(
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideFeatureId { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+/// #953: a `--feature-id` past 2^53 is reported once, however many levels
+/// hold it, and one at 2^53, which a double holds exactly, is not.
+#[test]
+fn wide_feature_id_is_reported_once_past_the_edge() {
+    use crate::diagnostics::Diagnostic;
+
+    let edge = 1_i64 << 53;
+    let point = |x: f64| Geometry::Point(Point::new(x, 40.0));
+    for (fine, expected) in [(edge, 0), (edge + 1, 1)] {
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        write_fixture(
+            tin.path(),
+            &[
+                (vec![fine], vec![point(-3.7)]),
+                (vec![1, fine], vec![point(-3.6), point(-3.7)]),
+            ],
+        );
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let options = ExportOptions {
+            feature_id: Some("id".into()),
+            ..ExportOptions::default()
+        };
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        let wide: Vec<_> = (report.diagnostics.iter())
+            .filter(|d| {
+                matches!(
+                    d,
+                    Diagnostic::WideFeatureId { .. } | Diagnostic::WideIntegerProperty { .. }
+                )
+            })
+            .collect();
+        assert_eq!(wide.len(), expected, "{fine}: {wide:?}");
+        if let [event] = wide[..] {
+            assert!(
+                matches!(event, Diagnostic::WideFeatureId { name, count: 1, .. } if name == "id")
+            );
+        }
+    }
 }

@@ -1450,6 +1450,7 @@ mod tests {
             &dir.path().join("out.pmtiles"),
             &config,
             &mut (),
+            &crate::diagnostics::Diagnostics::default(),
         )
         .unwrap();
         assert_each_range_fetched_once(&part);

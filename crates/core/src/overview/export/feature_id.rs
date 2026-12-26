@@ -153,6 +153,9 @@ impl fmt::Display for InvalidFeatureIdReason {
 pub(super) struct ResolvedFeatureId {
     pub(super) idx: usize,
     pub(super) name: String,
+    /// Whether an id is past 2^53, which [`validate_feature_id_column`]
+    /// finds.
+    pub(super) wide: bool,
 }
 
 fn column_error(name: &str, reason: FeatureIdColumnProblem) -> ExportError {
@@ -228,6 +231,7 @@ pub(super) fn resolve_feature_id(
     Ok(Some(ResolvedFeatureId {
         idx,
         name: name.clone(),
+        wide: false,
     }))
 }
 
@@ -348,16 +352,18 @@ fn integer_ids(
 
 /// Check that every feature of every level holds a valid `--feature-id`
 /// value, before any tile is clipped. The first bad value fails with its
-/// input row and the level it was found at.
+/// input row and the level it was found at. Records on `fid` whether a
+/// JavaScript client would round an id (#953).
 ///
 /// shortcut: reads the column of every level, about twice its rows, even
 /// where statistics prove it valid; prove the plain columns from their row
 /// groups if a profile shows this read.
 pub(super) fn validate_feature_id_column(
     (reader, band): (&OverviewFile, BandRead<'_>),
-    fid: &ResolvedFeatureId,
+    fid: &mut ResolvedFeatureId,
     level_zooms: &[u8],
 ) -> Result<(), ExportError> {
+    let mut wide = false;
     for (level, &zoom) in level_zooms.iter().enumerate() {
         read_overview(
             band,
@@ -368,6 +374,8 @@ pub(super) fn validate_feature_id_column(
             BAND_READ_AHEAD_BATCHES,
             |batch, _| {
                 let ids = integer_ids(&batch, fid)?;
+                wide |= (ids.iter().flatten())
+                    .any(|&id| i128::from(id) > crate::tile_format::MAX_EXACT_DOUBLE_INTEGER);
                 let bad = ids
                     .into_iter()
                     .enumerate()
@@ -385,6 +393,7 @@ pub(super) fn validate_feature_id_column(
             },
         )?;
     }
+    fid.wide = wide;
     Ok(())
 }
 

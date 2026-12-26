@@ -774,6 +774,8 @@ pub(super) fn convert_by_layer(
     );
 
     let layer_convert = convert;
+    // The layers log a warning they have in common once (#953).
+    let run = crate::diagnostics::Diagnostics::default();
     let mut layers = Vec::new();
     let mut empty_layers = Vec::new();
     let mut archives: Vec<(Band, Reserved)> = Vec::new();
@@ -817,7 +819,7 @@ pub(super) fn convert_by_layer(
             &config,
             &mut (),
             retain_overviews.then_some((&overview, &mut retained_export, shared_zooms.as_slice())),
-            super::export::AbsentOrder::Warn,
+            (super::export::AbsentOrder::Warn, &run),
         ) {
             Ok(TilesOutcome::Converted(report)) => report,
             Err(TilesError::Convert(e)) if super::tiles::convert_produced_nothing(&e) => {

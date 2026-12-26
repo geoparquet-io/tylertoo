@@ -1757,12 +1757,14 @@ pub fn predicted_valve_floors(
 }
 
 /// Intermediate archives run their ordinary valves; only over-limit tile
-/// reporting at shared zooms belongs to the merge.
+/// reporting at shared zooms belongs to the merge. The user warnings `run`
+/// has logged are not repeated.
 pub(crate) fn export_pmtiles_for_join(
     input: &Path,
     output: &Path,
     options: &ExportOptions,
     shared_zooms: &[u8],
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<(ExportReport, JointMembers), ExportError> {
     let config = options.validate()?;
     export_pmtiles_validated(
@@ -1772,7 +1774,7 @@ pub(crate) fn export_pmtiles_for_join(
         DEFAULT_PARTITION_TARGET,
         &Pass2Knobs::production(false, None),
         &mut export_budget(),
-        shared_zooms,
+        (shared_zooms, run),
     )
     .map(|run| (run.report, run.joint_members))
 }
@@ -2046,7 +2048,7 @@ fn export_pmtiles_run(
         partition_target,
         knobs,
         &mut budget,
-        &[],
+        (&[], &crate::diagnostics::Diagnostics::default()),
     )
 }
 
@@ -2061,9 +2063,9 @@ fn export_pmtiles_validated(
     partition_target: usize,
     knobs: &Pass2Knobs,
     budget: &mut MemoryBudget,
-    shared_zooms: &[u8],
+    (shared_zooms, run): (&[u8], &crate::diagnostics::Diagnostics),
 ) -> Result<Pass2Run, ExportError> {
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
+    let diagnostics = &crate::diagnostics::Diagnostics::default().logging_with(run);
     super::memory_limit::memory_diagnostic(diagnostics);
     diagnostics.set_python_loss_budget(budget.python_loss_allowance());
     let options = config.options();
@@ -2580,7 +2582,7 @@ fn export_pmtiles_validated(
         },
         diagnostics,
     );
-    report_wide_integer_properties(&published, options.tile_format, diagnostics);
+    report_wide_integers(&published, feature_id.as_ref(), diagnostics);
 
     #[cfg(test)]
     let work = work.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2632,19 +2634,23 @@ fn export_pmtiles_validated(
     })
 }
 
-/// Name, once each, the properties an MVT export wrote as numbers past 2^53
-/// (#942). An MLT tile keeps such a column 64-bit, which GL JS reads
-/// exactly, as a `BigInt`; only MVT's doubles round it.
-fn report_wide_integer_properties(
+/// Name, once each, the properties the tiles hold as numbers past 2^53 (#942)
+/// and a feature id past it (#953). In either tile format GL JS reads both as
+/// doubles; before 6.21 it read an MLT property as an exact `BigInt`.
+fn report_wide_integers(
     published: &PublishedNames,
-    format: TileFormat,
+    feature_id: Option<&ResolvedFeatureId>,
     sink: &crate::diagnostics::Diagnostics,
 ) {
-    if !matches!(format, TileFormat::Mvt) {
-        return;
-    }
+    use crate::diagnostics::Diagnostic;
     for name in published.wide_integer_columns() {
-        sink.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
+        sink.once(Diagnostic::WideIntegerProperty { count: 1, name });
+    }
+    if let Some(fid) = feature_id.filter(|fid| fid.wide) {
+        sink.once(Diagnostic::WideFeatureId {
+            count: 1,
+            name: fid.name.clone(),
+        });
     }
 }
 
