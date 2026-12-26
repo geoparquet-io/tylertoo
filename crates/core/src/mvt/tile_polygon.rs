@@ -207,16 +207,15 @@ impl GiantPool {
     }
 
     /// Run `work` on the pool, entered from a plain thread: the caller, a
-    /// worker of the shared pool, then blocks without stealing. Without a
-    /// thread to spare, the caller does the work.
-    fn run<T: Send>(&self, mut work: impl FnMut() -> T + Send) -> T {
-        let apart = std::thread::scope(|s| {
+    /// worker of the shared pool, then blocks without stealing. `None` where
+    /// there is no thread to spare.
+    fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> Option<T> {
+        std::thread::scope(|s| {
             let thread = std::thread::Builder::new();
-            let entered = thread.spawn_scoped(s, || self.pool.install(&mut work));
+            let entered = thread.spawn_scoped(s, || self.pool.install(work));
             let joined = entered.ok()?.join();
             Some(joined.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-        });
-        apart.unwrap_or_else(work)
+        })
     }
 }
 
@@ -224,13 +223,17 @@ impl GiantPool {
 /// solver, which finds the same intersections in the same columns and sorts
 /// to the same order, so the shapes are the same.
 fn union_shapes(mut overlay: Overlay<i32>, giant: bool) -> IntShapes<i32> {
-    let Some(pool) = giant.then(GiantPool::claim).flatten() else {
-        return overlay.overlay(OverlayRule::Subject, FillRule::Positive);
-    };
-    #[cfg(test)]
-    tests::GIANT_POOLS.with(|n| n.set(n.get() + 1));
-    overlay.solver = Solver::AUTO;
-    pool.run(|| overlay.overlay(OverlayRule::Subject, FillRule::Positive))
+    if let Some(pool) = giant.then(GiantPool::claim).flatten() {
+        #[cfg(test)]
+        tests::GIANT_POOLS.with(|n| n.set(n.get() + 1));
+        let serial = std::mem::replace(&mut overlay.solver, Solver::AUTO);
+        let union = || overlay.overlay(OverlayRule::Subject, FillRule::Positive);
+        if let Some(shapes) = pool.run(union) {
+            return shapes;
+        }
+        overlay.solver = serial;
+    }
+    overlay.overlay(OverlayRule::Subject, FillRule::Positive)
 }
 
 fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<TileRing>> {
@@ -2380,7 +2383,7 @@ mod tests {
             let run = || giant.run(|| panic!("in the overlay"));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         });
-        let panic = caught.map(|()| "no panic").unwrap_err();
+        let panic = caught.map(|_: Option<()>| ()).unwrap_err();
         assert_eq!(panic.downcast_ref(), Some(&"in the overlay"));
         assert_eq!(GIANT_BUSY.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
