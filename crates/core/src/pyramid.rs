@@ -1951,6 +1951,9 @@ pub struct PyramidOptions {
     pub convert: ConvertOptions,
     /// Export knobs applied to every source band, with the band's own layer
     /// name substituted for [`ExportOptions::layer_name`].
+    /// Each `string_properties` column must appear in at least one band.
+    /// GeoParquet bands without it omit the option with a warning; pre-tiled
+    /// bands keep existing types and warn if the property is not text.
     #[cfg_attr(feature = "cli", arg(skip = Self::default().export))]
     pub export: ExportOptions,
     /// Directory for the per-band intermediates (one overview GeoParquet and
@@ -1983,8 +1986,10 @@ pub struct PyramidOptions {
     #[cfg_attr(feature = "cli", arg(skip = Self::default().metadata))]
     pub metadata: TilesetMetadata,
     /// Numeric aggregates for every cell band; requires a cell band.
-    /// Each `COL:OP` writes a Float64 column named `COL`, with `OP` one of
-    /// `sum`, `min`, `max`, `mean`.
+    /// Each `COL:OP` writes `COL`, with `OP` one of `sum`, `min`, `max`, `mean`.
+    /// Integer `sum`, `min`, and `max` use Int64, or `UInt64` for an
+    /// unsigned source. Float32 stays Float32; other results, including integer
+    /// `mean`, use Float64.
     #[serde(
         rename = "accumulate_attributes",
         with = "crate::overview::config::accumulation"
@@ -2256,6 +2261,7 @@ fn build_pyramid_validated(
     // per Archive band is the cheaper half of that trade — it is bounded by
     // the directories alone, never the tile bodies, and it buys failing
     // before any band is converted or any tile is read.
+    let mut held = BTreeSet::new();
     for (band, kind) in bands.iter().zip(&kinds) {
         if *kind == BandSource::Archive {
             let archive = BandArchive::open(&band.input, &band.layer, diagnostics)?;
@@ -2270,7 +2276,7 @@ fn build_pyramid_validated(
                     opts.export.tile_format
                 )));
             }
-            warn_kept_types(band, &archive, &opts.export, diagnostics);
+            held.extend(held_properties(band, &archive, &opts.export, diagnostics));
         }
     }
 
@@ -2290,7 +2296,7 @@ fn build_pyramid_validated(
 
     // #949: the export's columns too, from each GeoParquet band's footer. A
     // cell band takes only the names its tables hold.
-    let exports = band_exports(bands, &kinds, opts, diagnostics)?;
+    let exports = band_exports(bands, &kinds, opts, held, diagnostics)?;
 
     // Keeps every intermediate alive for the merge and unlinks them on drop —
     // including the early-return paths below. TempPaths, not open
@@ -2437,17 +2443,21 @@ fn build_pyramid_validated(
     Ok(report)
 }
 
-/// Warn about each `--string-property` a pre-tiled `band` holds as another
-/// type, which the merge copies as it is (#953).
-fn warn_kept_types(
+/// The `--string-property` names a pre-tiled `band` holds, warning about each
+/// it holds as another type, which the merge copies as it is (#953).
+fn held_properties<'a>(
     band: &Band,
     archive: &BandArchive,
-    export: &ExportOptions,
+    export: &'a ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-) {
+) -> Vec<&'a str> {
+    let mut held = Vec::new();
     for name in &export.string_properties {
-        let kept = archive.fields.get(name).map(field_type_str);
-        if let Some(kept) = kept.filter(|ty| ty != "String") {
+        let Some(kept) = archive.fields.get(name).map(field_type_str) else {
+            continue;
+        };
+        held.push(name.as_str());
+        if kept != "String" {
             diagnostics.once(Diagnostic::StringPropertyNotApplied {
                 count: 1,
                 name: name.clone(),
@@ -2456,17 +2466,20 @@ fn warn_kept_types(
             });
         }
     }
+    held
 }
 
 /// The options each band exports with, refusing one that names a column a
 /// GeoParquet band will not have, before any band is tiled (#949). A
 /// `--feature-order` column a band lacks is not one: its export warns. Nor is
 /// a `--string-property` that another band writes: a band without it is
-/// tiled without the option, with a warning (#953).
-fn band_exports(
+/// tiled without the option, with a warning (#953). `written` starts with the
+/// names the pre-tiled bands hold.
+fn band_exports<'a>(
     bands: &[Band],
     kinds: &[BandSource],
-    opts: &PyramidOptions,
+    opts: &'a PyramidOptions,
+    mut written: BTreeSet<&'a str>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<ExportOptions>, PyramidError> {
     let mut exports = vec![opts.export.clone(); bands.len()];
@@ -2475,7 +2488,6 @@ fn band_exports(
     {
         return Ok(exports);
     }
-    let mut written: BTreeSet<&str> = BTreeSet::new();
     let mut absent: Vec<(&str, &Band, PyramidError)> = Vec::new();
     for ((band, kind), export) in bands.iter().zip(kinds).zip(&mut exports) {
         if *kind == BandSource::Archive {
@@ -6871,6 +6883,13 @@ mod tests {
         for part in ["number.pmtiles", "Number"] {
             assert!(warned[0].contains(part), "{warned:?}");
         }
+
+        // Tiled again as text and reused, it counts as the band that holds it.
+        let (reused, _) = build(&tiled, "text.pmtiles", text("pop")).unwrap();
+        let bands = [Band::new(&reused, "x", 0, 1), Band::new(&rank, "x", 2, 3)];
+        let (_, warned) = build(&bands, "held.pmtiles", text("pop")).unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("rank.parquet"), "{warned:?}");
     }
 
     /// #949: a pyramid of cells alone may write `point_count` as text beside

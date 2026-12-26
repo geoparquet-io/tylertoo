@@ -355,9 +355,7 @@ def _write_wide_ids(path: Path) -> Path:
     pq.write_table(
         pa.table(
             {"geometry": points, "id": ids, "kind": ["a", "b"] * 4}
-        ).replace_schema_metadata(
-            {b"geo": json.dumps(metadata).encode()}
-        ),
+        ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()}),
         path,
     )
     return path
@@ -415,5 +413,7 @@ def test_text_ids_do_not_warn(tmp_path):
     tylertoo.overview(str(source), str(overview), min_zoom=0, max_zoom=4)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        tylertoo.export_pmtiles(str(overview), str(tmp_path / "wide.pmtiles"), string_properties=["id"])
+        tylertoo.export_pmtiles(
+            str(overview), str(tmp_path / "wide.pmtiles"), string_properties=["id"]
+        )
     assert _wide_warnings(caught) == []

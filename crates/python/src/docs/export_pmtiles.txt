@@ -32,7 +32,8 @@ Args:
     exclude_all_properties: Drop every property, writing
         geometry-only tiles. `include_properties` overrides it.
     feature_id: Integer column to use as the MVT feature ID. By default,
-        features have no ID.
+        features have no ID. For IDs past 2^53, use `string_properties`
+        with MapLibre `promoteId` instead.
     string_properties: Properties to write as text in every tile, such
         as 64-bit ids (quadbin, S2 cells) that JavaScript clients
         would round past 2^53 as numbers. Each name must be a property
@@ -151,9 +152,10 @@ Args:
         It omits FastPFOR, FSST, and shared
         dictionaries, and stores integer columns wider than {const:U32_BITS} bits
         as doubles when every value is exact (absolute value at most
-        {const:MAX_EXACT_DOUBLE_INTEGER}): GL JS reads {const:U64_BITS}-bit integers as BigInt, and style
-        expressions do not compare BigInt with numbers. The others
-        are mlt-core's profiles: `"native"` for MapLibre Native with
+        {const:MAX_EXACT_DOUBLE_INTEGER}): MapLibre GL JS before 6.21 reads
+        {const:U64_BITS}-bit integers as BigInt, which style expressions do not
+        compare with numbers. Version 6.21 and later use numbers, rounding
+        past 2^53. The others are mlt-core's profiles: `"native"` for MapLibre Native with
         every codec and stored polygon triangles; `"min-size"` for
         smallest tiles; `"diffable"` for small binary diffs between
         releases; `"fast-encoding"` for quickest encoding.

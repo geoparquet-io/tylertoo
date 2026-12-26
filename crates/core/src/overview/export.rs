@@ -510,7 +510,7 @@ pub struct ExportOptions {
             &["web", "native", "min-size", "diffable", "fast-encoding"]
         )
     ))]
-    #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since GL JS reads {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since MapLibre GL JS before 6.21 reads {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; 6.21 and later use numbers, rounding past 2^53; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
     pub mlt_profile: MltProfile,
     /// Experimental (#750): draw, under each tile's own features below the
     /// finest zoom, the area its child tiles cover, built from the finest
@@ -708,7 +708,7 @@ pub struct ExportOptions {
     ///
     /// Default `None`: features have no MVT id.
     #[cfg_attr(feature = "cli", arg(long, value_name = "COLUMN"))]
-    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. For IDs past 2^53, use `--string-property` with MapLibre `promoteId` instead. By default features have no id", long_help = None))]
     pub feature_id: Option<String>,
     /// Properties written as text in every tile (tippecanoe's
     /// `-T NAME:string`). For 64-bit ids such as quadbin or S2 cells:
@@ -2184,6 +2184,12 @@ fn export_pmtiles_validated(
         options,
         &level_zooms,
     )?;
+    if let Some(fid) = feature_id.as_ref().filter(|fid| fid.wide) {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideFeatureId {
+            count: 1,
+            name: fid.name.clone(),
+        });
+    }
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
     let member = export_member_price(&reader, &published, mean_member_bytes, options);
     let sampled = sampled_member_bytes(&reader, &published)?;
@@ -2582,7 +2588,9 @@ fn export_pmtiles_validated(
         },
         diagnostics,
     );
-    report_wide_integers(&published, feature_id.as_ref(), diagnostics);
+    for name in published.wide_integer_columns() {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
+    }
 
     #[cfg(test)]
     let work = work.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2632,26 +2640,6 @@ fn export_pmtiles_validated(
         #[cfg(test)]
         per_zoom: progress.profile.per_zoom.clone(),
     })
-}
-
-/// Name, once each, the properties the tiles hold as numbers past 2^53 (#942)
-/// and a feature id past it (#953). In either tile format GL JS reads both as
-/// doubles; before 6.21 it read an MLT property as an exact `BigInt`.
-fn report_wide_integers(
-    published: &PublishedNames,
-    feature_id: Option<&ResolvedFeatureId>,
-    sink: &crate::diagnostics::Diagnostics,
-) {
-    use crate::diagnostics::Diagnostic;
-    for name in published.wide_integer_columns() {
-        sink.once(Diagnostic::WideIntegerProperty { count: 1, name });
-    }
-    if let Some(fid) = feature_id.filter(|fid| fid.wide) {
-        sink.once(Diagnostic::WideFeatureId {
-            count: 1,
-            name: fid.name.clone(),
-        });
-    }
 }
 
 impl ExportReport {
