@@ -852,7 +852,7 @@ pub(crate) enum Stage {
     /// Inside `quantize`: projecting and flattening the parts (its parallel
     /// `quantize` site included).
     QProject,
-    /// Inside `quantize`: the counting `strip_box_pairs` sweep.
+    /// Inside `quantize`: the counting `any_meeting_pair` sweep.
     QBoxPairs1,
     /// Inside `quantize`: the storing sweep (the stored path only).
     QBoxPairs2,

@@ -60,20 +60,218 @@ pub(crate) fn any_box_pair<T: SweepCoord>(
     false
 }
 
-/// Boxes per horizontal strip in [`strip_box_pairs`].
+/// Boxes per horizontal strip in [`swept_pairs`].
 const STRIP_BOXES: usize = 256;
 
-/// Boxes from which [`par_strip_box_pairs`], and the checks a caller makes on
+/// Boxes from which [`par_meeting_pairs`], and the checks a caller makes on
 /// each box before it, run on rayon's workers.
 /// Below it the work is microseconds, less than starting the helpers costs.
 pub(crate) const PAR_BOXES: usize = 2 * STRIP_BOXES;
 
-/// Most strips [`strip_box_pairs`] cuts the boxes' y range into.
+/// Most strips [`swept_pairs`] cuts the boxes' y range into.
 const MAX_STRIPS: usize = 1024;
 
-/// Mean boxes sharing a box's x range below which [`strip_box_pairs`] keeps
+/// Mean boxes sharing a box's x range below which [`swept_pairs`] keeps
 /// the x sweep.
 const X_SWEEP_DENSITY: i64 = 8;
+
+type IBox = (i32, i32, i32, i32);
+
+/// Boxes in a [`Block`].
+const LANES: usize = 8;
+
+/// Boxes up to which [`any_meeting_pair`] compares every pair: a tree or a
+/// sort costs more.
+const PAIRWISE_BOXES: usize = 16;
+
+/// Pairs a node of a [`BoxTree`] may be expected to meet on its level before
+/// the boxes are swept instead.
+const MAX_NODE_PAIRS: f64 = 16.0;
+
+/// Every pair of [`any_box_pair`], in no fixed order and either way round:
+/// `hit` stops the search by returning true.
+///
+/// PERF (#922): edges follow each other along a ring, and parts mostly the
+/// input's spatial order, so neighbours in the list are neighbours on the
+/// tile. A tree over runs of [`LANES`] boxes then finds the pairs without a
+/// sort, comparing a box with a whole run at once. Where the list has no such
+/// order the boxes are swept ([`swept_pairs`]).
+pub(crate) fn any_meeting_pair(boxes: &[IBox], mut hit: impl FnMut(usize, usize) -> bool) -> bool {
+    if boxes.len() <= PAIRWISE_BOXES {
+        return boxes.iter().enumerate().any(|(i, a)| {
+            (i + 1..boxes.len()).any(|j| {
+                let b = &boxes[j];
+                (a.0 <= b.2) & (b.0 <= a.2) & (a.1 <= b.3) & (b.1 <= a.3) && hit(i, j)
+            })
+        });
+    }
+    match BoxTree::of(boxes) {
+        Some(tree) => tree.join(tree.root(), &mut hit),
+        None => swept_pairs(boxes, hit),
+    }
+}
+
+/// [`LANES`] boxes, a column a side, so one box is compared with all of them
+/// in a few vector instructions.
+#[derive(Clone, Copy)]
+struct Block {
+    x0: [i32; LANES],
+    y0: [i32; LANES],
+    x1: [i32; LANES],
+    y1: [i32; LANES],
+}
+
+impl Block {
+    /// Up to [`LANES`] boxes; the lanes left over meet nothing.
+    fn of(boxes: &[IBox]) -> Self {
+        let mut block = Self {
+            x0: [i32::MAX; LANES],
+            y0: [i32::MAX; LANES],
+            x1: [i32::MIN; LANES],
+            y1: [i32::MIN; LANES],
+        };
+        for (k, b) in boxes.iter().enumerate() {
+            (block.x0[k], block.y0[k], block.x1[k], block.y1[k]) = *b;
+        }
+        block
+    }
+
+    fn bounds(&self) -> IBox {
+        let min = |v: &[i32; LANES]| v.iter().fold(i32::MAX, |a, &b| a.min(b));
+        let max = |v: &[i32; LANES]| v.iter().fold(i32::MIN, |a, &b| a.max(b));
+        (min(&self.x0), min(&self.y0), max(&self.x1), max(&self.y1))
+    }
+
+    fn get(&self, k: usize) -> IBox {
+        (self.x0[k], self.y0[k], self.x1[k], self.y1[k])
+    }
+
+    /// The lanes that meet `b`, a bit each.
+    #[inline]
+    fn meeting(&self, b: IBox) -> u32 {
+        #[cfg(test)]
+        SWEEP_CANDIDATES.with(|c| c.set(c.get() + 1));
+        let mut lanes = 0;
+        for k in 0..LANES {
+            let meets = (self.x0[k] <= b.2)
+                & (b.0 <= self.x1[k])
+                & (self.y0[k] <= b.3)
+                & (b.1 <= self.y1[k]);
+            lanes |= u32::from(meets) << k;
+        }
+        lanes
+    }
+}
+
+/// Two blocks of one level, `a <= b`, whose boxes are to be paired.
+#[derive(Clone, Copy)]
+struct BlockPair {
+    level: usize,
+    a: usize,
+    b: usize,
+}
+
+/// Runs of boxes in list order, and runs of those runs, up to one block.
+/// Lane `k` of block `i` is block `LANES * i + k` of the level below, or that
+/// box on level 0.
+struct BoxTree(Vec<Vec<Block>>);
+
+impl BoxTree {
+    /// `None` where the runs overlap so much that the list has no spatial
+    /// order to use: with `m` runs a level, spread evenly, each is expected
+    /// to meet `2 * widths * heights / (m * area)` others.
+    fn of(boxes: &[IBox]) -> Option<Self> {
+        let blocks =
+            |boxes: &[IBox]| -> Vec<Block> { boxes.chunks(LANES).map(Block::of).collect() };
+        let mut levels = vec![blocks(boxes)];
+        while levels[levels.len() - 1].len() > 1 {
+            let bounds: Vec<IBox> = levels[levels.len() - 1].iter().map(Block::bounds).collect();
+            let len = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo) + 1) as f64;
+            let (mut all, mut widths, mut heights) = (bounds[0], 0.0, 0.0);
+            for b in &bounds {
+                all = (
+                    all.0.min(b.0),
+                    all.1.min(b.1),
+                    all.2.max(b.2),
+                    all.3.max(b.3),
+                );
+                widths += len(b.0, b.2);
+                heights += len(b.1, b.3);
+            }
+            let area = len(all.0, all.2) * len(all.1, all.3);
+            if 2.0 * widths * heights > MAX_NODE_PAIRS * bounds.len() as f64 * area {
+                return None;
+            }
+            levels.push(blocks(&bounds));
+        }
+        Some(Self(levels))
+    }
+
+    fn root(&self) -> BlockPair {
+        BlockPair {
+            level: self.0.len() - 1,
+            a: 0,
+            b: 0,
+        }
+    }
+
+    /// Give `hit` the meeting pairs between the entries of two blocks: boxes
+    /// on level 0, blocks of the level below above it.
+    #[inline]
+    fn entries(&self, at: BlockPair, mut hit: impl FnMut(usize, usize) -> bool) -> bool {
+        let BlockPair { level, a, b } = at;
+        let (from, to) = (&self.0[level][a], &self.0[level][b]);
+        let mut rows = if a == b {
+            (1 << LANES) - 1
+        } else {
+            from.meeting(to.bounds())
+        };
+        while rows != 0 {
+            let i = rows.trailing_zeros() as usize;
+            rows &= rows - 1;
+            let mut lanes = to.meeting(from.get(i));
+            if a == b {
+                // Each pair once; a box is no pair of its own, a block is.
+                lanes &= (!0 << i) << u32::from(level == 0);
+            }
+            while lanes != 0 {
+                let j = lanes.trailing_zeros() as usize;
+                lanes &= lanes - 1;
+                if hit(a * LANES + i, b * LANES + j) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Give `hit` every meeting pair of boxes under two blocks.
+    fn join(&self, at: BlockPair, hit: &mut impl FnMut(usize, usize) -> bool) -> bool {
+        if at.level == 0 {
+            return self.entries(at, hit);
+        }
+        let level = at.level - 1;
+        self.entries(at, |a, b| self.join(BlockPair { level, a, b }, hit))
+    }
+
+    /// The block pairs [`Self::join`] visits on the highest level that has
+    /// `count` of them, or on the lowest.
+    fn frontier(&self, count: usize) -> Vec<BlockPair> {
+        let mut pairs = vec![self.root()];
+        while pairs.len() < count && pairs[0].level > 0 {
+            let level = pairs[0].level - 1;
+            let mut below = Vec::new();
+            for &at in &pairs {
+                self.entries(at, |a, b| {
+                    below.push(BlockPair { level, a, b });
+                    false
+                });
+            }
+            pairs = below;
+        }
+        pairs
+    }
+}
 
 /// [`any_box_pair`] in horizontal strips: the same pairs, each with the same
 /// one first in `hit(i, j)`, but not in the same order. Each strip runs the
@@ -83,10 +281,7 @@ const X_SWEEP_DENSITY: i64 = 8;
 /// every box with all the boxes that share its x range, however far apart
 /// in y: on a merged feature spanning the tile (#772) that is about 170
 /// candidates per pair that meets.
-pub(crate) fn strip_box_pairs(
-    boxes: &[(i32, i32, i32, i32)],
-    mut hit: impl FnMut(usize, usize) -> bool,
-) -> bool {
+fn swept_pairs(boxes: &[(i32, i32, i32, i32)], mut hit: impl FnMut(usize, usize) -> bool) -> bool {
     let Some(s) = Strips::cut(boxes) else {
         return any_box_pair(boxes, hit);
     };
@@ -101,20 +296,38 @@ type PairHit<'a> = dyn FnMut(usize, usize) -> bool + 'a;
 /// Gives the pairs of the run at a position to a callback.
 type RunPairs<'a> = dyn Fn(usize, &mut PairHit<'_>) -> bool + Sync + 'a;
 
-/// [`strip_box_pairs`]'s pairs, each given to `found` from rayon's workers
+/// [`any_meeting_pair`]'s pairs, each given to `found` from rayon's workers
 /// in no fixed order; what it returns for them is collected (#908: one
 /// merged feature can hold a million parts).
-pub(crate) fn par_strip_box_pairs<T: Send>(
+pub(crate) fn par_meeting_pairs<T: Send>(
     boxes: &[(i32, i32, i32, i32)],
     found: impl Fn(usize, usize) -> Option<T> + Sync,
 ) -> Vec<T> {
     if boxes.len() < PAR_BOXES {
         let mut out = Vec::new();
-        any_box_pair(boxes, |i, j| {
+        any_meeting_pair(boxes, |i, j| {
             out.extend(found(i, j));
             false
         });
         return out;
+    }
+    if let Some(tree) = BoxTree::of(boxes) {
+        let work = tree.frontier(MAX_STRIPS);
+        return crate::tile_trace::wait("box_pairs", |site| {
+            crate::owner_map::owner_map(&work, |&at| {
+                site.body(|| {
+                    let mut out = Vec::new();
+                    tree.join(at, &mut |i, j| {
+                        out.extend(found(i, j));
+                        false
+                    });
+                    out
+                })
+            })
+        })
+        .into_iter()
+        .flatten()
+        .collect();
     }
     // The pairs of the runs `0..count`.
     let sweep = |count: usize, run: &RunPairs<'_>| -> Vec<T> {
@@ -180,7 +393,7 @@ fn x_run(
     false
 }
 
-/// [`strip_box_pairs`]'s cut of the boxes into horizontal strips.
+/// [`swept_pairs`]'s cut of the boxes into horizontal strips.
 struct Strips {
     /// All boxes by min x.
     order: Vec<u32>,
@@ -364,18 +577,92 @@ mod tests {
             .map(|k| (k * 10, random(100), k * 10 + 15, random(100) + 50))
             .collect();
         assert!(Strips::cut(&striped).is_some() && Strips::cut(&sparse).is_none());
+        assert!(BoxTree::of(&striped).is_none() && BoxTree::of(&sparse).is_some());
         for boxes in [&striped, &sparse] {
             let mut serial = Vec::new();
-            strip_box_pairs(boxes, |i, j| {
+            any_box_pair(boxes, |i, j| {
                 serial.push((i.min(j), i.max(j)));
                 false
             });
-            let mut parallel = par_strip_box_pairs(boxes, |i, j| Some((i.min(j), i.max(j))));
+            let mut parallel = par_meeting_pairs(boxes, |i, j| Some((i.min(j), i.max(j))));
             serial.sort_unstable();
             parallel.sort_unstable();
             assert!(!serial.is_empty());
             assert_eq!(serial, parallel);
         }
+    }
+
+    /// #922: tree, sweep and parallel sweep find the pairs of the plain
+    /// sweep, each once, whatever the boxes' order, and stop when told to.
+    #[test]
+    fn every_search_finds_the_same_pairs() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as i32
+        };
+        let (mut trees, mut sweeps) = (0, 0);
+        for case in 0..2_000 {
+            let n = random([20, 100, 700, 4_000][case % 4]) as usize;
+            let (wander, size) = (1 + random(40), 1 + random(30));
+            let (mut x, mut y) = (0, 0);
+            let boxes: Vec<IBox> = (0..n)
+                .map(|_| {
+                    // A walk, with a jump now and then or at every step.
+                    if case % 5 == 0 || random(50) == 0 {
+                        (x, y) = (random(4_000) - 2_000, random(4_000) - 2_000);
+                    }
+                    x += random(2 * wander + 1) - wander;
+                    y += random(2 * wander + 1) - wander;
+                    (x, y, x + random(size), y + random(size))
+                })
+                .collect();
+            let sorted = |found: &dyn Fn(&mut PairHit<'_>)| {
+                let mut pairs = Vec::new();
+                found(&mut |i, j| {
+                    pairs.push((i.min(j), i.max(j)));
+                    false
+                });
+                pairs.sort_unstable();
+                pairs
+            };
+            let plain = sorted(&|hit| {
+                any_box_pair(&boxes, hit);
+            });
+            assert_eq!(
+                plain,
+                sorted(&|hit| {
+                    any_meeting_pair(&boxes, hit);
+                })
+            );
+            assert_eq!(
+                plain,
+                sorted(&|hit| {
+                    swept_pairs(&boxes, hit);
+                })
+            );
+            let mut parallel = par_meeting_pairs(&boxes, |i, j| Some((i.min(j), i.max(j))));
+            parallel.sort_unstable();
+            assert_eq!(plain, parallel);
+            let mut seen = 0;
+            let stopped = any_meeting_pair(&boxes, |_, _| {
+                seen += 1;
+                seen == 3
+            });
+            assert_eq!((stopped, seen), (plain.len() >= 3, plain.len().min(3)));
+            if n > PAIRWISE_BOXES {
+                match BoxTree::of(&boxes) {
+                    Some(_) => trees += 1,
+                    None => sweeps += 1,
+                }
+            }
+        }
+        assert!(
+            trees > 100 && sweeps > 100,
+            "{trees} trees, {sweeps} sweeps"
+        );
     }
 
     /// The same boxes as i32 and as f64 meet in the same pairs, met in the

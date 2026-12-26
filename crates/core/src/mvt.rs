@@ -19,7 +19,7 @@ use geo::{
 };
 
 use crate::{
-    box_pairs::{par_strip_box_pairs, strip_box_pairs, PAR_BOXES},
+    box_pairs::{any_meeting_pair, par_meeting_pairs, PAR_BOXES},
     tile::TileBounds,
     vector_tile::{
         tile::{Feature, GeomType, Layer, Value},
@@ -565,7 +565,7 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
     };
     let components = uf_rush::UFRush::new(parts.len());
     // Tested only while the two are apart; `unite` is true for one join.
-    par_strip_box_pairs(&boxes, |i, j| {
+    par_meeting_pairs(&boxes, |i, j| {
         (!components.same(i, j)
             && clean_parts_interact(&parts[i], &parts[j], clean[i] && clean[j])
             && components.unite(i, j))
@@ -888,7 +888,7 @@ impl QuantizedPolygons {
         // Per-part degrees also give exact capacities on the stored path.
         let mut degrees = vec![0usize; parts.len()];
         let too_many = crate::tile_trace::stage(crate::tile_trace::Stage::QBoxPairs1, || {
-            strip_box_pairs(&boxes, |i, j| {
+            any_meeting_pair(&boxes, |i, j| {
                 if keys[i] == keys[j] {
                     degrees[i] += 1;
                     degrees[j] += 1;
@@ -907,7 +907,7 @@ impl QuantizedPolygons {
             let mut candidates: Vec<_> = degrees.into_iter().map(Vec::with_capacity).collect();
             slots = 0;
             crate::tile_trace::stage(crate::tile_trace::Stage::QBoxPairs2, || {
-                strip_box_pairs(&boxes, |i, j| {
+                any_meeting_pair(&boxes, |i, j| {
                     if keys[i] == keys[j] {
                         candidates[i].push((j as u32, slots));
                         candidates[j].push((i as u32, slots));

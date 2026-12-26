@@ -38,7 +38,7 @@
 //! choosing one arbitrarily as a raw positive-fill union would.
 
 use super::{edge_box, ring_area2, ring_box, segments_cross_or_overlap, segments_meet, TileRing};
-use crate::box_pairs::{any_box_pair, par_strip_box_pairs, strip_box_pairs, PAR_BOXES};
+use crate::box_pairs::{any_box_pair, any_meeting_pair, par_meeting_pairs, PAR_BOXES};
 use crate::ioverlay_clip::SERIAL_SOLVER;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
@@ -579,7 +579,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
     let mut touches: Vec<Touch> = Vec::new();
     let mut defect = None;
     if boxes.len() < PAR_CHECK_EDGES {
-        strip_box_pairs(&boxes, |i, j| {
+        any_meeting_pair(&boxes, |i, j| {
             match visit(i, j) {
                 Ok(touch) => touches.extend(touch),
                 Err(d) => defect = Some(d),
@@ -588,7 +588,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
         });
     } else {
         let found = std::sync::OnceLock::new();
-        touches = par_strip_box_pairs(&boxes, |i, j| {
+        touches = par_meeting_pairs(&boxes, |i, j| {
             if found.get().is_some() {
                 return None;
             }
@@ -719,7 +719,7 @@ fn check_lone_ring(ring: &TileRing) -> Result<(), Defect> {
         (0..n).any(|i| (i + 2..n).any(|j| boxes_meet(boxes[i], boxes[j]) && meet(i, j)))
     } else {
         let boxes: Vec<_> = ring.windows(2).map(|w| edge_box(w[0], w[1])).collect();
-        strip_box_pairs(&boxes, meet)
+        any_meeting_pair(&boxes, meet)
     };
     if touches {
         Err(Defect::RingSelfTouch)
@@ -823,7 +823,7 @@ fn holes_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
         }
         if holes.len() > 1 {
             let boxes: Vec<_> = holes.iter().map(|h| ring_box(h)).collect();
-            let nested = strip_box_pairs(&boxes, |i, j| {
+            let nested = any_meeting_pair(&boxes, |i, j| {
                 (box_within(boxes[i], boxes[j]) && locate_ring(holes[i], holes[j]) == Loc::Inside)
                     || (box_within(boxes[j], boxes[i])
                         && locate_ring(holes[j], holes[i]) == Loc::Inside)
@@ -852,7 +852,7 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
     // walk of every ring is about a step a pair.
     let most: usize = parts.iter().flat_map(|p| p.iter()).map(Vec::len).sum();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    let nested = strip_box_pairs(&boxes, |i, j| {
+    let nested = any_meeting_pair(&boxes, |i, j| {
         for (inner, outer) in [(i, j), (j, i)] {
             if box_within(boxes[inner], boxes[outer]) {
                 pairs.push((outer as u32, inner as u32));
@@ -1303,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_visit_the_sweeps_pairs_in_the_same_orientation() {
+    fn the_pair_search_visits_the_sweeps_pairs() {
         let mut seed = 0x772_u64;
         let mut next = move |m: i32| {
             seed = seed
@@ -1326,11 +1326,11 @@ mod tests {
                 .collect();
             let (mut all, mut strips) = (Vec::new(), Vec::new());
             any_box_pair(&boxes, |i, j| {
-                all.push((i, j));
+                all.push((i.min(j), i.max(j)));
                 false
             });
-            strip_box_pairs(&boxes, |i, j| {
-                strips.push((i, j));
+            any_meeting_pair(&boxes, |i, j| {
+                strips.push((i.min(j), i.max(j)));
                 false
             });
             all.sort_unstable();
