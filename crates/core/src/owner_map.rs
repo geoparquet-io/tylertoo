@@ -245,7 +245,7 @@ fn batched_map<T: Sync, R: Send>(
 /// `first` of each of `firsts`; then `then` of the results, in order, on the
 /// owner, while the helpers go on to `rest` of each of `rests`, which the owner
 /// joins. Items are claimed one at a time. The whole of it has one owner, so
-/// it parks one worker at most.
+/// it parks one worker at most. `first` is dropped before `then` runs.
 pub(crate) fn owner_map_then<A: Send, B: Sync, R: Send, S, Q: Send>(
     (firsts, first): (Vec<A>, impl Fn(A) -> R + Sync),
     then: impl FnOnce(Vec<R>) -> S,
@@ -257,7 +257,7 @@ pub(crate) fn owner_map_then<A: Send, B: Sync, R: Send, S, Q: Send>(
         return (done, rests.iter().map(rest).collect());
     }
     let firsts: Vec<_> = firsts.into_iter().map(|a| Mutex::new(Some(a))).collect();
-    let first = |a: &Mutex<Option<A>>| {
+    let first = move |a: &Mutex<Option<A>>| {
         let a = a.lock().unwrap_or_else(PoisonError::into_inner).take();
         first(a.expect("each item is mapped once"))
     };
@@ -280,6 +280,9 @@ pub(crate) fn owner_map_then<A: Send, B: Sync, R: Send, S, Q: Send>(
         });
     }
     a.finish();
+    // `a` is closed and drained, so what `first` owns is freed before the rests end.
+    drop(first_work);
+    drop(first);
     let done = then(take_slots(firsts.len(), &first_slots));
     b.finish();
     (done, take_slots(rests.len(), &rest_slots))

@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 /// Pass 2, one wave of partitions: **read the band once** (row groups pruned to
 /// the wave's combined bbox), clip every feature into its tiles across the
@@ -1124,18 +1125,17 @@ pub(super) fn finest_zoom_geometry<'g>(
     finest: Finest<'_>,
     opts: &ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> std::borrow::Cow<'g, Geometry<f64>> {
+) -> Cow<'g, Geometry<f64>> {
     use super::super::simplify::{level_tolerance, simplify_vertices_only};
     let line = matches!(geom, Geometry::LineString(_) | Geometry::MultiLineString(_));
     let factor = finest_factor(line, opts);
     let Some((zoom, pins)) = finest.filter(|_| factor > 0.0) else {
-        return std::borrow::Cow::Borrowed(geom);
+        return Cow::Borrowed(geom);
     };
     // Metres to world units, whatever the file's CRS.
     let gsd = super::super::level::gsd(zoom) / crate::tile::WEBMERC_HALF_M * HALF_WORLD;
     let tol = level_tolerance(gsd, factor);
-    simplify_vertices_only(geom, tol, pins, diagnostics)
-        .map_or(std::borrow::Cow::Borrowed(geom), std::borrow::Cow::Owned)
+    simplify_vertices_only(geom, tol, pins, diagnostics).map_or(Cow::Borrowed(geom), Cow::Owned)
 }
 
 /// The factor [`finest_zoom_geometry`] simplifies lines, or polygons, by.
@@ -1354,7 +1354,6 @@ fn finish_group(
         geom_idxs,
         rows,
     } = group;
-    let batches = &batches;
     let measure = matches!(ctx.band.profile, MemoryProfile::Auto);
     let mut held = GroupResidency {
         arrow: batches.iter().map(RecordBatch::get_array_memory_size).sum(),
@@ -1379,31 +1378,32 @@ fn finish_group(
             AttrColumns::new(&b.schema(), gi, published, ctx.feature_id)
         })
         .collect();
-    let member_chunk = |site: &crate::tile_trace::Site, mut rows: ClippedRows| {
-        site.body(|| {
-            ExportTimers::time(&timers.decode, || {
-                let input = ChunkInput {
-                    #[cfg(test)]
-                    work: ctx.work,
-                    wave,
-                    batch: &batches[rows.batch],
-                    attrs: &attrs[rows.batch],
-                    boxes: &rows.boxes,
-                };
-                collect_member_chunk(&input, rows.first, &mut rows.members).map(|c| {
-                    let members = c.buckets.iter().flatten();
-                    let bytes = if measure {
-                        members.map(member_bytes_estimate).sum()
-                    } else {
-                        0
-                    };
-                    (c, bytes)
-                })
-            })
-        })
-    };
     let t = crate::tile_trace::mark();
     crate::tile_trace::wait("fill_finish", |site| {
+        // It owns the batches, so they go before `next` is clipped.
+        let member_chunk = move |mut rows: ClippedRows| {
+            site.body(|| {
+                ExportTimers::time(&timers.decode, || {
+                    let input = ChunkInput {
+                        #[cfg(test)]
+                        work: ctx.work,
+                        wave,
+                        batch: &batches[rows.batch],
+                        attrs: &attrs[rows.batch],
+                        boxes: &rows.boxes,
+                    };
+                    collect_member_chunk(&input, rows.first, &mut rows.members).map(|c| {
+                        let members = c.buckets.iter().flatten();
+                        let bytes = if measure {
+                            members.map(member_bytes_estimate).sum()
+                        } else {
+                            0
+                        };
+                        (c, bytes)
+                    })
+                })
+            })
+        };
         let append = |chunks: Vec<Result<(ChunkMembers, usize), ExportError>>| {
             tr.chunks_core_ns += site.core_ns();
             tr.chunks_ns += crate::tile_trace::since(t);
@@ -1434,7 +1434,7 @@ fn finish_group(
             Ok(held)
         };
         crate::owner_map::owner_map_then(
-            (rows, |rows| member_chunk(site, rows)),
+            (rows, member_chunk),
             append,
             (&clip_tasks(next), |(g, range)| {
                 g.clip(range, clip_site, diagnostics)
@@ -1761,8 +1761,8 @@ pub(super) fn shared_tile_members(
     let geom = finest_zoom_geometry(src, finest, opts, diagnostics);
     let mut simplified = None;
     let whole = match geom {
-        std::borrow::Cow::Owned(_) => &mut simplified,
-        std::borrow::Cow::Borrowed(_) => whole,
+        Cow::Owned(_) => &mut simplified,
+        Cow::Borrowed(_) => whole,
     };
     feature_tile_pieces(&geom, zoom, opts, key_lo, key_hi, None, diagnostics)
         .into_iter()
@@ -1820,11 +1820,11 @@ pub(super) fn near_world_edge(bbox: &TileBounds, buffer: f64) -> bool {
 
 /// `geom` moved `shift` east. The stored copy borrows, so a large
 /// polygon on the world edge is not cloned for it.
-pub(super) fn shift_x(geom: &Geometry<f64>, shift: f64) -> std::borrow::Cow<'_, Geometry<f64>> {
+pub(super) fn shift_x(geom: &Geometry<f64>, shift: f64) -> Cow<'_, Geometry<f64>> {
     if shift == 0.0 {
-        return std::borrow::Cow::Borrowed(geom);
+        return Cow::Borrowed(geom);
     }
-    std::borrow::Cow::Owned(geom.map_coords(|c| geo::Coord {
+    Cow::Owned(geom.map_coords(|c| geo::Coord {
         x: c.x + shift,
         y: c.y,
     }))
@@ -2149,14 +2149,16 @@ pub(super) fn node_key_overlaps(node: TileCoord, inputs: &TileTarget<'_>) -> boo
     inputs.wants(crate::tile::node_id_range(node, inputs.zoom))
 }
 
-pub(super) fn split_feature_into_tiles(
+/// One node of the cascade: emit `node`'s tile when it is a leaf, or return
+/// what its children clip, borrowed when it is `cur` itself.
+fn reduce_to_node<'a>(
     node: TileCoord,
-    cur: &Geometry<f64>,
+    cur: &'a Geometry<f64>,
     cur_bbox: &TileBounds,
     inputs: TileTarget<'_>,
     ranges: &BboxTileRanges,
     out: &mut Vec<(u64, TilePiece)>,
-) {
+) -> Option<(Cow<'a, Geometry<f64>>, TileBounds)> {
     let TileTarget {
         zoom,
         opts,
@@ -2167,7 +2169,7 @@ pub(super) fn split_feature_into_tiles(
     } = inputs;
     // Prune: outside the feature's target tiles, or outside this partition.
     if !node_overlaps_ranges(node, zoom, ranges) || !node_key_overlaps(node, &inputs) {
-        return;
+        return None;
     }
 
     let tb = tile_box(node);
@@ -2178,7 +2180,7 @@ pub(super) fn split_feature_into_tiles(
         // feature's target set; enforce the exact partition key window here.
         let key = tile_key(node.x, node.y, zoom);
         if !inputs.wants(key..=key) {
-            return;
+            return None;
         }
         // Fast path (H3(c) lever 4): a feature whose bbox lies entirely within
         // the buffered tile is unaffected by clipping — emit as-is. For a
@@ -2202,73 +2204,107 @@ pub(super) fn split_feature_into_tiles(
         ) {
             out.push((key, TilePiece::Clipped(clipped)));
         }
-        return;
+        return None;
     }
 
     // Internal node: shrink `cur` to this node's buffered bounds before
     // splitting, so each child clips an already-halved geometry. Clipping to
     // `node ± buffer` (not the bare node) preserves the superset chain that
     // makes the cascade equal to a direct leaf clip.
-    let children = node.children().expect("non-leaf node has children");
     if bbox_within_buffered(cur_bbox, &tb, buffer) {
         // Feature already inside this node's buffered bounds — no clip needed;
         // descend with the same geometry (this is what makes the coarse top of
         // the pyramid essentially free).
-        fanout_children(children, node.z, cur, cur_bbox, inputs, ranges, out);
-    } else if let Some(clipped) = clip_geometry_simple(
+        return Some((Cow::Borrowed(cur), *cur_bbox));
+    }
+    let clipped = clip_geometry_simple(
         cur,
         &tb,
         buffer,
         assume_simple,
         opts.simple_clip_fastpath,
         diagnostics,
-    ) {
-        let cbbox = match clipped.bounding_rect() {
-            Some(r) => TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y),
-            None => return,
-        };
-        fanout_children(children, node.z, &clipped, &cbbox, inputs, ranges, out);
-    }
-    // else: `cur` does not intersect this node's buffered bounds — whole
-    // subtree pruned.
+    )?;
+    let r = clipped.bounding_rect()?;
+    let bbox = TileBounds::new(r.min().x, r.min().y, r.max().x, r.max().y);
+    // `None` above: `cur` does not intersect this node's buffered bounds —
+    // whole subtree pruned.
+    Some((Cow::Owned(clipped), bbox))
 }
 
-/// Recurse into a node's four children with `child_geom` (already reduced to the
-/// parent's buffered bounds). Near the top of a large cascade (issue #237, RC4),
-/// or under a piece of [`CASCADE_PARALLEL_COORDS`] vertices, the four subtrees
-/// run as separate Rayon tasks; otherwise it stays sequential. Emission order is irrelevant:
-/// `finish_group` buckets members by tile key, and a feature emits at
-/// most one member per key, so parallel interleaving cannot change the archive.
-pub(super) fn fanout_children(
-    children: [TileCoord; 4],
-    node_z: u8,
-    child_geom: &Geometry<f64>,
-    child_bbox: &TileBounds,
+/// Whether a node at `node_z` hands its children, each clipping `geom`, to
+/// other workers: near the top of a large cascade (issue #237, RC4), or under
+/// a piece of [`CASCADE_PARALLEL_COORDS`] vertices (M1, #817).
+fn cascade_forks(node_z: u8, zoom: u8, geom: &Geometry<f64>) -> bool {
+    (zoom - node_z) as u32 > CASCADE_PARALLEL_DEPTH
+        || geom.coords_count() >= CASCADE_PARALLEL_COORDS
+}
+
+/// Clip `cur` into the tiles under `node`. A node that forks starts a flat
+/// walk: every node of a depth is one item of one map, whatever its parent.
+/// Emission order is irrelevant: `finish_group` buckets members by tile key,
+/// and a feature emits at most one member per key.
+///
+/// #922: nested maps parked an owner per forking node, 23 workers of 64 at
+/// once on NZ parcels; this parks one per feature.
+pub(super) fn split_feature_into_tiles(
+    node: TileCoord,
+    cur: &Geometry<f64>,
+    cur_bbox: &TileBounds,
     inputs: TileTarget<'_>,
     ranges: &BboxTileRanges,
     out: &mut Vec<(u64, TilePiece)>,
 ) {
-    let TileTarget { zoom, .. } = inputs;
-    // M1 (#817): each child clips the whole parent piece, so a huge piece
-    // forks at any depth; the four subtrees' members are appended in child
-    // order, as the sequential loop emits them.
-    if (zoom - node_z) as u32 > CASCADE_PARALLEL_DEPTH
-        || child_geom.coords_count() >= CASCADE_PARALLEL_COORDS
-    {
-        #[cfg(test)]
-        CASCADE_FORKS.with(|c| c.set(c.get() + 1));
-        // #922: an owner's wait, so a fill's clip never takes up a tile.
-        let subtrees = crate::owner_map::owner_map_into(children.to_vec(), |child| {
-            let mut members = Vec::new();
-            split_feature_into_tiles(child, child_geom, child_bbox, inputs, ranges, &mut members);
-            members
-        });
-        for mut members in subtrees {
-            out.append(&mut members);
-        }
-    } else {
+    let Some((geom, bbox)) = reduce_to_node(node, cur, cur_bbox, inputs, ranges, out) else {
+        return;
+    };
+    let (geom, bbox) = (&*geom, &bbox);
+    let children = node.children().expect("non-leaf node has children");
+    if !cascade_forks(node.z, inputs.zoom, geom) {
         for child in children {
-            split_feature_into_tiles(child, child_geom, child_bbox, inputs, ranges, out);
+            split_feature_into_tiles(child, geom, bbox, inputs, ranges, out);
+        }
+        return;
+    }
+    #[cfg(test)]
+    CASCADE_FORKS.with(|c| c.set(c.get() + 1));
+    // The nodes of one depth, each with the piece it clips (`None`: `geom`).
+    type Piece = Option<Arc<(Geometry<f64>, TileBounds)>>;
+    let mut depth: Vec<(TileCoord, Piece)> = children.map(|c| (c, None)).into();
+    while !depth.is_empty() {
+        let walked = crate::owner_map::owner_map_into(depth, |(node, piece)| {
+            let (mut members, mut deeper) = (Vec::new(), Vec::new());
+            let (cur, cur_bbox) = piece.as_deref().map_or((geom, bbox), |(g, b)| (g, b));
+            if let Some((clipped, b)) =
+                reduce_to_node(node, cur, cur_bbox, inputs, ranges, &mut members)
+            {
+                let piece = match clipped {
+                    Cow::Owned(g) => Some(Arc::new((g, b))),
+                    Cow::Borrowed(_) => piece.clone(),
+                };
+                let (cur, cur_bbox) = piece.as_deref().map_or((geom, bbox), |(g, b)| (g, b));
+                let children = node.children().expect("non-leaf node has children");
+                if cascade_forks(node.z, inputs.zoom, cur) {
+                    deeper.extend(children.map(|c| (c, piece.clone())));
+                } else {
+                    for child in children {
+                        split_feature_into_tiles(
+                            child,
+                            cur,
+                            cur_bbox,
+                            inputs,
+                            ranges,
+                            &mut members,
+                        );
+                    }
+                }
+            }
+            (members, deeper)
+        });
+        depth = Vec::new();
+        for (mut members, mut deeper) in walked {
+            out.append(&mut members);
+            depth.append(&mut deeper);
         }
     }
 }
