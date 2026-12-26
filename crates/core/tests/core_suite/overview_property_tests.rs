@@ -39,7 +39,7 @@
 //!
 //! ```text
 //! PROPTEST_CASES=4096 cargo test --package tylertoo-core \
-//!     --test overview_property_tests
+//!     --test core_suite overview_property_tests::
 //! ```
 
 use std::collections::HashMap;

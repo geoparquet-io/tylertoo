@@ -46,18 +46,8 @@ use tylertoo_core::internal::overview::export::{export_pmtiles, ExportError, Exp
 use tylertoo_core::internal::overview::reader::ReaderError;
 use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions};
 
-// Shared fixture writers, compiled straight from the crate's in-tree test
-// module rather than copied: `overview::testutil` is `pub(crate)` (invisible
-// to this integration-test crate), but it depends only on std and external
-// crates, so `#[path]` can include the same source here and the two can't
-// drift. Not every helper in it is used by this binary.
-mod levels_support;
-#[expect(
-    dead_code,
-    reason = "#779: this test binary uses a subset of the shared fixture writers"
-)]
-#[path = "../src/overview/testutil.rs"]
-mod testutil;
+use crate::levels_support;
+use crate::testutil;
 
 use levels_support::{near, published_names, Levels};
 use testutil::{write_input, write_input_with_f64};

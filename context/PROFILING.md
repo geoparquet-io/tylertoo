@@ -640,7 +640,7 @@ the run and elapsed it there, so `pass1` silently covered the assignment,
 all of pass 2 and `writer.finish()` (≈ `total`), the four over-counted
 `total` by ~2×, `pass1.rows_per_sec` was wrong by the same factor, and the
 assignment — the single largest phase on a planet-scale run — had no entry
-at all. `crates/cli/tests/profile_json_dump.rs::profile_json_written_and_parses`
+at all. `crates/cli/tests/cli_suite/profile_json_dump.rs::profile_json_written_and_parses`
 asserts the partition.
 
 > **`pass2.stage_secs.read` changed meaning in #536.** It is now the *summed
@@ -1086,7 +1086,7 @@ sampler's closing snapshot is what gives it an entry.
 waves below it, each by the members it holds. `per_zoom[].wave_width` is the
 width a level ran at.
 
-`crates/cli/tests/profile_json_dump.rs` covers this section:
+`crates/cli/tests/cli_suite/profile_json_dump.rs` covers this section:
 
 - `profile_json_written_and_parses` runs `tiles`. It
   asserts that both lines share one `run_id` and have the right `phase`, and

@@ -23,10 +23,8 @@ use geo::{
 use tylertoo_core::internal::overview::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
 use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions};
 
-mod mvt_support;
-#[expect(dead_code, reason = "only the input writer is needed here")]
-#[path = "../src/overview/testutil.rs"]
-mod testutil;
+use crate::mvt_support;
+use crate::testutil;
 
 use mvt_support::{raw_tiles, tile_features, EXTENT};
 

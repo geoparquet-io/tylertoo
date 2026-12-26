@@ -5,8 +5,7 @@ use std::process::Command;
 use tylertoo_io::open_parquet;
 use tylertoo_io::test_support::ArrowWriter;
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 #[test]
 #[expect(

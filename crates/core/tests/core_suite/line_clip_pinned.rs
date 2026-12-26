@@ -30,7 +30,7 @@
 //!   z12 `0xbb55_0c07_303c_8bbe` and z14 `0xd28a_ce50_39c3_0db2`.
 //!
 //! Run with:
-//!   cargo test --package tylertoo-core --test `line_clip_pinned` -- --nocapture
+//!   `cargo test --package tylertoo-core --test core_suite line_clip_pinned:: -- --nocapture`
 
 #![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
 

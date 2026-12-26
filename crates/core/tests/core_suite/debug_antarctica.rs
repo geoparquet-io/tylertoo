@@ -1,6 +1,6 @@
 //! Debug test to find which tile(s) cause `i_overlay` issues (if any).
 //!
-//! Run with: cargo test --release -p tylertoo-core --test `debug_antarctica` -- --nocapture
+//! Run with: `cargo test --release -p tylertoo-core --test core_suite debug_antarctica:: -- --nocapture`
 
 #![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
 
@@ -48,7 +48,7 @@ fn load_antarctica() -> Option<MultiPolygon<f64>> {
 }
 
 #[test]
-#[ignore = "manual investigation requiring /tmp/antarctica.wkb"] // Run explicitly with: cargo test --release -p tylertoo-core --test debug_antarctica -- --ignored --nocapture
+#[ignore = "manual investigation requiring /tmp/antarctica.wkb"] // Run explicitly with: cargo test --release -p tylertoo-core --test core_suite debug_antarctica:: -- --ignored --nocapture
 fn find_problematic_tiles() {
     let mp = match load_antarctica() {
         Some(mp) => mp,
