@@ -1738,7 +1738,7 @@ mod tests {
         // reaches one. The gap must still prune, and a box past +180° that
         // lands on the west lobe must still select.
         let query = |bbox: [f64; 4]| {
-            let q = crate::overview::convert::BboxQuery::new(&bbox, Crs::Epsg4326);
+            let q = crate::overview::convert::BboxQuery::new(&bbox);
             crate::overview::convert::select_input_row_groups_any(&metadata, q.boxes())
         };
         assert!(
@@ -2391,6 +2391,110 @@ mod tests {
                     "pruned the only row group although {read_column} has a matching point: \
                      read_pts={read_pts:?} filter={filter:?} selected={selected:?}"
                 );
+            }
+        }
+    }
+
+    mod mercator_pruning_props {
+        use super::*;
+        use crate::overview::convert::{select_input_row_groups_any, BboxQuery};
+        use proptest::prelude::*;
+
+        /// One row group whose statistics are the lon/lat box of `pts`: the
+        /// covering column's, or the native ones, which with `date_line` hold
+        /// only the short way round (`xmin > xmax`).
+        fn row_group(pts: &[(f64, f64)], native: bool, date_line: bool) -> ParquetMetaData {
+            let min = |v: &mut dyn Iterator<Item = f64>| v.fold(f64::INFINITY, f64::min);
+            let max = |v: &mut dyn Iterator<Item = f64>| v.fold(f64::NEG_INFINITY, f64::max);
+            let (y0, y1) = (
+                min(&mut pts.iter().map(|p| p.1)),
+                max(&mut pts.iter().map(|p| p.1)),
+            );
+            let mut x = (
+                min(&mut pts.iter().map(|p| p.0)),
+                max(&mut pts.iter().map(|p| p.0)),
+            );
+            if date_line && x.0 < 0.0 && x.1 >= 0.0 {
+                x = (
+                    min(&mut pts.iter().map(|p| p.0).filter(|x| *x >= 0.0)),
+                    max(&mut pts.iter().map(|p| p.0).filter(|x| *x < 0.0)),
+                );
+            }
+            let spec = TieredRowGroupSpec {
+                covering: (!native).then_some((x.0, y0, x.1, y1)),
+                native: native.then_some((x.0, x.1, y0, y1)),
+                num_rows: 1,
+            };
+            metadata_with_tiered_stats(None, !native, &[spec])
+        }
+
+        /// The group's box in meters holds every projected vertex, and a query
+        /// of `reach` meters around any vertex, or around its copy a world
+        /// width away, keeps the group.
+        fn check(pts: &[(f64, f64)], native: bool, date_line: bool, reach: f64) {
+            let md = row_group(pts, native, date_line);
+            let b = crate::resolved_schema::ResolvedSchema::from_metadata(&md)
+                .unwrap()
+                .mercator_bounds(0)
+                .expect("the group has statistics");
+            for &(lng, lat) in pts {
+                let (x, y) = crate::world::lnglat_to_metres(lng, lat);
+                let in_x = if b.xmin <= b.xmax {
+                    b.xmin <= x && x <= b.xmax
+                } else {
+                    x >= b.xmin || x <= b.xmax
+                };
+                assert!(
+                    in_x && b.ymin <= y && y <= b.ymax,
+                    "({lng}, {lat}) is outside {b:?}"
+                );
+                let near = [x - reach, y - reach, x + reach, y + reach];
+                assert_eq!(
+                    select_input_row_groups_any(&md, BboxQuery::in_mercator(near).boxes()),
+                    vec![0],
+                    "({lng}, {lat}) dropped by a query around it"
+                );
+            }
+        }
+
+        /// The poles, the 89.9 limit, the world's edge and the date line.
+        #[test]
+        fn projected_box_holds_the_edges_of_the_world() {
+            let pts = [
+                (-180.0, -90.0),
+                (180.0, 90.0),
+                (0.0, 89.9),
+                (0.0, 85.05112877980659),
+                (179.5, 60.0),
+                (-179.5, 60.0),
+            ];
+            for native in [false, true] {
+                check(&pts, native, false, 0.0);
+            }
+            check(&pts[4..], true, true, 0.0);
+        }
+
+        proptest! {
+            /// #870: convert prunes in meters from lon/lat statistics.
+            #[test]
+            fn projected_box_never_drops_a_vertex_of_its_row(
+                pts in proptest::collection::vec(
+                    (
+                        prop_oneof![8 => -180.0f64..=180.0, 1 => Just(-180.0), 1 => Just(180.0)],
+                        prop_oneof![
+                            8 => -90.0f64..=90.0,
+                            1 => Just(-90.0),
+                            1 => Just(90.0),
+                            2 => 84.0f64..=90.0,
+                        ],
+                    ),
+                    1..8,
+                ),
+                native in any::<bool>(),
+                date_line in any::<bool>(),
+                reach in prop_oneof![Just(0.0f64), 0.0f64..1.0e6],
+            ) {
+                check(&pts, native, native && date_line, reach);
             }
         }
     }

@@ -88,16 +88,6 @@ fn covering_fast_path_requires_footer_statistics_in_crs_range() {
             accepted,
             "{values:?}, {statistics}, {crs}"
         );
-        // A serialized descriptor cannot bypass validation of the actual footer.
-        let persisted = with_descriptor(&md, resolved.footer_json().unwrap());
-        assert_eq!(
-            ResolvedSchema::auto_zoom_covering(
-                [&ResolvedSchema::from_metadata(&persisted).unwrap()],
-                &Diagnostics::silent()
-            )
-            .is_some(),
-            accepted
-        );
     }
 }
 
@@ -212,10 +202,6 @@ fn native_metadata(crs: Option<&str>) -> ParquetMetaData {
     ParquetMetaData::new(FileMetaData::new(2, 0, None, None, schema, None), vec![])
 }
 
-fn with_descriptor(md: &ParquetMetaData, json: String) -> ParquetMetaData {
-    with_kv(md, RESOLVED_SCHEMA_KEY, json)
-}
-
 fn with_kv(md: &ParquetMetaData, key: &str, json: String) -> ParquetMetaData {
     let file = md.file_metadata();
     let mut kv = file.key_value_metadata().cloned().unwrap_or_default();
@@ -250,17 +236,6 @@ fn native_logical_type_resolves_shape_and_crs_without_geo_key() {
         assert_eq!(descriptor.crs(), expected);
         assert!(!descriptor.crs_info().assumed_wgs84);
     }
-}
-
-#[test]
-fn persisted_descriptor_cannot_change_the_declared_crs() {
-    let md = native_metadata(Some("EPSG:3857"));
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["crs"]["identifier"] = Value::String("EPSG:4326".into());
-    json["crs"]["is_wgs84"] = Value::Bool(true);
-    let tampered = with_descriptor(&md, json.to_string());
-    assert!(ResolvedSchema::from_metadata(&tampered).is_err());
 }
 
 #[test]
@@ -300,7 +275,7 @@ fn multipart_auto_zoom_requires_the_same_usable_covering_in_every_part() {
 }
 
 #[test]
-fn geometry_name_disagreement_identifies_only_an_annotated_alternative() {
+fn the_primary_column_wins_over_the_name_geometry() {
     use arrow_schema::Field;
     let resolve = |annotated| {
         let mut alternative = Field::new("geometry", DataType::Binary, true);
@@ -325,32 +300,12 @@ fn geometry_name_disagreement_identifies_only_an_annotated_alternative() {
     };
     let annotated = resolve(true);
     assert_eq!(annotated.geometry_name(), Some("SHAPE"));
-    assert_eq!(annotated.geometry_name_disagreement(), Some("geometry"));
     let property = resolve(false);
     assert_eq!(property.geometry_name(), Some("SHAPE"));
-    assert_eq!(property.geometry_name_disagreement(), None);
 }
 
 #[test]
-fn persisted_descriptor_round_trips_and_checks_indices() {
-    let md = native_metadata(None);
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let json = descriptor.footer_json().unwrap();
-    assert_eq!(
-        ResolvedSchema::from_metadata(&with_descriptor(&md, json.clone()))
-            .unwrap()
-            .geometry_name(),
-        Some("SHAPE")
-    );
-    let mut json: Value = serde_json::from_str(&json).unwrap();
-    json["geometry_index"] = Value::from(99);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-    json["geometry_name"] = Value::Null;
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-}
-
-#[test]
-fn persisted_descriptor_round_trips_a_resolved_primary_fallback() {
+fn a_primary_column_the_file_lacks_falls_back_to_its_geometry() {
     let md = native_metadata(None);
     let file = md.file_metadata();
     let geo = serde_json::json!({
@@ -371,55 +326,6 @@ fn persisted_descriptor_round_trips_a_resolved_primary_fallback() {
     let resolved = ResolvedSchema::from_metadata(&md).unwrap();
     assert_eq!(resolved.primary_column(), Some("missing"));
     assert_eq!(resolved.geometry_name(), Some("SHAPE"));
-    let json = resolved.footer_json().unwrap();
-    let restored = ResolvedSchema::from_metadata(&with_descriptor(&md, json.clone())).unwrap();
-    assert_eq!(restored.footer_json().unwrap(), json);
-}
-
-#[test]
-fn persisted_descriptor_rejects_each_altered_fact() {
-    let md = native_metadata(None);
-    let resolved = ResolvedSchema::from_metadata(&md).unwrap();
-    let json: Value = serde_json::from_str(&resolved.footer_json().unwrap()).unwrap();
-    for (field, value) in [
-        ("descriptor_version", serde_json::json!(2)),
-        ("fields", serde_json::json!([])),
-        ("geometry_index", serde_json::json!(99)),
-        ("geometry_name", serde_json::json!("other")),
-        ("primary_column", serde_json::json!("other")),
-        ("geometry_columns", serde_json::json!([])),
-        ("properties", serde_json::json!([99])),
-        ("version", serde_json::json!("9.0.0")),
-        ("renames", serde_json::json!({"other": "SHAPE"})),
-        ("geo_json", serde_json::json!("null")),
-        ("source_is_subset", serde_json::json!(true)),
-    ] {
-        let mut altered = json.clone();
-        altered[field] = value;
-        let restored = ResolvedSchema::from_metadata(&with_descriptor(&md, altered.to_string()));
-        assert!(restored.is_err(), "accepted altered {field}");
-    }
-}
-
-#[test]
-fn persisted_descriptor_cannot_hide_properties() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/invariants/shape-column.parquet");
-    let md = tylertoo_io::read_parquet_metadata(&std::fs::File::open(path).unwrap()).unwrap();
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    assert!(!descriptor.properties().is_empty());
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["properties"] = serde_json::json!([]);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
-}
-
-#[test]
-fn persisted_descriptor_cannot_claim_a_spatial_subset() {
-    let md = native_metadata(None);
-    let descriptor = ResolvedSchema::from_metadata(&md).unwrap();
-    let mut json: Value = serde_json::from_str(&descriptor.footer_json().unwrap()).unwrap();
-    json["source_is_subset"] = Value::Bool(true);
-    assert!(ResolvedSchema::from_metadata(&with_descriptor(&md, json.to_string())).is_err());
 }
 
 #[test]
@@ -471,7 +377,7 @@ fn native_declared_crs_has_no_assumption_diagnostics() {
 }
 
 #[test]
-fn transformed_schema_preserves_crs_and_only_records_this_conversions_renames() {
+fn transformed_schema_preserves_crs_and_the_first_name_of_a_column() {
     let mut descriptor =
         ResolvedSchema::from_metadata(&native_metadata(Some("EPSG:3857"))).unwrap();
     descriptor
@@ -489,7 +395,7 @@ fn transformed_schema_preserves_crs_and_only_records_this_conversions_renames() 
     assert_eq!(transformed.geometry_index(), Some(0));
     assert_eq!(
         transformed.renames(),
-        &BTreeMap::from([("geom".into(), "SHAPE".into())])
+        &BTreeMap::from([("geom".into(), "old_shape".into())])
     );
 }
 
@@ -571,4 +477,58 @@ fn native_column_implies_2_0_so_missing_geo_version_does_not_warn() {
     let sink = crate::diagnostics::Diagnostics::silent();
     resolved.record_diagnostics(&sink);
     assert_eq!(sink.snapshot().len(), 1);
+}
+
+/// Two columns of the data whose names differ only in case, both renamed: a
+/// name means the one it spells, whichever of the two publishes under it.
+#[test]
+fn a_renamed_column_is_found_by_its_exact_name_first() {
+    let field = |name: &str| arrow_schema::Field::new(name, DataType::Int64, true);
+    let overviews = r#"{"generalization":{"renamed_columns":
+        {"LEVEL__":"LEVEL","level_":"level","gone":"Level"}}}"#;
+    let schema = Schema::new_with_metadata(
+        vec![field("level_"), field("LEVEL__")],
+        [(
+            crate::overview::level::OVERVIEWS_KEY.to_owned(),
+            overviews.to_owned(),
+        )]
+        .into(),
+    );
+    let named = |name| super::file_name(&schema, name);
+    assert_eq!(named("level").as_deref(), Some("level_"));
+    assert_eq!(named("LEVEL").as_deref(), Some("LEVEL__"));
+    assert_eq!(named("Level"), None);
+    assert_eq!(named("level_"), None);
+}
+
+/// Every earlier rename is carried over, also of names that differ only in
+/// case, but not over a column that has the name itself.
+#[test]
+fn a_transform_carries_every_earlier_name() {
+    let field = |name: &str| arrow_schema::Field::new(name, DataType::Int64, true);
+    let overviews = r#"{"generalization":{"renamed_columns":
+        {"Extent_":"Extent","extent__":"extent","kind_":"kind","gone_":"gone"}}}"#;
+    let geometry = arrow_schema::Field::new("geometry", DataType::Binary, true);
+    let schema = Schema::new_with_metadata(
+        vec![
+            field("Extent_"),
+            field("extent__"),
+            field("kind_"),
+            field("kind"),
+            geometry,
+        ],
+        [(
+            crate::overview::level::OVERVIEWS_KEY.to_owned(),
+            overviews.to_owned(),
+        )]
+        .into(),
+    );
+    let resolved = ResolvedSchema::resolve(&schema).unwrap();
+    let carried = resolved.transformed(schema.into(), &[]);
+    let carried: Vec<_> = carried
+        .renames()
+        .iter()
+        .map(|(to, from)| (&**to, &**from))
+        .collect();
+    assert_eq!(carried, [("Extent_", "Extent"), ("extent__", "extent")]);
 }

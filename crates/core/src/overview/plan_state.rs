@@ -121,8 +121,8 @@ pub(super) const PLAN_META_KEY: &str = "tylertoo:convert_plan";
 /// a length-prefixed JSONL partition before IPC, outside resident metadata.
 /// v7 adds the `--cluster-categories` labels and per-entry counts (#827).
 /// v8 replaces the coalesce line scratch with the chain tables built from it
-/// (#546).
-pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
+/// (#546). v10 holds positions in Web Mercator meters for every input (#870).
+pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
 
 /// The first bytes of every plan artifact, ahead of the Arrow IPC payload.
 ///
@@ -131,7 +131,7 @@ pub(super) const PLAN_FORMAT_VERSION: u32 = 9;
 /// not a plan" and "this plan is damaged" *before* handing a single byte to
 /// an Arrow decoder — a byte-flip sweep over a real 10.5 KB artifact panicked
 /// inside arrow's buffer/IPC decoders at 11 of 203 positions (#512).
-pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x09";
+pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x0a";
 
 /// The format-independent part of [`PLAN_MAGIC`]: everything but the trailing
 /// version byte.
@@ -747,6 +747,7 @@ pub(super) fn rebase_plan_for_shard(
         .count();
     let ratio = shard_cursor as f64 / plan_cursor as f64;
     plan.totals.geom_bytes = (plan.totals.geom_bytes as f64 * ratio).round() as u64;
+    plan.totals.geometry_sizes.prorate(ratio);
     // The per-level winner counts are a *sizing hint* downstream
     // (`partition_emitted_levels` → `EmitLevel::hint` → the writer's row-group
     // sizing), so a one-sixteenth shard carrying the global count would size
@@ -917,7 +918,6 @@ fn options_digest(o: &ConvertOptions) -> BTreeMap<String, String> {
     let mut put = |k: &str, v: String| {
         m.insert(k.to_string(), v);
     };
-    put("mode", format!("{:?}", o.mode));
     put("levels", format!("{:?}", o.levels));
     put("gsd_base", format!("{:?}", o.gsd_base));
     put("assign", format!("{:?}", o.assign));
@@ -998,6 +998,10 @@ pub(super) struct PlanTotals {
     /// Total Arrow byte size of the encoded geometry column across the scan
     /// (#305): sizes pass 2's RAM-vs-spill decision.
     pub geom_bytes: u64,
+    /// What the disk estimate prices a level from. Only the low-disk warning
+    /// reads it, so a plan without it still loads.
+    #[serde(default)]
+    pub geometry_sizes: super::disk::GeometrySizes,
     /// Pass-1 diagnostics, replayed through the run's sink when loading a plan.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Exact pre-assignment source losses.
@@ -1166,7 +1170,7 @@ pub(super) struct ConvertPlan {
     pub fingerprint: Fingerprint,
     /// The resolved level plan: `(gsd, zoom)` per planned level.
     pub level_specs: Vec<(f64, Option<u8>)>,
-    /// Per-level winner counts, cumulative in duplicating mode.
+    /// Per-level winner counts, cumulative.
     pub counts: Vec<usize>,
     /// Index of the canonical (finest) planned level.
     pub finest: usize,
@@ -1736,13 +1740,12 @@ impl ConvertPlan {
         //
         // The other sections were audited for the same hole and are already
         // closed: `carriers` is bounded by `meta.num_levels` in
-        // `rebuild_carriers` and its row values are only ever `binary_search`ed
-        // (`CarrierRows::contains`); the coalesce sections are length-matched against each
-        // other in `rebuild_coalesce` and their row values key a `HashMap`; the
-        // cluster sections are length-matched in `rebuild_cluster_tables` and
-        // are likewise `HashMap`-keyed by row. Polygon `areas` never reach the
-        // artifact — they are consumed into `carriers` before the plan is
-        // built. `min_levels` and `kinds` are the only two indexed by raw row.
+        // `rebuild_carriers`; the coalesce sections are length-matched against
+        // each other in `rebuild_chains`; the rows both name are checked
+        // below; the cluster sections are length-matched in
+        // `rebuild_cluster_tables` and only key a `HashMap` by row. Polygon
+        // `areas` never reach the artifact — they are consumed into `carriers`
+        // before the plan is built.
         if let Some(kinds) = &kinds {
             if kinds.len() != min_levels.len() {
                 return Err(plan_err(
@@ -1773,6 +1776,22 @@ impl ConvertPlan {
         } else {
             None
         };
+        // #870: pass 2 indexes the row tables by these rows (`RowLevels::draw`).
+        let chain_reps = chains.iter().flat_map(|c| &c.entries).map(|c| c.rep);
+        let named = carriers
+            .iter()
+            .flat_map(super::accumulate::CarrierRows::iter)
+            .chain(chain_reps);
+        if let Some(row) = named.max().filter(|&row| row >= min_levels.len()) {
+            return Err(plan_err(
+                path,
+                &format!(
+                    "does not match itself: a carrier or chain is input row {row}, but section \
+                     \"min_levels\" holds {} row(s) — re-create the plan with --save-plan.",
+                    min_levels.len(),
+                ),
+            ));
+        }
         let junctions = u64_section(&batch, "junctions", path)?
             .map(|keys| {
                 JunctionNodes::from_sorted(keys)
@@ -2397,7 +2416,7 @@ mod tests {
     fn tiny_fingerprint() -> Fingerprint {
         Fingerprint {
             tylertoo_version: env!("CARGO_PKG_VERSION").to_string(),
-            options: BTreeMap::from([("mode".to_string(), "Duplicating".to_string())]),
+            options: BTreeMap::from([("cluster".to_string(), "false".to_string())]),
             inputs: vec![InputFingerprint {
                 path: "/tmp/in.parquet".to_string(),
                 byte_len: Some(1234),
@@ -2526,6 +2545,7 @@ mod tests {
                 n_points: 2,
                 n_polygons: 2,
                 geom_bytes: 4096,
+                geometry_sizes: Default::default(),
                 diagnostics: vec![
                     crate::diagnostics::Diagnostic::AntimeridianSuspect { count: 1 },
                     crate::diagnostics::Diagnostic::SharedBordersUnpinned { count: 1 },
@@ -2961,13 +2981,10 @@ mod tests {
         let mut changed = tiny_fingerprint();
         changed
             .options
-            .insert("mode".to_string(), "Partitioning".to_string());
+            .insert("cluster".to_string(), "true".to_string());
         let err = touched_err(&saved, &changed);
-        assert!(err.contains("option mode"), "names the field: {err}");
-        assert!(
-            err.contains("Duplicating") && err.contains("Partitioning"),
-            "{err}"
-        );
+        assert!(err.contains("option cluster"), "names the field: {err}");
+        assert!(err.contains("false") && err.contains("true"), "{err}");
 
         // A knob that did not exist when the plan was saved is also caught.
         let mut extra = tiny_fingerprint();
@@ -3235,6 +3252,8 @@ mod tests {
         }
         totals.insert("diagnostics".into(), serde_json::json!([]));
         totals.insert("source_losses".into(), serde_json::json!([]));
+        // A null reads as an absent field: room for a longer version.
+        meta.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let mut updated = serde_json::to_string(&meta).unwrap();
         assert!(updated.len() <= original.len());
         updated.extend(std::iter::repeat_n(' ', original.len() - updated.len()));
@@ -3634,7 +3653,7 @@ mod tests {
             "{name}: the overview GeoParquet must be byte-identical"
         );
         assert_eq!(report_a.input_features, report_b.input_features, "{name}");
-        assert_eq!(report_a.total_rows, report_b.total_rows, "{name}");
+        assert_eq!(report_a.drawn_features, report_b.drawn_features, "{name}");
         assert_eq!(report_a.total_vertices, report_b.total_vertices, "{name}");
         assert_eq!(report_a.levels.len(), report_b.levels.len(), "{name}");
         assert_eq!(
@@ -3645,7 +3664,10 @@ mod tests {
             report_a.wrapped_features, report_b.wrapped_features,
             "{name}"
         );
-        assert!(report_a.total_rows > 0, "{name}: the fixture produced rows");
+        assert!(
+            report_a.drawn_features > 0,
+            "{name}: the fixture produced rows"
+        );
 
         // ...and the archive exported from each is byte-identical too.
         let pm_a = dir.path().join("a.pmtiles");
@@ -3686,6 +3708,32 @@ mod tests {
             meta["totals"]["n_rows"] = serde_json::json!(n - 1);
         }
         forge(path, &serde_json::to_string(&meta).unwrap(), columns);
+    }
+
+    /// #870: carrier rows and chain representatives index the row tables, so
+    /// one past them is refused at load, not a panic in pass 2.
+    #[test]
+    fn load_refuses_a_carrier_or_chain_past_the_last_row() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let rows = tiny_plan().min_levels.len();
+        let load = |edit: &dyn Fn(&mut ConvertPlan)| {
+            let mut plan = tiny_plan();
+            edit(&mut plan);
+            plan.save(f.path()).unwrap();
+            ConvertPlan::load(f.path())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        load(&|_| ()).unwrap();
+        for edit in [
+            (&|p: &mut ConvertPlan| p.carriers[0] = vec![0, rows].into()) as &dyn Fn(&mut _),
+            &|p: &mut ConvertPlan| {
+                p.chains.as_mut().unwrap().entries.last_mut().unwrap().rep = rows
+            },
+        ] {
+            let err = load(edit).unwrap_err();
+            assert!(err.contains(&format!("input row {rows}")), "{err}");
+        }
     }
 
     /// The review's first forge probe, end to end: a checksum-VALID plan
@@ -3924,7 +3972,6 @@ mod tests {
             read_batch_size: 999,
             in_flight_batches: 3,
             full_column_stats: true,
-            cogp_compat_key: true,
             spill_dir: Some(std::path::PathBuf::from("/tmp/elsewhere")),
             ..base.clone()
         };

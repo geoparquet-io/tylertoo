@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use arrow_array::{BinaryArray, Int32Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{BinaryArray, Int32Array, RecordBatch, StringArray, StructArray, UInt64Array};
+use arrow_schema::{DataType, Field, Fields, Schema};
+use parquet::basic::Encoding;
 use tylertoo_io::{open_parquet, overview_writer, OverviewCompression, OverviewWriteOptions};
 
 #[test]
@@ -22,10 +23,12 @@ fn overview_writer_preserves_pruning_statistics_and_manual_row_groups() {
     .unwrap();
     for full_column_stats in [false, true] {
         let options = OverviewWriteOptions {
+            blob_leaves: Vec::new(),
             compression: OverviewCompression::Zstd(3),
             full_column_stats,
             geometry_columns: vec!["shape".into()],
             covering_columns: vec!["shape_bbox".into()],
+            delta_leaves: vec![],
         };
         let mut file = tempfile::tempfile().unwrap();
         let mut writer = overview_writer(&mut file, schema.clone(), &schema, &options).unwrap();
@@ -43,15 +46,92 @@ fn overview_writer_preserves_pruning_statistics_and_manual_row_groups() {
     }
 }
 
+/// #840: an overview's per-level geometries are children of one struct, and
+/// a setting on the top-level column does not reach them.
+#[test]
+fn overview_writer_leaves_blob_children_plain() {
+    let child = || BinaryArray::from(vec![b"same".as_slice(); 100]);
+    let fields: Fields = ["l0", "l1"]
+        .map(|n| Field::new(n, DataType::Binary, true))
+        .to_vec()
+        .into();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "levels",
+        DataType::Struct(fields.clone()),
+        false,
+    )]));
+    let column = StructArray::new(fields, vec![Arc::new(child()), Arc::new(child())], None);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+    let options = OverviewWriteOptions {
+        blob_leaves: vec![vec!["levels".into(), "l0".into()]],
+        compression: OverviewCompression::Lz4,
+        full_column_stats: true,
+        geometry_columns: vec![],
+        covering_columns: vec![],
+        delta_leaves: vec![],
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    let mut writer = overview_writer(&mut file, schema.clone(), &schema, &options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let source = open_parquet(file).unwrap();
+    let group = source.metadata().row_group(0);
+    let plain = |i: usize| {
+        let c = group.column(i);
+        (
+            c.dictionary_page_offset().is_none(),
+            c.statistics().is_none(),
+        )
+    };
+    assert_eq!(plain(0), (true, true), "the blob child");
+    assert_eq!(plain(1), (false, false), "its unlisted sibling");
+}
+
+/// #870: a dictionary of numbers that hardly repeat overflows and is written
+/// for nothing.
+#[test]
+fn overview_writer_delta_encodes_the_leaves_it_is_told_to() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("row", DataType::UInt64, false),
+        Field::new("other", DataType::UInt64, false),
+    ]));
+    let column = || Arc::new(UInt64Array::from_iter_values(0..100));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column(), column()]).unwrap();
+    let options = OverviewWriteOptions {
+        blob_leaves: vec![],
+        compression: OverviewCompression::Lz4,
+        full_column_stats: false,
+        geometry_columns: vec![],
+        covering_columns: vec![],
+        delta_leaves: vec![vec!["row".into()]],
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    let mut writer = overview_writer(&mut file, schema.clone(), &schema, &options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let source = open_parquet(file).unwrap();
+    let group = source.metadata().row_group(0);
+    let how = |i: usize| {
+        let c = group.column(i);
+        let delta = c.encodings().any(|e| e == Encoding::DELTA_BINARY_PACKED);
+        (delta, c.dictionary_page_offset().is_some())
+    };
+    assert_eq!((how(0), how(1)), ((true, false), (false, true)));
+    assert!(group.column(0).statistics().is_some(), "reads prune by it");
+    assert_eq!(source.build().unwrap().next().unwrap().unwrap(), batch);
+}
+
 #[test]
 fn overview_writer_rejects_invalid_compression_before_writing() {
     let schema = Arc::new(Schema::empty());
     let mut bytes = Vec::new();
     let options = OverviewWriteOptions {
+        blob_leaves: Vec::new(),
         compression: OverviewCompression::Zstd(i32::MAX),
         full_column_stats: false,
         geometry_columns: vec![],
         covering_columns: vec![],
+        delta_leaves: vec![],
     };
     assert!(overview_writer(&mut bytes, schema.clone(), &schema, &options).is_err());
     assert!(bytes.is_empty());

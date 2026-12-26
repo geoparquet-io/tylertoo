@@ -709,7 +709,6 @@ def read_profile(path: Path) -> dict:
         if rec.get("phase") == "export":
             ex = rec.get("export", {})
             out["export"] = {
-                "mode": ex.get("mode"),
                 "phase_walls": ex.get("phase_walls"),
                 "stage_secs": ex.get("stage_secs"),
                 "true_peak_mib": (ex.get("rss_sampler") or {}).get("true_peak_mib"),

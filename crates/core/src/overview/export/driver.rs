@@ -71,58 +71,43 @@ pub(super) fn plan_level_groups(
 }
 
 /// The level groups `plans` export in ([`plan_level_groups`]) and how each
-/// runs. Its members in flight are capped at `member_cap`, bounded by the
-/// largest wave of any level but never below [`PARTITION_WAVE_MIN`]
-/// partitions of `partition_target` (the narrowest full wave the serial loop
-/// holds), so a small export's levels all overlap. Collected members wait,
-/// valve and MVT workspace included, until their level encodes, so members
-/// in flight past the largest wave raise the export's peak above the serial
-/// loop's, here by at most the slack below. The cap bounds members in
-/// flight, not the group, so a group whose encodes keep up still overlaps
-/// every level.
+/// runs. `auto` and `speed` hold up to `member_cap` members in flight,
+/// encoded tiles not yet written included ([`InFlight::queued_share`]): the
+/// members that wait let later waves and levels encode while the last giant
+/// tiles before them finish.
 ///
-/// Under `auto` and `speed` the cap adds [`WAVE_SLACK_PERMILLE`] to the
-/// largest wave, within `member_cap`: the next level is admitted once the
-/// members before it have at most the slack left, so their last tiles no
-/// longer idle the pool. With the finest level in the group
-/// ([`plan_level_groups`]) its collect overlaps the coarser levels' last
-/// encodes: 3–11% less levels wall for up to 4% (59–116 MiB) more peak
-/// RSS on moldova, lines, wideprops and brmt.
-///
-/// A multi-wave level's waves overlap (#817). Under `bounded` a group that
-/// holds one caps at the largest wave plus the slack, with no
-/// [`PARTITION_WAVE_MIN`] floor, which its plan priced in (#815). A group of
-/// single-wave levels keeps the floor and no slack, so a small export's
-/// levels still overlap and bounded's peak does not rise. A `member_cap` of
-/// 0 is the serial schedule.
+/// `bounded` keeps the serial loop's peak. A group that holds a multi-wave
+/// level caps at the export's largest wave plus [`WAVE_SLACK_PERMILLE`],
+/// which its plan priced in (#815), and encodes one wave ahead of the write
+/// (#817). A group of single-wave levels caps at the largest of them, never
+/// below [`PARTITION_WAVE_MIN`] partitions of `partition_target` (the
+/// narrowest full wave the serial loop holds), so a small export's levels
+/// still overlap. A `member_cap` of 0 is the serial schedule.
 pub(super) fn group_schedule(
     member_cap: usize,
     plans: &[LevelPlan],
     partition_target: usize,
     profile: MemoryProfile,
 ) -> (Vec<std::ops::Range<usize>>, GroupGate) {
-    let largest_wave = plans
-        .iter()
-        .flat_map(|plan| {
-            plan.waves()
-                .map(|wave| wave.iter().map(|p| p.members).sum::<usize>())
-        })
-        .max()
-        .unwrap_or(0);
-    // Bounded keeps the serial loop's peak: no slack past its largest
-    // single-wave level and no group past the member cap.
     let overlap = profile != MemoryProfile::Bounded;
-    let floored = largest_wave.max(partition_target.saturating_mul(PARTITION_WAVE_MIN));
-    let single_wave_cap = member_cap.min(if overlap {
-        with_wave_slack(floored)
+    let (cap, single_wave_cap) = if overlap {
+        (member_cap, member_cap)
     } else {
-        floored
-    });
-    // Bounded's multi-wave levels plan at a quarter target, so the floor
-    // would let a guard-narrowed level's waves past what was priced.
-    let cap = match profile {
-        MemoryProfile::Bounded => member_cap.min(with_wave_slack(largest_wave)),
-        _ => single_wave_cap,
+        let largest_wave = plans
+            .iter()
+            .flat_map(|plan| {
+                plan.waves()
+                    .map(|wave| wave.iter().map(|p| p.members).sum::<usize>())
+            })
+            .max()
+            .unwrap_or(0);
+        // Multi-wave levels plan at a quarter target, so the floor would let
+        // a guard-narrowed level's waves past what was priced.
+        let floored = largest_wave.max(partition_target.saturating_mul(PARTITION_WAVE_MIN));
+        (
+            member_cap.min(with_wave_slack(largest_wave)),
+            member_cap.min(floored),
+        )
     };
     let gate = GroupGate {
         cap,
@@ -177,35 +162,6 @@ pub(super) struct CheckpointCtx<'a> {
     pub(super) coarsest_zoom: u8,
 }
 
-/// The #235 single-read fill's member-store backing when the caller did not
-/// force one: the profile's choice, by the rule convert's sinks use
-/// ([`sink_backing`]): `speed` RAM, `bounded` spill, `auto` the
-/// RAM-vs-spill estimate over every level's buffered members (#788).
-pub(super) fn fill_backing(
-    scans: &[LevelScan],
-    num_levels: usize,
-    profile: MemoryProfile,
-    budget: &MemoryBudget,
-    mean_member_bytes: Option<u64>,
-) -> SinkBacking {
-    let buffered_rows: usize = scans.iter().map(|s| s.feature_count).sum();
-    let b = sink_backing(
-        budget,
-        profile,
-        Mode::Partitioning,
-        buffered_rows,
-        None,
-        mean_member_bytes,
-        None,
-    );
-    log::info!(target: LOG_TARGET,
-        "[export] pass2 single-read fan-out (#235): ~{buffered_rows} buffered \
-         member row(s) across {num_levels} level(s), {} → {b:?}",
-        profile.as_str(),
-    );
-    b
-}
-
 /// Export-wide mutable state threaded through the per-level loop as one
 /// `&mut` (keeps `export_pmtiles_impl` under clippy's function-length
 /// ceiling). Two owners, kept apart on purpose:
@@ -232,7 +188,7 @@ pub(super) struct ExportProgress {
     pub(super) profile: ExportProfile,
     /// #571: the continuous background sampler, running only when
     /// `TYLERTOO_PROFILE_JSON` is set — catches an intra-phase peak (e.g. the
-    /// partitioning-mode fill, or a single dense level's wave loop) that the
+    /// coarse levels' shared fill, or a single dense level's wave loop) that the
     /// `end_*` boundary samples below cannot see, the same gap #571 fixed on
     /// the convert side. `None`, no thread, when profiling is off.
     pub(super) rss_sampler: Option<RssSampler>,
@@ -311,12 +267,6 @@ impl ExportProgress {
         self.sample_boundary_rss();
     }
 
-    /// Close the partitioning-mode fill phase wall and sample RSS.
-    pub(super) fn end_fill(&mut self, t_fill: Instant) {
-        self.profile.walls.fill = t_fill.elapsed().as_secs_f64();
-        self.sample_boundary_rss();
-    }
-
     /// Close the finalize phase wall and sample RSS.
     pub(super) fn end_finalize(&mut self, t_finalize: Instant) {
         self.profile.walls.finalize = t_finalize.elapsed().as_secs_f64();
@@ -357,7 +307,6 @@ pub(super) struct ExportProfile {
 pub(super) struct ExportProfileTarget<'a> {
     pub(super) output: &'a Path,
     pub(super) layer_name: &'a str,
-    pub(super) mode: &'a str,
     pub(super) partition_wave_width: usize,
     /// Start of the whole export: `phase_walls.total` is elapsed from here.
     pub(super) start: Instant,
@@ -376,7 +325,6 @@ impl ExportProfile {
             ExportProfileJsonInputs {
                 output: target.output,
                 layer_name: target.layer_name,
-                mode: target.mode,
                 phase_walls: self.walls,
                 total_secs: target.start.elapsed().as_secs_f64(),
                 stage_secs: self.timers.stage_secs(),
@@ -401,30 +349,14 @@ impl ExportProfile {
 /// include/exclude, matched on the published names. #443: `--feature-id` is
 /// resolved (withholding its column from the tile properties and
 /// `vector_layers`) and every row of the file checked, so a bad id fails in
-/// seconds with its true overview-file row, not after the coarser levels
+/// seconds with its row in the converted input, not after the coarser levels
 /// export.
 pub(super) fn resolve_export_columns(
-    (reader, band): (&OverviewReader, BandRead<'_>),
+    (reader, band): (&OverviewFile, BandRead<'_>),
     options: &ExportOptions,
     level_zooms: &[u8],
 ) -> Result<ResolvedColumns, ExportError> {
-    let geom_idx =
-        reader
-            .resolved_schema()
-            .geometry_index()
-            .ok_or_else(|| ExportError::NoGeometryColumn {
-                path: Some(reader.path().display().to_string()),
-            })?;
-    if let Some(by_name) = reader.resolved_schema().geometry_name_disagreement() {
-        log::warn!(target: LOG_TARGET,
-            "[export] tiling geometry column {:?}, the file's `primary_column`, not {:?}, \
-             which its name suggests; an overview converted before #675 may declare the \
-             wrong one when its input had several geometry columns: re-convert it if \
-             the tiles show the wrong geometry",
-            reader.schema().field(geom_idx).name(),
-            by_name
-        );
-    }
+    let geom_idx = reader.geometry_index();
     let schema = reader.schema();
     let clustering = reader
         .meta()
@@ -521,14 +453,21 @@ pub(crate) fn check_columns(
     {
         return Ok(Ok(()));
     }
-    let Some((overview, convert)) = predicted_overview(source, convert)? else {
+    let Some((overview, renamed)) = predicted_overview(source, convert)? else {
         return Ok(Ok(()));
     };
     let (schema, Some(geom_idx)) = (overview.schema(), overview.geometry_index()) else {
         return Ok(Ok(()));
     };
-    let options = without_category_counts(options, &convert);
-    let clustering = clustering_provenance(&convert);
+    // The tiles restore a renamed column's name where it is free (#359).
+    let mut first = renamed.clone();
+    if let Some(column) = &mut first.cluster_categories {
+        if let Some(source) = overview.renames().get(column) {
+            column.clone_from(source);
+        }
+    }
+    let options = without_category_counts(options, &[convert, &renamed, &first]);
+    let clustering = clustering_provenance(&renamed);
     let resolve = |suppressed: HashSet<String>| {
         let mut names = PublishedNames::from_renames(overview.renames(), schema, suppressed);
         names.geometry = overview.geometry_name().map(str::to_owned);
@@ -559,7 +498,7 @@ pub(crate) fn check_columns(
     // The export withholds the counter when no line merged (#379), which
     // frees its name for an input column that was moved aside from it.
     let counted = resolve(HashSet::new());
-    if counted.is_err() && convert.coalesce_lines {
+    if counted.is_err() && renamed.coalesce_lines {
         let withheld = HashSet::from([COALESCED_COUNT_COLUMN.to_string()]);
         return Ok(resolve(withheld).or(counted));
     }
@@ -577,25 +516,34 @@ pub(crate) fn check_category_order(
     let FeatureOrder::Column { name, .. } = order else {
         return Ok(());
     };
-    let reader = OverviewReader::open(overview)?;
+    let reader = OverviewFile::open(overview)?;
+    let renames = reader.resolved_schema().renames();
     let Some(categories) = reader
         .meta()
         .generalization
         .as_ref()
         .and_then(|g| g.clustering.as_ref())
         .and_then(|c| c.categories.as_ref())
-        .filter(|c| is_category_count(&c.column, name))
+        .filter(|c| {
+            is_category_count(&c.column, name)
+                || (renames.get(&c.column)).is_some_and(|source| is_category_count(source, name))
+        })
     else {
         return Ok(());
     };
+    let published = PublishedNames::from_reader(&reader);
+    if published_property_names(reader.schema(), &published).contains(name) {
+        return Ok(());
+    }
     let columns: Vec<String> = categories
         .values
         .iter()
-        .map(|value| categories.count_column(value))
+        .map(|value| {
+            published
+                .publish(&categories.count_column(value))
+                .to_string()
+        })
         .collect();
-    if columns.contains(name) {
-        return Ok(());
-    }
     Err(ExportError::FeatureOrderColumn {
         name: name.clone(),
         available: columns
@@ -608,8 +556,8 @@ pub(crate) fn check_category_order(
 
 /// `options` without the `--cluster-categories` count columns it names:
 /// their labels are values of the data.
-fn without_category_counts(options: &ExportOptions, convert: &ConvertOptions) -> ExportOptions {
-    let count = |name: &str| writes_category_count(convert, name);
+fn without_category_counts(options: &ExportOptions, converts: &[&ConvertOptions]) -> ExportOptions {
+    let count = |name: &str| converts.iter().any(|c| writes_category_count(c, name));
     let mut options = options.clone();
     options.feature_id = options.feature_id.filter(|name| !count(name));
     options.string_properties.retain(|name| !count(name));
@@ -633,7 +581,7 @@ pub(super) struct ResolvedColumns {
 /// Everything one level's pass-2 render reads besides the writer and the
 /// member store.
 pub(super) struct ExportLevelCtx<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     /// How the band is read: [`read_band`].
     pub(super) band: BandRead<'a>,
     /// This level's scan-pass result (feature count, bounds, tile counts).
@@ -642,7 +590,7 @@ pub(super) struct ExportLevelCtx<'a> {
     pub(super) plan: &'a LevelPlan,
     pub(super) level_idx: usize,
     pub(super) num_levels: usize,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
     /// The resolved `--feature-id` column (#443), if any.
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
@@ -658,9 +606,9 @@ pub(super) struct ExportLevelCtx<'a> {
     /// member store is filled: once, into a one-level [`MemberStore`]
     /// (#740), or, `None`, once per wave.
     pub(super) level_read: Option<LevelRead>,
-    /// Resident bytes of one member, the price a level group's cap is sized
-    /// at ([`queued_members`]), when known.
-    pub(super) member_bytes: Option<u64>,
+    /// What one member costs, the price a level group's cap is sized at, when
+    /// known.
+    pub(super) member: Option<MemberPrice>,
     /// #802: the finest level's junction pins ([`finest_level_pins`]).
     pub(super) pins: Option<&'a JunctionNodes>,
     /// #768: the valve floors, with `--valve-scope smooth|zoom`.
@@ -677,7 +625,7 @@ impl<'a> ExportLevelCtx<'a> {
             reader: self.reader,
             band: self.band,
             level_idx: self.level_idx,
-            crs: self.crs,
+            plane: self.plane,
             zoom: self.plan.zoom,
             opts: self.options,
             gzip_cache: self.gzip_cache,
@@ -719,6 +667,7 @@ pub(super) fn export_level(
         start,
         ..
     } = *level;
+    store = store.filter(|s| s.holds(level_idx));
     let zoom = plan.zoom;
     let timers = &progress.profile.timers;
 
@@ -831,16 +780,28 @@ pub(super) fn build_fills_if_asked(
     }
     // #788: the builder's workspace, from the export-wide ledger, returned
     // once the map is built; the map itself is held per zoom from then on.
+    let price = Price::new(1, PriceBasis::Measured);
+    let want = coverage_fill::WORKSPACE_WANT_BYTES;
+    // A tile larger than the grant is not a failure while the host has room.
+    let limit = budget
+        .affordable(options.profile, MemoryPhase::Fill, price)
+        .min(want);
     let grant = budget.fit(
         options.profile,
         MemoryPhase::Fill,
-        Price::new(1, PriceBasis::Measured),
-        coverage_fill::WORKSPACE_WANT_BYTES,
+        price,
+        want,
         coverage_fill::WORKSPACE_FLOOR_BYTES,
     );
     let t_fill = crate::tile_trace::mark();
-    let built =
-        coverage_fill::build_fill_map(last, first.plan.zoom, grant.bytes(), timers, diagnostics);
+    let built = coverage_fill::build_fill_map(
+        last,
+        first.plan.zoom,
+        grant.bytes(),
+        limit as u64,
+        timers,
+        diagnostics,
+    );
     crate::tile_trace::span("fill", t_fill, || serde_json::json!({ "kind": "coverage" }));
     budget.release(grant);
     built.map(Some)
@@ -850,6 +811,7 @@ pub(super) fn build_fills_if_asked(
 /// one was filled, and the run's budget, which grants a multi-wave level's
 /// own store (#740).
 pub(super) struct LevelMemory<'s> {
+    /// It may hold the coarser levels alone ([`MemberStore::holds`]).
     pub(super) store: Option<&'s mut MemberStore>,
     pub(super) budget: &'s mut MemoryBudget,
 }
@@ -935,7 +897,7 @@ pub(super) fn injected_fault(
 /// A group of one single-wave level, or of one multi-wave level when
 /// `gate.waves` is off (the serial oracle), is [`export_level`]
 /// unchanged. Otherwise the calling thread collects every wave of every
-/// level in order, as the serial loop does: the single-read store's wave,
+/// level in order, as the serial loop does: the coarse levels' shared store's wave,
 /// a multi-wave level's one-level store (#740, filled as the level starts),
 /// or one [`collect_wave`] read. Each collected wave then encodes in its own
 /// Rayon task while the next one is collected, so a z3 tile no longer waits
@@ -943,10 +905,10 @@ pub(super) fn injected_fault(
 /// pool until the next wave is read (#817).
 ///
 /// [`InFlight`] bounds the members collected and not yet encoded, and under
-/// `auto` and `speed` the encoded tiles still waiting to be written. A wave
-/// of a multi-wave level also waits until every wave but the one before it
-/// is written, so at most two of its waves' tiles wait on a slower coarser
-/// one; under `bounded` a group's single-wave levels are bounded by the
+/// `auto` and `speed` the encoded tiles still waiting to be written. Under
+/// `bounded` a wave of a multi-wave level instead waits until every wave but
+/// the one before it is written, so at most two of its waves' tiles wait on a
+/// slower coarser one, and a group's single-wave levels are bounded by the
 /// group's sum.
 ///
 /// A multi-wave level's one-level store fills as soon as the collect
@@ -955,7 +917,7 @@ pub(super) fn injected_fault(
 /// ([`GroupGate::overlap`]). Under `bounded` it fills once the group
 /// holds no members, as the serial loop does.
 ///
-/// The collect stays on the calling thread because the legacy read blocks on
+/// The collect stays on the calling thread because the per-wave read blocks on
 /// a channel (see [`scoped_pipe`]). In a Rayon task it would park a worker,
 /// and a worker waiting in a nested join could pick up another level's read
 /// and block under it.
@@ -999,14 +961,7 @@ pub(super) fn export_level_group(
         reports: Vec::with_capacity(levels.len()),
         error: None,
     });
-    let in_flight = InFlight {
-        queue: QueueCharge::new(gate.overlap, levels[0].member_bytes),
-        ..InFlight::new(if levels.iter().any(|level| level_waves(level.plan) > 1) {
-            gate.cap
-        } else {
-            gate.single_wave_cap
-        })
-    };
+    let in_flight = InFlight::for_group(levels, gate, store.as_deref());
     let collected = rayon::in_place_scope(|scope| -> Result<(), (usize, ExportError)> {
         // The group's ordinal of the next wave to collect.
         let mut unit = 0;
@@ -1016,6 +971,7 @@ pub(super) fn export_level_group(
                 break;
             }
             injected_fault(level, fail_level).map_err(|e| (i, e))?;
+            let mut store = store.as_deref_mut().filter(|s| s.holds(level.level_idx));
             let multi_wave = level_waves(level.plan) > 1;
             let mut level_store = None;
             let mut grants = Vec::new();
@@ -1047,25 +1003,24 @@ pub(super) fn export_level_group(
                     Ok(t_fill.elapsed().as_secs_f64())
                 };
                 // Under `auto` and `speed` the store fills at once, while the
-                // levels before it still encode: the gate keeps their members
-                // and this level's waves within its cap together, so the
-                // store's wave grant is the cap, not this level's widest wave.
-                // A wave the gate let past the cap because nothing else was
-                // held can still be in flight: the grant then covers it, and
-                // no wave of this level is admitted until it is released.
+                // levels before it still encode.
                 let fill_start = Instant::now();
                 let fill_secs = if early {
-                    fill(gate.cap.max(in_flight.held()))?
+                    fill(gate.early_fill_grant(in_flight.held(), level.plan))?
                 } else {
                     0.0
                 };
                 if multi_wave {
-                    gate_wait(("window_wait", level, w), &in_flight, || {
-                        in_flight.wait_until(|| {
-                            let c = lock_commit(&commit, &timers);
-                            c.error.is_some() || c.written + 1 >= unit
+                    if !gate.overlap {
+                        // `bounded` does not charge the tiles queued for the
+                        // write, so it stays one wave ahead of it.
+                        gate_wait(("window_wait", level, w), &in_flight, || {
+                            in_flight.wait_until(|| {
+                                let c = lock_commit(&commit, &timers);
+                                c.error.is_some() || c.written + 1 >= unit
+                            });
                         });
-                    });
+                    }
                     if lock_commit(&commit, &timers).error.is_some() {
                         break 'levels;
                     }
@@ -1078,7 +1033,7 @@ pub(super) fn export_level_group(
                         drop(in_flight.wait_for(|held| held == 0));
                     });
                 }
-                let held = gate_wait(("admit_wait", level, w), &in_flight, || {
+                let mut held = gate_wait(("admit_wait", level, w), &in_flight, || {
                     in_flight.admit(wave.iter().map(|p| p.members).sum())
                 });
                 // The level's wall starts with its fill.
@@ -1102,6 +1057,9 @@ pub(super) fn export_level_group(
                     diagnostics,
                 )
                 .map_err(|e| (i, e))?;
+                held.collected(&buckets);
+                #[cfg(test)]
+                tally_charge(level.work, &held, &buckets);
                 trace_wave("collected", level, w);
                 // The fill is timed on its own: an early one does not count
                 // the waits between it and the wave's admission.
@@ -1130,7 +1088,8 @@ pub(super) fn export_level_group(
                         }
                         #[cfg(test)]
                         if (i, w) == (0, 0) {
-                            stall_first_wave(level.work, commit, levels.len());
+                            let waves = levels.iter().map(|l| level_waves(l.plan)).sum();
+                            stall_first_wave(level.work, commit, waves);
                         }
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let t_encode = Instant::now();
@@ -1193,6 +1152,18 @@ pub(super) fn export_level_group(
     commit.into_reports()
 }
 
+/// [`ExportWorkTally::wave_charges`].
+#[cfg(test)]
+fn tally_charge(work: &Mutex<ExportWorkTally>, held: &Admitted<'_>, buckets: &[Vec<PackedMember>]) {
+    let QueueCharge::Bytes(price) = held.gate.queue else {
+        return;
+    };
+    let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+    let charge = (held.charged() as u64 * price, bytes as u64);
+    let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
+    work.wave_charges.push(charge);
+}
+
 /// [`Pass2Knobs::hold_for_fill`]: wait up to 2 s for level `next`'s store
 /// to start filling, and count it in
 /// [`ExportWorkTally::fills_beside_encode`] if it does. The start, not the
@@ -1216,7 +1187,7 @@ pub(super) fn hold_for_fill(work: &Mutex<ExportWorkTally>, next: usize) {
 }
 
 /// [`Pass2Knobs::stall_first_wave`]: wait up to 2 s for every later wave of
-/// a group of `waves` single-wave levels to wait on this one.
+/// a group of `waves` waves to wait on this one.
 #[cfg(test)]
 pub(super) fn stall_first_wave(
     work: &Mutex<ExportWorkTally>,
@@ -1321,11 +1292,21 @@ pub(super) struct GroupGate {
     pub(super) single_wave_cap: usize,
     pub(super) waves: bool,
     /// `auto` and `speed`: fill a multi-wave level's one-level store before
-    /// waiting for the levels before it, its wave grant sized at `cap`, or at
-    /// the members still in flight when an oversized wave holds more; and
+    /// waiting for the levels before it ([`Self::early_fill_grant`]); and
     /// keep each encoded wave's share of the cap until it is written
     /// ([`EncodedWave::queued`]).
     pub(super) overlap: bool,
+}
+
+impl GroupGate {
+    /// The members an early fill of `plan`'s store leaves room for: what the
+    /// gate lets its waves and the `held` members in flight hold together.
+    /// A wave the gate let past the cap because nothing else was held is
+    /// covered too; no wave of `plan` is admitted until it is released.
+    fn early_fill_grant(self, held: usize, plan: &LevelPlan) -> usize {
+        let own: usize = plan.partitions.iter().map(|p| p.members).sum();
+        self.cap.min(held.saturating_add(own)).max(held)
+    }
 }
 
 /// The waves `plan` exports in, at least one: an empty level writes its
@@ -1350,6 +1331,8 @@ pub(super) struct InFlight {
     pub(super) freed: std::sync::Condvar,
     /// What an encoded partition keeps of the cap until written.
     pub(super) queue: QueueCharge,
+    /// The mean bytes of the last collected wave's members, 0 before one.
+    pub(super) measured: Mutex<u64>,
 }
 
 /// What an encoded partition keeps of a level group's [`InFlight`] cap until
@@ -1360,8 +1343,8 @@ pub(super) enum QueueCharge {
     Off,
     /// The partition's members: the member price is unknown.
     Members,
-    /// The tiles' bytes at this many bytes a member, the price the cap was
-    /// sized at.
+    /// The tiles' bytes at this many bytes a member, what the cap holds a
+    /// waiting member at.
     Bytes(u64),
 }
 
@@ -1380,6 +1363,8 @@ impl QueueCharge {
 /// encode's tail; the rest when its encode task drops it, panicking or not.
 pub(super) struct Admitted<'g> {
     pub(super) gate: &'g InFlight,
+    /// The mean bytes its members are charged at.
+    pub(super) mean: u64,
     pub(super) remaining: Mutex<usize>,
     /// The encoded partitions' share of the cap, not yet taken by
     /// [`Self::take_queued`].
@@ -1387,6 +1372,25 @@ pub(super) struct Admitted<'g> {
 }
 
 impl Admitted<'_> {
+    /// Charge the wave what its collected members weigh, not what they were
+    /// admitted at.
+    pub(super) fn collected(&mut self, buckets: &[Vec<PackedMember>]) {
+        let members: usize = buckets.iter().map(Vec::len).sum();
+        if members == 0 || !matches!(self.gate.queue, QueueCharge::Bytes(_)) {
+            return;
+        }
+        let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+        self.mean = (bytes as u64).div_ceil(members as u64);
+        *self.gate.lock_mean() = self.mean;
+        let charge = self.gate.charge(members, self.mean);
+        let remaining = self
+            .remaining
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.gate
+            .settle(std::mem::replace(remaining, charge), charge);
+    }
+
     /// Release up to `members` of the admitted members (a partition's
     /// collected count can differ from its planned one) once they encoded
     /// to `tiles`, keeping their [`InFlight::queued_share`] of the cap in
@@ -1396,11 +1400,20 @@ impl Admitted<'_> {
             .remaining
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let freed = members.min(*remaining);
+        let freed = self.gate.charge(members, self.mean).min(*remaining);
         *remaining -= freed;
         let share = self.gate.queued_share(freed, tiles);
         *self.queued.lock().unwrap_or_else(PoisonError::into_inner) += share;
         self.gate.settle(freed, share);
+    }
+
+    /// What the wave still takes of the cap.
+    #[cfg(test)]
+    pub(super) fn charged(&self) -> usize {
+        *self
+            .remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The encoded partitions' share of the cap, which the caller now
@@ -1411,12 +1424,43 @@ impl Admitted<'_> {
 }
 
 impl InFlight {
+    /// The gate of the group of `levels`, its queued tiles charged at what
+    /// its cap prices a member at.
+    fn for_group(
+        levels: &[ExportLevelCtx<'_>],
+        gate: GroupGate,
+        store: Option<&MemberStore>,
+    ) -> Self {
+        let multi_wave = levels.iter().any(|level| level_waves(level.plan) > 1);
+        Self {
+            queue: QueueCharge::new(gate.overlap, held_member_bytes(store, levels[0].member)),
+            ..Self::new(if multi_wave {
+                gate.cap
+            } else {
+                gate.single_wave_cap
+            })
+        }
+    }
+
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
             held: Mutex::new(0),
             freed: std::sync::Condvar::new(),
             queue: QueueCharge::Off,
+            measured: Mutex::new(0),
+        }
+    }
+
+    /// What `members` of `mean` bytes take of the cap: more than their number
+    /// when they are dearer than the price behind it.
+    pub(super) fn charge(&self, members: usize, mean: u64) -> usize {
+        match self.queue {
+            QueueCharge::Bytes(price) if mean > price => {
+                let bytes = (members as u64).saturating_mul(mean);
+                usize::try_from(bytes.div_ceil(price)).unwrap_or(usize::MAX)
+            }
+            _ => members,
         }
     }
 
@@ -1466,13 +1510,21 @@ impl InFlight {
         held
     }
 
+    pub(super) fn lock_mean(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.measured.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Admit a wave of `members`, charged as the last one until [`Admitted::collected`].
     pub(super) fn admit(&self, members: usize) -> Admitted<'_> {
-        let mut held = self.wait_for(|h| h == 0 || h.saturating_add(members) <= self.cap);
-        *held += members;
+        let mean = *self.lock_mean();
+        let charge = self.charge(members, mean);
+        let mut held = self.wait_for(|h| h == 0 || h.saturating_add(charge) <= self.cap);
+        *held = held.saturating_add(charge);
         drop(held);
         Admitted {
             gate: self,
-            remaining: Mutex::new(members),
+            mean,
+            remaining: Mutex::new(charge),
             queued: Mutex::new(0),
         }
     }
@@ -1531,7 +1583,7 @@ pub(super) fn lock_commit<'g, 'a>(
 }
 
 /// Collect wave `w` of `level`, bucketed per partition: from `store` (the
-/// level's own one-level store when `own`, else the single-read store), or
+/// level's own one-level store when `own`, else the coarse levels' shared store), or
 /// one [`collect_wave`] read. An empty wave has no buckets.
 pub(super) fn collect_unit(
     store: Option<&mut MemberStore>,
@@ -1539,7 +1591,7 @@ pub(super) fn collect_unit(
     (w, wave): (usize, &[Partition]),
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Vec<Member>>, ExportError> {
+) -> Result<Vec<Vec<PackedMember>>, ExportError> {
     if wave.is_empty() {
         return Ok(Vec::new());
     }
@@ -1547,7 +1599,7 @@ pub(super) fn collect_unit(
         Some(s) => {
             let store_level = if own { 0 } else { level.level_idx };
             let members = ExportTimers::time(&timers.spill_read, || s.take_wave(store_level, w))?;
-            Ok(bucket_members(members, wave))
+            bucket_members(members, wave)
         }
         None => Ok(collect_wave(&level.level_ctx(timers), wave, diagnostics)?.buckets),
     }

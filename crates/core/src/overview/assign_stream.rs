@@ -28,11 +28,10 @@ use super::accumulate::{
     carrier_rows_fit, log_floored_zooms, CarrierRow, CarrierRows, LevelAccumulator,
 };
 use super::assign::{
-    gsd_to_coord_units, place_feature, AssignConfig, CellKey, FeatureKind, FeatureRow,
-    FeatureTable, Placement, Priority, SortDirection,
+    place_feature, AssignConfig, CellKey, FeatureKind, FeatureRow, FeatureTable, Placement,
+    Priority, SortDirection,
 };
 use super::convert::{ConvertError, ConvertOptions, Pass1Price};
-use super::level::Crs;
 use super::memory::{MemoryBudget, MemoryPhase};
 use super::simplify::Representation;
 use crate::diagnostics::Diagnostic;
@@ -138,7 +137,7 @@ pub(super) struct StreamGate<'a> {
     /// Whether pass 1 collects shared-node pins (#802).
     pub(super) shared_nodes: bool,
     pub(super) level_reprs: &'a [Representation],
-    /// The line cell width of each coarse level, in coordinate units.
+    /// The line cell width of each coarse level, in meters.
     pub(super) line_widths: Vec<f64>,
     /// The patch width of each coarse level that accumulates tiny polygons
     /// (#384); empty when none does.
@@ -745,7 +744,7 @@ pub(super) struct StreamAssigner {
     config: AssignConfig,
     /// The level thinning counts from ([`ConvertOptions::thinning_level`]).
     finest: u8,
-    /// Per level coarser than that: GSD in coordinate units.
+    /// Per level coarser than that: GSD in meters.
     gsd_units: Vec<f64>,
     reprs: Vec<Representation>,
     /// Per coarse level, [`GRID_SHARDS`] grids split by cell key: a cell's
@@ -787,7 +786,6 @@ impl StreamAssigner {
         options: &ConvertOptions,
         level_specs: &[(f64, Option<u8>)],
         level_reprs: &[Representation],
-        crs: Crs,
         (rows, spans): (usize, &[GroupSpan]),
     ) -> Self {
         let level_gsds: Vec<f64> = level_specs.iter().map(|(g, _)| *g).collect();
@@ -796,7 +794,7 @@ impl StreamAssigner {
         let accs: Vec<LevelAccumulator> =
             super::stream::accumulate_levels(options, level_specs, level_reprs)
                 .iter()
-                .map(|l| LevelAccumulator::new(l, crs))
+                .map(LevelAccumulator::new)
                 .collect();
         let want_kinds = options.coalesce_lines || options.save_plan.is_some();
         let mut min_levels = Vec::new();
@@ -810,10 +808,7 @@ impl StreamAssigner {
             allowed,
             config: options.assign,
             finest: finest.min(usize::from(u8::MAX)) as u8,
-            gsd_units: level_gsds[..finest]
-                .iter()
-                .map(|&g| gsd_to_coord_units(g, crs))
-                .collect(),
+            gsd_units: level_gsds[..finest].to_vec(),
             reprs: (0..finest)
                 .map(|l| level_reprs.get(l).copied().unwrap_or_default())
                 .collect(),
@@ -1397,8 +1392,7 @@ mod tests {
             bounds: Some([0.0, 0.0, 20.0, 20.0]),
         }];
         let push = |x: f64| {
-            let mut a =
-                StreamAssigner::new(BOTH, &options, &specs, &reprs, Crs::Epsg3857, (1, &spans));
+            let mut a = StreamAssigner::new(BOTH, &options, &specs, &reprs, (1, &spans));
             assert!(a.evicts());
             a.push_batch(
                 &[(&[line(x)].iter().collect(), &[], 0, 1)],
@@ -1471,7 +1465,7 @@ mod tests {
         let reprs = super::super::convert::level_representations(&specs, &options.representation);
         let run = |available| {
             let shape = (HUGE, &[][..]);
-            let mut a = StreamAssigner::new(LINES, &options, &specs, &reprs, Crs::Epsg3857, shape);
+            let mut a = StreamAssigner::new(LINES, &options, &specs, &reprs, shape);
             let budget = MemoryBudget::with_available(Some(available));
             a.push_batch(&[(&FeatureTable::new(), &[], 0, 1)], &budget)
         };
@@ -1507,7 +1501,7 @@ mod tests {
             .collect();
         let run = |spans: &[GroupSpan]| {
             let shape = (2 * ROWS, spans);
-            let mut a = StreamAssigner::new(LINES, &options, &specs, &reprs, Crs::Epsg3857, shape);
+            let mut a = StreamAssigner::new(LINES, &options, &specs, &reprs, shape);
             assert!(!a.evicts());
             a.push_batch(
                 &[(&feats.iter().collect(), &[], 0, 2 * ROWS)],

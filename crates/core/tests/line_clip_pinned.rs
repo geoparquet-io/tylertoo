@@ -32,6 +32,8 @@
 //! Run with:
 //!   cargo test --package tylertoo-core --test `line_clip_pinned` -- --nocapture
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::path::PathBuf;
 
 use geo::{CoordsIter, Geometry, LineString, MultiLineString};
@@ -414,26 +416,16 @@ fn sweep(zoom: u8) -> Sweep {
     s
 }
 
-/// Counts are pinned on every platform. The coordinate digest is pinned on
-/// Linux only: tile bounds come from `sinh().atan()` (libm), which differs
-/// by an ulp between platforms, and that ulp reaches the clipped boundary
-/// intersections (macOS: z14 digest `0x1d03_35aa_b999_f979` with identical
-/// counts). A grid-rounded digest was rejected: a 1-ulp shift straddles a
-/// rounding boundary often enough over ~12k coordinates to flake.
 fn assert_sweep(got: Sweep, want: Sweep) {
     assert_eq!(
         (got.kept, got.parts, got.vertices),
         (want.kept, want.parts, want.vertices),
         "counts: got {got:?}, want {want:?}"
     );
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            got.digest, want.digest,
-            "digest: got {got:?}, want {want:?}"
-        );
-    } else {
-        eprintln!("digest not pinned on this platform: {got:?}");
-    }
+    assert_eq!(
+        got.digest, want.digest,
+        "digest: got {got:?}, want {want:?}"
+    );
 }
 
 #[test]

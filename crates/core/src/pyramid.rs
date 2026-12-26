@@ -2541,12 +2541,12 @@ fn tile_source_band(
         memory_limit: opts.export.memory_limit,
         ..convert.clone()
     };
-    let report = convert_to_overviews_for_archive(input, &overview, &convert, &archive).map_err(
-        |error| PyramidError::BandConvert {
-            layer: layer.to_string(),
-            error,
-        },
-    )?;
+    let report =
+        convert_to_overviews_for_archive(input, (&overview, export.extent), &convert, &archive)
+            .map_err(|error| PyramidError::BandConvert {
+                layer: layer.to_string(),
+                error,
+            })?;
     diagnostics.extend(report.diagnostics);
 
     let export = ExportOptions {

@@ -23,7 +23,7 @@ fn tiles_facade_produces_valid_pmtiles() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output = dir.path().join("out.pmtiles");
 
-    let status = Command::new(tylertoo_bin())
+    let run = Command::new(tylertoo_bin())
         .args([
             "tiles",
             fixture.to_str().unwrap(),
@@ -31,11 +31,25 @@ fn tiles_facade_produces_valid_pmtiles() {
             "--min-zoom",
             "0",
             "--max-zoom",
-            "6",
+            "7",
         ])
-        .status()
+        .output()
         .expect("run tylertoo tiles");
-    assert!(status.success(), "tiles facade exited with {status}");
+    assert!(
+        run.status.success(),
+        "tiles facade exited with {}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // The buildings hold 1.5 placeholders of area at z6, spread too thin.
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains(
+            "z0, z1, z2, z3, z4, z5, z6 declared but empty: too little polygon area in any \
+             one spot to draw a placeholder there"
+        ),
+        "{stdout}"
+    );
 
     let bytes = std::fs::read(&output).expect("read output pmtiles");
     assert!(
@@ -235,7 +249,7 @@ fn tiles_keep_overview_retains_and_matches_two_step() {
         "stdout should name the intermediate's path, size, and fate: {stdout}"
     );
 
-    // Two-step by hand: overview (duplicating, same zooms) → export-pmtiles.
+    // Two-step by hand: overview (same zooms) → export-pmtiles.
     let two_step_overview = dir.path().join("two-step-overview.parquet");
     let two_step_out = dir.path().join("two-step.pmtiles");
     let status = Command::new(tylertoo_bin())
@@ -276,6 +290,67 @@ fn tiles_keep_overview_retains_and_matches_two_step() {
         one_step, two_step,
         "one-step --keep-overview PMTiles must be byte-identical to the two-step chain"
     );
+}
+
+/// `tiles`, `tiles --keep-overview` and `overview` then `export-pmtiles` read
+/// three different files (one in input order, two grouped by zoom) and make
+/// the same archive: merged polygons, lines, and clustered points.
+#[test]
+fn the_three_ways_to_make_tiles_agree() {
+    type Case = (Option<std::path::PathBuf>, u8, &'static [&'static str]);
+    let cases: [Case; 3] = [
+        (fixture::realdata("ftw-moldova-z10.parquet"), 6, &[]),
+        (
+            fixture::realdata("road-detections.parquet"),
+            10,
+            &["--profile", "bounded"],
+        ),
+        // 9,598 points, 2 clusters at z0; committed, like the golden files.
+        (
+            Some(fixture::golden("../variable-depth/points.parquet")),
+            6,
+            &["--cluster"],
+        ),
+    ];
+    for (input, max_zoom, flags) in cases {
+        let Some(input) = input else {
+            continue;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let zoom = max_zoom.to_string();
+        let run = |args: &[&str]| {
+            let output = Command::new(tylertoo_bin())
+                .args(args)
+                .output()
+                .expect("run tylertoo");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+        };
+        let input = input.to_str().unwrap();
+        let convert = [&["--min-zoom", "0", "--max-zoom", &zoom], flags].concat();
+        let layer = ["--layer-name", "x"];
+        let (plain, kept, two_step) = (path("plain"), path("kept"), path("two-step"));
+        run(&[&["tiles", input, &plain], &convert[..], &layer].concat());
+        let keep = path("kept.parquet");
+        let keep = ["--keep-overview", &keep];
+        run(&[&["tiles", input, &kept], &convert[..], &layer, &keep].concat());
+        let overview = path("overview.parquet");
+        run(&[&["overview", input, &overview], &convert[..]].concat());
+        run(&[
+            &["export-pmtiles", &overview, &two_step],
+            &layer[..],
+            &["--min-zoom", "0"],
+        ]
+        .concat());
+        let read = |path: &str| std::fs::read(path).expect("read the archive");
+        let expected = read(&plain);
+        assert!(
+            read(&kept) == expected,
+            "{input} {flags:?}: --keep-overview"
+        );
+        assert!(read(&two_step) == expected, "{input} {flags:?}: two steps");
+    }
 }
 
 /// #314: a nonexistent --keep-overview directory fails fast with an error

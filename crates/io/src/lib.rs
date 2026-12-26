@@ -14,13 +14,10 @@ mod untrusted;
 mod writer;
 
 pub use input::RemoteObjectMeta;
-pub use ipc::{
-    IpcCompression, IpcFileWriter, IpcIndexedReader, IpcStreamReader, IpcStreamWriter,
-    IPC_CODEC_SCRATCH_BYTES,
-};
+pub use ipc::IpcFileWriter;
 pub use untrusted::{
     byte_array_limit, check_byte_array_ceiling, concat_delivered, concat_prefix_rows,
-    decode_footer, decoded_batch_limit, decoded_input_bytes, input_error,
+    decode_footer, decoded_batch_limit, decoded_input_bytes, input_error, interleave_delivered,
     largest_byte_array_column, load_reader_metadata, open_ipc, open_parquet,
     open_parquet_with_metadata, precheck_footer, read_batch_plan, read_parquet_metadata,
     reader_metadata, schema_without_metadata, ConcurrentChunkReader, LargestByteArrayColumn,
@@ -31,6 +28,8 @@ pub use writer::{
     batch_writer, overview_writer, BatchWriter, OverviewCompression, OverviewWriteOptions,
 };
 
+/// The rows of a row group to decode, when a reader wants some of them.
+pub use parquet::arrow::arrow_reader::RowSelection;
 /// Parallel overview encoding maps Arrow arrays to Parquet leaves with this function.
 pub use parquet::arrow::arrow_writer::compute_leaves;
 /// Encoded column chunks cross from parallel encode tasks to the ordered writer.
@@ -117,8 +116,12 @@ pub enum Error {
 pub mod test_support {
     mod http;
     pub use http::serve_bytes_over_http;
+    /// Fixtures leave out the Arrow schema, as most other writers do.
+    pub use parquet::arrow::arrow_writer::ArrowWriterOptions;
     /// Fixtures need raw encoding to construct deliberately malformed inputs.
     pub use parquet::arrow::ArrowWriter;
+    /// Fixtures compress columns, to exercise what is priced by their ratio.
+    pub use parquet::basic::Compression;
     /// Fixtures construct footer column chunks without allocating huge data pages.
     pub use parquet::file::metadata::ColumnChunkMetaData;
     /// Fixtures mutate offsets in existing footer chunks.

@@ -28,7 +28,7 @@ Exit status:
 | Command | Purpose |
 | --- | --- |
 | [`tiles`](#tylertoo-tiles) | Generate PMTiles vector tiles from GeoParquet (the default command) |
-| [`overview`](#tylertoo-overview) | Build a multi-resolution overview GeoParquet file |
+| [`overview`](#tylertoo-overview) | Build an overview GeoParquet file: each feature once, with its geometry at every zoom |
 | [`validate`](#tylertoo-validate) | Check a GeoParquet overview file against the overviews spec |
 | [`export-pmtiles`](#tylertoo-export-pmtiles) | Export a PMTiles archive from an overview GeoParquet file |
 | [`decode`](#tylertoo-decode) | Decode a PMTiles vector-tile archive back to GeoParquet |
@@ -94,7 +94,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists. |
 | <a id="option-layer-name"></a>`--layer-name <LAYER_NAME>` | `layer_name` | Layer name for the tiles. Defaults to the input's file stem. |
 | <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. |
-| <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the intermediate overview GeoParquet to PATH after export. Does not change the PMTiles output. |
+| <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output. |
 | <a id="option-temp-compression"></a>`--temp-compression <CODEC>` | `temp_compression` | Compression of the temporary intermediate overview: `lz4` uses less CPU, and `zstd` writes a smaller file, for a host short of temp disk or on a slow disk. No effect with --keep-overview, whose file is always ZSTD. Does not change the PMTiles output. Default: `lz4`. Possible values: `lz4`, `zstd`. |
 
 ### Generalization
@@ -116,7 +116,7 @@ Also accepts all [shared conversion options](#shared-conversion-options).
 
 ## `tylertoo overview`
 
-Build a multi-resolution overview GeoParquet file
+Build an overview GeoParquet file: each feature once, with its geometry at every zoom
 
 ```text
 tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
@@ -135,12 +135,10 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | --- | --- | --- |
 | `--files-from <PATH>` | CLI only | Read `.parquet` files from this manifest instead of `INPUT`: one path or URL per line, in dataset row order. Ignores blank lines and lines starting with `#`. |
 | `--min-zoom <MIN_ZOOM>` | `min_zoom` | Minimum (coarsest) Web Mercator zoom. Default: `0`. |
-| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. With `--mode partitioning`, `auto` stops at the zoom that separates features, which can be coarser than z10. Ignored with `--gsd`. Default: `6`. |
+| `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
-| <a id="option-mode"></a>`--mode <MODE>` | `mode` | Level layout: `duplicating` writes each level in full, and `partitioning` writes each feature once, at its coarsest level. Default: `duplicating`. Possible values: `duplicating`, `partitioning`. |
-| <a id="option-cogp-compat"></a>`--cogp-compat` | `cogp_compat` | Write the third-party `cogp` footer key for readers of that overview format. Partitioning mode only. |
 
 Also accepts all [shared conversion options](#shared-conversion-options).
 
@@ -466,7 +464,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-line-thinning"></a>`--line-thinning <LINE_THINNING>` | `line_thinning` | Line thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer lines. Default: `0`. |
 | <a id="option-polygon-thinning"></a>`--polygon-thinning <POLYGON_THINNING>` | `polygon_thinning` | Polygon thinning grid cell, as a multiple of the level's GSD. Larger cells keep fewer polygons and can remove a polygon whose center falls in a larger neighbor's cell. Default: `0`. |
 | <a id="option-line-visibility"></a>`--line-visibility <LINE_VISIBILITY>` | `line_visibility` | Drop lines whose bbox diagonal is shorter than this many GSDs at a level. Default: `12`. |
-| <a id="option-polygon-visibility"></a>`--polygon-visibility <POLYGON_VISIBILITY>` | `polygon_visibility` | Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area. Default: `2`. |
+| <a id="option-polygon-visibility"></a>`--polygon-visibility <POLYGON_VISIBILITY>` | `polygon_visibility` | Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. Rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area. Default: `2`. |
 | <a id="option-verbatim"></a>`--verbatim` | `verbatim` | Disable thinning, simplification, and density reduction for pre-aggregated or pre-levelled input. Explicit tuning flags override these defaults. |
 
 ### Ranking
@@ -485,12 +483,12 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD (duplicating mode only). Lower values keep more vertices. Unset, lines get 1 and polygons 0.5. |
+| <a id="option-simplify-factor"></a>`--simplify-factor <SIMPLIFY_FACTOR>` | `simplify_factor` | Simplification tolerance in multiples of each level's GSD. Lower values keep more vertices. Unset, lines get 1 and polygons 0.5. |
 | <a id="option-no-cascade"></a>`--no-cascade` | `cascade=False` | Simplify each level from the source instead of from the next finer level. Slower, but each level stays within its own tolerance of the source. |
 | `--no-simplification-of-shared-nodes` | `no_simplification_of_shared_nodes` | Keep the vertices where shared polygon borders meet, end, or branch, and simplify every shared stretch between them the same way in each polygon, so neighbours share their simplified borders instead of opening slivers. Costs time, memory and archive bytes on dense coverages. Like tippecanoe's -pn. |
 | <a id="option-gsd-base"></a>`--gsd-base <F>` | `gsd_base` | Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of 40075016.69 meters. No effect with `--gsd`. Default: `1024`. |
 | <a id="option-collapse"></a>`--collapse` | `collapse` | Replace polygons too small for a level with a point instead of the default placeholder square. Fill styles ignore points; add a circle layer. |
-| <a id="option-collapse-square"></a>`--collapse-square` | `collapse_square` | Replace polygons too small for a level, and those thinned out at coarse levels, with small placeholder squares marking their area. This is the default in duplicating mode; output remains Polygon. |
+| <a id="option-collapse-square"></a>`--collapse-square` | `collapse_square` | Replace polygons too small for a level, and those thinned out at coarse levels, with small placeholder squares marking their area. This is the default; output remains Polygon. |
 | <a id="option-no-collapse"></a>`--no-collapse` | `no_collapse` | Drop polygons too small for a level instead of replacing them with placeholder squares: smaller files, but a polygon coverage shows holes at coarse zooms (the default before #745). |
 | <a id="option-representation"></a>`--representation <SPEC>` | `representation` | Polygon representation by zoom band: comma-separated `LO-HI:KIND`, where `KIND` is `geom`, `point`, or `square`. Ranges are inclusive. Band rules: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#collapse-and-representation>. |
 
@@ -509,8 +507,8 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group at each level. The cap increases if a level would exceed Parquet's row-group limit. Default: `10000`. |
-| <a id="option-row-group-size-policy"></a>`--row-group-size-policy <ROW_GROUP_SIZE_POLICY>` | `row_group_size_policy` | How the row-group cap varies by level: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. Default: `constant`. Possible values: `constant`, `zoom-scaled`. |
+| <a id="option-row-group-size"></a>`--row-group-size <ROW_GROUP_SIZE>` | `row_group_size` | Maximum rows per output row group. In a kept overview, each row group holds features that first appear at one level. The cap increases if the file would exceed Parquet's row-group limit. Default: `10000`. |
+| <a id="option-row-group-size-policy"></a>`--row-group-size-policy <ROW_GROUP_SIZE_POLICY>` | `row_group_size_policy` | How the row-group cap varies with the level that a row group's features first appear at: `constant`, or `zoom-scaled`, which doubles it per zoom step coarser than the finest level. It has no effect on the temporary overview of `tiles`. Default: `constant`. Possible values: `constant`, `zoom-scaled`. |
 | <a id="option-full-column-stats"></a>`--full-column-stats` | `full_column_stats` | Keep Parquet min/max stats on every column, even large string and geometry columns. Use it when remote clients filter on property columns. |
 
 ### Memory & performance
@@ -532,7 +530,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count` column. Duplicating mode only. Reserves `level`, `input_row`, and `point_count`; input columns with these names are renamed by appending underscores until unique. |
+| <a id="option-cluster"></a>`--cluster` | `cluster` | Merge each thinning cell's points into its surviving point, which gains a `point_count`. An input column with this name is renamed by appending underscores until unique. |
 | `--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column over each cluster as `COL:OP`, where `OP` is `sum`, `max`, `min`, or `mean` (repeatable). Requires `--cluster`. |
 | `--cluster-categories <COL>` | `cluster_categories` | Count a string column's values per cluster in `COL:value` columns (up to 100 values plus `other`, requires `--cluster`). |
 
@@ -540,7 +538,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-no-coalesce-lines"></a>`--no-coalesce-lines` | `coalesce_lines=False` | Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing reserves `coalesced_count`, in addition to `level` and `input_row`; input columns with reserved names are renamed by appending underscores until unique. |
+| <a id="option-no-coalesce-lines"></a>`--no-coalesce-lines` | `coalesce_lines=False` | Turn off line coalescing, which joins touching same-class line segments into longer strokes at coarse levels. Coalescing adds `coalesced_count`; an input column with this name is renamed by appending underscores until unique. |
 | <a id="option-coalesce-snap"></a>`--coalesce-snap <F>` | `coalesce_snap` | Join line ends within this many GSDs of each other when coalescing. Set 0 to join only ends that match exactly. Default: `0`. |
 | <a id="option-coalesce-max-level-rows"></a>`--coalesce-max-level-rows <ROWS>` | `coalesce_max_level_rows` | Limit candidate lines for joining: default 10,000,000, or less when memory is short; 2,000,000 with --profile bounded. Long lines can reach the geometry-size limit first. Set a value to use only these limits regardless of memory, or --profile speed to skip the memory check. |
 | <a id="option-coalesce-junction-angle"></a>`--coalesce-junction-angle <DEG>` | `coalesce_junction_angle` | Continue a line through a junction when the straightest pair turns by at most this many degrees. Set 0 to stop chains at every junction. Default: `60`. |
@@ -556,7 +554,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-mask"></a>`--mask <PATH>` | `mask` | Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857 input and vice versa, vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input. |
+| <a id="option-mask"></a>`--mask <PATH>` | `mask` | Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (.geojson/.json, RFC 7946 lon/lat) or GeoParquet file; touching and copies one ±360° wrap away count. Skips row groups by the mask's bbox, combines with --bbox and --filter by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input. |
 | <a id="option-filter"></a>`--filter <EXPR>` [alias: `where`] | `filter` | Filter property columns with a SQL `WHERE` predicate, such as `class = 'primary'`. Skips row groups that cannot match. Grammar: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#expression-syntax>. |
 
 ### Properties

@@ -36,7 +36,7 @@
     reason = "#779: trusted fixture construction"
 )] // #779: test code; reads and writes its own trusted fixtures
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tylertoo_core::internal::archive_index::ArchiveIndex;
@@ -53,6 +53,9 @@ use tylertoo_core::internal::shard::{ShardPlan, TileRange};
 
 #[path = "../../../tests/support/fixture.rs"]
 mod fixture;
+mod levels_support;
+
+use levels_support::Levels;
 
 /// One layer name across every job, so `merge_shards` unions one
 /// `vector_layers` entry rather than declaring several.
@@ -358,14 +361,6 @@ fn plan_only_plan(input: &Path, dir: &Path, build: Build, full_plan: &Path) -> P
 
 /// The oracle.
 fn assert_sharded_build_matches_monolithic(input: &Path, build: Build) {
-    let differ = sharded_build_against_monolithic(input, build);
-    assert!(differ.is_empty(), "{}", differ[0].1);
-}
-
-/// [`assert_sharded_build_matches_monolithic`], returning the tiles whose
-/// bodies differ, each with its message, instead of failing on the first.
-/// Every other check still fails here.
-fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64), String)> {
     let Build {
         min_zoom,
         max_zoom: _,
@@ -395,9 +390,7 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
     let total_groups = source.num_row_groups_total().expect("row group count");
     let pruned = (0..shards).any(|i| {
         let b = shard_plan.range(i).expect("range").read_bounds();
-        let sel = source
-            .select_row_groups(&[b.lng_min, b.lat_min, b.lng_max, b.lat_max])
-            .expect("prune");
+        let sel = source.select_row_groups(&b).expect("prune");
         sel.total_selected() < total_groups
     });
     assert_eq!(
@@ -571,7 +564,6 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
     // (3) the same tile ids, and byte-identical bodies. A seam bug that moved
     // geometry between two neighbouring tiles would survive (1) and (2) and
     // die here.
-    let mut differ = Vec::new();
     for (&z, tiles) in &want {
         let mine = &got[&z];
         let missing: Vec<u64> = tiles
@@ -595,29 +587,22 @@ fn sharded_build_against_monolithic(input: &Path, build: Build) -> Vec<((u8, u64
             extra.iter().take(5).collect::<Vec<_>>()
         );
         for (id, body) in tiles {
-            if &mine[id] != body {
-                differ.push((
-                    (z, *id),
-                    format!(
-                        "N={shards}: z{z} tile id {id} differs in {} vs {} bytes — a shard seam \
-                         moved geometry",
-                        mine[id].len(),
-                        body.len()
-                    ),
-                ));
-            }
+            assert!(
+                &mine[id] == body,
+                "N={shards}: z{z} tile id {id} differs in {} vs {} bytes — a shard seam moved \
+                 geometry",
+                mine[id].len(),
+                body.len()
+            );
         }
     }
 
     assert_archive_metadata_matches(&mono, &merged, shards);
     eprintln!("[oracle] {flavor:?} N={shards}: header, bounds and vector_layers all match");
-    differ
 }
 
 /// #768: every data shard predicts, over its own pruned overview file, the
-/// floor the monolithic build predicts for every tile it owns. Floors, not
-/// tile bodies: a pruning shard's tiles can differ without any floor
-/// (#854), and those tiles' floors must match too.
+/// floor the monolithic build predicts for every tile it owns.
 fn assert_shard_floors_match(overview: &Path, dir: &Path, plan: &ShardPlan, build: Build) {
     use tylertoo_core::internal::overview::export::predicted_valve_floors;
     let mono = predicted_valve_floors(
@@ -996,16 +981,14 @@ fn sharded_build_matches_monolithic_with_three_shards() {
 /// around its tiles, at other band rows), yet starts its tiles from the
 /// floors the monolithic build does.
 ///
-/// Byte parity is checked against `--valve-scope tile` rather than outright:
-/// a pruning shard's stored per-row gaps already differ at its overview's
-/// row-group starts (#854), so the same tiles differ without any floor. The
-/// floors must add no tile to that set.
+/// A tile's gaps come from its own members (#870), so the merged tiles are
+/// byte-identical too, though a shard's row groups start elsewhere (#854).
 #[test]
 fn sharded_build_matches_monolithic_with_merge_floors() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("squares.parquet");
     write_dense_squares(&input);
-    let build = |scope| Build {
+    let build = Build {
         // One coarse zoom: the floors under test are the data shards'.
         min_zoom: 6,
         max_zoom: 8,
@@ -1014,24 +997,10 @@ fn sharded_build_matches_monolithic_with_merge_floors() {
         expect_row_group_pruning: true,
         flavor: Flavor::Defaults,
         coarse_level_ceiling: false,
-        tile_cap: Some((48 * 1024, scope, SizeValve::Merge)),
+        tile_cap: Some((48 * 1024, ValveScope::Smooth, SizeValve::Merge)),
         feature_order: None,
     };
-    let ids = |differ: &[((u8, u64), String)]| -> BTreeSet<(u8, u64)> {
-        differ.iter().map(|(t, _)| *t).collect()
-    };
-    let without = ids(&sharded_build_against_monolithic(
-        &input,
-        build(ValveScope::Tile),
-    ));
-    let with = sharded_build_against_monolithic(&input, build(ValveScope::Smooth));
-    eprintln!(
-        "[oracle] #854: {} tile(s) differ without floors",
-        without.len()
-    );
-    if let Some((_, msg)) = with.iter().find(|(t, _)| !without.contains(t)) {
-        panic!("a merge floor differs between a shard and the monolithic build: {msg}");
-    }
+    assert_sharded_build_matches_monolithic(&input, build);
 }
 
 /// #768: under `--feature-order` a tile's members are sorted by a column,
@@ -1056,8 +1025,7 @@ fn sharded_build_matches_monolithic_with_merge_floors_and_a_feature_order() {
         tile_cap: Some((48 * 1024, ValveScope::Smooth, SizeValve::Merge)),
         feature_order: Some("weight"),
     };
-    // The floors must match outright; tile bodies may still differ by #854.
-    let _ = sharded_build_against_monolithic(&input, build);
+    assert_sharded_build_matches_monolithic(&input, build);
 }
 
 /// #768: under `--size-valve drop` every data shard predicts the point
@@ -1302,9 +1270,7 @@ fn level_capped_coarse_job_matches_monolithic_with_clustered_points() {
 fn coalesced_count_max(p: &Path, levels: impl Iterator<Item = usize>) -> i32 {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
-    use tylertoo_core::internal::overview::reader::OverviewReader;
-
-    let reader = OverviewReader::open(p).expect("open overview");
+    let reader = Levels::open(p).expect("open overview");
     levels
         .flat_map(|k| reader.read_level(k, None).expect("read level"))
         .map(|batch| {
@@ -1385,9 +1351,14 @@ fn sharded_build_matches_monolithic_with_coalesced_line_chains() {
     // proves nothing about them.
     let mono = dir.path().join("premise.parquet");
     convert_to_overviews(&input, &mono, &convert_options(build)).expect("monolithic convert");
-    let reader =
-        tylertoo_core::internal::overview::reader::OverviewReader::open(&mono).expect("open");
-    let (from, finest) = (reader.level_for_zoom(build.pivot), reader.num_levels() - 1);
+    let reader = Levels::open(&mono).expect("open");
+    let (from, finest) = (
+        reader
+            .meta()
+            .levels
+            .partition_point(|l| l.zoom < Some(build.pivot)),
+        reader.num_levels() - 1,
+    );
     assert!(
         coalesced_count_max(&mono, from..finest) > 1,
         "the chains must merge at or past the pivot z{}",
@@ -1479,9 +1450,7 @@ fn write_line_chains(path: &Path) {
 /// differed from the monolithic one.
 #[test]
 fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
-    use tylertoo_core::internal::overview::reader::OverviewReader;
-
-    const PIVOT: u8 = 7;
+    const PIVOT: u8 = 6;
     let dir = tempfile::tempdir().expect("tempdir");
     let dir = dir.path();
     let input = dir.join("chains.parquet");
@@ -1515,7 +1484,7 @@ fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
     // than one count, which the statistic fold refuses (#399), so its max
     // is read from the data.
     let data_max = |p: &Path| {
-        let levels = OverviewReader::open(p).expect("open overview").num_levels();
+        let levels = Levels::open(p).expect("open overview").num_levels();
         coalesced_count_max(p, 0..levels)
     };
     assert!(
@@ -1523,10 +1492,8 @@ fn level_capped_coarse_job_matches_monolithic_on_coalesced_line_chains() {
         "the chains must merge somewhere in the monolithic build"
     );
     assert_eq!(
-        OverviewReader::open(&coarse_overview)
-            .expect("open overview")
-            .int_column_max("coalesced_count"),
-        Some(1),
+        data_max(&coarse_overview),
+        1,
         "the chains must merge only past the pivot, or this oracle proves nothing"
     );
 

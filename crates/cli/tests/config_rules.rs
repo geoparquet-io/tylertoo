@@ -134,14 +134,16 @@ fn tiles_surfaces_every_core_rule() {
     }
 }
 
-/// `overview --mode partitioning` with the flags no partitioning run can
-/// honour: formerly three `bail!`s in the CLI's `build_convert_options`.
+/// #840: the options that chose the level-banded file are refused by name,
+/// with a value, without one and before any input is read.
 #[test]
-fn overview_surfaces_the_mode_rules() {
-    for (flags, needle) in [
-        (&["--verbatim"][..], "verbatim requires duplicating mode"),
-        (&["--cluster"][..], "--cluster requires duplicating mode"),
-        (&["--coalesce-lines"][..], "--coalesce-lines requires"),
+fn overview_says_that_mode_and_cogp_compat_were_removed() {
+    for (flags, option) in [
+        (&["--mode", "duplicating"][..], "--mode"),
+        (&["--mode=partitioning"][..], "--mode"),
+        (&["--mode"][..], "--mode"),
+        (&["--cogp-compat"][..], "--cogp-compat"),
+        (&["--cogp-compat", "--cluster"][..], "--cogp-compat"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("never-read.parquet");
@@ -150,14 +152,17 @@ fn overview_surfaces_the_mode_rules() {
             "overview",
             input.to_str().unwrap(),
             output.to_str().unwrap(),
-            "--mode",
-            "partitioning",
         ];
         argv.extend_from_slice(flags);
         let (code, stderr) = run_code(&argv);
-        assert_refused(code, &stderr, needle, &format!("{flags:?}"));
+        let needle = format!("{option} was removed");
+        assert_refused(code, &stderr, &needle, &format!("{flags:?}"));
+        assert!(stderr.contains("Drop the option"), "{stderr}");
         assert!(!output.exists());
     }
+    // A flag without a value takes none of the positional arguments.
+    let (code, stderr) = run_code(&["overview", "--cogp-compat", "in.parquet", "o.parquet"]);
+    assert_refused(code, &stderr, "--cogp-compat was removed", "before INPUT");
 }
 
 /// `export-pmtiles` and `pyramid` surface the same export rules, from the

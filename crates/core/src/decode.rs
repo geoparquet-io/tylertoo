@@ -494,6 +494,7 @@ pub fn decode_pmtiles(
             geo_meta
                 .as_ref()
                 .ok_or_else(|| DecodeError::Write("no GeoParquet metadata".into()))?,
+            [],
         )
         .map_err(|e| DecodeError::Write(e.to_string()))?,
     ));
@@ -1381,14 +1382,10 @@ fn assemble_geometry(
 /// outside the tile's geographic bounds, exactly as tippecanoe-decode emits
 /// them.
 pub fn tile_local_to_lonlat(z: u8, tx: u32, ty: u32, extent: u32, px: i64, py: i64) -> (f64, f64) {
-    const WORLD: f64 = 4_294_967_296.0; // 2^32
     let wscale = 2f64.powi(32 - i32::from(z));
     let wx = wscale * f64::from(tx) + (wscale / f64::from(extent)) * px as f64;
     let wy = wscale * f64::from(ty) + (wscale / f64::from(extent)) * py as f64;
-    let lon = wx / WORLD * 360.0 - 180.0;
-    let n = std::f64::consts::PI - 2.0 * std::f64::consts::PI * wy / WORLD;
-    let lat = n.sinh().atan().to_degrees();
-    (lon, lat)
+    crate::world::corner_to_lnglat(wx, wy)
 }
 
 // ============================================================================
@@ -1664,7 +1661,7 @@ mod tests {
     use crate::mvt::{command_encode, encode_geometry, zigzag_encode};
     use crate::tile::MAX_LATITUDE;
     use crate::tile::{tile_bounds, TileBounds};
-    use geo::{MultiLineString, MultiPoint, MultiPolygon};
+    use geo::{MapCoords, MultiLineString, MultiPoint, MultiPolygon};
 
     // ---- Coordinate transform ---------------------------------------------
 
@@ -1736,11 +1733,18 @@ mod tests {
     /// Encode a geometry with the production encoder for the given tile,
     /// then parse + assemble it back and return the decoded geometry.
     fn roundtrip(geom: &Geometry<f64>, z: u8, x: u32, y: u32) -> Option<Geometry<f64>> {
-        let bounds: TileBounds = tile_bounds(x, y, z);
+        // The encoder reads projected coordinates.
+        let mercator = crate::world::from_lnglat;
+        let b = tile_bounds(x, y, z);
+        let (min, max) = (
+            mercator(b.lng_min, b.lat_min),
+            mercator(b.lng_max, b.lat_max),
+        );
+        let bounds = TileBounds::new(min.x, min.y, max.x, max.y);
         // encode_geometry returns the MVT GeomType alongside the commands;
         // feed both straight into the decoder, mirroring decode_tile_features.
         let (commands, geom_type) = encode_geometry(
-            geom,
+            &geom.map_coords(|c| mercator(c.x, c.y)),
             &bounds,
             4096,
             &crate::diagnostics::Diagnostics::default(),

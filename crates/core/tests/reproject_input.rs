@@ -194,8 +194,9 @@ fn parts_in_different_projected_crss_convert_as_their_4326_twins() {
 
     let (b, ids) = overview_bounds(&overview);
     assert_eq!(ids, ["be-31370-0", "nl-28992-0"]);
+    // 1e-4 degrees is 11 m.
     for (got, want) in b.iter().zip(ACCEPT) {
-        assert!((got - want).abs() < 1e-4, "bounds {b:?}, want {ACCEPT:?}");
+        assert!((got - want).abs() < 1e-4, "bounds {b:?}, want {want}");
     }
 }
 
@@ -275,12 +276,9 @@ fn epsg_3857_parts_mixed_with_other_crss_are_reprojected() {
     assert_eq!(report.input_features, 2);
     let (b, ids) = overview_bounds(&overview);
     assert_eq!(ids, ["nl-28992-0", "wm-3857-0"]);
-    assert!(
-        b.iter().all(|v| v.abs() < 90.0),
-        "lon/lat output, got {b:?}"
-    );
-
-    // Alone, the EPSG:3857 part keeps its native path: output in meters.
+    // The EPSG:3857 square is inside the bounds, less the round trip through
+    // lon/lat; alone it takes none.
+    assert!(b[0] - x0 < 1e-6 && b[1] - y0 < 1e-6, "bounds {b:?}");
     let alone = dir.path().join("alone.parquet");
     convert_to_overviews(&wm, &alone, &options()).unwrap();
     let (b, _) = overview_bounds(&alone);
@@ -409,7 +407,6 @@ fn native_geoarrow_input_is_reprojected_end_to_end() {
     assert_eq!(report.input_features, 2);
     let (b, ids) = overview_bounds(&overview);
     assert_eq!(ids, ["nl-0", "nl-2"]);
-    assert!(b[2] < 6.0 && b[3] < 52.0, "lon/lat output, got {b:?}");
     // The WKB rewrite of the same rows is the oracle.
     let wkb_overview = dir.path().join("wkb.parquet");
     convert_to_overviews(&wkb_input, &wkb_overview, &opts).unwrap();

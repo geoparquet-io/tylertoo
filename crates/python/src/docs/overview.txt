@@ -1,4 +1,10 @@
-Build a GeoParquet overview file: one generalized level per zoom.
+Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
+
+The file keeps the values of the source columns. A source column named
+`level`, `input_row`, `extent`, or `levels`, or like a count that the run
+adds (`point_count`, `coalesced_count`), gets underscores appended to its
+name. The finest zoom draws the source geometry, moved by at most half a
+grid cell on each axis (less than 5 mm).
 
 Args:
     input: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly;
@@ -15,15 +21,12 @@ Args:
         to a GeoParquet file using `gpio` or DuckDB
         `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
     output: Overview file to write.
-    mode: `"duplicating"` makes each level a complete map;
-        `"partitioning"` stores each feature once.
     min_zoom: Coarsest zoom.
     max_zoom: Finest zoom, or `"auto"` to choose it from a sample of the
         input. `"auto"` goes to z10 or deeper, up to
         z{const:AUTO_MAX_ZOOM_CEILING}, so that coordinates and shapes are drawn
         accurately. Deeper zooms can multiply the archive size; `"auto:14"`
-        caps the choice at z14. With `mode="partitioning"`, `"auto"` stops at
-        the zoom that separates features, which can be coarser than z10.
+        caps the choice at z14.
     gsds: Per-level GSDs in meters, coarse to fine, instead of
         zooms.
     gsd_base: Pixels per tile edge when mapping zooms to GSDs. A
@@ -64,8 +67,8 @@ Args:
         This was the default before #745. Output is smaller, but
         polygon coverages have holes at coarse zooms.
     no_simplification_of_shared_nodes: Set `True` to keep junction pins
-        and simplify shared polygon borders identically in duplicating
-        mode with `simplify_factor` above 0. Defaults to `False`.
+        and simplify shared polygon borders identically
+        with `simplify_factor` above 0. Defaults to `False`.
     representation: Geometry kind per zoom band, such as
         `"0-7:point,8-14:geom"`.
     cascade: Speed up simplification by deriving each level from
@@ -95,7 +98,7 @@ Args:
         (outside `square` representation bands), or removed by
         `polygon_thinning`, still become placeholder squares;
         `no_collapse=True` removes them outside `square` bands.
-    cluster: Merge each cell's points and add `point_count`.
+    cluster: Merge each cell's points and add a `point_count` for each zoom.
     accumulate_attributes: Aggregation method for each column in
         a cluster.
     cluster_categories: String column to count per cluster in `COL:value`
@@ -105,8 +108,7 @@ Args:
         Null count cells mean zero. A point outside any cluster counts 1
         for its own value; each row's counts sum to `point_count`.
     coalesce_lines: Join touching same-class lines at coarse levels,
-        or `None` for `{default:coalesce_lines}` (off with `verbatim`). `True` is refused in
-        partitioning mode.
+        or `None` for `{default:coalesce_lines}` (off with `verbatim`).
     coalesce_snap: Largest gap between joined line ends, in GSDs.
     coalesce_junction_angle: Largest turn through a junction, in
         degrees. Set `0` to stop at every junction.
@@ -126,9 +128,8 @@ Args:
         `include_properties` overrides it.
     exclude_all_properties: Drop every property column, writing
         geometry only. `include_properties` overrides it.
-    cogp_compat: Write the third-party `cogp` footer key for readers
-        of that overview format.
-    row_group_size: Maximum rows per output row group.
+    row_group_size: Maximum rows per output row group. Each row group
+        holds features that first appear at one level.
     row_group_size_policy: `"constant"`, or `"zoom-scaled"` to
         double the row-group cap per zoom coarser than the finest.
     full_column_stats: Keep Parquet statistics for every column.
@@ -144,8 +145,9 @@ Args:
         `bbox`. The mask's bbox skips row groups like `bbox`.
         Combines with `bbox` and `filter` by AND.
         A GeoParquet mask uses its declared CRS and the same reprojection
-        rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857
-        input and vice versa, vertex by vertex.
+        rules as input. The mask's edges are straight in lon/lat, or in Web
+        Mercator for an EPSG:3857 mask; one in another CRS is reprojected
+        to lon/lat vertex by vertex.
         WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input,
         otherwise lon/lat EPSG:4326, including for reprojected input.
     filter: SQL-style predicate, such as `"confidence > 0.8"`.

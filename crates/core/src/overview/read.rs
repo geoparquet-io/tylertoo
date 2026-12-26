@@ -1,9 +1,9 @@
-//! Ordered input reading (#494; moved out of `pipeline.rs` by #538): one
+//! Ordered input reading (#494): one
 //! sequential reader, or several reader workers over disjoint row-group
 //! segments merged back into the identical batch sequence.
 //!
 //! Both passes read through here: pass 1's scan ([`super::stream`]) and the
-//! single-read pass-2 engine ([`super::pipeline`]). The module depends only on
+//! single read of pass 2 ([`super::pass2`]). The module depends only on
 //! the input set, the memory budget and [`ConvertError`], so neither caller
 //! has to import the other to read.
 
@@ -54,9 +54,12 @@ pub(super) enum ReadPass {
     Scan,
     /// Pass 2's level build: per-batch simplification across every level.
     Build,
+    /// Export's read of a level's rows, spread over a file in input order.
+    Level,
 }
 
 /// Whether [`read_in_order`]'s consumer wants more batches.
+#[derive(Clone, Copy)]
 pub(super) enum ReadFlow {
     Continue,
     /// The consumer hung up (its own downstream is gone). Not an error: the
@@ -330,6 +333,11 @@ fn resolve_read_shape(tuning: ReadTuning) -> ReadShape {
         decode_threads: decode.threads,
         decode_units: decode.units,
     }
+}
+
+/// How many readers a read with `tuning` runs.
+pub(super) fn resolved_readers(tuning: ReadTuning) -> usize {
+    resolve_read_shape(tuning).workers
 }
 
 impl ReadShape {
@@ -629,7 +637,7 @@ where
 
 /// Held by each test that resets [`ROLLING_PEAK_SPILL`] and
 /// [`ROLLING_WINDOWS_READ`], which `cargo test` runs in one process.
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 pub(super) static ROLLING_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Test counters for `read_rolling`: the most spill bytes held across every
@@ -847,7 +855,21 @@ fn plan_segments(
     let even = rows
         .div_ceil(shape.workers.saturating_mul(SEGMENTS_PER_WORKER).max(1))
         .max(1);
-    Ok(source.read_segments(row_groups, shape.segment_target_rows.min(even))?)
+    let segments = source.read_segments(row_groups, shape.segment_target_rows.min(even))?;
+    if let Some(selection) = row_groups {
+        debug_assert!(
+            segments
+                .iter()
+                .flat_map(|s| s.row_groups.iter().map(|&g| (s.part, g)))
+                .eq(selection
+                    .parts()
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(part, groups)| groups.iter().map(move |&g| (part, g)))),
+            "read_segments must keep the selection's order"
+        );
+    }
+    Ok(segments)
 }
 
 /// How many segments [`read_in_order`] would read concurrently for this
@@ -989,29 +1011,20 @@ where
         let mut pending_read = Duration::ZERO;
         let mut current_part: Option<usize> = None;
 
-        let mut prev_rg: Option<usize> = None;
         for (seq, segment) in segments.iter().enumerate() {
             // The merge's correctness rests entirely on `read_segments`
-            // emitting parts in order and, within a part, ascending disjoint
-            // row-group runs — a cross-module contract that is otherwise only
-            // stated in prose. Enforce it here so a change on either side
-            // fails a debug build instead of silently reordering rows.
+            // emitting parts in order and, within a part, its row groups in
+            // the selection's order (`plan_segments` checks that) — a
+            // cross-module contract that is otherwise only stated in prose.
+            // Enforce it so a change on either side fails a debug build
+            // instead of silently reordering rows.
             if let Some(prev) = current_part {
                 debug_assert!(
                     segment.part >= prev,
                     "read_segments must emit parts in order: part {} after part {prev}",
                     segment.part
                 );
-                debug_assert!(
-                    segment.part > prev
-                        || prev_rg.is_none()
-                        || segment.row_groups.first().copied() > prev_rg,
-                    "read_segments must emit ascending, disjoint row-group runs \
-                     within a part: {:?} after row group {prev_rg:?}",
-                    segment.row_groups.first()
-                );
             }
-            prev_rg = segment.row_groups.last().copied();
             // A part boundary is a batch boundary: the sequential reader opens
             // a fresh reader per part, so a part's last batch is short.
             if current_part != Some(segment.part) {
@@ -1047,6 +1060,14 @@ where
                     Ok(SegMsg::End) => break,
                     Ok(SegMsg::Batch(batch, read_dur)) => {
                         pending_read += read_dur;
+                        // Few of these are full, so joining them would copy
+                        // them all on this one thread.
+                        if source.view_rows().is_some() {
+                            match deliver(batch, &mut row_offset, &mut pending_read, on_batch)? {
+                                ReadFlow::Stop => return Ok(()),
+                                ReadFlow::Continue => continue,
+                            }
+                        }
                         regroup.push(batch);
                         while regroup.rows >= batch_size
                             || regroup.bounded_rows(batch_size) < regroup.rows
@@ -1300,7 +1321,7 @@ mod read_tests {
         let priced = footer.with_generated_int64_columns(101);
         assert_eq!(priced.row_bytes, 100 + 101 * 8 + 13);
         let budget = super::super::memory::MemoryBudget::with_available(None);
-        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, 13, None);
+        let window = budget.window_price(8192, Some(8192 * priced.row_bytes), 1.0, None);
         assert_eq!(window.bytes, 8192 * 2 * 921);
     }
     use tylertoo_io::test_support::ArrowWriter;
@@ -2364,5 +2385,112 @@ mod read_tests {
             }),
             0
         );
+    }
+
+    /// #840: a level of an overview is one child of a struct. A leaf view
+    /// decodes, prices and shows that child alone, and reads row groups in
+    /// the order they are asked for, sequentially and in parallel.
+    #[test]
+    fn a_leaf_view_reads_one_struct_child_in_the_order_asked() {
+        use crate::input::InputSource;
+        use arrow_array::cast::AsArray as _;
+        use arrow_array::types::Int64Type;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+
+        let children: Fields = ["l0", "l1"]
+            .map(|n| Field::new(n, DataType::Binary, true))
+            .to_vec()
+            .into();
+        let schema = |children: Fields| {
+            std::sync::Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("levels", DataType::Struct(children), false),
+            ]))
+        };
+        let full = schema(children.clone());
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut w = tylertoo_io::batch_writer(&mut file, full.clone()).unwrap();
+        for g in 0..40i64 {
+            let ids = Int64Array::from_iter_values(g * 10..g * 10 + 10);
+            let blob = |n: usize| {
+                std::sync::Arc::new(arrow_array::BinaryArray::from_iter_values(
+                    (0..10).map(|_| vec![7u8; n]),
+                )) as arrow_array::ArrayRef
+            };
+            let levels =
+                arrow_array::StructArray::new(children.clone(), vec![blob(9000), blob(3)], None);
+            w.write(
+                &RecordBatch::try_new(
+                    full.clone(),
+                    vec![std::sync::Arc::new(ids), std::sync::Arc::new(levels)],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        w.close().unwrap();
+        let footer = tylertoo_io::open_parquet(file.reopen().unwrap())
+            .unwrap()
+            .reader_metadata()
+            .clone();
+        let one = schema(vec![children[1].clone()].into());
+        let view = ConvertSource::leaf_view(
+            InputSource::Local(file.path().to_path_buf()),
+            crate::resolved_schema::ResolvedSchema::resolve(&one).unwrap(),
+            footer,
+            crate::input_set::LeafView {
+                leaves: vec![0, 2],
+                rows: None,
+            },
+        );
+        assert_eq!(view.schema().unwrap().fields(), one.fields());
+
+        let groups: Vec<usize> = (0..40).rev().collect();
+        let want: Vec<i64> = groups
+            .iter()
+            .flat_map(|&g| g as i64 * 10..g as i64 * 10 + 10)
+            .collect();
+        let selection = RowGroupSelection::from_parts(vec![groups]);
+        let whole = ConvertSource::single(InputSource::Local(file.path().to_path_buf()));
+        let limit = 64 << 10;
+        let rows = |s: &ConvertSource| s.read_batch_rows(None, None, 10, limit).unwrap();
+        assert!(rows(&whole) < 10);
+        assert_eq!(rows(&view), 10, "the unread child costs nothing");
+
+        for (workers, projection) in [(1, None), (4, Some([0usize, 1].as_slice()))] {
+            let tuning = ReadTuning {
+                budget: MemoryBudget::with_available(Some(64 << 30)),
+                batch_size: 8,
+                workers,
+                avg_geom_bytes: None,
+                footer: None,
+                profile: MemoryProfile::Speed,
+            };
+            let mut ids = Vec::new();
+            read_in_order_capped(
+                &view,
+                Some(&selection),
+                projection,
+                (tuning, None),
+                &mut |batch: RecordBatch, _, _| {
+                    assert_eq!(batch.column(1).as_struct().num_columns(), 1);
+                    assert_eq!(
+                        batch
+                            .column(1)
+                            .as_struct()
+                            .column(0)
+                            .as_binary::<i32>()
+                            .value(0),
+                        [7; 3]
+                    );
+                    ids.extend_from_slice(batch.column(0).as_primitive::<Int64Type>().values());
+                    Ok(ReadFlow::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(last_read_workers(), workers);
+            assert_eq!(ids, want, "{workers} readers");
+        }
     }
 }

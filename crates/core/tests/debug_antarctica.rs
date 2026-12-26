@@ -2,6 +2,8 @@
 //!
 //! Run with: cargo test --release -p tylertoo-core --test `debug_antarctica` -- --nocapture
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use geo::MultiPolygon;
 use std::fs::File;
 use std::io::Read;

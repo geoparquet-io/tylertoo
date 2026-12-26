@@ -146,19 +146,6 @@ def test_config_error_is_a_value_error() -> None:
     assert issubclass(tylertoo.ConfigError, ValueError)
 
 
-def test_overview_refuses_explicit_coalescing_in_partitioning_mode(
-    tmp_path: Path,
-) -> None:
-    # Q3: formerly a CLI-only check; Python's coalesce_lines=True was inert.
-    with pytest.raises(tylertoo.ConfigError, match="--coalesce-lines requires"):
-        tylertoo.overview(
-            MISSING,
-            str(tmp_path / "o.parquet"),
-            mode="partitioning",
-            coalesce_lines=True,
-        )
-
-
 def test_export_refuses_a_bad_spill_dir_before_reading(tmp_path: Path) -> None:
     # #427: the CLI's `check_spill_dir`, now core's.
     with pytest.raises(tylertoo.ConfigError, match="not an existing directory"):

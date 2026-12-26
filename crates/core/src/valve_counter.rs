@@ -11,8 +11,9 @@ pub(crate) struct Counts {
     pub candidate_pairs: usize,
     /// Box sweeps over a merged feature's parts in dense mode (#908).
     pub part_sweeps: usize,
+    /// Merged features whose parts were checked on rayon's workers.
+    pub forked_part_checks: usize,
     pub coalesce_calls: usize,
-    pub polygon_clones: usize,
     pub draw_sorts: usize,
     pub draw_elements: usize,
     pub gap_rows: usize,
@@ -37,16 +38,6 @@ pub(crate) fn draw_sort(elements: usize) {
     note(|c| {
         c.draw_sorts += 1;
         c.draw_elements += elements;
-    });
-}
-
-pub(crate) fn clone_polygons(g: &geo::Geometry<f64>) {
-    note(|c| {
-        c.polygon_clones += match g {
-            geo::Geometry::Polygon(_) => 1,
-            geo::Geometry::MultiPolygon(mp) => mp.0.len(),
-            _ => 0,
-        };
     });
 }
 
@@ -103,8 +94,8 @@ pub(crate) fn measure<T: Send>(f: impl FnOnce() -> T + Send) -> (T, Counts) {
         total.quantized_none += c.quantized_none;
         total.candidate_pairs += c.candidate_pairs;
         total.part_sweeps += c.part_sweeps;
+        total.forked_part_checks += c.forked_part_checks;
         total.coalesce_calls += c.coalesce_calls;
-        total.polygon_clones += c.polygon_clones;
         total.draw_sorts += c.draw_sorts;
         total.draw_elements += c.draw_elements;
         total.gap_rows += c.gap_rows;

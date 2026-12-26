@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V2 quality-evaluation render harness for tylertoo overviews.
 
-For every DUPLICATING-mode overview file in corpus/data/overviews/ this
+For every overview file in corpus/data/overviews/ this
 script renders one PNG per level (the full dataset extent) and, where a
 tippecanoe golden PMTiles exists, one PNG per matching zoom decoded from
 the golden. It then emits:
@@ -94,31 +94,106 @@ def covering_col_of(path, geomcol):
     return None
 
 
+def lonlat(path, geomcol, c):
+    """(n, 2) coordinates of `path` as lon/lat, for an EPSG:3857 or a lon/lat source."""
+    geo = json.loads(pq.read_metadata(path).metadata[b"geo"])
+    crs = geo["columns"][geomcol].get("crs") or {}
+    if (crs.get("id") or {}).get("code") != 3857:
+        return c
+    half = 20037508.342789244
+    y = np.degrees(np.arctan(np.sinh(c[:, 1] / half * math.pi)))
+    return np.column_stack([c[:, 0] / half * 180.0, y])
+
+
 def extent_of(path, geomcol, cov):
     """Full dataset bbox from the covering struct column (cheap, numeric)."""
     if cov is None:
         # fall back: read geometry, expensive; only tiny datasets reach here
         t = pq.read_table(path, columns=[geomcol])
         g = shapely.from_wkb(t[geomcol].to_numpy(zero_copy_only=False))
-        xmin, ymin, xmax, ymax = shapely.total_bounds(g)
-        return xmin, ymin, xmax, ymax
+        corners = shapely.total_bounds(g).reshape(2, 2)
+        return tuple(lonlat(path, geomcol, corners).ravel())
     t = pq.read_table(path, columns=[cov])
     st = t[cov].combine_chunks()
     xmin = np.asarray(st.field("xmin")).min()
     ymin = np.asarray(st.field("ymin")).min()
     xmax = np.asarray(st.field("xmax")).max()
     ymax = np.asarray(st.field("ymax")).max()
-    return float(xmin), float(ymin), float(xmax), float(ymax)
+    corners = np.array([[xmin, ymin], [xmax, ymax]], dtype=float)
+    return tuple(lonlat(path, geomcol, corners).ravel())
 
 
-def read_level_geoms(path, geomcol, level):
-    t = pq.read_table(
-        path, columns=[geomcol], filters=[("level", "==", level)]
-    )
-    if t.num_rows == 0:
+def unpack(data, bits):
+    """A packed level geometry as shapely lon/lat (crates/core/src/world.rs, "Pack")."""
+    i, x, y = 1, 0, 0
+    world = 1 << bits
+
+    def varint():
+        nonlocal i
+        v = shift = 0
+        while True:
+            b = data[i]
+            i += 1
+            v |= (b & 0x7F) << shift
+            shift += 7
+            if b < 0x80:
+                return v
+
+    def coords(n):
+        nonlocal x, y
+        out = []
+        for _ in range(n):
+            dx, dy = varint(), varint()
+            x += (dx >> 1) ^ -(dx & 1)
+            y += (dy >> 1) ^ -(dy & 1)
+            north = math.pi * (1 - 2 * (y + 0.5) / world)
+            out.append(((x + 0.5) / world * 360 - 180,
+                        math.degrees(math.atan(math.sinh(north)))))
+        return out
+
+    def polygon():
+        rings = [coords(varint()) for _ in range(varint())]
+        # A ring that collapsed to one or two cells has no area to draw.
+        holes = [r for r in rings[1:] if len(r) > 2]
+        return shapely.Polygon(rings[0], holes) if len(rings[0]) > 2 else shapely.Polygon()
+
+    kind = data[0]
+    if kind == 0:
+        return shapely.Point(coords(1)[0])
+    if kind in (1, 8, 9):
+        c = coords(3 if kind == 9 else 2)
+        if kind == 1:
+            return shapely.LineString(c)
+        return shapely.Polygon(c) if kind == 9 else shapely.box(*c[0], *c[1])
+    if kind == 2:
+        return shapely.LineString(coords(varint()))
+    if kind == 3:
+        return polygon()
+    if kind == 4:
+        return shapely.MultiPoint(coords(varint()))
+    if kind == 5:
+        return shapely.MultiLineString([coords(varint()) for _ in range(varint())])
+    if kind == 6:
+        parts = [polygon() for _ in range(varint())]
+        return shapely.MultiPolygon([p for p in parts if not p.is_empty])
+    # shortcut: no collections (kind 7), add when a corpus dataset has one
+    raise ValueError(f"geometry kind {kind}")
+
+
+def read_level_geoms(path, level):
+    """Lon/lat geometries of the report's level `level`."""
+    footer = json.loads(pq.read_metadata(path).metadata[b"geo:overviews"])
+    # The report leaves out a level that draws nothing; the footer lists it.
+    levels = [lv for lv in footer["levels"] if lv["features"]]
+    if level >= len(levels):
         return np.array([], dtype=object)
-    wkb = t[geomcol].to_numpy(zero_copy_only=False)
-    return shapely.from_wkb(wkb)
+    index = levels[level]["index"]
+    t = pq.ParquetFile(path).read(columns=[f"levels.l{index}"])
+    packed = t["levels"].combine_chunks().field(0).to_pylist()
+    # Null: the row enters at a finer level. Empty: it draws nothing here.
+    geoms = [unpack(p, footer["grid_bits"]) for p in packed if p]
+    assert len(geoms) == levels[level]["features"], f"{path}: level {level}"
+    return np.array(geoms, dtype=object)
 
 
 def make_axes(extent):
@@ -409,13 +484,13 @@ def run(only=None, true_scale=False):
     contact = {}  # dataset -> list of (level, zoom, our_png, tippe_png, fcount, tippe_fcount, drawn)
     tcontact = {}  # dataset -> list of true-scale rows
 
-    dupfiles = sorted(glob.glob(os.path.join(OVR, "*.dup.parquet")))
-    for path in dupfiles:
-        mid = os.path.basename(path)[: -len(".dup.parquet")]
+    files = sorted(glob.glob(os.path.join(OVR, "*.parquet")))
+    for path in files:
+        mid = os.path.basename(path)[: -len(".parquet")]
         if only and mid != only:
             continue
         report = json.load(
-            open(os.path.join(OVR, f"{mid}.dup.report.json"))
+            open(os.path.join(OVR, f"{mid}.report.json"))
         )
         kind = dataset_kind(mid)
         geomcol = geom_col_of(path)
@@ -453,7 +528,7 @@ def run(only=None, true_scale=False):
 
             # our render (magnified)
             our_png = os.path.join(RENDER, mid, f"level_{k}.png")
-            geoms = read_level_geoms(path, geomcol, k)
+            geoms = read_level_geoms(path, k)
             fig, ax = make_axes(extent)
             drawn = plot_geoms(ax, geoms, kind)
             save(fig, our_png)
@@ -640,7 +715,7 @@ def write_index(contact, metrics):
     )
     h.append("<h1>tylertoo overviews — V2 quality contact sheet</h1>")
     h.append(
-        "<p class='meta'>Left = our duplicating-mode overview level. "
+        "<p class='meta'>Left = our overview level. "
         "Right = tippecanoe golden decoded at the matching zoom, same extent. "
         "Rows go coarse &rarr; fine. Feature counts from the conversion "
         "reports; tippecanoe counts are distinct feature ids at that zoom. "

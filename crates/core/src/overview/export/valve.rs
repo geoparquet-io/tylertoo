@@ -167,16 +167,16 @@ pub(super) fn valve_merges(opts: &ExportOptions) -> bool {
 /// polygons collapsed to centroid points, the #259 dot-fill recipe), where
 /// the two date-line copies of one point count as one ([`draws_one_point`]).
 pub(super) fn is_point_like<M: TileFeature>(members: &[M]) -> bool {
-    members.iter().all(|m| match m.geometry() {
-        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), 360.0),
-        g => g.coords_count() <= 1,
+    members.iter().all(|m| match m.own_geometry() {
+        Geometry::MultiPoint(mp) => draws_one_point(mp.0.iter().map(|p| (p.x(), p.y())), WORLD),
+        _ => m.coords_count() <= 1,
     })
 }
 
-/// Whether a member's points, as `(x, y)` (degrees, or MVT units), draw one
+/// Whether a member's points, as `(x, y)` (world or MVT units), draw one
 /// point: none or one, or the pair [`join_wrapped_pieces`] makes when a
 /// point within the buffer of the date line reaches a z0 tile twice (#342).
-/// The two copies share a latitude and lie one `world` width apart, the
+/// The two copies share a y and lie one `world` width apart, the
 /// shift [`wrap_shifts`] gave the copy.
 pub(crate) fn draws_one_point<T>(mut points: impl Iterator<Item = (T, T)>, world: T) -> bool
 where
@@ -385,7 +385,7 @@ pub(super) const MAX_PROJECTED_PASSES: f64 = 4.0;
 /// pass shrinks the tile by a few percent.
 pub(super) fn stalled(prev_fit: f64, fit: f64) -> bool {
     let rate = fit / prev_fit;
-    rate <= 1.0 || (1.0 / fit).ln() / rate.ln() > MAX_PROJECTED_PASSES
+    rate <= 1.0 || libm::log(1.0 / fit) / libm::log(rate) > MAX_PROJECTED_PASSES
 }
 
 /// The merge valve (#745): merge members whose gap is below the threshold
@@ -409,7 +409,7 @@ pub(super) fn merge_to_fit(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
-    // The merge walks the file's spatial order; `--feature-order` sorted the
+    // The merge walks the input's spatial order; `--feature-order` sorted the
     // tile by a column instead.
     let mut ordered: Vec<&Member> = members.iter().collect();
     if !matches!(opts.feature_order, FeatureOrder::Input) {
@@ -474,7 +474,7 @@ pub(super) fn merge_to_fit(
         let cached = quantized.get_or_insert_with(|| {
             crate::tile_trace::stage(Stage::Quantize, || {
                 crate::mvt::QuantizedPolygons::new(
-                    ordered.iter().map(|m| (&*m.geom, u64::from(m.band))),
+                    ordered.iter().map(|m| (&m.geom, u64::from(m.layer))),
                     tb,
                     opts.extent,
                 )
@@ -486,12 +486,13 @@ pub(super) fn merge_to_fit(
         q.next_pass();
         let q = &*q;
         build_tile_layers_with(gzip_cache, layers, feats, opts, fill, |m| {
-            q.encode(&m.members, diagnostics).unwrap_or_else(|| {
-                EncodedFeatureGeometry::encode(m.geometry(), tb, opts.extent, diagnostics)
-            })
+            q.encode(&m.members, diagnostics)
+                .unwrap_or_else(|| m.encode(tb, opts.extent, diagnostics))
         })
     };
-    let mut gaps: Option<Vec<u64>> = None;
+    // Most tiles fit at once, with nothing to merge and no gap to read.
+    let gaps = std::cell::LazyCell::new(|| coalesce_valve::tile_gaps(&ordered));
+    let mut mergeable: Option<Vec<u64>> = None;
     // #768: `--valve-scope smooth` starts the ladder at the tile's floor.
     let mut mingap = opts.floor.merge;
     let mut keep_fraction = 1.0_f64;
@@ -502,7 +503,7 @@ pub(super) fn merge_to_fit(
         passes += 1;
         let traced = trace_pass("merge", passes, mingap);
         let merged = crate::tile_trace::stage(Stage::Coalesce, || {
-            coalesce_valve::coalesce_members(&ordered, mingap)
+            coalesce_valve::coalesce_members(&ordered, if mingap > 0 { &gaps } else { &[] }, mingap)
         });
         let absorbed: usize = merged.iter().map(|m| m.absorbed).sum();
         let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
@@ -534,7 +535,7 @@ pub(super) fn merge_to_fit(
             }
             return fitted;
         }
-        let g = gaps.get_or_insert_with(|| coalesce_valve::mergeable_gaps(&ordered));
+        let g = mergeable.get_or_insert_with(|| coalesce_valve::mergeable_gaps(&ordered, &gaps));
         if passes == 1 && mingap > 0 {
             // #768: a tile that started from a floor already keeps only the
             // gaps at or above it; the ladder goes on from that share, or it
@@ -678,9 +679,12 @@ pub(super) fn reduce_merged_to_fit(
     let mut fit = tile_fit(&mut out, opts).unwrap_or(f64::INFINITY);
     // A coarser grid only moves points; a point tile is dropped as the drop
     // valve drops it.
-    let points_only = kept
-        .iter()
-        .all(|m| matches!(m.geometry(), Geometry::Point(_) | Geometry::MultiPoint(_)));
+    let points_only = kept.iter().all(|m| {
+        matches!(
+            m.own_geometry(),
+            Geometry::Point(_) | Geometry::MultiPoint(_)
+        )
+    });
     while fit < 1.0 && reduced.extent > MIN_VALVE_EXTENT && !points_only {
         reduced.extent = (reduced.extent >> 1).max(MIN_VALVE_EXTENT);
         tally.passes += 1;
@@ -802,7 +806,7 @@ pub(super) fn select_kept_members<M: TileFeature>(members: &[M], keep: usize) ->
     if is_point_like(members) {
         select_kept_by_rank(members, keep, TileFeature::rank)
     } else {
-        select_kept_by_size(members, keep, |m| m.geometry().coords_count())
+        select_kept_by_size(members, keep, TileFeature::coords_count)
     }
 }
 
@@ -874,16 +878,17 @@ mod diagnostic_row_alignment {
             Geometry::Point(geo::Point::new(0., 0.)),
         ]
         .into_iter()
+        .zip(GapBox::stepping(std::iter::repeat(1)))
         .enumerate()
-        .map(|(row, geom)| Member {
+        .map(|(row, (geom, bbox))| Member {
             key: 0,
             seq: row as u64,
             rank: point_rank(row as u64),
-            geom: geom.into(),
+            geom,
             props: SharedProps::new(vec![]),
             id: Some(100 + row as u64),
-            gap: if row == 0 { GAP_NONE } else { 1 },
-            band: 0,
+            bbox,
+            layer: 0,
         })
         .collect();
         let mut opts = ExportOptions {
@@ -893,9 +898,10 @@ mod diagnostic_row_alignment {
             ..Default::default()
         };
         let cache = test_gzip_cache();
-        let tb = TileCoord::new(0, 0, 0).bounds();
+        let tb = tile_box(TileCoord::new(0, 0, 0));
         let ordered: Vec<_> = members.iter().collect();
-        let merged = coalesce_valve::coalesce_members(&ordered, 2);
+        let gaps = coalesce_valve::tile_gaps(&ordered);
+        let merged = coalesce_valve::coalesce_members(&ordered, &gaps, 17);
         // Exactly enough room for the merged lines and one unmerged point.
         let singles_limit = build_mvt(
             &cache,
@@ -1005,16 +1011,17 @@ mod diagnostic_row_alignment {
         ] {
             let members: Vec<_> = geoms
                 .into_iter()
+                .zip(GapBox::stepping(std::iter::repeat(1)))
                 .enumerate()
-                .map(|(row, geom)| Member {
+                .map(|(row, (geom, bbox))| Member {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     props: SharedProps::new(vec![]),
                     id: Some(100 + row as u64),
-                    gap: if row == 0 { GAP_NONE } else { 1 },
-                    band: 0,
+                    bbox,
+                    layer: 0,
                 })
                 .collect();
             let opts = ExportOptions {
@@ -1029,7 +1036,7 @@ mod diagnostic_row_alignment {
             let mvt = encode_tile(
                 &cache,
                 &members,
-                &TileCoord::new(0, 0, 0).bounds(),
+                &tile_box(TileCoord::new(0, 0, 0)),
                 &opts,
                 &[],
                 &mut FillTally::default(),
@@ -1100,11 +1107,11 @@ mod diagnostic_row_alignment {
                     key: 0,
                     seq: row as u64,
                     rank: point_rank(row as u64),
-                    geom: geom.into(),
+                    geom,
                     id: Some(7),
                     props: SharedProps::new(vec![]),
-                    gap: GAP_NONE,
-                    band: 0,
+                    bbox: GapBox::NONE,
+                    layer: 0,
                 }
             })
             .collect();
@@ -1158,11 +1165,11 @@ mod diagnostic_row_alignment {
             key: 0,
             seq: 0,
             rank: point_rank(0),
-            geom: triangle.into(),
+            geom: triangle,
             props: SharedProps::new(vec![]),
             id: Some(7),
-            gap: GAP_NONE,
-            band: 0,
+            bbox: GapBox::NONE,
+            layer: 0,
         }];
         let fills = coverage_fill::tests::test_fill_map([(
             0,
@@ -1200,39 +1207,5 @@ mod diagnostic_row_alignment {
         let losses = diagnostics.source_losses().unwrap();
         let causes: Vec<_> = losses.iter().map(|l| l.unwrap().cause).collect();
         assert_eq!(causes, vec![SourceLossCause::ClipDropped]);
-    }
-
-    #[test]
-    fn export_decode_keeps_null_geometry_rows_aligned_with_feature_ids() {
-        let input = tempfile::NamedTempFile::new().unwrap();
-        crate::overview::testutil::write_input(
-            input.path(),
-            &[None, Some(Geometry::Point(geo::Point::new(12.0, 34.0)))],
-            true,
-            None,
-        );
-        let source = crate::input::InputSource::from_path(input.path()).unwrap();
-        let batch = source
-            .open()
-            .unwrap()
-            .build()
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let schema = batch.schema();
-        let diagnostics = crate::diagnostics::Diagnostics::default();
-        let geoms = decode_batch_geometries(
-            &batch,
-            &schema,
-            geometry_index(&schema).unwrap(),
-            Crs::Epsg4326,
-            &ExportTimers::default(),
-            &diagnostics,
-        )
-        .unwrap();
-        assert_eq!(geoms.len(), 2, "null rows must retain their source ID slot");
-        assert_eq!(geoms[0].coords_count(), 0);
-        assert_eq!(geoms[1], Geometry::Point(geo::Point::new(12.0, 34.0)));
     }
 }

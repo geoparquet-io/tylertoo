@@ -6,14 +6,9 @@
 //! therefore mechanical, two streaming passes per level (H3(b)):
 //!
 //! 1. For each overview **level**, resolve its Web Mercator **zoom** (§5.2).
-//! 2. **Scan pass**: stream the level band via [`OverviewReader::read_level`]
-//!    with `bbox=None`, decoding geometries only, to size every tile at that
-//!    zoom (per-tile member counts), count the band's rows, and expand the
-//!    overall bounds. The reader already implements the mode semantics —
-//!    `duplicating` reads exactly the level's own row-group band,
-//!    `partitioning` reads the prefix `0..=level` (features accumulate) — so
-//!    this module treats both modes identically: "read level `k`, emit tiles
-//!    at level `k`'s zoom".
+//! 2. **Scan pass**: read each level's rows and size every tile at that zoom
+//!    (per-tile member counts), count the level's features, and expand the
+//!    overall bounds.
 //! 3. **Partition pass**: split the zoom's tiles into contiguous ascending
 //!    PMTiles tile-id (Hilbert) ranges of roughly `DEFAULT_PARTITION_TARGET`
 //!    members each, then process them in **waves** of
@@ -36,15 +31,9 @@
 //!    row-major `(x, y)` order, an arbitrary historical layout with no such
 //!    guarantee).
 //!
-//!    In **partitioning** mode the per-level wave read walks the accumulating
-//!    row-group prefix (§5.1), so a coarse row group would be re-read and
-//!    re-decoded by every finer level once per wave. Pass 2 therefore switches
-//!    to a **single-read fan-out** there (issue #235, the pass-2 analogue of
-//!    the #233 scan fix): one reader pass streams every band once, clips each
-//!    feature at every including level's zoom, and buffers the members in a
-//!    RAM/spill-backed `MemberStore` that the same wave loop drains — see
-//!    the "Pass-2 single-read fan-out" section below. Duplicating bands are
-//!    self-contained, so the per-level wave read stays.
+//!    A level of several waves is read and clipped once, into a RAM- or
+//!    spill-backed `MemberStore` that its waves drain (#740), and the coarse
+//!    levels share one read: see "Pass-2 member store" below.
 //!
 //! ## What this deliberately does NOT do (per `context/archive/CARRYOVER.md`)
 //!
@@ -73,13 +62,10 @@
 //! PMTiles writer streams tile bytes to a temp file, keeping only directory
 //! entries. There is **no** per-zoom or global accumulation.
 //!
-//! The partitioning single-read path (#235) buffers every level's clipped
-//! members between its fill and drain phases, but its **RAM** ceiling is
-//! unchanged: the auto RAM-vs-spill policy shared with the converter's pass-2
-//! sinks (`auto_backing`) keeps small buffered sets in RAM and spills large
-//! ones to a temp file, the fill's in-RAM buckets are capped at
-//! `MEMBER_STORE_RAM_BUDGET`, and the drain holds one wave of partitions at
-//! a time — the same `O(one wave)` ceiling as the per-level read path.
+//! A member store buffers clipped members between its fill and drain phases;
+//! under spill backing its in-RAM buckets are capped at
+//! `MEMBER_STORE_RAM_BUDGET`, and the drain holds one wave of partitions at a
+//! time — the same `O(one wave)` ceiling as the per-wave read path.
 //!
 //! ## Tile-boundary duplication (expected MVT semantics)
 //!
@@ -100,26 +86,20 @@ use std::{
 };
 
 #[cfg(test)]
-use super::writer::LEVEL_COLUMN;
+use super::levels::LEVEL_COLUMN;
 #[cfg(test)]
 use crate::mvt::PropertyValue;
 #[cfg(test)]
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
-    UInt8Type,
+    Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    UInt16Type, UInt32Type, UInt8Type,
 };
-use arrow_array::{
-    cast::AsArray,
-    types::{Float64Type, UInt64Type},
-    Array, RecordBatch,
-};
+use arrow_array::{cast::AsArray, types::UInt64Type, Array, RecordBatch};
 #[cfg(test)]
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, Schema};
 use crossbeam_channel::{Receiver, Sender};
 use geo::{BoundingRect, CoordsIter, Geometry, MapCoords};
-use geoarrow::array::from_arrow_array;
-use geoarrow_array::GeoArrowArray;
 #[cfg(test)]
 use prost::Message;
 use rayon::prelude::*;
@@ -134,22 +114,22 @@ use super::{
         READ_WORKERS_AUTO, SKIP_MEMORY_PREFLIGHT_ENV,
     },
     junction::{self, JunctionNodes},
-    level::{zoom_for_gsd, Crs, MemoryProfile, Mode, OverviewsMeta},
+    level::{zoom_for_gsd, MemoryProfile},
+    levels::{LevelsMeta, INPUT_ROW_COLUMN},
     memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis},
-    pipe::scoped_pipe,
-    pipeline::{
-        available_memory_bytes, probe_oom_memory_limit, sink_backing, MemoryLimit,
-        MemoryLimitSource, SinkBacking,
+    memory_limit::{
+        available_memory_bytes, memory_limit_in_force, probe_oom_memory_limit, MemoryLimit,
+        MemoryLimitSource,
     },
+    pipe::scoped_pipe,
     properties::PropertySelection,
-    read::{footer_price, read_in_order_capped, ReadFlow, ReadPass, ReadTuning},
-    reader::{OverviewReader, ReaderError},
+    read::{footer_price, read_in_order_capped, resolved_readers, ReadFlow, ReadPass, ReadTuning},
+    reader::ReaderError,
     stream::{
         add_nanos, preflight_profile_json_path, profile_json_target, sample_rss_peak,
         write_export_profile_json, ExportPhaseWalls, ExportProfileJsonInputs, ExportTimers,
         ExportZoomProfile, RssSampler, RssSamplerReport,
     },
-    writer::INPUT_ROW_COLUMN,
 };
 #[cfg(test)]
 use crate::compression;
@@ -160,10 +140,10 @@ use crate::{
     compression::{Compression, TileGzipCache},
     dedup::TileHasher,
     input::InputError,
-    input_set::{ConvertSource, RowGroupSelection},
+    input_set::RowGroupSelection,
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
-    tile::{tile_ranges_for_bbox, BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
+    tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
     vector_tile::tile::GeomType,
     TilesetMetadata,
 };
@@ -178,7 +158,9 @@ mod columns;
 mod coverage_fill;
 mod driver;
 mod encode;
+mod file;
 mod plan;
+mod plane;
 mod scan;
 mod store;
 mod valve;
@@ -186,23 +168,25 @@ pub(crate) mod variable_depth;
 pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
-pub(in crate::overview) use self::scan::geometry_lnglat_bbox;
-use self::{collect::*, columns::*, driver::*, encode::*, plan::*, scan::*, store::*, valve::*};
+use self::{
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
+    store::*, valve::*,
+};
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
     encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
     valve::valve_predicts, valve::MAX_DROP_PASSES,
 };
 pub use self::{
-    encode::FeatureOrder, plan::resolve_partition_wave, plan::zoom_for_level,
-    plan::PARTITION_WAVE_AUTO, plan::PARTITION_WAVE_MIN,
+    encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
+    plan::PARTITION_WAVE_MIN,
 };
-use coalesce_valve::RowGapCursor;
+use coalesce_valve::GapBox;
 struct PartitionBudget {
     partition_target: usize,
     ceiling_wave: usize,
     auto_wave: bool,
-    member_bytes: Option<u64>,
+    member: Option<MemberPrice>,
     /// The historical member price for the hard refusal, without valve workspace.
     fit_member_bytes: Option<u64>,
     /// The run's profile: the per-level #311 guard sizes under it.
@@ -211,8 +195,6 @@ struct PartitionBudget {
     fit_limit: Option<MemoryLimit>,
 }
 
-#[cfg(test)]
-use coalesce_valve::GAP_NONE;
 mod feature_id;
 use feature_id::{
     feature_id_values, resolve_feature_id, validate_feature_id_column, ResolvedFeatureId,
@@ -710,7 +692,7 @@ pub struct ExportOptions {
     /// `0..=u64::MAX` -- MVT's feature id is `uint64`. The whole column is
     /// checked up front, before any tile is written; a violation is an
     /// [`ExportError::FeatureIdColumn`] or [`ExportError::InvalidFeatureId`]
-    /// (naming the overview-file row and level), never a silent
+    /// (naming the converted input's row and the level), never a silent
     /// reinterpretation. String and float columns are rejected (a divergence
     /// from tippecanoe, which parses them): cast them to an integer first.
     ///
@@ -744,7 +726,7 @@ pub struct ExportOptions {
     #[cfg_attr(feature = "cli", arg(help = "Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53", long_help = None))]
     pub string_properties: Vec<String>,
     /// Directory for the export's member spill file (#427) -- the on-disk
-    /// backing the partitioning single-read pass 2 (#235) falls back to when
+    /// backing the pass-2 member store (#235, #740) falls back to when
     /// the buffered members would not fit the memory budget. Same name and
     /// semantics as [`ConvertOptions::spill_dir`](super::convert::ConvertOptions::spill_dir):
     /// the one scratch-disk knob, checked up front (it must be an existing
@@ -1147,8 +1129,6 @@ pub struct ExportReport {
     pub source_losses: crate::diagnostics::SourceLosses,
     /// Aggregated diagnostics for this export only.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// Level materialization mode of the source overview file.
-    pub mode: String,
     /// The declared minimum zoom (coarsest level's zoom unless widened by
     /// [`ExportOptions::min_zoom`]) — what the CLI prints as the export's
     /// zoom range and what `vector_layers[].minzoom` advertises. The PMTiles
@@ -1268,15 +1248,6 @@ pub enum ExportError {
     /// A core-library error (geometry decode, PMTiles write).
     #[error("{0}")]
     Core(#[from] crate::Error),
-    /// The input CRS is neither EPSG:4326 nor EPSG:3857.
-    #[error("unsupported CRS {crs:?} in {path}: export requires EPSG:4326 or EPSG:3857")]
-    #[non_exhaustive]
-    UnsupportedCrs {
-        /// The rejected CRS identifier.
-        crs: String,
-        /// The overview file (#452).
-        path: String,
-    },
     /// The file has no geometry column.
     #[error(
         "{} has no geometry column",
@@ -1304,7 +1275,7 @@ pub enum ExportError {
     /// on its levels, so the exporter derives one from the GSD, and that
     /// derivation used to clamp to `u8::MAX` — a `--gsd 0.000005` exported at
     /// z255 regardless of `--max-zoom`. And a recorded `zoom` out of range,
-    /// which an overview file written before the ceiling existed can carry.
+    /// which another writer's overview file can carry.
     /// Either way the level is named along with the zoom it resolves to.
     #[error(
         "overview level {level} (gsd {gsd} m) resolves to zoom {implied} — above the \
@@ -1396,10 +1367,10 @@ pub enum ExportError {
     /// canonical one. It can only be exported with a zoom ceiling at or
     /// coarser than `recorded`.
     #[error(
-        "the overview file is partial: it was built with a zoom ceiling of z{recorded} (the \
-         coarse job of a sharded build), so it holds no level finer than z{recorded}{}. Export \
+        "{}{}. Export \
          it with a zoom ceiling of at most z{recorded}, or re-run the convert without the \
          ceiling for a complete pyramid",
+        super::levels::partial(*recorded),
         match requested {
             Some(c) => format!(" and cannot be exported up to z{c}"),
             None => " and cannot be exported as a whole pyramid".to_string(),
@@ -1543,19 +1514,19 @@ pub enum ExportError {
     /// levels -- is checked up front, before any tile is written, so this
     /// arrives in seconds rather than after the coarser levels export.
     #[error(
-        "--feature-id column {column:?} {reason} at row {row} of the overview file (level \
-         {level}, z{zoom}; the overview file's own row order, not the source file's): every \
-         exported feature needs a non-negative integer id"
+        "--feature-id column {column:?} {reason} at input row {row} (from 0, in the \
+         data that was converted; level {level}, z{zoom}): every exported feature needs a \
+         non-negative integer id"
     )]
     #[non_exhaustive]
     InvalidFeatureId {
         /// The `--feature-id` column, as the caller named it.
         column: String,
-        /// The overview level whose row group holds the row.
+        /// The coarsest level that draws the row.
         level: usize,
         /// That level's Web Mercator zoom.
         zoom: u8,
-        /// 0-based row index in the overview file.
+        /// The row's index in the input that was converted, from 0.
         row: u64,
         /// What is wrong with the value.
         reason: InvalidFeatureIdReason,
@@ -1754,19 +1725,19 @@ pub fn predicted_valve_floors(
     // The export it predicts validates and applies these first.
     options.validate()?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let reader = OverviewReader::open(overview)?;
-    let crs = crs_from_descriptor(reader.resolved_schema(), overview, &diagnostics)?;
+    let reader = OverviewFile::open(overview)?;
     let zooms = resolve_level_zooms(reader.meta(), reader.num_levels())?;
+    let plane = reader.plane(zooms[zooms.len() - 1], options)?;
     let mut budget = export_budget();
     let band = BandRead {
-        source: reader.source(),
+        file: &reader,
         budget,
         profile: options.profile,
     };
     let cols = resolve_export_columns((&reader, band), options, &zooms)?;
     let (_, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
         &mut budget,
@@ -1951,17 +1922,16 @@ fn open_writer(
     Ok(writer)
 }
 
-/// Full implementation with the #235 test knobs: `force_legacy_pass2` pins the
-/// pre-#235 per-level wave-read pass 2 (the byte-identity oracle the
-/// single-read fan-out is tested against; also the production duplicating
-/// path), and `backing_override` forces the member store's RAM/spill backing
+/// Full implementation with two test knobs: `per_wave_reads` reads a level
+/// once a wave, not once into a member store (#740), the byte-identity oracle
+/// of the store, and `backing_override` forces the store's RAM/spill backing
 /// instead of the auto decision. Production callers pass `(false, None)`.
 fn export_pmtiles_impl(
     input_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     options: &ExportOptions,
     partition_target: usize,
-    force_legacy_pass2: bool,
+    per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
 ) -> Result<ExportReport, ExportError> {
     export_pmtiles_run(
@@ -1969,15 +1939,15 @@ fn export_pmtiles_impl(
         output_path,
         options,
         partition_target,
-        &Pass2Knobs::production(force_legacy_pass2, backing_override),
+        &Pass2Knobs::production(per_wave_reads, backing_override),
     )
     .map(|run| run.report)
 }
 
 impl Pass2Knobs {
-    fn production(force_legacy_pass2: bool, backing_override: Option<SinkBacking>) -> Self {
+    fn production(per_wave_reads: bool, backing_override: Option<SinkBacking>) -> Self {
         Self {
-            force_legacy_pass2,
+            per_wave_reads,
             backing_override,
             concurrent_levels: true,
             checkpoint_interval: CHECKPOINT_INTERVAL,
@@ -1998,7 +1968,7 @@ impl Pass2Knobs {
 /// Production runs `concurrent_levels: true`, [`CHECKPOINT_INTERVAL`] and
 /// no `fail_level`.
 struct Pass2Knobs {
-    force_legacy_pass2: bool,
+    per_wave_reads: bool,
     backing_override: Option<SinkBacking>,
     /// `false` pins the strictly serial level loop, the byte-identity
     /// oracle for the concurrent level groups.
@@ -2044,12 +2014,6 @@ struct Pass2Run {
     /// The zoom each checkpoint was capped at, in order.
     #[cfg(test)]
     checkpoint_zooms: Vec<u8>,
-    /// Whether the levels read from the single-read member store (#235).
-    #[cfg(test)]
-    single_read: bool,
-    /// The single-read store's backing, when it ran.
-    #[cfg(test)]
-    store_backing: Option<SinkBacking>,
     /// The resolved partition-wave ceiling.
     #[cfg(test)]
     ceiling_wave: usize,
@@ -2100,7 +2064,7 @@ fn export_pmtiles_validated(
     shared_zooms: &[u8],
 ) -> Result<Pass2Run, ExportError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
-    super::pipeline::memory_diagnostic(diagnostics);
+    super::memory_limit::memory_diagnostic(diagnostics);
     diagnostics.set_python_loss_budget(budget.python_loss_allowance());
     let options = config.options();
     diagnostics.set_accounting_spill_dir(options.spill_dir.as_deref());
@@ -2117,19 +2081,17 @@ fn export_pmtiles_validated(
     let _tile_trace = crate::tile_trace::Session::start(diagnostics);
     let input_path = input_path.as_ref();
 
-    let reader = OverviewReader::open(input_path)?;
+    let reader = OverviewFile::open(input_path)?;
     let meta = reader.meta().clone();
     if options.variable_depth {
-        variable_depth::check_file(&meta, reader.mode())?;
+        variable_depth::check_file(&meta)?;
     }
-    let crs = crs_from_descriptor(reader.resolved_schema(), input_path, diagnostics)?;
-
     let num_levels = reader.num_levels();
     // #371: every level's zoom is resolved (and ceiling-checked) before any
     // scan runs — a level whose GSD implies a zoom past `MAX_ZOOM` fails here
     // rather than producing an archive with wrapped tile ids.
     //
-    // #506 follow-up: `OverviewsMeta::validate` (run by `OverviewReader::open`
+    // #506 follow-up: the footer's own check (run by `OverviewFile::open`
     // above) only requires `gsd` to be strictly decreasing across levels, not
     // that the ZOOM each one derives to is distinct — two GSDs close enough
     // to round to the same integer zoom both pass that check. Resolve every
@@ -2137,6 +2099,7 @@ fn export_pmtiles_validated(
     // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
     // silently (pre-#506) and what it does now if left unrejected.
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
+    let plane = reader.plane(level_zooms[num_levels - 1], options)?;
     // #498: the zooms this export will actually emit, which is what #380's
     // declared-minimum rules must be measured against. A data shard starts at
     // the pivot however coarse the overview file is (the coarser levels belong
@@ -2211,7 +2174,7 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
@@ -2220,7 +2183,9 @@ fn export_pmtiles_validated(
         &level_zooms,
     )?;
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
-    let member_bytes = fit_member_bytes.map(|bytes| export_member_resident_bytes(bytes, options));
+    let member = export_member_price(&reader, &published, mean_member_bytes, options);
+    let sampled = sampled_member_bytes(&reader, &published)?;
+    let member = member.map(|m| m.at_least(sampled));
 
     // Writer: field metadata + layer name are derived from the first level's
     // schema (property columns, level/covering excluded).
@@ -2263,17 +2228,12 @@ fn export_pmtiles_validated(
     }
     writer.set_fields(field_metadata(
         reader.schema(),
-        reader.resolved_schema().geometry_index(),
+        Some(reader.geometry_index()),
         &published,
     ));
 
     // Pass 1 (scan), **all levels in one streaming read of the file** (issue
-    // #233). Scanning each level independently re-reads and re-decodes every
-    // coarse row group from every finer level's accumulating prefix (§5.1) —
-    // `Σ_k |prefix_k|` decodes. Instead read each band once and fan its
-    // features to the tile-size accumulators of every level whose prefix
-    // includes it. O(#tiles) memory per level; the per-level `LevelScan`s are
-    // byte-identical to independent per-level scans.
+    // #233): each level's rows once.
     // #571: the continuous RSS sampler starts HERE, with the scan it is
     // meant to watch, iff profiling is on (no thread otherwise). It is handed
     // to `ExportProgress` below; an early `?` return drops it, which stops
@@ -2284,9 +2244,7 @@ fn export_pmtiles_validated(
     // #803: rule A′ is gathered in the same read.
     let mut vd_scan = options
         .variable_depth
-        .then(|| {
-            variable_depth::VdScan::new(&meta, reader.geo_metadata_json(), level_zooms.clone())
-        })
+        .then(|| variable_depth::VdScan::new(&meta, level_zooms.clone()))
         .transpose()?;
     // #768: the valve floors, from the whole scan (before a shard restricts
     // it). Each tile's need comes from its own members alone, so a shard,
@@ -2295,7 +2253,7 @@ fn export_pmtiles_validated(
     // full build does.
     let (mut scans, floors) = scan_with_floors(
         &reader,
-        crs,
+        plane,
         (&published, feature_id.as_ref()),
         (options, &level_zooms),
         budget,
@@ -2314,12 +2272,12 @@ fn export_pmtiles_validated(
         (
             &reader,
             BandRead {
-                source: reader.source(),
+                file: &reader,
                 budget: *budget,
                 profile: options.profile,
             },
         ),
-        crs,
+        plane,
         options,
         budget,
         diagnostics,
@@ -2351,15 +2309,12 @@ fn export_pmtiles_validated(
     // before the scan (`None` when profiling is off).
     let mut progress = ExportProgress::new(num_levels, timers, rss_sampler, knobs);
 
-    // Plan every level's partitions and wave width up front. The partitioning
-    // single-read fill (#235) routes members by (level, partition, wave), so
-    // the drain loop below must consume the exact same plan it was filled
-    // against; hoisting the planning out of the level loop guarantees that.
+    // Plan every level's partitions and wave width up front.
     let partition_budget = PartitionBudget {
         partition_target,
         ceiling_wave,
         auto_wave,
-        member_bytes,
+        member,
         fit_member_bytes,
         profile: options.profile,
         budget: *budget,
@@ -2382,36 +2337,16 @@ fn export_pmtiles_validated(
     let wave_starts: Vec<Vec<usize>> = plans.iter().map(|p| p.wave_starts.clone()).collect();
     progress.end_scan(t_scan);
 
-    // Pass 2 read strategy (#235): in partitioning mode a level's render set
-    // is the accumulating row-group prefix (§5.1), so the legacy per-level
-    // wave read re-reads and re-decodes every coarse row group once per finer
-    // level per wave. Instead read every band exactly once, clip each feature
-    // at every including level's zoom during that single pass, and buffer the
-    // clipped members in a per-(level, wave) store whose RAM footprint is
-    // bounded by the same auto RAM-vs-spill policy as the converter's pass-2
-    // sinks. Duplicating bands are self-contained — the per-level wave read
-    // already touches each row group for exactly one level — so the legacy
-    // path is kept there (and as the tests' byte-identity oracle).
     // #647: consecutive small levels run as one concurrent group. On `auto`
     // the cap sizes from the same RAM budget as the #311 per-level guard.
     // An explicit wave sizes the cap from its width alone, as #311 does.
-    // `concurrent_levels: false` (cap 0) is the serial test oracle. Sized
-    // before the store's grant below, like every other plan decision.
-    let group_cap = level_group_member_cap(
-        ceiling_wave,
-        partition_target,
-        member_bytes.filter(|_| auto_wave),
-        options.profile,
-        auto_wave.then_some(&*budget),
-    );
-    let group_cap = if knobs.concurrent_levels {
-        group_cap
-    } else {
-        0
-    };
-    let single_read = matches!(reader.mode(), Mode::Partitioning) && !knobs.force_legacy_pass2;
-    // The not-yet-flushed buffer of whichever member store runs: the
-    // export-wide one (#235), or one multi-wave level's at a time (#740).
+    // What the budget affords is asked of it as it is before the store's
+    // grant below, like every other plan decision; the cap itself waits for
+    // the coarse levels' measured members.
+    let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
+    let ungranted = *budget;
+    // The not-yet-flushed buffer of whichever member store runs: the coarse
+    // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
     // no decision here, it only charges the buffer so later grants see it.
     // A filling store narrows it from measured members (#788 step 3).
@@ -2441,77 +2376,23 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
-    let mut store = if single_read {
-        let backing = knobs.backing_override.unwrap_or_else(|| {
-            fill_backing(
-                &scans,
-                num_levels,
-                options.profile,
-                budget,
-                mean_member_bytes,
-            )
-        });
-        // #571: entered only when the fill runs, so a duplicating-mode export
-        // (no fill) has no `fill` entry in `phase_peaks_mib`.
-        progress.enter_phase("fill");
-        let t_fill = Instant::now();
-        let store = fill_member_store(
-            &reader,
-            &FanoutCtx {
-                // shortcut: like the levels' band reads below, the fill's
-                // read-ahead (at most `BAND_READ_AHEAD_BATCHES` per reader)
-                // is not charged to the budget; charge a `grant_read_ahead`
-                // if a profile shows the fill's peak RSS growing.
-                band: BandRead {
-                    source: reader.source(),
-                    budget: *budget,
-                    profile: options.profile,
-                },
-                crs,
-                plans: &plans,
-                opts: options,
-                published: &published,
-                feature_id: feature_id.as_ref(),
-                timers: &progress.profile.timers,
-                pins: pins.as_ref(),
-            },
-            StoreBacking {
-                backing,
-                ram_budget: store_ram,
-                resident: 0,
-            },
-            diagnostics,
-        )?;
-        progress.end_fill(t_fill);
-        Some(store)
-    } else {
-        None
-    };
-    #[cfg(test)]
-    let store_backing = store.as_ref().map(|s| {
-        if s.spill.is_some() {
-            SinkBacking::Spill
-        } else {
-            SinkBacking::Ram
-        }
-    });
+    let mut store = None;
     // #571: the per-level wave loop — the analogous phase to convert's
     // pass-2 output sink, and where a single dense level's clip/encode
     // buffers can peak between the (rare) checkpoint boundaries.
     progress.enter_phase("levels");
 
     let t_levels = Instant::now();
-    // #740: without the export-wide store, a level split into several waves
-    // reads its band once into a one-level store instead of once per wave.
+    // #740: a level split into several waves reads its band once into a one-level store instead of once per wave.
     // The store holds every wave of the level (up to 5.7 waves' members on
     // NZ z14) where the wave sizing budgets for one, so its backing is the
     // budget's: in RAM when the level fits, otherwise spilling what the
-    // grant does not cover ([`level_read_backing`]). The forced legacy read
-    // keeps the per-wave reads (the tests' oracle).
-    let level_read = (store.is_none() && !knobs.force_legacy_pass2).then_some(LevelRead {
+    // grant does not cover ([`level_read_backing`]).
+    let level_read = (!knobs.per_wave_reads).then_some(LevelRead {
         forced: knobs.backing_override,
         ram_budget: store_ram,
-        member_bytes,
+        member,
+        encoding,
         profile: options.profile,
     });
     #[cfg(test)]
@@ -2537,7 +2418,7 @@ fn export_pmtiles_validated(
     let template = ExportLevelCtx {
         reader: &reader,
         band: BandRead {
-            source: reader.source(),
+            file: &reader,
             // shortcut: the read-ahead is sized from the budget as the levels
             // start and is not charged to it (the old one-thread pipe was not
             // either); charge a `grant_read_ahead` per band read if a profile
@@ -2549,7 +2430,7 @@ fn export_pmtiles_validated(
         plan: &unplanned.1,
         level_idx: 0,
         num_levels,
-        crs,
+        plane,
         published: &published,
         feature_id: feature_id.as_ref(),
         options,
@@ -2558,7 +2439,7 @@ fn export_pmtiles_validated(
         fills: None,
         terminals: &[],
         level_read,
-        member_bytes,
+        member,
         pins: pins.as_ref(),
         floors: Some(&floors),
         #[cfg(test)]
@@ -2575,6 +2456,48 @@ fn export_pmtiles_validated(
             ..template
         })
         .collect();
+    // The coarse levels of a file in input order share one read. Not with
+    // variable depth, which plans its finer levels as it goes.
+    if let Some(member) =
+        member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
+    {
+        let one_reader = plans.len() > 1
+            && memory_limit_in_force(None)
+            && reads_with_one(template.band, plans.len() - 2)?;
+        let boxes = drawn_boxes(&levels, &progress.profile.timers);
+        let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
+        let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
+        let coarse = coarse_levels(&plans, member, limit);
+        if coarse > 0 {
+            store = Some(fill_coarse_levels(
+                &levels[..coarse],
+                &plans[..coarse],
+                backing,
+                &progress.profile.timers,
+                diagnostics,
+            )?);
+        }
+    }
+    // `concurrent_levels: false` (cap 0) is the serial test oracle.
+    let group_cap = if knobs.concurrent_levels {
+        let member = member.filter(|_| auto_wave);
+        let measured = store.as_ref().and_then(MemberStore::mean_member_bytes);
+        let affordable = memory_safe_wave_members(
+            member.map(|m| m.at_least(measured)),
+            encoding,
+            options.profile,
+            &ungranted,
+        );
+        level_group_member_cap(
+            ceiling_wave,
+            partition_target,
+            member.and_then(|_| held_member_bytes(store.as_ref(), member)),
+            affordable,
+            options.profile,
+        )
+    } else {
+        0
+    };
     let (level_groups, gate) = group_schedule(group_cap, &plans, partition_target, options.profile);
     let mem = LevelMemory {
         store: store.as_mut(),
@@ -2611,7 +2534,7 @@ fn export_pmtiles_validated(
                     probe: variable_depth::Probe {
                         reader: &reader,
                         band: template.band,
-                        crs,
+                        plane,
                         published: &published,
                         feature_id: feature_id.as_ref(),
                         options,
@@ -2648,12 +2571,10 @@ fn export_pmtiles_validated(
     // findings into the profile `emit` is about to write.
     progress.finish_rss_sampler();
 
-    let mode = format!("{:?}", reader.mode()).to_lowercase();
     progress.profile.emit(
         &ExportProfileTarget {
             output: output_path.as_ref(),
             layer_name: &options.layer_name,
-            mode: &mode,
             partition_wave_width: ceiling_wave,
             start,
         },
@@ -2689,7 +2610,6 @@ fn export_pmtiles_validated(
                 .collect(),
         },
         report: ExportReport::from_zooms(
-            mode,
             (min_zoom, max_zoom),
             zooms,
             skipped_property_columns,
@@ -2701,10 +2621,6 @@ fn export_pmtiles_validated(
         level_groups,
         #[cfg(test)]
         checkpoint_zooms: progress.checkpoint_zooms,
-        #[cfg(test)]
-        single_read,
-        #[cfg(test)]
-        store_backing,
         #[cfg(test)]
         ceiling_wave,
         #[cfg(test)]
@@ -2796,7 +2712,6 @@ impl ExportReport {
     /// Pulled out of `export_pmtiles_run` to keep it under clippy's
     /// function-length ceiling.
     fn from_zooms(
-        mode: String,
         (min_zoom, max_zoom): (u8, u8),
         zooms: Vec<ZoomReport>,
         skipped_property_columns: Vec<SkippedPropertyColumn>,
@@ -2805,7 +2720,6 @@ impl ExportReport {
         Self {
             diagnostics: Vec::new(),
             source_losses: Default::default(),
-            mode,
             min_zoom,
             max_zoom,
             total_tiles: zooms.iter().map(|z| z.tile_count).sum(),
@@ -2844,20 +2758,61 @@ impl ExportReport {
 /// One member's estimated resident size (#665): [`member_resident_bytes`]
 /// over the finest level's mean stored row size and the properties every
 /// member carries. The [`check_levels_fit`] refusal uses this price; wave,
-/// group and store fits add merge-valve workspace through
-/// [`export_member_resident_bytes`]. Neither affects output bytes.
-/// Pulled out of `export_pmtiles_run` to keep it
-/// under clippy's function-length ceiling.
+/// group and store fits use [`export_member_price`]. Neither affects output
+/// bytes.
 fn export_member_bytes(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     published: &PublishedNames,
     mean_stored_bytes: Option<u64>,
 ) -> Option<u64> {
-    let properties = reader
-        .resolved_schema()
-        .geometry_index()
-        .map_or(0, |g| property_columns(reader.schema(), g, published).len());
+    let properties = published_properties(reader, published);
     mean_stored_bytes.map(|mean| member_resident_bytes(mean, properties))
+}
+
+/// What the planner takes a member to cost; `None`, as for a file of empty
+/// rows, when the footer does not tell.
+fn export_member_price(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+    mean_stored_bytes: Option<u64>,
+    options: &ExportOptions,
+) -> Option<MemberPrice> {
+    let properties = published_properties(reader, published);
+    mean_stored_bytes.map(|mean| MemberPrice::new(mean, properties, options))
+}
+
+/// The mean bytes of the finest level's members without their geometry, over
+/// one batch: the footer counts a repeated string once, every member holds it.
+fn sampled_member_bytes(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+) -> Result<Option<u64>, ExportError> {
+    // Not the export's own: a sampled row may lie outside its tile range.
+    let published = &PublishedNames {
+        wide_columns: Arc::default(),
+        ..published.clone()
+    };
+    let level = reader.num_levels() - 1;
+    let groups = reader.rows_of_groups(level);
+    let Some(group) = groups.get(groups.len() / 2) else {
+        return Ok(None);
+    };
+    let mut mean = None;
+    reader.read_rows(level, std::slice::from_ref(group), None, |batch, _| {
+        let geometry = reader.geometry_index();
+        let rows = AttrColumns::new(&batch.schema(), geometry, published, None).extract(batch)?;
+        let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
+        mean = bytes
+            .checked_div(batch.num_rows())
+            .map(|b| (b + std::mem::size_of::<PackedMember>()) as u64);
+        Ok(ReadFlow::Stop)
+    })?;
+    Ok(mean)
+}
+
+/// How many properties every member carries.
+fn published_properties(reader: &OverviewFile, published: &PublishedNames) -> usize {
+    property_columns(reader.schema(), reader.geometry_index(), published).len()
 }
 
 #[cfg(test)]
@@ -2867,6 +2822,8 @@ mod packed_props;
 
 #[cfg(test)]
 mod check_columns_tests;
+#[cfg(test)]
+mod once_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

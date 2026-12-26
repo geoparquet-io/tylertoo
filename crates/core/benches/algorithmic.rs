@@ -16,6 +16,8 @@
 //! pairs at z14..3 happen outside the measured loops. No FIFO controls or
 //! test-only observers are needed; Criterion owns repetition and measurement.
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
@@ -23,14 +25,14 @@ use std::hint::black_box;
 use std::path::Path;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use geo::{Coord, Geometry, LineString, Polygon};
+use geo::{Coord, Geometry, LineString, MapCoords, Polygon};
 use tylertoo_core::internal::diagnostics::Diagnostics;
 use tylertoo_core::internal::overview::assign::AssignConfig;
 use tylertoo_core::internal::overview::coalesce::{
     coalesce_level_lines, CoalesceInput, CoalesceParams,
 };
 use tylertoo_core::internal::overview::simplify::{
-    simplify_cascade, simplify_for_level, CascadeStep, Crs, Simplified, SimplifyOptions,
+    simplify_cascade, simplify_for_level, CascadeStep, Simplified, SimplifyOptions,
 };
 
 fn sizes(default: &[usize]) -> Vec<usize> {
@@ -79,15 +81,7 @@ fn bench_junctions(c: &mut Criterion) {
                 })
                 .collect();
             group.bench_with_input(BenchmarkId::new(label, n), &lines, |b, lines| {
-                b.iter(|| {
-                    black_box(coalesce_level_lines(
-                        black_box(lines),
-                        1.,
-                        Crs::Epsg3857,
-                        &config,
-                        &params,
-                    ))
-                });
+                b.iter(|| black_box(coalesce_level_lines(black_box(lines), 1., &config, &params)));
             });
         }
     }
@@ -120,15 +114,7 @@ fn bench_rdp(c: &mut Criterion) {
         let geom = sawtooth_ring(n);
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &geom, |b, geom| {
-            b.iter(|| {
-                black_box(simplify_for_level(
-                    black_box(geom),
-                    1.,
-                    Crs::Epsg3857,
-                    &opts,
-                    &diagnostics,
-                ))
-            });
+            b.iter(|| black_box(simplify_for_level(black_box(geom), 1., &opts, &diagnostics)));
         });
     }
     group.finish();
@@ -162,7 +148,12 @@ fn bench_identity(c: &mut Criterion) {
         fixtures::missing("algorithmic/identity", &path.display().to_string());
         return;
     }
-    let geoms = real_geometries(path);
+    let geoms: Vec<_> = real_geometries(path)
+        .iter()
+        .map(|g| {
+            g.map_coords(|c| tylertoo_core::internal::world::lnglat_to_metres(c.x, c.y).into())
+        })
+        .collect();
     let steps: Vec<_> = (3..=14)
         .rev()
         .map(|z| {
@@ -176,13 +167,7 @@ fn bench_identity(c: &mut Criterion) {
     for source in &geoms {
         let mut current = source.clone();
         for step in &steps {
-            match simplify_for_level(
-                &current,
-                step.gsd_meters,
-                Crs::Epsg4326,
-                &opts,
-                &diagnostics,
-            ) {
+            match simplify_for_level(&current, step.gsd_meters, &opts, &diagnostics) {
                 Simplified::Keep(next) => {
                     if current == next {
                         equal.push((current.clone(), next.clone()));
@@ -220,7 +205,6 @@ fn bench_identity(c: &mut Criterion) {
                 black_box(simplify_cascade(
                     black_box(source),
                     &steps,
-                    Crs::Epsg4326,
                     &opts,
                     &diagnostics,
                 ));

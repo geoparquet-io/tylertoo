@@ -14,8 +14,8 @@
 //! chosen zoom is the finest whose standard 256 px tile pixel is no larger
 //! than `resolvable / 2` ("one zoom beyond what is strictly necessary",
 //! tippecanoe's own phrase), clamped to `[min_zoom, AUTO_MAX_ZOOM_CEILING]`.
-//! Distances are Web Mercator meters (EPSG:4326 latitude deltas are scaled by
-//! `1 / cos(latitude)`), the same space tile pixels are measured in.
+//! Distances are Web Mercator meters, the same space tile pixels are
+//! measured in.
 //!
 //! That estimate says where features can be told apart, not whether their
 //! coordinates are drawn accurately there, so two more rules can only
@@ -30,8 +30,7 @@
 //! (`ConvertOptions::thinning_base_zoom`, tippecanoe's base zoom): coarse
 //! zooms keep the features they had (lines and polygons there are simplified
 //! from a deeper level, so a few vertices move), and every zoom from the
-//! estimate down keeps every feature and only removes vertices. Partitioning mode takes the estimate alone:
-//! it stores each feature once, unsimplified, so a deeper level would be empty.
+//! estimate down keeps every feature and only removes vertices.
 //!
 //! With neither signal (a single location, or only empty geometries) the
 //! estimate fails with [`ConvertError::AutoZoomNoSignal`], as `-zg` does; the
@@ -84,11 +83,10 @@ use geoarrow_array::GeoArrowArrayAccessor;
 use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
 use crate::diagnostics::{CoveringWarning, Diagnostic, Diagnostics};
 use crate::input_set::{ConvertSource, ReadPlan, RowGroupSelection};
-use crate::tile::MAX_LATITUDE;
 
 use super::convert::{prepare_staging, validate_options, ConvertError, ConvertOptions, LevelPlan};
 use super::filter::{parse_filter, BoundFilter};
-use super::level::{Crs, Mode, WEBMERC_CIRCUMFERENCE_M};
+use super::level::{Crs, WEBMERC_CIRCUMFERENCE_M};
 use super::memory::MemoryBudget;
 use super::read::{read_staged, ReadFlow};
 use super::stream::reserve_rolling_stage;
@@ -262,7 +260,7 @@ impl MaxZoom {
 /// plan carries the estimated zoom and whose flag is cleared
 /// ([`MaxZoom::resolve`]). The one place a conversion turns `auto` into a
 /// zoom, so the CLI, Python and the tiles facade never open a source of
-/// their own for it.
+/// their own for it. The caller has checked the output.
 ///
 /// # Errors
 ///
@@ -270,14 +268,13 @@ impl MaxZoom {
 pub(crate) fn resolve_auto_max_zoom(
     source: &ConvertSource,
     options: &ConvertOptions,
-    output: Option<&std::path::Path>,
 ) -> Result<Option<ConvertOptions>, ConvertError> {
     if !options.auto_max_zoom {
         return Ok(None);
     }
     let mut resolved = options.clone();
     resolved.auto_max_zoom = false;
-    MaxZoom::Auto.resolve(source, &mut resolved, output)?;
+    MaxZoom::Auto.resolve(source, &mut resolved, None)?;
     Ok(Some(resolved))
 }
 
@@ -395,25 +392,6 @@ pub(crate) fn percentile(values: &mut [f64], p: f64) -> f64 {
     *values.select_nth_unstable_by(idx, f64::total_cmp).1
 }
 
-/// Length in Web Mercator meters of a `(dx, dy)` delta in the file's native
-/// CRS units, taken at latitude `lat_deg` (ignored for EPSG:3857, whose
-/// units already are Web Mercator meters). For EPSG:4326 a degree of
-/// longitude is a fixed `circumference / 360` Mercator meters, while a degree
-/// of latitude stretches by `1 / cos(latitude)` — the local Mercator scale.
-pub(crate) fn mercator_delta_m(dx: f64, dy: f64, lat_deg: f64, crs: Crs) -> f64 {
-    match crs {
-        Crs::Epsg3857 => dx.hypot(dy),
-        Crs::Epsg4326 => {
-            let per_deg = WEBMERC_CIRCUMFERENCE_M / 360.0;
-            let cos = lat_deg
-                .clamp(-MAX_LATITUDE, MAX_LATITUDE)
-                .to_radians()
-                .cos();
-            (dx * per_deg).hypot(dy * per_deg / cos)
-        }
-    }
-}
-
 /// Spread `x`'s low 32 bits so each occupies every other bit of a `u64` —
 /// the bit-interleave building block of a 2D Morton (Z-order) code.
 pub(crate) fn spread_bits(x: u32) -> u64 {
@@ -426,24 +404,19 @@ pub(crate) fn spread_bits(x: u32) -> u64 {
     x
 }
 
-/// Morton (Z-order) code of `(cx, cy)`, quantized against `crs`'s fixed
-/// global coordinate range (not the data's), so the code is a pure function
-/// of one point.
-pub(crate) fn morton_key(cx: f64, cy: f64, crs: Crs) -> u64 {
-    let half = WEBMERC_CIRCUMFERENCE_M / 2.0;
-    let (lo_x, hi_x, lo_y, hi_y) = match crs {
-        Crs::Epsg4326 => (-180.0, 180.0, -90.0, 90.0),
-        Crs::Epsg3857 => (-half, half, -half, half),
-    };
-    let qx = (((cx - lo_x) / (hi_x - lo_x)).clamp(0.0, 1.0) * u32::MAX as f64) as u32;
-    let qy = (((cy - lo_y) / (hi_y - lo_y)).clamp(0.0, 1.0) * u32::MAX as f64) as u32;
-    spread_bits(qx) | (spread_bits(qy) << 1)
+/// Morton (Z-order) code of the Web Mercator point `(cx, cy)`, quantized
+/// against the world square (not the data's extent), so the code is a pure
+/// function of one point.
+pub(crate) fn morton_key(cx: f64, cy: f64) -> u64 {
+    let q =
+        |v: f64| ((v / WEBMERC_CIRCUMFERENCE_M + 0.5).clamp(0.0, 1.0) * f64::from(u32::MAX)) as u32;
+    spread_bits(q(cx)) | (spread_bits(q(cy)) << 1)
 }
 
 /// The coarsest zoom whose tiles, `units` to a side, have a unit no larger
 /// than `step_m`.
 fn zoom_for_step(step_m: f64, units: f64, ceiling: u8) -> u8 {
-    let z = (WEBMERC_CIRCUMFERENCE_M / units / step_m).log2().ceil();
+    let z = libm::log2(WEBMERC_CIRCUMFERENCE_M / units / step_m).ceil();
     // A subnormal `step_m` gives `+inf`, which the cast saturates.
     (z as u8).min(ceiling)
 }
@@ -599,11 +572,13 @@ impl BboxAcc {
     }
 }
 
-/// The bbox of each row in `rows` (batch-local indices), read through the
-/// typed GeoArrow scalar without converting it to a `geo::Geometry`. `None`
+/// The Web Mercator bbox of each row in `rows` (batch-local indices), read
+/// through the typed GeoArrow scalar without converting it to a `geo::Geometry`. `None`
 /// for a null, empty or non-finite geometry.
 pub(super) struct SampledBboxes<'r> {
     pub(super) rows: &'r [usize],
+    /// What the batch's geometry is stored in.
+    pub(super) crs: Crs,
     /// `--mask` (#826): a row that misses it reads `None`, as conversion
     /// drops it.
     pub(super) mask: Option<&'r super::mask::MaskIndex>,
@@ -631,13 +606,14 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
                     // Conversion's own row check, so a row it skips is
                     // skipped here too.
                     Some(m) => {
-                        let (_, bbox) = super::convert::scan_feature_traits(&g)?;
-                        m.keep(&g, &bbox).map(|_| bbox)
+                        let (_, bbox, _) = super::convert::scan_feature_traits(&g)?;
+                        let bbox = self.crs.bbox_to_mercator(bbox);
+                        m.keep(&g, self.crs, &bbox).map(|_| bbox)
                     }
                     None => {
                         let mut acc = BboxAcc::new();
                         acc.add_geometry(&g);
-                        acc.finish()
+                        acc.finish().map(|b| self.crs.bbox_to_mercator(b))
                     }
                 }))
             })
@@ -647,11 +623,10 @@ impl GeoArrowVisitor for SampledBboxes<'_> {
 
 /// Feeds `gaps` the distances between consecutive vertices of each geometry,
 /// in Web Mercator meters. Zero gaps are skipped.
-fn vertex_gaps(geometries: &[Option<geo::Geometry<f64>>], crs: Crs, gaps: &mut Thinned<f64>) {
-    for g in geometries.iter().flatten() {
-        each_segment(g, &mut |l| {
-            let mid_y = (l.start.y + l.end.y) * 0.5;
-            let gap = mercator_delta_m(l.dx(), l.dy(), mid_y, crs);
+fn vertex_gaps(geometries: Vec<Option<geo::Geometry<f64>>>, crs: Crs, gaps: &mut Thinned<f64>) {
+    for g in geometries.into_iter().flatten() {
+        each_segment(&crs.geometry_to_mercator(g), &mut |l| {
+            let gap = libm::hypot(l.dx(), l.dy());
             if gap.is_finite() && gap > 0.0 {
                 gaps.push(gap);
             }
@@ -810,11 +785,7 @@ pub fn estimate_max_zoom(
     let LevelPlan::ZoomRange { min_zoom, .. } = options.levels else {
         return Err(super::convert::InvalidOption::AutoMaxZoomNeedsZoomRange.into());
     };
-    let estimate = estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)?;
-    Ok(match options.mode {
-        Mode::Duplicating => estimate.deepen(),
-        Mode::Partitioning => estimate,
-    })
+    Ok(estimate_under(source, min_zoom, AUTO_MAX_ZOOM_CEILING, options)?.deepen())
 }
 
 /// [`estimate_under`] with its inputs spelled out (tests pin the ceiling).
@@ -872,11 +843,11 @@ fn estimate_under(
         .transpose()?;
     // `--mask` (#826) prunes as the conversion does, then tests each sample.
     let mask = mask
-        .map(|m| super::mask::load_for_input(m, crs, &crate::diagnostics::Diagnostics::silent()))
+        .map(|m| super::mask::load_projected(m, crs, &crate::diagnostics::Diagnostics::silent()))
         .transpose()?;
-    let bbox_query = bbox.map(|b| super::convert::BboxQuery::new(b, crs));
-    let mask_query = super::mask::mask_query(mask.as_ref(), crs);
-    let mask_index = mask.as_ref().map(|m| super::mask::MaskIndex::new(m, crs));
+    let bbox_query = bbox.map(super::convert::BboxQuery::new);
+    let mask_query = super::mask::mask_query(mask.as_ref());
+    let mask_index = mask.as_ref().map(super::mask::MaskIndex::new);
 
     // The conversion's footer-statistics pruning (#102 bbox, #315 filter).
     let selection = super::stream::select_row_groups_streaming(
@@ -885,7 +856,6 @@ fn estimate_under(
         mask_query.as_ref(),
         bound_filter.as_ref(),
         None,
-        crs,
     )?;
     let rows_read = source.selected_row_count(selection.as_ref())?.max(0) as u64;
     if rows_read == 0 {
@@ -969,11 +939,15 @@ fn estimate_under(
                 })
             };
             let bboxes = match covering {
-                Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?,
+                Some((_, names)) => covering_bboxes(batch.column(sample_pos), names, &picks)?
+                    .into_iter()
+                    .map(|b| b.map(|b| crs.bbox_to_mercator(b)))
+                    .collect(),
                 None => visit_geoarrow_array(
                     decode_geometry(batch.column(sample_pos))?.as_ref(),
                     SampledBboxes {
                         rows: &picks,
+                        crs,
                         mask: mask_index.as_ref(),
                     },
                 )?,
@@ -986,10 +960,7 @@ fn estimate_under(
                 }
                 kept.push(row);
                 let (cx, cy) = ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5);
-                signals.push((
-                    mercator_delta_m(bb[2] - bb[0], bb[3] - bb[1], cy, crs),
-                    (cx, cy),
-                ));
+                signals.push((libm::hypot(bb[2] - bb[0], bb[3] - bb[1]), (cx, cy)));
             }
             if let Some(gaps) = gaps.as_deref_mut() {
                 let kept =
@@ -1001,7 +972,7 @@ fn estimate_under(
                     &mut geometries,
                     &crate::diagnostics::Diagnostics::default(),
                 )?;
-                vertex_gaps(&geometries, crs, gaps);
+                vertex_gaps(geometries, crs, gaps);
             }
             Ok(ReadFlow::Continue)
         };
@@ -1052,7 +1023,7 @@ fn estimate_under(
 
         let (diags_m, centers): (Vec<f64>, Vec<(f64, f64)>) = items.into_iter().unzip();
         let sampled_count = centers.len();
-        let gaps_m = morton_gaps_m(centers, crs);
+        let gaps_m = morton_gaps_m(centers);
 
         let mut evidence = choose_auto_max_zoom(
             rows_read,
@@ -1093,25 +1064,22 @@ fn estimate_under(
 }
 
 /// Gaps between Morton-order neighbors, in Web Mercator meters.
-fn morton_gaps_m(mut centers: Vec<(f64, f64)>, crs: Crs) -> Vec<f64> {
-    centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy, crs));
-    let gap = |w: &[(f64, f64)]| {
-        let mid_y = (w[0].1 + w[1].1) * 0.5;
-        mercator_delta_m(w[1].0 - w[0].0, w[1].1 - w[0].1, mid_y, crs)
-    };
-    centers.windows(2).map(gap).collect()
+fn morton_gaps_m(mut centers: Vec<(f64, f64)>) -> Vec<f64> {
+    centers.sort_by_key(|&(cx, cy)| morton_key(cx, cy));
+    centers
+        .windows(2)
+        .map(|w| libm::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1))
+        .collect()
 }
 
 /// Whether measuring shapes can change the pick: points have none, and nothing
-/// deepens partitioning mode or an estimate already at the cap.
+/// deepens an estimate already at the cap.
 fn detail_can_deepen(evidence: &AutoZoomEvidence, ceiling: u8, options: &ConvertOptions) -> bool {
     let cap = match options.levels {
         LevelPlan::ZoomRange { max_zoom, .. } => ceiling.min(max_zoom),
         LevelPlan::Gsds(_) => ceiling,
     };
-    evidence.typical_extent_m > 0.0
-        && evidence.estimate_zoom < cap
-        && matches!(options.mode, Mode::Duplicating)
+    evidence.typical_extent_m > 0.0 && evidence.estimate_zoom < cap
 }
 
 /// The shape sample: at most [`DETAIL_ROW_GROUPS`] of the selected row groups,
@@ -2606,23 +2574,8 @@ mod tests {
 
     #[test]
     fn morton_key_is_translation_monotonic_in_each_axis() {
-        let crs = Crs::Epsg4326;
-        assert!(morton_key(-10.0, 0.0, crs) < morton_key(10.0, 0.0, crs));
-        assert!(morton_key(0.0, -10.0, crs) < morton_key(0.0, 10.0, crs));
-    }
-
-    #[test]
-    fn mercator_delta_is_latitude_aware() {
-        let per_deg = WEBMERC_CIRCUMFERENCE_M / 360.0;
-        // A degree of longitude is the same Mercator distance at any latitude.
-        assert!((mercator_delta_m(1.0, 0.0, 60.0, Crs::Epsg4326) - per_deg).abs() < 1e-6);
-        // A degree of latitude at 60 degrees stretches by 1/cos(60) = 2.
-        let m = mercator_delta_m(0.0, 1.0, 60.0, Crs::Epsg4326);
-        assert!((m - 2.0 * per_deg).abs() < 1e-6, "{m}");
-        // At the equator, 1:1.
-        assert!((mercator_delta_m(0.0, 1.0, 0.0, Crs::Epsg4326) - per_deg).abs() < 1e-6);
-        // EPSG:3857 units are already Mercator meters.
-        assert!((mercator_delta_m(3.0, 4.0, 70.0, Crs::Epsg3857) - 5.0).abs() < 1e-9);
+        assert!(morton_key(-10.0, 0.0) < morton_key(10.0, 0.0));
+        assert!(morton_key(0.0, -10.0) < morton_key(0.0, 10.0));
     }
 
     /// `resolvable = 2 * pixel(z)` chooses exactly `z`.
@@ -2847,40 +2800,17 @@ mod tests {
         assert_eq!(gap(Some("v >= 0")), gap(None));
     }
 
-    /// No geometry is read when the shapes cannot change the pick: in
-    /// partitioning mode, or with the estimate already at `auto:N`'s cap.
+    /// No geometry is read when the shapes cannot change the pick: with
+    /// the estimate already at `auto:N`'s cap.
     #[test]
     fn shapes_are_not_measured_when_they_cannot_matter() {
         let dir = tempfile::tempdir().unwrap();
         let source = write_covered(&dir, "lines.parquet", &dense_lines(300, 0.01));
         let free = estimate_max_zoom(&source, &auto_options(16)).unwrap();
         assert!(free.vertex_gap_m.is_some(), "{free:?}");
-        let partitioning = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..auto_options(16)
-        };
-        for options in [partitioning, auto_options(free.estimate_zoom)] {
-            let ev = estimate_max_zoom(&source, &options).unwrap();
-            assert_eq!(ev.vertex_gap_m, None);
-            assert_eq!(ev.estimate_zoom, free.estimate_zoom);
-        }
-    }
-
-    /// Partitioning stores each feature once, unsimplified: deeper levels
-    /// would be empty, so the estimate stands.
-    #[test]
-    fn partitioning_keeps_the_estimate() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = write(&dir, "p.parquet", &point_grid(10, 1.0));
-        let mut options = ConvertOptions {
-            mode: Mode::Partitioning,
-            ..auto_options(16)
-        };
-        let ev = estimate_max_zoom(&source, &options).unwrap();
-        assert_eq!(ev.chosen_zoom, ev.estimate_zoom);
-        assert!(ev.estimate_zoom < 10);
-        MaxZoom::Auto.resolve(&source, &mut options, None).unwrap();
-        assert_eq!(options.thinning_base_zoom, None);
+        let ev = estimate_max_zoom(&source, &auto_options(free.estimate_zoom)).unwrap();
+        assert_eq!(ev.vertex_gap_m, None);
+        assert_eq!(ev.estimate_zoom, free.estimate_zoom);
     }
 
     /// Levels as `(zoom, features)`.

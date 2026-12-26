@@ -36,11 +36,11 @@ class TestVerbatim:
     def test_an_explicit_knob_wins_over_verbatim(self) -> None:
         # The visibility gate alone hides these small polygons below z8.
         # Placeholder squares stand in for them where a square's worth of
-        # area has been hidden (z6, z7; since #745 at every simplify
+        # area has been hidden (z7; since #745 at every simplify
         # factor, verbatim's 0 included); the levels above that stay empty
         # and are listed as skipped.
         report = _overview(max_zoom=8, verbatim=True, polygon_visibility=2.0)
-        assert [s["zoom"] for s in report["skipped_empty_levels"]] == list(range(6))
+        assert [s["zoom"] for s in report["skipped_empty_levels"]] == list(range(7))
 
     def test_unset_knobs_keep_the_documented_defaults(self) -> None:
         explicit = _overview(
@@ -54,29 +54,12 @@ class TestVerbatim:
             coalesce_lines=True,
         )
         implicit = _overview(max_zoom=8)
-        assert implicit["total_rows"] == explicit["total_rows"]
+        assert implicit["drawn_features"] == explicit["drawn_features"]
         assert implicit["total_vertices"] == explicit["total_vertices"]
 
     def test_the_default_run_generalizes(self) -> None:
         report = _overview(max_zoom=8)
         assert report["skipped_empty_levels"] != []
-
-    def test_verbatim_with_partitioning_raises_value_error(self) -> None:
-        with pytest.raises(ValueError, match="duplicating"):
-            _overview(max_zoom=8, verbatim=True, mode="partitioning")
-
-    def test_verbatim_with_partitioning_raises_even_with_an_override(
-        self,
-    ) -> None:
-        # Refused for the flag, as the CLI does, not only when every knob
-        # ends up off: lines and points would still all land in level 0.
-        with pytest.raises(ValueError, match="duplicating"):
-            _overview(
-                max_zoom=8,
-                verbatim=True,
-                mode="partitioning",
-                polygon_thinning=8.0,
-            )
 
     def test_tuning_knobs_default_to_none(self) -> None:
         params = inspect.signature(tylertoo.overview).parameters
@@ -109,9 +92,9 @@ class TestEntryZoom:
     def test_listed_values_enter_at_their_zoom(self) -> None:
         plain = _names_overview()
         laddered = _names_overview(entry_zoom=PROMOTE_TEN)
-        # Twenty clustered points: two win level 0 on their own; the ten
+        # Twenty clustered points: one wins level 0 on its own; the ten
         # listed ids are admitted there as well.
-        assert plain["levels"][0]["feature_count"] == 2
+        assert plain["levels"][0]["feature_count"] == 1
         assert laddered["levels"][0]["zoom"] == 0
         assert laddered["levels"][0]["feature_count"] >= 10
 

@@ -3,7 +3,7 @@
 //! This module provides functions for converting between geographic coordinates (lat/lng)
 //! and tile coordinates (x/y/z) using Web Mercator projection.
 
-use std::f64::consts::PI;
+use crate::world::{mercator_lat, mercator_y};
 
 /// Maximum valid latitude for Web Mercator projection.
 ///
@@ -93,13 +93,9 @@ impl TileCoord {
         let lng_min = (self.x as f64) / n * 360.0 - 180.0;
         let lng_max = (self.x as f64 + 1.0) / n * 360.0 - 180.0;
 
-        let lat_rad = |y: f64| {
-            let y_rad = PI * (1.0 - 2.0 * y / n);
-            y_rad.sinh().atan().to_degrees()
-        };
-
-        let lat_max = lat_rad(self.y as f64);
-        let lat_min = lat_rad(self.y as f64 + 1.0);
+        let lat = |y: f64| mercator_lat(1.0 - 2.0 * y / n);
+        let lat_max = lat(self.y as f64);
+        let lat_min = lat(self.y as f64 + 1.0);
 
         TileBounds {
             lng_min,
@@ -252,8 +248,7 @@ pub fn lng_lat_to_tile(lng: f64, lat: f64, zoom: u8) -> TileCoord {
     let lat = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE);
 
     // Convert latitude to tile y (Web Mercator)
-    let lat_rad = lat.to_radians();
-    let y = ((1.0 - lat_rad.tan().asinh() / PI) / 2.0 * n).floor() as u32;
+    let y = ((1.0 - mercator_y(lat)) / 2.0 * n).floor() as u32;
     // Defense in depth for the south edge: at lat = -MAX_LATITUDE the raw row
     // sits infinitesimally below 2^z, and a rounding error in the other
     // direction would floor it to exactly 2^z — one past the last valid row.

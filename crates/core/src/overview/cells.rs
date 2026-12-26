@@ -221,7 +221,9 @@ impl CellSystem {
                 Some(u64::from(h3o::LatLng::new(lat, lon).ok()?.to_cell(res)))
             }
             Self::S2 => {
-                let leaf = s2::cellid::CellID::from(s2::latlng::LatLng::from_degrees(lat, lon));
+                let [x, y, z] = unit_vector((lon, lat));
+                let at = s2::point::Point(s2::r3::vector::Vector { x, y, z });
+                let leaf = s2::cellid::CellID::from(at);
                 Some(leaf.parent(u64::from(res)).0)
             }
             Self::A5 => a5::lonlat_to_cell(a5::LonLat::new(lon, lat), i32::from(res)).ok(),
@@ -293,8 +295,8 @@ impl CellSystem {
                 let cell = s2::cell::Cell::from(s2::cellid::CellID(id));
                 (0..4)
                     .map(|k| {
-                        let ll = s2::latlng::LatLng::from(cell.vertex(k));
-                        (ll.lng.deg(), ll.lat.deg())
+                        let v = cell.vertex(k).0;
+                        lonlat_of([v.x, v.y, v.z])
                     })
                     .collect()
             }
@@ -365,18 +367,32 @@ fn lonlat_cell(ring: &[(f64, f64)]) -> MultiPolygon<f64> {
     split_antimeridian(&poly)
 }
 
+/// The unit vector of a lon/lat position.
+fn unit_vector((lon, lat): (f64, f64)) -> [f64; 3] {
+    let (sin_lon, cos_lon) = libm::sincos(lon.to_radians());
+    let (sin_lat, cos_lat) = libm::sincos(lat.to_radians());
+    [cos_lon * cos_lat, sin_lon * cos_lat, sin_lat]
+}
+
+/// The lon/lat position a vector of any length points at.
+fn lonlat_of([x, y, z]: [f64; 3]) -> (f64, f64) {
+    let lat = libm::atan2(z, (x * x + y * y).sqrt());
+    (libm::atan2(y, x).to_degrees(), lat.to_degrees())
+}
+
 /// Points from `a` to just before `b` along the great circle, at most a
 /// degree apart.
 fn great_circle(a: (f64, f64), b: (f64, f64)) -> Vec<(f64, f64)> {
-    use geo::{Haversine, InterpolatePoint};
-    let degree = Haversine.radius().to_radians();
-    let (a, b) = (geo::Point::new(a.0, a.1), geo::Point::new(b.0, b.1));
-    let mut out = vec![a.x_y()];
-    out.extend(
-        Haversine
-            .points_along_line(a, b, degree, false)
-            .map(|p| p.x_y()),
-    );
+    let (u, v) = (unit_vector(a), unit_vector(b));
+    let chord = (0..3).map(|k| (u[k] - v[k]) * (u[k] - v[k])).sum::<f64>();
+    let angle = 2.0 * libm::asin((chord.sqrt() / 2.0).min(1.0));
+    let steps = angle.to_degrees().ceil() as u32;
+    let mut out = vec![a];
+    out.extend((1..steps).map(|i| {
+        let t = f64::from(i) / f64::from(steps);
+        let (p, q) = (libm::sin((1.0 - t) * angle), libm::sin(t * angle));
+        lonlat_of([0, 1, 2].map(|k| p * u[k] + q * v[k]))
+    }));
     out
 }
 
@@ -773,6 +789,19 @@ pub(crate) fn write_cell_tables(
     Ok(())
 }
 
+/// The options of a `--cluster` with the columns of `rollup`, under the names
+/// the file has for them.
+fn rollup_options(schema: &Schema, rollup: CellRollup<'_>) -> ConvertOptions {
+    let named = |name: &str| crate::resolved_schema::exact_file_name(schema, name);
+    let mut options = ConvertOptions {
+        accumulate: rollup.accumulate.to_vec(),
+        cluster_categories: rollup.categories.map(str::to_string),
+        ..ConvertOptions::default()
+    };
+    super::convert::rename_columns(&mut options, &named, &named);
+    options
+}
+
 /// Read `source` once into the cell map at `max_zoom`'s resolution, the
 /// rows `gates` keep only. Returns the map, its category counts keyed by
 /// category slot, the slot labels, the budget it was charged to, and its
@@ -803,13 +832,9 @@ fn aggregate(
         .geometry_index()
         .ok_or(ConvertError::NoGeometryColumn { input })?;
     // The rollup columns are checked exactly as `--cluster` checks them.
-    let check = ConvertOptions {
-        accumulate: rollup.accumulate.to_vec(),
-        cluster_categories: rollup.categories.map(str::to_string),
-        ..ConvertOptions::default()
-    };
+    let check = rollup_options(&*source.file_schema()?, rollup);
     // A cell table drops the input's other columns: they cannot collide.
-    let acc_idx = super::convert::validate_rollup_columns(descriptor.schema(), &check, false)?;
+    let acc_idx = super::convert::validate_rollup_columns(descriptor, &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);
     let mut projection: Vec<usize> = std::iter::once(geom_idx)
         .chain(acc_idx.iter().copied())
@@ -904,7 +929,7 @@ fn aggregate(
             });
             let outside = match (bbox, mask) {
                 (None, None) => Vec::new(),
-                _ => super::layer_column::outside_gates(&batch, geom_i, bbox, mask)?,
+                _ => super::layer_column::outside_gates(&batch, (geom_i, crs), bbox, mask)?,
             };
             let gated = |row: usize| {
                 keep.as_ref().is_some_and(|k| k[row] != Some(true))
@@ -1171,6 +1196,40 @@ fn write_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cell ids and outlines are the same bits on every platform (#870). A5's
+    /// are not: its crate calls std.
+    #[test]
+    fn cells_are_pinned_to_the_bit() {
+        let digest = |system: CellSystem| {
+            let mut hash = xxhash_rust::xxh3::Xxh3::new();
+            for i in 0..2_000_u32 {
+                let lon = f64::from(i * 7919 % 36_000) / 100.0 - 180.0;
+                let lat = f64::from(i * 104_729 % 17_000) / 100.0 - 85.0;
+                let res = (i % 12) as u8;
+                let id = system.cell(lon, lat, res).unwrap();
+                hash.update(&id.to_le_bytes());
+                for c in system
+                    .polygon(id, res)
+                    .0
+                    .iter()
+                    .flat_map(|p| &p.exterior().0)
+                {
+                    hash.update(&c.x.to_bits().to_le_bytes());
+                    hash.update(&c.y.to_bits().to_le_bytes());
+                }
+            }
+            format!("{:#x}", hash.digest())
+        };
+        assert_eq!(
+            [CellSystem::Grid, CellSystem::H3, CellSystem::S2].map(digest),
+            [
+                "0x2bdffc4892997a86",
+                "0x3261c11aa062b115",
+                "0x9abc11dff6576ca0"
+            ]
+        );
+    }
 
     /// Every table entry is the resolution whose average cell area is
     /// nearest, in log ratio, to a 1/64-tile block at the equator.

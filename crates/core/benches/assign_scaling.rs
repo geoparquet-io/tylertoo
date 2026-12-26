@@ -40,6 +40,8 @@
 //! against thread count on one large input, not a distribution over many small
 //! runs, and a 20M-row table is far too big to sample repeatedly.
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::time::Instant;
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).
@@ -205,8 +207,8 @@ fn mib(bytes: u64) -> f64 {
 }
 
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, Crs,
-    DensityBudgetConfig, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, DensityBudgetConfig,
+    FeatureKind, FeatureTable,
 };
 use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
 
@@ -387,28 +389,14 @@ fn main() {
                 // real call chain puts it too.
                 let assign_base = arm();
                 let ta = Instant::now();
-                let cw = assign_levels_bounded(
-                    &features,
-                    &gsds,
-                    &config,
-                    Crs::Epsg3857,
-                    grid_budget,
-                    &[],
-                );
+                let cw = assign_levels_bounded(&features, &gsds, &config, grid_budget, &[]);
                 let assign_s = ta.elapsed().as_secs_f64();
                 let assign_mem = added_since(assign_base);
 
                 let budget_base = arm();
                 let tb = Instant::now();
-                let out = apply_density_budget(
-                    &cw,
-                    &features,
-                    &gsds,
-                    &config,
-                    &density,
-                    Crs::Epsg3857,
-                    GSD_TILE_BASE,
-                );
+                let out =
+                    apply_density_budget(&cw, &features, &gsds, &config, &density, GSD_TILE_BASE);
                 let budget_s = tb.elapsed().as_secs_f64();
                 let budget_mem = added_since(budget_base);
 

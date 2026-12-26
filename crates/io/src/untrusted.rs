@@ -52,7 +52,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-    ParquetRecordBatchReaderBuilder,
+    ParquetRecordBatchReaderBuilder, RowSelection,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
@@ -1284,8 +1284,40 @@ pub fn load_reader_metadata<R: ChunkReader>(reader: &R) -> Result<ReaderMetadata
 /// decoder panics.
 pub fn reader_metadata(metadata: Arc<ParquetMetaData>) -> Result<ReaderMetadata, ParquetError> {
     guard_parquet("Arrow schema", || {
-        ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new()).map(ReaderMetadata)
+        let read = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())?;
+        let fields = read.schema().fields();
+        let plain: arrow_schema::Fields = fields.iter().map(undictionaried).collect();
+        if plain == *fields {
+            return Ok(ReaderMetadata(read));
+        }
+        let plain =
+            arrow_schema::Schema::new_with_metadata(plain, read.schema().metadata().clone());
+        ArrowReaderMetadata::try_new(
+            read.metadata().clone(),
+            ArrowReaderOptions::new().with_schema(Arc::new(plain)),
+        )
+        .map(ReaderMetadata)
     })
+}
+
+/// `field` with dictionaries of fixed-size binary read as plain values:
+/// parquet 59.3 writes such a dictionary with a length before each value, in
+/// a column whose values have none, so what was copied from one input to an
+/// output read back as other bytes, or not at all.
+fn undictionaried(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
+    use arrow_schema::DataType;
+    let plain = match field.data_type() {
+        DataType::Dictionary(_, value) if matches!(**value, DataType::FixedSizeBinary(_)) => {
+            (**value).clone()
+        }
+        DataType::List(f) => DataType::List(undictionaried(f)),
+        DataType::LargeList(f) => DataType::LargeList(undictionaried(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(undictionaried(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(undictionaried(f), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(undictionaried).collect()),
+        _ => return field.clone(),
+    };
+    Arc::new(field.as_ref().clone().with_data_type(plain))
 }
 
 // ============================================================================
@@ -1399,20 +1431,7 @@ pub fn concat_delivered(
         .fields()
         .iter()
         .enumerate()
-        .map(|(i, field)| {
-            let target = field.data_type();
-            let decoded = |part: &RecordBatch| match narrow_key(target) {
-                true => arrow_cast::cast(part.column(i), &wide_type(target)),
-                false => Ok(part.column(i).clone()),
-            };
-            let decoded = parts.iter().map(decoded).collect::<Result<Vec<_>, _>>()?;
-            let decoded: Vec<_> = decoded.iter().map(AsRef::as_ref).collect();
-            let joined = arrow_select::concat::concat(&decoded)?;
-            match narrow_key(target) {
-                true => arrow_cast::cast(&joined, target),
-                false => Ok(joined),
-            }
-        })
+        .map(|(i, field)| join_column(field.data_type(), parts, i, arrow_select::concat::concat))
         .collect::<Result<Vec<_>, _>>()?;
     let rows = parts.iter().map(RecordBatch::num_rows).sum();
     RecordBatch::try_new_with_options(
@@ -1420,6 +1439,79 @@ pub fn concat_delivered(
         columns,
         &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
     )
+}
+
+/// Row `picked[i].1` of `parts[picked[i].0]` as row `i` of one batch.
+///
+/// Columns with a dictionary of 8- or 16-bit keys go through their decoded
+/// views, as in [`concat_delivered`]: arrow's interleave panics past the key
+/// where it does not merge the dictionaries.
+///
+/// # Errors
+///
+/// [`ArrowError::DictionaryKeyOverflowError`] or
+/// [`ArrowError::OffsetOverflowError`] where the rows do not fit one batch:
+/// pick fewer. Any other error from arrow's interleave or cast.
+pub fn interleave_delivered(
+    schema: &SchemaRef,
+    parts: &[RecordBatch],
+    picked: &[(usize, usize)],
+) -> Result<RecordBatch, ArrowError> {
+    // Only the rows between the first and last picked are decoded.
+    let mut spans = vec![(usize::MAX, 0); parts.len()];
+    for &(part, row) in picked {
+        let (first, end) = &mut spans[part];
+        (*first, *end) = ((*first).min(row), (*end).max(row + 1));
+    }
+    let mut kept = Vec::with_capacity(parts.len());
+    for (part, (first, end)) in parts.iter().zip(&mut spans) {
+        *first = (*first).min(*end);
+        kept.push(part.slice(*first, *end - *first));
+    }
+    let picked: Vec<_> = picked.iter().map(|&(p, r)| (p, r - spans[p].0)).collect();
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let target = field.data_type();
+            join_column(target, &kept, i, |parts| {
+                let joined = arrow_select::interleave::interleave(parts, &picked)?;
+                // Views have no 32-bit offsets, but the cast back panics past them.
+                match array_overflow(joined.as_ref(), target, BYTE_ARRAY_BATCH_LIMIT) {
+                    Some(bytes) => Err(ArrowError::OffsetOverflowError(bytes as usize)),
+                    None => Ok(joined),
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(picked.len())),
+    )
+}
+
+/// Column `i` of `parts` joined by `join`: in its decoded views, and cast back
+/// to `target`, where that has a narrow key.
+fn join_column(
+    target: &arrow_schema::DataType,
+    parts: &[RecordBatch],
+    i: usize,
+    join: impl Fn(&[&dyn arrow_array::Array]) -> Result<arrow_array::ArrayRef, ArrowError>,
+) -> Result<arrow_array::ArrayRef, ArrowError> {
+    let narrow = narrow_key(target);
+    let decoded = |part: &RecordBatch| match narrow {
+        true => arrow_cast::cast(part.column(i), &wide_type(target)),
+        false => Ok(part.column(i).clone()),
+    };
+    let decoded = parts.iter().map(decoded).collect::<Result<Vec<_>, _>>()?;
+    let decoded: Vec<_> = decoded.iter().map(AsRef::as_ref).collect();
+    let joined = join(&decoded)?;
+    match narrow {
+        true => arrow_cast::cast(&joined, target),
+        false => Ok(joined),
+    }
 }
 
 /// Whether `data_type` holds a dictionary with 8- or 16-bit keys.
@@ -1507,13 +1599,19 @@ fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
         }),
         DataType::Dictionary(_, value) => {
             let d = array.as_any_dictionary();
-            let keys = d.normalized_keys();
+            // `normalized_keys` panics on a dictionary without values, where
+            // every key is null.
+            let keys = if d.values().is_empty() {
+                Vec::new()
+            } else {
+                d.normalized_keys()
+            };
             (start..end).fold(0, |b, i| {
-                b.saturating_add(if d.keys().is_null(i) {
-                    null_bytes(value)
-                } else {
-                    rows_bytes(d.values().as_ref(), keys[i], keys[i] + 1)
-                })
+                let key = keys.get(i).filter(|_| d.keys().is_valid(i));
+                b.saturating_add(key.map_or_else(
+                    || null_bytes(value),
+                    |&k| rows_bytes(d.values().as_ref(), k, k + 1),
+                ))
             })
         }
         DataType::Union(_, _) => {
@@ -2289,6 +2387,7 @@ pub struct ParquetSource<R: ChunkReader + 'static> {
     batch_rows: usize,
     limit: Option<usize>,
     decode_threads: usize,
+    selected_rows: Option<Arc<Vec<Option<RowSelection>>>>,
 }
 
 impl<R: ChunkReader + 'static> std::fmt::Debug for ParquetSource<R> {
@@ -2327,6 +2426,7 @@ pub fn open_parquet_with_metadata<R: ChunkReader + 'static>(
         batch_rows: DEFAULT_BATCH_ROWS,
         limit: None,
         decode_threads: 1,
+        selected_rows: None,
     }
 }
 
@@ -2404,6 +2504,14 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
         self
     }
 
+    /// Of each row group read, decode only these rows: an entry per row group
+    /// of the file, `None` for every row. Pages without one are skipped.
+    #[must_use]
+    pub fn with_selected_rows(mut self, rows: Arc<Vec<Option<RowSelection>>>) -> Self {
+        self.selected_rows = Some(rows);
+        self
+    }
+
     /// Build a reader that decodes shared byte views, splits against both
     /// memory and offset ceilings, then restores the projected input schema.
     ///
@@ -2455,6 +2563,7 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
             self.projection.as_ref(),
             self.decode_threads,
         );
+        let selected_rows = self.selected_rows;
         let projection = self.projection;
         let read = projection.clone();
         let open: OpenGroups = Box::new(move |groups, limit| {
@@ -2471,6 +2580,11 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
                 .with_row_groups(groups.clone());
                 if let Some(mask) = mask {
                     builder = builder.with_projection(mask.clone());
+                }
+                // `GroupReaders` opens one group at a time.
+                let rows = selected_rows.as_ref().zip(groups.first());
+                if let Some(rows) = rows.and_then(|(rows, &group)| rows.get(group)?.as_ref()) {
+                    builder = builder.with_row_selection(rows.clone());
                 }
                 if let Some(limit) = limit {
                     builder = builder.with_limit(limit);
@@ -4266,6 +4380,7 @@ mod tests {
     /// #955 review: an outline snapped to a coarse grid, its duplicate points
     /// kept, reads at past the 1,750x measured on real-size ones.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "#870: shapes a test input")]
     fn a_grid_snapped_outline_past_the_bound_reads() {
         use arrow_array::builder::{Float64Builder, ListBuilder};
         let mut xs = ListBuilder::new(Float64Builder::new());
@@ -4993,5 +5108,188 @@ mod tests {
             .expect("a block past the file end is refused")
             .to_string();
         assert!(err.contains("block"), "{err}");
+    }
+
+    /// A file whose writer named a dictionary of fixed-size binary, as pyarrow
+    /// does, is copied without changing a value, at the top level and nested.
+    #[test]
+    fn fixed_size_binary_dictionaries_survive_a_copy() {
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        let plain = DataType::FixedSizeBinary(2);
+        let named = DataType::Dictionary(Box::new(DataType::Int32), Box::new(plain.clone()));
+        let schema = |value: DataType| {
+            let inner = Fields::from(vec![Field::new("code", value.clone(), true)]);
+            Arc::new(Schema::new(vec![
+                Field::new("code", value, true),
+                Field::new("in", DataType::Struct(inner), false),
+            ]))
+        };
+        let codes: arrow_array::ArrayRef = Arc::new(
+            arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(*b"ab"), None, Some(*b"cd"), Some(*b"ab")].into_iter(),
+                2,
+            )
+            .unwrap(),
+        );
+        let written = schema(plain);
+        let DataType::Struct(inner) = written.field(1).data_type().clone() else {
+            unreachable!()
+        };
+        let nested = arrow_array::StructArray::new(inner, vec![codes.clone()], None);
+        let batch = RecordBatch::try_new(written.clone(), vec![codes, Arc::new(nested)]).unwrap();
+        let mut input = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new_with_options(
+            &mut input,
+            written,
+            parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(true),
+        )
+        .unwrap();
+        writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+            "ARROW:schema".into(),
+            parquet::arrow::encode_arrow_schema(&schema(named)),
+        ));
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let source = open_parquet(Bytes::from(input)).unwrap();
+        let mut copy = Vec::new();
+        let mut writer = crate::batch_writer(&mut copy, source.schema().clone()).unwrap();
+        for batch in source.build().unwrap() {
+            writer.write(&batch.unwrap()).unwrap();
+        }
+        writer.close().unwrap();
+        let mut copied = open_parquet(Bytes::from(copy)).unwrap().build().unwrap();
+        let copied = copied.next().unwrap().unwrap();
+        assert_eq!(copied.columns(), batch.columns());
+    }
+
+    /// Only the selected rows of each group arrive, joined across groups, on
+    /// one decode thread or several, and with a limit.
+    #[test]
+    fn selected_rows_are_the_rows_read() {
+        use arrow_array::cast::AsArray as _;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false),
+        ]));
+        let mut file = Vec::new();
+        let mut writer = crate::batch_writer(&mut file, schema.clone()).unwrap();
+        for g in 0..4i64 {
+            let ids = arrow_array::Int64Array::from_iter_values(g * 1000..(g + 1) * 1000);
+            let text = arrow_array::StringArray::from_iter_values(
+                ids.values().iter().map(|i| format!("{i:0>900}")),
+            );
+            let columns: Vec<arrow_array::ArrayRef> = vec![Arc::new(ids), Arc::new(text)];
+            writer
+                .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let file = Bytes::from(file);
+        // All of group 0, a third of 1, one row of 2; group 3 is not read.
+        let keep = |id: i64| id < 1000 || (id < 2000 && id % 3 == 0) || id == 2500;
+        let rows = |g: i64| {
+            let mask =
+                arrow_buffer::BooleanBuffer::collect_bool(1000, |i| keep(g * 1000 + i as i64));
+            Some(RowSelection::from_boolean_buffer(mask))
+        };
+        let rows = Arc::new(vec![None, rows(1), rows(2), None]);
+        let want: Vec<i64> = (0..3000).filter(|&id| keep(id)).collect();
+        for (threads, limit) in [(1, None), (2, None), (1, Some(1100))] {
+            let mut source = open_parquet(file.clone())
+                .unwrap()
+                .with_row_groups(vec![0, 1, 2])
+                .with_selected_rows(rows.clone())
+                .with_decode_threads(threads);
+            if let Some(limit) = limit {
+                source = source.with_limit(limit);
+            }
+            let mut got = Vec::new();
+            for batch in source.build().unwrap() {
+                let batch = batch.unwrap();
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                let text = batch.column(1).as_string::<i32>();
+                for (id, text) in ids.values().iter().zip(text) {
+                    assert_eq!(text.unwrap().parse::<i64>().unwrap(), *id);
+                    got.push(*id);
+                }
+            }
+            assert_eq!(got, want[..limit.unwrap_or(want.len())]);
+        }
+    }
+
+    /// A dictionary of nothing but nulls has no value to look a key up in: a
+    /// row group reads that way where a category column is null throughout.
+    #[test]
+    fn rows_of_an_empty_dictionary_are_priced_as_nulls() {
+        use arrow_array::{Int8Array, Int8DictionaryArray, StringArray};
+        use std::sync::Arc;
+        let nulls = |values: Vec<&str>| {
+            let values = Arc::new(StringArray::from(values));
+            let kind = Int8DictionaryArray::new(Int8Array::from(vec![None; 3]), values);
+            super::rows_bytes(&kind, 1, 3)
+        };
+        assert_eq!(nulls(vec![]), 2 * 17);
+        assert_eq!(nulls(vec![]), nulls(vec!["a"]));
+    }
+
+    /// Dictionaries arrow does not merge pass an Int8 key by their size alone;
+    /// their picked values pass it only when there are too many.
+    #[test]
+    fn interleave_delivered_joins_narrow_dictionaries_by_their_picked_values() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{
+            Array as _, DictionaryArray, FixedSizeBinaryArray, Int8Array, RecordBatch,
+        };
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        let part = |from: u16| {
+            let values = (from..from + 100).map(|v| v.to_le_bytes());
+            let values = FixedSizeBinaryArray::try_from_iter(values).unwrap();
+            let keys = Int8Array::from_iter_values(0..100);
+            let codes = DictionaryArray::new(keys, std::sync::Arc::new(values));
+            let field = Field::new("code", codes.data_type().clone(), true);
+            let schema = std::sync::Arc::new(Schema::new(vec![field]));
+            RecordBatch::try_new(schema, vec![std::sync::Arc::new(codes)]).unwrap()
+        };
+        let parts = [part(0), part(100), part(200)];
+        let picked: Vec<_> = (40..80).flat_map(|r| [(2, r), (0, r)]).collect();
+        let joined = super::interleave_delivered(&parts[0].schema(), &parts, &picked).unwrap();
+        let codes = arrow_cast::cast(joined.column(0), &DataType::FixedSizeBinary(2)).unwrap();
+        let codes = codes.as_fixed_size_binary();
+        for (i, (p, r)) in picked.into_iter().enumerate() {
+            assert_eq!(codes.value(i), ((p * 100 + r) as u16).to_le_bytes());
+        }
+        let picked: Vec<_> = (0..65).flat_map(|r| [(0, r), (1, r)]).collect();
+        let e = super::interleave_delivered(&parts[0].schema(), &parts, &picked).unwrap_err();
+        assert!(matches!(e, ArrowError::DictionaryKeyOverflowError), "{e}");
+    }
+
+    /// A string beside a narrow dictionary comes back to 32-bit offsets, whose
+    /// overflow is an error the caller splits on, not a panic in the cast.
+    #[test]
+    fn interleave_delivered_reports_offsets_a_decoded_view_hid() {
+        use arrow_array::{Array as _, Int8Array, RecordBatch, StringArray, StructArray};
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        use std::sync::Arc;
+        let kind = arrow_array::Int8DictionaryArray::new(
+            Int8Array::from(vec![0]),
+            Arc::new(StringArray::from(vec!["a"])),
+        );
+        let note: arrow_array::ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(1 << 20)]));
+        let row = StructArray::from(vec![
+            (Arc::new(Field::new("note", DataType::Utf8, true)), note),
+            (
+                Arc::new(Field::new("kind", kind.data_type().clone(), true)),
+                Arc::new(kind) as _,
+            ),
+        ]);
+        let field = Field::new("row", row.data_type().clone(), true);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let part = RecordBatch::try_new(schema.clone(), vec![Arc::new(row)]).unwrap();
+        let e = super::interleave_delivered(&schema, &[part], &vec![(0, 0); 2048]).unwrap_err();
+        assert!(matches!(e, ArrowError::OffsetOverflowError(_)), "{e}");
     }
 }

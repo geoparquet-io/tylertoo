@@ -41,6 +41,8 @@ use geo_traits::{
 };
 use rayon::prelude::*;
 
+use super::level::Crs;
+
 /// One vertex occurrence: `(vertex key, neighbour-pair key)`.
 pub(crate) type Occurrence = (u64, u64);
 
@@ -262,7 +264,8 @@ pub(crate) fn occurrences_of(geoms: &[geo::Geometry<f64>]) -> Vec<Vec<Occurrence
         .map(|chunk| {
             let (mut buf, mut out) = (Vec::new(), Vec::new());
             for g in chunk {
-                push_geometry(g, &mut buf, &mut out);
+                // As they are: EPSG:3857 projects to itself.
+                push_geometry(g, Crs::Epsg3857, &mut buf, &mut out);
             }
             compact(&mut out);
             out
@@ -270,23 +273,24 @@ pub(crate) fn occurrences_of(geoms: &[geo::Geometry<f64>]) -> Vec<Vec<Occurrence
         .collect()
 }
 
-/// Append the occurrence records of every polygon ring in `g`. `buf` is
-/// scratch reused across rings.
+/// Append the occurrence records of every polygon ring in `g`, projected from
+/// `crs` as pass 2's geometries are. `buf` is scratch reused across rings.
 pub(crate) fn push_geometry<G: GeometryTrait<T = f64>>(
     g: &G,
+    crs: Crs,
     buf: &mut Vec<Coord<f64>>,
     out: &mut Vec<Occurrence>,
 ) {
     match g.as_type() {
-        GeometryType::Polygon(p) => push_polygon(p, buf, out),
+        GeometryType::Polygon(p) => push_polygon(p, crs, buf, out),
         GeometryType::MultiPolygon(mp) => {
             for p in mp.polygons() {
-                push_polygon(&p, buf, out);
+                push_polygon(&p, crs, buf, out);
             }
         }
         GeometryType::GeometryCollection(gc) => {
             for g in gc.geometries() {
-                push_geometry(&g, buf, out);
+                push_geometry(&g, crs, buf, out);
             }
         }
         _ => {}
@@ -295,12 +299,16 @@ pub(crate) fn push_geometry<G: GeometryTrait<T = f64>>(
 
 fn push_polygon<P: PolygonTrait<T = f64>>(
     p: &P,
+    crs: Crs,
     buf: &mut Vec<Coord<f64>>,
     out: &mut Vec<Occurrence>,
 ) {
     for r in p.exterior().into_iter().chain(p.interiors()) {
         buf.clear();
-        buf.extend(r.coords().map(|c| Coord { x: c.x(), y: c.y() }));
+        buf.extend(
+            r.coords()
+                .map(|c| Coord::from(crs.to_mercator(c.x(), c.y()))),
+        );
         push_ring(buf, out);
     }
 }

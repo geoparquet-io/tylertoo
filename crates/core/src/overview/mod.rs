@@ -12,6 +12,7 @@
 //! files against the spec (§6.2).
 
 pub mod accumulate;
+mod area;
 pub mod assign;
 mod assign_stream;
 pub mod auto_zoom;
@@ -22,6 +23,7 @@ pub mod coalesce;
 pub mod config;
 pub mod convert;
 mod disk;
+mod entry;
 pub mod export;
 pub mod filter;
 #[cfg(test)]
@@ -30,10 +32,20 @@ mod junction;
 pub mod ladder;
 pub mod layer_column;
 pub mod level;
+pub(crate) mod levels;
+#[cfg(test)]
+#[path = "../../tests/levels_support/mod.rs"]
+mod levels_support;
 pub mod mask;
 mod memory;
+mod memory_limit;
+pub use memory_limit::memory_limit_in_force;
+#[cfg(test)]
+mod once_shard_tests;
+mod pass2;
+#[cfg(test)]
+mod pass2_tests;
 mod pipe;
-mod pipeline;
 mod plan_state;
 mod read;
 #[cfg(feature = "fuzzing")]
@@ -43,6 +55,8 @@ mod procmem;
 mod procstat;
 pub mod properties;
 pub mod reader;
+#[cfg(test)]
+mod route_tests;
 pub mod simplify;
 mod source;
 mod stream;

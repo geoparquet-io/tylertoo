@@ -87,6 +87,13 @@ fn geo_metadata_seeds() {
 }
 
 #[test]
+fn footer_json_seeds() {
+    replay("footer_json", &[], |b| {
+        tylertoo_core::internal::overview::reader::fuzz_footer_json(utf8(b))
+    });
+}
+
+#[test]
 fn plan_file_seeds() {
     // #684's crash input: a crafted IPC buffer offset, refused (#779); and
     // a footer block declaring a ~1 PB length, refused before arrow-ipc
@@ -223,27 +230,8 @@ fn overview_file_seeds() {
     // #683's crash input: a crafted ARROW:schema key, refused (#779).
     replay(
         "overview_file",
-        &[
-            "seed-issue-683-arrow-schema.parquet",
-            "seed-issue-894-dictionary-count.parquet",
-        ],
+        &["seed-issue-683-arrow-schema.parquet"],
         tylertoo_core::internal::overview::reader::fuzz_overview_file,
-    );
-    // #894: a dictionary page claiming 1.4 billion INT64 values in a few
-    // bytes. parquet-rs sizes the dictionary (11 GB) before decoding it;
-    // with overcommit that can pass here, so only the error's kind proves the
-    // page guard refused the header first.
-    let (_, bytes) = seeds("overview_file")
-        .into_iter()
-        .find(|(n, _)| n == "seed-issue-894-dictionary-count.parquet")
-        .unwrap();
-    let err = tylertoo_core::internal::overview::reader::fuzz_overview_file(&bytes).unwrap_err();
-    assert!(
-        matches!(
-            tylertoo_io::input_error(err.as_ref()),
-            Some(tylertoo_io::Error::HostilePageHeader)
-        ),
-        "{err:?}"
     );
 }
 
@@ -257,9 +245,26 @@ fn remote_footer_seeds() {
         &[
             "seed-issue-683-arrow-schema.parquet",
             "seed-issue-687-def-levels.parquet",
+            "seed-issue-894-dictionary-count.parquet",
         ],
         "seed-issue-789-",
         tylertoo_core::internal::input::fuzz_remote_footer,
+    );
+    // #894: a dictionary page claiming 1.4 billion INT64 values in a few
+    // bytes. parquet-rs sizes the dictionary (11 GB) before decoding it;
+    // with overcommit that can pass here, so only the error's kind proves the
+    // page guard refused the header first.
+    let (_, bytes) = seeds("remote_footer")
+        .into_iter()
+        .find(|(n, _)| n == "seed-issue-894-dictionary-count.parquet")
+        .unwrap();
+    let err = tylertoo_core::internal::input::fuzz_remote_footer(&bytes).unwrap_err();
+    assert!(
+        matches!(
+            tylertoo_io::input_error(&err),
+            Some(tylertoo_io::Error::HostilePageHeader)
+        ),
+        "{err:?}"
     );
     // #789: nested sets of `uuid`s in a page header cost parquet-rs minutes
     // of CPU (it skips them for free at end of input). These seeds run only
@@ -297,6 +302,15 @@ fn shard_plan_seeds() {
         "shard_plan",
         &[],
         tylertoo_core::internal::fuzz::fuzz_shard_plan,
+    );
+}
+
+#[test]
+fn world_geometry_seeds() {
+    replay(
+        "world_geometry",
+        &["seed-false-count.bin", "seed-nested-101.bin"],
+        tylertoo_core::internal::world::fuzz_unpack,
     );
 }
 

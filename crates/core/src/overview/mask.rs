@@ -6,20 +6,22 @@
 //! vertices): an R-tree over the mask's edges finds boundary contacts, and
 //! an interval tree answers point-in-mask.
 
+use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use geo::algorithm::indexed::IntervalTreeMultiPolygon;
 use geo::{
-    BoundingRect, Contains, Coord, Geometry, HasDimensions, Intersects, Line, LineString,
-    MultiPolygon, Point, Polygon, Translate,
+    BoundingRect, Contains, Coord, Distance, Euclidean, Geometry, HasDimensions, Intersects, Line,
+    LineString, MultiPolygon, Point, Polygon, Translate,
 };
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 
 use super::config::ConfigError;
-use super::convert::{BboxQuery, ConvertError};
+use super::convert::{BboxQuery, ConvertError, WORLD_WIDTH_M, WRAP_SLACK_M};
 use super::level::Crs;
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::tile::WEBMERC_HALF_M;
 
 /// Polygons or multipolygons used by
 /// [`ConvertOptions::mask`](super::convert::ConvertOptions::mask) to keep
@@ -31,8 +33,9 @@ pub enum MaskSource {
     /// Read a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or
     /// GeoParquet file.
     /// A GeoParquet mask uses its declared CRS and the same reprojection
-    /// rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857
-    /// input and vice versa, vertex by vertex.
+    /// rules as input. The mask's edges are straight in lon/lat, or in Web
+    /// Mercator for an EPSG:3857 mask; one in another CRS is reprojected to
+    /// lon/lat vertex by vertex.
     Path(PathBuf),
     /// Read WKB polygons or multipolygons.
     /// WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input,
@@ -264,28 +267,74 @@ fn collect_polygons(g: Geometry<f64>, out: &mut Vec<Polygon<f64>>) -> Result<(),
 }
 
 impl LoadedMask {
-    /// The mask in the input's CRS: a mask in the other of EPSG:4326 and
-    /// EPSG:3857 is converted vertex by vertex (#670).
-    pub(crate) fn into_input_crs(self, input: Crs) -> MultiPolygon<f64> {
-        use geo::MapCoords;
-        let convert: fn(f64, f64) -> (f64, f64) = match (self.crs, input) {
-            (Some(Crs::Epsg4326), Crs::Epsg3857) => super::convert::lnglat_to_webmerc,
-            (Some(Crs::Epsg3857), Crs::Epsg4326) => super::export::webmerc_to_lnglat,
-            _ => return self.polygons,
+    /// The mask in Web Mercator meters, as the features it tests are, its
+    /// edges straight in the CRS it was read in. One without a CRS is in `input`'s.
+    pub(crate) fn into_mercator(self, input: Crs) -> MultiPolygon<f64> {
+        if self.crs.unwrap_or(input) == Crs::Epsg3857 {
+            return self.polygons;
+        }
+        let project = |p: &Polygon<f64>| {
+            let holes = p.interiors().iter().map(project_ring).collect();
+            Polygon::new(project_ring(p.exterior()), holes)
         };
-        self.polygons.map_coords(|c| {
-            let (x, y) = convert(c.x, c.y);
-            Coord { x, y }
-        })
+        self.polygons.iter().map(project).collect()
     }
 }
 
-/// Load `source` for an input in `crs` (load, then the CRS conversion), naming
-/// the mask in `diagnostics` when its CRS is an assumption (#451).
+/// How far a mask's edge may lie from the lon/lat line it stands for, in Web
+/// Mercator meters: about a cell of the coarsest grid.
+const MAX_BEND_M: f64 = 0.1;
+
+/// An edge becomes at most `2^MAX_HALVINGS` pieces. Every edge up to 100
+/// degrees tall meets [`MAX_BEND_M`] within the world by then.
+const MAX_HALVINGS: u32 = 16;
+
+/// `ring`, in lon/lat, in Web Mercator meters. Its edges are straight in
+/// lon/lat (RFC 7946), so a slanted one is split until its pieces, straight in
+/// Web Mercator, are within [`MAX_BEND_M`] of it.
+fn project_ring(ring: &LineString<f64>) -> LineString<f64> {
+    let project = |c: Coord<f64>| Coord::from(Crs::Epsg4326.to_mercator(c.x, c.y));
+    let mut out = Vec::with_capacity(ring.0.len());
+    out.extend(ring.0.first().map(|&c| project(c)));
+    for edge in ring.lines() {
+        split_edge(edge, MAX_HALVINGS, &mut |c| out.push(project(c)));
+    }
+    LineString(out)
+}
+
+/// Give `vertex` the end of each piece of `edge`. A midpoint does not depend
+/// on the edge's direction, so two polygons still share their common edge.
+fn split_edge(edge: Line<f64>, halvings: u32, vertex: &mut impl FnMut(Coord<f64>)) {
+    if halvings == 0 || bend_m(edge) <= MAX_BEND_M {
+        return vertex(edge.end);
+    }
+    let middle = (edge.start + edge.end) / 2.0;
+    split_edge(Line::new(edge.start, middle), halvings - 1, vertex);
+    split_edge(Line::new(middle, edge.end), halvings - 1, vertex);
+}
+
+/// The most that a lon/lat line may lie from its chord in Web Mercator, in
+/// meters. Mercator `y` is off the chord by at most `h^2 / 8` times its second
+/// derivative, `R sec(lat) tan(lat)`, over `h` radians of latitude.
+fn bend_m(edge: Line<f64>) -> f64 {
+    let (dx, h) = (edge.dx(), edge.dy().to_radians());
+    if dx == 0.0 || h == 0.0 {
+        return 0.0;
+    }
+    let lat = edge.start.y.abs().max(edge.end.y.abs());
+    let lat = lat.min(crate::world::MAX_LAT).to_radians();
+    let off_y = WEBMERC_HALF_M / PI * libm::tan(lat) / libm::cos(lat) * h * h / 8.0;
+    let [a, b] = [edge.start, edge.end].map(|c| Crs::Epsg4326.to_mercator(c.x, c.y));
+    off_y * ((b.0 - a.0) / libm::hypot(b.0 - a.0, b.1 - a.1)).abs()
+}
+
+/// Load `source` for an input in `crs`, project it
+/// ([`LoadedMask::into_mercator`]) and name the mask in `diagnostics` when its
+/// CRS is an assumption (#451).
 ///
 /// # Errors
 /// As [`load`].
-pub(crate) fn load_for_input(
+pub(crate) fn load_projected(
     source: &MaskSource,
     crs: Crs,
     diagnostics: &Diagnostics,
@@ -298,15 +347,15 @@ pub(crate) fn load_for_input(
             root: path.display().to_string(),
         });
     }
-    Ok(mask.into_input_crs(crs))
+    Ok(mask.into_mercator(crs))
 }
 
-/// The mask's bbox as a query in `crs` units, with its copies one world
+/// The mask's bbox as a query, with its copies one world
 /// width west and east (#643). It prunes row groups alongside `--bbox`'s
 /// own query; the two are tested apart, so each keeps its wrapped copies.
-pub(crate) fn mask_query(mask: Option<&MultiPolygon<f64>>, crs: Crs) -> Option<BboxQuery> {
+pub(crate) fn mask_query(mask: Option<&MultiPolygon<f64>>) -> Option<BboxQuery> {
     let r = mask?.bounding_rect()?;
-    Some(BboxQuery::in_crs_units(rect_box(r), crs))
+    Some(BboxQuery::in_mercator(rect_box(r)))
 }
 
 fn rect_box(r: geo::Rect<f64>) -> [f64; 4] {
@@ -324,11 +373,10 @@ pub(crate) struct MaskIndex {
     parts: RTree<GeomWithData<Rectangle<[f64; 2]>, Coord<f64>>>,
     /// The mask bbox, and its copies one world width west and east (#643).
     query: BboxQuery,
-    world: f64,
 }
 
 impl MaskIndex {
-    pub(crate) fn new(mask: &MultiPolygon<f64>, crs: Crs) -> Self {
+    pub(crate) fn new(mask: &MultiPolygon<f64>) -> Self {
         use geo::{orient::Direction, LinesIter, Orient};
         // The interval tree counts winding numbers: holes must wind against
         // their exterior.
@@ -348,8 +396,7 @@ impl MaskIndex {
             area: IntervalTreeMultiPolygon::new(mask),
             edges: RTree::bulk_load(mask.lines_iter().collect()),
             parts: RTree::bulk_load(parts),
-            query: mask_query(Some(mask), crs).expect("a mask has a bbox"),
-            world: super::convert::world_width(crs),
+            query: mask_query(Some(mask)).expect("a mask has a bbox"),
         }
     }
 
@@ -358,57 +405,65 @@ impl MaskIndex {
         self.query.intersects(fbbox)
     }
 
-    /// The row check conversion and the zoom estimate share: `g` (bbox
-    /// `fbbox`) as a `geo` geometry when it meets the mask, else `None`.
+    /// The row check conversion and the zoom estimate share: `g`, which is in
+    /// `crs`, projected (its bbox then is `fbbox`) when it meets the mask,
+    /// else `None`.
     pub(crate) fn keep<G: geo_traits::to_geo::ToGeoGeometry<f64>>(
         &self,
         g: &G,
+        crs: Crs,
         fbbox: &[f64; 4],
     ) -> Option<Geometry<f64>> {
         self.may_hit(fbbox)
             .then(|| g.try_to_geometry())
             .flatten()
+            .map(|geom| crs.geometry_to_mercator(geom))
             .filter(|geom| self.intersects(geom, fbbox))
     }
 
     /// Whether `g` (bbox `fbbox`) intersects the mask, or would one world
     /// width away, as `--bbox` matches (#643).
     pub(crate) fn intersects(&self, g: &Geometry<f64>, fbbox: &[f64; 4]) -> bool {
-        let shifts = [0.0, self.world, -self.world];
+        let shifts = [0.0, WORLD_WIDTH_M, -WORLD_WIDTH_M];
         self.query.boxes().iter().zip(shifts).any(|(b, dx)| {
-            if !super::convert::bboxes_intersect(fbbox, b) {
-                return false;
-            }
-            // No mask edge reaches the feature's bbox: the box lies
-            // wholly inside or outside the mask, so one vertex decides.
-            let env = AABB::from_corners(
-                Point::new(fbbox[0] + dx, fbbox[1]),
-                Point::new(fbbox[2] + dx, fbbox[3]),
-            );
-            let near: Vec<&Line<f64>> = self
-                .edges
-                .locate_in_envelope_intersecting(&env)
-                .take(NEAR_EDGES_MAX + 1)
-                .collect();
-            if near.is_empty() {
-                use geo::CoordsIter;
-                return g.coords_iter().next().is_some_and(|c| {
-                    self.area.contains(&Coord {
-                        x: c.x + dx,
-                        y: c.y,
-                    })
-                });
-            }
-            let hit = Hit {
-                mask: self,
-                near: (near.len() <= NEAR_EDGES_MAX).then_some(near.as_slice()),
-            };
-            if dx == 0.0 {
-                hit.hits(g)
-            } else {
-                hit.hits(&g.translate(dx, 0.0))
-            }
+            super::convert::bboxes_intersect(fbbox, b) && self.intersects_at(g, fbbox, dx)
         })
+    }
+
+    /// Whether `g` (bbox `fbbox`), moved east by `dx`, intersects the mask. A
+    /// move rounds, so a moved one also does within [`WRAP_SLACK_M`].
+    fn intersects_at(&self, g: &Geometry<f64>, fbbox: &[f64; 4], dx: f64) -> bool {
+        let slack = if dx == 0.0 { 0.0 } else { WRAP_SLACK_M };
+        // No mask edge reaches the feature's bbox: the box lies
+        // wholly inside or outside the mask, so one vertex decides.
+        let env = AABB::from_corners(
+            Point::new(fbbox[0] + dx - slack, fbbox[1] - slack),
+            Point::new(fbbox[2] + dx + slack, fbbox[3] + slack),
+        );
+        let near: Vec<&Line<f64>> = self
+            .edges
+            .locate_in_envelope_intersecting(&env)
+            .take(NEAR_EDGES_MAX + 1)
+            .collect();
+        if near.is_empty() {
+            use geo::CoordsIter;
+            return g.coords_iter().next().is_some_and(|c| {
+                self.area.contains(&Coord {
+                    x: c.x + dx,
+                    y: c.y,
+                })
+            });
+        }
+        let hit = Hit {
+            mask: self,
+            near: (near.len() <= NEAR_EDGES_MAX).then_some(near.as_slice()),
+            slack,
+        };
+        if dx == 0.0 {
+            hit.hits(g)
+        } else {
+            hit.hits(&g.translate(dx, 0.0))
+        }
     }
 }
 
@@ -421,6 +476,8 @@ const NEAR_EDGES_MAX: usize = 64;
 struct Hit<'a> {
     mask: &'a MaskIndex,
     near: Option<&'a [&'a Line<f64>]>,
+    /// How near a mask edge counts as meeting it.
+    slack: f64,
 }
 
 impl Hit<'_> {
@@ -442,23 +499,27 @@ impl Hit<'_> {
     /// Whether segment `a`–`b` meets a mask edge.
     fn meets_edge(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
         let seg = Line::new(a, b);
+        let slack = self.slack;
         let (lo, hi) = (
-            Point::new(a.x.min(b.x), a.y.min(b.y)),
-            Point::new(a.x.max(b.x), a.y.max(b.y)),
+            Point::new(a.x.min(b.x) - slack, a.y.min(b.y) - slack),
+            Point::new(a.x.max(b.x) + slack, a.y.max(b.y) + slack),
         );
+        let meets = |e: &Line<f64>| {
+            e.intersects(&seg) || slack > 0.0 && Euclidean.distance(e, &seg) <= slack
+        };
         match self.near {
             Some(near) => near.iter().any(|e| {
                 e.start.x.min(e.end.x) <= hi.x()
                     && e.start.x.max(e.end.x) >= lo.x()
                     && e.start.y.min(e.end.y) <= hi.y()
                     && e.start.y.max(e.end.y) >= lo.y()
-                    && e.intersects(&seg)
+                    && meets(e)
             }),
             None => self
                 .mask
                 .edges
                 .locate_in_envelope_intersecting(&AABB::from_corners(lo, hi))
-                .any(|e| e.intersects(&seg)),
+                .any(meets),
         }
     }
 
@@ -518,7 +579,7 @@ mod tests {
                 (x: 0.5, y: 0.5), (x: 1.5, y: 0.5), (x: 1.5, y: 1.5), (x: 0.5, y: 1.5),
             ]],
         )]);
-        MaskIndex::new(&mask, Crs::Epsg4326)
+        MaskIndex::new(&mask)
     }
 
     fn hit(m: &MaskIndex, g: Geometry<f64>) -> bool {
@@ -583,10 +644,10 @@ mod tests {
                 }
             })
             .collect();
-        let m = MaskIndex::new(
-            &MultiPolygon::new(vec![Polygon::new(LineString::new(ring), vec![])]),
-            Crs::Epsg4326,
-        );
+        let m = MaskIndex::new(&MultiPolygon::new(vec![Polygon::new(
+            LineString::new(ring),
+            vec![],
+        )]));
         assert!(hit(
             &m,
             line_string![(x: -2.0, y: 0.0), (x: 2.0, y: 0.5)].into()
@@ -617,8 +678,102 @@ mod tests {
     #[test]
     fn a_feature_one_world_away_matches_as_bbox_does() {
         let m = l_mask();
-        assert!(hit(&m, point!(x: 363.0, y: 1.0).into()));
-        assert!(!hit(&m, point!(x: 363.0, y: 3.0).into()));
+        let x = 3.0 + WORLD_WIDTH_M;
+        assert!(hit(&m, point!(x: x, y: 1.0).into()));
+        assert!(!hit(&m, point!(x: x, y: 3.0).into()));
+    }
+
+    /// A point on the edge of a mask's wrapped copy, which the shift by a
+    /// world in metres rounds, still touches it.
+    #[test]
+    fn a_wrapped_mask_keeps_the_points_on_its_edges() {
+        for lng in 181..=360 {
+            let (east, _) = crate::world::lnglat_to_metres(f64::from(lng), 0.0);
+            let (west, _) = crate::world::lnglat_to_metres(f64::from(lng - 360), 0.0);
+            let on = |x: f64| -> Geometry<f64> { point!(x: x, y: 0.0).into() };
+            for (at, x) in [(west, east), (east, west)] {
+                let ring = |x0: f64, x1: f64| {
+                    MaskIndex::new(&MultiPolygon::new(vec![geo::Rect::new(
+                        (x0, -1e5),
+                        (x1, 1e5),
+                    )
+                    .to_polygon()]))
+                };
+                assert!(hit(&ring(at, at + 1e5), on(x)), "west edge at {lng}");
+                assert!(hit(&ring(at - 1e5, at), on(x)), "east edge at {lng}");
+                assert!(!hit(&ring(at + 1e-3, at + 1e5), on(x)), "1 mm off {lng}");
+                // The tip of a diamond has no edge to its left or right.
+                for tip in [-1e5, 1e5] {
+                    let ring = vec![(at, 0.0), (at - 1e5, tip), (at, 2.0 * tip), (at + 1e5, tip)];
+                    let diamond = Polygon::new(LineString::from(ring), vec![]);
+                    let index = MaskIndex::new(&MultiPolygon::new(vec![diamond]));
+                    assert!(hit(&index, on(x)), "tip at {lng}");
+                }
+            }
+        }
+    }
+
+    fn lnglat_mask(polygons: Vec<Polygon<f64>>) -> LoadedMask {
+        LoadedMask {
+            polygons: MultiPolygon::new(polygons),
+            crs: Some(Crs::Epsg4326),
+            crs_assumed: false,
+        }
+    }
+
+    /// Only a slanted lon/lat edge bends in Web Mercator, so only one is
+    /// split, and never without end.
+    #[test]
+    fn only_slanted_lnglat_edges_are_split() {
+        let count = |p: Polygon<f64>, crs: Crs| {
+            let mut mask = lnglat_mask(vec![p]);
+            mask.crs = Some(crs);
+            geo::CoordsIter::coords_count(&mask.into_mercator(Crs::Epsg4326))
+        };
+        let world = geo::Rect::new((-180.0, -90.0), (180.0, 90.0)).to_polygon();
+        assert_eq!(count(world, Crs::Epsg4326), 5);
+        let slanted = || wkt!(POLYGON((-180.0 -90.0,180.0 -90.0,180.0 90.0,-180.0 -90.0)));
+        assert_eq!(count(slanted(), Crs::Epsg3857), 4);
+        let n = count(slanted(), Crs::Epsg4326);
+        assert!((1_000..=1 << MAX_HALVINGS).contains(&n), "{n}");
+        let field = wkt!(POLYGON((10.0 50.0,10.01 50.0,10.0 50.01,10.0 50.0)));
+        assert_eq!(count(field, Crs::Epsg4326), 4, "short edges stay whole");
+    }
+
+    proptest::proptest! {
+        /// GeoJSON's edges are straight in lon/lat (RFC 7946): the mask keeps
+        /// the points a lon/lat test does, to within the split's tolerance.
+        #[test]
+        fn a_lnglat_mask_keeps_what_a_lnglat_test_does(
+            ring in proptest::collection::vec((-180.0..180.0f64, -84.0..84.0f64), 3..6),
+            at in 0.0..1.0f64,
+            edge in 0..6usize,
+            off in -5.0..0.5f64,
+            west in proptest::bool::ANY,
+            crs in proptest::sample::select(vec![Crs::Epsg4326, Crs::Epsg3857]),
+        ) {
+            let polygon = Polygon::new(LineString::from(ring), vec![]);
+            let edges: Vec<Line<f64>> = polygon.exterior().lines().collect();
+            let e = edges[edge % edges.len()];
+            let shift = 10f64.powf(off) * if west { -1.0 } else { 1.0 };
+            let p = e.start + (e.end - e.start) * at + Coord { x: shift, y: 0.0 };
+            // A degree is 111 km of Web Mercator or more, either way.
+            let far = edges.iter().all(|e| {
+                Euclidean.distance(&Point::from(p), e) * 111_000.0 > 2.0 * MAX_BEND_M
+            });
+            proptest::prop_assume!(far);
+            // Winding, not even-odd, as the index's: a ring may cross itself.
+            let want = {
+                use geo::{orient::Direction, Orient};
+                let mask = MultiPolygon::new(vec![polygon.clone()]).orient(Direction::Default);
+                IntervalTreeMultiPolygon::new(&mask).contains(&p)
+            };
+            let index = MaskIndex::new(&lnglat_mask(vec![polygon]).into_mercator(crs));
+            let (x, y) = crate::world::lnglat_to_metres(p.x, p.y);
+            // Only the mask as given: a copy a world away may hold the point.
+            let hit = Hit { mask: &index, near: None, slack: 0.0 };
+            proptest::prop_assert_eq!(hit.hits_point(Coord { x, y }), want);
+        }
     }
 
     fn write(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
@@ -638,9 +793,9 @@ mod tests {
         let loaded = load(&MaskSource::Path(ok)).unwrap();
         assert_eq!(loaded.polygons.0.len(), 1);
         assert_eq!(loaded.crs, Some(Crs::Epsg4326));
-        // #670: a lon/lat mask on an EPSG:3857 input is converted.
-        let merc = loaded.into_input_crs(Crs::Epsg3857);
-        let (x, y) = super::super::convert::lnglat_to_webmerc(1.0, 1.0);
+        // #670: a lon/lat mask is projected.
+        let merc = loaded.into_mercator(Crs::Epsg3857);
+        let (x, y) = crate::world::lnglat_to_metres(1.0, 1.0);
         assert!(merc.0[0].exterior().0.contains(&Coord { x, y }));
 
         let (_d, line) = write(
@@ -724,7 +879,7 @@ mod tests {
 
         let diagnostics = Diagnostics::silent();
         let mask =
-            load_for_input(&MaskSource::Path(path.clone()), Crs::Epsg4326, &diagnostics).unwrap();
+            load_projected(&MaskSource::Path(path.clone()), Crs::Epsg4326, &diagnostics).unwrap();
         assert_eq!(mask.0.len(), 1);
         let named = diagnostics.snapshot().iter().any(|d| {
             matches!(d, Diagnostic::CrsAssumed { input, .. }
@@ -808,6 +963,6 @@ mod tests {
                 .unwrap();
         let loaded = load(&MaskSource::Wkb(wkb)).unwrap();
         let polygons = loaded.polygons.clone();
-        assert_eq!(loaded.into_input_crs(Crs::Epsg3857), polygons);
+        assert_eq!(loaded.into_mercator(Crs::Epsg3857), polygons);
     }
 }

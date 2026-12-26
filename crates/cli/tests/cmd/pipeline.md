@@ -10,7 +10,7 @@ which otherwise gets a random temp path.
 $ tylertoo overture-names.parquet names.pmtiles --max-zoom 6 --keep-overview names-ov.parquet
   intermediate overview: names-ov.parquet ([..], retained)
 ✓ Converted overture-names.parquet → names.pmtiles
-  8 tiles across z0..z6 in [..]s
+  7 tiles across z0..z6 in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -20,15 +20,15 @@ The same conversion in two steps: build the overview file, check it, export it.
 ```console
 $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 
-✓ Overview overture-names.parquet → ov.parquet  (Duplicating mode)
-  20 input features → 53 rows across 7 levels in [..]s
+✓ Overview overture-names.parquet → ov.parquet
+  20 input features → 58 drawn across 7 levels in [..]s
   lvl        gsd(m)    features    vertices         bytes
-    0      39135.76           2           2  [..]
+    0      39135.76           1           1  [..]
     1      19567.88           3           3  [..]
-    2       9783.94           3           3  [..]
+    2       9783.94           4           4  [..]
     3       4891.97           5           5  [..]
-    4       2445.98           7           7  [..]
-    5       1222.99          13          13  [..]
+    4       2445.98           9           9  [..]
+    5       1222.99          16          16  [..]
     6        611.50          20          20  [..]
 
 ```
@@ -36,36 +36,30 @@ $ tylertoo overview overture-names.parquet ov.parquet --max-zoom 6
 ```console
 $ tylertoo validate ov.parquet
 Validating ov.parquet
-  [PASS] geoparquet_geo_metadata: 'geo' metadata present with geometry column(s)
-  [PASS] geoparquet_covering_declared: bbox covering declared
-  [PASS] overviews_key_present: 'geo:overviews' present and parses
-  [PASS] overviews_version: version 0.2.0 (MAJOR 0 supported)
-  [PASS] overviews_structure: levels/gsd/zoom/canonical invariants satisfied
-  [PASS] mode_canonical: duplicating: canonical_level == L-1
-  [PASS] level_column: 'level' is INT32 NOT NULL
-  [PASS] level_footer_consistency: every row group's level stats match the footer
-  [PASS] coalesce_mode: coalescing metadata on a duplicating-mode file
-  [PASS] coalesce_count_column: "coalesced_count" is INT32 NOT NULL
-  [PASS] coalesce_count_values: coalesced_count >= 1 everywhere; canonical level all 1
-  [PASS] covering_stats: all row groups carry covering min/max statistics
+  [PASS] geo_overviews_valid: version 0.3.0, 7 level(s), 2^32 grid
+  [PASS] source_geometry: source geometry "geometry" with its bbox covering
+  [PASS] entry_pure_row_groups: each row group holds one level
+  [PASS] coalesce_count_column: "coalesced_count" is one Int32 per level
+  [PASS] rows_match_footer: 20 row(s) ascend, agree with their level and decode
+  [PASS] coalesce_count_values: at least 1 where drawn, 1 at a whole file's finest level
 
-✓ valid overview file (12 checks passed)
+✓ valid overview file (6 checks passed)
 
 ```
 
 ```console
 $ tylertoo export-pmtiles ov.parquet out.pmtiles
 Exporting ov.parquet → out.pmtiles
-  mode=duplicating zooms z0..z6
-  z0  (level 0):       1 tiles,         2 features
+  zooms z0..z6
+  z0  (level 0):       1 tiles,         1 features
   z1  (level 1):       1 tiles,         3 features
-  z2  (level 2):       1 tiles,         3 features
-  z3  (level 3):       2 tiles,         7 features
-  z4  (level 4):       1 tiles,         7 features
-  z5  (level 5):       1 tiles,        13 features
+  z2  (level 2):       1 tiles,         4 features
+  z3  (level 3):       1 tiles,         5 features
+  z4  (level 4):       1 tiles,         9 features
+  z5  (level 5):       1 tiles,        16 features
   z6  (level 6):       1 tiles,        20 features
 
-✓ 8 tiles, 55 features, 0 oversized tiles in [..]s
+✓ 7 tiles, 58 features, 0 oversized tiles in [..]s
   property "raw" (Binary) skipped: no MVT encoding
 
 ```
@@ -73,24 +67,23 @@ Exporting ov.parquet → out.pmtiles
 ```console
 $ tylertoo stats out.pmtiles
 z  tiles  total  mean  p50  p99  max
-0      1    187   187  187  187  187
-1      1    213   213  213  213  213
-2      1    213   213  213  213  213
-3      2    443   221  184  259  259
-4      1    306   306  306  306  306
-5      1    422   422  422  422  422
+0      1    155   155  155  155  155
+1      1    214   214  214  214  214
+2      1    235   235  235  235  235
+3      1    258   258  258  258  258
+4      1    345   345  345  345  345
+5      1    485   485  485  485  485
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    422
-4   2   6    306
-3   1   3    259
-1   0   0    213
-2   0   1    213
-0   0   0    187
-3   1   2    184
+5   5  12    485
+4   2   6    345
+3   1   3    258
+2   0   1    235
+1   0   0    214
+0   0   0    155
 
 ```
 
@@ -113,12 +106,12 @@ Merging 1 archive(s) → merged.pmtiles
   z0           1 tiles
   z1           1 tiles
   z2           1 tiles
-  z3           2 tiles
+  z3           1 tiles
   z4           1 tiles
   z5           1 tiles
   z6           1 tiles
 
-✓ 8 tiles (8 unique) from 1 archive(s), z0..z6 in [..]s
+✓ 7 tiles (7 unique) from 1 archive(s), z0..z6 in [..]s
 
 ```
 
@@ -130,23 +123,22 @@ $ tylertoo -q merge quiet.pmtiles out.pmtiles
 
 $ tylertoo stats -q quiet.pmtiles
 z  tiles  total  mean  p50  p99  max
-0      1    187   187  187  187  187
-1      1    213   213  213  213  213
-2      1    213   213  213  213  213
-3      2    443   221  184  259  259
-4      1    306   306  306  306  306
-5      1    422   422  422  422  422
+0      1    155   155  155  155  155
+1      1    214   214  214  214  214
+2      1    235   235  235  235  235
+3      1    258   258  258  258  258
+4      1    345   345  345  345  345
+5      1    485   485  485  485  485
 6      1    552   552  552  552  552
 
-Largest 8 tile(s):
+Largest 7 tile(s):
 z   x   y  bytes
 6  10  24    552
-5   5  12    422
-4   2   6    306
-3   1   3    259
-1   0   0    213
-2   0   1    213
-0   0   0    187
-3   1   2    184
+5   5  12    485
+4   2   6    345
+3   1   3    258
+2   0   1    235
+1   0   0    214
+0   0   0    155
 
 ```

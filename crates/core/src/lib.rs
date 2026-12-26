@@ -73,6 +73,10 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+// For test support shared with `tests/`.
+#[cfg(test)]
+extern crate self as tylertoo_core;
+
 use thiserror::Error;
 
 /// `with_*` setters for an options struct (#436), one per public field.
@@ -151,6 +155,7 @@ mod tile_trace;
 mod valve_counter;
 mod wkb;
 pub(crate) mod wkb_column;
+mod world;
 
 // The supported API (#437): the product entry points, their options,
 // reports and errors, and the field types needed to build, read and match
@@ -168,7 +173,7 @@ pub use overview::{
     cluster::{AccumulateOp, AccumulateSpec},
     filter::FilterError,
     ladder::{EntryZoomKind, EntryZoomSpec},
-    level::{Crs, MemoryProfile, Mode, OverviewValidationError, RankingProvenance},
+    level::{Crs, MemoryProfile, RankingProvenance},
     mask::MaskSource,
     properties::{PropertySelection, PropertySelectionError},
     reader::ReaderError,
@@ -231,6 +236,7 @@ pub use tile_format::{MltProfile, TileFormat};
 /// supported API is the crate root.
 pub mod internal {
     pub use crate::overview::convert::pass1_memory_messages_for_docs;
+    pub use crate::overview::memory_limit_in_force;
     pub mod environment {
         pub use crate::environment::*;
     }
@@ -321,6 +327,9 @@ pub mod internal {
     }
     pub mod wkb {
         pub use crate::wkb::*;
+    }
+    pub mod world {
+        pub use crate::world::*;
     }
     #[cfg(feature = "fuzzing")]
     pub mod fuzz {
@@ -502,15 +511,6 @@ pub enum GeoParquetReadError {
          GeoParquet metadata (e.g. re-save it with `gpio convert`)"
     )]
     GeoMetadataNotObject,
-    /// The persisted resolved-schema footer is not valid JSON.
-    #[error("invalid resolved schema: {0}")]
-    ResolvedSchemaJson(serde_json::Error),
-    /// The persisted resolved-schema footer disagrees with the file.
-    #[error("resolved schema disagrees with the Parquet footer")]
-    ResolvedSchemaMismatch,
-    /// The resolved schema could not be serialized for the output footer.
-    #[error("{0}")]
-    ResolvedSchemaEncode(serde_json::Error),
     /// A bbox covering column is not a struct.
     #[error("bbox covering column is not a struct")]
     CoveringNotStruct,
@@ -520,13 +520,6 @@ pub enum GeoParquetReadError {
     CoveringFieldNotFloat64 {
         /// The child field.
         field: String,
-    },
-    /// A bbox covering column is not a struct of `f64` fields.
-    #[error("bbox covering {column:?} is not an f64 struct")]
-    #[non_exhaustive]
-    CoveringNotF64Struct {
-        /// The covering column.
-        column: String,
     },
     /// The input is not in WGS84.
     #[error(
@@ -770,7 +763,7 @@ mod tests {
             ErrorKind::Usage
         );
         for error in [
-            Error::GeoParquetRead(GeoParquetReadError::ResolvedSchemaMismatch),
+            Error::GeoParquetRead(GeoParquetReadError::GeoMetadataNotObject),
             archive_index::ArchiveError::Header("invalid header".into()).into(),
             pmtiles_writer::WriteError::Finalized.into(),
             Error::Io(std::io::Error::other("disk full")),

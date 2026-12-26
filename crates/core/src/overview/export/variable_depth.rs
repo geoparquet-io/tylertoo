@@ -19,21 +19,22 @@ use rayon::prelude::*;
 use super::super::config::ConfigError;
 use super::super::convert::ConvertOptions;
 use super::super::ladder::EntryZoomLadder;
-use super::super::level::{Mode, OverviewsMeta, UNRECORDED_LINE_THINNING};
+use super::super::level::UNRECORDED_LINE_THINNING;
+use super::super::levels::LevelsMeta;
 use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
-use super::super::reader::OverviewReader;
 use super::super::writer::recv_in_pool;
 use super::{
-    account_sources, buffer_deg_at_zoom, build_mvt_within, collect_wave, encoded_tile,
-    export_level_groups, for_each_member_key, geometry_lnglat_bbox, group_schedule, key_to_xy,
-    near_world_edge, plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_fit,
-    tile_key, tiles_in_ranges, BandRead, CheckpointCtx, Crs, EncodedTile, ExportError,
-    ExportLevelCtx, ExportOptions, ExportProgress, ExportTimers, FillTally, GroupGate, LevelCtx,
-    LevelMemory, LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId,
-    StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
+    export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
+    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, split_tiles, tile_box, tile_fit,
+    tile_key, unpack_tile, BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx,
+    ExportOptions, ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx,
+    LevelMemory, LevelScan, Member, PackedMember, PartitionBudget, PublishedNames,
+    ResolvedFeatureId, StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT,
+    DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
-use crate::tile::{max_tile_index, BboxTileRanges, TileBounds, TileCoord, MAX_LATITUDE};
+use crate::tile::{TileBounds, TileCoord};
 
 /// The refusals that need no file: the export options alone.
 ///
@@ -75,8 +76,6 @@ pub(crate) fn check_options(options: &ExportOptions) -> Result<(), ConfigError> 
 pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(), ConfigError> {
     let conflict = if sharded {
         Some("--shard (a sharded build)")
-    } else if convert.mode == Mode::Partitioning {
-        Some("--mode partitioning")
     } else if convert.assign.polygon_thinning > 0.0 {
         Some("--polygon-thinning above 0")
     } else if convert.assign.line_thinning > UNRECORDED_LINE_THINNING {
@@ -101,15 +100,13 @@ pub(crate) fn check_convert(convert: &ConvertOptions, sharded: bool) -> Result<(
 /// # Errors
 ///
 /// [`ConfigError::VariableDepthConflict`] naming the first conflict.
-pub(crate) fn check_file(meta: &OverviewsMeta, mode: Mode) -> Result<(), ConfigError> {
+pub(super) fn check_file(meta: &LevelsMeta) -> Result<(), ConfigError> {
     let g = meta.generalization.as_ref();
     let unlisted_rungs = g
         .and_then(|g| g.entry_zoom.as_ref())
         .filter(|e| e.rungs.is_none());
     let density = g.and_then(|g| g.density_drop.as_ref());
-    let conflict = if mode == Mode::Partitioning {
-        Some("a partitioning-mode overview".to_string())
-    } else if let Some(z) = g.and_then(|g| g.zoom_ceiling) {
+    let conflict = if let Some(z) = g.and_then(|g| g.zoom_ceiling) {
         Some(format!(
             "a partial overview (written under a zoom ceiling of {z})"
         ))
@@ -175,26 +172,6 @@ impl Kinds {
     fn may_have_points(self) -> bool {
         self != Self::NoPoints
     }
-}
-
-/// The file's geometry kinds, from its `geo` metadata's primary column.
-fn file_kinds(geo_json: Option<&str>) -> Kinds {
-    let types: Vec<String> = geo_json
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|geo| {
-            let primary = geo["primary_column"].as_str()?.to_string();
-            let types = geo["columns"][primary]["geometry_types"]
-                .as_array()?
-                .clone();
-            Some(
-                types
-                    .iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
-    Kinds::of(&types)
 }
 
 /// #794's hook: a rule that releases a canonical row only from some zoom on.
@@ -266,7 +243,7 @@ struct EntryRungs {
 impl EntryRungs {
     /// The ladder a footer records, or `None` without one. Rungs that do not
     /// parse are an error: the file would otherwise stop tiles early.
-    fn from_meta(meta: &OverviewsMeta) -> Result<Option<Self>, ExportError> {
+    fn from_meta(meta: &LevelsMeta) -> Result<Option<Self>, ExportError> {
         let Some(entry) = meta
             .generalization
             .as_ref()
@@ -395,23 +372,17 @@ fn member_runs(
     zooms: &[u8],
     opts: &ExportOptions,
 ) -> Vec<Vec<Vec<(u64, usize)>>> {
-    let widest = zooms
-        .iter()
-        .map(|&z| buffer_deg_at_zoom(z, opts))
-        .fold(0.0, f64::max);
     bboxes
         .par_chunks(RUN_ROWS)
         .map(|chunk| {
-            let rows: Vec<(TileBounds, RowY)> =
-                chunk.iter().map(|b| (*b, RowY::new(b, widest))).collect();
             zooms
                 .iter()
                 .map(|&zoom| {
                     let mut runs: Vec<(u64, usize)> = Vec::new();
-                    for (bbox, row) in &rows {
+                    for bbox in chunk {
                         // Rows in a buffer alternate between two tiles, so
                         // the last two runs both stay open.
-                        row_member_keys(bbox, row, zoom, opts, |key| {
+                        for_each_member_key(bbox, zoom, opts, |key| {
                             let open = runs.len().saturating_sub(2);
                             match runs[open..].iter_mut().rev().find(|(k, _)| *k == key) {
                                 Some((_, n)) => *n += 1,
@@ -426,79 +397,6 @@ fn member_runs(
         .collect()
 }
 
-/// Web Mercator's normalized row (0 north, 1 south) of `lat`, computed
-/// exactly as [`crate::tile::lng_lat_to_tile`] computes it before scaling.
-fn mercator_v(lat: f64) -> f64 {
-    let lat_rad = lat.clamp(-MAX_LATITUDE, MAX_LATITUDE).to_radians();
-    (1.0 - lat_rad.tan().asinh() / std::f64::consts::PI) / 2.0
-}
-
-/// A row's Mercator rows at its own latitude edges, and a bound on how far
-/// any buffer up to `widest` degrees can move them: enough to place its
-/// buffered edges at most zooms without a `tan` per zoom.
-struct RowY {
-    top: f64,
-    bottom: f64,
-    /// Max `|dv/dlat|` per degree over the bbox grown by `widest`.
-    slope: f64,
-}
-
-impl RowY {
-    fn new(bbox: &TileBounds, widest: f64) -> Self {
-        let phi = (bbox.lat_min.abs().max(bbox.lat_max.abs()) + widest).min(MAX_LATITUDE);
-        Self {
-            top: mercator_v(bbox.lat_max),
-            bottom: mercator_v(bbox.lat_min),
-            // dv/dlat = 1 / (360 cos lat), growing with |lat|; 1.001 covers
-            // the rounding of `cos`.
-            slope: 1.001 / (360.0 * phi.to_radians().cos()),
-        }
-    }
-}
-
-/// [`for_each_member_key`] for one row at `zoom`, the same keys in the same
-/// order, with its buffered latitude edges placed from `row` when the
-/// buffer cannot move them across a tile row. The row index is monotone in
-/// the normalized row, so when both ends of the interval the edge can lie
-/// in floor to the same row, the exact edge does too; otherwise, and for
-/// any bbox near or across the antimeridian, it takes the exact path.
-#[inline]
-fn row_member_keys(
-    bbox: &TileBounds,
-    row: &RowY,
-    zoom: u8,
-    opts: &ExportOptions,
-    mut f: impl FnMut(u64),
-) {
-    let buffer = buffer_deg_at_zoom(zoom, opts);
-    if bbox.lng_min > bbox.lng_max || near_world_edge(bbox, buffer) {
-        return for_each_member_key(bbox, zoom, opts, f);
-    }
-    let n = 2_f64.powi(i32::from(zoom));
-    let max = max_tile_index(zoom);
-    let index = |v: f64| ((v * n).floor() as u32).min(max);
-    let one = |lo: f64, hi: f64| (index(lo) == index(hi)).then(|| index(lo));
-    // Float slack on the exact path's own rounding of the row.
-    const EPS: f64 = 1e-12;
-    let reach = buffer * row.slope + EPS;
-    let (Some(y0), Some(y1)) = (
-        one(row.top - reach, row.top + EPS),
-        one(row.bottom - EPS, row.bottom + reach),
-    ) else {
-        return for_each_member_key(bbox, zoom, opts, f);
-    };
-    // Off the world edge the buffered longitudes need no clamp.
-    let x = |lng: f64| ((((lng + 180.0) / 360.0) * n).floor() as u32).min(max);
-    let ranges = BboxTileRanges {
-        y: (y0, y1),
-        x: (x(bbox.lng_min - buffer), x(bbox.lng_max + buffer)),
-        x2: None,
-    };
-    for tc in tiles_in_ranges(&ranges, zoom) {
-        f(tile_key(tc.x, tc.y, zoom));
-    }
-}
-
 /// Adds [`member_runs`]' runs into per-zoom counts, one task per zoom.
 fn add_runs(into: &mut [HashMap<u64, usize>], runs: Vec<Vec<Vec<(u64, usize)>>>) {
     into.par_iter_mut().enumerate().for_each(|(z, counts)| {
@@ -506,13 +404,6 @@ fn add_runs(into: &mut [HashMap<u64, usize>], runs: Vec<Vec<Vec<(u64, usize)>>>)
             *counts.entry(*key).or_insert(0) += n;
         }
     });
-}
-
-/// How [`VdScan::fold`] gets a batch's rows one by one when it needs them:
-/// row-aligned bboxes (`None` for a null row), or the decoded geometries.
-pub(super) struct RowSource<'a> {
-    pub(super) bboxes: &'a dyn Fn() -> Result<Vec<Option<TileBounds>>, ExportError>,
-    pub(super) geometries: &'a dyn Fn() -> Result<Vec<Option<geo::Geometry<f64>>>, ExportError>,
 }
 
 /// The scan's variable-depth side: everything rule A′ needs, gathered in
@@ -538,10 +429,10 @@ pub(super) struct VdScan {
     /// The canonical band's point rows at each level's zoom, when the band
     /// is mixed.
     canonical_points: Vec<HashMap<u64, usize>>,
-    /// The canonical band's bboxes, and its point rows' when it is mixed,
-    /// until `finish` sizes them.
+    /// The canonical band's bboxes until `finish` sizes them, and whether
+    /// each is a point's when the band may be mixed.
     canonical_rows: Vec<TileBounds>,
-    canonical_point_rows: Vec<TileBounds>,
+    canonical_is_point: Vec<bool>,
     /// Each mixed band's point rows at its own zoom.
     level_points: Vec<HashMap<u64, usize>>,
     /// Bad tiles found while reading: clusters and early releases.
@@ -563,19 +454,14 @@ pub(super) struct VdPlan {
 
 impl VdScan {
     /// The scan state for `meta`'s levels at `zooms`.
-    pub(super) fn new(
-        meta: &OverviewsMeta,
-        geo_json: Option<&str>,
-        zooms: Vec<u8>,
-    ) -> Result<Self, ExportError> {
+    pub(super) fn new(meta: &LevelsMeta, zooms: Vec<u8>) -> Result<Self, ExportError> {
         let n = zooms.len();
-        let file = file_kinds(geo_json);
         let g = meta.generalization.as_ref();
         let kinds = (0..n)
             .map(|k| {
                 g.and_then(|g| g.levels.get(k))
                     .filter(|l| !l.geometry_types.is_empty())
-                    .map_or(file, |l| Kinds::of(&l.geometry_types))
+                    .map_or(Kinds::Mixed, |l| Kinds::of(&l.geometry_types))
             })
             .collect();
         Ok(Self {
@@ -598,28 +484,11 @@ impl VdScan {
             canonical_counts: vec![HashMap::new(); n],
             canonical_points: vec![HashMap::new(); n],
             canonical_rows: Vec::new(),
-            canonical_point_rows: Vec::new(),
+            canonical_is_point: Vec::new(),
             level_points: vec![HashMap::new(); n],
             bad: Vec::new(),
             zooms,
         })
-    }
-
-    /// The same state, emptied: a scan pass that is abandoned and retried
-    /// starts over.
-    pub(super) fn reset(&mut self) {
-        let n = self.zooms.len();
-        self.canonical_counts = vec![HashMap::new(); n];
-        self.canonical_points = vec![HashMap::new(); n];
-        self.canonical_rows = Vec::new();
-        self.canonical_point_rows = Vec::new();
-        self.level_points = vec![HashMap::new(); n];
-        self.bad.clear();
-    }
-
-    /// Whether some band's rows need their geometry decoded for their kind.
-    pub(super) fn needs_geometry(&self) -> bool {
-        self.kinds.contains(&Kinds::Mixed)
     }
 
     /// The columns the scan must read besides the bbox, by name.
@@ -631,15 +500,14 @@ impl VdScan {
         out
     }
 
-    /// Fold one batch of band `j`. `bboxes` are the scan's own for the batch:
-    /// row-aligned unless the batch has null geometries.
+    /// Fold one batch of band `j`, whose rows have `bboxes`. `is_point` says
+    /// which of them are points.
     pub(super) fn fold(
         &mut self,
         j: usize,
         batch: &RecordBatch,
         bboxes: &[Option<TileBounds>],
-        rows: &RowSource<'_>,
-        crs: Crs,
+        is_point: impl Fn() -> Vec<bool>,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
         if j < self.first_probed {
@@ -647,35 +515,9 @@ impl VdScan {
         }
         let canonical = j == self.canonical;
         let mixed = self.kinds[j] == Kinds::Mixed;
-        let per_row = mixed
-            || (!canonical && self.cluster_column.is_some())
-            || (canonical && self.release.is_some());
-        // Row-aligned bboxes and point flags, decoded only when needed.
-        let decoded: Option<(Vec<Option<TileBounds>>, Vec<bool>)> = if mixed {
-            let geoms = (rows.geometries)()?;
-            Some((
-                geoms
-                    .iter()
-                    .map(|g| g.as_ref().and_then(|g| geometry_lnglat_bbox(g, crs)))
-                    .collect(),
-                geoms
-                    .iter()
-                    .map(|g| {
-                        matches!(
-                            g,
-                            Some(geo::Geometry::Point(_) | geo::Geometry::MultiPoint(_))
-                        )
-                    })
-                    .collect(),
-            ))
-        } else if per_row && bboxes.len() != batch.num_rows() {
-            Some(((rows.bboxes)()?, Vec::new()))
-        } else {
-            None
-        };
-        let aligned = decoded.as_ref().map_or(bboxes, |d| d.0.as_slice());
+        let flags = if mixed { is_point() } else { Vec::new() };
         let points = |flags: &[bool]| -> Vec<Option<TileBounds>> {
-            aligned
+            bboxes
                 .iter()
                 .zip(flags)
                 .map(|(b, &p)| if p { *b } else { None })
@@ -685,9 +527,9 @@ impl VdScan {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
             self.canonical_rows.extend(bboxes.iter().flatten());
-            if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
-                self.canonical_point_rows
-                    .extend(points(flags).into_iter().flatten());
+            if mixed {
+                let drawn = bboxes.iter().zip(&flags).filter(|(b, _)| b.is_some());
+                self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
             }
             if let Some(release) = &self.release {
                 // A row is bad in every tile a coarser level's own buffer
@@ -695,11 +537,11 @@ impl VdScan {
                 // ancestors: a coarser buffer reaches farther. Only level
                 // zooms are sized, so a rung past the finest level releases
                 // the row there, as convert clamps it.
-                let released = release.release_zooms(batch, aligned)?;
+                let released = release.release_zooms(batch, bboxes)?;
                 for &zoom in &self.zooms[self.first_probed..self.canonical] {
                     let early: Vec<Option<TileBounds>> = released
                         .iter()
-                        .zip(aligned)
+                        .zip(bboxes)
                         .filter(|&(&r, _)| r > zoom)
                         .map(|(_, b)| *b)
                         .collect();
@@ -712,10 +554,10 @@ impl VdScan {
             return Ok(());
         }
         let zoom = self.zooms[j];
-        if let Some((_, flags)) = decoded.as_ref().filter(|_| mixed) {
+        if mixed {
             add_counts(
                 &mut self.level_points[j],
-                tile_keys(&points(flags), zoom, opts),
+                tile_keys(&points(&flags), zoom, opts),
             );
         }
         if let Some(column) = &self.cluster_column {
@@ -724,7 +566,7 @@ impl VdScan {
                 .as_any()
                 .downcast_ref::<arrow_array::Int64Array>()
                 .expect("cast to Int64");
-            let clustered: Vec<Option<TileBounds>> = aligned
+            let clustered: Vec<Option<TileBounds>> = bboxes
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| counts.is_valid(*i) && counts.value(*i) > 1)
@@ -746,28 +588,38 @@ impl VdScan {
     pub(super) fn finish(mut self, scans: &[LevelScan], opts: &ExportOptions) -> VdPlan {
         let first = self.first_probed;
         let coarser = &self.zooms[first..self.canonical];
+        let rows = std::mem::take(&mut self.canonical_rows);
+        let mut canonical_kinds = self.kinds[self.canonical];
+        if canonical_kinds == Kinds::Mixed {
+            // A footer that names no kinds may hold rows of one all the same.
+            let is_point = std::mem::take(&mut self.canonical_is_point);
+            canonical_kinds = match is_point.iter().filter(|&&p| p).count() {
+                0 => Kinds::NoPoints,
+                n if n == rows.len() => Kinds::Points,
+                _ => Kinds::Mixed,
+            };
+            if canonical_kinds == Kinds::Mixed {
+                let points = rows.iter().zip(&is_point).filter(|(_, &p)| p);
+                let points: Vec<TileBounds> = points.map(|(b, _)| *b).collect();
+                add_runs(
+                    &mut self.canonical_points[first..],
+                    member_runs(&points, coarser, opts),
+                );
+            }
+        }
         add_runs(
             &mut self.canonical_counts[first..],
-            member_runs(&std::mem::take(&mut self.canonical_rows), coarser, opts),
+            member_runs(&rows, coarser, opts),
         );
-        add_runs(
-            &mut self.canonical_points[first..],
-            member_runs(
-                &std::mem::take(&mut self.canonical_point_rows),
-                coarser,
-                opts,
-            ),
-        );
-        let mut policy = StopPolicy::default();
-        for (zoom, key) in std::mem::take(&mut self.bad) {
-            policy.block(zoom, key);
-        }
-        let canonical_kinds = self.kinds[self.canonical];
         // With both kinds in the canonical band and polygons that may
         // stand as points, an equal count proves nothing: a collapsed
         // polygon can replace a thinned point. Every tile with a point
         // is blocked instead.
         let unprovable = self.collapsed_points && canonical_kinds == Kinds::Mixed;
+        let mut policy = StopPolicy::default();
+        for (zoom, key) in std::mem::take(&mut self.bad) {
+            policy.block(zoom, key);
+        }
         let empty = HashMap::new();
         // Each level compares on its own, so the levels run in parallel.
         let bad: Vec<(u8, Vec<u64>)> = (self.first_probed..self.canonical)
@@ -829,9 +681,9 @@ impl VdScan {
 /// What the probe reads with: the export's own inputs.
 #[derive(Clone, Copy)]
 pub(super) struct Probe<'a> {
-    pub(super) reader: &'a OverviewReader,
+    pub(super) reader: &'a OverviewFile,
     pub(super) band: BandRead<'a>,
-    pub(super) crs: Crs,
+    pub(super) plane: FilePlane,
     pub(super) published: &'a PublishedNames,
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
     pub(super) options: &'a ExportOptions,
@@ -1027,7 +879,7 @@ impl ProbeLevel<'_> {
             reader: p.reader,
             band: p.band,
             level_idx: self.canonical,
-            crs: p.crs,
+            plane: p.plane,
             zoom: self.zoom,
             opts: &self.opts,
             gzip_cache: &self.gzip_cache,
@@ -1069,7 +921,7 @@ pub(super) struct Probed {
 /// Probe one wave's tiles from their canonical `members`, adding the ones
 /// that stop to `level`.
 fn probe_wave(
-    mut members: Vec<Member>,
+    mut members: Vec<PackedMember>,
     ctx: &LevelCtx<'_>,
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -1078,20 +930,23 @@ fn probe_wave(
     members.par_sort_unstable_by_key(|m| (m.key, m.seq));
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
-    let mut tiles: Vec<(usize, &mut [Member])> = members
-        .chunk_by_mut(|a, b| a.key == b.key)
-        .enumerate()
-        .collect();
+    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
+        split_tiles(members).into_iter().enumerate().collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
-    let mut stops: Vec<(usize, &[Member], TileMvt, Vec<_>)> = tiles
+    let mut stops: Vec<(usize, Vec<Member<()>>, TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
-        .map(|(i, tile)| {
+        .map(|(i, mut tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
-            sort_tile_for_encode(tile, &opts.feature_order);
-            let tile: &[Member] = tile;
-            Ok(probe_tile(ctx.gzip_cache, tile, zoom, opts)?
-                .map(|(mvt, events)| (i, tile, mvt, events)))
+            sort_tile_for_encode(&mut tile, &opts.feature_order);
+            let tile = unpack_tile(tile)?;
+            Ok(
+                probe_tile(ctx.gzip_cache, &tile, zoom, opts)?.map(|(mvt, events)| {
+                    // The accounting below needs no geometry: free it here.
+                    let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
+                    (i, tile, mvt, events)
+                }),
+            )
         })
         .filter_map(Result::transpose)
         .collect::<Result<_, ExportError>>()?;
@@ -1099,7 +954,7 @@ fn probe_wave(
     for (_, tile, mvt, events) in stops {
         // Only the chosen tile's events and sources count, at its zoom; the
         // options' own extent does not enter the accounting.
-        account_sources(tile, &mvt, zoom, opts, diagnostics)?;
+        account_sources(&tile, &mvt, zoom, opts, diagnostics)?;
         diagnostics.extend(events);
         let key = tile[0].key;
         let (x, y) = key_to_xy(key, zoom);
@@ -1108,9 +963,6 @@ fn probe_wave(
             .terminals
             .push(encoded_tile(x, y, mvt, FillTally::default())?);
     }
-    // Freeing the members one by one is a serial walk over every clipped
-    // geometry; let the pool do it while the next wave reads.
-    rayon::spawn(move || drop(members));
     Ok(())
 }
 
@@ -1129,8 +981,8 @@ fn candidate_extent(zoom: u8, max_zoom: u8) -> Option<u32> {
 /// `opts.extent`, so nothing the tile draws is clamped.
 fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
     let (x, y) = key_to_xy(key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
-    let buf = buffer_deg_at_zoom(zoom, opts);
+    let tb = tile_box(TileCoord::new(x, y, zoom));
+    let buf = buffer_at_zoom(zoom, opts);
     let proj = crate::mvt::TileProjector::new(&tb, opts.extent);
     let limit = f64::from(crate::mvt::TILE_COORD_CLAMP);
     [
@@ -1138,8 +990,8 @@ fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
         (tb.lng_max + buf, tb.lat_max + buf),
     ]
     .into_iter()
-    .all(|(lng, lat)| {
-        let (px, py) = proj.project(lng, lat);
+    .all(|(x, y)| {
+        let (px, py) = proj.project(x, y);
         px.is_finite() && py.is_finite() && px.round().abs() < limit && py.round().abs() < limit
     })
 }
@@ -1155,7 +1007,7 @@ fn probe_tile(
     opts: &ExportOptions,
 ) -> Result<Option<(TileMvt, Vec<crate::diagnostics::Diagnostic>)>, ExportError> {
     let (x, y) = key_to_xy(tile[0].key, zoom);
-    let tb = TileCoord::new(x, y, zoom).bounds();
+    let tb = tile_box(TileCoord::new(x, y, zoom));
     let staged = crate::diagnostics::Diagnostics::silent();
     // The raw cap is checked as the tile is built, so a tile far over it
     // costs only the members that fill the cap, and is never compressed.
@@ -1390,8 +1242,7 @@ mod tests {
 
     use super::super::super::config::ConfigError;
     use super::super::super::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
-    use super::super::super::level::{EntryZoomProvenance, Mode};
-    use super::super::super::reader::OverviewReader;
+    use super::super::super::level::EntryZoomProvenance;
     use super::super::super::testutil;
     use super::super::super::tiles::{TilesError, TilesOptions};
     use super::super::{export_pmtiles, ExportError, ExportOptions};
@@ -1400,6 +1251,7 @@ mod tests {
     /// `tile_keys` counts, world-edge copies and null rows included.
     #[test]
     fn member_runs_match_tile_keys() {
+        use super::super::plane::lonlat::boxed;
         use crate::tile::TileBounds;
         // Small boxes at every zoom, wide ones only where they span few tiles
         // (a 30° box spans ~10^6 tiles at z14).
@@ -1411,7 +1263,7 @@ mod tests {
                         let lng = -180.0 + (f * 0.3591) % 360.0;
                         let lat = -89.0 + (f * 0.1781) % 178.0;
                         let w = widths[i as usize % widths.len()];
-                        TileBounds::new(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
+                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
                     })
                 })
                 .collect();
@@ -1525,13 +1377,6 @@ mod tests {
         for (convert, needle) in [
             (
                 ConvertOptions {
-                    mode: Mode::Partitioning,
-                    ..ConvertOptions::default()
-                },
-                "partitioning",
-            ),
-            (
-                ConvertOptions {
                     zoom_ceiling: Some(3),
                     ..ConvertOptions::default()
                 },
@@ -1575,8 +1420,8 @@ mod tests {
     fn footer_thinning_and_unlisted_rungs_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let ov = overview(dir.path(), 64, ConvertOptions::default());
-        let meta = OverviewReader::open(&ov).unwrap().meta().clone();
-        super::check_file(&meta, Mode::Duplicating).expect("a default overview is accepted");
+        let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
+        super::check_file(&meta).expect("a default overview is accepted");
 
         // #964: 1 was the default, so files do not record it; any other
         // value is recorded, and only one that drops more lines is refused.
@@ -1589,20 +1434,17 @@ mod tests {
             convert.assign.line_thinning = factor;
             assert_eq!(super::check_convert(&convert, false).is_ok(), accepted);
             let ov = overview(dir.path(), 64, convert);
-            let meta = OverviewReader::open(&ov).unwrap().meta().clone();
+            let meta = super::OverviewFile::open(&ov).unwrap().meta().clone();
             assert_eq!(
                 meta.generalization.as_ref().unwrap().line_thinning,
                 recorded
             );
-            assert_eq!(
-                super::check_file(&meta, Mode::Duplicating).is_ok(),
-                accepted
-            );
+            assert_eq!(super::check_file(&meta).is_ok(), accepted);
         }
 
         let mut thinned = meta.clone();
         thinned.generalization.as_mut().unwrap().levels[0].thinning_factor = 1.0;
-        let err = super::check_file(&thinned, Mode::Duplicating).unwrap_err();
+        let err = super::check_file(&thinned).unwrap_err();
         assert!(err.to_string().contains("--polygon-thinning"), "{err}");
 
         let mut laddered = meta;
@@ -1615,7 +1457,7 @@ mod tests {
             rung_count: 65,
             rungs: None,
         });
-        let err = super::check_file(&laddered, Mode::Duplicating).unwrap_err();
+        let err = super::check_file(&laddered).unwrap_err();
         assert!(err.to_string().contains("65 rungs"), "{err}");
     }
 
@@ -1673,7 +1515,6 @@ mod tests {
     use super::super::super::cluster::{AccumulateOp, AccumulateSpec};
     use super::super::super::ladder::{EntryZoomKind, EntryZoomSpec};
     use super::super::tests::test_band;
-    use super::super::Crs;
     use super::super::{resolve_level_zooms, scan_all_levels, tile_key, ExportTimers};
     use super::{VdPlan, VdScan};
 
@@ -1706,14 +1547,15 @@ mod tests {
 
     /// Rule A′ for an overview, through the export's own scan.
     fn plan(ov: &Path) -> VdPlan {
-        let reader = OverviewReader::open(ov).unwrap();
+        let reader = super::OverviewFile::open(ov).unwrap();
         let meta = reader.meta().clone();
         let zooms = resolve_level_zooms(&meta, reader.num_levels()).unwrap();
-        let mut scan = VdScan::new(&meta, reader.geo_metadata_json(), zooms).unwrap();
+        let finest = *zooms.last().unwrap();
+        let mut scan = VdScan::new(&meta, zooms).unwrap();
         let scans = scan_all_levels(
             &reader,
-            test_band(reader.source()),
-            Crs::Epsg4326,
+            test_band(&reader),
+            reader.plane(finest, &vd()).unwrap(),
             &vd(),
             &ExportTimers::default(),
             Some(&mut scan),
@@ -1844,7 +1686,7 @@ mod tests {
         geoms.push(square(9.0, 44.0, 3.0));
         let v = vec![1.0; geoms.len()];
         let ov = overview_v(dir.path(), &geoms, &v, 8, ConvertOptions::default());
-        let reader = OverviewReader::open(&ov).unwrap();
+        let reader = super::OverviewFile::open(&ov).unwrap();
         let first = reader.meta().levels.len();
         assert!(first > 1);
         let plan = plan(&ov);
@@ -1951,7 +1793,7 @@ mod tests {
         // Past the gate, so simplification collapses the small square.
         convert.assign.polygon_visibility = 0.0;
         let ov = overview_v(dir.path(), &geoms, &v, 4, convert);
-        let reader = OverviewReader::open(&ov).unwrap();
+        let reader = super::OverviewFile::open(&ov).unwrap();
         assert!(reader.meta().levels.len() > 1);
         let plan = plan(&ov);
         for z in 0..4 {
@@ -2010,7 +1852,8 @@ mod tests {
     use prost::Message;
 
     use super::super::{
-        buffer_deg_at_zoom, export_pmtiles_with_partition_target, ExportReport, VariableDepthReport,
+        buffer_at_zoom, export_pmtiles_with_partition_target, plane::lonlat::place, tile_box,
+        ExportReport, VariableDepthReport,
     };
     use super::{candidate_extent, within_clamp};
     use crate::archive_index::ArchiveIndex;
@@ -2090,13 +1933,14 @@ mod tests {
 
     /// The input points, and their `v`, inside tile `t`'s buffered bounds.
     fn canonical_under(t: (u8, u32, u32), input: &[(f64, f64, f64)]) -> (usize, f64) {
-        let tb = TileCoord::new(t.1, t.2, t.0).bounds();
-        let buf = buffer_deg_at_zoom(t.0, &ExportOptions::default());
+        let tb = tile_box(TileCoord::new(t.1, t.2, t.0));
+        let buf = buffer_at_zoom(t.0, &ExportOptions::default());
         let inside: Vec<f64> = input
             .iter()
-            .filter(|(x, y, _)| {
-                (tb.lng_min - buf..=tb.lng_max + buf).contains(x)
-                    && (tb.lat_min - buf..=tb.lat_max + buf).contains(y)
+            .filter(|&&(x, y, _)| {
+                let p = place(geo::Coord { x, y });
+                (tb.lng_min - buf..=tb.lng_max + buf).contains(&p.x)
+                    && (tb.lat_min - buf..=tb.lat_max + buf).contains(&p.y)
             })
             .map(|&(.., v)| v)
             .collect();
@@ -2285,11 +2129,6 @@ mod tests {
             dir.path(),
             vec![line, square(-70.2, -30.2, 0.1), pt(-70.05, -30.05)],
             8,
-        );
-        let reader = OverviewReader::open(&ov).unwrap();
-        assert_eq!(
-            super::file_kinds(reader.geo_metadata_json()),
-            super::Kinds::Mixed
         );
         let stops = assert_stops_draw_the_finest(&ov, raw_cap(20_000), 8);
         assert_eq!(stops, vec![(1, 0, 1)]);
@@ -2530,10 +2369,8 @@ mod tests {
     }
 
     /// The export's diagnostics are the same with and without variable
-    /// depth, on a mixed file (so the scan decodes its geometry for rule
-    /// A′) with a non-finite row, a self-crossing polygon in a dense block
-    /// that never stops, and a sparse branch that does. Written directly:
-    /// convert would empty the non-finite row.
+    /// depth, on a mixed file with a self-crossing polygon in a dense block
+    /// that never stops, and a sparse branch that does.
     #[test]
     fn diagnostics_match_flag_off() {
         use std::sync::Arc;
@@ -2542,8 +2379,7 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
 
         use super::super::super::level::gsd;
-        use super::super::super::writer::{LevelSpec, OverviewWriter, OverviewWriterOptions};
-        use super::super::tests::{build_geometry_array, geometry_field};
+        use super::super::tests::{build_geometry_array, geometry_field, write_levels, Levels};
         use geoarrow_array::GeoArrowArray;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2551,7 +2387,6 @@ mod tests {
             .into_iter()
             .map(|(x, y, _)| pt(x, y))
             .collect();
-        geoms.push(pt(f64::NAN, 1.0));
         geoms.push(Geometry::Polygon(geo::Polygon::new(
             geo::LineString::from(vec![
                 (10.0, 45.0),
@@ -2567,28 +2402,22 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             geometry_field(),
         ]));
-        let specs = (0..=10).map(|z| LevelSpec::new(gsd(z), Some(z))).collect();
-        let mut writer = OverviewWriter::create(
-            &ov,
-            &schema,
-            OverviewWriterOptions::new(Mode::Duplicating, specs),
-        )
-        .unwrap();
-        for k in 0..=10 {
-            let n = geoms.len();
-            let batch = RecordBatch::try_new(
+        let n = geoms.len();
+        let batches = (0..=10).map(|_| {
+            RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     Arc::new(Int64Array::from((0..n as i64).collect::<Vec<_>>())),
                     Arc::new(build_geometry_array(&geoms).to_array_ref()),
                 ],
             )
-            .unwrap();
-            let _written = writer
-                .write_level(k, Some(n), std::iter::once(batch))
-                .unwrap();
-        }
-        writer.finish().unwrap();
+            .unwrap()
+        });
+        let file = Levels {
+            levels: (0..=10).map(|z| (gsd(z), Some(z))).collect(),
+            ..Levels::every_other(0)
+        };
+        write_levels(&ov, file, batches);
 
         let off = export_pmtiles(&ov, dir.path().join("off.pmtiles"), &raw_cap(20_000)).unwrap();
         let (on, tiles) = export_vd(&ov, raw_cap(20_000));
@@ -2601,14 +2430,12 @@ mod tests {
                 .collect()
         };
         let off_events = events(&off);
-        for kind in ["NonFiniteGeometry", "PolygonRepaired"] {
-            assert!(
-                off_events
-                    .iter()
-                    .any(|d| format!("{d:?}").starts_with(kind)),
-                "{kind} in {off_events:?}"
-            );
-        }
+        assert!(
+            off_events
+                .iter()
+                .any(|d| format!("{d:?}").starts_with("PolygonRepaired")),
+            "{off_events:?}"
+        );
         assert_eq!(events(&on), off_events);
     }
 

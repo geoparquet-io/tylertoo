@@ -269,7 +269,7 @@ fn parallel_pass1_output_is_byte_identical_across_thread_counts() {
 /// parquet checks its data-page limits per call, so the same rows arriving in
 /// different chunks can produce different pages — and therefore different
 /// bytes. This test is the end-to-end statement of the contract the unit tests
-/// in `overview::pipeline::read_tests` make structurally.
+/// in `overview::read::read_tests` make structurally.
 ///
 /// **The input has to be splittable.** Every real-data fixture is a single row
 /// group, which the reader cannot split at all — a comparison against one of

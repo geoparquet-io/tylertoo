@@ -1,5 +1,6 @@
 # Tolerances for compare_tippecanoe.py (#420): tylertoo vs pinned tippecanoe
-# 2.79.0 on the fixtures-v1 inputs, z0-z14, buffer 8, max tile 500000 B.
+# 2.82.0 on the fixtures-v1 inputs, z0-z14, buffer 8, max tile 500000 B.
+# Values dated before 2026-12-25 were measured against 2.79.0.
 #
 # Every band is [lo, hi] on the ratio tylertoo / tippecanoe. Per-zoom bands
 # apply only where tippecanoe's count at that zoom is >= gate.min_reference
@@ -72,8 +73,8 @@
 #       archive is smaller. At the canonical zoom tylertoo is verbatim while
 #       tippecanoe still simplifies at 1 tile unit, so vertices flip to
 #       > 1.0 there.
-#   (C) Tile buffer on the y axis (#341): tylertoo's buffer is wider than
-#       8 px at high latitude, so slightly more feature instances straddle
+#   (C) Closed by #870: the tile buffer on the y axis (#341) was wider than
+#       8 px at high latitude, so slightly more feature instances straddled
 #       seams (features ratio 1.00-1.03 at the canonical zoom).
 #   (D) tippecanoe writes a (nearly empty) tile at every zoom in range;
 #       tylertoo writes none where a level generalized to nothing (README.md
@@ -103,13 +104,14 @@ zoom_range = [0, 14]
 # coarse tiles that tippecanoe did not. Re-measured 2026-10-23 (CI, #770).
 # Since #749 placeholder squares thin toward z0 under the cascade (z0 4,219
 # instances -> 379), which takes features 1.009 -> 0.999 and distinct ids
-# 1.012 -> 0.982. Re-measured 2026-11-14 (local, aarch64).
+# 1.012 -> 0.982. Totals and z8-z14 re-measured 2026-12-25 (#870, against
+# 2.82.0, local, aarch64).
 [datasets."madagascar-adm4".totals]
-tiles = [0.99, 1.01]          # measured 1.000 (153,053 / 153,047): same pyramid
+tiles = [0.99, 1.01]          # measured 1.000 (153,048 / 153,047): same pyramid
 features = [0.97, 1.03]       # measured 0.999 (1.009 before #749; 0.922 with the raw cap)
-distinct_ids = [0.96, 1.01]   # measured 0.982 (1.012 before #749; 0.794 with the raw cap)
-vertices = [0.75, 0.82]       # measured 0.781: (B) at every zoom below z14
-bytes = [0.93, 1.02]          # measured 0.984 (archive size): (B) minus (C)
+distinct_ids = [0.96, 1.01]   # measured 0.986 (1.012 before #749; 0.794 with the raw cap)
+vertices = [0.75, 0.82]       # measured 0.782: (B) at every zoom below z14
+bytes = [0.93, 1.02]          # measured 0.970 (archive size): (B)
 
 # z1-z2: polygons collapse at a 10-20 km GSD (A). Since #745 a collapsed
 # polygon becomes a placeholder square by default, as in tippecanoe, so
@@ -170,25 +172,25 @@ vertices = [0.48, 0.62]       # measured 0.556 (B)
 bytes = [0.74, 0.87]          # measured 0.803
 
 # z8-z13: every polygon reaches every tile on both sides; the residual is
-# (B) on vertices/bytes and (C) on feature instances.
+# (B) on vertices/bytes.
 [[datasets."madagascar-adm4".zoom_bands]]
 zooms = [8, 13]
 tiles = [0.99, 1.01]          # measured 1.000-1.001 (at most 2 tiles apart)
-features = [0.98, 1.02]       # measured 1.001-1.004
-distinct_ids = [0.99, 1.005]  # measured 0.999 (z8: 17,454/17,465), then 1.000
-vertices = [0.50, 0.80]       # measured 0.554 (z8) rising to 0.760 (z13): (B)
-bytes = [0.74, 1.00]          # measured 0.784 (z8) rising to 0.980 (z13)
-tile_features_median = [0.98, 1.02]  # measured 1.003 (z8), 1.000 (z9-z13)
+features = [0.98, 1.02]       # measured 1.000-1.001 (1.001-1.004 before #870)
+distinct_ids = [0.99, 1.005]  # measured 1.000 (z8: 17,460/17,465, then all)
+vertices = [0.50, 0.80]       # measured 0.562 (z8) rising to 0.761 (z13): (B)
+bytes = [0.74, 1.00]          # measured 0.765 (z8) rising to 0.971 (z13)
+tile_features_median = [0.98, 1.02]  # measured 1.000
 
 # z14, the canonical zoom: tylertoo verbatim, tippecanoe still simplified at
-# 1 tile unit, so vertices > 1.0 (B); (C) on feature instances.
+# 1 tile unit, so vertices > 1.0 (B).
 [[datasets."madagascar-adm4".zoom_bands]]
 zooms = [14, 14]
-tiles = [0.99, 1.01]          # measured 1.000 (113,993 / 113,991)
-features = [0.99, 1.01]       # measured 1.001
+tiles = [0.99, 1.01]          # measured 1.000 (113,991 / 113,991)
+features = [0.99, 1.01]       # measured 1.000 (1.001 before #870)
 distinct_ids = [0.999, 1.001] # measured 1.000 (17,465 / 17,465): every feature
-vertices = [1.03, 1.13]       # measured 1.084
-bytes = [0.97, 1.05]          # measured 1.014
+vertices = [1.03, 1.13]       # measured 1.077
+bytes = [0.97, 1.05]          # measured 1.002
 tile_features_median = [0.99, 1.01]  # measured 1.000 over 113,991 shared tiles
 
 # ---------------------------------------------------------------------------
@@ -200,54 +202,63 @@ tile_features_median = [0.99, 1.01]  # measured 1.000 over 113,991 shared tiles
 # since #745 every building is a placeholder square wherever it collapses.
 # Until #749 those squares survived every coarse level under the cascade
 # (229-257 squares at z0-z8, totals lifted past 1.0: features 1.316,
-# vertices 1.157, bytes 1.231, tiles 1.078). Now they thin about 4x per
-# zoom (17 at z8, one from z7 up), so the totals sit below 1.0: tylertoo's
-# one-GSD squares are fewer and larger than tippecanoe's (A). Re-measured
-# 2026-11-14 (local).
+# vertices 1.157, bytes 1.231, tiles 1.078). Since then they thin about 4x
+# per zoom, so the totals sit below 1.0: tylertoo's one-GSD squares are fewer and larger than tippecanoe's (A).
+#
+# 2026-12-25 (#870, against 2.82.0, local, aarch64): the convert measures in
+# Web Mercator metres instead of degrees, which changes this dataset twice:
+# - At 42.6 N a building's area is 1.36x larger against the GSD, so more of
+#   them draw: z9-z12 moved toward tippecanoe.
+# - A building narrower than one GSD draws its square when a hash of its
+#   centre falls under area / GSD^2, and new centre coordinates re-rolled
+#   every draw. Squares expected / drawn: z4 0.1/0, z5 0.4/0, z6 1.5/0,
+#   z7 6.0/2, z8 22/17, z9 65/81, z10 142/150, z11 88/72, z12 32/27. In
+#   degrees one building drew at z4-z7; now z4-z6 are empty, which has a
+#   chance of about 1 in 5 and costs three tiles of the total.
 [datasets."open-buildings".totals]
-tiles = [1.00, 1.05]          # measured 1.022 (92 / 90): one tylertoo tile at z4
-features = [0.72, 0.83]       # measured 0.775 (1.316 before #749; 0.537 before #745)
-vertices = [0.66, 0.77]       # measured 0.714 (1.157 before #749; 0.519 before #745)
-bytes = [0.85, 0.94]          # measured 0.868 (archive size; 0.895 before libdeflate gzip, 1.231 before #749)
+tiles = [0.94, 0.99]          # measured 0.967 (87 / 90; 92 before #870)
+features = [0.74, 0.85]       # measured 0.796 (0.775 before #870, 1.316 before #749; 0.537 before #745)
+vertices = [0.68, 0.79]       # measured 0.738 (0.714 before #870, 1.157 before #749; 0.519 before #745)
+bytes = [0.85, 0.94]          # measured 0.880 (archive size; 0.868 before #870, 1.231 before #749)
 
 # z5-z8: tippecanoe emits one tile per zoom holding 1-97 placeholder squares;
-# tylertoo 1-17 (249-257 before #749). Below min_reference; not gated.
+# tylertoo 0-17 (249-257 before #749). Below min_reference; not gated.
 
 # z9-z10: buildings are far below a pixel; tippecanoe keeps 415 / 711
-# placeholder instances, tylertoo 114 / 310 squares (382 / 353 before #749,
-# 2 / 31 before #745).
+# placeholder instances, tylertoo 148 / 349 squares (114 / 310 before #870,
+# 382 / 353 before #749, 2 / 31 before #745).
 [[datasets."open-buildings".zoom_bands]]
 zooms = [9, 10]
-features = [0.24, 0.48]       # measured z9 0.275, z10 0.436 (0.920, 0.496 before #749)
-vertices = [0.23, 0.46]       # measured z9 0.270, z10 0.413
-bytes = [0.27, 0.49]          # measured z9 0.303, z10 0.431 (z9 0.311, z10 0.448 before libdeflate gzip)
+features = [0.31, 0.54]       # measured z9 0.357, z10 0.491 (0.275, 0.436 before #870)
+vertices = [0.31, 0.51]       # measured z9 0.352, z10 0.464 (0.270, 0.413 before #870)
+bytes = [0.32, 0.51]          # measured z9 0.365, z10 0.462 (0.303, 0.431 before #870)
 
 [[datasets."open-buildings".zoom_bands]]
 zooms = [11, 11]
-features = [0.58, 0.71]       # measured 0.644 (592 / 919; 0.189 before #745)
-vertices = [0.50, 0.62]       # measured 0.560
-bytes = [0.55, 0.68]          # measured 0.586 (0.627 before libdeflate gzip)
+features = [0.65, 0.78]       # measured 0.716 (658 / 919; 0.674 before #870, 0.189 before #745)
+vertices = [0.56, 0.68]       # measured 0.622 (0.586 before #870)
+bytes = [0.56, 0.69]          # measured 0.624 (0.586 before #870)
 
 [[datasets."open-buildings".zoom_bands]]
 zooms = [12, 12]
-features = [0.79, 0.91]       # measured 0.852 (903 / 1,060; 0.576 before #745)
-vertices = [0.62, 0.75]       # measured 0.684
-bytes = [0.76, 0.89]          # measured 0.776 (0.816 before libdeflate gzip)
+features = [0.85, 0.97]       # measured 0.911 (966 / 1,060; 0.870 before #870, 0.576 before #745)
+vertices = [0.68, 0.81]       # measured 0.745 (0.698 before #870)
+bytes = [0.76, 0.89]          # measured 0.816 (0.776 before #870)
 
 [[datasets."open-buildings".zoom_bands]]
 zooms = [13, 13]
 tiles = [0.95, 1.05]          # measured 1.000 (20 / 20)
-features = [0.97, 1.04]       # measured 1.003 (1,061 / 1,058; 0.897 before #745)
-vertices = [0.77, 0.87]       # measured 0.823
-bytes = [0.91, 1.01]          # measured 0.926 (0.958 before libdeflate gzip, 1.022 before #443)
+features = [0.97, 1.04]       # measured 0.996 (1,054 / 1,058; 1.003 before #870, 0.897 before #745)
+vertices = [0.77, 0.87]       # measured 0.841 (0.823 before #870)
+bytes = [0.91, 1.01]          # measured 0.931 (0.926 before #870, 0.958 before libdeflate gzip, 1.022 before #443)
 tile_features_median = [0.95, 1.05]  # measured 1.000 over 20 shared tiles
 
 [[datasets."open-buildings".zoom_bands]]
 zooms = [14, 14]
 tiles = [0.99, 1.01]          # measured 1.000 (52 / 52)
-features = [1.00, 1.05]       # measured 1.026 (1,128 / 1,099): (C)
-vertices = [1.00, 1.06]       # measured 1.031: (B) at the canonical zoom
-bytes = [1.02, 1.14]          # measured 1.029 (1.048 before libdeflate gzip)
+features = [0.98, 1.03]       # measured 1.000 (1,099 / 1,099; 1.026 before #870): (C) is gone
+vertices = [0.98, 1.04]       # measured 1.008 (1.031 before #870): (B) at the canonical zoom
+bytes = [0.96, 1.07]          # measured 1.010 (1.029 before #870)
 tile_features_median = [0.99, 1.01]  # measured 1.000 over 52 shared tiles
 
 # ---------------------------------------------------------------------------
@@ -306,7 +317,7 @@ bytes = [0.81, 0.99]          # measured 0.845, 0.876, 0.943 (0.991, 1.004, 1.04
 
 [[datasets."road-detections".zoom_bands]]
 zooms = [14, 14]
-tiles = [0.97, 1.06]          # measured 1.025 (41 / 40): one extra seam tile (C)
+tiles = [0.97, 1.06]          # measured 1.025 (41 / 40): one extra seam tile
 features = [0.99, 1.02]       # measured 1.005
 vertices = [0.98, 1.06]       # measured 1.020
 bytes = [0.97, 1.07]          # measured 1.020 (1.095 before #443)

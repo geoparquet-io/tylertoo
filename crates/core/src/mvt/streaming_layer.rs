@@ -2,11 +2,13 @@
 //! their protobuf object graph. The shared tag index owns interning.
 use std::borrow::Cow;
 
-use prost::encoding::{encode_key, encode_varint, encoded_len_varint, message, uint32, WireType};
+use prost::encoding::{
+    encode_key, encode_varint, encoded_len_varint, int32, message, uint32, WireType,
+};
 
 #[cfg(test)]
 use super::PropertyValue;
-use super::{tag_index::TagIndex, EncodedFeatureGeometry, Feature, PropertyRef};
+use super::{tag_index::TagIndex, EncodedFeatureGeometry, PropertyRef};
 
 pub(crate) struct StreamingLayerBuilder<'a> {
     name: &'a str,
@@ -18,12 +20,42 @@ pub(crate) struct StreamingLayerBuilder<'a> {
     count: usize,
     unencodable: usize,
     quantized: usize,
+    /// One feature's fields, and one field's values: kept to be reused.
+    feature: Vec<u8>,
+    varints: Vec<u8>,
 }
 
 fn bytes_field(tag: u32, bytes: &[u8], out: &mut Vec<u8>) {
     encode_key(tag, WireType::LengthDelimited, out);
     encode_varint(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
+}
+
+/// A `Value` of a layer's table, as prost writes it. PERF (#870): most values
+/// are strings, which prost takes owned.
+fn value_field(value: PropertyRef<'_>, out: &mut Vec<u8>) {
+    let PropertyRef::String(s) = value else {
+        return message::encode(4, &value.to_mvt_value(), out);
+    };
+    encode_key(4, WireType::LengthDelimited, out);
+    let len = s.len() as u64;
+    encode_varint(1 + encoded_len_varint(len) as u64 + len, out);
+    bytes_field(1, s.as_bytes(), out);
+}
+
+/// A packed `repeated uint32` as prost writes it, by way of `varints`; no
+/// values are no field. PERF (#870): prost walks the values twice, first to
+/// know their length.
+fn packed_field(tag: u32, values: &[u32], varints: &mut Vec<u8>, out: &mut Vec<u8>) {
+    if values.is_empty() {
+        return;
+    }
+    varints.clear();
+    varints.reserve(2 * values.len());
+    for &v in values {
+        crate::pmtiles_writer::encode_varint(u64::from(v), varints);
+    }
+    bytes_field(tag, varints, out);
 }
 
 impl<'a> StreamingLayerBuilder<'a> {
@@ -38,6 +70,8 @@ impl<'a> StreamingLayerBuilder<'a> {
             count: 0,
             unencodable: 0,
             quantized: 0,
+            feature: Vec::new(),
+            varints: Vec::new(),
         }
     }
 
@@ -67,16 +101,18 @@ impl<'a> StreamingLayerBuilder<'a> {
                     properties,
                     Cow::Borrowed,
                     |key| bytes_field(3, key.as_bytes(), &mut self.keys),
-                    |value| message::encode(4, &value.to_mvt_value(), &mut self.values),
+                    |value| value_field(value, &mut self.values),
                 );
                 for (commands, kind) in parts {
-                    let feature = Feature {
-                        id,
-                        tags: tags.clone(),
-                        r#type: Some(kind as i32),
-                        geometry: commands,
-                    };
-                    message::encode(2, &feature, &mut self.features);
+                    self.feature.clear();
+                    if let Some(id) = id {
+                        encode_key(1, WireType::Varint, &mut self.feature);
+                        encode_varint(id, &mut self.feature);
+                    }
+                    packed_field(2, &tags, &mut self.varints, &mut self.feature);
+                    int32::encode(3, &(kind as i32), &mut self.feature);
+                    packed_field(4, &commands, &mut self.varints, &mut self.feature);
+                    bytes_field(2, &self.feature, &mut self.features);
                     self.count += 1;
                 }
             }
@@ -150,6 +186,8 @@ mod tests {
     fn serialized_layer_is_byte_identical_to_materialized_layer() {
         let props: Vec<_> = vec![
             PropertyValue::String("same".into()),
+            PropertyValue::String(String::new()),
+            PropertyValue::String("é".repeat(100)),
             PropertyValue::UInt(u64::MAX),
             PropertyValue::Int(-1),
             PropertyValue::Double(-0.0),
@@ -175,7 +213,8 @@ mod tests {
                 for (i, p) in props.iter().enumerate() {
                     let parts = vec![
                         (vec![9, 2, 2], GeomType::Point),
-                        (vec![9, 4, 4], GeomType::Point),
+                        (vec![9, 127, 128, 1 << 14, u32::MAX], GeomType::Polygon),
+                        (vec![], GeomType::Unknown),
                     ];
                     let id = (i % 2 == 0).then_some(i as u64);
                     materialized.add_encoded_feature(

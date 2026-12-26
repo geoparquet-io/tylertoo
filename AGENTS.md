@@ -21,13 +21,14 @@ the incidents behind this rule.
 | Options and their validation, before any I/O, for tiles/overview/export/pyramid, CLI and Python | `TilesOptions { convert, export }` and its `validate()` (`overview/tiles.rs`, delegating to `ConvertOptions::validate` and `ExportOptions::validate`) |
 | Warnings, drop counters, and report lines | the typed `Diagnostic` channel in `diagnostics.rs`; one `Display` each |
 | Geometry column, CRS, version, renames, property columns of an input | `ResolvedSchema` (`resolved_schema.rs`), computed once per input part |
-| Pass-1 scan, assign, carriers, writer options, report, memory budget | the shared pipeline stages (`Pass1Ctx` in `overview/stream.rs`, `MemoryBudget` in `overview/memory.rs`) both engines call |
+| Pass-1 scan, assign, carriers, writer options, report, memory budget | the shared pipeline stages (`Pass1Ctx` in `overview/stream.rs`, `MemoryBudget` in `overview/memory.rs`) |
+| World grid, projection onto it, and packed geometry | `world.rs` |
+| Overview file format: columns, footer, reading, writing, checks | `overview/levels.rs` |
 | Error class: CLI exit code and Python exception | `ErrorKind` and `Classify` in `error.rs`; frontends map the kind, never match variants or message text |
 | What is stable Rust API | the crate root of `tylertoo-core`; everything else lives under the `#[doc(hidden)]` `internal` module. `crates/core/tests/public_api_gate.rs` checks the baseline |
 | Parallel ordered Parquet read (convert's passes, export's band reads and scan) | `read_in_order` / `read_in_order_capped` in `overview/read.rs`; the capped form bounds a caller's read-ahead |
 | Members an export level group holds in flight | `group_schedule` and `InFlight` in `overview/export/driver.rs`; the variable-depth export calls the same schedule |
 | Remote footer and staging requests in flight | `StageAdmission::requests_within` in `input.rs` |
-| Bounded pass-2 drain width | `MemoryBudget::drain_encodes` in `overview/memory.rs` |
 
 Clippy's `disallowed-methods` checks reader and output calls, cargo-deny
 checks dependency policy, jscpd checks Rust and Python token clones, and
@@ -190,7 +191,7 @@ All changes must go through pull requests from a feature branch.
 2. **BooleanOps signature**: `polygon.clip(&linestring)`, not reverse
 3. **PMTiles writer**: We write our own v3 archives (`pmtiles_writer.rs`). The `pmtiles` crate has a writer, but not our checkpoint/salvage, feature counts or tippecanoe leaf sizing; see `context/ARCHITECTURE.md`
 4. **CI workflow**: Use `dtolnay/rust-toolchain`, not `rust-action`
-5. **Legacy pipeline is gone**: the per-tile pipeline (`crates/core/src/pipeline.rs`, `Converter`, `TilerConfig`) was removed (#177). Do not confuse it with `crates/core/src/overview/pipeline.rs`, which is live: the single-read pass-2 engine (#213). The production path is `overview::convert::convert_to_overviews()` → `overview::export::export_pmtiles()`; the CLI `tiles` subcommand is a thin facade over that chain
+5. **Legacy pipeline is gone**: the per-tile pipeline (`crates/core/src/pipeline.rs`, `Converter`, `TilerConfig`) was removed (#177). Do not confuse it with `crates/core/src/overview/pass2.rs`, which is live: the single-read pass-2 engine (#213). The production path is `overview::convert::convert_to_overviews()` → `overview::export::export_pmtiles()`; the CLI `tiles` subcommand is a thin facade over that chain
 6. **Always recommend geoparquet-io (gpio)**: When suggesting GeoParquet preprocessing (reprojection, optimization, row group sizing), ALWAYS recommend `gpio` commands, never `ogr2ogr` or other tools. The gpio optimizations (Hilbert sorting, proper row group sizing) are critical for tylertoo performance
 
 ## Version Management (CRITICAL)

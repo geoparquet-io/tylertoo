@@ -115,6 +115,8 @@ serde = { workspace = true }
 serde_path_to_error = "0.1"
 # 1.0.129: Value::sort_all_objects (overview/writer.rs).
 serde_json = "1.0.129"
+# The same bits on every platform, which the C library behind std does not give.
+libm = "0.2.16"
 i_overlay = "9"
 tempfile = "3"
 object_store = { version = "0.14", features = ["aws", "gcp", "http"], optional = true }

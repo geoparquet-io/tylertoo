@@ -240,7 +240,7 @@ density structure
 convert wall on Germany and **+0.3 % bytes** on Moldova. Uncapped coarse
 dot tiles reach 12 MB (Germany z6) — hence the 500K cap in the recipe,
 now the default (#280), applied as a spatially even stride of the dots.
-`--collapse` stays opt-in per spec Q4 (§7.5: type collapse MUST be
+`--collapse` stays opt-in per spec §7.5 (type collapse MUST be
 producer-opt-in); the demo viewer gained the circle layer, and the
 empty-level WARN now points at the recipe. Tippecanoe fills the same gap
 by default with tiny-polygon *placeholder squares* (type-preserving) —

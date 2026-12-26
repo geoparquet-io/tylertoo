@@ -21,8 +21,8 @@ use std::sync::Arc;
 use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use geo::Geometry;
-use geoarrow::array::GeometryBuilder;
-use geoarrow::datatypes::GeometryType;
+use geoarrow::array::{GeometryBuilder, WkbBuilder};
+use geoarrow::datatypes::{GeometryType, WkbType};
 use geoarrow_array::GeoArrowArray;
 use geoparquet::writer::{
     GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptionsBuilder,
@@ -55,13 +55,25 @@ pub(crate) fn write_input_columns(
     covering: bool,
     extra: Vec<(Field, Arc<dyn Array>)>,
 ) {
+    write_input_as(path, geoms, covering, extra, None);
+}
+
+/// [`write_input_columns`] with the writer's properties.
+pub(crate) fn write_input_as(
+    path: &Path,
+    geoms: &[Option<Geometry<f64>>],
+    covering: bool,
+    extra: Vec<(Field, Arc<dyn Array>)>,
+    props: Option<tylertoo_io::test_support::WriterProperties>,
+) {
     let n = geoms.len();
     let id = Int64Array::from((0..n as i64).collect::<Vec<_>>());
     let name = StringArray::from((0..n).map(|i| format!("f{i}")).collect::<Vec<_>>());
 
-    let typ = GeometryType::new(Default::default());
-    let mut b = GeometryBuilder::new(typ).with_prefer_multi(false);
-    b.extend_from_iter(geoms.iter().map(|g| g.as_ref()));
+    // As WKB: a native column takes no nested collections.
+    let mut b = WkbBuilder::<i32>::new(WkbType::new(Default::default()));
+    b.extend_from_iter(geoms.iter().map(|g| g.as_ref()))
+        .unwrap();
     let geom_arr = b.finish();
     let geom_field = geom_arr.data_type().to_field("geometry", true);
 
@@ -88,7 +100,7 @@ pub(crate) fn write_input_columns(
     let target_schema = encoder.target_schema();
 
     let file = std::fs::File::create(path).unwrap();
-    let mut writer = ArrowWriter::try_new(file, target_schema, None).unwrap();
+    let mut writer = ArrowWriter::try_new(file, target_schema, props).unwrap();
     let encoded = encoder.encode_record_batch(&batch).unwrap();
     writer.write(&encoded).unwrap();
     writer.append_key_value_metadata(encoder.into_keyvalue().unwrap());

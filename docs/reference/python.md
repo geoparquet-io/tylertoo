@@ -23,7 +23,6 @@ overview(
     input: str | Sequence[str],
     output: str,
     *,
-    mode: Literal['duplicating', 'partitioning'] = "duplicating",
     min_zoom: int = 0,
     max_zoom: int | str = 6,
     gsds: Sequence[float] | None = None,
@@ -67,7 +66,6 @@ overview(
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
-    cogp_compat: bool = False,
     row_group_size: int = 10_000,
     row_group_size_policy: Literal['constant', 'zoom-scaled'] = "constant",
     full_column_stats: bool = False,
@@ -87,7 +85,9 @@ overview(
 ) -> OverviewReport
 ```
 
-Build a GeoParquet overview file: one generalized level per zoom.
+Build a GeoParquet overview file: each feature once, with its geometry at every zoom.
+
+The file keeps the values of the source columns. A source column named `level`, `input_row`, `extent`, or `levels`, or like a count that the run adds (`point_count`, `coalesced_count`), gets underscores appended to its name. The finest zoom draws the source geometry, moved by at most half a grid cell on each axis (less than 5 mm).
 
 ### Parameters
 
@@ -95,9 +95,8 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 * `input`: GeoParquet: `EPSG:4326` and all-`EPSG:3857` inputs are read directly; `EPSG:3857` parts mixed with other CRSs are reprojected to `EPSG:4326`; other CRSs with an EPSG code and usable proj4 definition are reprojected to `EPSG:4326` as they are read, otherwise refused (use `gpio convert reproject` first). Reprojection uses no grid shifts: datum changes can differ from PROJ/pyproj by metres (around 100 m for EPSG:27700), while same-datum projections match to under a centimetre. Pass a file, directory, glob, `s3://`, `gs://`, or `https://` URL or prefix, or a list of files. First write in-memory data (DuckDB, Polars, PyArrow, or GeoPandas) to a GeoParquet file using `gpio` or DuckDB `COPY (... ORDER BY ST_Hilbert(...)) TO 'x.parquet'`.
 * `output`: Overview file to write.
-* `mode`: `"duplicating"` makes each level a complete map; `"partitioning"` stores each feature once.
 * `min_zoom`: Coarsest zoom.
-* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14. With `mode="partitioning"`, `"auto"` stops at the zoom that separates features, which can be coarser than z10.
+* `max_zoom`: Finest zoom, or `"auto"` to choose it from a sample of the input. `"auto"` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `"auto:14"` caps the choice at z14.
 * `gsds`: Per-level GSDs in meters, coarse to fine, instead of zooms.
 * `gsd_base`: Pixels per tile edge when mapping zooms to GSDs. A larger base keeps more detail.
 
@@ -121,7 +120,7 @@ Build a GeoParquet overview file: one generalized level per zoom.
 * `collapse`: Represent small polygons as points instead of the default placeholder squares.
 * `collapse_square`: Represent small polygons as placeholder squares. Squares are the default except with an entry-zoom ladder, which uses points unless you set this option.
 * `no_collapse`: Drop small polygons instead of using placeholders. This was the default before #745. Output is smaller, but polygon coverages have holes at coarse zooms.
-* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically in duplicating mode with `simplify_factor` above 0. Defaults to `False`.
+* `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically with `simplify_factor` above 0. Defaults to `False`.
 * `representation`: Geometry kind per zoom band, such as `"0-7:point,8-14:geom"`.
 * `cascade`: Speed up simplification by deriving each level from the next finer one.
 * `point_thinning`: Point grid cell size in GSDs, or `None` for 2.0 (16 with `cluster`, zero with `verbatim`).
@@ -138,13 +137,13 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Clustering
 
-* `cluster`: Merge each cell's points and add `point_count`.
+* `cluster`: Merge each cell's points and add a `point_count` for each zoom.
 * `accumulate_attributes`: Aggregation method for each column in a cluster.
 * `cluster_categories`: String column to count per cluster in `COL:value` columns, or `None` for off. Requires `cluster`. Keep up to 100 values by frequency, breaking ties by ascending value; count the rest, nulls, and literal `other` in `COL:other` when needed. Null count cells mean zero. A point outside any cluster counts 1 for its own value; each row's counts sum to `point_count`.
 
 #### Line coalescing
 
-* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`). `True` is refused in partitioning mode.
+* `coalesce_lines`: Join touching same-class lines at coarse levels, or `None` for `True` (off with `verbatim`).
 * `coalesce_snap`: Largest gap between joined line ends, in GSDs.
 * `coalesce_junction_angle`: Largest turn through a junction, in degrees. Set `0` to stop at every junction.
 * `coalesce_max_level_rows`: Skip joining above this line count per level, or the corresponding geometry limit at 512 bytes per line. `None` allows up to 10,000,000 lines or 5.12 GB of modelled geometry. Above 2,000,000 lines or 1.024 GB, joining must fit 60% of detected memory or `memory_limit`; otherwise it is skipped with a warning. `profile="bounded"` stops at 2,000,000; `profile="speed"` skips the memory check. A value sets the only limits, regardless of memory. With `None`, free memory can affect results. Pass 1 decides once; a saved plan carries the decision for shards and replays.
@@ -157,13 +156,12 @@ Build a GeoParquet overview file: one generalized level per zoom.
 
 #### Output, filtering, and memory
 
-* `cogp_compat`: Write the third-party `cogp` footer key for readers of that overview format.
-* `row_group_size`: Maximum rows per output row group.
+* `row_group_size`: Maximum rows per output row group. Each row group holds features that first appear at one level.
 * `row_group_size_policy`: `"constant"`, or `"zoom-scaled"` to double the row-group cap per zoom coarser than the finest.
 * `full_column_stats`: Keep Parquet statistics for every column.
 * `read_batch_size`: Rows per [read batch](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory).
 * `bbox`: Keep features that intersect this lon/lat box, also one ±360° wrap away, as for 0..360 data.
-* `mask`: Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or GeoParquet file, or a shapely geometry (any object with `.wkb`). Touching counts. A feature also matches when its copy one world width away (±360°) intersects the mask, as with `bbox`. The mask's bbox skips row groups like `bbox`. Combines with `bbox` and `filter` by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. EPSG:4326 masks are converted to EPSG:3857 for 3857 input and vice versa, vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.
+* `mask`: Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or GeoParquet file, or a shapely geometry (any object with `.wkb`). Touching counts. A feature also matches when its copy one world width away (±360°) intersects the mask, as with `bbox`. The mask's bbox skips row groups like `bbox`. Combines with `bbox` and `filter` by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.
 * `filter`: SQL-style predicate, such as `"confidence > 0.8"`.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc).
 * `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
@@ -703,7 +701,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`.
 * `string_properties`: See `export_pmtiles()`.
-* `keep_overview`: Keep the intermediate overview file at this path instead of removing it. Its directory must exist.
+* `keep_overview`: Keep the overview file at this path instead of removing it: each feature once, with its source geometry and its geometry at every zoom. Its directory must exist.
 * `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.
 * `gsd_base`: See `overview()`.
@@ -791,11 +789,10 @@ class OverviewReport(TypedDict):
     source_losses: list[SourceLoss] | SpilledSourceLosses
     input_rows: int
     source_row_ranges: list[tuple[int, int]]
-    mode: Literal['duplicating', 'partitioning']
     levels: list[LevelReport]
     skipped_empty_levels: list[SkippedLevel]
     input_features: int
-    total_rows: int
+    drawn_features: int
     total_vertices: int
     total_compressed_bytes: int
     row_groups_total: int
@@ -812,10 +809,12 @@ class OverviewReport(TypedDict):
     effective_max_row_group_size: int | None
 ```
 
+* `drawn_features`: Features that draw at each level, summed over the levels. The file holds each feature once.
+* `total_compressed_bytes`: Compressed size of all the output's columns.
 * `skipped_empty_levels`: Planned levels with nothing visible.
 * `row_groups_read`: Row groups selected by `bbox` and `filter`.
 * `antimeridian_suspect_features`: Features wider than 180° of longitude, usually a broken antimeridian crossing.
-* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted.
+* `out_of_range_features`: Features dropped or clipped because their coordinates are outside the valid range. Longitude past ±180° but within ±540° wraps and is not counted. For EPSG:3857, y is valid up to 89.9° latitude.
 * `unprojectable_features`: Features beyond ±85.05° latitude, which Web Mercator cannot tile.
 * `wrapped_features`: Features past ±180° longitude but within ±540°, drawn wrapped across the antimeridian. Expected for 0..360 data; otherwise the declared CRS may be wrong. Not a loss.
 * `crs_assumed_wgs84`: True when the input declared no CRS and lon/lat WGS84 was assumed. If the coordinates are not lon/lat degrees, the output is misplaced.
@@ -892,6 +891,12 @@ class LevelReport(TypedDict):
     compressed_bytes: int
 ```
 
+* `level`: Position among the levels that draw something, from 0, the coarsest.
+* `feature_count`: Features that draw at this level.
+* `vertex_count`: Vertices of their geometries at this level.
+* `uncompressed_bytes`: Size of the level's own columns: its geometry and per-level values.
+* `compressed_bytes`: Compressed size of the same columns.
+
 ### `SkippedLevel`
 
 A planned level omitted because no features are visible.
@@ -937,7 +942,6 @@ Exported tile counts and encoding diagnostics.
 class ExportReport(TypedDict):
     diagnostics: list[Diagnostic]
     source_losses: list[SourceLoss] | SpilledSourceLosses
-    mode: str
     min_zoom: int
     max_zoom: int
     zooms: list[ZoomReport]

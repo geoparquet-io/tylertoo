@@ -6,6 +6,8 @@
 //
 // Run with: cargo bench --package tylertoo-core -- bbox_containment
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::hint::black_box;
 use std::time::Duration;
 

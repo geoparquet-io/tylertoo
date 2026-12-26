@@ -624,8 +624,8 @@ impl fmt::Display for Diagnostic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SourceLoss {
-    /// Row index: selected input stream before assignment, or original overview file at export.
-    /// Convert reports restore this to the original input row index.
+    /// Row index in the convert's input. At export, the row in the overview
+    /// file when the file does not record its input rows.
     pub id: u64,
     /// Caller-provided MVT ID at export. It may repeat; `id` remains unique.
     #[serde(default)]
@@ -988,7 +988,7 @@ fn unprojectable_message(count: usize, total: usize) -> Option<String> {
     }
     let pct = count as f64 / total as f64 * 100.0;
     Some(format!(
-        "{count} of {total} feature(s) ({pct:.1}%) have valid lon/lat but lie outside the \
+        "{count} of {total} feature(s) ({pct:.1}%) have valid coordinates but lie outside the \
          Web Mercator tiling domain (|lat| > 85.05°); these features cannot be tiled. \
          Web Mercator does not reach the poles — clip the input to |lat| ≤ 85.05° or use \
          a polar tiling scheme instead."
@@ -1015,7 +1015,7 @@ impl ExemplarEdge {
             "lon" => wrap * 180.0,
             "lat" => 90.0,
             "x" => wrap * WEBMERC_HALF_M,
-            _ => WEBMERC_HALF_M,
+            _ => crate::overview::convert::MERCATOR_MAX_Y_M,
         }
     }
 }

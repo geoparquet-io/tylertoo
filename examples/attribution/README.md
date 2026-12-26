@@ -21,20 +21,19 @@ tylertoo merge andorra.pmtiles low.pmtiles high.pmtiles
 ```text
 ...
 ✓ Converted open-buildings.parquet → low.pmtiles
-  8 tiles across z0..z10 in 0.04s
+  7 tiles across z0..z10 in 0.19s
 ...
 ✓ Converted open-buildings.parquet → high.pmtiles
-  79 tiles across z11..z14 in 0.05s
+  80 tiles across z11..z14 in 0.19s
 ...
 Merging 2 archive(s) → andorra.pmtiles
 ...
-  z6           1 tiles
   z7           1 tiles
   z8           1 tiles
   z9           2 tiles
   z10          3 tiles
   z11          2 tiles
-  z12          6 tiles
+  z12          7 tiles
   z13         20 tiles
   z14         51 tiles
   name: "Andorra buildings"

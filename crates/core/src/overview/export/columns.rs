@@ -17,6 +17,13 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
+/// Test-support: a member as the stores hold it.
+#[cfg(test)]
+pub(super) fn packed(m: Member) -> PackedMember {
+    let geom = MemberGeom::pack(plane::lonlat::plane().grid, &m.geom);
+    m.with_geom(geom)
+}
+
 #[cfg(test)]
 pub(super) fn encode_level_tiles(
     features: &[Feature],
@@ -24,7 +31,6 @@ pub(super) fn encode_level_tiles(
     opts: &ExportOptions,
 ) -> Result<Vec<EncodedTile>, ExportError> {
     let mut members = Vec::new();
-    let mut gaps = RowGapCursor::new(vec![(0, features.len() as u64)]);
     for (fi, f) in features.iter().enumerate() {
         let seq = fi as u64;
         let id = match &opts.feature_id {
@@ -43,10 +49,9 @@ pub(super) fn encode_level_tiles(
                 .map(|(n, v)| (Arc::from(n.as_str()), v.clone()))
                 .collect(),
         );
-        // #745: the slice stands in for one row group of one band.
-        let (gap, band) = gaps.next_row(f.geom.bounding_rect());
+        let placed = plane::lonlat::placed(&f.geom);
         for (key, geom) in feature_tile_members(
-            &f.geom,
+            &placed,
             zoom,
             opts,
             0,
@@ -57,11 +62,11 @@ pub(super) fn encode_level_tiles(
                 key,
                 seq,
                 rank: point_rank(seq),
-                geom: geom.into(),
+                geom,
                 props: props.clone(),
                 id,
-                gap,
-                band,
+                bbox: GapBox::of(&placed),
+                layer: 0,
             });
         }
     }
@@ -102,74 +107,42 @@ pub(super) fn find_property_value<'a>(
     props.iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
-/// Test-support: read every feature (geometry + carried properties) of a level
-/// band into memory.
+/// Test-support: read every feature of a level (geometry in lon/lat, and its
+/// properties) into memory.
 #[cfg(test)]
 pub(super) fn read_level_features(
-    reader: &OverviewReader,
+    reader: &OverviewFile,
     level_idx: usize,
-    crs: Crs,
 ) -> Result<Vec<Feature>, ExportError> {
-    let batch_reader = reader.read_level(level_idx, None)?;
+    let plane = FilePlane {
+        grid: reader.meta().grid(),
+    };
     let mut out = Vec::new();
-    for batch in batch_reader {
-        let batch = batch.map_err(|e| read_error(e.into()))?;
-        decode_batch(&batch, geometry_name(reader), crs, &mut out)?;
-    }
+    let groups = reader.rows_of_groups(level_idx);
+    reader.read_rows(level_idx, &groups, None, |batch, _| {
+        let schema = batch.schema();
+        let geom_idx = batch_geometry_index(batch, Some(reader.geometry_name()))?;
+        let geoms = file::unpack(batch.column(geom_idx).as_ref(), 0..batch.num_rows(), plane)?;
+        let columns: Vec<(String, Vec<Option<PropertyValue>>)> =
+            property_columns(&schema, geom_idx, &PublishedNames::identity())
+                .into_iter()
+                .map(|(idx, name)| (name, extract_property_column(batch.column(idx))))
+                .collect();
+        for (row, geom) in geoms.into_iter().enumerate() {
+            let geom = geom.map_coords(|c| crate::world::to_lnglat(c).into());
+            let props = columns
+                .iter()
+                .filter_map(|(name, col)| Some((name.clone(), col[row].clone()?)))
+                .collect();
+            out.push(Feature { geom, props });
+        }
+        Ok(ReadFlow::Continue)
+    })?;
     Ok(out)
 }
 
-/// Test-support: decode one record batch into [`Feature`]s, excluding the
-/// `level` column and any struct/list column (the bbox covering) from
-/// properties.
-#[cfg(test)]
-pub(super) fn decode_batch(
-    batch: &RecordBatch,
-    geometry: Option<&str>,
-    crs: Crs,
-    out: &mut Vec<Feature>,
-) -> Result<(), ExportError> {
-    let schema = batch.schema();
-    let geom_idx = batch_geometry_index(batch, geometry)?;
-    let geom_field = schema.field(geom_idx).clone();
-
-    // Decode geometries.
-    let garr: Arc<dyn GeoArrowArray> =
-        from_arrow_array(batch.column(geom_idx).as_ref(), &geom_field)
-            .map_err(|e| crate::GeoParquetReadError::decode("geometry decode", e))?;
-    let mut geoms: Vec<Geometry<f64>> = Vec::with_capacity(batch.num_rows());
-    crate::batch_processor::extract_geometries_from_array(
-        garr.as_ref(),
-        &mut geoms,
-        &crate::diagnostics::Diagnostics::default(),
-    )?;
-
-    // Pre-extract every exportable property column once.
-    let prop_cols = property_columns(&schema, geom_idx, &PublishedNames::identity());
-    let mut extracted: Vec<(String, Vec<Option<PropertyValue>>)> =
-        Vec::with_capacity(prop_cols.len());
-    for &(idx, ref name) in &prop_cols {
-        extracted.push((name.clone(), extract_property_column(batch.column(idx))));
-    }
-
-    for row in 0..batch.num_rows() {
-        let mut geom = geoms[row].clone();
-        if matches!(crs, Crs::Epsg3857) {
-            geom = reproject_3857_to_4326(&geom);
-        }
-        let mut props = Vec::with_capacity(extracted.len());
-        for (name, col) in &extracted {
-            if let Some(v) = &col[row] {
-                props.push((name.clone(), v.clone()));
-            }
-        }
-        out.push(Feature { geom, props });
-    }
-    Ok(())
-}
-
 /// The index of the overview file's geometry column in the file's schema
-/// ([`OverviewReader::schema`], which carries the footer's `geo` key).
+/// ([`LevelsReader::schema`], which carries the footer's `geo` key).
 ///
 /// Resolved exactly as convert resolves its input and as
 /// [`crate::resolved_schema::ResolvedSchema::geometry_name`] resolves the footer for
@@ -184,24 +157,6 @@ pub(super) fn geometry_index(schema: &Schema) -> Option<usize> {
     crate::resolved_schema::ResolvedSchema::resolve(schema)
         .ok()?
         .geometry_index()
-}
-
-/// The other geometry column the name heuristic alone would pick, when it
-/// differs from `geom_idx` ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-///
-/// Overview files converted before #675 left `primary_column` to the
-/// geoparquet crate, which names the alphabetically first geometry column,
-/// so an input with `geom` and a `centroid` beside it was written declaring
-/// `centroid`. Export used to take `geom` by name and now follows the footer;
-/// only a re-convert fixes such a file, so the export says so.
-#[cfg(test)]
-pub(super) fn geometry_name_disagreement(schema: &Schema, geom_idx: usize) -> Option<&str> {
-    crate::resolved_schema::geometry_name_disagreement(schema, geom_idx)
-}
-
-/// The name of the overview file's geometry column ([`crate::resolved_schema::ResolvedSchema::geometry_index`]).
-pub(super) fn geometry_name(reader: &OverviewReader) -> Option<&str> {
-    reader.resolved_schema().geometry_name()
 }
 
 /// The index of the geometry column `geometry` ([`geometry_name`]) in a batch
@@ -258,18 +213,16 @@ pub(super) fn batch_geometry_index(
 pub(super) struct PublishedNames {
     /// Schema field name → published key, for the columns that differ.
     /// Empty for the identity mapping, which is the overwhelmingly common
-    /// case (nothing collided, or the file predates the provenance).
+    /// case (nothing collided).
     pub(super) restored: HashMap<String, String>,
     /// Schema field names that are not exported at all (#379).
     pub(super) suppressed: HashSet<String>,
-    /// The bbox covering column the file's `geo` metadata declares for the
-    /// geometry column, when it declares one. A covering is never a
-    /// property (see [`super::super::writer::is_covering_column`]); this is the declared spelling,
-    /// alongside the default names and the shape rule.
-    pub(super) covering: Option<String>,
     /// The geometry column's name ([`geometry_name`]), resolved once from the
     /// file schema for the batches read from it ([`batch_geometry_index`]).
     pub(super) geometry: Option<String>,
+    /// The bbox covering column of the file's source geometry, which no read
+    /// gives (#401).
+    pub(super) covering: Option<String>,
     pub(super) properties: Option<HashSet<usize>>,
     /// The canonical level's index and its own view of the names, which also
     /// withholds the `coalesced_count` counter: that level never coalesces,
@@ -305,8 +258,8 @@ impl PublishedNames {
         Self {
             restored: crate::resolved_schema::publication_names(schema, renames, &suppressed),
             suppressed,
-            covering: None,
             geometry: None,
+            covering: None,
             properties: None,
             canonical: None,
             stringified: HashSet::new(),
@@ -318,7 +271,7 @@ impl PublishedNames {
     /// counter that never left 1 (#379), then the rename mapping from the
     /// footer — in that order, so a withheld counter's name counts as free.
     /// `point_count` is deliberately not considered (see the type doc).
-    pub(super) fn from_reader(reader: &OverviewReader) -> Self {
+    pub(super) fn from_reader(reader: &OverviewFile) -> Self {
         let meta = reader.meta();
         let mut suppressed = HashSet::new();
         let coalescing = meta
@@ -336,11 +289,11 @@ impl PublishedNames {
             // row-group statistic only sees the levels this file holds, so a
             // zoom-capped coarse job (whose merges all happen finer than the
             // ceiling) would withhold a column the monolithic build publishes,
-            // and the two builds' coarse tiles would differ. Files written
-            // before the flag existed fall back to the statistic.
+            // and the two builds' coarse tiles would differ. A footer
+            // without the flag falls back to the statistic.
             let never_merged = match c.merged {
                 Some(merged) => !merged,
-                None => reader.int_column_max(column) == Some(1),
+                None => reader.is_one_everywhere(column),
             };
             if never_merged {
                 log::info!(target: LOG_TARGET,
@@ -351,15 +304,34 @@ impl PublishedNames {
                 suppressed.insert(column.to_string());
             }
         }
-        let descriptor = reader.resolved_schema();
+        let mut restored = crate::resolved_schema::publication_names(
+            reader.schema(),
+            reader.resolved_schema().renames(),
+            &suppressed,
+        );
+        // `COL:value` counts follow their column's name.
+        let categories = (meta.generalization.as_ref())
+            .and_then(|g| g.clustering.as_ref())
+            .and_then(|c| c.categories.as_ref());
+        if let Some((c, source)) = categories.and_then(|c| Some((c, restored.get(&c.column)?))) {
+            let of_source = super::super::level::ClusterCategories {
+                column: source.clone(),
+                values: Vec::new(),
+            };
+            for value in &c.values {
+                let name = of_source.count_column(value);
+                if reader.schema().column_with_name(&name).is_none() {
+                    restored.insert(c.count_column(value), name);
+                }
+            }
+        }
         let names = Self {
-            restored: descriptor.publication_names(&suppressed),
+            restored,
             suppressed,
-            covering: descriptor
-                .covering()
+            geometry: Some(reader.geometry_name().to_owned()),
+            covering: (reader.resolved_schema().covering())
                 .and_then(|c| c.xmin_path.first().cloned()),
-            geometry: descriptor.geometry_name().map(str::to_owned),
-            properties: Some(descriptor.properties().iter().copied().collect()),
+            properties: Some(reader.properties().collect()),
             canonical: None,
             stringified: HashSet::new(),
             wide_columns: Arc::default(),
@@ -377,7 +349,7 @@ impl PublishedNames {
     /// withholds nothing here.
     pub(super) fn withhold_counter_at_canonical(
         &mut self,
-        meta: &OverviewsMeta,
+        meta: &LevelsMeta,
         selection: &PropertySelection,
     ) {
         let column = COALESCED_COUNT_COLUMN;
@@ -387,9 +359,7 @@ impl PublishedNames {
                     .as_ref()
                     .is_some_and(|c| c.coalesced_count_column == column)
         });
-        let Some(canonical) = meta.canonical_level.and_then(|c| usize::try_from(c).ok()) else {
-            return;
-        };
+        let canonical = meta.levels.len() - 1;
         let published = self.publish(column);
         let named = selection
             .include
@@ -480,14 +450,12 @@ impl PublishedNames {
                     // #401: the covering is in the file but is never a
                     // property; say so, as the convert side does.
                     let geom = schema.fields().get(geom_idx).map(|g| g.name().as_str());
-                    if schema.fields().iter().any(|f| {
-                        f.name() == name
-                            && super::super::writer::is_covering_column(
-                                f,
-                                geom,
-                                self.covering.as_deref(),
-                            )
-                    }) {
+                    if self.covering.as_ref() == Some(name)
+                        || schema.fields().iter().any(|f| {
+                            f.name() == name
+                                && super::super::writer::is_covering_column(f, geom, None)
+                        })
+                    {
                         return Err(ExportError::CoveringProperty { name: name.clone() });
                     }
                     return Err(ExportError::UnknownProperty {
@@ -690,10 +658,10 @@ pub(super) fn skipped_property_columns(
 
 /// The overview's `input_row` column (#768): the convert's own, by its
 /// marker and type. A user column of that name is a property.
-fn input_row_column(schema: &Schema) -> Option<usize> {
+pub(super) fn input_row_column(schema: &Schema) -> Option<usize> {
     let i = schema.index_of(INPUT_ROW_COLUMN).ok()?;
     let f = schema.field(i);
-    (super::super::writer::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
+    (super::super::levels::is_input_row_column(f) && f.data_type() == &DataType::UInt64)
         .then_some(i)
 }
 
@@ -714,12 +682,8 @@ pub(super) fn candidate_columns<'a>(
         .filter(move |&(i, f)| {
             published.properties.as_ref().map_or(
                 i != geom_idx
-                    && !super::super::writer::is_unpublished_column(f)
-                    && !super::super::writer::is_covering_column(
-                        f,
-                        geom,
-                        published.covering.as_deref(),
-                    ),
+                    && !super::super::levels::is_unpublished_column(f)
+                    && !super::super::writer::is_covering_column(f, geom, None),
                 |indices| indices.contains(&i),
             ) && !published.is_suppressed(f.name())
         })
@@ -733,8 +697,7 @@ pub(super) struct AttrColumns<'a> {
     /// `(column index, published name)` in schema order.
     pub(super) props: Vec<(usize, Arc<str>)>,
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
-    /// The overview's `input_row` column (#768), absent from overviews
-    /// written before it.
+    /// The overview's `input_row` column (#768).
     pub(super) input_row: Option<usize>,
     /// Per entry of `props`: how the column is written (#942).
     text: Vec<TextMode>,
@@ -851,9 +814,7 @@ impl<'a> AttrColumns<'a> {
                     .unwrap_or_default();
                 (fid, ids)
             }),
-            input_rows: self
-                .input_row
-                .and_then(|i| batch.column(i).as_primitive_opt::<UInt64Type>().cloned()),
+            input_rows: (self.input_row).map(|i| batch.column(i).as_primitive().clone()),
             #[cfg(debug_assertions)]
             read: vec![false; batch.num_rows()],
         })
@@ -903,7 +864,7 @@ pub(super) struct BatchAttributes<'a> {
     pub(super) rows: Vec<packed_props::arrow::Row>,
     /// The `--feature-id` column and its per-row ids (`None` = invalid).
     pub(super) ids: Option<(&'a ResolvedFeatureId, Vec<Option<u64>>)>,
-    /// The batch's `input_row` column, when the overview has one.
+    /// The batch's `input_row` column.
     input_rows: Option<arrow_array::UInt64Array>,
     /// Rows [`Self::row`] has already moved out (debug builds only).
     #[cfg(debug_assertions)]
@@ -911,11 +872,15 @@ pub(super) struct BatchAttributes<'a> {
 }
 
 impl BatchAttributes<'_> {
-    /// Row `row`'s [`point_rank`]: its input row's, or, in an overview
-    /// written before the `input_row` column, its overview row `seq`'s
-    /// (the same, unsharded, for points no convert thinned).
-    pub(super) fn rank(&self, row: usize, seq: u64) -> u64 {
-        point_rank(self.input_rows.as_ref().map_or(seq, |r| r.value(row)))
+    /// Row `row`'s [`point_rank`].
+    pub(super) fn rank(&self, row: usize) -> u64 {
+        point_rank(self.input_row(row))
+    }
+
+    /// Row `row`'s input row: the order of a tile's members, and the row its
+    /// losses are counted under.
+    pub(super) fn input_row(&self, row: usize) -> u64 {
+        self.input_rows.as_ref().expect("always read").value(row)
     }
 
     /// Row `row`'s `--feature-id`, if one is set.
@@ -1565,237 +1530,9 @@ pub(super) fn write_json_str(out: &mut Vec<u8>, s: &str) {
     let _ = serde_json::to_writer(&mut *out, s);
 }
 
-// ============================================================================
-// CRS
-// ============================================================================
-
-/// Detect the overview file's CRS. A null/absent CRS is GeoParquet's default
-/// EPSG:4326. EPSG:3857 is accepted (reprojected on read); anything else errors.
-///
-/// Classification is [`crate::quality::classify_crs_info`], the single shared
-/// classifier — NOT a local substring match (#519). The hand-rolled
-/// `identifier.contains("3857")` this replaces never saw a PROJJSON blob
-/// whose `id` is structured rather than spelled out in the string, which is
-/// exactly what an overview converted from a Web Mercator input now declares.
-#[cfg(test)]
-pub(super) fn detect_crs(
-    path: &Path,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Crs, ExportError> {
-    let file = File::open(path).map_err(crate::Error::Io)?;
-    let metadata = tylertoo_io::read_parquet_metadata(&file).map_err(|e| {
-        crate::Error::from(crate::GeoParquetReadError::Schema {
-            message: e.to_string(),
-        })
-    })?;
-    let descriptor = crate::resolved_schema::ResolvedSchema::from_metadata(&metadata)?;
-    crs_from_descriptor(&descriptor, path, diagnostics)
-}
-
-pub(super) fn crs_from_descriptor(
-    descriptor: &crate::resolved_schema::ResolvedSchema,
-    path: &Path,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Crs, ExportError> {
-    use crate::quality::CrsKind;
-    descriptor.record_diagnostics(diagnostics);
-    let info = descriptor.crs_info().clone();
-    match crate::quality::classify_crs_info(&info) {
-        CrsKind::Wgs84 => Ok(Crs::Epsg4326),
-        CrsKind::WebMercator => Ok(Crs::Epsg3857),
-        // A null CRS (identifier None, name None) is the GeoParquet default
-        // 4326 — the long-standing export default, kept deliberately.
-        CrsKind::Unknown if info.identifier.is_none() && info.name.is_none() => Ok(Crs::Epsg4326),
-        CrsKind::Unknown => Err(ExportError::UnsupportedCrs {
-            crs: info
-                .identifier
-                .or(info.name)
-                .unwrap_or_else(|| "unknown".to_string()),
-            path: path.display().to_string(),
-        }),
-    }
-}
-
 /// Reproject one EPSG:3857 point (meters) to EPSG:4326 (lon/lat degrees).
 #[inline]
 pub(crate) fn webmerc_to_lnglat(x: f64, y: f64) -> (f64, f64) {
     let lng = x / WEBMERC_HALF_M * 180.0;
-    let lat = (2.0 * (y / WEBMERC_HALF_M * std::f64::consts::PI).exp().atan()
-        - std::f64::consts::FRAC_PI_2)
-        .to_degrees();
-    (lng, lat)
-}
-
-/// Reproject a geometry from EPSG:3857 (meters) to EPSG:4326 (lon/lat degrees)
-/// so the geographic tile grid math applies.
-pub(super) fn reproject_3857_to_4326(g: &Geometry<f64>) -> Geometry<f64> {
-    g.map_coords(|c| {
-        let (lng, lat) = webmerc_to_lnglat(c.x, c.y);
-        geo::coord! { x: lng, y: lat }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_array::Int64Array;
-    use arrow_schema::Field;
-    use geo::Point;
-    use geoarrow::{array::GeometryBuilder, datatypes::GeometryType};
-
-    use super::super::tests::*;
-    use super::*;
-
-    // ------------------------------------------------------------------
-    // CRS detection (#519)
-    // ------------------------------------------------------------------
-
-    /// Write a minimal GeoParquet file whose geometry column declares
-    /// `crs_metadata`, so [`detect_crs`] has a real footer to read.
-    fn write_crs_fixture(path: &Path, md: Option<geoarrow::datatypes::Metadata>) {
-        use geoparquet::writer::{
-            GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptionsBuilder,
-        };
-        use tylertoo_io::test_support::ArrowWriter;
-
-        let geoms = [Geometry::Point(Point::new(0.0, 0.0))];
-        let arr = match md {
-            Some(md) => {
-                let mut b =
-                    GeometryBuilder::new(GeometryType::new(Arc::new(md))).with_prefer_multi(false);
-                b.extend_from_iter(geoms.iter().map(Some));
-                b.finish()
-            }
-            None => build_geometry_array(&geoms),
-        };
-        let schema = Arc::new(Schema::new(vec![
-            Arc::new(Field::new("id", DataType::Int64, false)),
-            Arc::new(arr.data_type().to_field("geometry", true)),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![0i64])), arr.to_array_ref()],
-        )
-        .unwrap();
-        let opts = GeoParquetWriterOptionsBuilder::default()
-            .set_encoding(GeoParquetWriterEncoding::WKB)
-            .build();
-        let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &opts).unwrap();
-        let target = encoder.target_schema();
-        let mut w =
-            ArrowWriter::try_new(std::fs::File::create(path).unwrap(), target, None).unwrap();
-        w.write(&encoder.encode_record_batch(&batch).unwrap())
-            .unwrap();
-        w.append_key_value_metadata(encoder.into_keyvalue().unwrap());
-        w.close().unwrap();
-    }
-
-    /// #519 S3-A: `detect_crs` used to run its own `identifier.contains("3857")`
-    /// substring match, which is blind to a PROJJSON `crs` whose EPSG code
-    /// lives in a structured `id` — precisely what an overview converted from
-    /// a Web Mercator input now declares. It must go through the shared
-    /// [`crate::quality::classify_crs_info`] classifier instead.
-    #[test]
-    fn detect_crs_classifies_pseudo_mercator_projjson() {
-        let projjson = serde_json::json!({
-            "type": "ProjectedCRS",
-            "name": "WGS 84 / Pseudo-Mercator",
-            "id": { "authority": "EPSG", "code": 3857 }
-        });
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            tmp.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(projjson),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(tmp.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857
-        );
-
-        // The case the substring matcher could not see at all: PROJJSON with
-        // NO structured id, so the identifier falls back to the *name* — no
-        // "3857" anywhere in the string.
-        let no_id = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            no_id.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS 84 / Pseudo-Mercator"
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(no_id.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857,
-            "a Pseudo-Mercator PROJJSON with no id is still Web Mercator"
-        );
-
-        // ESRI's own Web Mercator code (#519 S4), as PROJJSON — the only
-        // representation `geoparquet`'s default CRS transform writes.
-        let esri = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            esri.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS_1984_Web_Mercator_Auxiliary_Sphere",
-                    "id": { "authority": "ESRI", "code": 102100 }
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(esri.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg3857
-        );
-
-        // 4326 PROJJSON is still lon/lat...
-        let tmp4326 = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            tmp4326.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "GeographicCRS",
-                    "name": "WGS 84",
-                    "id": { "authority": "EPSG", "code": 4326 }
-                })),
-                None,
-            )),
-        );
-        assert_eq!(
-            detect_crs(tmp4326.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg4326
-        );
-
-        // ...a file declaring no CRS at all is the GeoParquet default 4326...
-        let bare = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(bare.path(), None);
-        assert_eq!(
-            detect_crs(bare.path(), &crate::diagnostics::Diagnostics::default()).unwrap(),
-            Crs::Epsg4326
-        );
-
-        // ...and a genuinely unsupported CRS is still a loud error.
-        let utm = tempfile::NamedTempFile::new().unwrap();
-        write_crs_fixture(
-            utm.path(),
-            Some(geoarrow::datatypes::Metadata::new(
-                geoarrow::datatypes::Crs::from_projjson(serde_json::json!({
-                    "type": "ProjectedCRS",
-                    "name": "WGS 84 / UTM zone 33N",
-                    "id": { "authority": "EPSG", "code": 32633 }
-                })),
-                None,
-            )),
-        );
-        let err = detect_crs(utm.path(), &crate::diagnostics::Diagnostics::default()).unwrap_err();
-        assert!(matches!(err, ExportError::UnsupportedCrs { .. }));
-        // #452: and names the file.
-        let msg = err.to_string();
-        assert!(msg.contains(&utm.path().display().to_string()), "{msg}");
-    }
+    (lng, crate::world::mercator_lat(y / WEBMERC_HALF_M))
 }

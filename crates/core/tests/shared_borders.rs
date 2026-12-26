@@ -12,6 +12,8 @@
 //! Every coordinate is an integer tile unit at [`Z`], so the tile grid
 //! itself moves no vertex: anything off is simplification.
 
+#![allow(clippy::disallowed_methods, reason = "#870: shapes a test input")]
+
 use std::path::Path;
 
 use geo::{

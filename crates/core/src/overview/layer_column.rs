@@ -18,8 +18,8 @@
 //!   tippecanoe does not write `tippecanoe.layer` either.
 //! - The size caps apply to the combined tile. Only oversized joins reread
 //!   retained overviews and run the size valve across all layers.
-//! - DIVERGENCE FROM TIPPECANOE: density gaps retain each overview row
-//!   group's predecessor rather than one global stream across layers.
+//! - DIVERGENCE FROM TIPPECANOE: density gaps are taken from the layer's
+//!   previous member in the tile rather than one global stream across layers.
 //! - At most [`MAX_LAYERS`] layers.
 
 use std::collections::BTreeMap;
@@ -191,6 +191,7 @@ fn stage_columns(
     routing: usize,
     filter: Option<&super::filter::BoundFilter>,
 ) -> Result<super::properties::PropertySelection, ConvertError> {
+    let convert = &super::convert::with_file_names(source, convert)?;
     let selection = &convert.properties;
     let schema = source.file_schema()?;
     let column = schema.field(routing).name();
@@ -219,10 +220,13 @@ fn stage_columns(
     keep.sort_unstable();
     keep.dedup();
     source.restrict_columns(keep)?;
+    let first = crate::resolved_schema::first_names(&schema);
     layer.include = Some(
         kept.iter()
             .filter(|&&i| i != geom && i != routing)
-            .map(|&i| schema.field(i).name().clone())
+            .map(|&i| schema.field(i).name())
+            // What the export options may name it by.
+            .map(|name| first.get(name).unwrap_or(name).clone())
             .collect(),
     );
     layer.exclude.clear();
@@ -272,6 +276,8 @@ struct Staged {
 
 /// What decides, before the split, which input rows reach a layer.
 pub(crate) struct Gates {
+    /// What the input's geometry is stored in.
+    crs: super::level::Crs,
     pub(super) filter: Option<super::filter::BoundFilter>,
     pub(super) bbox: Option<super::convert::BboxQuery>,
     /// `--mask` (#826), tested per row as conversion tests it.
@@ -298,29 +304,27 @@ impl Gates {
             &source.display_name(),
             &crate::diagnostics::Diagnostics::silent(),
         )?;
-        let bbox = options
-            .bbox
-            .map(|b| super::convert::BboxQuery::new(&b, crs));
+        let bbox = options.bbox.map(|b| super::convert::BboxQuery::new(&b));
         let mask = options
             .mask
             .as_ref()
             .map(|m| {
-                super::mask::load_for_input(m, crs, &crate::diagnostics::Diagnostics::silent())
+                super::mask::load_projected(m, crs, &crate::diagnostics::Diagnostics::silent())
             })
             .transpose()?;
-        let mask_query = super::mask::mask_query(mask.as_ref(), crs);
+        let mask_query = super::mask::mask_query(mask.as_ref());
         let row_groups = super::stream::select_row_groups_streaming(
             source,
             bbox.as_ref(),
             mask_query.as_ref(),
             filter.as_ref(),
             None,
-            crs,
         )?;
         Ok(Self {
+            crs,
             filter,
             bbox,
-            mask: mask.map(|m| super::mask::MaskIndex::new(&m, crs)),
+            mask: mask.map(|m| super::mask::MaskIndex::new(&m)),
             row_groups,
         })
     }
@@ -440,7 +444,8 @@ fn split(
             .map_err(|e| stage_err(column, &e))?;
         let keep = filter.map(|f| f.eval_mask(&batch, &|i| i));
         let outside = match geom {
-            Some(g) => outside_gates(&batch, g, bbox, mask).map_err(|e| stage_err(column, &e))?,
+            Some(g) => outside_gates(&batch, (g, gates.crs), bbox, mask)
+                .map_err(|e| stage_err(column, &e))?,
             None => Vec::new(),
         };
         let values = arrow_cast::cast(batch.column(idx), &DataType::Utf8)
@@ -523,33 +528,28 @@ fn split(
 /// The index of the routing column in `schema`, refusing a missing column or
 /// one whose values cannot name a layer.
 fn routing_column(schema: &arrow_schema::Schema, column: &str) -> Result<usize, LayerColumnError> {
-    let idx = super::filter::resolve_column(schema, column).ok_or_else(|| {
-        LayerColumnError::MissingColumn {
+    let moved = crate::resolved_schema::file_name(schema, column);
+    let idx = super::filter::resolve_column(schema, moved.as_deref().unwrap_or(column))
+        .ok_or_else(|| LayerColumnError::MissingColumn {
             name: column.to_string(),
-            available: schema
-                .fields()
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-    })?;
+            available: super::filter::data_column_names(schema),
+        })?;
     let field = schema.field(idx);
     if !routable(field.data_type()) {
         return Err(LayerColumnError::UnsupportedType {
-            name: field.name().clone(),
+            name: crate::resolved_schema::data_name(schema, field.name()),
             data_type: field.data_type().to_string(),
         });
     }
     Ok(idx)
 }
 
-/// Per row of `batch`, whether its geometry (column `geom`) is one convert
+/// Per row of `batch`, whether its geometry (column `geom`, in `crs`) is one convert
 /// drops as outside `--bbox` (its envelope misses `bbox`) or `--mask` (it
 /// misses `mask`). A null or empty geometry is left for convert to count.
 pub(super) fn outside_gates(
     batch: &RecordBatch,
-    geom: usize,
+    (geom, crs): (usize, super::level::Crs),
     bbox: Option<&super::convert::BboxQuery>,
     mask: Option<&super::mask::MaskIndex>,
 ) -> crate::Result<Vec<bool>> {
@@ -560,7 +560,11 @@ pub(super) fn outside_gates(
     let envelopes = |mask| {
         crate::batch_processor::visit_geoarrow_array(
             array.as_ref(),
-            super::auto_zoom::SampledBboxes { rows: &rows, mask },
+            super::auto_zoom::SampledBboxes {
+                rows: &rows,
+                crs,
+                mask,
+            },
         )
     };
     let all = envelopes(None)?;
@@ -595,9 +599,7 @@ fn staged_metadata(source: &ConvertSource) -> Result<Vec<tylertoo_io::KeyValue>,
         .key_value_metadata()?
         .unwrap_or_default()
         .into_iter()
-        .filter(|kv| {
-            kv.key != "ARROW:schema" && kv.key != crate::resolved_schema::RESOLVED_SCHEMA_KEY
-        })
+        .filter(|kv| kv.key != "ARROW:schema")
         .collect();
     let resolved = source.resolved_schema()?;
     let crs = resolved.crs_info();
@@ -705,6 +707,8 @@ pub(super) fn convert_by_layer(
 ) -> Result<TilesOutcome, TilesError> {
     crate::atomic_output::check_writable(output)?;
     let source = input.source().map_err(TilesError::Convert)?;
+    let options = &*super::tiles::with_first_names(&source, options)?;
+    let column = options.layer_column.as_deref().unwrap_or(column);
     // One zoom range for every layer: `--max-zoom auto` is estimated over
     // the whole input, as tippecanoe's `-zg` is.
     let convert = super::tiles::resolve_on_source(
@@ -717,6 +721,7 @@ pub(super) fn convert_by_layer(
         .file_schema()
         .map_err(|e| TilesError::Convert(e.into()))?;
     let idx = routing_column(&file_schema, column)?;
+    let asked = column;
     // The schema's own spelling: the property selection matches names exactly.
     let column = file_schema.field(idx).name().as_str();
     // The filter runs once, here, so it may read the routing column and the
@@ -725,7 +730,9 @@ pub(super) fn convert_by_layer(
         .map_err(TilesError::Convert)?;
     let mut convert = convert;
     convert.filter = None;
-    check_knobs(&convert, &options.export, column, Some(&file_schema))?;
+    for name in [column, asked] {
+        check_knobs(&convert, &options.export, name, Some(&file_schema))?;
+    }
     convert.properties =
         stage_columns(&source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
     super::tiles::check_export_columns(&source, &convert, &options.export)?;
@@ -1372,18 +1379,7 @@ mod tests {
         let no_column = r#"{"version":"2.0.0","columns":{}}"#.to_string();
         for geo in [None, Some(no_column)] {
             let geo: Vec<(&str, String)> = geo.into_iter().map(|g| ("geo", g)).collect();
-            // Written twice: the descriptor describes the file as first written.
             write_native_input(&input, "EPSG:3857", &rows, &geo);
-            let descriptor = TilesInput::Path(input.clone())
-                .source()
-                .unwrap()
-                .resolved_schema()
-                .unwrap()
-                .footer_json()
-                .unwrap();
-            let mut metadata = geo.clone();
-            metadata.push((crate::resolved_schema::RESOLVED_SCHEMA_KEY, descriptor));
-            write_native_input(&input, "EPSG:3857", &rows, &metadata);
 
             let out = dir.path().join("o.pmtiles");
             let mut options = options("crop");

@@ -9,12 +9,9 @@
 //! Given a coarse→fine list of level GSDs (ground sample distances, in meters,
 //! per spec §5.2) and a bounding box + geometry kind per feature, the engine
 //! assigns every feature a `min_level`: the **coarsest** level at which it
-//! appears. Consumers then expand that per mode (spec §2.2 / §2.3):
-//!
-//! - **`duplicating` mode**: a feature appears at *every* level `>= min_level`
-//!   (see [`Assignment::duplicating_at_level`]).
-//! - **`partitioning` mode**: a feature appears at *exactly* `min_level`
-//!   (see [`Assignment::partitioning_at_level`]).
+//! appears. It is drawn at that level and every finer one
+//! ([`Assignment::drawn_at_level`]), and stored once, among the rows that
+//! enter at it ([`Assignment::entering_at_level`]).
 //!
 //! # Algorithm (spec §5, cogp-rs reference)
 //!
@@ -34,7 +31,7 @@
 //! cell. A feature that never wins a cell (e.g. a small line gated out until
 //! the finest level, or one always out-competed) is assigned the **finest**
 //! level, guaranteeing every feature is present at the canonical level (spec
-//! §2.4).
+//! §2.3).
 //!
 //! # Memory
 //!
@@ -137,7 +134,6 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-pub use super::level::{Crs, METERS_PER_DEGREE};
 pub use super::simplify::Representation;
 
 /// Geometry kind, for per-kind thinning and visibility gating.
@@ -231,7 +227,7 @@ pub struct AssignFeature {
     /// [`verify_sum_invariant`](super::cluster::verify_sum_invariant) rejects
     /// a level where two present point rows share one.
     pub index: usize,
-    /// `[xmin, ymin, xmax, ymax]` in the file CRS coordinate units.
+    /// `[xmin, ymin, xmax, ymax]` in Web Mercator meters.
     pub bbox: [f64; 4],
     /// Geometry kind for thinning / visibility.
     pub kind: FeatureKind,
@@ -817,7 +813,7 @@ pub struct AssignConfig {
     /// `diag >= polygon_visibility·gsd(z)`.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Thinning & visibility"))]
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().polygon_visibility))]
-    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. In duplicating mode, rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Gate polygons whose bbox diagonal is shorter than this many GSDs at a level. Rejected polygons contribute area to collapse squares unless a point or drop disposition applies; lowering this gate keeps more source geometry, not necessarily more visible area", long_help = None))]
     pub polygon_visibility: f64,
     /// Whether larger or smaller `sort_key` wins.
     #[serde(
@@ -908,8 +904,7 @@ pub struct FeatureAssignment {
 
 /// Output of [`assign_levels`].
 ///
-/// `assignments` is parallel to the input `features` slice. Helper methods
-/// expand it into the per-level feature sets required by each spec mode.
+/// `assignments` is parallel to the input `features` slice.
 #[derive(Debug, Clone)]
 pub struct Assignment {
     /// Per-feature results, in input order.
@@ -919,9 +914,9 @@ pub struct Assignment {
 }
 
 impl Assignment {
-    /// Feature indices present at `level` in **`duplicating` mode**: every
-    /// feature whose `min_level <= level` (spec §2.2). Returned in input order.
-    pub fn duplicating_at_level(&self, level: u8) -> Vec<usize> {
+    /// Feature indices drawn at `level`: every feature whose
+    /// `min_level <= level`. Returned in input order.
+    pub fn drawn_at_level(&self, level: u8) -> Vec<usize> {
         self.assignments
             .iter()
             .filter(|a| a.min_level <= level)
@@ -929,21 +924,15 @@ impl Assignment {
             .collect()
     }
 
-    /// Feature indices placed at `level` in **`partitioning` mode**: every
-    /// feature whose `min_level == level` (spec §2.3). Returned in input order.
-    pub fn partitioning_at_level(&self, level: u8) -> Vec<usize> {
+    /// Feature indices that `level` is the coarsest for: every feature whose
+    /// `min_level == level`. Returned in input order.
+    pub fn entering_at_level(&self, level: u8) -> Vec<usize> {
         self.assignments
             .iter()
             .filter(|a| a.min_level == level)
             .map(|a| a.index)
             .collect()
     }
-}
-
-/// Convert a meter-denominated GSD into input-coordinate units for the CRS.
-#[inline]
-pub fn gsd_to_coord_units(gsd_meters: f64, crs: Crs) -> f64 {
-    crs.meters_to_units(gsd_meters)
 }
 
 /// Murmur3 finalizer — a deterministic mix used as a priority tiebreaker.
@@ -1759,7 +1748,6 @@ fn fold_wave_winners(min_levels: &mut [u8], wave_start: usize, winners_per_level
 /// - `level_gsds`: level GSDs in **meters**, ordered **coarse→fine** (strictly
 ///   decreasing is expected but not required by this function).
 /// - `config`: thinning / visibility / sort configuration.
-/// - `crs`: CRS of the input coordinates (governs meter→unit conversion).
 ///
 /// Returns per-feature `min_level`. If `level_gsds` is empty, `num_levels` is 0
 /// and every feature is assigned `min_level = 0` (degenerate; callers should
@@ -1772,9 +1760,8 @@ pub fn assign_levels(
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
-    crs: Crs,
 ) -> Assignment {
-    assign_levels_bounded(features, level_gsds, config, crs, u64::MAX, &[])
+    assign_levels_bounded(features, level_gsds, config, u64::MAX, &[])
 }
 
 /// [`assign_levels`] with a zoom-band representation selector (#317).
@@ -1788,7 +1775,7 @@ pub fn assign_levels(
 /// Lines and genuine points are unaffected at every level.
 ///
 /// Boundary-zoom note: winning a point-band cell lowers a polygon's
-/// `min_level` like any other win, so in duplicating mode a small polygon
+/// `min_level` like any other win, so a small polygon
 /// admitted to the band is also a *member* of the finer polygon levels down
 /// to canonical. Write-time simplification still applies its 1×GSD
 /// visibility gate there, so sub-visible polygons drop from those finer
@@ -1799,10 +1786,9 @@ pub fn assign_levels_banded(
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
-    crs: Crs,
     level_reprs: &[Representation],
 ) -> Assignment {
-    assign_levels_bounded(features, level_gsds, config, crs, u64::MAX, level_reprs)
+    assign_levels_bounded(features, level_gsds, config, u64::MAX, level_reprs)
 }
 
 /// [`assign_levels`] with a cap on the transient winner-grid memory (#306)
@@ -1832,7 +1818,6 @@ pub fn assign_levels_bounded(
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
-    crs: Crs,
     grid_budget_bytes: u64,
     level_reprs: &[Representation],
 ) -> Assignment {
@@ -1857,7 +1842,7 @@ pub fn assign_levels_bounded(
     let finest = num_levels - 1;
 
     // Start every feature at the finest level: a feature that never wins a
-    // coarser cell falls through to the canonical (finest) level (spec §2.4).
+    // coarser cell falls through to the canonical (finest) level (spec §2.3).
     let mut min_levels: Vec<u8> = vec![finest; features.len()];
 
     // Attribute-driven entry levels (#364) are authoritative: they replace the
@@ -1907,10 +1892,7 @@ pub fn assign_levels_bounded(
     // wave's winner vecs are folded and dropped before the next wave
     // allocates. The fold is deterministic regardless of completion order: a
     // feature takes the *coarsest* (smallest) level at which it wins.
-    let gsd_units: Vec<f64> = level_gsds[..finest as usize]
-        .iter()
-        .map(|&g| gsd_to_coord_units(g, crs))
-        .collect();
+    let gsd_units = &level_gsds[..finest as usize];
     let (extent, kind_counts) = center_extent_and_kind_counts(features);
     let estimates: Vec<u64> = gsd_units
         .iter()
@@ -2011,8 +1993,8 @@ pub fn assign_levels_bounded(
 //
 // Admission is greedy coarse→fine and a feature, once admitted, is never
 // dropped at a finer level (its `min_level` is the level it was admitted at).
-// This preserves duplicating monotonicity and — because the finest level admits
-// every remaining feature — the canonical level is never thinned (spec §2.4).
+// This keeps every level a superset of the coarser ones and — because the finest level admits
+// every remaining feature — the canonical level is never thinned (spec §2.3).
 
 /// Super-cell edge length for spatial-fairness budget allocation, as a multiple of the level GSD.
 ///
@@ -2221,7 +2203,7 @@ impl Default for DensityBudgetConfig {
 
 /// Apply the Q2 per-level density budget on top of a cell-winner [`Assignment`].
 ///
-/// `features`, `level_gsds`, `config` (for the [`SortDirection`]) and `crs` must
+/// `features`, `level_gsds` and `config` (for the [`SortDirection`]) must
 /// be the exact inputs passed to [`assign_levels`] that produced `assignment`;
 /// the returned assignment is parallel to `features` in the same way. When the
 /// budget is disabled (or degenerate) the input assignment is returned unchanged.
@@ -2232,7 +2214,6 @@ pub fn apply_density_budget(
     level_gsds: &[f64],
     config: &AssignConfig,
     budget: &DensityBudgetConfig,
-    crs: Crs,
     gsd_base: f64,
 ) -> Assignment {
     let num_levels = assignment.num_levels as usize;
@@ -2343,8 +2324,8 @@ pub fn apply_density_budget(
             // is rounded to.
             let nominal = level_gsds[level] * gsd_base / super::level::GSD_TILE_BASE;
             let tile_m = 2.0 * crate::tile::WEBMERC_HALF_M
-                / super::simplify::export_zoom(nominal, None).exp2();
-            tile_target as f64 / busiest_tile(pool, features, tile_m, crs) as f64
+                / libm::exp2(super::simplify::export_zoom(nominal, None));
+            tile_target as f64 / busiest_tile(pool, features, tile_m) as f64
         } else {
             0.0
         };
@@ -2378,7 +2359,6 @@ pub fn apply_density_budget(
             features,
             dir,
             level_gsds[level],
-            crs,
             budget.gamma,
         );
         for &i in &chosen {
@@ -2471,10 +2451,6 @@ fn priority_order(features: &FeatureTable, dir: SortDirection, a: usize, b: usiz
 /// priority table. Taking `dir` rather than a `&[Priority]` also makes the
 /// old "the table must be parallel to `features` and built with the same
 /// direction" precondition unrepresentable.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#850: one level's pool (candidates, held, room) and its grid; no two belong together"
-)]
 pub(super) fn select_budget_survivors(
     cands: &[usize],
     held: &[usize],
@@ -2482,10 +2458,9 @@ pub(super) fn select_budget_survivors(
     features: &FeatureTable,
     dir: SortDirection,
     gsd_m: f64,
-    crs: Crs,
     gamma: f64,
 ) -> Vec<usize> {
-    // In Web Mercator meters for either CRS; see `super_cell`.
+    // In Web Mercator meters; see `super_cell`.
     let super_m = gsd_m * SUPERCELL_GSD_FACTOR;
 
     // Degenerate super-cell size (non-positive or NaN): fall back to a global
@@ -2506,7 +2481,7 @@ pub(super) fn select_budget_survivors(
         .par_iter()
         .map(|&i| {
             let (cx, cy) = features.center(i);
-            (super_cell(cx, cy, super_m, crs), i)
+            (super_cell(cx, cy, super_m), i)
         })
         .collect();
     // A sort, then a per-cell partition, not one combined `(cell, Priority)`
@@ -2534,7 +2509,7 @@ pub(super) fn select_budget_survivors(
         .par_iter()
         .map(|&i| {
             let (cx, cy) = features.center(i);
-            super_cell(cx, cy, super_m, crs)
+            super_cell(cx, cy, super_m)
         })
         .collect();
     sort_unstable_maybe_par(&mut held_cells, Ord::cmp);
@@ -2666,17 +2641,12 @@ fn busiest_tile(
     pool: impl ParallelIterator<Item = usize>,
     features: &FeatureTable,
     tile_m: f64,
-    crs: Crs,
 ) -> usize {
-    let max_y = match crs {
-        Crs::Epsg3857 => crate::tile::WEBMERC_HALF_M,
-        Crs::Epsg4326 => crate::tile::MAX_LATITUDE,
-    };
     let mut tiles: Vec<SuperCell> = pool
         .map(|i| features.center(i))
         // No tile holds a point past the Web Mercator domain.
-        .filter(|(_, cy)| cy.abs() <= max_y)
-        .map(|(cx, cy)| super_cell(cx, cy, tile_m, crs))
+        .filter(|(_, cy)| cy.abs() <= crate::tile::WEBMERC_HALF_M)
+        .map(|(cx, cy)| super_cell(cx, cy, tile_m))
         .collect();
     sort_unstable_maybe_par(&mut tiles, Ord::cmp);
     tiles
@@ -2697,14 +2667,10 @@ type SuperCell = u128;
 /// default, so 8 × 8 cells.
 const TILE_SHIFT: u32 = 2 * (1024 / SUPERCELL_GSD_FACTOR as u64).trailing_zeros();
 
-/// `super_m` is the cell's side in Web Mercator meters: the grid is laid in
-/// Mercator for either CRS, so its 8 × 8 blocks are the level's tiles.
-fn super_cell(cx: f64, cy: f64, super_m: f64, crs: Crs) -> SuperCell {
+/// The super-cell, `super_m` Web Mercator meters a side, that `(mx, my)`
+/// lies in: the grid's 8 × 8 blocks are the level's tiles.
+fn super_cell(mx: f64, my: f64, super_m: f64) -> SuperCell {
     use crate::tile::WEBMERC_HALF_M as HALF;
-    let (mx, my) = match crs {
-        Crs::Epsg3857 => (cx, cy),
-        Crs::Epsg4326 => super::convert::lnglat_to_webmerc(cx, cy),
-    };
     // Cells across the world: a power of two on a zoom level, but its GSD
     // carries the rounded 40,075,016.69 m circumference, so snap it, or the
     // grid drifts off the exact tile edges.
@@ -2751,7 +2717,7 @@ fn water_level(lo: &[usize], hi: &[usize], budget: usize, alpha: f64) -> Vec<f64
     let clamp_at = |lambda: f64| -> Vec<f64> {
         lo.iter()
             .zip(hi)
-            .map(|(&l, &h)| (lambda * (h as f64).powf(alpha)).clamp(l as f64, h as f64))
+            .map(|(&l, &h)| (lambda * libm::pow(h as f64, alpha)).clamp(l as f64, h as f64))
             .collect()
     };
     let sum_lo: usize = lo.iter().sum();
@@ -2764,7 +2730,7 @@ fn water_level(lo: &[usize], hi: &[usize], budget: usize, alpha: f64) -> Vec<f64
     // (λ, slope change, constant change) where a cell turns linear or full.
     let mut events: Vec<(f64, f64, f64)> = Vec::with_capacity(2 * hi.len());
     for (&l, &h) in lo.iter().zip(hi).filter(|&(_, &h)| h > 0) {
-        let w = (h as f64).powf(alpha);
+        let w = libm::pow(h as f64, alpha);
         events.push((l as f64 / w, w, -(l as f64)));
         events.push((h as f64 / w, -w, h as f64));
     }
@@ -2846,7 +2812,7 @@ mod tests {
         let mut valued = point(1, 10.0001, 10.0001);
         valued.sort_key = keys[1];
 
-        let out = assign_levels(&table(&[nan_row, valued]), &gsds, &cfg, Crs::Epsg4326);
+        let out = assign_levels(&table(&[nan_row, valued]), &gsds, &cfg);
         assert_eq!(
             out.assignments[1].min_level, 0,
             "the row with a real sort key must win the cell"
@@ -2885,8 +2851,7 @@ mod tests {
                 let mut challenger = point(1, 10.0001, 10.0001);
                 challenger.sort_key = Some(1.0);
 
-                let out =
-                    assign_levels(&table(&[incumbent, challenger]), &gsds, &cfg, Crs::Epsg4326);
+                let out = assign_levels(&table(&[incumbent, challenger]), &gsds, &cfg);
                 assert_eq!(
                     out.assignments[1].min_level, 0,
                     "{label}/{dir:?}: the row with a real key must win the cell"
@@ -2931,7 +2896,6 @@ mod tests {
             &table(&[nan_ranked, ranked]),
             &gsds,
             &AssignConfig::default(),
-            Crs::Epsg4326,
         );
         assert_eq!(
             out.assignments[1].min_level, 0,
@@ -2951,6 +2915,13 @@ mod tests {
             sort_key: None,
             entry_level: None,
         }
+    }
+
+    /// [`poly`] from a lon/lat box.
+    fn poly_deg(index: usize, x0: f64, y0: f64, x1: f64, y1: f64) -> AssignFeature {
+        use super::super::level::Crs;
+        let [x0, y0, x1, y1] = Crs::Epsg4326.bbox_to_mercator([x0, y0, x1, y1]);
+        poly(index, x0, y0, x1, y1)
     }
 
     // ---- the pass-1 feature table (#543 item 2) -----------------------------
@@ -3244,11 +3215,11 @@ mod tests {
         };
 
         // A metres-wide core at the centre of a degrees-wide weak ring.
-        let mut core = poly(0, 0.0, 0.0, 0.00005, 0.00005);
-        let ring = poly(1, -2.0, -2.0, 2.0, 2.0);
+        let mut core = poly_deg(0, 0.0, 0.0, 0.00005, 0.00005);
+        let ring = poly_deg(1, -2.0, -2.0, 2.0, 2.0);
 
         // Control: the gate drops the core to the canonical level.
-        let control = assign_levels(&table(&[core, ring]), &gsds, &cfg, Crs::Epsg4326);
+        let control = assign_levels(&table(&[core, ring]), &gsds, &cfg);
         assert_eq!(
             control.assignments[0].min_level, 2,
             "without a ladder the tiny core is gated out of every coarse level"
@@ -3256,7 +3227,7 @@ mod tests {
 
         // Ladder: the core enters at the coarsest level regardless of size.
         core.entry_level = Some(0);
-        let laddered = assign_levels(&table(&[core, ring]), &gsds, &cfg, Crs::Epsg4326);
+        let laddered = assign_levels(&table(&[core, ring]), &gsds, &cfg);
         assert_eq!(
             laddered.assignments[0].min_level, 0,
             "an entry level must override the visibility gate"
@@ -3271,8 +3242,8 @@ mod tests {
         let gsds = [gsd(2), gsd(4), gsd(6)];
         let cfg = AssignConfig::default();
 
-        let mut ring = poly(0, -2.0, -2.0, 2.0, 2.0);
-        let control = assign_levels(&table(&[ring]), &gsds, &cfg, Crs::Epsg4326);
+        let mut ring = poly_deg(0, -2.0, -2.0, 2.0, 2.0);
+        let control = assign_levels(&table(&[ring]), &gsds, &cfg);
         assert_eq!(control.assignments[0].min_level, 0, "large: wins level 0");
 
         // Deliberately an INTERMEDIATE level, not the finest: on a 3-level
@@ -3280,7 +3251,7 @@ mod tests {
         // the feature fell through to canonical", so the test would pass with
         // the entry level never applied.
         ring.entry_level = Some(1);
-        let laddered = assign_levels(&table(&[ring]), &gsds, &cfg, Crs::Epsg4326);
+        let laddered = assign_levels(&table(&[ring]), &gsds, &cfg);
         assert_eq!(
             laddered.assignments[0].min_level, 1,
             "an entry level must also delay a feature the grid would admit"
@@ -3301,14 +3272,14 @@ mod tests {
         b.sort_key = Some(1.0);
 
         // Control: they contest one cell and `b` loses the coarse level.
-        let control = assign_levels(&table(&[a, b]), &gsds, &cfg, Crs::Epsg4326);
+        let control = assign_levels(&table(&[a, b]), &gsds, &cfg);
         assert_eq!(control.assignments[0].min_level, 0);
         assert_eq!(control.assignments[1].min_level, 1, "b loses the cell");
 
         // With `a` on the ladder it leaves the grid, so `b` wins the cell it
         // was previously denied — and `a` still appears, by its entry level.
         a.entry_level = Some(0);
-        let laddered = assign_levels(&table(&[a, b]), &gsds, &cfg, Crs::Epsg4326);
+        let laddered = assign_levels(&table(&[a, b]), &gsds, &cfg);
         assert_eq!(laddered.assignments[0].min_level, 0, "a: by ladder");
         assert_eq!(
             laddered.assignments[1].min_level, 0,
@@ -3323,13 +3294,13 @@ mod tests {
         let gsds = [gsd(2), gsd(4), gsd(6)];
         let cfg = AssignConfig::default();
 
-        let big = poly(0, -2.0, -2.0, 2.0, 2.0);
-        let mut laddered = poly(1, 40.0, 40.0, 44.0, 44.0);
+        let big = poly_deg(0, -2.0, -2.0, 2.0, 2.0);
+        let mut laddered = poly_deg(1, 40.0, 40.0, 44.0, 44.0);
         // Intermediate, so the assertion distinguishes "pinned here" from
         // "dropped out of the grid and fell through to the finest level".
         laddered.entry_level = Some(1);
 
-        let out = assign_levels(&table(&[big, laddered]), &gsds, &cfg, Crs::Epsg4326);
+        let out = assign_levels(&table(&[big, laddered]), &gsds, &cfg);
         assert_eq!(
             out.assignments[0].min_level, 0,
             "the unlabelled feature is unaffected by another feature's ladder"
@@ -3351,7 +3322,7 @@ mod tests {
         far.entry_level = Some(200);
         let mut near = point(1, 6.0, 6.0);
         near.entry_level = Some(0);
-        let both = assign_levels(&table(&[far, near]), &gsds, &cfg, Crs::Epsg4326);
+        let both = assign_levels(&table(&[far, near]), &gsds, &cfg);
         assert_eq!(
             both.assignments[1].min_level, 0,
             "an in-range entry level is honoured, so the value is read"
@@ -3360,7 +3331,7 @@ mod tests {
 
         let mut p = point(0, 5.0, 5.0);
         p.entry_level = Some(200);
-        let out = assign_levels(&table(&[p]), &gsds, &cfg, Crs::Epsg4326);
+        let out = assign_levels(&table(&[p]), &gsds, &cfg);
         assert_eq!(
             out.assignments[0].min_level, 1,
             "clamped to the finest level"
@@ -3376,7 +3347,7 @@ mod tests {
         let cfg = AssignConfig::default();
         let feats: Vec<AssignFeature> = (0..40)
             .map(|i| {
-                let mut f = poly(i, i as f64 * 0.5, 0.0, i as f64 * 0.5 + 0.2, 0.2);
+                let mut f = poly_deg(i, i as f64 * 0.5, 0.0, i as f64 * 0.5 + 0.2, 0.2);
                 if i % 3 == 0 {
                     // Spread across levels: `i % 3` inside this branch is
                     // always 0, so the original only ever exercised entry
@@ -3388,9 +3359,8 @@ mod tests {
             })
             .collect();
 
-        let unbounded =
-            assign_levels_bounded(&table(&feats), &gsds, &cfg, Crs::Epsg4326, u64::MAX, &[]);
-        let one_wave = assign_levels_bounded(&table(&feats), &gsds, &cfg, Crs::Epsg4326, 1, &[]);
+        let unbounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, u64::MAX, &[]);
+        let one_wave = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &[]);
         assert_eq!(
             unbounded.assignments, one_wave.assignments,
             "the wave plan is scheduling only; it must not move a feature"
@@ -3401,16 +3371,11 @@ mod tests {
 
     #[test]
     fn empty_input_yields_empty_assignments() {
-        let out = assign_levels(
-            &table(&[]),
-            &[gsd(4), gsd(6)],
-            &AssignConfig::default(),
-            Crs::Epsg3857,
-        );
+        let out = assign_levels(&table(&[]), &[gsd(4), gsd(6)], &AssignConfig::default());
         assert!(out.assignments.is_empty());
         assert_eq!(out.num_levels, 2);
-        assert!(out.duplicating_at_level(0).is_empty());
-        assert!(out.partitioning_at_level(1).is_empty());
+        assert!(out.drawn_at_level(0).is_empty());
+        assert!(out.entering_at_level(1).is_empty());
     }
 
     // ---- single-cell winner determinism -------------------------------------
@@ -3422,12 +3387,7 @@ mod tests {
         let big = poly(0, 0.0, 0.0, 100_000.0, 100_000.0);
         let small = poly(1, 1000.0, 1000.0, 2000.0, 2000.0);
         let gsds = [gsd(2), gsd(6)];
-        let out = assign_levels(
-            &table(&[big, small]),
-            &gsds,
-            &AssignConfig::default(),
-            Crs::Epsg3857,
-        );
+        let out = assign_levels(&table(&[big, small]), &gsds, &AssignConfig::default());
         assert_eq!(out.assignments[0].min_level, 0, "big polygon wins coarse");
         // small is gated out at level 0 anyway, but assert it is not at level 0.
         assert!(out.assignments[1].min_level > 0);
@@ -3441,8 +3401,8 @@ mod tests {
         let b = poly(42, 100.0, 100.0, 50_100.0, 50_100.0);
         let gsds = [gsd(2), gsd(8)];
         let cfg = thinning_cfg();
-        let out1 = assign_levels(&table(&[a, b]), &gsds, &cfg, Crs::Epsg3857);
-        let out2 = assign_levels(&table(&[b, a]), &gsds, &cfg, Crs::Epsg3857);
+        let out1 = assign_levels(&table(&[a, b]), &gsds, &cfg);
+        let out2 = assign_levels(&table(&[b, a]), &gsds, &cfg);
         // Find level-0 winner index in each ordering; must match.
         let w1: Vec<usize> = out1
             .assignments
@@ -3510,7 +3470,7 @@ mod tests {
         // Coarse levels (few cells, heavy contention) and a fine one (many
         // cells): the two regimes the shard reduce has to balance.
         for z in [4u32, 6, 14] {
-            let gsd_units = gsd_to_coord_units(gsd(z), Crs::Epsg3857);
+            let gsd_units = gsd(z);
             for repr in [
                 Representation::Geometry,
                 Representation::Point,
@@ -3740,7 +3700,7 @@ mod tests {
                 level_winner_positions_in(
                     &table(&feats),
                     &cfg,
-                    gsd_to_coord_units(g, Crs::Epsg3857),
+                    g,
                     Representation::Geometry,
                     WinnerBuild::Serial,
                 )
@@ -3760,21 +3720,13 @@ mod tests {
                 .expect("thread pool");
             for grid in [u64::MAX, 1] {
                 let (cw, budgeted) = pool.install(|| {
-                    let cw = assign_levels_bounded(
-                        &table(&feats),
-                        &gsds,
-                        &cfg,
-                        Crs::Epsg3857,
-                        grid,
-                        &[],
-                    );
+                    let cw = assign_levels_bounded(&table(&feats), &gsds, &cfg, grid, &[]);
                     let b = apply_density_budget(
                         &cw,
                         &table(&feats),
                         &gsds,
                         &cfg,
                         &budget,
-                        Crs::Epsg3857,
                         GSD_TILE_BASE,
                     );
                     (cw, b)
@@ -3899,7 +3851,6 @@ mod tests {
             &table(&[small, huge]),
             &[gsd(0), gsd(20)],
             &AssignConfig::default(),
-            Crs::Epsg3857,
         );
         assert_eq!(out.assignments[1].min_level, 0, "the +inf diagonal wins");
         assert_eq!(out.assignments[0].min_level, 1);
@@ -3942,8 +3893,8 @@ mod tests {
             .map(|i| poly(i, 0.0, 0.0, 40_000.0, 40_000.0))
             .collect();
         let gsds = [gsd(2), gsd(10)];
-        let out = assign_levels(&table(&feats), &gsds, &thinning_cfg(), Crs::Epsg3857);
-        let at0 = out.duplicating_at_level(0);
+        let out = assign_levels(&table(&feats), &gsds, &thinning_cfg());
+        let at0 = out.drawn_at_level(0);
         assert_eq!(at0.len(), 1, "one winner at coarsest level");
     }
 
@@ -3971,7 +3922,7 @@ mod tests {
         let gsds = [gsd(4), gsd(8), gsd(12), gsd(14)];
         let cfg = AssignConfig::default();
 
-        let baseline = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+        let baseline = assign_levels(&table(&feats), &gsds, &cfg);
         let levels_of = |a: &Assignment| -> Vec<(usize, u8)> {
             let mut v: Vec<(usize, u8)> = a
                 .assignments
@@ -3985,14 +3936,14 @@ mod tests {
 
         // Repeated runs must be identical (parallel merge determinism).
         for _ in 0..8 {
-            let got = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
+            let got = assign_levels(&table(&feats), &gsds, &cfg);
             assert_eq!(levels_of(&got), want, "assignment unstable across runs");
         }
         // Reversed input order must yield the same per-feature levels.
         let mut rev = feats.clone();
         rev.reverse();
         assert_eq!(
-            levels_of(&assign_levels(&table(&rev), &gsds, &cfg, Crs::Epsg3857)),
+            levels_of(&assign_levels(&table(&rev), &gsds, &cfg)),
             want,
             "assignment must not depend on input order",
         );
@@ -4006,7 +3957,7 @@ mod tests {
         // level 0.
         let p = point(0, 0.0, 0.0);
         let gsds = [gsd(2), gsd(6)];
-        let out = assign_levels(&table(&[p]), &gsds, &AssignConfig::default(), Crs::Epsg3857);
+        let out = assign_levels(&table(&[p]), &gsds, &AssignConfig::default());
         assert_eq!(out.assignments[0].min_level, 0);
     }
 
@@ -4024,12 +3975,7 @@ mod tests {
         let side = 4.5 * g6 / std::f64::consts::SQRT_2; // diag = side*sqrt2 = 4.5*gsd6
         let small = poly(0, 0.0, 0.0, side, side);
         let gsds = [gsd(2), gsd(4), gsd(6)];
-        let out = assign_levels(
-            &table(&[small]),
-            &gsds,
-            &AssignConfig::default(),
-            Crs::Epsg3857,
-        );
+        let out = assign_levels(&table(&[small]), &gsds, &AssignConfig::default());
         assert_eq!(
             out.assignments[0].min_level, 2,
             "polygon only visible at finest level"
@@ -4053,7 +3999,7 @@ mod tests {
             polygon_visibility: 4.0,
             ..AssignConfig::default()
         };
-        let out = assign_levels(&table(&[line, polygon]), &gsds, &cfg, Crs::Epsg3857);
+        let out = assign_levels(&table(&[line, polygon]), &gsds, &cfg);
         // line: diag 3*gsd4 >= 2*gsd4 → eligible at level 0.
         assert_eq!(out.assignments[0].min_level, 0, "line visible at level 0");
         // polygon: diag 3*gsd4 < 4*gsd4 → gated at level 0, appears finer.
@@ -4085,12 +4031,7 @@ mod tests {
         let mut small_key = poly(1, 10_000.0, 10_000.0, 70_000.0, 70_000.0);
         small_key.sort_key = Some(5.0);
         let gsds = [gsd(2), gsd(8)];
-        let out = assign_levels(
-            &table(&[big_null, small_key]),
-            &gsds,
-            &thinning_cfg(),
-            Crs::Epsg3857,
-        );
+        let out = assign_levels(&table(&[big_null, small_key]), &gsds, &thinning_cfg());
         assert!(
             out.assignments[0].min_level > 0,
             "null sort_key loses despite larger size"
@@ -4116,7 +4057,7 @@ mod tests {
             sort_direction: SortDirection::Desc,
             ..Default::default()
         };
-        let out_desc = assign_levels(&table(&[a, b]), &gsds, &desc, Crs::Epsg3857);
+        let out_desc = assign_levels(&table(&[a, b]), &gsds, &desc);
         assert_eq!(
             out_desc.assignments[1].min_level, 0,
             "desc: larger key wins"
@@ -4126,14 +4067,14 @@ mod tests {
             sort_direction: SortDirection::Asc,
             ..Default::default()
         };
-        let out_asc = assign_levels(&table(&[a, b]), &gsds, &asc, Crs::Epsg3857);
+        let out_asc = assign_levels(&table(&[a, b]), &gsds, &asc);
         assert_eq!(out_asc.assignments[0].min_level, 0, "asc: smaller key wins");
     }
 
     // ---- both mode expansions -----------------------------------------------
 
     #[test]
-    fn duplicating_vs_partitioning_expansion() {
+    fn drawn_and_entering_features_of_a_level() {
         // Construct a known assignment: three features at min_levels 0,1,2.
         let out = Assignment {
             assignments: vec![
@@ -4152,71 +4093,29 @@ mod tests {
             ],
             num_levels: 3,
         };
-        // Duplicating: feature appears at every level >= min_level.
-        assert_eq!(out.duplicating_at_level(0), vec![10]);
-        assert_eq!(out.duplicating_at_level(1), vec![10, 11]);
-        assert_eq!(out.duplicating_at_level(2), vec![10, 11, 12]);
-        // Partitioning: feature appears at exactly min_level.
-        assert_eq!(out.partitioning_at_level(0), vec![10]);
-        assert_eq!(out.partitioning_at_level(1), vec![11]);
-        assert_eq!(out.partitioning_at_level(2), vec![12]);
+        assert_eq!(out.drawn_at_level(0), vec![10]);
+        assert_eq!(out.drawn_at_level(1), vec![10, 11]);
+        assert_eq!(out.drawn_at_level(2), vec![10, 11, 12]);
+        assert_eq!(out.entering_at_level(0), vec![10]);
+        assert_eq!(out.entering_at_level(1), vec![11]);
+        assert_eq!(out.entering_at_level(2), vec![12]);
     }
 
     #[test]
-    fn every_feature_present_at_finest_level_duplicating() {
-        // Canonical fidelity (spec §2.4): all features appear at the finest
-        // level in duplicating mode.
+    fn every_feature_is_drawn_at_the_finest_level() {
+        // Canonical fidelity (spec §2.3): all features appear at the finest
+        // level.
         let feats: Vec<AssignFeature> = (0..15)
             .map(|i| poly(i, 0.0, 0.0, 30_000.0, 30_000.0))
             .collect();
         let gsds = [gsd(2), gsd(4), gsd(6)];
-        let out = assign_levels(
-            &table(&feats),
-            &gsds,
-            &AssignConfig::default(),
-            Crs::Epsg3857,
-        );
+        let out = assign_levels(&table(&feats), &gsds, &AssignConfig::default());
         let finest = out.num_levels - 1;
         assert_eq!(
-            out.duplicating_at_level(finest).len(),
+            out.drawn_at_level(finest).len(),
             feats.len(),
             "all features present at finest level"
         );
-    }
-
-    // ---- 4326 vs 3857 grid sizing -------------------------------------------
-
-    #[test]
-    fn crs_affects_grid_sizing() {
-        // Two points ~0.05° apart. In 4326 the grid cell (from gsd(6)≈611 m ⇒
-        // ~0.0055° × thinning 4 ≈ 0.022°) is small enough to separate them, so
-        // both win their own cell at level 0. Interpreted as 3857 (meters),
-        // 0.05 "meters" is far smaller than the cell, so they collide and only
-        // one wins.
-        let p0 = point(0, 0.0, 0.0);
-        let p1 = point(1, 0.05, 0.0);
-        let gsds = [gsd(6), gsd(8)];
-        let cfg = AssignConfig::default();
-
-        let out_4326 = assign_levels(&table(&[p0, p1]), &gsds, &cfg, Crs::Epsg4326);
-        assert_eq!(
-            out_4326.duplicating_at_level(0).len(),
-            2,
-            "4326: points separated into two cells"
-        );
-
-        let out_3857 = assign_levels(&table(&[p0, p1]), &gsds, &cfg, Crs::Epsg3857);
-        assert_eq!(
-            out_3857.duplicating_at_level(0).len(),
-            1,
-            "3857: points collide into one cell"
-        );
-    }
-
-    #[test]
-    fn gsd_to_coord_units_conversion() {
-        assert_eq!(gsd_to_coord_units(1000.0, Crs::Epsg3857), 1000.0);
-        assert!((gsd_to_coord_units(111_320.0, Crs::Epsg4326) - 1.0).abs() < 1e-9);
     }
 
     // ---- Q2 density budget --------------------------------------------------
@@ -4250,7 +4149,7 @@ mod tests {
     /// that the drop rate alone would cut to the 256-feature floor.
     fn dense_and_sparse_kept(
         budget: DensityBudgetConfig,
-        (crs, gsd_base, stretch): (Crs, f64, f64),
+        (gsd_base, stretch): (f64, f64),
     ) -> (usize, usize) {
         let mut gsds = [6, 12].map(|z| gsd_with_base(z, gsd_base));
         let side = gsd_base * gsds[0];
@@ -4260,13 +4159,7 @@ mod tests {
                 let tile = if i < 20_000 { 0.0 } else { side };
                 let at = |k: usize| side * (0.5 + k as f64) / 150.0;
                 let (x, y) = (tile + at(i % 150), at(i / 150 % 150));
-                match crs {
-                    Crs::Epsg3857 => point(i, x, y),
-                    Crs::Epsg4326 => {
-                        let (lng, lat) = crate::overview::export::webmerc_to_lnglat(x, y);
-                        point(i, lng, lat)
-                    }
-                }
+                point(i, x, y)
             })
             .collect();
         let kept = apply_density_budget(
@@ -4275,10 +4168,9 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget,
-            crs,
             gsd_base,
         )
-        .duplicating_at_level(0);
+        .drawn_at_level(0);
         let dense = kept.iter().filter(|&&i| i < 20_000).count();
         (dense, kept.len() - dense)
     }
@@ -4288,12 +4180,11 @@ mod tests {
     #[test]
     fn budget_fills_the_busiest_tile_to_its_target() {
         for grid in [
-            (Crs::Epsg3857, GSD_TILE_BASE, 1.0),
-            (Crs::Epsg4326, GSD_TILE_BASE, 1.0),
-            (Crs::Epsg3857, 4.0 * GSD_TILE_BASE, 1.0),
+            (GSD_TILE_BASE, 1.0),
+            (4.0 * GSD_TILE_BASE, 1.0),
             // A `--gsd` level between zooms exports at the nearest, z6.
-            (Crs::Epsg3857, GSD_TILE_BASE, 1.3),
-            (Crs::Epsg3857, GSD_TILE_BASE, 0.75),
+            (GSD_TILE_BASE, 1.3),
+            (GSD_TILE_BASE, 0.75),
         ] {
             let budget = DensityBudgetConfig {
                 drop_rate: 1000.0,
@@ -4303,20 +4194,17 @@ mod tests {
             assert!(dense.abs_diff(4000) <= 20, "{grid:?}: {dense}");
             assert!(sparse.abs_diff(400) <= 20, "{grid:?}: {sparse}");
 
-            // Points past the last tile row fill no tile.
-            if grid.0 == Crs::Epsg4326 {
-                let polar = |i| point(i, 0.0, 89.0 + i as f64 / 1e6);
-                let feats = table(&(0..9_000).map(polar).collect::<Vec<_>>());
-                assert_eq!(
-                    busiest_tile((0..9_000).into_par_iter(), &feats, 1e6, grid.0),
-                    1
-                );
-            }
-
             // A target the busiest tile does not reach drops nothing.
             let all = budget.with_tile_target(usize::MAX);
             assert_eq!(dense_and_sparse_kept(all, grid), (20_000, 2_000));
         }
+        // Points past the last tile row fill no tile.
+        let polar = |i| {
+            let (x, y) = crate::world::lnglat_to_metres(0.0, 89.0 + i as f64 / 1e6);
+            point(i, x, y)
+        };
+        let feats = table(&(0..9_000).map(polar).collect::<Vec<_>>());
+        assert_eq!(busiest_tile((0..9_000).into_par_iter(), &feats, 1e6), 1);
     }
 
     /// #947: points held from a coarser level with a larger share leave the
@@ -4357,11 +4245,10 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &DensityBudgetConfig::default().with_drop_rate(1000.0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
         let kept = |level: u8, range: std::ops::Range<usize>| {
-            out.duplicating_at_level(level)
+            out.drawn_at_level(level)
                 .iter()
                 .filter(|i| range.contains(i))
                 .count()
@@ -4376,8 +4263,7 @@ mod tests {
     #[test]
     fn tile_target_only_raises_a_points_budget() {
         let kept = |budget| {
-            let (dense, sparse) =
-                dense_and_sparse_kept(budget, (Crs::Epsg3857, GSD_TILE_BASE, 1.0));
+            let (dense, sparse) = dense_and_sparse_kept(budget, (GSD_TILE_BASE, 1.0));
             dense + sparse
         };
         let base = DensityBudgetConfig::default();
@@ -4417,7 +4303,6 @@ mod tests {
                 &gsds,
                 &AssignConfig::default(),
                 cfg,
-                Crs::Epsg3857,
                 GSD_TILE_BASE,
             )
         };
@@ -4458,13 +4343,14 @@ mod tests {
         for z in [2u8, 4, 9, 13] {
             for (lng, lat) in points {
                 let t = crate::tile::lng_lat_to_tile(lng, lat, z);
-                let block = tile_of(&super_cell(lng, lat, side(z), Crs::Epsg4326));
+                let (x, y) = crate::world::lnglat_to_metres(lng, lat);
+                let block = tile_of(&super_cell(x, y, side(z)));
                 assert_eq!(block, tile(t.x.into(), t.y.into()), "z{z} {lng},{lat}");
             }
         }
         // A cell holds its north edge, as a tile does: y = 0 is the top of
         // the z4 tile row south of the equator, and anything north of it is not.
-        let at = |y: f64| tile_of(&super_cell(100.0, y, side(4), Crs::Epsg3857));
+        let at = |y: f64| tile_of(&super_cell(100.0, y, side(4)));
         assert_eq!((at(0.0), at(1e-3)), (tile(8, 8), tile(8, 7)));
     }
 
@@ -4480,7 +4366,7 @@ mod tests {
         let g = 1i64 << 31;
         let mut keys: Vec<SuperCell> = [(g, g), (g, g + 8), (g + 1, g), (g + 1, g + 8)]
             .iter()
-            .map(|&(x, y)| super_cell(at(x) - HALF, HALF - at(y), side, Crs::Epsg3857))
+            .map(|&(x, y)| super_cell(at(x) - HALF, HALF - at(y), side))
             .collect();
         keys.sort_unstable();
         let tiles: Vec<u128> = keys.iter().map(tile_of).collect();
@@ -4515,7 +4401,6 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.5, 1.0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
         let empty = |level: usize| {
@@ -4555,12 +4440,11 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 1.0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
 
         let counts: Vec<usize> = (0..num_levels)
-            .map(|l| out.duplicating_at_level(l).len())
+            .map(|l| out.drawn_at_level(l).len())
             .collect();
         // Canonical keeps everything.
         assert_eq!(counts[finest], n, "canonical must keep all features");
@@ -4599,12 +4483,11 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 1.5),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
 
         // Budget(0) = 1024/2 = 512 < 1024 → binds.
-        assert_eq!(out.duplicating_at_level(0).len(), 512, "level-0 budget");
+        assert_eq!(out.drawn_at_level(0).len(), 512, "level-0 budget");
         // All high-key features present at the coarsest level.
         let high_at_0 = out
             .assignments
@@ -4641,7 +4524,6 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(true, 2.0, 2.0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
 
@@ -4667,7 +4549,7 @@ mod tests {
     #[test]
     fn budget_canonical_never_dropped() {
         // Whatever the budget does at coarse levels, the finest level keeps every
-        // feature (spec §2.4 canonical fidelity).
+        // feature (spec §2.3 canonical fidelity).
         let n = 4000usize;
         let num_levels = 5u8;
         let finest = num_levels - 1;
@@ -4682,15 +4564,11 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &DensityBudgetConfig::default().with_tile_target(0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
-        assert!(
-            out.duplicating_at_level(0).len() < n,
-            "the budget must bind"
-        );
+        assert!(out.drawn_at_level(0).len() < n, "the budget must bind");
         assert_eq!(
-            out.duplicating_at_level(finest).len(),
+            out.drawn_at_level(finest).len(),
             n,
             "canonical level must contain every feature"
         );
@@ -4711,11 +4589,10 @@ mod tests {
             &gsds,
             &AssignConfig::default(),
             &DensityBudgetConfig::default().with_tile_target(0),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
         let counts: Vec<usize> = (0..num_levels)
-            .map(|l| out.duplicating_at_level(l).len())
+            .map(|l| out.drawn_at_level(l).len())
             .collect();
         // 10000/1.75^4 = 1066, /1.75^3 = 1866, /1.75^2 = 3265, /1.75 = 5714.
         assert_eq!(counts, vec![1066, 1866, 3265, 5714, n]);
@@ -4728,19 +4605,13 @@ mod tests {
             .map(|i| point(i, (i % 20) as f64 * 100.0, (i / 20) as f64 * 100.0))
             .collect();
         let gsds = [gsd(2), gsd(4), gsd(6)];
-        let cw = assign_levels(
-            &table(&feats),
-            &gsds,
-            &AssignConfig::default(),
-            Crs::Epsg3857,
-        );
+        let cw = assign_levels(&table(&feats), &gsds, &AssignConfig::default());
         let out = apply_density_budget(
             &cw,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(false, 2.0, 1.5),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
         assert_eq!(
@@ -5039,14 +4910,13 @@ mod tests {
             .collect();
         let gsds: Vec<f64> = (3u32..=12).map(gsd).collect();
         let config = AssignConfig::default();
-        let cw = assign_levels(&table(&feats), &gsds, &config, Crs::Epsg3857);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
         let out = apply_density_budget(
             &cw,
             &table(&feats),
             &gsds,
             &config,
             &DensityBudgetConfig::default(),
-            Crs::Epsg3857,
             GSD_TILE_BASE,
         );
         assert_ne!(
@@ -5074,7 +4944,6 @@ mod tests {
             &table(&feats),
             config.sort_direction,
             gsds[level],
-            Crs::Epsg3857,
             gamma,
         );
 
@@ -5082,13 +4951,13 @@ mod tests {
             .iter()
             .map(|f| Priority::new(f.row(), config.sort_direction))
             .collect();
-        let super_size = gsd_to_coord_units(gsds[level], Crs::Epsg3857) * SUPERCELL_GSD_FACTOR;
+        let super_size = gsds[level] * SUPERCELL_GSD_FACTOR;
         let mut cells: std::collections::BTreeMap<SuperCell, Vec<usize>> =
             std::collections::BTreeMap::new();
         for &i in &cands {
             let (cx, cy) = feats[i].center();
             cells
-                .entry(super_cell(cx, cy, super_size, Crs::Epsg3857))
+                .entry(super_cell(cx, cy, super_size))
                 .or_default()
                 .push(i);
         }
@@ -5117,7 +4986,7 @@ mod tests {
             .iter()
             .map(|&(x, y)| {
                 let (cx, cy) = ((x as f64 + 0.5) * side, (y as f64 + 0.5) * side);
-                super_cell(cx, cy, side, Crs::Epsg3857)
+                super_cell(cx, cy, side)
             })
             .collect();
         keys.sort_unstable();
@@ -5191,17 +5060,16 @@ mod tests {
         // antimeridian. Our bbox math hands assignment the inflated bbox
         // [-179.95, -0.05, 179.95, 0.05] (diag ≈ 359.9°), so the polygon
         // clears every visibility gate and wins the coarsest level.
-        let inflated = poly(0, -179.95, -0.05, 179.95, 0.05);
+        let inflated = poly_deg(0, -179.95, -0.05, 179.95, 0.05);
         // The same feature's *true* extent, expressed unwrapped past 180°
         // (diag ≈ 0.14°): gated out of level 0 (gate = 2·gsd(2) ≈ 0.18°),
         // eligible only at the finest level.
-        let true_extent = poly(1, 179.95, -0.05, 180.05, 0.05);
+        let true_extent = poly_deg(1, 179.95, -0.05, 180.05, 0.05);
         let gsds = [gsd(2), gsd(6)];
         let out = assign_levels(
             &table(&[inflated, true_extent]),
             &gsds,
             &AssignConfig::default(),
-            Crs::Epsg4326,
         );
         assert_eq!(
             out.assignments[0].min_level, 0,
@@ -5221,15 +5089,10 @@ mod tests {
         // hemisphere. The feature therefore competes in a grid cell at the
         // prime meridian, and its huge bbox diagonal out-ranks any genuine
         // local feature sharing that cell.
-        let antimeridian = poly(0, -179.9, -0.1, 179.9, 0.1); // center (0, 0)
-        let local = poly(1, -0.5, -0.5, 0.5, 0.5); // genuinely at (0, 0)
+        let antimeridian = poly_deg(0, -179.9, -0.1, 179.9, 0.1); // center (0, 0)
+        let local = poly_deg(1, -0.5, -0.5, 0.5, 0.5); // genuinely at (0, 0)
         let gsds = [gsd(2), gsd(6)];
-        let out = assign_levels(
-            &table(&[antimeridian, local]),
-            &gsds,
-            &thinning_cfg(),
-            Crs::Epsg4326,
-        );
+        let out = assign_levels(&table(&[antimeridian, local]), &gsds, &thinning_cfg());
         assert_eq!(
             out.assignments[0].min_level, 0,
             "PIN: antimeridian feature wins the prime-meridian cell"
@@ -5323,15 +5186,14 @@ mod tests {
         let gsds = [gsd(2), gsd(5), gsd(8), gsd(11), gsd(14)];
         let cfg = AssignConfig::default();
 
-        let unbounded = assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg3857);
-        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, Crs::Epsg3857, 1, &[]);
+        let unbounded = assign_levels(&table(&feats), &gsds, &cfg);
+        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &[]);
         assert_eq!(unbounded.assignments, bounded.assignments);
         assert_eq!(unbounded.num_levels, bounded.num_levels);
 
         // An intermediate budget (some multi-level waves) must also match.
         let mid_budget = 200 * GRID_ENTRY_EST_BYTES;
-        let mid =
-            assign_levels_bounded(&table(&feats), &gsds, &cfg, Crs::Epsg3857, mid_budget, &[]);
+        let mid = assign_levels_bounded(&table(&feats), &gsds, &cfg, mid_budget, &[]);
         assert_eq!(unbounded.assignments, mid.assignments);
     }
 
@@ -5343,7 +5205,7 @@ mod tests {
         let mut feats: Vec<AssignFeature> = Vec::new();
         for i in 0..200 {
             let base = (i % 20) as f64 * 0.01;
-            feats.push(poly(
+            feats.push(poly_deg(
                 i,
                 base,
                 base,
@@ -5359,8 +5221,8 @@ mod tests {
             Representation::Square,
             Representation::Geometry,
         ];
-        let unbounded = assign_levels_banded(&table(&feats), &gsds, &cfg, Crs::Epsg4326, &reprs);
-        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, Crs::Epsg4326, 1, &reprs);
+        let unbounded = assign_levels_banded(&table(&feats), &gsds, &cfg, &reprs);
+        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &reprs);
         assert_eq!(unbounded.assignments, bounded.assignments);
         assert!(
             unbounded.assignments.iter().any(|a| a.min_level == 0),
@@ -5375,11 +5237,11 @@ mod tests {
         // A polygon far below the coarse level's visibility gate: normally
         // stuck at the finest level, but eligible at a point-band level
         // (where it is rendered as a dot).
-        let small = poly(0, 0.0, 0.0, 0.001, 0.001);
+        let small = poly_deg(0, 0.0, 0.0, 0.001, 0.001);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
 
-        let plain = assign_levels(&table(&[small]), &gsds, &cfg, Crs::Epsg4326);
+        let plain = assign_levels(&table(&[small]), &gsds, &cfg);
         assert_eq!(
             plain.assignments[0].min_level, 1,
             "precondition: gated out of the coarse level without a band"
@@ -5389,7 +5251,6 @@ mod tests {
             &table(&[small]),
             &gsds,
             &cfg,
-            Crs::Epsg4326,
             &[Representation::Point, Representation::Geometry],
         );
         assert_eq!(
@@ -5401,25 +5262,19 @@ mod tests {
     #[test]
     fn banded_empty_flags_match_plain_assign() {
         let feats = [
-            poly(0, 0.0, 0.0, 5.0, 5.0),
-            poly(1, 10.0, 10.0, 10.001, 10.001),
+            poly_deg(0, 0.0, 0.0, 5.0, 5.0),
+            poly_deg(1, 10.0, 10.0, 10.001, 10.001),
         ];
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
         assert_eq!(
-            assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg4326).assignments,
-            assign_levels_banded(&table(&feats), &gsds, &cfg, Crs::Epsg4326, &[]).assignments
+            assign_levels(&table(&feats), &gsds, &cfg).assignments,
+            assign_levels_banded(&table(&feats), &gsds, &cfg, &[]).assignments
         );
         assert_eq!(
-            assign_levels(&table(&feats), &gsds, &cfg, Crs::Epsg4326).assignments,
-            assign_levels_banded(
-                &table(&feats),
-                &gsds,
-                &cfg,
-                Crs::Epsg4326,
-                &[Representation::Geometry; 3]
-            )
-            .assignments
+            assign_levels(&table(&feats), &gsds, &cfg).assignments,
+            assign_levels_banded(&table(&feats), &gsds, &cfg, &[Representation::Geometry; 3])
+                .assignments
         );
     }
 
@@ -5429,15 +5284,14 @@ mod tests {
         // level: with the band, only ONE wins the cell (the other stays
         // finer) — proof the point grid (point_thinning factor) applies
         // rather than every polygon passing the bypassed gate.
-        let a = poly(0, 0.0, 0.0, 0.002, 0.002);
-        let b = poly(1, 0.003, 0.003, 0.004, 0.004);
+        let a = poly_deg(0, 0.0, 0.0, 0.002, 0.002);
+        let b = poly_deg(1, 0.003, 0.003, 0.004, 0.004);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
         let out = assign_levels_banded(
             &table(&[a, b]),
             &gsds,
             &cfg,
-            Crs::Epsg4326,
             &[Representation::Point, Representation::Geometry],
         );
         let coarse = out.assignments.iter().filter(|x| x.min_level == 0).count();
@@ -5456,12 +5310,12 @@ mod tests {
         // cells (1×gsd(2) ≈ 0.088 deg) but the SAME point-thinning cell
         // (4×gsd(2) ≈ 0.35 deg). A square band must admit BOTH — gate
         // bypassed, but thinning on the polygon grid, not the point grid.
-        let a = poly(0, 0.0, 0.0, 0.001, 0.001);
-        let b = poly(1, 0.15, 0.0, 0.151, 0.001);
+        let a = poly_deg(0, 0.0, 0.0, 0.001, 0.001);
+        let b = poly_deg(1, 0.15, 0.0, 0.151, 0.001);
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
 
-        let plain = assign_levels(&table(&[a, b]), &gsds, &cfg, Crs::Epsg4326);
+        let plain = assign_levels(&table(&[a, b]), &gsds, &cfg);
         assert!(
             plain.assignments.iter().all(|x| x.min_level == 1),
             "precondition: both gated out of the coarse level without a band"
@@ -5471,7 +5325,6 @@ mod tests {
             &table(&[a, b]),
             &gsds,
             &cfg,
-            Crs::Epsg4326,
             &[Representation::Square, Representation::Geometry],
         );
         assert!(
@@ -5485,7 +5338,6 @@ mod tests {
             &table(&[a, b]),
             &gsds,
             &cfg,
-            Crs::Epsg4326,
             &[Representation::Point, Representation::Geometry],
         );
         assert_eq!(
@@ -5504,20 +5356,16 @@ mod tests {
         // A sub-gate line stays gated at a point-band level: the band selects
         // the POLYGON representation only.
         let line = AssignFeature {
-            index: 0,
-            bbox: [0.0, 0.0, 0.001, 0.001],
             kind: FeatureKind::Line,
-            sort_key: None,
-            entry_level: None,
+            ..poly_deg(0, 0.0, 0.0, 0.001, 0.001)
         };
         let gsds = [gsd(2), gsd(12)];
         let cfg = AssignConfig::default();
-        let plain = assign_levels(&table(&[line]), &gsds, &cfg, Crs::Epsg4326);
+        let plain = assign_levels(&table(&[line]), &gsds, &cfg);
         let banded = assign_levels_banded(
             &table(&[line]),
             &gsds,
             &cfg,
-            Crs::Epsg4326,
             &[Representation::Point, Representation::Geometry],
         );
         assert_eq!(plain.assignments, banded.assignments);

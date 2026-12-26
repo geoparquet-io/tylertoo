@@ -235,7 +235,7 @@ pub fn fuzz_geoparquet_wkb(bytes: &[u8]) -> Result<Option<Geometry<f64>>> {
         .as_ref()
         .and_then(crate::overview::convert::scan_feature);
     assert_eq!(
-        in_place.map(|(k, b)| (k, b.map(f64::to_bits))),
+        in_place.map(|(k, b, _)| (k, b.map(f64::to_bits))),
         via_decode.map(|(k, b)| (k, b.map(f64::to_bits))),
         "the in-place pass-1 scan disagrees with decode-then-scan"
     );

@@ -55,9 +55,9 @@ FIXTURES = Path(os.environ.get("FIXTURE_DIR", ROOT / "tests/fixtures/realdata"))
 BASELINE = Path(__file__).resolve().parent / "ci_baseline.json"
 
 CASES = [
-    ("polygons", "open-buildings.parquet", ["--mode", "duplicating"]),
-    ("lines", "road-detections.parquet", ["--mode", "duplicating"]),
-    ("admin", "fieldmaps-madagascar-adm4.parquet", ["--mode", "duplicating"]),
+    ("polygons", "open-buildings.parquet", []),
+    ("lines", "road-detections.parquet", []),
+    ("admin", "fieldmaps-madagascar-adm4.parquet", []),
 ]
 MIN_Z, MAX_Z = "0", "14"
 DEFAULT_TOLERANCE = 0.02
@@ -82,7 +82,7 @@ def convert_signature(report: dict) -> dict:
     """Deterministic structural fingerprint of an `overview --report`."""
     return {
         "input_features": report.get("input_features"),
-        "total_rows": report.get("total_rows"),
+        "drawn_features": report.get("drawn_features"),
         "total_vertices": report.get("total_vertices"),
         "levels": [
             {

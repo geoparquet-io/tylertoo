@@ -6,7 +6,7 @@
 //! geometries × arbitrary valid configurations at the pure stages:
 //!
 //! - **assign** ([`assign_levels`]): structural invariants (parallel output,
-//!   bounded levels, exact partitioning across levels, canonical
+//!   bounded levels, each feature entering at one level, canonical
 //!   completeness), determinism, and input-order independence.
 //! - **visibility gate**: a stricter gate never yields MORE rows at the
 //!   coarsest level (monotonicity).
@@ -48,7 +48,7 @@ use geo::{Geometry, LineString, MultiLineString, Point};
 use proptest::prelude::*;
 
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels, AssignConfig, AssignFeature, Assignment, BudgetKinds, Crs,
+    apply_density_budget, assign_levels, AssignConfig, AssignFeature, Assignment, BudgetKinds,
     DensityBudgetConfig, FeatureKind, FeatureTable, SortDirection, MIN_DENSITY_LEVEL_FEATURES,
 };
 use tylertoo_core::internal::overview::cluster::{
@@ -173,10 +173,6 @@ fn level_gsds() -> impl Strategy<Value = Vec<f64>> {
     (0u32..12, 1usize..6).prop_map(|(z0, n)| (0..n).map(|i| gsd(z0 + i as u32)).collect())
 }
 
-fn crs() -> impl Strategy<Value = Crs> {
-    prop_oneof![Just(Crs::Epsg3857), Just(Crs::Epsg4326)]
-}
-
 /// Any subset of the geometry kinds the budget thins (#745), the empty one
 /// included.
 fn budget_kinds() -> impl Strategy<Value = BudgetKinds> {
@@ -230,18 +226,17 @@ proptest! {
     /// - output is parallel to the input (same length, index echoed);
     /// - every `min_level` is within `[0, num_levels)`;
     /// - every feature is assigned to EXACTLY one level: the per-level
-    ///   partitioning sets are disjoint and their sizes sum to the input
+    ///   entering sets are disjoint and their sizes sum to the input
     ///   row count (nothing dropped, nothing duplicated);
-    /// - duplicating counts are monotone non-decreasing with level and the
-    ///   finest (canonical) level contains every feature (spec §2.4).
+    /// - drawn counts are monotone non-decreasing with level and the
+    ///   finest (canonical) level contains every feature (spec §2.3).
     #[test]
     fn assign_structural_invariants(
         feats in features(48),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
     ) {
-        let out = assign_levels(&table(&feats), &gsds, &config, crs);
+        let out = assign_levels(&table(&feats), &gsds, &config);
         let num_levels = gsds.len() as u8;
 
         prop_assert_eq!(out.num_levels, num_levels);
@@ -255,19 +250,19 @@ proptest! {
         let mut total = 0usize;
         let mut prev_dup = 0usize;
         for level in 0..num_levels {
-            let part = out.partitioning_at_level(level);
+            let part = out.entering_at_level(level);
             total += part.len();
-            let dup = out.duplicating_at_level(level).len();
-            prop_assert!(dup >= prev_dup, "duplicating counts must be monotone");
+            let dup = out.drawn_at_level(level).len();
+            prop_assert!(dup >= prev_dup, "drawn counts must be monotone");
             prop_assert_eq!(
                 dup, total,
-                "duplicating(L) must equal the union of partitions 0..=L"
+                "drawn(L) must equal the union of entering 0..=L"
             );
             prev_dup = dup;
         }
         prop_assert_eq!(total, feats.len(), "partition must cover every row exactly once");
         prop_assert_eq!(
-            out.duplicating_at_level(num_levels - 1).len(),
+            out.drawn_at_level(num_levels - 1).len(),
             feats.len(),
             "canonical level must contain every feature"
         );
@@ -286,13 +281,12 @@ proptest! {
             }),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
     ) {
-        let a = assign_levels(&table(&feats), &gsds, &config, crs);
-        let b = assign_levels(&table(&feats), &gsds, &config, crs);
+        let a = assign_levels(&table(&feats), &gsds, &config);
+        let b = assign_levels(&table(&feats), &gsds, &config);
         prop_assert_eq!(a.assignments.clone(), b.assignments.clone(), "same input must reproduce byte-identically");
 
-        let c = assign_levels(&table(&shuffled), &gsds, &config, crs);
+        let c = assign_levels(&table(&shuffled), &gsds, &config);
         prop_assert_eq!(
             min_level_map(&a),
             min_level_map(&c),
@@ -308,16 +302,15 @@ proptest! {
         feats in features(48),
         gsds in level_gsds(),
         config in assign_config(),
-        crs in crs(),
         bump in 0.0..16.0f64,
     ) {
         let stricter = config
             .with_line_visibility(config.line_visibility + bump)
             .with_polygon_visibility(config.polygon_visibility + bump);
-        let base = assign_levels(&table(&feats), &gsds, &config, crs);
-        let gated = assign_levels(&table(&feats), &gsds, &stricter, crs);
+        let base = assign_levels(&table(&feats), &gsds, &config);
+        let gated = assign_levels(&table(&feats), &gsds, &stricter);
         prop_assert!(
-            gated.duplicating_at_level(0).len() <= base.duplicating_at_level(0).len(),
+            gated.drawn_at_level(0).len() <= base.drawn_at_level(0).len(),
             "a stricter visibility gate must never yield MORE coarsest-level rows"
         );
     }
@@ -335,7 +328,7 @@ proptest! {
     /// - a feature is never PROMOTED to a coarser level than cell-winner
     ///   assigned (the budget only defers);
     /// - every non-canonical level respects its budget ceiling;
-    /// - the canonical level keeps every feature (spec §2.4);
+    /// - the canonical level keeps every feature (spec §2.3);
     /// - `enabled = false` is a byte-for-byte identity;
     /// - the whole stage is deterministic.
     #[test]
@@ -344,11 +337,10 @@ proptest! {
         gsds in level_gsds(),
         config in assign_config(),
         budget in budget_config(),
-        crs in crs(),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
-        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
+        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
         prop_assert_eq!(out.assignments.clone(), out2.assignments.clone(), "budget must be deterministic");
 
         prop_assert_eq!(out.assignments.len(), feats.len());
@@ -365,7 +357,7 @@ proptest! {
         }
 
         prop_assert_eq!(
-            out.duplicating_at_level(num_levels as u8 - 1).len(),
+            out.drawn_at_level(num_levels as u8 - 1).len(),
             feats.len(),
             "canonical level must keep every feature"
         );
@@ -382,7 +374,7 @@ proptest! {
         if budget.enabled && budget.drop_rate > 1.0 && n_budgeted > 0 && num_levels >= 2 {
             for level in 0..num_levels - 1 {
                 let count = out
-                    .duplicating_at_level(level as u8)
+                    .drawn_at_level(level as u8)
                     .into_iter()
                     .filter(|&i| budgeted(i))
                     .count();
@@ -402,7 +394,7 @@ proptest! {
 
     /// "Stricter thinning never yields MORE rows", stated on the knob where
     /// it is actually an invariant: a larger `drop_rate` imposes a smaller
-    /// per-level ceiling, so every level's duplicating count is monotone
+    /// per-level ceiling, so every level's drawn count is monotone
     /// non-increasing in the drop rate.
     #[test]
     fn density_budget_drop_rate_monotone(
@@ -413,19 +405,18 @@ proptest! {
         factor in 1.01..2.0f64,
         gamma in 1.0..3.0f64,
         kinds in budget_kinds(),
-        crs in crs(),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
         let mk = |drop_rate: f64| DensityBudgetConfig::default()
             .with_enabled(true)
             .with_drop_rate(drop_rate)
             .with_gamma(gamma)
             .with_kinds(kinds);
-        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), crs, GSD_TILE_BASE);
-        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), crs, GSD_TILE_BASE);
+        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), GSD_TILE_BASE);
+        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), GSD_TILE_BASE);
         for level in 0..gsds.len() as u8 {
             prop_assert!(
-                strict.duplicating_at_level(level).len() <= loose.duplicating_at_level(level).len(),
+                strict.drawn_at_level(level).len() <= loose.drawn_at_level(level).len(),
                 "a stricter drop_rate must never yield MORE rows at level {level}"
             );
         }
@@ -457,15 +448,15 @@ proptest! {
         let budget = DensityBudgetConfig::default()
             .with_drop_rate(100.0)
             .with_tile_target(target);
-        let cw = assign_levels(&table(&feats), &gsds, &config, Crs::Epsg3857);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
         let out = apply_density_budget(
-            &cw, &table(&feats), &gsds, &config, &budget, Crs::Epsg3857, GSD_TILE_BASE,
+            &cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE,
         );
         for level in 0..gsds.len() as u8 {
             let per_tile = |a: &Assignment| {
                 let side = 40_075_016.685_578_49 / f64::from(1u32 << level);
                 let mut tiles: HashMap<(i64, i64), usize> = HashMap::new();
-                for i in a.duplicating_at_level(level) {
+                for i in a.drawn_at_level(level) {
                     let [x, y, ..] = feats[i].bbox;
                     let at = |v: f64| ((v + 20_037_508.342_789_244) / side).floor() as i64;
                     *tiles.entry((at(x), at(y))).or_default() += 1;
@@ -518,12 +509,11 @@ proptest! {
         gsds in level_gsds(),
         config in assign_config(),
         budget in budget_config(),
-        crs in crs(),
         ops in prop::collection::vec(accumulate_op(), 0..3),
         seed_values in prop::collection::vec(prop::option::of(-1e6..1e6f64), 0..(3 * 48)),
     ) {
-        let cw = assign_levels(&table(&feats), &gsds, &config, crs);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, crs, GSD_TILE_BASE);
+        let cw = assign_levels(&table(&feats), &gsds, &config);
+        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
         let min_levels: Vec<u8> = out.assignments.iter().map(|a| a.min_level).collect();
 
         // Per-spec value columns, parallel to features (cycled from the pool).
@@ -535,7 +525,7 @@ proptest! {
             })
             .collect();
 
-        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &config, crs, &values, &ops);
+        let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &config, &values, &ops);
         prop_assert_eq!(tables.len(), gsds.len());
 
         // The §12.1 invariant must hold — a failure here is a producer bug.
@@ -626,7 +616,6 @@ proptest! {
         degenerate_gsd in any::<bool>(),
         config in assign_config(),
         params in coalesce_params(),
-        crs in crs(),
     ) {
         let gsd_m = if degenerate_gsd { 0.0 } else { gsd(zoom) };
         let params = if degenerate_gsd {
@@ -646,8 +635,8 @@ proptest! {
             })
             .collect();
 
-        let out = coalesce_level_lines(&inputs, gsd_m, crs, &config, &params);
-        let out2 = coalesce_level_lines(&inputs, gsd_m, crs, &config, &params);
+        let out = coalesce_level_lines(&inputs, gsd_m, &config, &params);
+        let out2 = coalesce_level_lines(&inputs, gsd_m, &config, &params);
         prop_assert_eq!(&out, &out2, "coalescing must be deterministic");
 
         let n = inputs.len() as i64;

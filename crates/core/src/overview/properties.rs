@@ -97,6 +97,11 @@ pub enum PropertySelectionError {
     #[non_exhaustive]
     CoveringColumn { name: String },
 
+    /// A second geometry column was named in an include list.
+    #[error("{name:?} is a second geometry column, not a property; a selection always drops it")]
+    #[non_exhaustive]
+    SecondGeometry { name: String },
+
     /// A column a tuning knob reads was excluded.
     #[error(
         "property {name:?} is excluded but {knob} reads it; keep it in the selection or \
@@ -180,19 +185,43 @@ impl PropertySelection {
     ) -> Result<Vec<usize>, PropertySelectionError> {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let geom_name = names[geom_idx];
-        let has = |n: &str| names.contains(&n);
+        if self.is_identity() {
+            // Every column of the data, a second geometry too. Not the
+            // covering, which the writer builds from the geometry.
+            let covering = crate::resolved_schema::ResolvedSchema::resolve(schema)
+                .ok()
+                .and_then(|s| s.covering().and_then(|c| c.xmin_path.first().cloned()));
+            let fields = schema.fields().iter().enumerate();
+            let data = fields.filter(|(_, f)| {
+                !super::levels::is_own_column(f) && Some(f.name()) != covering.as_ref()
+            });
+            return Ok(data.map(|(i, _)| i).collect());
+        }
+        // A column the overview format added to its file is none of the data's.
+        let position = |n: &str| {
+            (schema.fields().iter()).position(|f| f.name() == n && !super::levels::is_own_column(f))
+        };
+        let has = |n: &str| position(n).is_some();
         let properties = property_indices(schema, geom_idx);
-        let is_covering = |n: &str| {
-            names
-                .iter()
-                .position(|c| *c == n)
-                .is_some_and(|i| i != geom_idx && !properties.contains(&i))
+        let data_name = |n: &str| crate::resolved_schema::data_name(schema, n);
+        let resolved = crate::resolved_schema::ResolvedSchema::resolve(schema).ok();
+        let is_geometry = |n: &String| {
+            (resolved.as_ref()).is_some_and(|r| r.geometry_columns().contains(n)) && has(n)
+        };
+        let is_covering = |n: &String| {
+            !is_geometry(n)
+                && position(n).is_some_and(|i| i != geom_idx && !properties.contains(&i))
         };
 
         if let Some(include) = &self.include {
             for name in include {
                 if name == geom_name {
                     return Err(PropertySelectionError::GeometryColumn { name: name.clone() });
+                }
+                if is_geometry(name) {
+                    return Err(PropertySelectionError::SecondGeometry {
+                        name: data_name(name),
+                    });
                 }
                 if is_covering(name) {
                     return Err(PropertySelectionError::CoveringColumn { name: name.clone() });
@@ -202,7 +231,7 @@ impl PropertySelection {
                         name: name.clone(),
                         available: properties
                             .iter()
-                            .map(|&i| format!("{:?}", names[i]))
+                            .map(|&i| format!("{:?}", data_name(names[i])))
                             .collect::<Vec<_>>()
                             .join(", "),
                     });
@@ -227,7 +256,7 @@ impl PropertySelection {
         for (name, knob) in required {
             if name != geom_name && has(name) && !self.keeps(name) {
                 return Err(PropertySelectionError::RequiredByKnob {
-                    name: name.clone(),
+                    name: data_name(name),
                     knob: knob.clone(),
                 });
             }
