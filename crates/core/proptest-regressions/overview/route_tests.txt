@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 541665970e7ca58fdc3d2918841c94df1a5ff767a283c01a90d5c2732824583d # shrinks to input = Input { geoms: [Some(GEOMETRYCOLLECTION(POLYGON((-191.0 -91.0,-189.0 -91.0,-189.0 -89.0,-191.0 -89.0,-191.0 -91.0),(-190.3 -90.3,-189.7 -90.3,-189.7 -89.7,-190.3 -89.7,-190.3 -90.3)))), None, None, None, Some(MULTIPOLYGON(((-0.4 -0.4,0.4 -0.4,0.4 0.4,-0.4 0.4,-0.4 -0.4))))], crs: None, others: [], odd: None, rows_a_group: 1000, parts: 1 }, picks = [(2, Index(30), 0)]
+cc 9007b48661622e4d1e153eb4b842a1c6c77c5d958aad38c64f1c6c5100300473 # shrinks to input = Input { geoms: [Some(GEOMETRYCOLLECTION(POLYGON((-191.0 -91.0,-189.0 -91.0,-189.0 -89.0,-191.0 -89.0,-191.0 -91.0)))), Some(GEOMETRYCOLLECTION(POINT(0.0 0.0)))], crs: None, others: [], odd: None, rows_a_group: 1000, parts: 1 }, asked = Asked { zooms: (0, 0), collapse: Drop, limit: None, extent: 256, buffer: 0, order: "input", group_rows: 1, on: [] }, run = Run { profile: Auto, limit_mb: None, batch: 1, in_flight: 0 }, column = Index(0), (zoom, ends) = (1, [[Index(0), Index(0)], [Index(0), Index(16980497853710390)], [Index(6851234756454764118), Index(2867530464169854837)]])

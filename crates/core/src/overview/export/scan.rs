@@ -345,12 +345,7 @@ pub(super) fn size_bboxes(
             },
             |(mut bounds, mut counts), bbox| {
                 if let Some(bbox) = bbox {
-                    for extent in wrapped_extents(bbox) {
-                        match &mut bounds {
-                            Some(acc) => acc.expand(&extent),
-                            None => bounds = Some(extent),
-                        }
-                    }
+                    advertise(&mut bounds, bbox);
                     // The accumulated `bounds` above stay the true (wrapped)
                     // extent, since they become the archive's advertised bbox.
                     // PERF (#768): the predictor counts the tiles itself.
@@ -405,6 +400,17 @@ pub(super) fn wrapped_extents(bbox: &TileBounds) -> impl Iterator<Item = TileBou
             bbox.lat_max,
         )
     })
+}
+
+/// Grow what a level advertises by a feature's [`wrapped_extents`]: the one
+/// owner of a scan's bounds, read from the file or taken in pass 2.
+pub(super) fn advertise(bounds: &mut Option<TileBounds>, bbox: &TileBounds) {
+    for extent in wrapped_extents(bbox) {
+        match bounds {
+            Some(all) => all.expand(&extent),
+            None => *bounds = Some(extent),
+        }
+    }
 }
 
 /// `true` when tile `tc` lies in `ranges`.

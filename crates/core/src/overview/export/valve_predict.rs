@@ -66,7 +66,7 @@ use rayon::prelude::*;
 
 use super::coalesce_valve::{box_centre, gap_to_box, GAP_NONE};
 use super::{
-    for_each_member_key, key_to_xy, member_tiles_bound, wrapped_extents, ExportOptions, SizeValve,
+    advertise, for_each_member_key, key_to_xy, member_tiles_bound, ExportOptions, SizeValve,
     ValveScope,
 };
 use crate::tile::TileBounds;
@@ -323,13 +323,11 @@ impl FannedRows {
         self.rows.len()
     }
 
-    /// The union of the rows' [`wrapped_extents`].
-    pub(super) fn bounds(&self) -> Option<TileBounds> {
-        let extents = self.rows.iter().flat_map(|r| wrapped_extents(&r.0));
-        extents.reduce(|mut all, b| {
-            all.expand(&b);
-            all
-        })
+    /// Grow `bounds` by every row.
+    pub(super) fn advertise(&self, bounds: &mut Option<TileBounds>) {
+        for (bbox, ..) in &self.rows {
+            advertise(bounds, bbox);
+        }
     }
 }
 
@@ -694,6 +692,13 @@ impl Scan {
                     + p.hists as u64 * HIST_BYTES
             })
             .sum()
+    }
+
+    /// Bytes the tile counts hold, which every export has once it is scanned.
+    pub(super) fn count_bytes(&self) -> u64 {
+        let tile = std::mem::size_of::<(u64, u64)>() as u64 + 1;
+        let tiles = self.levels.iter().flatten().map(|p| p.counts.capacity());
+        tiles.sum::<usize>() as u64 * tile
     }
 
     /// The bytes the scan's budget leaves the predictor, set before each

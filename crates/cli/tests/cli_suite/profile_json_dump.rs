@@ -708,6 +708,10 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
             "export.stage_secs.{name} must be > 0 for a run that wrote tiles: {export_value}"
         );
     }
+    // #922: the convert took the level scan, so the export reads nothing for it.
+    for name in ["scan_read", "scan_decode", "scan_size"] {
+        assert_eq!(export_stage_field(name), 0.0, "{name}: {export_value}");
+    }
     for name in ["spill_write", "spill_read"] {
         assert!(
             export_stage_field(name) >= 0.0,

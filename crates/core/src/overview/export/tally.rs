@@ -18,9 +18,8 @@ use super::*;
 use crate::overview::levels::LevelsMeta;
 use crate::world::Grid;
 
-/// The most a tally may hold beside pass 2: half for the predictor's state, ten
-/// times what NZ's parcels need, and a quarter each for the sample rows and the
-/// queues.
+/// The most a tally may hold beside pass 2: half for the predictor's state and
+/// the tile counts, and a quarter each for the sample rows and the queues.
 const TALLY_BYTES: u64 = 4 * KEPT_SAMPLE_BYTES;
 
 /// Threads that follow the rows, a share of the levels each. A tile's state
@@ -76,16 +75,17 @@ struct Sized {
 }
 
 impl Sized {
+    /// Whether the state and the tile counts are within `room` bytes.
+    fn fits(&self, room: u64) -> bool {
+        let held = self.predict.resident_bytes() + self.predict.count_bytes();
+        !self.predict.outgrew() && held <= room
+    }
+
     fn add(&mut self, j: usize, fanned: &FannedRows, by: &Sizing) {
         self.predict.add(j, fanned, by.zooms[j], &by.options);
         let (count, bounds) = &mut self.rows[j];
         *count += fanned.len();
-        if let Some(b) = fanned.bounds() {
-            match bounds {
-                Some(acc) => acc.expand(&b),
-                None => *bounds = Some(b),
-            }
-        }
+        fanned.advertise(bounds);
     }
 }
 
@@ -204,7 +204,7 @@ impl ScanTally {
             let follow = move || {
                 for (j, rows) in rx.iter().flatten() {
                     state.add(j, &rows, &by);
-                    if state.predict.outgrew() {
+                    if !state.fits(share / 2) {
                         return None;
                     }
                 }
@@ -313,6 +313,30 @@ impl ScanTally {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many tiles of few rows have no state but their counts.
+    #[test]
+    fn a_tallys_room_covers_the_tile_counts() {
+        let by = Sizing {
+            options: ExportOptions::default(),
+            zooms: vec![6],
+            grid: plane::lonlat::plane().grid,
+            over: Default::default(),
+        };
+        let points = (0..1_000).map(|i| {
+            let (x, y) = (f64::from(i % 50) * 7.0, f64::from(i / 50) * 7.0);
+            let at = plane::lonlat::boxed(x - 170.0, y - 70.0, x - 170.0, y - 70.0);
+            (at, i as u64)
+        });
+        let rows = FannedRows::of(points, 6, &by.options).unwrap();
+        let mut state = Sized {
+            predict: valve_predict::Scan::new(1),
+            rows: vec![(0, None)],
+        };
+        state.add(0, &rows, &by);
+        assert_eq!(state.predict.resident_bytes(), 0);
+        assert!(state.fits(1 << 20) && !state.fits(8 << 10));
+    }
 
     #[test]
     #[should_panic(expected = "the tally broke")]
