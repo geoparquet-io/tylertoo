@@ -375,10 +375,6 @@ pub(super) fn resolve_export_columns(
     // per export -- never from the per-batch extraction, which would repeat
     // it for every row group of every level.
     let skipped = skipped_property_columns(schema, geom_idx, &selected);
-    let (mut published, mut feature_id) =
-        resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
-    // Only once the names resolve: a pyramid exports a band again without a
-    // `--string-property` it lacks.
     for col in &skipped {
         log::warn!(target: LOG_TARGET,
             "[export] not exporting property {:?}: its type {} has no MVT encoding \
@@ -389,8 +385,10 @@ pub(super) fn resolve_export_columns(
             col.data_type
         );
     }
-    published.withhold_counter_at_canonical(reader.meta(), &options.properties);
+    let (mut published, mut feature_id) =
+        resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
     published.exact_negatives = options.tile_format == TileFormat::Mlt;
+    published.withhold_counter_at_canonical(reader.meta(), &options.properties);
     if let Some(fid) = &mut feature_id {
         validate_feature_id_column((reader, band), fid, level_zooms)?;
     }

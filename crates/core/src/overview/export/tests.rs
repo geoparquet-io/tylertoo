@@ -12720,6 +12720,40 @@ fn wide_integers_are_reported_for_mlt() {
     assert!(wide(below, TileFormat::Mvt));
     assert!(!wide(below, TileFormat::Mlt));
     assert!(wide(-(1_i64 << 53) - 1, TileFormat::Mlt));
+    // Merged lines give the finest level names of its own.
+    let (lines, overview) = (
+        tempfile::NamedTempFile::new().unwrap(),
+        tempfile::NamedTempFile::new().unwrap(),
+    );
+    let line = |x: f64| LineString::from(vec![(x, 10.0), (x + 5.0, 10.0)]);
+    crate::overview::testutil::write_input_columns(
+        lines.path(),
+        &[0.0, 5.0].map(|x| Some(Geometry::LineString(line(x)))),
+        false,
+        vec![(
+            Field::new("wide", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![below, below])),
+        )],
+    );
+    let converted = crate::overview::convert::ConvertOptions::pre_964().with_levels(
+        crate::overview::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 1,
+        },
+    );
+    crate::overview::convert::convert_to_overviews(lines.path(), overview.path(), &converted)
+        .unwrap();
+    for (format, warns) in [(TileFormat::Mvt, true), (TileFormat::Mlt, false)] {
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(overview.path(), tout.path(), &options).unwrap();
+        assert!(decoded_coalesced_counts(tout.path()).contains(&(0, Some(2))));
+        assert_eq!(
+            (report.diagnostics.iter())
+                .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+            warns,
+            "{format}"
+        );
+    }
 }
 
 /// #953: a `--feature-id` past 2^53 is reported once, however many levels
