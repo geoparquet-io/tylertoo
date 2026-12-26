@@ -43,7 +43,7 @@ use crate::ioverlay_clip::SERIAL_SOLVER;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::core::solver::Solver;
+use i_overlay::core::solver::{Solver, Strategy};
 use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::i_shape::int::shape::IntShapes;
 use std::collections::HashMap;
@@ -220,18 +220,29 @@ fn union_shapes(mut overlay: Overlay<i32>, giant: bool) -> IntShapes<i32> {
 }
 
 fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<TileRing>> {
-    overlay_polygons_from(parts, scale, GIANT_EDGES)
+    overlay_polygons_from(parts, scale, FRAG_EDGES, GIANT_EDGES)
 }
 
-/// [`overlay_polygons`], in parallel from `giant_edges` input edges.
+/// Input edges from which `i_overlay` splits by fragments, as it does by
+/// itself above 32,000 segments. Every strategy finds the same intersections
+/// (#922: the same rings on 5 M tile unions); this one is the fastest from
+/// about here.
+const FRAG_EDGES: usize = 1 << 11;
+
+/// [`overlay_polygons`], by fragments from `frag_edges` input edges and in
+/// parallel from `giant_edges`.
 fn overlay_polygons_from<P: AsRef<[TileRing]>>(
     parts: &[P],
     scale: i32,
+    frag_edges: usize,
     giant_edges: usize,
 ) -> Vec<Vec<TileRing>> {
     let edges: usize = parts.iter().flat_map(|p| p.as_ref()).map(|r| r.len()).sum();
-    let mut overlay: Overlay<i32> =
-        Overlay::new_custom(edges, IntOverlayOptions::ogc(), SERIAL_SOLVER);
+    let mut solver = SERIAL_SOLVER;
+    if edges >= frag_edges {
+        solver.strategy = Strategy::Frag;
+    }
+    let mut overlay: Overlay<i32> = Overlay::new_custom(edges, IntOverlayOptions::ogc(), solver);
     let mut contour: Vec<IntPoint<i32>> = Vec::new();
     for rings in parts.iter().map(AsRef::as_ref) {
         for (i, ring) in rings.iter().enumerate() {
@@ -2245,12 +2256,71 @@ mod tests {
     /// Returns the vertices drawn.
     fn assert_parallel_matches(what: &str, parts: &[Vec<TileRing>]) -> usize {
         let [drawn, _] = [2, 1].map(|scale| {
-            let serial = overlay_polygons_from(parts, scale, usize::MAX);
-            let parallel = overlay_polygons_from(parts, scale, 0);
+            let serial = overlay_polygons_from(parts, scale, usize::MAX, usize::MAX);
+            let parallel = overlay_polygons_from(parts, scale, usize::MAX, 0);
             assert!(serial == parallel, "{what}, scale {scale}");
             serial.iter().flatten().map(Vec::len).sum()
         });
         drawn
+    }
+
+    /// Parcels on a jittered lattice share edges; `tear` moves some of
+    /// their corners, so neighbours cross, overlap or gape.
+    fn torn_parcels(
+        next: &mut impl FnMut(i32) -> i32,
+        n: i32,
+        cell: i32,
+        tear: i32,
+    ) -> Vec<Vec<TileRing>> {
+        let corner: Vec<(i32, i32)> = (0..(n + 1) * (n + 1))
+            .map(|i| {
+                let (x, y) = (i % (n + 1) * cell, i / (n + 1) * cell);
+                (x + next(cell / 2), y + next(cell / 2))
+            })
+            .collect();
+        let mut parts: Vec<Vec<TileRing>> = Vec::new();
+        for i in 0..n * n {
+            let at = |dx, dy| corner[((i / n + dy) * (n + 1) + i % n + dx) as usize];
+            let mut pts = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+            if next(100) < tear {
+                pts[next(4) as usize].0 += next(2 * cell) - cell;
+            }
+            if next(5) > 1 {
+                parts.push(vec![ring(&pts)]);
+            }
+        }
+        // Fans of thin triangles: many edges end at one vertex.
+        for _ in 0..next(40) {
+            let hub = corner[next(n * n) as usize];
+            for _ in 0..next(60) {
+                let far = |r: i32| (hub.0 + r - 100, hub.1 - 60);
+                let r = next(200);
+                parts.push(vec![ring(&[hub, far(r), far(r + 1 + next(6))])]);
+            }
+        }
+        parts
+    }
+
+    /// The split strategy changes no ring and no order.
+    #[test]
+    fn a_fragmented_union_is_the_listed_one() {
+        let mut seed = 0x922_u64;
+        let mut next = move |n: i32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i32 % n
+        };
+        for case in 0..std::env::var("FRAG_CASES").map_or(300, |n| n.parse().unwrap()) {
+            let (n, cell) = (2 + next(40), 4 + next(60));
+            let tear = [0, 3, 40][case % 3];
+            let parts = torn_parcels(&mut next, n, cell, tear);
+            for scale in [2, 1] {
+                let auto = overlay_polygons_from(&parts, scale, usize::MAX, usize::MAX);
+                let frag = overlay_polygons_from(&parts, scale, 0, usize::MAX);
+                assert!(auto == frag, "case {case}, scale {scale}");
+            }
+        }
     }
 
     /// #922: a giant union's parallel solver returns the serial one's rings,
@@ -2267,36 +2337,9 @@ mod tests {
         };
         let cases = std::env::var("GIANT_CASES").map_or(3, |n| n.parse().unwrap());
         for case in 0..cases {
-            // Parcels on a jittered lattice share edges; `tear` moves some of
-            // their corners, so neighbours cross, overlap or gape.
             let (cell, tear) = ([8, 12, 20][case % 3], [0, 3, 40][(case + case / 3) % 3]);
             let n = 290 + next(60);
-            let corner: Vec<(i32, i32)> = (0..(n + 1) * (n + 1))
-                .map(|i| {
-                    let (x, y) = (i % (n + 1) * cell, i / (n + 1) * cell);
-                    (x + next(cell / 2), y + next(cell / 2))
-                })
-                .collect();
-            let mut parts: Vec<Vec<TileRing>> = Vec::new();
-            for i in 0..n * n {
-                let at = |dx, dy| corner[((i / n + dy) * (n + 1) + i % n + dx) as usize];
-                let mut pts = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
-                if next(100) < tear {
-                    pts[next(4) as usize].0 += next(2 * cell) - cell;
-                }
-                if next(5) > 1 {
-                    parts.push(vec![ring(&pts)]);
-                }
-            }
-            // Fans of thin triangles: many edges end at one vertex.
-            for _ in 0..next(40) {
-                let hub = corner[next(n * n) as usize];
-                for _ in 0..next(60) {
-                    let far = |r: i32| (hub.0 + r - 100, hub.1 - 60);
-                    let r = next(200);
-                    parts.push(vec![ring(&[hub, far(r), far(r + 1 + next(6))])]);
-                }
-            }
+            let parts = torn_parcels(&mut next, n, cell, tear);
             let drawn = assert_parallel_matches(&format!("case {case}"), &parts);
             assert!(drawn > 1 << 16, "case {case} draws only {drawn} vertices");
         }
