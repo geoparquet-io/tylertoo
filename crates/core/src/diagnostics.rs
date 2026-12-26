@@ -143,10 +143,10 @@ pub enum Diagnostic {
         name: String,
         data_type: String,
     },
-    /// An integer property written as an MVT int (64-bit, or a decimal
-    /// with scale <= 0) holds a value past 2^53, or below -2^52 (a negative
-    /// int is zigzag-encoded), which JavaScript decoders read as a double
-    /// and round (#942). `name` is the published name `--string-property` takes.
+    /// An integer property written as an int (64-bit, or a decimal with
+    /// scale <= 0) holds a value past 2^53, or below -2^52 in MVT (a negative
+    /// int is zigzag-encoded) and -2^53 in MLT, which JavaScript decoders read
+    /// as a double and round (#942). `name` is the published name `--string-property` takes.
     #[non_exhaustive]
     WideIntegerProperty { count: usize, name: String },
     /// A `--feature-id` value is past 2^53, which JavaScript clients read as
@@ -154,7 +154,7 @@ pub enum Diagnostic {
     #[non_exhaustive]
     WideFeatureId { count: usize, name: String },
     /// A `pyramid` band that `--string-property` does not apply to (#953): a
-    /// GeoParquet band without the property, or a pre-tiled one that keeps
+    /// GeoParquet or cell band without the property, or a pre-tiled one that keeps
     /// it as `kept`, its `vector_layers` type.
     #[non_exhaustive]
     StringPropertyNotApplied {

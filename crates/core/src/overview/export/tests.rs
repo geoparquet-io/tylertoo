@@ -12708,6 +12708,18 @@ fn wide_integers_are_reported_for_mlt() {
         "{:?}",
         report.diagnostics
     );
+    // MLT holds the value itself, exact to -2^53; MVT's zigzag form is not.
+    let wide = |id: i64, format: TileFormat| {
+        let point = Geometry::Point(Point::new(-3.7, 40.0));
+        write_fixture(tin.path(), &[(vec![id], vec![point])]);
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. }))
+    };
+    let below = -(1_i64 << 52) - 1;
+    assert!(wide(below, TileFormat::Mvt));
+    assert!(!wide(below, TileFormat::Mlt));
+    assert!(wide(-(1_i64 << 53) - 1, TileFormat::Mlt));
 }
 
 /// #953: a `--feature-id` past 2^53 is reported once, however many levels

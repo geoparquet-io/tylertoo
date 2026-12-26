@@ -238,6 +238,9 @@ pub(super) struct PublishedNames {
     /// value past 2^53 (#942), shared by every view and batch of one export,
     /// so the report names each once. Sorted, so the report is too.
     pub(super) wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Whether the tile format keeps negative integers exact to -2^53, as
+    /// MLT does, and not only to -2^52 ([`exceeds_exact_double`]).
+    pub(super) exact_negatives: bool,
 }
 
 impl PublishedNames {
@@ -264,6 +267,7 @@ impl PublishedNames {
             canonical: None,
             stringified: HashSet::new(),
             wide_columns: Arc::default(),
+            exact_negatives: false,
         }
     }
 
@@ -335,6 +339,7 @@ impl PublishedNames {
             canonical: None,
             stringified: HashSet::new(),
             wide_columns: Arc::default(),
+            exact_negatives: false,
         };
         names
     }
@@ -702,6 +707,7 @@ pub(super) struct AttrColumns<'a> {
     /// Per entry of `props`: how the column is written (#942).
     text: Vec<TextMode>,
     wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    exact_negatives: bool,
 }
 
 /// How [`AttrColumns`] hands a property column to the row writer (#942).
@@ -762,6 +768,7 @@ impl<'a> AttrColumns<'a> {
             input_row: input_row_column(schema),
             text,
             wide_columns: published.wide_columns.clone(),
+            exact_negatives: published.exact_negatives,
         }
     }
 
@@ -778,7 +785,7 @@ impl<'a> AttrColumns<'a> {
             TextMode::AsIs => Ok(col.clone()),
             TextMode::Cast => as_text(col),
             TextMode::WatchWide => {
-                if exceeds_exact_double(col.as_ref()) {
+                if exceeds_exact_double(col.as_ref(), self.exact_negatives) {
                     let mut wide = self
                         .wide_columns
                         .lock()
@@ -843,21 +850,22 @@ pub(super) fn as_text(col: &arrow_array::ArrayRef) -> Result<arrow_array::ArrayR
     Ok(Arc::new(written.collect::<arrow_array::StringArray>()))
 }
 
-/// Whether an integer column the encoder writes as an MVT int (64-bit, or
-/// a decimal with scale <= 0), plain or dictionary-encoded, holds a value
-/// a JavaScript decoder reads as a rounded double: past 2^53, or below
-/// -2^52. A negative int is written zigzag-encoded, `2|v| - 1`, which the
-/// decoder reads as a double before it restores the sign (pbf's
-/// `readSVarint`), so it stays exact only to -2^52. A dictionary is judged
-/// by its values, which can include entries no row uses: a rare false
-/// alarm beats reading the keys.
-fn exceeds_exact_double(col: &dyn arrow_array::Array) -> bool {
+/// Whether an integer column the encoder writes as an int (64-bit, or a
+/// decimal with scale <= 0), plain or dictionary-encoded, holds a value a
+/// JavaScript decoder reads as a rounded double: past 2^53, or below -2^52,
+/// or below -2^53 with `exact_negatives`. MVT writes a negative int
+/// zigzag-encoded, `2|v| - 1`, which the decoder reads as a double before it
+/// restores the sign (pbf's `readSVarint`), so it stays exact only to -2^52.
+/// A dictionary is judged by its values, which can include entries no row
+/// uses: a rare false alarm beats reading the keys.
+fn exceeds_exact_double(col: &dyn arrow_array::Array, exact_negatives: bool) -> bool {
     use crate::tile_format::MAX_EXACT_DOUBLE_INTEGER;
     use arrow_arith::aggregate::{max, min};
     use arrow_array::types::{Decimal128Type, Int64Type, UInt64Type};
-    let past = |v: i128| !(-(MAX_EXACT_DOUBLE_INTEGER / 2)..=MAX_EXACT_DOUBLE_INTEGER).contains(&v);
+    let least = -MAX_EXACT_DOUBLE_INTEGER / if exact_negatives { 1 } else { 2 };
+    let past = |v: i128| !(least..=MAX_EXACT_DOUBLE_INTEGER).contains(&v);
     if let Some(dict) = col.as_any_dictionary_opt() {
-        return exceeds_exact_double(dict.values().as_ref());
+        return exceeds_exact_double(dict.values().as_ref(), exact_negatives);
     }
     if let Some(a) = col.as_primitive_opt::<Int64Type>() {
         return [min(a), max(a)]
