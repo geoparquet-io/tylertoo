@@ -144,7 +144,7 @@ fn probe_machine_memory_bytes() -> Option<u64> {
 /// Return the allocator's freed but retained pages to the OS, so the probe
 /// does not count memory the process has already let go (#876). mimalloc
 /// (the CLI's and the wheel's allocator) purges freed pages only after its
-/// 1 s purge delay under `auto` and `speed`, so a `tiles` export probed
+/// purge delay (100 ms under `auto`, 1 s under `speed`), so a `tiles` export probed
 /// right after the convert freed its pass-2 state counted 1-1.8 GiB of free
 /// memory as held. glibc keeps freed chunks in its arenas until trimmed.
 /// It runs once per process, with the cached probe; the export re-faults
