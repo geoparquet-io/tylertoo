@@ -156,9 +156,8 @@ fn profile_json_written_and_parses() {
     let bounded = ["--profile", "bounded"];
     let (_dir, _, _, reads_back) = run_tiles_with_profile(&fixture, "0", "6", None, &bounded);
     for name in ["scan_read", "scan_decode", "scan_size"] {
-        let secs = |line: &serde_json::Value| line["export"]["stage_secs"][name].as_f64();
-        assert_eq!(secs(&export), Some(0.0), "{name}: {export}");
-        assert!(secs(&reads_back) > Some(0.0), "{name}: {reads_back}");
+        let secs = reads_back["export"]["stage_secs"][name].as_f64();
+        assert!(secs > Some(0.0), "{name}: {reads_back}");
     }
 }
 

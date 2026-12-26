@@ -4236,8 +4236,8 @@ fn nanos_secs(cell: &atomic::AtomicU64) -> f64 {
 /// Units: every field is CORE-SECONDS — the sum of per-item (or
 /// single-threaded) `Instant` windows across all threads, exactly the
 /// `pass2.stage_secs` convention. Where the work is rayon-parallel, the window
-/// is taken INSIDE the innermost per-item closure (one geometry for `clip`,
-/// one tile for `encode`), never around a whole parallel section, so a
+/// is taken INSIDE the parallel closure (one worker's range of rows for
+/// `clip`, one tile for `encode`), never around a whole parallel section, so a
 /// stage's number is the CPU time actually spent in it: it routinely exceeds
 /// a level's wall time under parallelism, and never double-counts through
 /// nested `par_iter`s or work stealing. Work these windows do not cover (the
@@ -4266,7 +4266,7 @@ pub(super) struct ExportTimers {
     /// `spill_write` instead.
     pub(super) decode: atomic::AtomicU64,
     /// [`super::export::feature_tile_members`] (the recursive quadtree clip
-    /// cascade), timed per geometry inside the `par_iter` that drives it.
+    /// cascade), timed once per range of rows a worker takes.
     pub(super) clip: atomic::AtomicU64,
     /// Per-tile MVT encode (including the oversized-tile valve) + content
     /// hash + gzip, timed per tile inside [`super::export::encode_members`]'s
@@ -6349,8 +6349,8 @@ fn stream_group_spans(
 // Pass 2: per-level streaming filter → simplify → write
 // ============================================================================
 
-/// Pass-2 [profile] counters: wall-time accumulators per stage (stored as
-/// nanoseconds), plus two cascade-fold step counters (#499) that piggyback on
+/// Pass-2 [profile] counters: time per stage in nanoseconds, summed over the
+/// threads that ran it (`decode` and `simplify` are per row task), plus two cascade-fold step counters (#499) that piggyback on
 /// the same shared-atomics lifecycle rather than nanosecond timings. Atomic so
 /// the reader and the batches of a window share one set.
 #[derive(Default)]

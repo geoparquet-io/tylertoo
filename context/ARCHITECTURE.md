@@ -700,7 +700,8 @@ leaves the other cores waiting (1d734e60).
 **Members are held in runs (#922).** What one chunk of a read gives one
 partition is held in `Run`s (`overview/export/run.rs`): fixed-size records over
 one byte buffer of property rows and packed geometries. A run closes at 8 KiB,
-unless one member is larger, because mimalloc keeps the pages of larger blocks
+unless its first member is larger or one row's members share most of it
+(`SHARED_SPREAD`), because mimalloc keeps the pages of larger blocks
 longer. A feature's properties are stored once a run, and so is its geometry where several tiles hold it whole.
 
 **Property rows are packed bytes (#874).** Each source row's properties

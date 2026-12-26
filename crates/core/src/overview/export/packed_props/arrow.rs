@@ -29,14 +29,15 @@ impl Row {
 
     pub(in crate::overview::export) fn finish(self, names: Arc<[Arc<str>]>) -> PackedProps {
         self.checked(&names);
-        // SAFETY: `Self::value` wrote the whole row.
+        // SAFETY: `Self::value` and `Self::text` wrote the whole row, and
+        // `text`'s callers write only UTF-8.
         unsafe { PackedProps::whole(names, self.bytes) }
     }
 
     /// The row's bytes, to store under `names`.
     pub(in crate::overview::export) fn checked(&self, names: &[Arc<str>]) -> RowBytes<'_> {
         // The trusted scan reads one tag per name; a table of another width
-        // would misparse the bytes into an unvalidated UTF-8 view.
+        // would drop columns or panic there.
         assert_eq!(
             self.columns,
             names.len(),

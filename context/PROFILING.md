@@ -230,9 +230,9 @@ widths. A row's properties are one shared byte buffer, and each property
 measured 80–110 B while its tile encodes; 120 B is the smallest round value
 that covers every measured shape with properties.
 
-The spill fill buffer charges a member its struct, its packed geometry, and
-its packed row's bytes. Each spilled member carries these bytes verbatim
-and a table index; the schema tables stay in RAM beside the file and are
+The spill fill buffer charges each run its price: 120 B a member plus its row
+and geometry bytes, or what the run holds if that is more. A spilled run is a
+table index, its records and its bytes; the schema tables stay in RAM beside the file and are
 small (one per distinct published column set).
 
 Export collection and encoding use shares equivalent to half the probed
@@ -981,7 +981,7 @@ windows, so `scan + levels + finalize <= total` always holds. The remainder of
 variable-depth probe, which runs inside `levels`.
 
 **Stages** (`crates/core/src/overview/export/`). Each timer's `Instant`
-window is taken inside the innermost per-item closure (one geometry, one
+window is taken inside the parallel closure (one worker's range of rows, one
 tile), never around a whole parallel section:
 
 - `band_read`: reading overview rows, in the readers' core-seconds. It covers
@@ -1053,7 +1053,7 @@ a coarser zoom of the group to be written first. The zooms of a group
 overlap, so their `wall_secs` values do **not** add up to
 `phase_walls.levels`. The debug `[profile]` line for such a zoom gives its
 own work as `clip+encode+gzip` (read, decode, clip, encode and gzip), without
-the write or the wait.
+the wait. It includes the partition writes made while the zoom still encodes.
 
 `export.per_zoom[].bytes` is the **compressed** (gzipped) tile bytes the zoom
 produced, summed over every tile handed to the writer and counted **before
