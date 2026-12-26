@@ -1,45 +1,51 @@
 use super::*;
 
-/// A member's geometry as the stores hold it: packed on the export's grid
-/// ([`Grid::pack`]), one copy for every tile and level whose buffered bounds
-/// hold the feature whole (#815). A point needs no heap.
+/// A clipped member's geometry, packed on the export's grid ([`Grid::pack`]),
+/// until it is copied to its [`Run`].
 #[derive(Clone)]
 pub(super) enum MemberGeom {
     Point(geo::Point<f64>),
-    Packed(Grid, Arc<[u8]>),
+    /// The feature whole, as its row of the read batch holds it (#840).
+    Row,
+    /// The feature whole, one copy for every tile and level whose buffered
+    /// bounds hold it (#815).
+    Whole(Arc<[u8]>),
+    Clipped(Box<[u8]>),
 }
 
 impl MemberGeom {
-    pub(super) fn pack(grid: Grid, g: &Geometry<f64>) -> Self {
+    fn pack<B: From<Vec<u8>>>(grid: Grid, g: &Geometry<f64>, kind: fn(B) -> Self) -> Self {
         if let Geometry::Point(p) = g {
             return MemberGeom::Point(grid.snap(p.0).into());
         }
         let mut bytes = Vec::with_capacity(64);
         grid.pack(&mut bytes, g);
-        MemberGeom::Packed(grid, bytes.into())
+        kind(bytes.into())
     }
 
-    /// `bytes`, a valid packed geometry that spans `bbox`, as they are.
-    pub(super) fn of_packed(grid: Grid, bytes: &[u8], bbox: &TileBounds) -> Self {
+    pub(super) fn whole(grid: Grid, g: &Geometry<f64>) -> Self {
+        Self::pack(grid, g, MemberGeom::Whole)
+    }
+
+    pub(super) fn clipped(grid: Grid, g: &Geometry<f64>) -> Self {
+        Self::pack(grid, g, MemberGeom::Clipped)
+    }
+
+    /// A row's own `bytes`, a valid packed geometry that spans `bbox`.
+    pub(super) fn of_row(bytes: &[u8], bbox: &TileBounds) -> Self {
         if bytes[0] == 0 {
             return MemberGeom::Point(geo::Point::new(bbox.lng_min, bbox.lat_min));
         }
-        MemberGeom::Packed(grid, bytes.into())
+        MemberGeom::Row
     }
 
-    pub(super) fn unpack(&self) -> Result<Geometry<f64>, ExportError> {
+    /// The geometry to store, given its `row`'s own bytes.
+    pub(super) fn to_store<'a>(&'a self, row: &'a [u8]) -> NewGeom<'a> {
         match self {
-            MemberGeom::Point(p) => Ok(Geometry::Point(*p)),
-            // Packed by this process, so only a spill read can spoil it.
-            MemberGeom::Packed(grid, bytes) => grid.unpack(bytes).map_err(|_| spill_corrupt()),
-        }
-    }
-
-    /// Bytes on the heap, the `Arc`'s two counts included.
-    fn heap_bytes(&self) -> usize {
-        match self {
-            MemberGeom::Point(_) => 0,
-            MemberGeom::Packed(_, bytes) => 16 + bytes.len(),
+            MemberGeom::Point(p) => NewGeom::Point(*p),
+            MemberGeom::Row => NewGeom::Packed(row, true),
+            MemberGeom::Whole(bytes) => NewGeom::Packed(bytes, true),
+            MemberGeom::Clipped(bytes) => NewGeom::Packed(bytes, false),
         }
     }
 }
@@ -58,8 +64,8 @@ pub(super) enum TilePiece {
 /// across every tile/zoom copy of the feature, which is what makes the id
 /// stable across tile and zoom boundaries.
 ///
-/// The stores hold a [`PackedMember`]; a tile's encode unpacks its own
-/// members ([`unpack_tile`]).
+/// The stores hold members packed in a [`Run`]; a tile's encode unpacks its
+/// own ([`TileRuns::unpack`]).
 pub(super) struct Member<G = Geometry<f64>> {
     pub(super) key: u64,
     pub(super) seq: u64,
@@ -82,8 +88,6 @@ pub(super) struct Member<G = Geometry<f64>> {
     pub(super) layer: u16,
 }
 
-pub(super) type PackedMember = Member<MemberGeom>;
-
 impl<G> Member<G> {
     /// This member with `geom` for its geometry.
     pub(super) fn with_geom<H>(self, geom: H) -> Member<H> {
@@ -99,55 +103,6 @@ impl<G> Member<G> {
         }
     }
 }
-
-/// `members`, sorted by key, as one vector a tile, so that a tile's encode
-/// can free its packed members ([`unpack_tile`]).
-pub(super) fn split_tiles(mut members: Vec<PackedMember>) -> Vec<Vec<PackedMember>> {
-    let mut tiles = Vec::new();
-    while let Some(last) = members.last() {
-        let start = members.partition_point(|m| m.key < last.key);
-        tiles.push(if start == 0 {
-            members.shrink_to_fit();
-            std::mem::take(&mut members)
-        } else {
-            members.split_off(start)
-        });
-    }
-    tiles.reverse();
-    tiles
-}
-
-/// One tile's members with their geometries unpacked, for its encode. The
-/// packed ones are freed, so the encode holds each member once.
-pub(super) fn unpack_tile(mut tile: Vec<PackedMember>) -> Result<Vec<Member>, ExportError> {
-    let unpack = |m: PackedMember| {
-        let geom = m.geom.unpack()?;
-        Ok(m.with_geom(geom))
-    };
-    if tile.len() < 2 * UNPACK_MIN_MEMBERS {
-        return tile.into_iter().map(unpack).collect();
-    }
-    let mut chunks = Vec::new();
-    while !tile.is_empty() {
-        chunks.push(tile.split_off(tile.len().saturating_sub(UNPACK_MIN_MEMBERS)));
-    }
-    chunks.reverse();
-    let unpacked = crate::owner_map::owner_map_into(chunks, |chunk| {
-        chunk
-            .into_iter()
-            .map(unpack)
-            .collect::<Result<Vec<_>, ExportError>>()
-    });
-    let mut members = Vec::with_capacity(unpacked.iter().flatten().map(Vec::len).sum());
-    for chunk in unpacked {
-        members.append(&mut chunk?);
-    }
-    Ok(members)
-}
-
-/// Members a pool task of [`unpack_tile`] takes at least: a usual tile is one
-/// task, and a coarse tile of millions is no serial prologue to its encode.
-const UNPACK_MIN_MEMBERS: usize = 4096;
 
 /// One level's result from the scan pass ([`scan_all_levels`]).
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -602,49 +557,6 @@ pub(super) fn put_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-/// Serialize one member: key, seq, gap box, layer, feature id, properties,
-/// geometry.
-/// Property floats spill as bit patterns, so the round trip is exact.
-pub(super) fn encode_member(buf: &mut Vec<u8>, m: &PackedMember, names: &SpillNames) {
-    put_u64(buf, m.key);
-    put_u64(buf, m.seq);
-    put_u64(buf, m.rank);
-    for v in m.bbox.words() {
-        put_u32(buf, v as u32);
-    }
-    put_u32(buf, u32::from(m.layer));
-    match m.id {
-        Some(id) => {
-            buf.push(1);
-            put_u64(buf, id);
-        }
-        None => buf.push(0),
-    }
-    put_u32(buf, names.id(m.props.names()));
-    // `packed_props::arrow::extract` rejects a row the u32 cannot frame.
-    put_u32(
-        buf,
-        u32::try_from(m.props.bytes().len()).expect("row length checked at extraction"),
-    );
-    buf.extend_from_slice(m.props.bytes());
-    match &m.geom {
-        MemberGeom::Point(p) => {
-            buf.push(0);
-            put_u64(buf, p.x().to_bits());
-            put_u64(buf, p.y().to_bits());
-        }
-        MemberGeom::Packed(grid, bytes) => {
-            buf.push(1);
-            buf.push(grid.exponent());
-            put_u32(
-                buf,
-                u32::try_from(bytes.len()).expect("a packed geometry is far below 4 GiB"),
-            );
-            buf.extend_from_slice(bytes);
-        }
-    }
-}
-
 /// The "spill decode failed" error: the temp file is written and read by this
 /// process only, so any mismatch is a bug (or disk corruption), never user
 /// input.
@@ -729,85 +641,19 @@ impl SpillNames {
     }
 }
 
-/// Smallest encoded member: its fixed header, before any property or geometry
-/// byte (key, seq, gap box, layer, id flag, schema id, row length).
-pub(super) const MEMBER_WIRE_MIN: usize = 45;
-
-pub(super) fn decode_segment(
-    buf: &[u8],
-    names: &SpillNames,
-) -> Result<Vec<PackedMember>, ExportError> {
+pub(super) fn decode_segment(buf: &[u8], names: &SpillNames) -> Result<Vec<Run>, ExportError> {
     let mut cur = SpillCursor::new(buf);
     let n = cur.u64()?;
-    // A member is never smaller than its fixed header, so a count the buffer
+    // A run is never smaller than its fixed header, so a count the buffer
     // cannot hold is corrupt; never trust it for an allocation.
-    let mut members = Vec::with_capacity(cur.bounded(n, MEMBER_WIRE_MIN));
-    // PERF (#803): one copy of each table per segment, so the pool threads
-    // decoding segments do not share one table's refcount.
-    let local = SpillNames {
-        tables: names
-            .tables
-            .iter()
-            .map(|t| t.iter().cloned().collect::<Vec<_>>().into())
-            .collect(),
-    };
+    let mut runs = Vec::with_capacity(cur.bounded(n, RUN_WIRE_MIN));
     for _ in 0..n {
-        members.push(decode_member(&mut cur, &local)?);
+        runs.push(Run::read(&mut cur, names)?);
     }
     if !cur.is_empty() {
         return Err(spill_corrupt());
     }
-    Ok(members)
-}
-
-pub(super) fn decode_member(
-    cur: &mut SpillCursor<'_>,
-    names: &SpillNames,
-) -> Result<PackedMember, ExportError> {
-    let key = cur.u64()?;
-    let seq = cur.u64()?;
-    let rank = cur.u64()?;
-    let bbox = [cur.u32()?, cur.u32()?, cur.u32()?, cur.u32()?].map(|v| v as i32);
-    let layer = u16::try_from(cur.u32()?).map_err(|_| spill_corrupt())?;
-    let id = match cur.u8()? {
-        0 => None,
-        1 => Some(cur.u64()?),
-        _ => return Err(spill_corrupt()),
-    };
-    let schema = cur.u32()? as usize;
-    let names = names.tables.get(schema).ok_or_else(spill_corrupt)?.clone();
-    let len = cur.u32()? as usize;
-    let props = SharedProps::from_spill(names, Arc::from(cur.take(len)?))?;
-    let geom = match cur.u8()? {
-        0 => MemberGeom::Point(geo::Point::new(
-            f64::from_bits(cur.u64()?),
-            f64::from_bits(cur.u64()?),
-        )),
-        1 => {
-            let grid = Grid::from_exponent(cur.u8()?).ok_or_else(spill_corrupt)?;
-            let len = cur.u32()? as usize;
-            MemberGeom::Packed(grid, cur.take(len)?.into())
-        }
-        _ => return Err(spill_corrupt()),
-    };
-    Ok(Member {
-        key,
-        seq,
-        rank,
-        geom,
-        props,
-        id,
-        bbox: GapBox::from_words(bbox),
-        layer,
-    })
-}
-
-/// Rough in-RAM cost of one buffered member, for the fill-phase budget only
-/// (never output-bound): the struct, the packed geometry, and the packed
-/// property row (spilled per member, so counted per member). The row's
-/// schema table is shared and not charged (#461).
-pub(super) fn member_bytes_estimate(m: &PackedMember) -> usize {
-    std::mem::size_of::<PackedMember>() + m.geom.heap_bytes() + m.props.bytes().len()
+    Ok(runs)
 }
 
 /// The single spill file behind a [`MemberStore`]: bucket flushes append
@@ -825,10 +671,7 @@ pub(super) struct MemberSpill {
 
 impl MemberSpill {
     /// An empty file with room for the segments of each of `buckets`.
-    fn open(
-        buckets: &[Vec<Vec<PackedMember>>],
-        spill_dir: Option<&Path>,
-    ) -> Result<Self, ExportError> {
+    fn open(buckets: &[Vec<Vec<Run>>], spill_dir: Option<&Path>) -> Result<Self, ExportError> {
         let temp = spill_temp_file(spill_dir)?;
         Ok(MemberSpill {
             names: SpillNames::default(),
@@ -847,15 +690,14 @@ impl MemberSpill {
     }
 }
 
-/// One spill segment: `members` records at `(offset, len)` in the file.
+/// One spill segment: runs at `(offset, len)` in the file.
 #[derive(Clone, Copy)]
 pub(super) struct SpillSegment {
     pub(super) offset: u64,
     pub(super) len: u64,
-    pub(super) members: usize,
 }
 
-/// Members per spill segment. A flush encodes, and `take_wave` decodes, its
+/// Members a spill segment closes at. A flush encodes, and `take_wave` decodes, its
 /// segments in parallel (#740), so a bucket is cut into many: under spill a
 /// multi-wave level's whole band passes through here, and serially the
 /// encode and decode were 37 core-seconds on the consumer thread of an NZ
@@ -869,8 +711,8 @@ pub(super) const SPILL_READ_GROUP_BYTES: u64 = 32 * 1024 * 1024;
 /// Per-(level, wave) buffered tile members, with RAM or spill backing. See the section comment above for
 /// the ordering and memory arguments.
 pub(super) struct MemberStore {
-    /// `[level][wave]` in-RAM member buckets.
-    pub(super) buckets: Vec<Vec<Vec<PackedMember>>>,
+    /// `[level][wave]` in-RAM buckets of members.
+    pub(super) buckets: Vec<Vec<Vec<Run>>>,
     /// Estimated bytes held by each in-RAM bucket.
     pub(super) bucket_bytes: Vec<Vec<usize>>,
     /// Total estimated bytes across all in-RAM buckets.
@@ -958,19 +800,15 @@ impl MemberStore {
         })
     }
 
-    pub(super) fn push(
-        &mut self,
-        level: usize,
-        wave: usize,
-        m: PackedMember,
-    ) -> Result<(), ExportError> {
-        let est = member_bytes_estimate(&m);
-        self.buckets[level][wave].push(m);
+    pub(super) fn push(&mut self, level: usize, wave: usize, run: Run) -> Result<(), ExportError> {
+        let (est, members) = (run.price, run.len());
+        self.buckets[level][wave].push(run);
         self.bucket_bytes[level][wave] += est;
         self.buffered_bytes += est;
-        self.pushed_members += 1;
+        let unmeasured = self.pushed_members < SPILL_SEGMENT_MEMBERS;
+        self.pushed_members += members;
         self.pushed_bytes += est;
-        if self.pushed_members == SPILL_SEGMENT_MEMBERS {
+        if unmeasured && self.pushed_members >= SPILL_SEGMENT_MEMBERS {
             // A measured price: the members this store already holds.
             let per_member = self.pushed_bytes / self.pushed_members;
             let need = self
@@ -1011,10 +849,10 @@ impl MemberStore {
     /// clear the bucket.
     pub(super) fn flush_bucket(&mut self, level: usize, wave: usize) -> Result<(), ExportError> {
         use std::io::Write;
-        let members = std::mem::take(&mut self.buckets[level][wave]);
+        let runs = std::mem::take(&mut self.buckets[level][wave]);
         let bytes = std::mem::take(&mut self.bucket_bytes[level][wave]);
         self.buffered_bytes -= bytes;
-        if members.is_empty() {
+        if runs.is_empty() {
             return Ok(());
         }
         let t_flush = Instant::now();
@@ -1022,36 +860,44 @@ impl MemberStore {
             Some(spill) => spill,
             none => none.insert(MemberSpill::open(&self.buckets, self.spill_dir.as_deref())?),
         };
-        for m in &members {
-            spill.names.register(m.props.names());
+        for run in &runs {
+            spill.names.register(&run.names);
         }
         // A few segments per pool thread at a time, at most 16, so the
         // encoded bytes held before their write stay a small, bounded
         // transient next to the bucket (dhat: encoding a whole bucket into
         // one buffer was half of a Moldova export's peak live heap).
         let group = rayon::current_num_threads().clamp(1, 16);
-        let mut members = members.into_iter();
-        while members.len() > 0 {
-            let chunks: Vec<Vec<PackedMember>> = (0..group)
-                .map(|_| members.by_ref().take(SPILL_SEGMENT_MEMBERS).collect())
-                .take_while(|chunk: &Vec<_>| !chunk.is_empty())
+        let mut runs = runs.into_iter();
+        while runs.len() > 0 {
+            let segment = |_| {
+                let (mut chunk, mut members) = (Vec::new(), 0);
+                while members < SPILL_SEGMENT_MEMBERS {
+                    let Some(run) = runs.next() else { break };
+                    members += run.len();
+                    chunk.push(run);
+                }
+                chunk
+            };
+            let chunks: Vec<Vec<Run>> = (0..group)
+                .map(segment)
+                .take_while(|chunk| !chunk.is_empty())
                 .collect();
             // #922: each chunk's members are freed where it is encoded.
             let encoded = crate::owner_map::owner_map_into(chunks, |chunk| {
-                let bytes = chunk.iter().map(member_bytes_estimate).sum();
-                let mut buf = Vec::with_capacity(bytes);
+                let mut buf =
+                    Vec::with_capacity(8 + chunk.iter().map(Run::wire_len).sum::<usize>());
                 put_u64(&mut buf, chunk.len() as u64);
-                for m in &chunk {
-                    encode_member(&mut buf, m, &spill.names);
+                for run in &chunk {
+                    run.write(&mut buf, &spill.names);
                 }
-                (buf, chunk.len())
+                buf
             });
-            for (buf, n) in encoded {
+            for buf in encoded {
                 (spill.writer.write_all(&buf)).map_err(|e| spill.write_error(e))?;
                 spill.segments[level][wave].push(SpillSegment {
                     offset: spill.offset,
                     len: buf.len() as u64,
-                    members: n,
                 });
                 spill.offset += buf.len() as u64;
             }
@@ -1099,23 +945,12 @@ impl MemberStore {
     /// the output — `encode_members` sorts by the unique `(key, seq)`.
     ///
     /// Segments are read in groups of about [`SPILL_READ_GROUP_BYTES`] and
-    /// each group's segments decoded in parallel (#740). Each segment copies the
-    /// schema tables retained beside the spill once, and its members share that copy.
-    pub(super) fn take_wave(
-        &mut self,
-        level: usize,
-        wave: usize,
-    ) -> Result<Vec<PackedMember>, ExportError> {
+    /// each group's segments decoded in parallel (#740).
+    pub(super) fn take_wave(&mut self, level: usize, wave: usize) -> Result<Vec<Run>, ExportError> {
         use std::io::{Read, Seek, SeekFrom};
         let mut out = Vec::new();
         if let Some(spill) = self.spill.as_mut() {
             let segments = std::mem::take(&mut spill.segments[level][wave]);
-            if !segments.is_empty() {
-                out.reserve_exact(
-                    segments.iter().map(|s| s.members).sum::<usize>()
-                        + self.buckets[level][wave].len(),
-                );
-            }
             let mut rest = segments.as_slice();
             while !rest.is_empty() {
                 let mut group_bytes = 0u64;
@@ -1136,24 +971,18 @@ impl MemberStore {
                     spill.read.read_exact(&mut buf)?;
                     bufs.push(buf);
                 }
-                let decoded: Vec<Vec<PackedMember>> = bufs
+                let decoded: Vec<Vec<Run>> = bufs
                     .into_par_iter()
                     .map(|buf| decode_segment(&buf, &spill.names))
                     .collect::<Result<_, _>>()?;
-                for mut members in decoded {
-                    out.append(&mut members);
+                for mut runs in decoded {
+                    out.append(&mut runs);
                 }
             }
         }
         let bytes = std::mem::take(&mut self.bucket_bytes[level][wave]);
         self.buffered_bytes -= bytes;
-        // Move a RAM wave's allocation into the drain. `append` on the
-        // stored bucket would retain it while the drain builds its buckets.
-        let mut members = std::mem::take(&mut self.buckets[level][wave]);
-        if out.is_empty() {
-            return Ok(members);
-        }
-        out.append(&mut members);
+        out.append(&mut std::mem::take(&mut self.buckets[level][wave]));
         Ok(out)
     }
 }
@@ -1178,12 +1007,12 @@ pub(super) fn encode_wave_from_store(
     wave: &[Partition],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Vec<EncodedTile>>, ExportError> {
-    let members = ExportTimers::time(&ctx.timers.spill_read, || {
+    let runs = ExportTimers::time(&ctx.timers.spill_read, || {
         store.take_wave(store_level, wave_idx)
     })?;
     encode_buckets(
         ctx.gzip_cache,
-        bucket_members(members, wave)?,
+        bucket_runs(runs, wave)?,
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
         ctx.fills,
@@ -1192,23 +1021,17 @@ pub(super) fn encode_wave_from_store(
     )
 }
 
-/// Route a wave's members to their partitions, one bucket per partition, as
-/// [`finish_group`] routes them.
-///
-/// Each bucket is sized to its members first: grown by pushes, the buckets
-/// held up to twice the wave's member structs beside the wave's own vector
-/// at the export's peak.
-pub(super) fn bucket_members(
-    members: Vec<PackedMember>,
+/// Route a wave's runs, each of one partition, to their partitions, as
+/// [`finish_group`] routes members.
+pub(super) fn bucket_runs(
+    runs: Vec<Run>,
     wave: &[Partition],
-) -> Result<Vec<Vec<PackedMember>>, ExportError> {
-    let mut counts = vec![0usize; wave.len()];
-    for m in &members {
-        counts[route_partition(wave, m.key)?] += 1;
-    }
-    let mut buckets: Vec<Vec<PackedMember>> = counts.into_iter().map(Vec::with_capacity).collect();
-    for m in members {
-        buckets[route_partition(wave, m.key)?].push(m);
+) -> Result<Vec<Vec<Run>>, ExportError> {
+    let mut buckets: Vec<Vec<Run>> = wave.iter().map(|_| Vec::new()).collect();
+    for run in runs {
+        if let Some(key) = run.first_key() {
+            buckets[route_partition(wave, key)?].push(run);
+        }
     }
     Ok(buckets)
 }
@@ -1217,7 +1040,7 @@ pub(super) fn bucket_members(
 /// ascending partition order.
 pub(super) fn encode_buckets(
     gzip_cache: &Arc<TileGzipCache>,
-    buckets: Vec<Vec<PackedMember>>,
+    buckets: Vec<Vec<Run>>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
@@ -1241,7 +1064,7 @@ pub(super) fn encode_buckets(
 /// to `done` on the thread that encoded it, as soon as it did.
 pub(super) fn encode_buckets_each<R: Send>(
     gzip_cache: &Arc<TileGzipCache>,
-    buckets: Vec<Vec<PackedMember>>,
+    buckets: Vec<Vec<Run>>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
@@ -1250,10 +1073,10 @@ pub(super) fn encode_buckets_each<R: Send>(
 ) -> Vec<R> {
     let buckets = buckets.into_iter().enumerate().collect();
     crate::tile_trace::wait("encode_buckets", |site| {
-        crate::owner_map::stealing_map(buckets, |(part, members): (usize, Vec<_>)| {
-            let n = members.len();
+        crate::owner_map::stealing_map(buckets, |(part, runs): (usize, Vec<Run>)| {
+            let n = runs.iter().map(Run::len).sum();
             let tiles = site.part(part, || {
-                encode_layer_members(gzip_cache, members, zoom, opts, fills, timers, diagnostics)
+                encode_layer_members(gzip_cache, runs, zoom, opts, fills, timers, diagnostics)
             });
             done(part, n, tiles)
         })

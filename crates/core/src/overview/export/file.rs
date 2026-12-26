@@ -382,8 +382,7 @@ pub(super) fn packed_tile_members(
             3 | 6 => finest_factor(false, opts) > 0.0,
             _ => false,
         };
-    let mut whole =
-        (!repeats && !simplified).then(|| MemberGeom::of_packed(plane.grid, bytes, &bbox));
+    let mut whole = (!repeats && !simplified).then(|| MemberGeom::of_row(bytes, &bbox));
     if let Some(geom) = &whole {
         if let Some(keys) = tiles_if_whole(&bbox, zoom, opts, window) {
             return Ok((gap, keys.into_iter().map(|k| (k, geom.clone())).collect()));

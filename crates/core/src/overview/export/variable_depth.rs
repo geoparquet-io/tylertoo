@@ -26,12 +26,11 @@ use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
     export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
-    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, split_tiles, tile_box, tile_fit,
-    tile_key, unpack_tile, BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx,
-    ExportOptions, ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx,
-    LevelMemory, LevelScan, Member, PackedMember, PartitionBudget, PublishedNames,
-    ResolvedFeatureId, StreamingPmtilesWriter, TileMvt, ZoomReport, DEFAULT_EXTENT,
-    DEFAULT_TILE_SIZE_LIMIT,
+    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key,
+    BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
+    ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory,
+    LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId, Run,
+    StreamingPmtilesWriter, TileMvt, TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
 use crate::tile::{TileBounds, TileCoord};
@@ -897,12 +896,12 @@ impl ProbeLevel<'_> {
             work: &self.work,
         };
         let quiet = crate::diagnostics::Diagnostics::silent();
-        let members = collect_wave(&ctx, wave, &quiet)?
+        let runs = collect_wave(&ctx, wave, &quiet)?
             .buckets
             .into_iter()
             .flatten()
             .collect();
-        probe_wave(members, &ctx, &mut self.level, diagnostics)?;
+        probe_wave(runs, &ctx, &mut self.level, diagnostics)?;
         Ok(self)
     }
 }
@@ -918,28 +917,27 @@ pub(super) struct Probed {
     pub(super) terminals: Vec<EncodedTile>,
 }
 
-/// Probe one wave's tiles from their canonical `members`, adding the ones
+/// Probe one wave's tiles from their canonical `runs`, adding the ones
 /// that stop to `level`.
 fn probe_wave(
-    mut members: Vec<PackedMember>,
+    runs: Vec<Run>,
     ctx: &LevelCtx<'_>,
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
     let (zoom, opts) = (ctx.zoom, ctx.opts);
-    members.par_sort_unstable_by_key(|m| (m.key, m.seq));
+    let members = TileRuns::new(runs, false);
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
-    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
-        split_tiles(members).into_iter().enumerate().collect();
+    let mut tiles: Vec<_> = members.tiles().into_iter().enumerate().collect();
     tiles.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
     let mut stops: Vec<(usize, Vec<Member<()>>, TileMvt, Vec<_>)> = tiles
         .into_par_iter()
         .with_max_len(1)
-        .map(|(i, mut tile)| {
+        .map(|(i, tile)| {
             let _encode = ExportTimers::scope(&ctx.timers.encode);
+            let mut tile = members.unpack(tile)?;
             sort_tile_for_encode(&mut tile, &opts.feature_order);
-            let tile = unpack_tile(tile)?;
             Ok(
                 probe_tile(ctx.gzip_cache, &tile, zoom, opts)?.map(|(mvt, events)| {
                     // The accounting below needs no geometry: free it here.

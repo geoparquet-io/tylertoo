@@ -1710,7 +1710,7 @@ fn in_flight_admits_a_level_only_within_the_cap() {
 }
 
 /// A point member of `row` property bytes.
-fn weighing(row: usize) -> PackedMember {
+fn weighing(row: usize) -> Run {
     let text = PropertyValue::String("x".repeat(row));
     packed(Member {
         key: 0,
@@ -1749,12 +1749,12 @@ proptest::proptest! {
                 proptest::prop_assert_eq!(admitted.charged(), 0);
             }
             let mut admitted = gate.admit(planned);
-            let buckets: Vec<Vec<PackedMember>> = wave
+            let buckets: Vec<Vec<Run>> = wave
                 .iter()
                 .map(|part| part.iter().map(|&row| weighing(row)).collect())
                 .collect();
             admitted.collected(&buckets);
-            let bytes = buckets.iter().flatten().map(member_bytes_estimate).sum();
+            let bytes = buckets.iter().flatten().map(|run| run.price).sum();
             let parts = buckets.iter().map(Vec::len).collect();
             open.push((admitted, parts, bytes));
             let held: usize = open.iter().map(|w| w.2).sum();
@@ -4822,7 +4822,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
         )
     };
     let shares = |g: &MemberGeom, whole: &Option<MemberGeom>| match (g, whole) {
-        (MemberGeom::Packed(_, a), Some(MemberGeom::Packed(_, b))) => Arc::ptr_eq(a, b),
+        (MemberGeom::Whole(a), Some(MemberGeom::Whole(b))) => Arc::ptr_eq(a, b),
         _ => false,
     };
     // On the x=7 | x=8 border: inside both tiles' buffers, at every level.
@@ -5690,10 +5690,10 @@ fn member_codec_survives_truncation_and_byte_flips() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &packed(member), &names);
+    packed(member).write(&mut bytes, &names);
     for end in 0..bytes.len() {
         assert!(
-            decode_member(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
+            Run::read(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
             "accepted truncation at {end}"
         );
     }
@@ -5702,10 +5702,13 @@ fn member_codec_survives_truncation_and_byte_flips() {
         for value in 0..=255u8 {
             let mut bad = bytes.clone();
             bad[at] = value;
-            if let Ok(m) = decode_member(&mut SpillCursor::new(&bad), &names) {
+            if let Ok(run) = Run::read(&mut SpillCursor::new(&bad), &names) {
                 ok += 1;
-                // Whatever decoded must iterate without panicking.
-                m.props.iter().for_each(drop);
+                // Whatever decoded must unpack and iterate without panicking.
+                let all = 0..run.len();
+                let members = TileRuns::new(vec![run], true).unpack(all);
+                let members = members.unwrap_or_default();
+                members.iter().flat_map(|m| m.props.iter()).for_each(drop);
             }
         }
     }
@@ -8397,29 +8400,31 @@ fn members_of(features: &[AnyFeature]) -> Vec<Member> {
 }
 
 #[test]
-fn split_tiles_keeps_the_members_of_each_key_together_in_order() {
-    let keys = |runs: &[u64]| -> Vec<Vec<u64>> {
-        let members = runs
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| Member {
+fn tile_runs_keep_the_members_of_each_key_together_in_order() {
+    let keys = |keys: &[u64]| -> Vec<Vec<u64>> {
+        let runs = keys.iter().zip(0..).map(|(&key, i)| {
+            packed(Member {
                 key,
-                ..packed(point_member(0.0, 0.0, i as u64))
+                ..point_member(0.0, 0.0, i)
             })
-            .collect();
-        split_tiles(members)
-            .iter()
+        });
+        let members = TileRuns::new(runs.collect(), false);
+        let tiles = members.tiles().into_iter();
+        tiles
             .map(|t| {
-                assert!(t
+                let key = members.key(&t);
+                let tile = members.unpack(t).unwrap();
+                assert!(tile
                     .iter()
-                    .all(|m| m.key == t[0].key && runs[m.seq as usize] == m.key));
-                t.iter().map(|m| m.seq).collect()
+                    .all(|m| m.key == key && keys[m.seq as usize] == key));
+                tile.iter().map(|m| m.seq).collect()
             })
             .collect()
     };
     assert!(keys(&[]).is_empty());
     assert_eq!(keys(&[7, 7, 7]), [vec![0, 1, 2]]);
     assert_eq!(keys(&[1, 2, 2, 5]), [vec![0], vec![1, 2], vec![3]]);
+    assert_eq!(keys(&[2, 1, 2, 1]), [vec![1, 3], vec![0, 2]]);
 }
 
 proptest::proptest! {
@@ -8465,19 +8470,19 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
         let want = encode(&members);
         let mut names = SpillNames::default();
         let mut bytes = Vec::new();
-        let packed: Vec<PackedMember> = members.into_iter().map(packed).collect();
-        for m in &packed {
-            names.register(m.props.names());
-            encode_member(&mut bytes, m, &names);
+        let packed: Vec<Run> = members.into_iter().map(packed).collect();
+        for run in &packed {
+            names.register(&run.names);
+            run.write(&mut bytes, &names);
         }
         let mut cur = SpillCursor::new(&bytes);
-        let back: Vec<PackedMember> = packed
+        let back: Vec<Run> = packed
             .iter()
-            .map(|_| decode_member(&mut cur, &names).unwrap())
+            .map(|_| Run::read(&mut cur, &names).unwrap())
             .collect();
         assert!(cur.is_empty());
-        for members in [packed, back] {
-            assert_eq!(want, encode(&unpack_tile(members).unwrap()));
+        for runs in [packed, back] {
+            assert_eq!(want, encode(&unpacked(runs)));
         }
     }
 }
@@ -8527,7 +8532,9 @@ fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, f
     let shown = |members: TileMembers| -> BTreeMap<u64, String> {
         let shown = |g: MemberGeom| match g {
             MemberGeom::Point(p) => format!("{p:?}"),
-            MemberGeom::Packed(_, bytes) => format!("{bytes:?}"),
+            MemberGeom::Row => format!("{bytes:?}"),
+            MemberGeom::Whole(bytes) => format!("{bytes:?}"),
+            MemberGeom::Clipped(bytes) => format!("{bytes:?}"),
         };
         members.into_iter().map(|(k, g)| (k, shown(g))).collect()
     };
@@ -9848,10 +9855,9 @@ fn joined_layer_encoder_groups_members_once() {
     );
 }
 
-/// A wave's buckets hold exactly their members: grown by pushes they
-/// held up to twice their member structs at the export's peak.
+/// A wave's runs go to their partitions, in order.
 #[test]
-fn wave_buckets_hold_exactly_their_members() {
+fn wave_buckets_hold_their_partitions_runs() {
     let wave: Vec<Partition> = [(0, 9), (10, 19), (20, 29)]
         .into_iter()
         .map(|(key_lo, key_hi)| Partition {
@@ -9861,19 +9867,18 @@ fn wave_buckets_hold_exactly_their_members() {
             members: 0,
         })
         .collect();
-    let members = (0..29)
+    let runs = (0..29)
         .map(|i| Member {
             key: i,
             ..point_member(0.0, 0.0, i)
         })
         .map(packed)
         .collect();
-    let buckets = bucket_members(members, &wave).unwrap();
+    let buckets = bucket_runs(runs, &wave).unwrap();
     assert_eq!(
         buckets.iter().map(Vec::len).collect::<Vec<_>>(),
         [10, 10, 9]
     );
-    assert!(buckets.iter().all(|b| b.capacity() == b.len()));
 }
 
 // --- the member store (#235, #740) ---------------------------------------
@@ -9965,11 +9970,19 @@ fn member_spill_codec_roundtrip_is_exact() {
         let mut buf = Vec::new();
         let mut names = SpillNames::default();
         names.register(m.props.names());
-        let m = packed(m);
-        encode_member(&mut buf, &m, &names);
+        let run = packed(m);
+        run.write(&mut buf, &names);
+        assert_eq!(buf.len(), run.wire_len());
         let mut cur = SpillCursor::new(&buf);
-        let back = decode_member(&mut cur, &names).unwrap();
+        let back = Run::read(&mut cur, &names).unwrap();
         assert!(cur.is_empty(), "trailing bytes after decode (geometry {i})");
+        let mut buf2 = Vec::new();
+        back.write(&mut buf2, &names);
+        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        let (m, back) = (
+            unpacked(vec![run]).remove(0),
+            unpacked(vec![back]).remove(0),
+        );
         assert_eq!(back.key, m.key);
         assert_eq!(back.seq, m.seq);
         assert_eq!((back.bbox, back.layer), (m.bbox, m.layer));
@@ -9978,10 +9991,7 @@ fn member_spill_codec_roundtrip_is_exact() {
             "feature id must survive the spill (geometry {i})"
         );
         assert_eq!(back.props, m.props);
-        assert_eq!(back.geom.unpack().unwrap(), m.geom.unpack().unwrap());
-        let mut buf2 = Vec::new();
-        encode_member(&mut buf2, &back, &names);
-        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        assert_eq!(back.geom, m.geom);
     }
 }
 
@@ -10003,13 +10013,13 @@ fn member_spill_rejects_invalid_utf8() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &packed(member), &names);
+    packed(member).write(&mut bytes, &names);
     let offset = bytes
         .windows(b"utf8-marker".len())
         .position(|w| w == b"utf8-marker")
         .unwrap();
     bytes[offset] = 0xff;
-    assert!(decode_member(&mut SpillCursor::new(&bytes), &names).is_err());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 #[test]
@@ -10035,15 +10045,13 @@ fn spill_segment_with_hostile_counts_is_an_error() {
         assert!(decode_segment(&buf, &names).is_err(), "count {count}");
     }
     // A property table id that was never registered.
-    let mut cur = Vec::new();
-    for v in [0u64, 0, 0] {
-        cur.extend_from_slice(&v.to_le_bytes());
-    }
-    cur.extend_from_slice(&0u32.to_le_bytes()); // band
-    cur.push(0); // no feature id
-    cur.extend_from_slice(&7u32.to_le_bytes());
-    cur.extend_from_slice(&0u32.to_le_bytes());
-    assert!(decode_member(&mut SpillCursor::new(&cur), &names).is_err());
+    let mut bytes = Vec::new();
+    let mut known = SpillNames::default();
+    let run = packed(point_member(0.0, 0.0, 0));
+    known.register(&run.names);
+    run.write(&mut bytes, &known);
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &known).is_ok());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 /// #427: a `spill_dir` that is not an existing directory fails the
@@ -10211,10 +10219,15 @@ fn member_store_ram_wave_reuses_its_allocation() {
                 )
                 .unwrap();
         }
-        let allocation = store.buckets[0][0].as_ptr();
-        let members = store.take_wave(0, 0).unwrap();
+        let allocation = store.buckets[0][0][0].buffer();
+        let runs = store.take_wave(0, 0).unwrap();
         assert_eq!(store.buckets[0][0].capacity(), 0, "drained bucket released");
-        assert_eq!(members.as_ptr(), allocation, "no second wave allocation");
+        assert_eq!(
+            runs[0].buffer(),
+            allocation,
+            "no second copy of the members"
+        );
+        let members = unpacked(runs);
         assert_eq!(members.iter().map(|m| m.seq).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(store.buffered_bytes, 0);
         assert_eq!(store.bucket_bytes[0][0], 0);
@@ -10254,8 +10267,8 @@ fn member_store_spill_segments_roundtrip() {
     // Also exercise a RAM remainder after the completed spill segments.
     store.push(0, 0, packed(mk(0, 3))).unwrap();
 
-    let w0 = store.take_wave(0, 0).unwrap();
-    let w1 = store.take_wave(0, 1).unwrap();
+    let w0 = unpacked(store.take_wave(0, 0).unwrap());
+    let w1 = unpacked(store.take_wave(0, 1).unwrap());
     assert_eq!(w0.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![0, 2, 3]);
     assert_eq!(w1.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
     assert!(store.buckets[0].iter().all(|bucket| bucket.capacity() == 0));
@@ -10268,46 +10281,91 @@ fn member_store_spill_segments_roundtrip() {
     );
 }
 
-/// The fill-phase budget's per-member cost: the `Member` struct, the
-/// packed geometry with its `Arc`'s counts, and the packed row's bytes (a tag per column, a 4 B length
-/// and the text for a string, else the 1-8 B payload). The schema table
-/// is shared and not charged (#461).
+/// The budgets' per-member cost: [`MEMBER_PRICE`], the packed geometry and its
+/// share, and the packed row's bytes (a tag per column, a 4 B length and the
+/// text for a string, else the 1-8 B payload). The schema table is shared and
+/// not charged (#461).
 #[test]
-fn member_bytes_estimate_charges_handles_and_payloads() {
-    let m = |props: Vec<(Arc<str>, PropertyValue)>| {
+fn a_run_is_priced_by_its_members_payloads() {
+    let geom = placed(&Geometry::LineString(LineString::from(vec![
+        (0.0, 0.0),
+        (1.0, 1.0),
+    ])));
+    let price = |props: Vec<(Arc<str>, PropertyValue)>| {
         packed(Member {
-            key: 0,
-            seq: 0,
-            rank: point_rank(0),
-            geom: placed(&Geometry::LineString(LineString::from(vec![
-                (0.0, 0.0),
-                (1.0, 1.0),
-            ]))),
+            geom: geom.clone(),
             props: SharedProps::new(props),
-            id: None,
-            bbox: GapBox::NONE,
-            layer: 0,
+            ..point_member(0.0, 0.0, 0)
         })
+        .price
     };
-    let MemberGeom::Packed(_, geom) = m(vec![]).geom else {
-        panic!("a line is packed");
-    };
-    let base = std::mem::size_of::<PackedMember>() + 16 + geom.len();
-    assert_eq!(member_bytes_estimate(&m(vec![])), base);
+    let mut bytes = Vec::new();
+    plane().grid.pack(&mut bytes, &geom);
+    let base = MEMBER_PRICE + 16 + bytes.len();
+    assert_eq!(price(vec![]), base);
     let long_name: Arc<str> = "a_very_long_property_name".into();
     assert_eq!(
-        member_bytes_estimate(&m(vec![
+        price(vec![
             (long_name, PropertyValue::String("hello world!".into())),
             ("rank".into(), PropertyValue::Int(7)),
-        ])),
+        ]),
         base + (1 + 4 + 12) + (1 + 8)
     );
 }
 
-/// #461: a wave read back from the spill shares one schema table per
-/// distinct column set within a segment, instead of allocating names per
-/// member. Each segment gets its own copy, so the threads decoding
-/// segments do not share one refcount (#803).
+/// #922: a run stores a row's properties, and its geometry where several
+/// tiles hold it whole, once; a clipped piece is its own.
+#[test]
+fn a_run_stores_what_a_rows_members_share_once() {
+    let grid = plane().grid;
+    let packed_line = |x: f64| {
+        let mut bytes = Vec::new();
+        let line = LineString::from(vec![(x, 0.0), (x + 9.0, 1.0)]);
+        grid.pack(&mut bytes, &placed(&Geometry::LineString(line)));
+        bytes
+    };
+    let (whole, piece) = (packed_line(0.0), packed_line(4.0));
+    let rows = [1u64, 2].map(|v| SharedProps::new(vec![("n".into(), PropertyValue::UInt(v))]));
+    let mut run = RunBuilder::default();
+    for (row, props) in rows.iter().enumerate() {
+        for (key, geom) in [
+            (5, NewGeom::Packed(&whole, true)),
+            (3, NewGeom::Packed(&piece, false)),
+            (4, NewGeom::Packed(&whole, true)),
+        ] {
+            let new = NewMember {
+                row,
+                key,
+                seq: row as u64,
+                id: Some(row as u64),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom,
+            };
+            run.push(&new).unwrap();
+        }
+    }
+    let run = run.finish(rows[0].names().clone(), grid);
+    assert_eq!(
+        run.buffer().1,
+        2 * (rows[0].bytes().len() + whole.len() + piece.len())
+    );
+    let members = unpacked(vec![run]);
+    let facts: Vec<_> = members.iter().map(|m| (m.key, m.seq, m.id)).collect();
+    let of = |key, row| (key, row, Some(row));
+    assert_eq!(
+        facts,
+        [of(3, 0), of(3, 1), of(4, 0), of(4, 1), of(5, 0), of(5, 1)]
+    );
+    for m in &members {
+        let bytes = if m.key == 3 { &piece } else { &whole };
+        assert_eq!(m.geom, grid.unpack(bytes).unwrap());
+        assert_eq!(m.props, rows[m.seq as usize]);
+    }
+}
+
+/// #461: members of equal column sets share one schema table in a tile, and
+/// each run keeps its own column set through the spill.
 #[test]
 fn member_store_spill_reload_shares_schema_tables() {
     let plans = vec![LevelPlan::cut(
@@ -10350,27 +10408,20 @@ fn member_store_spill_reload_shares_schema_tables() {
     store.push(0, 0, packed(full(3))).unwrap();
     store.finish_fill().unwrap();
 
-    let w = store.take_wave(0, 0).unwrap();
+    let runs = store.take_wave(0, 0).unwrap();
+    let w = TileRuns::new(runs, false).unpack(0..4).unwrap();
     assert_eq!(
         w.iter().map(|m| m.seq).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
-    let names: Vec<_> = w[0].props.names().iter().map(|n| &**n).collect();
-    assert_eq!(names, ["name", "rank"]);
-    assert_eq!(
-        w[1].props.names().len(),
-        1,
-        "the null-shifted row's own table"
-    );
+    let names = |i: usize| w[i].props.names().iter().map(|n| &**n).collect::<Vec<_>>();
+    assert_eq!(names(0), ["name", "rank"]);
+    assert_eq!(names(1), ["rank"], "the null-shifted row's own table");
+    assert_eq!(names(3), names(0));
     assert!(
-        Arc::ptr_eq(w[0].props.names(), w[2].props.names()),
-        "equal tables share one handle within a segment"
+        Arc::ptr_eq(w[2].props.names(), w[3].props.names()),
+        "equal tables share one handle"
     );
-    assert!(
-        !Arc::ptr_eq(w[0].props.names(), w[3].props.names()),
-        "each segment copies its tables"
-    );
-    assert_eq!(w[0].props.names(), w[3].props.names());
     assert_eq!(
         w[3].props.iter().next().unwrap().1.to_owned(),
         PropertyValue::String("f3".into())
@@ -10379,8 +10430,7 @@ fn member_store_spill_reload_shares_schema_tables() {
 
 /// #740: a flushed bucket larger than [`SPILL_SEGMENT_MEMBERS`] is cut
 /// into segments that are encoded and decoded in parallel; the wave comes
-/// back whole, in push order, at its exact length, and still sharing one
-/// name handle per property name across every segment.
+/// back whole, in push order.
 /// The member store's fill buffer is priced from the members it has
 /// measured, not the 128 MiB model: once one segment's worth is pushed,
 /// it narrows to two whole segments per bucket at their mean size, and
@@ -10404,7 +10454,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         bbox: GapBox::NONE,
         layer: 0,
     };
-    let per_member = member_bytes_estimate(&packed(member(0)));
+    let per_member = packed(member(0)).price;
     let n = 20 * SPILL_SEGMENT_MEMBERS;
     for seq in 0..n as u64 {
         store
@@ -10435,7 +10485,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
     store.finish_fill().unwrap();
     let mut seen = 0;
     for wave in 0..3 {
-        let w = store.take_wave(0, wave).unwrap();
+        let w = unpacked(store.take_wave(0, wave).unwrap());
         assert!(w.iter().all(|m| m.seq % 3 == wave as u64));
         seen += w.len();
     }
@@ -10476,14 +10526,10 @@ fn member_store_parallel_segments_roundtrip_in_order() {
         store.spill.as_ref().unwrap().segments[0][0].len() >= 3,
         "the bucket must span several segments"
     );
-    let w = store.take_wave(0, 0).unwrap();
-    assert_eq!((w.len(), w.capacity()), (n, n));
+    let w = unpacked(store.take_wave(0, 0).unwrap());
+    assert_eq!(w.len(), n);
     assert!(w.iter().enumerate().all(|(i, m)| m.seq == i as u64
         && m.props.iter().next().unwrap().1.to_owned() == PropertyValue::UInt(i as u64)));
-    for m in &w[3..] {
-        let first = &w[(m.seq % 3) as usize].props.names()[0];
-        assert!(Arc::ptr_eq(&m.props.names()[0], first), "seq {}", m.seq);
-    }
 }
 
 /// A 40×40 grid of touching 0.5° squares spanning several z4 and many z6
@@ -12403,6 +12449,8 @@ fn a_chunk_collected_off_the_pool_is_counted() {
         work: &work,
         wave: &[],
         batch: &batch,
+        geometry: 1,
+        grid: plane().grid,
         attrs: &attrs,
         boxes: &[GapBox::NONE; 3],
     };
@@ -12447,9 +12495,13 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                 .map(packed)
                 .collect();
             store.flush_bucket(0, 0).unwrap();
-            store.spill.as_ref().unwrap().segments[0][0]
-                .iter()
-                .map(|s| s.members)
+            std::io::Write::flush(&mut store.spill.as_mut().unwrap().writer).unwrap();
+            let spill = store.spill.as_ref().unwrap();
+            let file = std::fs::read(spill.temp.path()).unwrap();
+            (spill.segments[0][0].iter())
+                .map(|s| &file[s.offset as usize..][..s.len as usize])
+                .map(|bytes| decode_segment(bytes, &spill.names).unwrap())
+                .map(|runs| runs.iter().map(Run::len).sum::<usize>())
                 .collect::<Vec<_>>()
         });
         assert_eq!(

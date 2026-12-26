@@ -161,6 +161,7 @@ mod encode;
 mod file;
 mod plan;
 mod plane;
+mod run;
 mod scan;
 mod store;
 mod tally;
@@ -172,8 +173,8 @@ pub(crate) use self::encode::joined_tile_probe;
 #[cfg(test)]
 pub(super) use self::scan::TALLIED_SCANS;
 use self::{
-    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
-    store::*, valve::*,
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, run::*,
+    scan::*, store::*, valve::*,
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
@@ -2843,7 +2844,7 @@ fn sampled_member_bytes(
         let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
         mean = bytes
             .checked_div(batch.num_rows())
-            .map(|b| (b + std::mem::size_of::<PackedMember>()) as u64);
+            .map(|b| (b + MEMBER_PRICE) as u64);
         Ok(ReadFlow::Stop)
     })?;
     Ok(mean)

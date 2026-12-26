@@ -1158,11 +1158,11 @@ pub(super) fn export_level_group(
 
 /// [`ExportWorkTally::wave_charges`].
 #[cfg(test)]
-fn tally_charge(work: &Mutex<ExportWorkTally>, held: &Admitted<'_>, buckets: &[Vec<PackedMember>]) {
+fn tally_charge(work: &Mutex<ExportWorkTally>, held: &Admitted<'_>, buckets: &[Vec<Run>]) {
     let QueueCharge::Bytes(price) = held.gate.queue else {
         return;
     };
-    let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+    let bytes: usize = buckets.iter().flatten().map(|run| run.price).sum();
     let charge = (held.charged() as u64 * price, bytes as u64);
     let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
     work.wave_charges.push(charge);
@@ -1374,12 +1374,12 @@ pub(super) struct Admitted<'g> {
 impl Admitted<'_> {
     /// Charge the wave what its collected members weigh, not what they were
     /// admitted at.
-    pub(super) fn collected(&mut self, buckets: &[Vec<PackedMember>]) {
-        let members: usize = buckets.iter().map(Vec::len).sum();
+    pub(super) fn collected(&mut self, buckets: &[Vec<Run>]) {
+        let members: usize = buckets.iter().flatten().map(Run::len).sum();
         if members == 0 || !matches!(self.gate.queue, QueueCharge::Bytes(_)) {
             return;
         }
-        let bytes: usize = buckets.iter().flatten().map(member_bytes_estimate).sum();
+        let bytes: usize = buckets.iter().flatten().map(|run| run.price).sum();
         self.mean = (bytes as u64).div_ceil(members as u64);
         *self.gate.lock_mean() = self.mean;
         let charge = self.gate.charge(members, self.mean);
@@ -1583,15 +1583,15 @@ pub(super) fn collect_unit(
     (w, wave): (usize, &[Partition]),
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Vec<PackedMember>>, ExportError> {
+) -> Result<Vec<Vec<Run>>, ExportError> {
     if wave.is_empty() {
         return Ok(Vec::new());
     }
     match store {
         Some(s) => {
             let store_level = if own { 0 } else { level.level_idx };
-            let members = ExportTimers::time(&timers.spill_read, || s.take_wave(store_level, w))?;
-            bucket_members(members, wave)
+            let runs = ExportTimers::time(&timers.spill_read, || s.take_wave(store_level, w))?;
+            bucket_runs(runs, wave)
         }
         None => Ok(collect_wave(&level.level_ctx(timers), wave, diagnostics)?.buckets),
     }

@@ -203,21 +203,21 @@ pub(super) fn compare_by_feature_order<G>(
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
 
-/// Members sorted as one task of [`sort_members_for_encode`].
+/// Items sorted as one task of [`sort_chunked`].
 const SORT_CHUNK_MEMBERS: usize = 16 * 1024;
 
-pub(super) fn sort_members_for_encode<G: Send>(members: &mut [Member<G>], order: &FeatureOrder) {
-    // #876: timed as a wall only; a per-key body would cost more than the key.
-    crate::tile_trace::wait("sort", |_| {
-        if members.len() > SORT_CHUNK_MEMBERS {
-            let chunks = members.chunks_mut(SORT_CHUNK_MEMBERS).collect();
-            crate::owner_map::owner_map_into(chunks, |c: &mut [Member<G>]| {
-                c.sort_unstable_by_key(|m| (m.key, m.seq));
-            });
-        }
-        // The stable sort merges the sorted chunks.
-        members.sort_by_key(|m| (m.key, m.seq));
-    });
+/// Sort by a `key` no two items share, in chunks over the pool.
+pub(super) fn sort_chunked<T: Send, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K + Sync) {
+    if items.len() > SORT_CHUNK_MEMBERS {
+        let chunks = items.chunks_mut(SORT_CHUNK_MEMBERS).collect();
+        crate::owner_map::owner_map_into(chunks, |c: &mut [T]| c.sort_unstable_by_key(&key));
+    }
+    // The stable sort merges the sorted chunks.
+    items.sort_by_key(key);
+}
+
+pub(super) fn sort_members_for_encode<G>(members: &mut [Member<G>], order: &FeatureOrder) {
+    members.sort_by_key(|m| (m.key, m.seq));
     let FeatureOrder::Column { name, descending } = order else {
         return;
     };
@@ -344,22 +344,18 @@ pub(super) fn encode_members(
 
 pub(super) fn encode_layer_members(
     gzip_cache: &Arc<TileGzipCache>,
-    mut members: Vec<PackedMember>,
+    runs: Vec<Run>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
-    if opts.layers.is_empty() {
-        sort_members_for_encode(&mut members, &opts.feature_order);
-    } else {
-        // Joint reads already ordered each layer; preserve their concatenation.
-        members.sort_by_key(|m| m.key);
-    }
-
-    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
-        split_tiles(members).into_iter().enumerate().collect();
+    // Joint reads already ordered each layer; their concatenation is kept.
+    let joined = !opts.layers.is_empty();
+    // #876: timed as a wall only; a per-key body would cost more than the key.
+    let members = crate::tile_trace::wait("sort", |_| TileRuns::new(runs, joined));
+    let mut tiles: Vec<_> = members.tiles().into_iter().enumerate().collect();
 
     // Encode AND gzip-compress every tile in the parallel section, so the serial
     // writer loop only dedups and appends bytes (issue #227). Compression must
@@ -400,13 +396,16 @@ pub(super) fn encode_layer_members(
         Some(encoded_tile(x, y, mvt, fill_tally))
     };
     // #876: each tile's span in the trace, with what it encoded to.
-    let encode_group = |g: Vec<PackedMember>| {
-        let span = crate::tile_trace::tile(g[0].key, zoom);
+    let encode_group = |tile: std::ops::Range<usize>| {
+        let span = crate::tile_trace::tile(members.key(&tile), zoom);
         let _encode = ExportTimers::scope(&timers.encode);
-        let g = match unpack_tile(g) {
+        let mut g = match members.unpack(tile) {
             Ok(g) => g,
             Err(error) => return Some(Err(error)),
         };
+        if !joined {
+            sort_tile_for_encode(&mut g, &opts.feature_order);
+        }
         let done = encode_tile(&g);
         if let Some(span) = span {
             let t = done.as_ref().and_then(|r| r.as_ref().ok());
@@ -1011,7 +1010,7 @@ impl<'a> JoinedTileFitter<'a> {
         );
         let mut replacements = BTreeMap::new();
         for wave in plan.waves() {
-            let mut buckets: Vec<Vec<PackedMember>> = (0..wave.len()).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<Vec<Run>> = (0..wave.len()).map(|_| Vec::new()).collect();
             let mut layers = Vec::new();
             let mut seq_base = 0;
             for OpenedJointSource {
@@ -1058,14 +1057,11 @@ impl<'a> JoinedTileFitter<'a> {
                 })?;
                 layers.push((layer, source.options.layer_name.clone()));
                 let mut next_seq = seq_base;
-                for (bucket, mut members) in buckets.iter_mut().zip(collected) {
-                    sort_members_for_encode(&mut members, &source.options.feature_order);
-                    for m in &mut members {
-                        m.layer = layer;
-                        m.seq += seq_base;
-                        next_seq = next_seq.max(m.seq + 1);
-                    }
-                    bucket.extend(members);
+                for (bucket, runs) in buckets.iter_mut().zip(collected) {
+                    let order = &source.options.feature_order;
+                    let (runs, end) = join_layer(runs, order, (layer, seq_base))?;
+                    next_seq = next_seq.max(end);
+                    bucket.extend(runs);
                 }
                 seq_base = next_seq;
             }
@@ -1547,17 +1543,17 @@ mod tests {
     #[test]
     fn members_sorted_and_unpacked_in_chunks_keep_their_order() {
         let n = 3 * SORT_CHUNK_MEMBERS as u64 + 1;
-        let mut members: Vec<PackedMember> = (0..n)
+        let runs: Vec<Run> = (0..n)
             .map(|k| {
                 let mut m = ordered_member(k * 7919 % n, 0.0);
                 m.key = m.seq / 9_000;
                 packed(m)
             })
             .collect();
-        sort_members_for_encode(&mut members, &FeatureOrder::Input);
-        let tiles = split_tiles(members).into_iter();
+        let members = TileRuns::new(runs, false);
+        let tiles = members.tiles().into_iter();
         let seqs: Vec<u64> = tiles
-            .flat_map(|t| unpack_tile(t).unwrap())
+            .flat_map(|t| members.unpack(t).unwrap())
             .map(|m| m.seq)
             .collect();
         assert_eq!(seqs, (0..n).collect::<Vec<_>>());

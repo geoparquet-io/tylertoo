@@ -26,7 +26,7 @@ pub(super) fn process_wave(
         rows_read,
         collect_secs,
     } = collect_wave(ctx, wave, diagnostics)?;
-    let n_members: usize = buckets.iter().map(Vec::len).sum();
+    let n_members: usize = buckets.iter().flatten().map(Run::len).sum();
 
     let t_encode = Instant::now();
     let tiles = encode_buckets(
@@ -55,7 +55,7 @@ pub(super) fn process_wave(
 /// The read half of [`process_wave`]: the wave's members, bucketed per
 /// partition.
 pub(super) struct CollectedWave {
-    pub(super) buckets: Vec<Vec<PackedMember>>,
+    pub(super) buckets: Vec<Vec<Run>>,
     pub(super) rows_read: u64,
     pub(super) collect_secs: f64,
 }
@@ -68,7 +68,7 @@ pub(super) fn collect_wave(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<CollectedWave, ExportError> {
     let t_collect = Instant::now();
-    let mut buckets: Vec<Vec<PackedMember>> = (0..wave.len()).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<Run>> = (0..wave.len()).map(|_| Vec::new()).collect();
     let rows_read = collect_into(ctx, wave, &mut buckets, diagnostics)?;
     Ok(CollectedWave {
         buckets,
@@ -585,7 +585,7 @@ pub(super) struct CollectGroup {
 
 /// What one finished group held while it was clipped and finished: its
 /// read batches' Arrow bytes and its clipped members' bytes
-/// ([`member_bytes_estimate`], the store's own accounting), over `rows`
+/// ([`Run::price`], the store's own accounting), over `rows`
 /// rows in batches of at most `max_batch_rows`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GroupResidency {
@@ -1393,13 +1393,14 @@ fn finish_group(
                         work: ctx.work,
                         wave,
                         batch: &batches[rows.batch],
+                        geometry: geom_idxs[rows.batch],
+                        grid: ctx.plane.grid,
                         attrs: &attrs[rows.batch],
                         boxes: &rows.boxes,
                     };
                     collect_member_chunk(&input, rows.first, &mut rows.members).map(|c| {
-                        let members = c.buckets.iter().flatten();
                         let bytes = if measure {
-                            members.map(member_bytes_estimate).sum()
+                            c.runs.iter().map(|(_, run)| run.price).sum()
                         } else {
                             0
                         };
@@ -1413,7 +1414,7 @@ fn finish_group(
             tr.chunks_ns += crate::tile_trace::since(t);
             let t = crate::tile_trace::mark();
             for chunk in chunks {
-                let (ChunkMembers { buckets, losses }, bytes) = chunk?;
+                let (ChunkMembers { runs, losses }, bytes) = chunk?;
                 held.members += bytes;
                 // Recorded here, in row order, as the serial loop recorded them.
                 ExportTimers::time(&timers.decode, || {
@@ -1428,10 +1429,8 @@ fn finish_group(
                 })?;
                 // Not `decode`: a spilling sink charges its own writes to
                 // `spill_write`.
-                for (partition, members) in buckets.into_iter().enumerate() {
-                    if !members.is_empty() {
-                        sink.append(partition, members)?;
-                    }
+                for (partition, run) in runs {
+                    sink.append(partition, run)?;
                 }
             }
             tr.append_ns += crate::tile_trace::since(t);
@@ -1453,21 +1452,12 @@ fn finish_group(
 /// multi-wave level's single read (#740) into a [`MemberStore`], whose waves
 /// the drain then takes, or replays from spill, one at a time.
 pub(super) trait MemberSink: Send {
-    fn append(&mut self, partition: usize, members: Vec<PackedMember>) -> Result<(), ExportError>;
+    fn append(&mut self, partition: usize, run: Run) -> Result<(), ExportError>;
 }
 
-impl MemberSink for Vec<Vec<PackedMember>> {
-    fn append(
-        &mut self,
-        partition: usize,
-        mut members: Vec<PackedMember>,
-    ) -> Result<(), ExportError> {
-        let bucket = &mut self[partition];
-        if bucket.is_empty() {
-            *bucket = members;
-        } else {
-            bucket.append(&mut members);
-        }
+impl MemberSink for Vec<Vec<Run>> {
+    fn append(&mut self, partition: usize, run: Run) -> Result<(), ExportError> {
+        self[partition].push(run);
         Ok(())
     }
 }
@@ -1483,11 +1473,9 @@ pub(super) struct LevelStoreSink<'a> {
 }
 
 impl MemberSink for LevelStoreSink<'_> {
-    fn append(&mut self, partition: usize, members: Vec<PackedMember>) -> Result<(), ExportError> {
+    fn append(&mut self, partition: usize, run: Run) -> Result<(), ExportError> {
         let wave = self.plan.wave_of(partition);
-        members
-            .into_iter()
-            .try_for_each(|m| self.store.push(self.level, wave, m))
+        self.store.push(self.level, wave, run)
     }
 }
 
@@ -1498,21 +1486,24 @@ pub(super) struct ChunkInput<'a> {
     pub(super) work: &'a Mutex<ExportWorkTally>,
     pub(super) wave: &'a [Partition],
     pub(super) batch: &'a RecordBatch,
+    /// The batch's geometry column, packed on `grid`.
+    pub(super) geometry: usize,
+    pub(super) grid: Grid,
     pub(super) attrs: &'a AttrColumns<'a>,
     /// The chunk's own rows', from its first.
     pub(super) boxes: &'a [GapBox],
 }
 
-/// One chunk's members, bucketed per wave partition, and the
+/// One chunk's members, a run per wave partition, and the
 /// `(input row, feature id)` of each of its rows that carries a
 /// `--feature-id`, in row order.
 pub(super) struct ChunkMembers {
-    pub(super) buckets: Vec<Vec<PackedMember>>,
+    pub(super) runs: Vec<(usize, Run)>,
     pub(super) losses: Vec<(u64, u64)>,
 }
 
 /// Materialize the members of the rows `first..first + items.len()` of a
-/// batch: each row's properties (once per row, shared via `Arc`) attached to
+/// batch: each row's properties (once per row and partition) attached to
 /// each of its clipped `(key, geometry)` items, routed to the item's wave
 /// partition. Takes the items out of `items`.
 pub(super) fn collect_member_chunk(
@@ -1529,9 +1520,13 @@ pub(super) fn collect_member_chunk(
             .serial_collect_rows += items.len() as u64;
     }
     let columns = input.batch.slice(first, items.len());
-    let mut attrs = input.attrs.extract(&columns)?;
+    let attrs = input.attrs.extract(&columns)?;
+    let geometry = columns.column(input.geometry).as_binary::<i32>();
+    let names = &attrs.names;
+    let mut open: Vec<RunBuilder> = Vec::new();
+    open.resize_with(input.wave.len(), RunBuilder::default);
     let mut out = ChunkMembers {
-        buckets: (0..input.wave.len()).map(|_| Vec::new()).collect(),
+        runs: Vec::new(),
         losses: Vec::new(),
     };
     for (i, items) in items.iter_mut().enumerate() {
@@ -1542,18 +1537,30 @@ pub(super) fn collect_member_chunk(
         if items.is_empty() {
             continue;
         }
-        let props = attrs.props(i);
+        let props = attrs.row_bytes(i);
         for (key, geom) in std::mem::take(items) {
-            out.buckets[route_partition(input.wave, key)?].push(Member {
+            let partition = route_partition(input.wave, key)?;
+            let member = NewMember {
+                row: i,
                 key,
                 seq: attrs.input_row(i),
-                rank: attrs.rank(i),
-                geom,
-                props: props.clone(),
                 id,
                 bbox: input.boxes[i],
-                layer: 0,
-            });
+                props,
+                geom: geom.to_store(geometry.value(i)),
+            };
+            let open = &mut open[partition];
+            if !open.fits(&member) && !open.is_empty() {
+                let full = std::mem::take(open).finish(names.clone(), input.grid);
+                out.runs.push((partition, full));
+            }
+            open.push(&member)?;
+        }
+    }
+    for (partition, open) in open.into_iter().enumerate() {
+        if !open.is_empty() {
+            let run = open.finish(names.clone(), input.grid);
+            out.runs.push((partition, run));
         }
     }
     Ok(out)
@@ -1773,9 +1780,9 @@ pub(super) fn shared_tile_members(
         .map(|(key, piece)| {
             let geom = match piece {
                 TilePiece::Whole => whole
-                    .get_or_insert_with(|| MemberGeom::pack(grid, &geom))
+                    .get_or_insert_with(|| MemberGeom::whole(grid, &geom))
                     .clone(),
-                TilePiece::Clipped(g) => MemberGeom::pack(grid, &g),
+                TilePiece::Clipped(g) => MemberGeom::clipped(grid, &g),
             };
             (key, geom)
         })

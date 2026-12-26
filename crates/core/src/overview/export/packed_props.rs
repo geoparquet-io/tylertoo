@@ -9,12 +9,31 @@ use crate::mvt::PropertyValue;
 /// Each chunk has its own name table (deduplicated by content in the spill);
 /// only `data` is allocated per row.
 /// Each schema column has a tag (0 = absent). Text lengths are fixed u32s; numeric payloads preserve their exact little-endian bits.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) struct PackedProps {
     // Private: the trusted scan walks one tag per name, so a row must never
     // be re-paired with a table of another width.
     names: Arc<[Arc<str>]>,
-    data: Arc<[u8]>,
+    /// The row is `at` of `data`, which a tile's members share (#922).
+    data: Arc<Vec<u8>>,
+    at: std::ops::Range<usize>,
+}
+
+impl PartialEq for PackedProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names && self.bytes() == other.bytes()
+    }
+}
+
+/// A packed row's bytes: proof that this module's writers made them, or its
+/// [`validate`] passed them.
+#[derive(Clone, Copy)]
+pub(super) struct RowBytes<'a>(&'a [u8]);
+
+impl<'a> RowBytes<'a> {
+    pub(super) fn get(self) -> &'a [u8] {
+        self.0
+    }
 }
 
 impl PackedProps {
@@ -27,62 +46,50 @@ impl PackedProps {
         for value in values {
             append_value(&mut data, value.as_ref().map(PropertyValue::as_ref)).unwrap();
         }
-        Self {
-            names,
-            data: data.into(),
-        }
+        Self::whole(names, data)
+    }
+
+    /// The row that is all of `data`.
+    fn whole(names: Arc<[Arc<str>]>, data: Vec<u8>) -> Self {
+        let at = 0..data.len();
+        Self::part_of(names, Arc::new(data), at)
+    }
+
+    /// The row `at` of `data`, copied from [`RowBytes`] of a row under `names`.
+    pub(super) fn part_of(
+        names: Arc<[Arc<str>]>,
+        data: Arc<Vec<u8>>,
+        at: std::ops::Range<usize>,
+    ) -> Self {
+        Self { names, data, at }
+    }
+
+    pub(super) fn row_bytes(&self) -> RowBytes<'_> {
+        RowBytes(self.bytes())
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.data
+        &self.data[self.at.clone()]
     }
 
+    #[cfg(test)]
     pub(super) fn names(&self) -> &Arc<[Arc<str>]> {
         &self.names
     }
 
-    /// The only constructor for bytes read from the process-private spill.
+    #[cfg(test)]
     pub(super) fn from_spill(
         names: Arc<[Arc<str>]>,
         data: Arc<[u8]>,
     ) -> Result<Self, super::ExportError> {
-        let row = Self { names, data };
-        row.validate()?;
-        Ok(row)
+        validate(&names, &data)?;
+        Ok(Self::whole(names, data.to_vec()))
     }
 
     pub(super) fn iter(&self) -> PackedIter<'_> {
         PackedIter {
             names: self.names.iter(),
-            bytes: &self.data,
-        }
-    }
-
-    pub(super) fn validate(&self) -> Result<(), super::ExportError> {
-        let corrupt = super::spill_corrupt;
-        let mut cur = super::SpillCursor::new(&self.data);
-        for _ in self.names.iter() {
-            match cur.u8()? {
-                0 => {}
-                1 => {
-                    let len = cur.u32()? as usize;
-                    std::str::from_utf8(cur.take(len)?).map_err(|_| corrupt())?;
-                }
-                2 => {
-                    cur.take(4)?;
-                }
-                3..=5 => {
-                    cur.take(8)?;
-                }
-                6 if cur.u8()? > 1 => return Err(corrupt()),
-                6 => {}
-                _ => return Err(corrupt()),
-            }
-        }
-        if cur.is_empty() {
-            Ok(())
-        } else {
-            Err(corrupt())
+            bytes: self.bytes(),
         }
     }
 
@@ -101,6 +108,36 @@ impl PackedProps {
         self.iter()
             .map(|(k, v)| (Arc::from(k), v.to_owned()))
             .collect()
+    }
+}
+
+/// Check a row read from the process-private spill: the one way for its bytes
+/// back into a [`PackedProps`].
+pub(super) fn validate(names: &[Arc<str>], row: &[u8]) -> Result<(), super::ExportError> {
+    let corrupt = super::spill_corrupt;
+    let mut cur = super::SpillCursor::new(row);
+    for _ in names {
+        match cur.u8()? {
+            0 => {}
+            1 => {
+                let len = cur.u32()? as usize;
+                std::str::from_utf8(cur.take(len)?).map_err(|_| corrupt())?;
+            }
+            2 => {
+                cur.take(4)?;
+            }
+            3..=5 => {
+                cur.take(8)?;
+            }
+            6 if cur.u8()? > 1 => return Err(corrupt()),
+            6 => {}
+            _ => return Err(corrupt()),
+        }
+    }
+    if cur.is_empty() {
+        Ok(())
+    } else {
+        Err(corrupt())
     }
 }
 
@@ -265,14 +302,10 @@ mod tests {
             ("u".into(), PropertyValue::UInt(u64::MAX)),
             ("b".into(), PropertyValue::Bool(true)),
         ]);
-        row.validate().unwrap();
+        validate(&row.names, row.bytes()).unwrap();
         for end in 0..row.data.len() {
-            let truncated = PackedProps {
-                names: row.names.clone(),
-                data: Arc::from(&row.data[..end]),
-            };
             assert!(
-                truncated.validate().is_err(),
+                validate(&row.names, &row.data[..end]).is_err(),
                 "accepted truncation at {end}"
             );
         }
@@ -283,11 +316,7 @@ mod tests {
             vec![6, 2],
             vec![0, 0],
         ] {
-            let bad = PackedProps {
-                names: Arc::from(vec![Arc::from("s")]),
-                data: bytes.into(),
-            };
-            assert!(bad.validate().is_err());
+            assert!(validate(&[Arc::from("s")], &bytes).is_err());
         }
     }
 
@@ -344,7 +373,7 @@ mod tests {
             PackedProps::from_spill(names.clone(), Arc::from([1u8, 1, 0, 0, 0, 0xff])).is_err()
         );
         let row = PackedProps::pack(names.clone(), [Some(PropertyValue::String("héllo".into()))]);
-        let back = PackedProps::from_spill(names, row.data.clone()).unwrap();
+        let back = PackedProps::from_spill(names, Arc::from(row.bytes())).unwrap();
         assert_eq!(
             back.iter().collect::<Vec<_>>(),
             vec![("s", PropertyRef::String("héllo"))]

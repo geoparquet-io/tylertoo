@@ -8,7 +8,7 @@ use arrow_schema::DataType;
 use super::super::{
     formattable_temporal_type, is_json_encoded, is_string_type, is_temporal_scalar, write_json_str,
 };
-use super::{append_value, wire_len, PackedProps};
+use super::{append_value, wire_len, PackedProps, RowBytes};
 use crate::mvt::PropertyRef;
 use crate::overview::export::ExportError;
 
@@ -28,6 +28,12 @@ impl Row {
     }
 
     pub(in crate::overview::export) fn finish(self, names: Arc<[Arc<str>]>) -> PackedProps {
+        self.checked(&names);
+        PackedProps::whole(names, self.bytes)
+    }
+
+    /// The row's bytes, to store under `names`.
+    pub(in crate::overview::export) fn checked(&self, names: &[Arc<str>]) -> RowBytes<'_> {
         // The trusted scan reads one tag per name; a table of another width
         // would misparse the bytes into an unvalidated UTF-8 view.
         assert_eq!(
@@ -37,10 +43,7 @@ impl Row {
             self.columns,
             names.len()
         );
-        PackedProps {
-            names,
-            data: self.bytes.into(),
-        }
+        RowBytes(&self.bytes)
     }
 
     fn value(&mut self, value: Option<PropertyRef<'_>>) -> Result<(), ExportError> {
@@ -537,7 +540,6 @@ pub(in crate::overview::export) fn packed_column(
             "{:?}, row {i}",
             col.data_type()
         );
-        actual.validate().unwrap();
         let reload = PackedProps::from_spill(names.clone(), Arc::from(actual.bytes())).unwrap();
         assert_eq!(reload.bytes(), expected.bytes());
     }
