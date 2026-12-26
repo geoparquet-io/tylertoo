@@ -532,15 +532,20 @@ fn resolve_part_overlaps(parts: Vec<Vec<TileRing>>) -> Vec<Vec<TileRing>> {
     if parts.len() < 2 {
         return parts;
     }
+    let parts = parts.into_iter().map(Part::Owned).collect();
     union_interacting_with(parts, interacting_pairs, union_group)
 }
+
+/// One part of a feature: its own, or lent by [`QuantizedPolygons`], which
+/// can hold most of a tile.
+type Part<'a> = std::borrow::Cow<'a, [TileRing]>;
 
 /// Join a candidate pair, testing interaction only if it can connect two
 /// previously separate components.
 type PartJoin<'a> = dyn FnMut(usize, usize, &dyn Fn() -> bool) + 'a;
 
 /// Feed `join` the pairs that connect the interacting parts.
-fn interacting_pairs(parts: &[Vec<TileRing>], join: &mut PartJoin<'_>) {
+fn interacting_pairs(parts: &[Part<'_>], join: &mut PartJoin<'_>) {
     for (i, j) in joining_pairs(parts) {
         join(i as usize, j as usize, &|| true);
     }
@@ -549,25 +554,25 @@ fn interacting_pairs(parts: &[Vec<TileRing>], join: &mut PartJoin<'_>) {
 /// Pairs of interacting parts that join `parts` into its components, at
 /// most one per part. The box sweep runs on rayon's workers (#908); which
 /// pairs it keeps depends on their timing, the components they give do not.
-fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
+fn joining_pairs<P: AsRef<[TileRing]> + Sync>(parts: &[P]) -> Vec<(u32, u32)> {
     #[cfg(test)]
     crate::valve_counter::note(|c| c.part_sweeps += 1);
-    let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p[0])).collect();
+    let boxes: Vec<_> = parts.iter().map(|p| ring_box(&p.as_ref()[0])).collect();
     // Each part checked alone once, not once per pair it is in.
     let clean: Vec<bool> = if parts.len() < PAR_BOXES {
-        parts.iter().map(|p| part_clean(p)).collect()
+        parts.iter().map(|p| part_clean(p.as_ref())).collect()
     } else {
         #[cfg(test)]
         crate::valve_counter::note(|c| c.forked_part_checks += 1);
         crate::tile_trace::wait("part_clean", |site| {
-            crate::owner_map::owner_map(parts, |p| site.body(|| part_clean(p)))
+            crate::owner_map::owner_map(parts, |p| site.body(|| part_clean(p.as_ref())))
         })
     };
     let components = uf_rush::UFRush::new(parts.len());
     // Tested only while the two are apart; `unite` is true for one join.
     par_meeting_pairs(&boxes, |i, j| {
         (!components.same(i, j)
-            && clean_parts_interact(&parts[i], &parts[j], clean[i] && clean[j])
+            && clean_parts_interact(parts[i].as_ref(), parts[j].as_ref(), clean[i] && clean[j])
             && components.unite(i, j))
         .then_some((i as u32, j as u32))
     })
@@ -579,9 +584,9 @@ fn joining_pairs(parts: &[Vec<TileRing>]) -> Vec<(u32, u32)> {
 /// The output depends only on which pairs interact, not on their order, and
 /// the pairs are joined as they come rather than stored.
 fn union_interacting_with(
-    parts: Vec<Vec<TileRing>>,
-    pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    union: impl Fn(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>> + Sync,
+    parts: Vec<Part<'_>>,
+    pairs: impl FnOnce(&[Part<'_>], &mut PartJoin<'_>),
+    union: impl Fn(&[usize], &[Part<'_>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     crate::tile_trace::stage(crate::tile_trace::Stage::Union, || {
         union_interacting_parts(parts, pairs, union)
@@ -590,9 +595,9 @@ fn union_interacting_with(
 
 /// [`union_interacting_with`]'s work, timed there as the valve's union stage.
 fn union_interacting_parts(
-    parts: Vec<Vec<TileRing>>,
-    pairs: impl FnOnce(&[Vec<TileRing>], &mut PartJoin<'_>),
-    union: impl Fn(&[usize], &[Vec<TileRing>]) -> Vec<Vec<TileRing>> + Sync,
+    parts: Vec<Part<'_>>,
+    pairs: impl FnOnce(&[Part<'_>], &mut PartJoin<'_>),
+    union: impl Fn(&[usize], &[Part<'_>]) -> Vec<Vec<TileRing>> + Sync,
 ) -> Vec<Vec<TileRing>> {
     // Union-find over the parts.
     let mut root: Vec<usize> = (0..parts.len()).collect();
@@ -612,7 +617,7 @@ fn union_interacting_parts(
         }
     });
     if !joined {
-        return parts;
+        return parts.into_iter().map(Part::into_owned).collect();
     }
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
     for i in 0..parts.len() {
@@ -628,7 +633,7 @@ fn union_interacting_parts(
         }
     }
     let piece = |group: &Vec<usize>| match group[..] {
-        [only] => vec![parts[only].clone()],
+        [only] => vec![parts[only].to_vec()],
         _ => union(group, &parts),
     };
     if parts.len() < PAR_BOXES {
@@ -645,7 +650,7 @@ fn union_interacting_parts(
 /// One component of interacting parts, unioned by the owner's integer
 /// overlay ([`tile_polygon::repair_polygons`]). Depends only on the parts,
 /// in order.
-fn union_group(group: &[usize], parts: &[Vec<TileRing>]) -> Vec<Vec<TileRing>> {
+fn union_group(group: &[usize], parts: &[Part<'_>]) -> Vec<Vec<TileRing>> {
     let members: Vec<&[TileRing]> = group.iter().map(|&k| &parts[k][..]).collect();
     crate::tile_trace::note_component(|| members.iter().flat_map(|p| p.iter()).map(Vec::len).sum());
     tile_polygon::repair_polygons(&members)
@@ -971,7 +976,7 @@ impl QuantizedPolygons {
     fn union_cached(
         &self,
         group: &[usize],
-        parts: &[Vec<TileRing>],
+        parts: &[Part<'_>],
         globals: &[usize],
     ) -> Vec<Vec<TileRing>> {
         // Part indices fit in u32: `new` declines a tile with more parts.
@@ -1061,14 +1066,13 @@ impl QuantizedPolygons {
                 .all(|w| self.keys[w[0]] == self.keys[w[1]]),
             "a merged group spans merge keys"
         );
-        let polys: Vec<Vec<TileRing>> =
-            crate::tile_trace::stage(crate::tile_trace::Stage::EClone, || {
-                globals.iter().map(|&g| self.parts[g].clone()).collect()
-            });
         let resolve = !matches!(feats[..], [only] if !only.multi);
         let polys = if resolve {
             union_interacting_with(
-                polys,
+                globals
+                    .iter()
+                    .map(|&g| Part::Borrowed(&self.parts[g]))
+                    .collect(),
                 |parts, join| {
                     crate::tile_trace::stage(crate::tile_trace::Stage::EPairs, || {
                         if let Some(candidates) = &self.candidates {
@@ -1083,7 +1087,9 @@ impl QuantizedPolygons {
                 |group, parts| self.union_cached(group, parts, &globals),
             )
         } else {
-            polys
+            crate::tile_trace::stage(crate::tile_trace::Stage::EClone, || {
+                globals.iter().map(|&g| self.parts[g].clone()).collect()
+            })
         };
         if known.is_some() {
             // Valid when this group was last finalized.
@@ -1135,7 +1141,7 @@ impl QuantizedPolygons {
         &self,
         leader: usize,
         group: &[usize],
-        parts: &[Vec<TileRing>],
+        parts: &[Part<'_>],
         join: &mut PartJoin<'_>,
     ) {
         let same_group = |j: &GroupJoins| {
