@@ -67,8 +67,9 @@ struct Shared {
 impl Shared {
     /// # Safety
     ///
-    /// As [`Work::new`]: an [`OwnerGuard`] made before any helper is spawned
-    /// must drop before `work` and what it borrows do.
+    /// As [`Work::new`]: before `work` or what it borrows dies, admission must
+    /// be closed and drained, by [`Self::finish`] or an [`OwnerGuard`] made
+    /// before any helper is spawned.
     unsafe fn new(
         len: usize,
         batch_size: usize,
@@ -264,7 +265,8 @@ pub(crate) fn owner_map_then<A: Send, B: Sync, R: Send, S, Q: Send>(
     let (first_slots, rest_slots) = (slots(firsts.len(), 1), slots(rests.len(), 1));
     let first_work = batch_into((&firsts, 1), &first, &first_slots);
     let rest_work = batch_into((rests, 1), &rest, &rest_slots);
-    // SAFETY: as in `batched_map`; both guards are made before spawning.
+    // SAFETY: as in `batched_map`; both guards are made before spawning. Only
+    // `first_work` and `first` die before their guard, after `a.finish()`.
     let (a, b) = unsafe {
         (
             Shared::new(firsts.len(), 1, &first_work),
@@ -554,9 +556,16 @@ mod tests {
                 let rests: Vec<usize> = (0..500).collect();
                 let (tx, rx) = mpsc::channel();
                 let ran = Mutex::new(tx);
+                // What `first` owns is gone before `then`.
+                let owned = std::sync::Arc::new(());
+                let (first_owns, seen) = (owned.clone(), &owned);
                 let (sum, rest) = owner_map_then(
-                    ((0..100).collect(), |n: usize| n * 2),
+                    ((0..100).collect(), move |n: usize| {
+                        let _ = &first_owns;
+                        n * 2
+                    }),
                     |firsts| {
+                        assert_eq!(std::sync::Arc::strong_count(seen), 1);
                         assert_eq!(firsts, (0..100).map(|n| n * 2).collect::<Vec<_>>());
                         if threads > 1 {
                             rx.recv_timeout(Duration::from_secs(10))

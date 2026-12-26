@@ -91,7 +91,7 @@ pub(super) fn collect_wave(
 ///
 /// Byte-identical to the per-wave reads: a member's clipped geometry does
 /// not depend on the key window it was clipped in, `seq` is the same input
-/// row, and `encode_members` sorts by `(key, seq)`.
+/// row, and the encode sorts by `(key, seq)`.
 pub(super) fn fill_level_store(
     ctx: &LevelCtx<'_>,
     plan: &LevelPlan,
@@ -397,7 +397,7 @@ pub(super) fn collect_into(
 
     // #535: `band_read` is the reader open (footer/page-index setup, paid
     // per wave on this path) plus each `next()` (read + Arrow decode);
-    // `clip_group` and `finish_group` charge their own `decode`/`clip`.
+    // [`ClipGroup::clip`] and `finish_group` charge their own `decode`/`clip`.
     let timers = ctx.timers;
     let t_collect = crate::tile_trace::mark();
     let mut tr = CollectTrace::default();
@@ -512,9 +512,6 @@ pub(super) fn collect_into(
             "recv_ns": tr.recv_ns,
             "join_ns": tr.join_ns,
             "inject_ns": tr.inject_ns,
-            "finish_ns": tr.finish.chunks_ns + tr.finish.append_ns,
-            // The clip has the whole of the step to run in.
-            "clip_ns": tr.join_ns - tr.inject_ns,
             "clip_core_ns": tr.clip_core_ns,
             "serial_ns": tr.serial_ns,
             "finish_chunks_ns": tr.finish.chunks_ns,
@@ -552,8 +549,9 @@ struct CollectTrace {
     finish: FinishTrace,
 }
 
-/// #876: where a traced [`finish_group`]'s wall went: the parallel member chunks (wall, and their bodies' core time),
-/// and the ordered appends to the sink.
+/// #876: where a traced [`finish_group`]'s wall went: the parallel member
+/// chunks (wall, and their bodies' core time), and the ordered appends to the
+/// sink.
 #[derive(Default)]
 pub(super) struct FinishTrace {
     chunks_ns: u64,
@@ -561,7 +559,7 @@ pub(super) struct FinishTrace {
     append_ns: u64,
 }
 
-/// The batches [`collect_into`] gathers before one [`clip_group`]: never
+/// The batches [`collect_into`] gathers before one [`clip_groups`]: never
 /// past `max_rows` rows or `max_bytes` decoded, unless a single batch is
 /// that large on its own ([`Self::sized`], [`Self::rescale`]).
 pub(super) struct CollectGroup {
@@ -947,7 +945,7 @@ pub(super) fn read_error(e: ConvertError) -> ExportError {
 }
 
 /// Rows per pool thread that [`collect_into`] gathers, in whole batches,
-/// before one [`clip_group`] and [`finish_group`], at full size
+/// before one [`clip_groups`] and [`finish_group`], at full size
 /// ([`CollectGroup::sized`]): 64 threads collect sixteen 8,192-row batches
 /// at a time, 4 threads one. Each group holds its batches and their
 /// members until it is merged.
@@ -1155,7 +1153,7 @@ pub(super) fn finest_factor(line: bool, opts: &ExportOptions) -> f64 {
 pub(super) type TileMembers = Vec<(u64, MemberGeom)>;
 
 /// A group of consecutive read batches, decoded and clipped by
-/// [`clip_group`], waiting for [`finish_group`] to append their members to
+/// [`clip_groups`], waiting for [`finish_group`] to append their members to
 /// the wave's per-partition buckets. Together the two clip every feature (in
 /// parallel) into its intersecting tiles across the wave's whole key range,
 /// route each member to its owning partition, then attach shared per-feature
@@ -1242,8 +1240,7 @@ impl<'a, 'b> ClipGroup<'a, 'b> {
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<ClippedRows, ExportError> {
         let ctx = self.ctx;
-        // #922: charged once per range: every thread adding to `clip` per row
-        // spent a quarter of a fill on its cache line.
+        // #922: once per range, as every thread adds to this one cache line.
         let _charge = ExportTimers::scope(&ctx.timers.clip);
         let packed = self.batches[*batch]
             .column(self.geom_idxs[*batch])
@@ -1338,9 +1335,10 @@ fn clip_groups(
     })
 }
 
-/// The ordered half of a group's collect ([`clip_groups`] is the other): materialize and route their members and
-/// append them to `sink` in row order, while the pool clips `next`. Returns what the group held; its
-/// members' bytes only under `auto`, the one profile that resizes by them.
+/// The ordered half of a group's collect ([`clip_groups`] is the other):
+/// materialize and route its members and append them to `sink` in row order,
+/// while the pool clips `next`. Returns what the group held, its members' bytes
+/// only under `auto`, the one profile that resizes by them, and `next`'s rows.
 fn finish_group(
     (ctx, wave): (&LevelCtx<'_>, &[Partition]),
     group: ClippedGroup,
@@ -2256,8 +2254,8 @@ fn cascade_forks(node_z: u8, zoom: u8, geom: &Geometry<f64>) -> bool {
 /// Emission order is irrelevant: `finish_group` buckets members by tile key,
 /// and a feature emits at most one member per key.
 ///
-/// #922: nested maps parked an owner per forking node, 23 workers of 64 at
-/// once on NZ parcels; this parks one per feature.
+/// #922: a map per forking node would park a worker at each; this parks one
+/// per feature.
 pub(super) fn split_feature_into_tiles(
     node: TileCoord,
     cur: &Geometry<f64>,

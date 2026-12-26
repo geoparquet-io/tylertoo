@@ -922,8 +922,9 @@ pub(super) fn injected_fault(
 /// and a worker waiting in a nested join could pick up another level's read
 /// and block under it.
 ///
-/// [`GroupCommit`] writes each wave as soon as it and every earlier wave
-/// of the group are encoded, and takes a due checkpoint after each level.
+/// [`GroupCommit`] writes each partition as soon as every earlier one of the
+/// group is written, and takes a due checkpoint after each level. The first
+/// write after a checkpoint waits for its whole wave ([`GroupCommit::take_ready`]).
 /// The writer gets the same tiles in the same order as from the serial
 /// loop, so the archive is byte-identical. A failed level leaves every
 /// coarser level of the group written and, when due, checkpointed.
@@ -1616,7 +1617,8 @@ pub(super) struct OpenWave {
     /// The wave's collect time, on the calling thread.
     pub(super) collect_secs: f64,
     pub(super) t_encode: Instant,
-    /// From `t_encode` to the end of its last partition.
+    /// From `t_encode` to the end of its last partition, the writes its tasks
+    /// did in between included.
     pub(super) encode_secs: f64,
     /// #810: the level's spilled member bytes (on its first wave).
     pub(super) spill_bytes: u64,
@@ -1685,6 +1687,12 @@ pub(super) fn commit_with<'a>(
     (commit, in_flight, timers): (&Mutex<GroupCommit<'a>>, &InFlight, &ExportTimers),
     change: impl FnOnce(&mut GroupCommit<'a>),
 ) {
+    let release = |mut c: std::sync::MutexGuard<'_, GroupCommit<'a>>| {
+        let freed = std::mem::take(&mut c.freed);
+        drop(c);
+        in_flight.release(freed);
+        in_flight.notify();
+    };
     let mut c = lock_commit(commit, timers);
     change(&mut c);
     #[cfg(test)]
@@ -1722,13 +1730,10 @@ pub(super) fn commit_with<'a>(
                 Some(panic)
             }
         };
-        let freed = std::mem::take(&mut c.freed);
         if panic.is_some() {
             c.sink = sink.take();
         }
-        drop(c);
-        in_flight.release(freed);
-        in_flight.notify();
+        release(c);
         if let Some(panic) = panic {
             std::panic::resume_unwind(panic);
         }
@@ -1737,10 +1742,7 @@ pub(super) fn commit_with<'a>(
     if sink.is_some() {
         c.sink = sink;
     }
-    let freed = std::mem::take(&mut c.freed);
-    drop(c);
-    in_flight.release(freed);
-    in_flight.notify();
+    release(c);
 }
 
 impl GroupCommit<'_> {
@@ -1855,6 +1857,17 @@ impl GroupSink<'_> {
         let open = &mut self.open;
         let timers = &self.progress.profile.timers;
         let zoom = level.plan.zoom;
+        debug_assert!(
+            ready.end.is_some() || !self.writer.salvageable(),
+            "a part of a wave would end the last checkpoint's archive"
+        );
+        if let Some(wave) = &ready.end {
+            crate::tile_trace::span("commit_wait", wave.encoded_ns, || {
+                let mut v = wave_fields(level, w);
+                v["queued"] = ready.queued.into();
+                v
+            });
+        }
         write_encoded_tiles(
             self.writer,
             zoom,
@@ -1863,11 +1876,9 @@ impl GroupSink<'_> {
             &mut open.tally,
             timers,
         )?;
-        // Unmapping a backlog's tiles takes this thread about as long as
-        // writing them.
-        for tiles in ready.parts {
-            rayon::spawn(move || drop(tiles));
-        }
+        // Freed before `commit_with` gives their share back. Unmapping a
+        // backlog's tiles takes one thread about as long as writing them.
+        crate::owner_map::owner_map_into(ready.parts, drop);
         let last_log = *open.last_log.get_or_insert_with(Instant::now);
         let Some(wave) = ready.end else {
             return Ok(());
@@ -1878,11 +1889,6 @@ impl GroupSink<'_> {
         }
         open.collect_secs += wave.collect_secs;
         open.encode_secs += wave.encode_secs;
-        crate::tile_trace::span("commit_wait", wave.encoded_ns, || {
-            let mut v = wave_fields(level, w);
-            v["queued"] = ready.queued.into();
-            v
-        });
         trace_wave("written", level, w);
         let waves = level_waves(level.plan);
         if w + 1 < waves {
@@ -1936,7 +1942,8 @@ pub(super) struct LevelWalls {
     /// From the level's start to the end of its write. Levels of one group
     /// overlap, so these do not add up to `phase_walls.levels`.
     pub(super) wall_secs: f64,
-    /// Read, decode, clip, encode and gzip, without the write or any wait.
+    /// Read, decode, clip, encode and gzip, without any wait. A concurrent
+    /// group's encode tasks write in between, and that counts.
     pub(super) work_secs: f64,
 }
 
@@ -1950,7 +1957,7 @@ impl LevelWalls {
     }
 
     /// A level of a concurrent group: its collect and its encode. The time
-    /// it waits for a coarser level, and its write, are not work.
+    /// it waits for a coarser level is not work.
     pub(super) fn grouped(wall_secs: f64, collect_secs: f64, encode_secs: f64) -> Self {
         Self {
             wall_secs,
