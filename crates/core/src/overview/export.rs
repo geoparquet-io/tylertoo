@@ -2500,7 +2500,7 @@ fn export_pmtiles_validated(
     {
         let one_reader = plans.len() > 1
             && memory_limit_in_force(None)
-            && reads_with_one(fill_band, plans.len() - 2)?;
+            && reads_with_one(template.band, plans.len() - 2)?;
         let boxes = drawn_boxes(&levels, &progress.profile.timers);
         let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
         let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
