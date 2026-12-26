@@ -3346,6 +3346,8 @@ mod tests {
         let geoms: Vec<Option<Geometry<f64>>> = (0..12_000)
             .map(|i| {
                 let (x, y) = (f64::from(i % 120) * 0.6, f64::from(i / 120) * 0.5);
+                // One a world away, advertised near 170.
+                let x = if i == 3 { -190.0 } else { x };
                 let side = if i % 5 == 0 { 0.01 } else { 0.45 };
                 match i % 97 {
                     0 => None,

@@ -66,7 +66,8 @@ use rayon::prelude::*;
 
 use super::coalesce_valve::{box_centre, gap_to_box, GAP_NONE};
 use super::{
-    for_each_member_key, key_to_xy, member_tiles_bound, ExportOptions, SizeValve, ValveScope,
+    for_each_member_key, key_to_xy, member_tiles_bound, wrapped_extents, ExportOptions, SizeValve,
+    ValveScope,
 };
 use crate::tile::TileBounds;
 
@@ -322,8 +323,10 @@ impl FannedRows {
         self.rows.len()
     }
 
+    /// The union of the rows' [`wrapped_extents`].
     pub(super) fn bounds(&self) -> Option<TileBounds> {
-        self.rows.iter().map(|r| r.0).reduce(|mut all, b| {
+        let extents = self.rows.iter().flat_map(|r| wrapped_extents(&r.0));
+        extents.reduce(|mut all, b| {
             all.expand(&b);
             all
         })
