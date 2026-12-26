@@ -176,6 +176,12 @@ doc_markdown = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+# Stated because cargo's default varies: it builds a build-only dependency
+# without debug info, unless the selected targets also link it. `--test <x>`
+# then rebuilt the TLS stack and everything above it (#950).
+[profile.dev.build-override]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
