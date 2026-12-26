@@ -22,7 +22,7 @@ use super::convert::{
     with_member, ConvertError,
 };
 use super::entry::{Draw, RowLevels};
-use super::export::{DrawnRows, ScanTally};
+use super::export::{DrawnRows, ScanTally, Sizing};
 use super::junction::JunctionNodes;
 use super::level::{Crs, MemoryProfile};
 use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
@@ -86,8 +86,8 @@ pub(super) struct RowPass<'a> {
 type Packed = (Range<usize>, usize, [i64; 4]);
 
 /// The rows that a batch adds to the file, the vertices drawn at each level,
-/// and the rows drawn at each, if they are asked for.
-type Processed = (ShapedRows, Vec<usize>, Vec<DrawnRows>);
+/// and the rows drawn at each, if they are asked for and few enough.
+type Processed = (ShapedRows, Vec<usize>, Option<DrawnRows>);
 
 /// What one row draws.
 struct Drawn {
@@ -282,7 +282,7 @@ impl RowPass<'_> {
         &self,
         batch: &RecordBatch,
         row_offset: usize,
-        (shaper, tallied): (&RowShaper, bool),
+        (shaper, sizing): (&RowShaper, Option<&Sizing>),
         timers: &Pass2Timers,
     ) -> Result<Option<Processed>, ConvertError> {
         let t_decode = Instant::now();
@@ -348,7 +348,7 @@ impl RowPass<'_> {
         }
         let globals: Vec<usize> = kept.iter().map(|&i| row_offset + i).collect();
         let attributes = self.attributes(&rows, &globals)?;
-        let geometry: Vec<BinaryArray> = (0..self.levels.len())
+        let (geometry, tally): (Vec<BinaryArray>, Vec<_>) = (0..self.levels.len())
             .into_par_iter()
             .map(|j| {
                 let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
@@ -356,24 +356,14 @@ impl RowPass<'_> {
                 for d in &drawn {
                     b.append_value(&d.packed[d.levels[j].0.clone()]);
                 }
-                b.finish()
+                let rows = (drawn.iter().zip(&input_rows))
+                    .filter(|(d, _)| !d.levels[j].0.is_empty())
+                    .map(|(d, &row)| (d.levels[j].2, row));
+                (b.finish(), sizing.and_then(|s| s.fan(j, rows)))
             })
-            .collect();
+            .unzip();
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
-            .collect();
-        let tally = (0..if tallied { self.levels.len() } else { 0 })
-            .into_par_iter()
-            .map(|j| {
-                let mut rows = DrawnRows::default();
-                for (d, &row) in drawn.iter().zip(&input_rows) {
-                    let (packed, _, cells) = &d.levels[j];
-                    if !packed.is_empty() {
-                        rows.push(self.grid, *cells, row);
-                    }
-                }
-                rows
-            })
             .collect();
         let out = shaper.shape(LevelsBatch {
             rows,
@@ -383,7 +373,7 @@ impl RowPass<'_> {
             extents: drawn.iter().map(|d| d.extent).collect(),
         })?;
         Pass2Timers::add(&timers.build, t_build);
-        Ok(Some((out, vertices, tally)))
+        Ok(Some((out, vertices, tally.into_iter().collect())))
     }
 
     /// Read the input once, in order, and write every row that draws.
@@ -395,7 +385,7 @@ impl RowPass<'_> {
         mut tally: Option<&mut ScanTally>,
         timers: &Pass2Timers,
     ) -> Result<Vec<usize>, ConvertError> {
-        let tallied = tally.as_ref().is_some_and(|t| t.is_running());
+        let sizing = tally.as_ref().and_then(|t| t.sizing());
         let (read_depth, _) = split_in_flight(read.in_flight);
         let rolling = read.read_tuning.profile != MemoryProfile::Bounded;
         let shaper = writer.shaper();
@@ -423,7 +413,7 @@ impl RowPass<'_> {
                     &rx,
                     (read.window, rolling),
                     |(batch, offset): &(RecordBatch, usize)| {
-                        self.process(batch, *offset, (&shaper, tallied), timers)
+                        self.process(batch, *offset, (&shaper, sizing.as_deref()), timers)
                     },
                     |(batch, offset), out| {
                         if let Some((rows, drawn, boxes)) = out {

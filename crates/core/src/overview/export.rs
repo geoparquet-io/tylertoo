@@ -177,7 +177,7 @@ use self::{
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally,
+    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
     valve::draws_one_point, valve::select_kept_by_size, valve::valve_predicts,
     valve::MAX_DROP_PASSES,
 };

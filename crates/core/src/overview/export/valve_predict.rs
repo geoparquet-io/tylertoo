@@ -60,6 +60,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
@@ -246,6 +247,11 @@ pub(crate) struct Scan {
 /// its input row.
 type SizedRow = (TileBounds, bool, u64);
 
+fn sized_row(b: TileBounds, input: u64) -> SizedRow {
+    let point = b.lng_min == b.lng_max && b.lat_min == b.lat_max;
+    (b, point, input)
+}
+
 /// Rows one [`Scan::flush`] sizes: what one pass over the levels holds.
 /// PERF: large, so each flush's fork-join over a level's maps has work
 /// enough for the pool (France points: 64Ki rows a flush kept the
@@ -263,11 +269,66 @@ fn part(key: u64) -> usize {
 /// Rows a flush fans out per task.
 const FAN_ROWS: usize = 4096;
 
-/// One run of rows' members, per map of a level: `(key, first, last, any
-/// row not a point)` for each stretch of consecutive rows in one tile
-/// (Hilbert-sorted rows stay in a tile for long stretches, so a map lookup
-/// serves many members).
-type Fanned = [Vec<(u64, u32, u32, bool)>; PARTS];
+/// `(key, first, last, any row not a point)`: a stretch of consecutive rows in
+/// one tile. Hilbert-sorted rows stay in a tile for long stretches, so a map
+/// lookup serves many members.
+type Run = (u64, u32, u32, bool);
+
+/// One run of rows' members, per map of a level.
+type Fanned = [Vec<Run>; PARTS];
+
+/// Add row `i`'s membership of `key` to `runs`: to one of the last few, as
+/// rows on an edge alternate between tiles.
+fn extend_runs(runs: &mut Vec<Run>, key: u64, i: u32, point: bool) {
+    let recent = runs.iter_mut().rev().take(4);
+    match recent.into_iter().find(|r| r.0 == key && r.2 + 1 == i) {
+        Some(r) => {
+            r.2 = i;
+            r.3 |= !point;
+        }
+        None => runs.push((key, i, i, !point)),
+    }
+}
+
+/// Consecutive rows of a level and the tiles they reach: the part of
+/// [`Scan::size`] that needs no other rows.
+pub(crate) struct FannedRows {
+    rows: Vec<SizedRow>,
+    runs: Vec<Run>,
+}
+
+impl FannedRows {
+    /// Of `rows`, each one's box and input row, in input order. `None` if they
+    /// may have more than [`FAN_MEMBERS`] / 2 members, too many to hold for
+    /// several batches at once.
+    pub(super) fn of(
+        rows: impl Iterator<Item = (TileBounds, u64)>,
+        zoom: u8,
+        opts: &ExportOptions,
+    ) -> Option<Self> {
+        let rows: Vec<SizedRow> = rows.map(|(b, input)| sized_row(b, input)).collect();
+        let (mut runs, mut members) = (Vec::new(), 0);
+        for (i, (b, point, _)) in (0..).zip(&rows) {
+            members += member_tiles_bound(b, zoom, opts);
+            if members > FAN_MEMBERS / 2 {
+                return None;
+            }
+            for_each_member_key(b, zoom, opts, |key| extend_runs(&mut runs, key, i, *point));
+        }
+        Some(Self { rows, runs })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn bounds(&self) -> Option<TileBounds> {
+        self.rows.iter().map(|r| r.0).reduce(|mut all, b| {
+            all.expand(&b);
+            all
+        })
+    }
+}
 
 /// Most members one window of [`Scan::flush`] fans out at a level, before
 /// they are folded into the level's maps: 24 bytes each, so about 12 MiB a
@@ -508,6 +569,97 @@ pub(crate) fn quantile(hist: &[u32; BUCKETS], q: f64, zoom: u8) -> Option<u64> {
     None
 }
 
+/// Adds members to a level's maps, and charges what that allocates as it does,
+/// so it stops at the budget's room rather than after the rows (superagent,
+/// #913).
+#[expect(
+    clippy::disallowed_types,
+    reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"
+)]
+struct Follow {
+    zoom: u8,
+    /// Under drop only a point tile has a need, and no gap counts.
+    drop: bool,
+    shed: bool,
+    base: u64,
+    room: u64,
+    more_room: u64,
+    added: AtomicU64,
+    more: AtomicU64,
+    over: AtomicBool,
+}
+
+impl Follow {
+    fn charge(&self, bytes: u64) {
+        if self.base + self.added.fetch_add(bytes, Ordering::Relaxed) + bytes > self.room {
+            self.over.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn grow(&self, bytes: u64) -> bool {
+        let room = self.more.fetch_add(bytes, Ordering::Relaxed) + bytes <= self.more_room;
+        if !room {
+            self.more.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        room
+    }
+
+    /// Add the members `first..=last` of `rows` to tile `key` of `part`.
+    fn run(&self, part: &mut Part, &(key, first, last, lines): &Run, rows: &[SizedRow]) {
+        let entry = part.counts.entry(key).or_insert(0);
+        let before = *entry & !NON_POINT;
+        *entry += u64::from(last - first) + 1;
+        if lines {
+            *entry |= NON_POINT;
+        }
+        let (count, lines) = (*entry & !NON_POINT, *entry & NON_POINT != 0);
+        if self.shed || count < DENSE_FROM || self.over.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.drop && lines {
+            // Under drop a tile that is not all points has
+            // no need: the drop valve fits it alone.
+            part.dense.remove(&key);
+            return;
+        }
+        // The members before the tile's `DENSE_FROM`th need
+        // only their count.
+        let skip = DENSE_FROM.saturating_sub(before + 1) as u32;
+        let t = part.dense.entry(key).or_insert_with(|| {
+            self.charge(std::mem::size_of::<(u64, Dense)>() as u64 + 1 + PRICE_ROWS_BYTES);
+            Dense::from(rows[(first + skip) as usize].2)
+        });
+        for (n, i) in (before + 1 + u64::from(skip)..).zip(first + skip..=last) {
+            let (b, point, row) = &rows[i as usize];
+            t.span.1 = *row;
+            if n >= HIST_MIN_MEMBERS {
+                if t.price_rows.len() < PRICE_MEMBERS {
+                    t.price_rows.push(*row);
+                } else {
+                    t.keep(*row, |bytes| self.grow(bytes));
+                }
+            }
+            if self.drop {
+                continue;
+            }
+            // A point's gap never counts: points never merge.
+            let gap = match t.prev {
+                Some(p) if !*point => gap_to_box(p, b),
+                _ => GAP_NONE,
+            };
+            t.prev = Some(box_centre(b));
+            if n >= HIST_MIN_MEMBERS && gap != GAP_NONE {
+                let hist = t.hist.get_or_insert_with(|| {
+                    self.charge(HIST_BYTES);
+                    part.hists += 1;
+                    Box::new([0; BUCKETS])
+                });
+                hist[bucket(gap, self.zoom)] += 1;
+            }
+        }
+    }
+}
+
 impl Scan {
     pub(crate) fn new(levels: usize) -> Self {
         Self {
@@ -648,10 +800,6 @@ impl Scan {
 
     /// Size `pending`, the input rows `input`, into the open level's maps, in
     /// input order, so a tile's state follows its own members one by one.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"
-    )]
     fn size(
         &mut self,
         pending: &[Option<TileBounds>],
@@ -660,46 +808,19 @@ impl Scan {
         opts: &ExportOptions,
     ) {
         let t = std::time::Instant::now();
-        // Each row's bbox, and whether it is a point (a point's gap never
-        // counts: points never merge). Under drop only a point tile has a
-        // need, and no gap counts.
-        let drop = opts.size_valve == SizeValve::Drop;
         let rows: Vec<SizedRow> = pending
             .par_iter()
             .enumerate()
             .with_min_len(2048)
-            .filter_map(|(i, r)| {
-                let b = (*r)?;
-                let point = b.lng_min == b.lng_max && b.lat_min == b.lat_max;
-                Some((b, point, input[i]))
-            })
+            .filter_map(|(i, r)| Some(sized_row((*r)?, input[i])))
             .collect();
         // A window of rows at a time: per run of rows, each map's
         // (key, row) members in input order; then each map follows its members
         // in that order. A tile's state depends only on its members' order,
         // not on where runs or windows break.
-        let shed = self.shed || self.over;
-        // Dense state a flush adds, charged as it is allocated, so it stops
-        // at the budget's room rather than after the flush (superagent, #913).
-        let (base, room) = (self.resident_bytes(), self.room);
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let added = AtomicU64::new(0);
-        let over = AtomicBool::new(false);
-        let charge = |bytes: u64| {
-            if base + added.fetch_add(bytes, Ordering::Relaxed) + bytes > room {
-                over.store(true, Ordering::Relaxed);
-            }
-        };
-        let (more, more_room) = (AtomicU64::new(0), self.more_room);
-        let grow = |bytes: u64| {
-            let room = more.fetch_add(bytes, Ordering::Relaxed) + bytes <= more_room;
-            if !room {
-                more.fetch_sub(bytes, Ordering::Relaxed);
-            }
-            room
-        };
-        let dense_bytes = std::mem::size_of::<(u64, Dense)>() as u64 + 1 + PRICE_ROWS_BYTES;
-        let (level, zoom) = (&mut self.levels[self.level], zooms[self.level]);
+        let zoom = zooms[self.level];
+        let follow = self.follow(zoom, opts);
+        let level = &mut self.levels[self.level];
         for window in fan_windows(&rows, zoom, opts) {
             let start = window.start;
             let fanned: Vec<Fanned> = rows[window]
@@ -710,77 +831,76 @@ impl Scan {
                     for (i, (b, point, _)) in run.iter().enumerate() {
                         let i = (start + c * FAN_ROWS + i) as u32;
                         for_each_member_key(b, zoom, opts, |key| {
-                            let runs = &mut out[part(key)];
-                            match runs.last_mut() {
-                                Some(r) if r.0 == key && r.2 + 1 == i => {
-                                    r.2 = i;
-                                    r.3 |= !point;
-                                }
-                                _ => runs.push((key, i, i, !point)),
-                            }
+                            extend_runs(&mut out[part(key)], key, i, *point);
                         });
                     }
                     out
                 })
                 .collect();
             level.par_iter_mut().enumerate().for_each(|(p, part)| {
-                for &(key, first, last, lines) in fanned.iter().flat_map(|run| &run[p]) {
-                    let entry = part.counts.entry(key).or_insert(0);
-                    let before = *entry & !NON_POINT;
-                    *entry += u64::from(last - first) + 1;
-                    if lines {
-                        *entry |= NON_POINT;
-                    }
-                    let (count, lines) = (*entry & !NON_POINT, *entry & NON_POINT != 0);
-                    if shed || count < DENSE_FROM || over.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    if drop && lines {
-                        // Under drop a tile that is not all points has
-                        // no need: the drop valve fits it alone.
-                        part.dense.remove(&key);
-                        continue;
-                    }
-                    // The members before the tile's `DENSE_FROM`th need
-                    // only their count.
-                    let skip = DENSE_FROM.saturating_sub(before + 1) as u32;
-                    let t = part.dense.entry(key).or_insert_with(|| {
-                        charge(dense_bytes);
-                        Dense::from(rows[(first + skip) as usize].2)
-                    });
-                    for (n, i) in (before + 1 + u64::from(skip)..).zip(first + skip..=last) {
-                        let (b, point, row) = &rows[i as usize];
-                        t.span.1 = *row;
-                        if n >= HIST_MIN_MEMBERS {
-                            if t.price_rows.len() < PRICE_MEMBERS {
-                                t.price_rows.push(*row);
-                            } else {
-                                t.keep(*row, grow);
-                            }
-                        }
-                        if drop {
-                            continue;
-                        }
-                        let gap = match t.prev {
-                            Some(p) if !*point => gap_to_box(p, b),
-                            _ => GAP_NONE,
-                        };
-                        t.prev = Some(box_centre(b));
-                        if n >= HIST_MIN_MEMBERS && gap != GAP_NONE {
-                            let hist = t.hist.get_or_insert_with(|| {
-                                charge(HIST_BYTES);
-                                part.hists += 1;
-                                Box::new([0; BUCKETS])
-                            });
-                            hist[bucket(gap, zoom)] += 1;
-                        }
-                    }
+                for run in fanned.iter().flat_map(|run| &run[p]) {
+                    follow.run(part, run, &rows);
                 }
             });
         }
-        self.over |= over.into_inner();
-        self.more_room -= more.into_inner();
+        self.settle(follow);
         self.spent += t.elapsed();
+    }
+
+    /// The next rows of `level`, on this thread alone.
+    pub(super) fn add(
+        &mut self,
+        level: usize,
+        fanned: &FannedRows,
+        zoom: u8,
+        opts: &ExportOptions,
+    ) {
+        let t = std::time::Instant::now();
+        let follow = self.follow(zoom, opts);
+        for run in &fanned.runs {
+            follow.run(&mut self.levels[level][part(run.0)], run, &fanned.rows);
+        }
+        self.settle(follow);
+        self.spent += t.elapsed();
+    }
+
+    /// One scan of all levels, level `j` of which only `scans[j % len]` saw.
+    pub(super) fn of_levels(mut scans: Vec<Self>) -> Option<Self> {
+        let n = scans.len();
+        let mut all = scans.pop()?;
+        for (j, level) in all.levels.iter_mut().enumerate() {
+            if let Some(scan) = scans.get_mut(j % n) {
+                std::mem::swap(level, &mut scan.levels[j]);
+            }
+        }
+        for scan in scans {
+            all.over |= scan.over;
+            all.spent += scan.spent;
+        }
+        Some(all)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"
+    )]
+    fn follow(&self, zoom: u8, opts: &ExportOptions) -> Follow {
+        Follow {
+            zoom,
+            drop: opts.size_valve == SizeValve::Drop,
+            shed: self.shed || self.over,
+            base: self.resident_bytes(),
+            room: self.room,
+            more_room: self.more_room,
+            added: AtomicU64::new(0),
+            more: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+        }
+    }
+
+    fn settle(&mut self, follow: Follow) {
+        self.over |= follow.over.into_inner();
+        self.more_room -= follow.more.into_inner();
     }
 
     /// The tiles that can be predicted over (those with a gap histogram), in
@@ -1435,6 +1555,53 @@ mod tests {
         assert!(!whole.priced().is_empty());
         assert_eq!(whole.priced(), by_row.priced());
         assert_eq!(whole.into_tile_counts(), by_row.into_tile_counts());
+    }
+
+    /// #922: rows followed a batch at a time on one thread leave the state a
+    /// scan's parallel flushes do, and rows that reach too many tiles to hold
+    /// are not fanned out at all.
+    #[test]
+    fn rows_fanned_out_by_batch_leave_a_flushs_state() {
+        let (opts, zoom) = (ExportOptions::default(), 10);
+        // A dense tile, one that shares its edge, a far one, and a wide row.
+        let rows: Vec<_> = (0..20_000)
+            .map(|i| match i % 11 {
+                0 => far(i),
+                1 => inside(i / 3),
+                _ if i == 9_000 => boxed(-20.0, -20.0, 20.0, 20.0),
+                _ => inside(i),
+            })
+            .collect();
+        for valve in [SizeValve::Merge, SizeValve::Drop] {
+            let opts = ExportOptions {
+                size_valve: valve,
+                ..opts.clone()
+            };
+            let mut flushed = Scan::new(1);
+            let mut fanned = Scan::new(1);
+            for scan in [&mut flushed, &mut fanned] {
+                scan.keep_rows(1 << 20);
+            }
+            let input: Vec<u64> = (0..).step_by(2).take(rows.len()).collect();
+            // Drop follows tiles of points alone.
+            let point =
+                |b: &TileBounds| TileBounds::new(b.lng_min, b.lat_min, b.lng_min, b.lat_min);
+            let rows: Vec<_> = match valve {
+                SizeValve::Merge => rows.clone(),
+                SizeValve::Drop => rows.iter().map(point).collect(),
+            };
+            let all: Vec<_> = rows.iter().copied().map(Some).collect();
+            flushed.batch(0, &all, &input, &[zoom], &opts);
+            flushed.flush(&[zoom], &opts);
+            for (rows, input) in rows.chunks(777).zip(input.chunks(777)) {
+                let rows = rows.iter().copied().zip(input.iter().copied());
+                fanned.add(0, &FannedRows::of(rows, zoom, &opts).unwrap(), zoom, &opts);
+            }
+            assert!(!flushed.levels[0].iter().all(|p| p.dense.is_empty()));
+            assert!(fanned.same_state(&flushed), "{valve:?}");
+        }
+        let world = boxed(-180.0, -85.0, 180.0, 85.0);
+        assert!(FannedRows::of([(world, 0), (world, 1)].into_iter(), 9, &opts).is_none());
     }
 
     /// The bound a flush windows by never undercounts the members a row

@@ -7,73 +7,80 @@
 //! export reads the file.
 
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::Sender;
 
+use super::valve_predict::FannedRows;
 use super::*;
 use crate::overview::levels::LevelsMeta;
-use crate::overview::writer::{catch_encode_panic, recv_in_pool};
 use crate::world::Grid;
-
-/// Level rows sized at once. As many may wait while they are, at 48 bytes.
-const TALLY_ROWS: usize = 2 * valve_predict::FLUSH_ROWS;
 
 /// The most the predictor's state may hold beside pass 2: ten times what NZ's
 /// parcels need.
 const TALLY_BYTES: u64 = 128 << 20;
 
-/// Rows a level draws, in input order: their boxes and input rows.
-#[derive(Default)]
-pub(crate) struct DrawnRows {
-    boxes: Vec<Option<TileBounds>>,
-    input: Vec<u64>,
-}
+/// Threads that follow the rows, a share of the levels each. A tile's state
+/// follows its members in input order, so a level cannot be split; on NZ's
+/// parcels all the levels are a core-second, beside a pass of two. PERF: not
+/// the pool's, where a wait runs another batch's work, and the rows after it
+/// wait for that.
+const TALLY_THREADS: usize = 4;
 
-impl DrawnRows {
-    /// Input row `row`, which spans `cells` of `grid`.
-    pub(crate) fn push(&mut self, grid: Grid, cells: [i64; 4], row: u64) {
-        self.boxes.push(Some(FilePlane { grid }.cells_box(cells)));
-        self.input.push(row);
-    }
-}
+/// Batches that may wait for one of those threads: 2.5 MB each on NZ.
+const TALLY_QUEUE: usize = 8;
+
+/// A batch's rows by level, coarse to fine.
+pub(crate) type DrawnRows = Vec<FannedRows>;
 
 /// What the rows are sized with.
-struct Sizing {
+pub(crate) struct Sizing {
     options: ExportOptions,
     zooms: Vec<u8>,
     grid: Grid,
 }
 
-/// What is sized so far, per level.
+impl Sizing {
+    /// The rows that draw at `level`, as the cells they span and their input
+    /// rows, in input order. `None` if they reach too many tiles.
+    pub(crate) fn fan(
+        &self,
+        level: usize,
+        rows: impl Iterator<Item = ([i64; 4], u64)>,
+    ) -> Option<FannedRows> {
+        let plane = FilePlane { grid: self.grid };
+        let rows = rows.map(|(cells, row)| (plane.cells_box(cells), row));
+        FannedRows::of(rows, self.zooms[level], &self.options)
+    }
+}
+
+/// What one thread has followed so far.
 struct Sized {
     predict: valve_predict::Scan,
+    /// Per level, its rows and their union.
     rows: Vec<(usize, Option<TileBounds>)>,
 }
 
 impl Sized {
-    fn add(&mut self, rows: &[DrawnRows], by: &Sizing) {
-        for (j, rows) in rows.iter().enumerate().filter(|(_, r)| !r.boxes.is_empty()) {
-            let (zooms, opts) = (&by.zooms, &by.options);
-            self.predict.batch(j, &rows.boxes, &rows.input, zooms, opts);
-            let (count, bounds) = &mut self.rows[j];
-            *count += rows.boxes.len();
-            if let (Some(b), _) = size_bboxes(&rows.boxes, zooms[j], opts, false) {
-                match bounds {
-                    Some(acc) => acc.expand(&b),
-                    None => *bounds = Some(b),
-                }
+    fn add(&mut self, j: usize, fanned: &FannedRows, by: &Sizing) {
+        self.predict.add(j, fanned, by.zooms[j], &by.options);
+        let (count, bounds) = &mut self.rows[j];
+        *count += fanned.len();
+        if let Some(b) = fanned.bounds() {
+            match bounds {
+                Some(acc) => acc.expand(&b),
+                None => *bounds = Some(b),
             }
         }
-        self.predict.flush(&by.zooms, &by.options);
     }
 }
 
 struct Running {
     by: Arc<Sizing>,
-    waiting: Vec<DrawnRows>,
-    waiting_rows: usize,
-    /// The state, in the hands of the task that adds to it.
-    sized: Receiver<Result<Sized, String>>,
+    /// Level `j`'s rows go to thread `j % len`. Empty once pass 2 is over.
+    queues: Vec<Sender<Vec<(usize, FannedRows)>>>,
+    /// What each followed; `None` if it outgrew its room.
+    sized: Vec<JoinHandle<Option<Sized>>>,
 }
 
 /// See the module documentation.
@@ -107,52 +114,79 @@ impl ScanTally {
         let Ok(zooms) = resolve_level_zooms(meta, levels) else {
             return;
         };
-        let mut predict = valve_predict::Scan::new(levels);
-        predict.set_room(room);
-        predict.keep_rows(KEPT_SAMPLE_BYTES.min(room / 2));
-        let (tx, sized) = crossbeam_channel::bounded(1);
-        let start = Sized {
-            predict,
-            rows: vec![(0, None); levels],
-        };
-        // Its receiver is just above, and it has room for one.
-        let _ = tx.send(Ok(start));
-        self.running = Some(Running {
-            by: Arc::new(Sizing {
-                options: self.options.clone(),
-                zooms,
-                grid: meta.grid(),
-            }),
-            waiting: no_rows(levels),
-            waiting_rows: 0,
-            sized,
+        let by = Arc::new(Sizing {
+            options: self.options.clone(),
+            zooms,
+            grid: meta.grid(),
         });
+        let threads = levels.min(TALLY_THREADS);
+        let share = room / threads as u64;
+        let (mut queues, mut sized) = (Vec::new(), Vec::new());
+        for t in 0..threads {
+            let mut predict = valve_predict::Scan::new(levels);
+            predict.set_room(share);
+            predict.keep_rows(KEPT_SAMPLE_BYTES / threads as u64);
+            let mut state = Sized {
+                predict,
+                rows: vec![(0, None); levels],
+            };
+            let by = Arc::clone(&by);
+            let (tx, rx) = crossbeam_channel::bounded::<Vec<(usize, FannedRows)>>(TALLY_QUEUE);
+            // Ends when `tx` is gone, whatever ended the run.
+            let follow = move || {
+                for (j, rows) in rx.iter().flatten() {
+                    state.add(j, &rows, &by);
+                    if state.predict.outgrew() {
+                        return None;
+                    }
+                }
+                Some(state)
+            };
+            let thread = std::thread::Builder::new().name(format!("tylertoo-tally-{t}"));
+            // Without the threads, the export reads the file.
+            let Ok(thread) = thread.spawn(follow) else {
+                return;
+            };
+            queues.push(tx);
+            sized.push(thread);
+        }
+        self.running = Some(Running { by, queues, sized });
     }
 
-    /// Whether to gather rows for [`Self::add`].
-    pub(crate) fn is_running(&self) -> bool {
-        self.running.is_some()
+    /// What [`Self::add`] takes its rows from; `None` if it takes none.
+    pub(crate) fn sizing(&self) -> Option<Arc<Sizing>> {
+        self.running.as_ref().map(|r| Arc::clone(&r.by))
     }
 
-    /// The next rows, by level, in input order.
-    pub(crate) fn add(&mut self, rows: Vec<DrawnRows>) {
-        let Some(running) = &mut self.running else {
+    /// The next batch's rows, in input order. `None`, or a thread that is
+    /// gone, leaves the scan to the file.
+    pub(crate) fn add(&mut self, rows: Option<DrawnRows>) {
+        let Some(running) = &self.running else {
             return;
         };
-        for (waiting, mut rows) in running.waiting.iter_mut().zip(rows) {
-            running.waiting_rows += rows.boxes.len();
-            waiting.boxes.append(&mut rows.boxes);
-            waiting.input.append(&mut rows.input);
+        let Some(rows) = rows else {
+            self.running = None;
+            return;
+        };
+        let threads = running.queues.len();
+        let mut shares: Vec<Vec<_>> = (0..threads).map(|_| Vec::new()).collect();
+        for (j, rows) in rows.into_iter().enumerate() {
+            shares[j % threads].push((j, rows));
         }
-        if running.waiting_rows >= TALLY_ROWS && !running.size() {
+        let sent = running
+            .queues
+            .iter()
+            .zip(shares)
+            .all(|(tx, share)| tx.send(share).is_ok());
+        if !sent {
             self.running = None;
         }
     }
 
-    /// Size what waits. Pass 2 is over.
+    /// Pass 2 is over.
     pub(crate) fn finish(&mut self) {
-        if !self.running.as_mut().is_some_and(Running::size) {
-            self.running = None;
+        if let Some(running) = &mut self.running {
+            running.queues.clear();
         }
     }
 
@@ -167,7 +201,14 @@ impl ScanTally {
         room: u64,
     ) -> Option<(Vec<LevelScan>, valve_predict::Scan)> {
         let Running { by, sized, .. } = self.running?;
-        let Sized { mut predict, rows } = recv_in_pool(&sized).ok()?.ok()?;
+        let sized: Vec<Sized> = (sized.into_iter())
+            .map(|thread| thread.join().ok().flatten())
+            .collect::<Option<_>>()?;
+        let rows: Vec<_> = (0..by.zooms.len())
+            .map(|j| sized[j % sized.len()].rows[j])
+            .collect();
+        let scans = sized.into_iter().map(|s| s.predict).collect();
+        let mut predict = valve_predict::Scan::of_levels(scans)?;
         // The file leaves out the levels that draw nothing.
         let drawn = |j: usize| rows[j].0 > 0;
         predict.retain_levels(drawn);
@@ -193,36 +234,5 @@ impl ScanTally {
             return None;
         }
         Some((scans, predict))
-    }
-}
-
-fn no_rows(levels: usize) -> Vec<DrawnRows> {
-    (0..levels).map(|_| DrawnRows::default()).collect()
-}
-
-impl Running {
-    /// Size the waiting rows on the pool, once those before them are. False
-    /// if the state is lost, or outgrew its room.
-    fn size(&mut self) -> bool {
-        let Ok(Ok(mut sized)) = recv_in_pool(&self.sized) else {
-            return false;
-        };
-        if sized.predict.outgrew() {
-            return false;
-        }
-        let rows = std::mem::replace(&mut self.waiting, no_rows(self.by.zooms.len()));
-        self.waiting_rows = 0;
-        let by = Arc::clone(&self.by);
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.sized = rx;
-        rayon::spawn(move || {
-            let done = catch_encode_panic("scan tally", move || {
-                sized.add(&rows, &by);
-                sized
-            });
-            // Gone: the run failed, and its error is the one reported.
-            let _ = tx.send(done);
-        });
-        true
     }
 }
