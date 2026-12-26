@@ -6,8 +6,7 @@ use super::*;
 /// feature's properties are stored once a run, and so is its geometry where
 /// several tiles hold it whole (#815).
 ///
-/// PERF (#922): a member was a 120-byte struct with two heap buffers of its
-/// own, in vectors that grew by doubling. A run is three exact allocations.
+/// PERF (#922): a run is three exact allocations, however many its members.
 #[derive(Debug)]
 pub(super) struct Run {
     pub(super) names: PropertyNames,
@@ -15,13 +14,13 @@ pub(super) struct Run {
     /// [`Member::layer`] of each member.
     pub(super) layer: u16,
     /// Added to each member's `seq`: a joined layer's place after the ones before.
-    seq_base: u64,
+    pub(super) seq_base: u64,
     records: Box<[Record]>,
     /// Each member's `--feature-id`, or empty.
     ids: Box<[u64]>,
     /// The packed property rows and geometries.
     bytes: Box<[u8]>,
-    /// What the budgets charge the run ([`Record::price`]).
+    /// What the budgets charge the run ([`price`]).
     pub(super) price: usize,
 }
 
@@ -49,6 +48,13 @@ impl Record {
     }
 }
 
+/// What the budgets charge a run: its members' prices, or what it holds where
+/// that is more, as a run of one member does.
+fn price(records: &[Record], ids: usize, bytes: usize) -> usize {
+    let held = size_of::<Run>() + size_of_val(records) + 8 * ids + bytes;
+    held.max(records.iter().map(Record::price).sum())
+}
+
 /// `len` bytes of a run's buffer from `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
@@ -74,13 +80,18 @@ impl Span {
 /// The bytes a run's buffer may hold, so that a [`Span`] reaches them all.
 const MAX_RUN_BYTES: usize = u32::MAX as usize - 1;
 
-/// The bytes a run's buffer, and its records, close it at, unless one member is
-/// larger.
+/// The bytes a run's buffer, and its records, close it at, unless its first
+/// member is larger or one row's members share much ([`SHARED_SPREAD`]).
 ///
-/// PERF (#922): mimalloc puts blocks past 10 KiB in pages of 512 KiB and more,
-/// which held runs of a dozen tiles. NZ parcels and Mato Grosso under
-/// `bounded` kept 0.2 GB of freed runs until the last of those tiles encoded.
+/// PERF (#922): mimalloc puts blocks past 10 KiB in pages of 512 KiB and more.
+/// Such a page holds the runs of many tiles, and none of its memory goes back
+/// before the last of them encodes.
 const RUN_BYTES: usize = 8 << 10;
+
+/// A row's next member goes in the same run up to this many times the bytes it
+/// shares with the ones before. Closed at [`RUN_BYTES`], a wide property row
+/// would be held once for every tile of its feature.
+const SHARED_SPREAD: usize = 5;
 
 /// Smallest spilled run: its header, with no members.
 pub(super) const RUN_WIRE_MIN: usize = 40;
@@ -98,9 +109,15 @@ impl Run {
         (self.bytes.as_ptr(), self.bytes.len())
     }
 
-    /// The tile of the first member; the run's others lie in its partition.
-    pub(super) fn first_key(&self) -> Option<u64> {
-        self.records.first().map(|r| r.key)
+    /// The members' tiles, all in one partition.
+    pub(super) fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.records.iter().map(|r| r.key)
+    }
+
+    /// The sequence number after the members' last.
+    pub(super) fn seq_end(&self) -> u64 {
+        let last = self.records.iter().map(|r| r.seq + 1).max();
+        self.seq_base + last.unwrap_or(0)
     }
 
     fn geometry(&self, record: &Record) -> Result<Geometry<f64>, ExportError> {
@@ -180,7 +197,7 @@ impl Run {
             })
             .collect::<Result<_, ExportError>>()?;
         let ids = if has_ids { n } else { 0 };
-        let ids = (0..ids).map(|_| cur.u64()).collect::<Result<_, _>>()?;
+        let ids: Box<[u64]> = (0..ids).map(|_| cur.u64()).collect::<Result<_, _>>()?;
         let bytes: Box<[u8]> = cur
             .take(usize::try_from(len).map_err(|_| corrupt())?)?
             .into();
@@ -200,7 +217,7 @@ impl Run {
             grid,
             layer,
             seq_base,
-            price: records.iter().map(Record::price).sum(),
+            price: price(&records, ids.len(), bytes.len()),
             records,
             ids,
             bytes,
@@ -258,8 +275,15 @@ impl RunBuilder {
 
     /// Whether `m` goes in this run, not in the next.
     pub(super) fn fits(&self, m: &NewMember<'_>) -> bool {
-        let records = (self.records.len() + 1) * std::mem::size_of::<Record>();
-        self.is_empty() || records.max(self.len_with(m)) <= RUN_BYTES
+        let shared = match self.row {
+            Some((row, props, whole)) if row == m.row => {
+                props.range().len() + whole.map_or(0, |w| w.range().len())
+            }
+            _ => 0,
+        };
+        let limit = RUN_BYTES.max(SHARED_SPREAD * shared).min(MAX_RUN_BYTES);
+        let records = (self.records.len() + 1) * size_of::<Record>();
+        self.is_empty() || records.max(self.len_with(m)) <= limit
     }
 
     fn store(&mut self, bytes: &[u8]) -> Span {
@@ -315,7 +339,7 @@ impl RunBuilder {
             records: self.records.as_slice().into(),
             ids: self.ids.as_slice().into(),
             bytes: self.bytes.as_slice().into(),
-            price: self.records.iter().map(Record::price).sum(),
+            price: price(&self.records, self.ids.len(), self.bytes.len()),
         };
         self.records.clear();
         self.ids.clear();
@@ -323,68 +347,6 @@ impl RunBuilder {
         self.row = None;
         run
     }
-}
-
-/// `runs` of one layer as runs in `order`, to be encoded after the layers whose
-/// sequence numbers end at `seq_base`. Also returns where this one's end.
-pub(super) fn join_layer(
-    runs: Vec<Run>,
-    order: &FeatureOrder,
-    (layer, seq_base): (u16, u64),
-) -> Result<(Vec<Run>, u64), ExportError> {
-    let mut members: Vec<Member<(usize, usize)>> = Vec::new();
-    for (r, run) in runs.iter().enumerate() {
-        let props = Arc::new(run.bytes.to_vec());
-        for (i, m) in run.records.iter().enumerate() {
-            members.push(Member {
-                key: m.key,
-                seq: m.seq,
-                rank: 0,
-                geom: (r, i),
-                props: SharedProps::part_of(run.names.clone(), props.clone(), m.props.range()),
-                id: run.ids.get(i).copied(),
-                bbox: m.bbox,
-                layer,
-            });
-        }
-    }
-    sort_members_for_encode(&mut members, order);
-    let end = members.iter().map(|m| seq_base + m.seq + 1).max();
-    let (mut out, mut open) = (Vec::new(), RunBuilder::default());
-    let placed = |run: Run| Run {
-        layer,
-        seq_base,
-        ..run
-    };
-    let Some(first) = runs.first() else {
-        return Ok((out, seq_base));
-    };
-    for (row, m) in members.iter().enumerate() {
-        let run = &runs[m.geom.0];
-        let record = &run.records[m.geom.1];
-        let geom = match record.geom.len {
-            Span::POINT => match run.geometry(record)? {
-                Geometry::Point(p) => NewGeom::Point(p),
-                _ => return Err(spill_corrupt()),
-            },
-            _ => NewGeom::Packed(&run.bytes[record.geom.range()], false),
-        };
-        let new = NewMember {
-            row,
-            key: m.key,
-            seq: m.seq,
-            id: m.id,
-            bbox: m.bbox,
-            props: m.props.row_bytes(),
-            geom,
-        };
-        if !open.fits(&new) {
-            out.push(placed(open.finish(first.names.clone(), first.grid)));
-        }
-        open.push(&new)?;
-    }
-    out.push(placed(open.finish(first.names.clone(), first.grid)));
-    Ok((out, end.unwrap_or(seq_base)))
 }
 
 /// Where a member is, for sorting.
@@ -409,14 +371,13 @@ pub(super) struct TileRuns {
 const UNPACK_MIN_MEMBERS: usize = 4096;
 
 impl TileRuns {
-    /// `runs`' members by tile and, within one, by `seq`, or as they are when
-    /// the runs are `joined` layers already in order.
-    pub(super) fn new(runs: Vec<Run>, joined: bool) -> Self {
+    /// `runs`' members by tile and, within one, by `seq`.
+    pub(super) fn new(runs: Vec<Run>) -> Self {
         let mut places = Vec::with_capacity(runs.iter().map(Run::len).sum());
         for (run, r) in (0..).zip(&runs) {
             places.extend((0..).zip(&r.records).map(|(record, m)| At {
                 key: m.key,
-                seq: if joined { 0 } else { m.seq },
+                seq: m.seq + r.seq_base,
                 run,
                 record,
             }));

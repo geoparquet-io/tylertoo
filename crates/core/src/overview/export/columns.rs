@@ -45,7 +45,7 @@ pub(super) fn unpacked(runs: Vec<Run>) -> Vec<Member> {
     (runs.into_iter())
         .flat_map(|run| {
             let all = 0..run.len();
-            TileRuns::new(vec![run], true).unpack(all).unwrap()
+            TileRuns::new(vec![run]).unpack(all).unwrap()
         })
         .collect()
 }

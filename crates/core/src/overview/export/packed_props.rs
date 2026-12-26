@@ -64,6 +64,7 @@ impl PackedProps {
         Self { names, data, at }
     }
 
+    #[cfg(test)]
     pub(super) fn row_bytes(&self) -> RowBytes<'_> {
         RowBytes(self.bytes())
     }

@@ -394,7 +394,7 @@ pub(super) fn cut_waves(
 // clipping once over the full key range and routing by key yields the same
 // members the per-wave range-restricted clips produced. Within-tile order is
 // carried by `seq`, the input row, and
-// `encode_members` sorts by the unique `(key, seq)` before grouping, so buffer
+// the encode sorts by the unique `(key, seq)` before grouping, so buffer
 // and spill order are irrelevant. The drain replays the identical ascending
 // (level, partition, tile) write order.
 //
@@ -942,7 +942,7 @@ impl MemberStore {
 
     /// Take one wave's members out of the store: spill segments (in append
     /// order) followed by any in-RAM remainder. Member order is irrelevant to
-    /// the output — `encode_members` sorts by the unique `(key, seq)`.
+    /// the output: the encode sorts by the unique `(key, seq)`.
     ///
     /// Segments are read in groups of about [`SPILL_READ_GROUP_BYTES`] and
     /// each group's segments decoded in parallel (#740).
@@ -1029,9 +1029,16 @@ pub(super) fn bucket_runs(
 ) -> Result<Vec<Vec<Run>>, ExportError> {
     let mut buckets: Vec<Vec<Run>> = wave.iter().map(|_| Vec::new()).collect();
     for run in runs {
-        if let Some(key) = run.first_key() {
-            buckets[route_partition(wave, key)?].push(run);
+        let Some(key) = run.keys().next() else {
+            continue;
+        };
+        let partition = route_partition(wave, key)?;
+        let of = &wave[partition];
+        // Only a spill read can spoil a key.
+        if (run.keys()).any(|key| !(of.key_lo..=of.key_hi).contains(&key)) {
+            return Err(spill_corrupt());
         }
+        buckets[partition].push(run);
     }
     Ok(buckets)
 }

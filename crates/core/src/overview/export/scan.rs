@@ -868,7 +868,7 @@ type SampleRows = BTreeMap<usize, (file::GroupRows, Vec<((usize, usize), Vec<u64
 
 /// The ascending rows of each of `tiles`, under each row group that may hold
 /// them: one, unless a level's groups interleave.
-fn choose<'a>(
+pub(super) fn choose<'a>(
     reader: &OverviewFile,
     tiles: impl Iterator<Item = (&'a valve_predict::SampleAt, &'a [u64])>,
 ) -> SampleRows {
@@ -1062,23 +1062,6 @@ impl<'a> MemberRows<'a> {
 fn count_sample_test() {
     #[cfg(test)]
     SAMPLE_TILE_TESTS.with(|n| n.set(n.get() + 1));
-}
-
-/// [`member_rows`], per row group.
-#[cfg(test)]
-pub(super) fn valve_sample_rows(
-    reader: &OverviewFile,
-    published: &PublishedNames,
-    plane: FilePlane,
-    levels: (&ExportOptions, &[u8]),
-    tiles: &[valve_predict::SampleAt],
-    sample_members: usize,
-) -> Result<SampleRows, ExportError> {
-    let rows = member_rows(reader, published, plane, levels, tiles, sample_members)?;
-    Ok(choose(
-        reader,
-        tiles.iter().zip(rows.iter().map(Vec::as_slice)),
-    ))
 }
 
 /// #768: the rows [`valve_sample_bytes`] samples of the tiles whose rows the

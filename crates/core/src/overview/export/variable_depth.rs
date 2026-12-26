@@ -926,7 +926,7 @@ fn probe_wave(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
     let (zoom, opts) = (ctx.zoom, ctx.opts);
-    let members = TileRuns::new(runs, false);
+    let members = TileRuns::new(runs);
     // Largest first, one tile per task, as `encode_members` does; each task
     // sorts its own tile into feature order.
     let mut tiles: Vec<_> = members.tiles().into_iter().enumerate().collect();

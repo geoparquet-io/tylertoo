@@ -280,7 +280,7 @@ pub(super) fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<
 }
 
 /// Decode all (`geom_type`, coords, keys) of a raw MVT tile's single layer.
-fn decode_tile(bytes: &[u8]) -> Tile {
+pub(super) fn decode_tile(bytes: &[u8]) -> Tile {
     Tile::decode(bytes).unwrap()
 }
 
@@ -4043,7 +4043,7 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
         })
         .collect();
     for sample in [1, 90, 900, 10_000] {
-        let chosen = valve_sample_rows(
+        let of_tiles = member_rows(
             &reader,
             &cols.published,
             file_plane(&reader),
@@ -4052,6 +4052,8 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
             sample,
         )
         .unwrap();
+        let of_tiles = of_tiles.iter().map(Vec::as_slice);
+        let chosen = choose(&reader, tiles.iter().zip(of_tiles));
         let mut found = vec![Vec::new(); tiles.len()];
         for (_, of_group) in chosen.into_values() {
             for ((_, tile), rows) in of_group {
@@ -5706,7 +5708,7 @@ fn member_codec_survives_truncation_and_byte_flips() {
                 ok += 1;
                 // Whatever decoded must unpack and iterate without panicking.
                 let all = 0..run.len();
-                let members = TileRuns::new(vec![run], true).unpack(all);
+                let members = TileRuns::new(vec![run]).unpack(all);
                 let members = members.unwrap_or_default();
                 members.iter().flat_map(|m| m.props.iter()).for_each(drop);
             }
@@ -8408,7 +8410,7 @@ fn tile_runs_keep_the_members_of_each_key_together_in_order() {
                 ..point_member(0.0, 0.0, i)
             })
         });
-        let members = TileRuns::new(runs.collect(), false);
+        let members = TileRuns::new(runs.collect());
         let tiles = members.tiles().into_iter();
         tiles
             .map(|t| {
@@ -9823,13 +9825,10 @@ fn joined_layer_encoder_groups_members_once() {
             ..point_member(i as f64, 0.0, i)
         })
         .collect();
-    let layers = [
-        (0, "a".into()),
-        (1, "b".into()),
-        (2, "a".into()),
-        (3, "b".into()),
-        (4, "empty".into()),
-    ];
+    let layers = ["a", "b", "a", "b", "empty"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
     let cache = test_gzip_cache();
     let opts = ExportOptions::default();
     let bounds = tile_box(TileCoord::new(0, 0, 0));
@@ -9879,6 +9878,23 @@ fn wave_buckets_hold_their_partitions_runs() {
         buckets.iter().map(Vec::len).collect::<Vec<_>>(),
         [10, 10, 9]
     );
+    // A key that a damaged spill moved out of its run's partition.
+    let mut run = RunBuilder::default();
+    let props = SharedProps::new(vec![]);
+    for (row, key) in [5, 15].into_iter().enumerate() {
+        let new = NewMember {
+            row,
+            key,
+            seq: row as u64,
+            id: None,
+            bbox: GapBox::NONE,
+            props: props.row_bytes(),
+            geom: NewGeom::Point(geo::Point::new(0.0, 0.0)),
+        };
+        run.push(&new).unwrap();
+    }
+    let run = run.finish(props.names().clone(), plane().grid);
+    assert!(bucket_runs(vec![run], &wave).is_err());
 }
 
 // --- the member store (#235, #740) ---------------------------------------
@@ -10301,7 +10317,8 @@ fn a_run_is_priced_by_its_members_payloads() {
     };
     let mut bytes = Vec::new();
     plane().grid.pack(&mut bytes, &geom);
-    let base = MEMBER_PRICE + 16 + bytes.len();
+    // A run of one member holds more than a member's price.
+    let base = size_of::<Run>() + 48 + bytes.len();
     assert_eq!(price(vec![]), base);
     let long_name: Arc<str> = "a_very_long_property_name".into();
     assert_eq!(
@@ -10364,6 +10381,46 @@ fn a_run_stores_what_a_rows_members_share_once() {
     }
 }
 
+/// #922: what a row's members share is held for few of its tiles, however
+/// large it is, and a run is never charged less than it holds.
+#[test]
+fn a_wide_row_is_not_held_for_every_tile() {
+    let wide = SharedProps::new(vec![(
+        "names".into(),
+        PropertyValue::String("x".repeat(10_000)),
+    )]);
+    let narrow = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let whole = vec![1u8; 100_000];
+    let tiles = 10_000;
+    for (props, bytes, shared) in [(&wide, &whole[..20], false), (&narrow, &whole[..], true)] {
+        let (mut open, mut runs) = (RunBuilder::default(), Vec::new());
+        for key in 0..tiles {
+            let new = NewMember {
+                row: 0,
+                key,
+                seq: 0,
+                id: Some(0),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom: NewGeom::Packed(bytes, shared),
+            };
+            if !open.fits(&new) {
+                runs.push(open.finish(props.names().clone(), plane().grid));
+            }
+            open.push(&new).unwrap();
+        }
+        runs.push(open.finish(props.names().clone(), plane().grid));
+        assert_eq!(runs.iter().map(Run::len).sum::<usize>(), tiles as usize);
+        let held: usize = runs.iter().map(|r| r.buffer().1).sum();
+        assert!(
+            held < tiles as usize * 100,
+            "{held} bytes in {}",
+            runs.len()
+        );
+        assert!(runs.iter().all(|r| r.price > r.buffer().1 + 56 * r.len()));
+    }
+}
+
 /// #922: a run closes once small, but not between the tiles that share one
 /// large geometry, and takes any member first.
 #[test]
@@ -10382,7 +10439,9 @@ fn a_run_closes_small_but_keeps_a_shared_geometry_once() {
     let mut run = RunBuilder::default();
     assert!(run.fits(&new(0, &large, true)));
     run.push(&new(0, &large, true)).unwrap();
-    assert!(!run.fits(&new(0, &small, false)), "past its size");
+    assert!(run.fits(&new(0, &large, true)), "stored already");
+    assert!(run.fits(&new(0, &small, false)), "a piece of the same row");
+    assert!(!run.fits(&new(1, &small, false)), "past its size");
     let mut run = RunBuilder::default();
     run.push(&new(0, &large[..5000], true)).unwrap();
     assert!(run.fits(&new(0, &large[..5000], true)), "stored already");
@@ -10396,6 +10455,44 @@ fn a_run_closes_small_but_keeps_a_shared_geometry_once() {
     let grid = plane().grid;
     assert_eq!(run.finish(props.names().clone(), grid).len(), pushed);
     assert!(run.is_empty(), "room for another");
+}
+
+/// A spill file cut short or overwritten is an error, not a panic or a tile.
+#[test]
+fn a_damaged_spill_file_is_an_error() {
+    let plans = [LevelPlan::cut(
+        0,
+        vec![Partition {
+            key_lo: 0,
+            key_hi: 0,
+            bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 1.0, 1.0)),
+            members: 2,
+        }],
+        1,
+        usize::MAX,
+    )];
+    for damage in [None, Some(false), Some(true)] {
+        let mut store = MemberStore::new(&plans, SinkBacking::Spill, 1, None);
+        for seq in 0..2 {
+            let run = packed(point_member(0.0, 0.0, seq));
+            store.push(0, 0, run).unwrap();
+        }
+        store.finish_fill().unwrap();
+        let file = store.spill.as_ref().unwrap().temp.as_file();
+        let len = file.metadata().unwrap().len();
+        match damage {
+            None => {}
+            Some(false) => file.set_len(len - 1).unwrap(),
+            Some(true) => {
+                std::io::Write::write_all(&mut &*file, &vec![0xff; len as usize]).unwrap();
+            }
+        }
+        assert_eq!(
+            store.take_wave(0, 0).is_err(),
+            damage.is_some(),
+            "{damage:?}"
+        );
+    }
 }
 
 /// #461: members of equal column sets share one schema table in a tile, and
@@ -10443,7 +10540,7 @@ fn member_store_spill_reload_shares_schema_tables() {
     store.finish_fill().unwrap();
 
     let runs = store.take_wave(0, 0).unwrap();
-    let w = TileRuns::new(runs, false).unpack(0..4).unwrap();
+    let w = TileRuns::new(runs).unpack(0..4).unwrap();
     assert_eq!(
         w.iter().map(|m| m.seq).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]

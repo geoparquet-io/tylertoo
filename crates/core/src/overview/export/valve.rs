@@ -665,7 +665,7 @@ pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,
     tb: &TileBounds,
-    (opts, layers): (&ExportOptions, &[(u16, String)]),
+    (opts, layers): (&ExportOptions, &[JoinedLayer]),
     diagnostics: &crate::diagnostics::Diagnostics,
     mut out: TileMvt,
     tally: &mut ValveTally,
