@@ -168,8 +168,9 @@ pub(super) struct WindowStats {
 /// rayon pool, and hand every `(item, result)` to `emit` in **receive order**
 /// (#494).
 ///
-/// The window rolls (#922): an item enters as soon as the oldest leaves, so a
-/// slow item delays its successors' emission but not their work.
+/// A `rolling` window (#922) lets an item enter as soon as the oldest leaves,
+/// so a slow item delays its successors' emission but not their work. Else
+/// the next items enter once all have left: less work overlaps the writer's.
 ///
 /// - An item counts against `window` from receipt until `emit` returns, so no
 ///   more than `window` items and results are held.
@@ -184,7 +185,7 @@ pub(super) struct WindowStats {
 ///   drain cleanly after that item.
 pub(super) fn for_each_window<T, R, E>(
     rx: &Receiver<T>,
-    window: usize,
+    (window, rolling): (usize, bool),
     process: impl Fn(&T) -> Result<R, E> + Sync,
     mut emit: impl FnMut(T, R) -> Result<ReadFlow, E>,
 ) -> Result<WindowStats, E>
@@ -200,9 +201,9 @@ where
     rayon::in_place_scope_fifo(|scope| {
         let mut running = VecDeque::with_capacity(window);
         let closed = never();
-        let mut open = true;
+        let (mut open, mut admits) = (true, true);
         loop {
-            let input = if open && running.len() < window {
+            let input = if open && admits && running.len() < window {
                 rx
             } else {
                 &closed
@@ -227,6 +228,7 @@ where
                         return Ok(stats);
                     }
                     running.pop_front();
+                    admits = rolling || running.is_empty();
                 }
             }
             if !open && running.is_empty() {
@@ -526,7 +528,7 @@ mod tests {
         let mut got = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            3,
+            (3, true),
             |&i| Ok(i * 10),
             |i, r| {
                 got.push((i, r));
@@ -556,7 +558,7 @@ mod tests {
             pool.install(|| {
                 for_each_window::<usize, (), ()>(
                     &rx,
-                    4,
+                    (4, true),
                     |_| {
                         let now = live.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
@@ -585,7 +587,7 @@ mod tests {
         let mut emitted = Vec::new();
         let out = for_each_window::<usize, usize, String>(
             &rx,
-            4,
+            (4, true),
             |&i| match i {
                 5 => Err("five".to_string()),
                 6 => Err("six".to_string()),
@@ -606,7 +608,7 @@ mod tests {
         let rx = prefilled(10);
         let out = for_each_window::<usize, usize, &'static str>(
             &rx,
-            4,
+            (4, true),
             |&i| Ok(i),
             |i, _| {
                 if i == 2 {
@@ -627,7 +629,7 @@ mod tests {
         let mut emitted = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            4,
+            (4, true),
             |&i| Ok(i),
             |i, _| {
                 emitted.push(i);
@@ -644,6 +646,24 @@ mod tests {
         assert_eq!(rx.len(), 1, "item 5 is emitted with 6, 7 and 8 entered");
     }
 
+    /// Without rolling, no item enters between the first emission and the last.
+    #[test]
+    fn a_window_that_does_not_roll_empties_first() {
+        let rx = prefilled(6);
+        let mut left = Vec::new();
+        for_each_window::<usize, usize, ()>(
+            &rx,
+            (3, false),
+            |&i| Ok(i),
+            |_, _| {
+                left.push(rx.len());
+                Ok(ReadFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(left, [3, 3, 3, 0, 0, 0]);
+    }
+
     /// A window of 1 is the serial one-at-a-time loop.
     #[test]
     fn window_of_one_is_serial() {
@@ -651,7 +671,7 @@ mod tests {
         let mut got = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            1,
+            (1, true),
             |&i| Ok(i),
             |i, _| {
                 got.push(i);
@@ -674,7 +694,7 @@ mod tests {
             let mut got = Vec::new();
             for_each_window::<usize, usize, ()>(
                 &rx,
-                8,
+                (8, true),
                 |&i| Ok(i),
                 |i, _| {
                     got.push(i);
@@ -694,9 +714,13 @@ mod tests {
     #[test]
     fn window_over_an_empty_stream() {
         let rx = prefilled(0);
-        let stats =
-            for_each_window::<usize, (), ()>(&rx, 4, |_| Ok(()), |_, ()| Ok(ReadFlow::Continue))
-                .unwrap();
+        let stats = for_each_window::<usize, (), ()>(
+            &rx,
+            (4, true),
+            |_| Ok(()),
+            |_, ()| Ok(ReadFlow::Continue),
+        )
+        .unwrap();
         assert_eq!(stats, WindowStats::default());
     }
 
@@ -710,7 +734,7 @@ mod tests {
             let rx = prefilled(40);
             for_each_window::<usize, (), ()>(
                 &rx,
-                2,
+                (2, true),
                 |&i| {
                     most.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     match i {
@@ -764,7 +788,7 @@ mod tests {
                         |rx| {
                             for_each_window(
                                 &rx,
-                                4,
+                                (4, true),
                                 |&i| {
                                     let sum: usize = (0..64).into_par_iter().sum();
                                     match end {
@@ -805,7 +829,7 @@ mod tests {
         let rx = prefilled(4);
         let _ = for_each_window::<usize, (), ()>(
             &rx,
-            4,
+            (4, true),
             |&i| {
                 assert!(i != 2, "process exploded");
                 Ok(())

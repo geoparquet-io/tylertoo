@@ -24,7 +24,7 @@ use super::convert::{
 use super::entry::{Draw, RowLevels};
 use super::export::{DrawnRows, ScanTally};
 use super::junction::JunctionNodes;
-use super::level::Crs;
+use super::level::{Crs, MemoryProfile};
 use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
 use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
 use super::read::ReadFlow;
@@ -397,6 +397,7 @@ impl RowPass<'_> {
     ) -> Result<Vec<usize>, ConvertError> {
         let tallied = tally.as_ref().is_some_and(|t| t.is_running());
         let (read_depth, _) = split_in_flight(read.in_flight);
+        let rolling = read.read_tuning.profile != MemoryProfile::Bounded;
         let shaper = writer.shaper();
         let mut vertices = vec![0; self.levels.len()];
         let mut last_progress = Instant::now();
@@ -420,7 +421,7 @@ impl RowPass<'_> {
             |rx| -> Result<(), ConvertError> {
                 let stats = for_each_window(
                     &rx,
-                    read.window,
+                    (read.window, rolling),
                     |(batch, offset): &(RecordBatch, usize)| {
                         self.process(batch, *offset, (&shaper, tallied), timers)
                     },

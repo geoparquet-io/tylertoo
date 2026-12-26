@@ -1319,17 +1319,16 @@ impl Pass2Grants {
 
 /// Grant one pass-2 read (#716): the read-ahead `read_tuning` resolves
 /// (every reader's queue plus the channel to the consumer), then a window of
-/// up to `in_flight`'s compute half, each batch priced as the input batch
+/// up to `want` batches, each priced as the input batch
 /// plus what it builds, `fanout` times the input batch.
 /// `read_tuning.budget` must be `budget` as it stands; the read layer
 /// re-resolves the same shape from it.
 fn grant_pass2_read(
     budget: &mut MemoryBudget,
     read_tuning: ReadTuning,
-    in_flight: usize,
+    (channel, want): (usize, usize),
     fanout: f64,
 ) -> Pass2Grants {
-    let (channel, want) = split_in_flight(in_flight);
     let read = grant_read_ahead(budget, read_tuning, channel);
     let price = budget.window_price(
         read_tuning.batch_size.max(1),
@@ -3398,7 +3397,16 @@ pub(crate) fn run_stages(
     // geometries, which together are less than the input's row, and every
     // level's attributes.
     let fanout = footer.map_or(1.0, |f| price as f64 / f.row_bytes.max(1) as f64);
-    let grants = grant_pass2_read(&mut budget, read_tuning, in_flight_batches, fanout);
+    let batches = (
+        split_in_flight(in_flight_batches).0,
+        super::convert::pass2_window(
+            options.profile,
+            options.in_flight_batches,
+            in_flight_batches,
+            super::convert::run_cores().unwrap_or(1),
+        ),
+    );
+    let grants = grant_pass2_read(&mut budget, read_tuning, batches, fanout);
     let timers = Pass2Timers::default();
     let vertices = pass.run(
         &mut writer,
@@ -8879,7 +8887,7 @@ pub(super) mod tests {
                 }),
                 profile: MemoryProfile::Auto,
             };
-            grant_pass2_read(&mut budget, tuning, 2, 3.0)
+            grant_pass2_read(&mut budget, tuning, split_in_flight(2), 3.0)
                 .window
                 .unit_bytes
         };

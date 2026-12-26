@@ -349,8 +349,7 @@ fn check_convert_line(
 /// processed at once. Every Pipelined run streams at least its finest level
 /// through a window, so the counters are never zero here; how wide the windows
 /// got depends on whether the reader kept ahead, so only the bounds are
-/// pinned: a window is at least one batch and at most half of `in_flight`
-/// (the other half is the read-ahead channel).
+/// pinned: at least one batch and at most `in_flight`.
 fn check_pass2_windows(value: &serde_json::Value) {
     let w = &value["pass2"]["windows"];
     let field = |k: &str| {
@@ -365,11 +364,9 @@ fn check_pass2_windows(value: &serde_json::Value) {
         .as_u64()
         .unwrap_or_else(|| panic!("in_flight must be an integer: {value}"));
     assert!(batches > 0, "pass2 must process a batch: {value}");
-    let window_cap = (in_flight / 2).max(1);
     assert!(
-        (1..=window_cap).contains(&max_window),
-        "pass2.windows.max_window ({max_window}) must lie in [1, in_flight/2 = {window_cap}]: \
-         {value}"
+        (1..=in_flight).contains(&max_window),
+        "pass2.windows.max_window ({max_window}) must lie in [1, {in_flight}]: {value}"
     );
     assert!(
         (1.0..=max_window as f64).contains(&mean),

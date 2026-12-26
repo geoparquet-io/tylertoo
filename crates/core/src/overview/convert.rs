@@ -1160,6 +1160,28 @@ pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 /// still pass a larger explicit value.
 pub const IN_FLIGHT_BATCHES_MAX: usize = 16;
 
+/// Most batches pass 2 computes at once when it sizes itself (#922): a
+/// quarter of the cores up to this, where that is more than half of the
+/// in-flight batches. `bounded` and an explicit `--in-flight-batches` keep
+/// the half.
+const PASS2_WINDOW_MAX: usize = 16;
+
+/// The batches pass 2 computes at once, of `in_flight` resolved from
+/// `requested`.
+pub(super) fn pass2_window(
+    profile: MemoryProfile,
+    requested: usize,
+    in_flight: usize,
+    cores: usize,
+) -> usize {
+    let (_, half) = super::pipe::split_in_flight(in_flight);
+    if requested == IN_FLIGHT_BATCHES_AUTO && profile != MemoryProfile::Bounded {
+        half.max((cores / 4).min(PASS2_WINDOW_MAX))
+    } else {
+        half
+    }
+}
+
 /// Resolve a requested in-flight-batches value to a concrete depth.
 ///
 /// [`IN_FLIGHT_BATCHES_AUTO`] (0) auto-sizes from the run's cores
@@ -13433,6 +13455,26 @@ mod tests {
                 "{limit}"
             );
         }
+    }
+
+    /// #922: only an automatic size widens, only past 32 cores, and never
+    /// under `bounded`.
+    #[test]
+    fn pass2_window_widens_on_a_wide_machine_only() {
+        use MemoryProfile::{Auto, Bounded, Speed};
+        let auto = |profile, cores| {
+            let n = crate::overview::memory::MemoryBudget::pass2_in_flight(profile, 16);
+            pass2_window(profile, IN_FLIGHT_BATCHES_AUTO, n, cores)
+        };
+        for profile in [Auto, Speed] {
+            assert_eq!(
+                [16, 32, 48, 64, 128].map(|c| auto(profile, c)),
+                [8, 8, 12, 16, 16]
+            );
+        }
+        assert_eq!(auto(Bounded, 128), 2);
+        assert_eq!(pass2_window(Auto, 16, 16, 64), 8);
+        assert_eq!(pass2_window(Auto, 1, 1, 64), 1);
     }
 
     #[test]
