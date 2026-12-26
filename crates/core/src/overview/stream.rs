@@ -3374,7 +3374,7 @@ pub(crate) fn run_stages(
     )?;
 
     if let Some(tally) = tally.as_deref_mut() {
-        let room = super::export::ScanTally::state_bytes(budget.room(options.profile));
+        let room = super::export::ScanTally::room(budget.room(options.profile));
         budget.reserve_up_to(MemoryPhase::Compute, room);
         tally.begin(writer.meta(), room);
     }

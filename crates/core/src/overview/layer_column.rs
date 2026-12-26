@@ -995,6 +995,9 @@ mod tests {
         };
         let names: Vec<&str> = report.layers.iter().map(|l| l.layer.as_str()).collect();
         assert_eq!(names, ["_unknown", "a:b", "corn", "soy"]);
+        // #922: each layer's scan, taken in pass 2 and checked there.
+        let taken = crate::overview::export::TALLIED_SCANS.with(std::cell::Cell::get);
+        assert_eq!(taken, 4);
         let rows: Vec<u64> = report.layers.iter().map(|l| l.input_rows).collect();
         assert_eq!(rows, [2, 1, 1, 2]);
 

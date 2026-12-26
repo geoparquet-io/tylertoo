@@ -6,6 +6,8 @@
 //! export. The scan it makes is the file's own; where it may not be, the
 //! export reads the file.
 
+use std::panic::resume_unwind;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -16,9 +18,10 @@ use super::*;
 use crate::overview::levels::LevelsMeta;
 use crate::world::Grid;
 
-/// The most the predictor's state may hold beside pass 2: ten times what NZ's
-/// parcels need.
-const TALLY_BYTES: u64 = 128 << 20;
+/// The most a tally may hold beside pass 2: half for the predictor's state, ten
+/// times what NZ's parcels need, and a quarter each for the sample rows and the
+/// queues.
+const TALLY_BYTES: u64 = 4 * KEPT_SAMPLE_BYTES;
 
 /// Threads that follow the rows, a share of the levels each. A tile's state
 /// follows its members in input order, so a level cannot be split; on NZ's
@@ -27,27 +30,38 @@ const TALLY_BYTES: u64 = 128 << 20;
 /// wait for that.
 const TALLY_THREADS: usize = 4;
 
-/// Batches that may wait for one of those threads: 2.5 MB each on NZ.
+/// Batches that may wait for one of those threads, at the full
+/// [`TALLY_BYTES`]: 2.5 MB each on NZ.
 const TALLY_QUEUE: usize = 8;
 
 /// A batch's rows by level, coarse to fine.
 pub(crate) type DrawnRows = Vec<FannedRows>;
 
 /// What the rows are sized with.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#922: tells pass 2's workers that this run's tally is over; no diagnostic globals"
+)]
 pub(crate) struct Sizing {
     options: ExportOptions,
     zooms: Vec<u8>,
     grid: Grid,
+    /// Set once no more rows are wanted.
+    over: std::sync::atomic::AtomicBool,
 }
 
 impl Sizing {
     /// The rows that draw at `level`, as the cells they span and their input
-    /// rows, in input order. `None` if they reach too many tiles.
+    /// rows, in input order. `None` if they reach too many tiles, or the tally
+    /// is over.
     pub(crate) fn fan(
         &self,
         level: usize,
         rows: impl Iterator<Item = ([i64; 4], u64)>,
     ) -> Option<FannedRows> {
+        if self.over.load(Ordering::Relaxed) {
+            return None;
+        }
         let plane = FilePlane { grid: self.grid };
         let rows = rows.map(|(cells, row)| (plane.cells_box(cells), row));
         FannedRows::of(rows, self.zooms[level], &self.options)
@@ -83,6 +97,54 @@ struct Running {
     sized: Vec<JoinHandle<Option<Sized>>>,
 }
 
+/// What the threads followed, once their queues are gone; `None` if one outgrew
+/// its room. A thread's panic goes on here.
+fn join(sized: Vec<JoinHandle<Option<Sized>>>) -> Option<Vec<Sized>> {
+    let joined: Vec<_> = (sized.into_iter())
+        .map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic)))
+        .collect();
+    joined.into_iter().collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scans taken in pass 2 that this thread's exports used (test counter, #922).
+    pub(in crate::overview) static TALLIED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What [`ScanTally::room`] says on this thread, if set.
+    pub(in crate::overview) static ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Every test that takes its scan in pass 2 checks it against the file's.
+#[cfg(test)]
+pub(super) fn assert_same_as_file(
+    (scans, predict): (&[LevelScan], &valve_predict::Scan),
+    reader: &OverviewFile,
+    plane: FilePlane,
+    options: &ExportOptions,
+) {
+    let mut of_file = valve_predict::Scan::new(reader.num_levels());
+    of_file.keep_rows(u64::MAX / 2);
+    let band = BandRead {
+        file: reader,
+        budget: MemoryBudget::with_available(None),
+        profile: options.profile,
+    };
+    let read = scan_all_levels(
+        reader,
+        band,
+        plane,
+        options,
+        &ExportTimers::default(),
+        None,
+        Some(&mut of_file),
+        &crate::diagnostics::Diagnostics::silent(),
+    )
+    .unwrap();
+    assert_eq!(scans, read);
+    assert!(predict.same_state(&of_file));
+    TALLIED_SCANS.with(|n| n.set(n.get() + 1));
+}
+
 /// See the module documentation.
 pub(crate) struct ScanTally {
     options: ExportOptions,
@@ -102,12 +164,16 @@ impl ScanTally {
             })
     }
 
-    /// The bytes the state may hold when `room` is free.
-    pub(crate) fn state_bytes(room: u64) -> u64 {
-        TALLY_BYTES.min(room / 16)
+    /// The bytes a tally may hold when `free` are.
+    pub(crate) fn room(free: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(room) = ROOM.with(std::cell::Cell::get) {
+            return room;
+        }
+        TALLY_BYTES.min(free / 8)
     }
 
-    /// Start on the levels of `meta`, whose state may hold `room` bytes.
+    /// Start on the levels of `meta`, holding up to `room` bytes.
     pub(in crate::overview) fn begin(&mut self, meta: &LevelsMeta, room: u64) {
         let levels = meta.levels.len();
         // The export says what is wrong with the levels.
@@ -118,20 +184,22 @@ impl ScanTally {
             options: self.options.clone(),
             zooms,
             grid: meta.grid(),
+            over: Default::default(),
         });
         let threads = levels.min(TALLY_THREADS);
         let share = room / threads as u64;
+        let queue = (room / (TALLY_BYTES / TALLY_QUEUE as u64)).max(1) as usize;
         let (mut queues, mut sized) = (Vec::new(), Vec::new());
         for t in 0..threads {
             let mut predict = valve_predict::Scan::new(levels);
-            predict.set_room(share);
-            predict.keep_rows(KEPT_SAMPLE_BYTES / threads as u64);
+            predict.set_room(share / 2);
+            predict.keep_rows(share / 4);
             let mut state = Sized {
                 predict,
                 rows: vec![(0, None); levels],
             };
             let by = Arc::clone(&by);
-            let (tx, rx) = crossbeam_channel::bounded::<Vec<(usize, FannedRows)>>(TALLY_QUEUE);
+            let (tx, rx) = crossbeam_channel::bounded::<Vec<(usize, FannedRows)>>(queue);
             // Ends when `tx` is gone, whatever ended the run.
             let follow = move || {
                 for (j, rows) in rx.iter().flatten() {
@@ -165,8 +233,7 @@ impl ScanTally {
             return;
         };
         let Some(rows) = rows else {
-            self.running = None;
-            return;
+            return self.stop();
         };
         let threads = running.queues.len();
         let mut shares: Vec<Vec<_>> = (0..threads).map(|_| Vec::new()).collect();
@@ -179,7 +246,15 @@ impl ScanTally {
             .zip(shares)
             .all(|(tx, share)| tx.send(share).is_ok());
         if !sent {
-            self.running = None;
+            self.stop();
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(Running { by, queues, sized }) = self.running.take() {
+            by.over.store(true, Ordering::Relaxed);
+            drop(queues);
+            join(sized);
         }
     }
 
@@ -201,9 +276,7 @@ impl ScanTally {
         room: u64,
     ) -> Option<(Vec<LevelScan>, valve_predict::Scan)> {
         let Running { by, sized, .. } = self.running?;
-        let sized: Vec<Sized> = (sized.into_iter())
-            .map(|thread| thread.join().ok().flatten())
-            .collect::<Option<_>>()?;
+        let sized = join(sized)?;
         let rows: Vec<_> = (0..by.zooms.len())
             .map(|j| sized[j % sized.len()].rows[j])
             .collect();
@@ -234,5 +307,17 @@ impl ScanTally {
             return None;
         }
         Some((scans, predict))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the tally broke")]
+    fn a_tally_threads_panic_reaches_the_run() {
+        let broken = std::thread::spawn(|| -> Option<Sized> { panic!("the tally broke") });
+        join(vec![std::thread::spawn(|| None), broken]);
     }
 }

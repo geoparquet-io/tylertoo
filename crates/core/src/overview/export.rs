@@ -171,7 +171,7 @@ pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
 #[cfg(test)]
-pub(super) use self::scan::TALLIED_SCANS;
+pub(super) use self::tally::{ROOM as TALLY_ROOM, TALLIED_SCANS};
 use self::{
     collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, run::*,
     scan::*, store::*, valve::*,

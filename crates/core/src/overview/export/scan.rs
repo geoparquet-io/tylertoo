@@ -207,8 +207,6 @@ pub(super) const BAND_READ_AHEAD_BATCHES: usize = 4;
 
 #[cfg(test)]
 thread_local! {
-    /// Scans taken in pass 2 that this thread's exports used (test counter, #922).
-    pub(in crate::overview) static TALLIED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Most reader threads one band read of this thread's last scan used
     /// (test counter, #817, #833).
     pub(super) static BAND_READ_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -515,30 +513,7 @@ pub(super) fn scan_before_floors(
     });
     if let Some((mut scans, p)) = tallied {
         #[cfg(test)]
-        {
-            // Every run of the tests that takes this path checks it.
-            let mut of_file = valve_predict::Scan::new(reader.num_levels());
-            of_file.keep_rows(u64::MAX / 2);
-            let band = BandRead {
-                file: reader,
-                budget: MemoryBudget::with_available(None),
-                profile: options.profile,
-            };
-            let predict = Some(&mut of_file);
-            let read = scan_all_levels(
-                reader,
-                band,
-                plane,
-                options,
-                timers,
-                None,
-                predict,
-                diagnostics,
-            )?;
-            assert_eq!(scans, read);
-            assert!(p.same_state(&of_file));
-            TALLIED_SCANS.with(|n| n.set(n.get() + 1));
-        }
+        tally::assert_same_as_file((&scans, &p), reader, plane, options);
         log::info!(target: LOG_TARGET,
             "[export] scan complete: {} levels, taken in pass 2, {:.2}s",
             scans.len(),

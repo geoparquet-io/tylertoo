@@ -3333,10 +3333,12 @@ mod tests {
 
     /// #922: a run takes the export's scan in pass 2, whatever the overview's
     /// layout and the pool's size, and a scan of the file is the same (the
-    /// export checks that, in tests). `bounded` reads it back.
+    /// export checks that, in tests). `bounded` reads it back, and so does a
+    /// run whose tally has no room or reaches too many tiles.
     #[test]
     fn the_exports_scan_is_taken_in_pass_two() {
-        use crate::{overview::export::TALLIED_SCANS, MemoryProfile};
+        use crate::overview::export::{TALLIED_SCANS, TALLY_ROOM};
+        use crate::MemoryProfile;
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.parquet");
         // Dense tiles at every zoom, a point or a line here and there, rows
@@ -3360,27 +3362,59 @@ mod tests {
             })
             .collect();
         write_input(&input, &geoms, false, None);
-        let run = |profile, kept: bool, threads| {
-            let output = dir.path().join("out.pmtiles");
-            let mut options = zoomed_options(0, 6);
-            options.convert.profile = profile;
-            options.keep_overview = kept.then(|| dir.path().join("kept.parquet"));
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
-            // From inside the pool, whose one worker then waits on itself.
-            let taken = pool.build().unwrap().install(|| {
-                let before = TALLIED_SCANS.with(std::cell::Cell::get);
-                convert_to_pmtiles(&TilesInput::Path(input.clone()), &output, &options)
-                    .expect("must convert");
-                TALLIED_SCANS.with(std::cell::Cell::get) - before
-            });
-            (taken, std::fs::read(&output).unwrap())
-        };
+        // Each one's box is nearly every tile of z6.
+        let crossing = dir.path().join("crossing.parquet");
+        let lines: Vec<Option<Geometry<f64>>> = (0..90)
+            .map(|i| {
+                let y = 80.0 - f64::from(i) * 0.01;
+                let ends = vec![(-179.0, -y), (179.0, y)];
+                Some(Geometry::LineString(LineString::from(ends)))
+            })
+            .collect();
+        write_input(&crossing, &lines, false, None);
+        let plan = dir.path().join("convert.plan");
+        let mut coarse = zoomed_options(0, 6);
+        coarse.shard = Some(shard_job(None, 2));
+        coarse.convert.save_plan = Some(plan.clone());
+        write_plan(&TilesInput::Path(input.clone()), &coarse).unwrap();
+        let run_of =
+            |input: &Path, shard: Option<TilesShard>, room, profile, kept: bool, threads| {
+                let output = dir.path().join("out.pmtiles");
+                let mut options = zoomed_options(0, 6);
+                options.convert.plan = shard.is_some().then(|| plan.clone());
+                options.shard = shard;
+                options.convert.profile = profile;
+                options.keep_overview = kept.then(|| dir.path().join("kept.parquet"));
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+                // From inside the pool, whose one worker then waits on itself.
+                let taken = pool.build().unwrap().install(|| {
+                    let before = TALLIED_SCANS.with(std::cell::Cell::get);
+                    TALLY_ROOM.with(|r| r.set(room));
+                    convert_to_pmtiles(&TilesInput::Path(input.to_path_buf()), &output, &options)
+                        .expect("must convert");
+                    TALLIED_SCANS.with(std::cell::Cell::get) - before
+                });
+                (taken, std::fs::read(&output).unwrap())
+            };
+        let run = |profile, kept, threads| run_of(&input, None, None, profile, kept, threads);
         let (taken, archive) = run(MemoryProfile::Bounded, false, 4);
         assert_eq!(taken, 0);
         for (kept, threads) in [(false, 1), (false, 4), (true, 4)] {
             let (taken, tallied) = run(MemoryProfile::Auto, kept, threads);
             assert_eq!(taken, 1, "kept {kept}, {threads} threads");
             assert!(tallied == archive, "kept {kept}, {threads} threads");
+        }
+        // No room for a tile's state.
+        let (taken, read) = run_of(&input, None, Some(1), MemoryProfile::Auto, false, 4);
+        assert_eq!(taken, 0);
+        assert!(read == archive, "without room");
+        let range = TileRange::new(2, 17, 20).unwrap();
+        let shard = || Some(shard_job(Some(range), 2));
+        for (input, shard, expected) in [(&crossing, None, 0), (&input, shard(), 1)] {
+            let of = |profile| run_of(input, shard.clone(), None, profile, false, 4);
+            let (taken, auto) = of(MemoryProfile::Auto);
+            assert_eq!(taken, expected, "{shard:?}");
+            assert!(auto == of(MemoryProfile::Bounded).1, "{shard:?}");
         }
     }
 
