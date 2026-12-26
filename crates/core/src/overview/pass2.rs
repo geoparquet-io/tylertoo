@@ -34,6 +34,7 @@ use super::simplify::{
 };
 use super::stream::{decode_selected_geometries, Pass2Timers, StreamRead};
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::owner_map::{owner_map, owner_map_into};
 use crate::world::{from_metres, Grid};
 
 /// How one emitted level draws its rows.
@@ -89,6 +90,9 @@ type Packed = (Range<usize>, usize, [i64; 4]);
 /// and the rows drawn at each, if they are asked for and few enough.
 type Processed = (ShapedRows, Vec<usize>, Option<DrawnRows>);
 
+/// Input rows that one task decodes and draws.
+const DRAW_ROWS: usize = 256;
+
 /// What one row draws.
 struct Drawn {
     packed: Vec<u8>,
@@ -96,6 +100,8 @@ struct Drawn {
     levels: Vec<Packed>,
     /// The cells it spans, inclusive.
     extent: Option<[i64; 4]>,
+    /// Whether the row's own geometry is a polygon.
+    polygon: bool,
     /// Cascade steps that changed nothing, and all of them.
     steps: (u64, u64),
 }
@@ -171,6 +177,10 @@ impl RowPass<'_> {
             packed: Vec::new(),
             levels: vec![(0..0, 0, [0; 4]); self.levels.len()],
             extent: None,
+            polygon: matches!(
+                canonical.map(|g| g.as_ref()),
+                Some(Geometry::Polygon(_) | Geometry::MultiPolygon(_))
+            ),
             steps: (0, 0),
         };
         let mut fold = CascadeFold::new(self.pins);
@@ -251,19 +261,8 @@ impl RowPass<'_> {
     }
 
     /// Count the polygons that a level draws as points (#947).
-    fn record_polygons_as_points(
-        &self,
-        drawn: &[Drawn],
-        place: &[Option<usize>],
-        geoms: &[Arc<Geometry<f64>>],
-    ) {
-        let polygons: Vec<&Drawn> = (drawn.iter().zip(place))
-            .filter(|(_, at)| {
-                let geom = at.map(|at| geoms[at].as_ref());
-                matches!(geom, Some(Geometry::Polygon(_) | Geometry::MultiPolygon(_)))
-            })
-            .map(|(d, _)| d)
-            .collect();
+    fn record_polygons_as_points(&self, drawn: &[Drawn]) {
+        let polygons: Vec<&Drawn> = drawn.iter().filter(|d| d.polygon).collect();
         for (j, level) in self.levels.iter().enumerate() {
             let Some(zoom) = level.exported_zoom.filter(|_| !level.verbatim) else {
                 continue;
@@ -276,20 +275,19 @@ impl RowPass<'_> {
         }
     }
 
-    /// The rows of `batch` the file may hold, with what they draw, and the
-    /// vertices drawn at each level.
-    fn process(
+    /// Rows `range` of `batch`, whose first row is input row `row_offset`: those
+    /// that the file may hold, and what each draws.
+    fn draw_rows(
         &self,
-        batch: &RecordBatch,
-        row_offset: usize,
-        (shaper, sizing): (&RowShaper, Option<&Sizing>),
+        (batch, row_offset): (&RecordBatch, usize),
+        range: Range<usize>,
         timers: &Pass2Timers,
-    ) -> Result<Option<Processed>, ConvertError> {
+    ) -> Result<(Vec<usize>, Vec<Drawn>), ConvertError> {
         let t_decode = Instant::now();
         // Rows that draw, those that draw their own geometry, and where each
         // of the first is among the second.
         let (mut kept, mut own, mut place) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..batch.num_rows() {
+        for i in range {
             let mut draws = (0..self.levels.len())
                 .rev()
                 .filter_map(|j| self.rows.draw(row_offset + i, j))
@@ -303,9 +301,6 @@ impl RowPass<'_> {
                 own.len() - 1
             }));
         }
-        if kept.is_empty() {
-            return Ok(None);
-        }
         let geoms: Vec<Arc<Geometry<f64>>> =
             decode_selected_geometries(batch, &own, (self.geom_idx, self.crs), self.diagnostics)?
                 .into_iter()
@@ -314,26 +309,48 @@ impl RowPass<'_> {
         Pass2Timers::add(&timers.decode, t_decode);
 
         let t_simplify = Instant::now();
-        let mut drawn: Vec<Drawn> = kept
-            .par_iter()
-            .zip(&place)
+        let mut drawn: Vec<Drawn> = (kept.iter().zip(&place))
             .map(|(&i, at)| self.draw(row_offset + i, at.map(|at| &geoms[at])))
             .collect();
-        self.record_polygons_as_points(&drawn, &place, &geoms);
-        drop(geoms);
-        let (shared, steps) = drawn
-            .iter()
-            .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
-        timers.record_cascade_steps(shared, steps);
         Pass2Timers::add(&timers.simplify, t_simplify);
         if self.partial {
             (kept, drawn) = (kept.into_iter().zip(drawn))
                 .filter(|(_, d)| d.extent.is_some())
                 .unzip();
-            if kept.is_empty() {
-                return Ok(None);
-            }
         }
+        Ok((kept, drawn))
+    }
+
+    /// The rows of `batch` the file may hold, with what they draw, and the
+    /// vertices drawn at each level.
+    fn process(
+        &self,
+        batch: &RecordBatch,
+        row_offset: usize,
+        (shaper, sizing): (&RowShaper, Option<&Sizing>),
+        timers: &Pass2Timers,
+    ) -> Result<Option<Processed>, ConvertError> {
+        // PERF (#922): decoded where they are drawn, not on one thread. No wait
+        // in here runs another job, which could be a whole other batch.
+        let rows = batch.num_rows();
+        let chunks = (0..rows).step_by(DRAW_ROWS);
+        let chunks = chunks.map(|at| at..rows.min(at + DRAW_ROWS)).collect();
+        let (mut kept, mut drawn) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        for chunk in owner_map_into(chunks, |range| {
+            self.draw_rows((batch, row_offset), range, timers)
+        }) {
+            let (rows, draws) = chunk?;
+            kept.extend(rows);
+            drawn.extend(draws);
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        self.record_polygons_as_points(&drawn);
+        let (shared, steps) = drawn
+            .iter()
+            .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
+        timers.record_cascade_steps(shared, steps);
 
         let t_build = Instant::now();
         // The input's columns, then the row numbers the read added.
@@ -348,20 +365,20 @@ impl RowPass<'_> {
         }
         let globals: Vec<usize> = kept.iter().map(|&i| row_offset + i).collect();
         let attributes = self.attributes(&rows, &globals)?;
-        let (geometry, tally): (Vec<BinaryArray>, Vec<_>) = (0..self.levels.len())
-            .into_par_iter()
-            .map(|j| {
-                let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
-                let mut b = BinaryBuilder::with_capacity(drawn.len(), bytes);
-                for d in &drawn {
-                    b.append_value(&d.packed[d.levels[j].0.clone()]);
-                }
-                let rows = (drawn.iter().zip(&input_rows))
-                    .filter(|(d, _)| !d.levels[j].0.is_empty())
-                    .map(|(d, &row)| (d.levels[j].2, row));
-                (b.finish(), sizing.and_then(|s| s.fan(j, rows)))
-            })
-            .unzip();
+        let levels: Vec<usize> = (0..self.levels.len()).collect();
+        let (geometry, tally): (Vec<BinaryArray>, Vec<_>) = owner_map(&levels, |&j| {
+            let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
+            let mut b = BinaryBuilder::with_capacity(drawn.len(), bytes);
+            for d in &drawn {
+                b.append_value(&d.packed[d.levels[j].0.clone()]);
+            }
+            let rows = (drawn.iter().zip(&input_rows))
+                .filter(|(d, _)| !d.levels[j].0.is_empty())
+                .map(|(d, &row)| (d.levels[j].2, row));
+            (b.finish(), sizing.and_then(|s| s.fan(j, rows)))
+        })
+        .into_iter()
+        .unzip();
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
             .collect();
