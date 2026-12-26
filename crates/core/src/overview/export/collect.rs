@@ -916,6 +916,10 @@ fn tuning_at(
         // took two thirds of the time at the same peak.
         workers: match (band.profile, pass) {
             (MemoryProfile::Bounded, ReadPass::Scan | ReadPass::Build) => 1,
+            // PERF (#922): the scan only walks what it reads, so its read is
+            // the longer half: a quarter of the cores, up to 16.
+            (_, ReadPass::Scan) => resolve_pass_read_workers(pass, READ_WORKERS_AUTO)
+                .max((super::super::convert::run_cores().unwrap_or(1) / 4).min(16)),
             _ => resolve_pass_read_workers(pass, READ_WORKERS_AUTO),
         },
         avg_geom_bytes: None,

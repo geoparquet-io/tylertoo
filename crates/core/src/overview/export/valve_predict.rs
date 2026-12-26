@@ -551,6 +551,11 @@ impl Scan {
             self.flush(zooms, opts);
             self.level = level;
         }
+        // PERF (#922): enough rows to flush at once are sized where they lie.
+        if self.pending.is_empty() && rows.len() > FLUSH_ROWS / 2 && rows.len() <= FLUSH_ROWS {
+            self.size(rows, input, zooms, opts);
+            return;
+        }
         for (rows, input) in rows.chunks(FLUSH_ROWS).zip(input.chunks(FLUSH_ROWS)) {
             if self.pending.len() + rows.len() > FLUSH_ROWS {
                 self.flush(zooms, opts);
@@ -563,23 +568,29 @@ impl Scan {
     /// Size the pending rows.
     pub(crate) fn flush(&mut self, zooms: &[u8], opts: &ExportOptions) {
         let mut rows = std::mem::take(&mut self.pending);
+        let mut input = std::mem::take(&mut self.pending_input);
         if !rows.is_empty() {
-            self.size(&rows, zooms, opts);
+            self.size(&rows, &input, zooms, opts);
         }
         rows.clear();
-        self.pending = rows;
-        self.pending_input.clear();
+        input.clear();
+        (self.pending, self.pending_input) = (rows, input);
     }
 
-    /// Size `pending` into the open level's maps, in input order, so a tile's
+    /// Size `pending`, the input rows `input`, into the open level's maps, in input order, so a tile's
     /// state follows its own members one by one.
     #[expect(
         clippy::disallowed_types,
         reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"
     )]
-    fn size(&mut self, pending: &[Option<TileBounds>], zooms: &[u8], opts: &ExportOptions) {
+    fn size(
+        &mut self,
+        pending: &[Option<TileBounds>],
+        input: &[u64],
+        zooms: &[u8],
+        opts: &ExportOptions,
+    ) {
         let t = std::time::Instant::now();
-        let input = &self.pending_input;
         // Each row's bbox, and whether it is a point (a point's gap never
         // counts: points never merge). Under drop only a point tile has a
         // need, and no gap counts.

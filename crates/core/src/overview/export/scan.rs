@@ -53,9 +53,9 @@ pub(super) fn scan_all_levels(
     // and min/max, identical however the consumer groups the rows.
     //
     // Memory (#559 review): the scan needs only each feature's box, so the
-    // read is projected to `input_row` and the geometry, and the pipe is the
-    // shallow [`WAVE_READ_IN_FLIGHT`]: this runs before any wave preflight, so
-    // its in-flight batches are unbudgeted (shortcut: under `auto` up to four
+    // read is projected to `input_row` and the geometry, and the pipe holds one
+    // group of batches: this runs before any wave preflight, so
+    // its in-flight batches are unbudgeted (shortcut: under `auto` up to 16
     // readers each hold [`BAND_READ_AHEAD_BATCHES`] of them too; charge a
     // `grant_read_ahead` if a geometry-column scan shows in peak RSS).
     let geometry = Some(reader.geometry_name());
@@ -81,8 +81,14 @@ pub(super) fn scan_all_levels(
     let predict_ref = &mut predict;
     // PERF (#817): each band is read by the ordered parallel reader, in
     // the same batches one reader makes; `bounded` keeps the one reader.
+    // PERF (#922): a pipe one group deep keeps the read going while a group is
+    // sized. `bounded` keeps the shallow one.
+    let depth = match band.profile {
+        MemoryProfile::Bounded => WAVE_READ_IN_FLIGHT,
+        MemoryProfile::Auto | MemoryProfile::Speed => valve_predict::FLUSH_ROWS / EXPORT_BATCH_SIZE,
+    };
     scoped_pipe(
-        WAVE_READ_IN_FLIGHT,
+        depth,
         |tx: &Sender<(usize, RecordBatch)>| -> Result<(), ExportError> {
             send_bands(
                 (reader, band),
@@ -95,31 +101,52 @@ pub(super) fn scan_all_levels(
             )
         },
         |rx: Receiver<(usize, RecordBatch)>| -> Result<(), ExportError> {
-            // PERF (#817): one band's bboxes are sized a pool's worth at a
-            // time; one 8,192-row batch at a time kept the consumer to about
-            // one core.
-            // Counts, unions and feature counts are sums and min/max, so the
-            // scans are identical however rows are grouped.
-            // `bounded` sizes batch by batch: a pool's worth at once is
+            // PERF (#817, #922): a pool's worth of a band's batches is boxed
+            // and sized at once: a fork-join a batch, from outside the pool,
+            // was half of this thread's time and kept the scan to ten cores.
+            // Counts, unions and feature counts are sums and min/max, and the
+            // predictor's state follows the rows in order, so the scans are
+            // identical however rows are grouped.
+            // `bounded` goes batch by batch: a pool's worth at once is
             // outside its scan's memory envelope.
-            let size_rows = match band.profile {
-                MemoryProfile::Bounded => EXPORT_BATCH_SIZE,
-                MemoryProfile::Auto | MemoryProfile::Speed => {
-                    SIZE_BBOXES_MIN_ROWS.saturating_mul(rayon::current_num_threads())
-                }
+            let group_rows = match band.profile {
+                MemoryProfile::Bounded => 1,
+                MemoryProfile::Auto | MemoryProfile::Speed => valve_predict::FLUSH_ROWS,
             };
-            let mut pending: Vec<Option<TileBounds>> = Vec::with_capacity(size_rows);
-            let mut pending_band = 0;
-            let mut size_pending = |j: usize, pending: &mut Vec<Option<TileBounds>>| {
-                if pending.is_empty() {
-                    return;
+            // Reused, so that it is not zeroed and copied for every group.
+            let mut boxes: Vec<Option<TileBounds>> = Vec::new();
+            let mut input: Vec<u64> = Vec::new();
+            let mut size_group = |j: usize, group: &[RecordBatch]| -> Result<(), ExportError> {
+                let geometry = batch_geometry_index(&group[0], geometry)?;
+                let packed: Vec<&dyn arrow_array::Array> =
+                    group.iter().map(|b| b.column(geometry).as_ref()).collect();
+                ExportTimers::time(&timers.scan_decode, || {
+                    file::packed_boxes(&packed, plane, &mut boxes)
+                })?;
+                if let Some(vd) = vd.as_deref_mut() {
+                    let mut at = 0;
+                    for (batch, packed) in group.iter().zip(&packed) {
+                        let of_batch = &boxes[at..at + batch.num_rows()];
+                        at += batch.num_rows();
+                        ExportTimers::time(&timers.scan_size, || {
+                            vd.fold(j, batch, of_batch, || file::packed_points(*packed), opts)
+                        })?;
+                    }
+                }
+                if let Some(p) = predict_ref.as_deref_mut() {
+                    input.clear();
+                    for batch in group {
+                        input.extend_from_slice(file::input_rows(batch));
+                    }
+                    p.batch(j, &boxes, &input, zooms_ref, opts);
+                    shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
                 }
                 #[cfg(test)]
                 SCAN_SIZE_FLUSHES.with(|n| n.set(n.get() + 1));
                 ExportTimers::time(&timers.scan_size, || {
                     let scan = &mut scans_ref[j];
-                    scan.feature_count += pending.len();
-                    let (bounds, counts) = size_bboxes(pending, zooms_ref[j], opts, count_tiles);
+                    scan.feature_count += boxes.len();
+                    let (bounds, counts) = size_bboxes(&boxes, zooms_ref[j], opts, count_tiles);
                     if let Some(b) = bounds {
                         match &mut scan.bounds {
                             Some(acc) => acc.expand(&b),
@@ -130,32 +157,28 @@ pub(super) fn scan_all_levels(
                         *scan.tile_counts.entry(key).or_insert(0) += v;
                     }
                 });
-                pending.clear();
+                Ok(())
             };
+            let mut group: Vec<RecordBatch> = Vec::new();
+            let (mut group_band, mut rows) = (0, 0);
             for (j, batch) in rx.iter() {
-                let geometry = batch_geometry_index(&batch, geometry)?;
-                let packed = batch.column(geometry).as_ref();
-                let bboxes =
-                    ExportTimers::time(&timers.scan_decode, || file::packed_boxes(packed, plane))?;
-                if let Some(vd) = vd.as_deref_mut() {
-                    ExportTimers::time(&timers.scan_size, || {
-                        vd.fold(j, &batch, &bboxes, || file::packed_points(packed), opts)
-                    })?;
+                if !group.is_empty() && (j != group_band || rows + batch.num_rows() > group_rows) {
+                    size_group(group_band, &group)?;
+                    group.clear();
+                    rows = 0;
                 }
-                if let Some(p) = predict_ref.as_deref_mut() {
-                    p.batch(j, &bboxes, file::input_rows(&batch), zooms_ref, opts);
-                    shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
-                }
-                if j != pending_band {
-                    size_pending(pending_band, &mut pending);
-                    pending_band = j;
-                }
-                pending.extend(bboxes);
-                if pending.len() >= size_rows {
-                    size_pending(j, &mut pending);
+                group_band = j;
+                rows += batch.num_rows();
+                group.push(batch);
+                if rows >= group_rows {
+                    size_group(group_band, &group)?;
+                    group.clear();
+                    rows = 0;
                 }
             }
-            size_pending(pending_band, &mut pending);
+            if !group.is_empty() {
+                size_group(group_band, &group)?;
+            }
             Ok(())
         },
     )?;

@@ -404,17 +404,33 @@ pub(super) fn packed_tile_members(
     Ok((gap, members))
 }
 
-/// Each row's box, over every vertex as a covering's is.
+/// Rows of a batch one task of [`packed_boxes`] walks.
+const BOX_ROWS: usize = 1024;
+
+/// Each row's box, over every vertex as a covering's is, of `columns` one
+/// after the other, written over `out`.
 pub(super) fn packed_boxes(
-    column: &dyn arrow_array::Array,
+    columns: &[&dyn arrow_array::Array],
     plane: FilePlane,
-) -> Result<Vec<Option<TileBounds>>, ExportError> {
-    let packed = column.as_binary::<i32>();
-    (0..packed.len())
-        .into_par_iter()
-        .with_min_len(256)
-        .map(|i| Ok(packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox)))
-        .collect()
+    out: &mut Vec<Option<TileBounds>>,
+) -> Result<(), ExportError> {
+    let rows = columns.iter().map(|c| c.len()).sum();
+    out.resize(rows, None);
+    let mut rest = out.as_mut_slice();
+    let mut tasks = Vec::new();
+    for column in columns {
+        let (of_column, after) = rest.split_at_mut(column.len());
+        rest = after;
+        let packed = column.as_binary::<i32>();
+        let chunks = of_column.chunks_mut(BOX_ROWS).enumerate();
+        tasks.extend(chunks.map(|(n, boxes)| (packed, n * BOX_ROWS, boxes)));
+    }
+    tasks.into_par_iter().try_for_each(|(packed, at, boxes)| {
+        for (i, bbox) in (at..).zip(boxes) {
+            *bbox = packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox);
+        }
+        Ok(())
+    })
 }
 
 /// [`packed_boxes`] of row `i` alone.
