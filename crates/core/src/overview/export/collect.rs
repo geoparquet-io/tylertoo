@@ -1550,14 +1550,14 @@ pub(super) fn collect_member_chunk(
                 geom: geom.to_store(geometry.value(i)),
             };
             let open = &mut open[partition];
-            if !open.fits(&member) && !open.is_empty() {
-                let full = std::mem::take(open).finish(names.clone(), input.grid);
+            if !open.fits(&member) {
+                let full = open.finish(names.clone(), input.grid);
                 out.runs.push((partition, full));
             }
             open.push(&member)?;
         }
     }
-    for (partition, open) in open.into_iter().enumerate() {
+    for (partition, mut open) in open.into_iter().enumerate() {
         if !open.is_empty() {
             let run = open.finish(names.clone(), input.grid);
             out.runs.push((partition, run));

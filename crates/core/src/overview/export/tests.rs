@@ -10364,6 +10364,40 @@ fn a_run_stores_what_a_rows_members_share_once() {
     }
 }
 
+/// #922: a run closes once small, but not between the tiles that share one
+/// large geometry, and takes any member first.
+#[test]
+fn a_run_closes_small_but_keeps_a_shared_geometry_once() {
+    let props = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let (large, small) = (vec![1u8; 100_000], vec![1u8; 1000]);
+    let new = |row: usize, bytes, shared| NewMember {
+        row,
+        key: 1,
+        seq: row as u64,
+        id: None,
+        bbox: GapBox::NONE,
+        props: props.row_bytes(),
+        geom: NewGeom::Packed(bytes, shared),
+    };
+    let mut run = RunBuilder::default();
+    assert!(run.fits(&new(0, &large, true)));
+    run.push(&new(0, &large, true)).unwrap();
+    assert!(!run.fits(&new(0, &small, false)), "past its size");
+    let mut run = RunBuilder::default();
+    run.push(&new(0, &large[..5000], true)).unwrap();
+    assert!(run.fits(&new(0, &large[..5000], true)), "stored already");
+    assert!(!run.fits(&new(1, &large[..5000], true)));
+    let mut pushed = 1;
+    while run.fits(&new(pushed, &small, false)) {
+        run.push(&new(pushed, &small, false)).unwrap();
+        pushed += 1;
+    }
+    assert_eq!(pushed, 4);
+    let grid = plane().grid;
+    assert_eq!(run.finish(props.names().clone(), grid).len(), pushed);
+    assert!(run.is_empty(), "room for another");
+}
+
 /// #461: members of equal column sets share one schema table in a tile, and
 /// each run keeps its own column set through the spill.
 #[test]

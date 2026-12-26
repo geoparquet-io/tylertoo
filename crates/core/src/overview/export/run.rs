@@ -74,6 +74,14 @@ impl Span {
 /// The bytes a run's buffer may hold, so that a [`Span`] reaches them all.
 const MAX_RUN_BYTES: usize = u32::MAX as usize - 1;
 
+/// The bytes a run's buffer, and its records, close it at, unless one member is
+/// larger.
+///
+/// PERF (#922): mimalloc puts blocks past 10 KiB in pages of 512 KiB and more,
+/// which held runs of a dozen tiles. NZ parcels and Mato Grosso under
+/// `bounded` kept 0.2 GB of freed runs until the last of those tiles encoded.
+const RUN_BYTES: usize = 8 << 10;
+
 /// Smallest spilled run: its header, with no members.
 pub(super) const RUN_WIRE_MIN: usize = 40;
 
@@ -234,13 +242,24 @@ impl RunBuilder {
         self.records.is_empty()
     }
 
-    /// Whether [`Self::push`] takes `m`: a run's buffer has an end.
-    pub(super) fn fits(&self, m: &NewMember<'_>) -> bool {
+    /// The buffer's length once `m` is pushed.
+    fn len_with(&self, m: &NewMember<'_>) -> usize {
+        let (props, whole) = match self.row {
+            Some((row, _, whole)) if row == m.row => (0, whole),
+            _ => (m.props.get().len(), None),
+        };
         let geom = match m.geom {
             NewGeom::Point(_) => 16,
+            NewGeom::Packed(_, true) if whole.is_some() => 0,
             NewGeom::Packed(bytes, _) => bytes.len(),
         };
-        self.bytes.len() + m.props.get().len() + geom <= MAX_RUN_BYTES
+        self.bytes.len() + props + geom
+    }
+
+    /// Whether `m` goes in this run, not in the next.
+    pub(super) fn fits(&self, m: &NewMember<'_>) -> bool {
+        let records = (self.records.len() + 1) * std::mem::size_of::<Record>();
+        self.is_empty() || records.max(self.len_with(m)) <= RUN_BYTES
     }
 
     fn store(&mut self, bytes: &[u8]) -> Span {
@@ -251,7 +270,7 @@ impl RunBuilder {
     }
 
     pub(super) fn push(&mut self, m: &NewMember<'_>) -> Result<(), ExportError> {
-        if !self.fits(m) {
+        if self.len_with(m) > MAX_RUN_BYTES {
             return Err(ExportError::Io(std::io::Error::other(
                 "a feature's properties and geometry pass the 4 GiB the export can carry",
             )));
@@ -286,9 +305,9 @@ impl RunBuilder {
         Ok(())
     }
 
-    /// The run, its buffers copied to their exact size.
-    pub(super) fn finish(&self, names: PropertyNames, grid: Grid) -> Run {
-        Run {
+    /// The run, its buffers copied to their exact size, and room for another.
+    pub(super) fn finish(&mut self, names: PropertyNames, grid: Grid) -> Run {
+        let run = Run {
             names,
             grid,
             layer: 0,
@@ -297,7 +316,12 @@ impl RunBuilder {
             ids: self.ids.as_slice().into(),
             bytes: self.bytes.as_slice().into(),
             price: self.records.iter().map(Record::price).sum(),
-        }
+        };
+        self.records.clear();
+        self.ids.clear();
+        self.bytes.clear();
+        self.row = None;
+        run
     }
 }
 
@@ -355,8 +379,7 @@ pub(super) fn join_layer(
             geom,
         };
         if !open.fits(&new) {
-            let full = std::mem::take(&mut open);
-            out.push(placed(full.finish(first.names.clone(), first.grid)));
+            out.push(placed(open.finish(first.names.clone(), first.grid)));
         }
         open.push(&new)?;
     }
@@ -444,31 +467,17 @@ impl TileRuns {
     fn unpack_part(&self, places: &[At]) -> Result<Vec<Member>, ExportError> {
         let lock =
             |run: u32| (self.runs[run as usize].lock()).unwrap_or_else(PoisonError::into_inner);
-        let of_run = || places.chunk_by(|a, b| a.run == b.run);
-        let runs: Vec<Arc<Run>> = of_run()
-            .map(|g| lock(g[0].run).0.clone().expect("a tile is unpacked once"))
-            .collect();
-        let records = || {
-            (of_run().zip(&runs)).flat_map(|(g, run)| {
-                g.iter()
-                    .map(move |at| (&run.records[at.record as usize], at))
-            })
-        };
-        // The members' property rows share one buffer, and one table for all of
-        // equal names: the pool's threads must not share a count (#803).
-        let len = records().map(|(r, _)| r.props.range().len()).sum();
-        let mut props = Vec::with_capacity(len);
-        for (g, run) in of_run().zip(&runs) {
-            for at in g {
-                let row = run.records[at.record as usize].props.range();
-                props.extend_from_slice(&run.bytes[row]);
-            }
-        }
-        let props = Arc::new(props);
         let mut names: Option<PropertyNames> = None;
         let mut members = Vec::with_capacity(places.len());
-        let mut start = 0;
-        for (g, run) in of_run().zip(runs) {
+        for g in places.chunk_by(|a, b| a.run == b.run) {
+            let run = (lock(g[0].run).0.clone()).expect("a tile is unpacked once");
+            // The members' property rows are copied, and share one table for all
+            // of equal names: the pool's threads must not share a count (#803).
+            // A buffer a run is as small as one ([`RUN_BYTES`]).
+            let rows = || g.iter().map(|at| run.records[at.record as usize].props);
+            let mut props = Vec::with_capacity(rows().map(|r| r.range().len()).sum());
+            rows().for_each(|row| props.extend_from_slice(&run.bytes[row.range()]));
+            let (props, mut start) = (Arc::new(props), 0);
             let names = match &mut names {
                 Some(names) if *names == run.names => names,
                 other => other.insert(run.names.iter().cloned().collect::<Vec<_>>().into()),
