@@ -39,11 +39,13 @@
 
 use super::{edge_box, ring_area2, ring_box, segments_cross_or_overlap, segments_meet, TileRing};
 use crate::box_pairs::{any_box_pair, par_strip_box_pairs, strip_box_pairs, PAR_BOXES};
+use crate::ioverlay_clip::SERIAL_SOLVER;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::core::solver::Solver;
 use i_overlay::i_float::int::point::IntPoint;
+use i_overlay::i_shape::int::shape::IntShapes;
 use std::collections::HashMap;
 
 use crate::diagnostics::Diagnostic;
@@ -154,10 +156,82 @@ fn repair_and_check<P: AsRef<[TileRing]>>(parts: &[P]) -> (Vec<Vec<TileRing>>, b
     }
 }
 
+/// Input edges from which an overlay is worth a pool: `i_overlay` splits in
+/// parallel above 32,000 segments and sorts in parallel above 65,536.
+const GIANT_EDGES: usize = 1 << 16;
+
+/// Threads for one giant overlay: about a third of it stays serial, so more
+/// would add little (#922).
+const GIANT_THREADS: usize = 16;
+
+/// Threads the giant overlays running now have between them.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#922: a process-wide thread bound; no diagnostic globals"
+)]
+static GIANT_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A claim on `.0` threads of [`GIANT_BUSY`], returned on drop.
+struct GiantThreads(usize);
+
+impl GiantThreads {
+    /// Up to [`GIANT_THREADS`], unless other giants already have as many
+    /// threads as the pool: then every core has work, and serial is as good.
+    fn claim() -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pool = rayon::current_num_threads();
+        let claim = Self(pool.min(GIANT_THREADS));
+        // On refusal the claim's drop takes the count back.
+        let busy = GIANT_BUSY.fetch_add(claim.0, Relaxed);
+        (claim.0 > 1 && busy + claim.0 <= pool).then_some(claim)
+    }
+}
+
+impl Drop for GiantThreads {
+    fn drop(&mut self) {
+        GIANT_BUSY.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The overlay's `Positive` union. A `giant` one (#922: 1.1 M edges on NZ
+/// Parcels, seconds on one core) uses `i_overlay`'s parallel solver, which
+/// finds the same intersections in the same columns and sorts to the same
+/// order, so the shapes are the same.
+///
+/// It runs on a pool of its own, entered from a plain thread: the caller, a
+/// worker of the shared pool, then blocks without stealing.
+fn union_shapes(mut overlay: Overlay<i32>, giant: bool) -> IntShapes<i32> {
+    let threads = giant.then(GiantThreads::claim).flatten();
+    let pool = threads.as_ref().and_then(|t| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t.0)
+            .build()
+            .ok()
+    });
+    let Some(pool) = pool else {
+        return overlay.overlay(OverlayRule::Subject, FillRule::Positive);
+    };
+    overlay.solver = Solver::AUTO;
+    std::thread::scope(|s| {
+        s.spawn(|| pool.install(|| overlay.overlay(OverlayRule::Subject, FillRule::Positive)))
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<TileRing>> {
+    overlay_polygons_from(parts, scale, GIANT_EDGES)
+}
+
+/// [`overlay_polygons`], in parallel from `giant_edges` input edges.
+fn overlay_polygons_from<P: AsRef<[TileRing]>>(
+    parts: &[P],
+    scale: i32,
+    giant_edges: usize,
+) -> Vec<Vec<TileRing>> {
     let edges: usize = parts.iter().flat_map(|p| p.as_ref()).map(|r| r.len()).sum();
     let mut overlay: Overlay<i32> =
-        Overlay::new_custom(edges, IntOverlayOptions::ogc(), Solver::default());
+        Overlay::new_custom(edges, IntOverlayOptions::ogc(), SERIAL_SOLVER);
     let mut contour: Vec<IntPoint<i32>> = Vec::new();
     for rings in parts.iter().map(AsRef::as_ref) {
         for (i, ring) in rings.iter().enumerate() {
@@ -190,7 +264,7 @@ fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<Ti
                 } else {
                     ContourDirection::Clockwise
                 };
-                let shapes = Overlay::from_subj_custom(&contour, options, Solver::default())
+                let shapes = Overlay::from_subj_custom(&contour, options, SERIAL_SOLVER)
                     .overlay(OverlayRule::Subject, FillRule::NonZero);
                 overlay.add_source(&shapes, ShapeType::Subject);
             } else {
@@ -216,7 +290,7 @@ fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<Ti
     };
     let mut shells: Vec<Vec<TileRing>> = Vec::new();
     let mut holes: Vec<TileRing> = Vec::new();
-    for shape in overlay.overlay(OverlayRule::Subject, FillRule::Positive) {
+    for shape in union_shapes(overlay, edges >= giant_edges) {
         let mut contours = shape.into_iter();
         if let Some(shell) = contours.next().and_then(close) {
             shells.push(vec![shell]);
@@ -2165,5 +2239,114 @@ mod tests {
         assert_eq!(check_polygons(&fixed), Ok(()));
         let area: i64 = fixed.iter().flatten().map(|r| ring_area2(r).abs()).sum();
         assert_eq!(area, 200 - 60, "the square less the diamond, in two halves");
+    }
+
+    /// Serial and parallel overlay of `parts`, on both grids the repair uses.
+    /// Returns the vertices drawn.
+    fn assert_parallel_matches(what: &str, parts: &[Vec<TileRing>]) -> usize {
+        let [drawn, _] = [2, 1].map(|scale| {
+            let serial = overlay_polygons_from(parts, scale, usize::MAX);
+            let parallel = overlay_polygons_from(parts, scale, 0);
+            assert!(serial == parallel, "{what}, scale {scale}");
+            serial.iter().flatten().map(Vec::len).sum()
+        });
+        drawn
+    }
+
+    /// #922: a giant union's parallel solver returns the serial one's rings,
+    /// in the same order. The outlines are over the 65,536 edges that
+    /// `i_overlay` sorts in parallel (it splits in parallel from 32,000).
+    #[test]
+    fn a_giant_union_is_the_serial_one() {
+        let mut seed = 0x922_u64;
+        let mut next = move |n: i32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i32 % n
+        };
+        let cases = std::env::var("GIANT_CASES").map_or(3, |n| n.parse().unwrap());
+        for case in 0..cases {
+            // Parcels on a jittered lattice share edges; `tear` moves some of
+            // their corners, so neighbours cross, overlap or gape.
+            let (cell, tear) = ([8, 12, 20][case % 3], [0, 3, 40][(case + case / 3) % 3]);
+            let n = 290 + next(60);
+            let corner: Vec<(i32, i32)> = (0..(n + 1) * (n + 1))
+                .map(|i| {
+                    let (x, y) = (i % (n + 1) * cell, i / (n + 1) * cell);
+                    (x + next(cell / 2), y + next(cell / 2))
+                })
+                .collect();
+            let mut parts: Vec<Vec<TileRing>> = Vec::new();
+            for i in 0..n * n {
+                let at = |dx, dy| corner[((i / n + dy) * (n + 1) + i % n + dx) as usize];
+                let mut pts = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+                if next(100) < tear {
+                    pts[next(4) as usize].0 += next(2 * cell) - cell;
+                }
+                if next(5) > 1 {
+                    parts.push(vec![ring(&pts)]);
+                }
+            }
+            // Fans of thin triangles: many edges end at one vertex.
+            for _ in 0..next(40) {
+                let hub = corner[next(n * n) as usize];
+                for _ in 0..next(60) {
+                    let far = |r: i32| (hub.0 + r - 100, hub.1 - 60);
+                    let r = next(200);
+                    parts.push(vec![ring(&[hub, far(r), far(r + 1 + next(6))])]);
+                }
+            }
+            let drawn = assert_parallel_matches(&format!("case {case}"), &parts);
+            assert!(drawn > 1 << 16, "case {case} draws only {drawn} vertices");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs dumped unions in $UNIONS"]
+    fn dumped_unions_match() {
+        for (name, parts) in dumped_unions() {
+            assert_parallel_matches(&name, &parts);
+            println!("{name} ok");
+        }
+    }
+
+    /// #922: dumped giant unions, replayed (`UNIONS=dir`).
+    #[test]
+    #[ignore = "needs dumped unions"]
+    fn replay_dumped_unions() {
+        for (name, parts) in dumped_unions() {
+            for _ in 0..std::env::var("REPS").map_or(1, |n| n.parse().unwrap()) {
+                println!("{name} {}", repair_polygons(&parts).len());
+            }
+        }
+    }
+
+    fn dumped_unions() -> Vec<(String, Vec<Vec<TileRing>>)> {
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("UNIONS").unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|p| {
+                let bytes = std::fs::read(&p).unwrap();
+                let mut ints = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c));
+                let mut next = || ints.next().unwrap();
+                let parts = (0..next())
+                    .map(|_| {
+                        (0..next())
+                            .map(|_| (0..next()).map(|_| (next(), next())).collect())
+                            .collect()
+                    })
+                    .collect();
+                (p.file_name().unwrap().to_string_lossy().into_owned(), parts)
+            })
+            .collect()
     }
 }

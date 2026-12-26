@@ -39,9 +39,19 @@ use crate::tile::TileBounds;
 use geo::{BoundingRect, Coord, Geometry, LineString, MultiLineString, MultiPolygon, Polygon};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::core::solver::Solver;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
 use i_overlay::string::clip::ClipRule;
+
+/// `i_overlay` on the calling thread alone. Its parallel solver joins on the
+/// current rayon pool, where a waiting worker steals other tiles' work, so
+/// only the giant tile unions use it, on a pool of their own
+/// (`mvt::tile_polygon`).
+pub(crate) const SERIAL_SOLVER: Solver = Solver {
+    multithreading: None,
+    ..Solver::AUTO
+};
 
 // ============================================================================
 // Type Aliases
@@ -250,7 +260,7 @@ pub fn clip_polygon_ioverlay(
         &[subj],
         &[clip],
         Default::default(),
-        Default::default(),
+        SERIAL_SOLVER,
     );
     let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
 
@@ -301,7 +311,7 @@ pub fn clip_multipolygon_ioverlay(
         &subj_shapes,
         &[clip],
         Default::default(),
-        Default::default(),
+        SERIAL_SOLVER,
     );
     let result: IOverlayShapes = overlay.overlay(OverlayRule::Intersect, FillRule::EvenOdd);
 
@@ -416,7 +426,7 @@ pub fn clip_multilinestring_ioverlay(
         invert: false,
         boundary_included: true,
     };
-    let paths = subject.clip_by(&clip, FillRule::EvenOdd, clip_rule);
+    let paths = subject.clip_by_with_solver(&clip, FillRule::EvenOdd, clip_rule, SERIAL_SOLVER);
 
     MultiLineString::new(
         paths
