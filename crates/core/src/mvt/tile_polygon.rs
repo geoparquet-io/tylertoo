@@ -38,7 +38,7 @@
 //! choosing one arbitrarily as a raw positive-fill union would.
 
 use super::{edge_box, ring_area2, ring_box, segments_cross_or_overlap, segments_meet, TileRing};
-use crate::box_pairs::{any_box_pair, any_meeting_pair, par_meeting_pairs, PAR_BOXES};
+use crate::box_pairs::{any_meeting_pair, first_swept_pair, par_meeting_pairs, PAR_BOXES};
 use crate::ioverlay_clip::SERIAL_SOLVER;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
@@ -118,7 +118,7 @@ fn finalize_parts(parts: Vec<Vec<TileRing>>) -> Finalized {
         return Finalized::Valid(parts);
     };
     let (repaired, passed) = repair_and_check(&parts);
-    let still_invalid = !passed && check_polygons(&repaired).is_err();
+    let still_invalid = !passed && polygons_invalid(&repaired);
     crate::tile_trace::note(crate::tile_trace::Count::Repaired);
     Finalized::Repaired(Repair {
         parts: repaired,
@@ -149,10 +149,10 @@ fn repair_and_check<P: AsRef<[TileRing]>>(parts: &[P]) -> (Vec<Vec<TileRing>>, b
     // extraction. Rounding those nodes can introduce fresh grid defects;
     // resolve those through the same kernel on the final grid when needed.
     let snapped = overlay_polygons(parts, 2);
-    if check_polygons(&snapped).is_ok() {
-        (snapped, true)
-    } else {
+    if polygons_invalid(&snapped) {
         (overlay_polygons(&snapped, 1), false)
+    } else {
+        (snapped, true)
     }
 }
 
@@ -600,10 +600,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
         defect = found.into_inner();
     }
     if defect.is_some() && mode == Mode::First {
-        any_box_pair(&boxes, |i, j| {
-            defect = visit(i, j).err();
-            defect.is_some()
-        });
+        defect = first_swept_pair(&boxes, |i, j| visit(i, j).err());
     }
     if let Some(d) = defect {
         return Err(d);
@@ -1052,6 +1049,7 @@ fn edge_step(p: (i64, i64), a: (i32, i32), b: (i32, i32)) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_pairs::any_box_pair;
     use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 
     #[test]

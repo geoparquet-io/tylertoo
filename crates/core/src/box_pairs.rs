@@ -364,6 +364,49 @@ pub(crate) fn par_meeting_pairs<T: Send>(
     pairs
 }
 
+/// What `found` returns for the first pair, in [`any_box_pair`]'s order, that
+/// it returns something for. It must not depend on which of a pair is `i`.
+///
+/// PERF (#922): that order pairs a box with its whole column. From
+/// [`PAR_BOXES`] the pairs come from [`par_meeting_pairs`] instead, and the
+/// first by their boxes' places in the order wins.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#779: one search's best so far; no diagnostic globals"
+)]
+pub(crate) fn first_swept_pair<T: Send>(
+    boxes: &[IBox],
+    found: impl Fn(usize, usize) -> Option<T> + Sync,
+) -> Option<T> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if boxes.len() < PAR_BOXES {
+        let mut first = None;
+        any_box_pair(boxes, |i, j| {
+            first = found(i, j);
+            first.is_some()
+        });
+        return first;
+    }
+    let mut place = vec![0_u32; boxes.len()];
+    for (p, i) in x_order(boxes).into_iter().enumerate() {
+        place[i as usize] = p as u32;
+    }
+    let best = AtomicU64::new(u64::MAX);
+    par_meeting_pairs(boxes, |i, j| {
+        let (p, q) = (place[i].min(place[j]), place[i].max(place[j]));
+        let at = u64::from(p) << 32 | u64::from(q);
+        if at > best.load(Relaxed) {
+            return None;
+        }
+        let value = found(i, j)?;
+        best.fetch_min(at, Relaxed);
+        Some((at, value))
+    })
+    .into_iter()
+    .min_by_key(|&(at, _)| at)
+    .map(|(_, value)| value)
+}
+
 /// Indices of `boxes` by min x: [`any_box_pair`]'s order.
 fn x_order(boxes: &[(i32, i32, i32, i32)]) -> Vec<u32> {
     let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
@@ -646,6 +689,14 @@ mod tests {
             let mut parallel = par_meeting_pairs(&boxes, |i, j| Some((i.min(j), i.max(j))));
             parallel.sort_unstable();
             assert_eq!(plain, parallel);
+            // Ties in min x must fall as they do in the plain sweep.
+            let odd = |i: usize, j: usize| ((i ^ j) % 13 == 12).then_some((i.min(j), i.max(j)));
+            let mut first = None;
+            any_box_pair(&boxes, |i, j| {
+                first = odd(i, j);
+                first.is_some()
+            });
+            assert_eq!(first_swept_pair(&boxes, odd), first);
             let mut seen = 0;
             let stopped = any_meeting_pair(&boxes, |_, _| {
                 seen += 1;
