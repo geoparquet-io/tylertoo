@@ -3,16 +3,16 @@ use tylertoo_core::MemoryProfile;
 /// Apply the frontend allocator policy for the lifetime of the returned guard.
 ///
 /// How long mimalloc keeps freed pages: not at all under `bounded`, 100 ms
-/// under `auto` or a memory limit, else its own 1 s. While guards overlap, the shortest
-/// delay holds; the last one dropped restores the prior setting. Builds using
-/// the system allocator or dhat do nothing.
+/// under `auto` or a memory limit, else its own 1 s. While guards overlap, the
+/// shortest delay holds; the last one dropped restores the prior setting.
+/// Builds using the system allocator or dhat do nothing.
 ///
 /// PERF (#870): at `--memory-limit 1G` a segments export held 1.1 GB for 0.3
 /// live, all of it freed within the last second. 100 ms holds 0.9 GB; purging
 /// at once costs a quarter more time.
 ///
-/// PERF (#922): on 64 cores a second is a tenth of an `auto` run, and the pages
-/// freed in it were 0.8 GB of the peak on NZ, Mato Grosso and Moldova parcels.
+/// PERF (#922): with many cores, what `auto` frees within a second is a large
+/// part of its peak.
 #[must_use = "the purge setting is restored when the guard drops"]
 pub fn apply_memory_profile_allocator(
     profile: MemoryProfile,

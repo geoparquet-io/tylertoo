@@ -306,7 +306,7 @@ fn decompress_zstd(data: &[u8], max_out: u64) -> io::Result<Vec<u8>> {
     read_capped(zstd::stream::read::Decoder::new(data)?, max_out, "zstd")
 }
 
-/// The most bytes of scratch [`compress_gzip`] keeps a thread between tiles.
+/// The most scratch bytes a thread keeps in [`compress_gzip`] between tiles.
 const MAX_GZIP_SCRATCH: usize = 1 << 20;
 
 /// Compress data with gzip: libdeflate at level 6. Its output is plain
@@ -333,9 +333,8 @@ fn compress_gzip(data: &[u8], _: ()) -> io::Result<Vec<u8>> {
         let len = compressor
             .gzip_compress(data, scratch)
             .map_err(io::Error::other)?;
-        // PERF (#922): callers keep compressed tiles in memory, so they get a
-        // buffer of the exact size. Shrinking one sized for the worst case,
-        // about the raw tile, leaves up to twice the bytes in place.
+        // A copy of the exact size, because callers keep compressed tiles in
+        // memory, and shrinking a worst-case buffer can leave it in place.
         let out = scratch[..len].to_vec();
         if bound > MAX_GZIP_SCRATCH {
             *scratch = Vec::new();
@@ -517,6 +516,22 @@ mod tests {
     // -------------------------------------------------------------------------
     // Decompression Roundtrip Tests
     // -------------------------------------------------------------------------
+
+    /// The kept compressor and scratch leave nothing of one tile in the next,
+    /// also across a tile too large for the scratch to be kept.
+    #[test]
+    fn gzip_scratch_changes_no_tile() {
+        use libdeflater::{CompressionLvl, Compressor};
+        for len in [70_000, 0, 3 * MAX_GZIP_SCRATCH, 1, 5_000] {
+            let tile: Vec<u8> = (0..len).map(|i: usize| (i * i / 7) as u8).collect();
+            let mut fresh = Compressor::new(CompressionLvl::new(6).unwrap());
+            let mut expected = vec![0; fresh.gzip_compress_bound(len)];
+            let n = fresh.gzip_compress(&tile, &mut expected).unwrap();
+            let gzip = compress(&tile, Compression::Gzip).unwrap();
+            assert!(gzip == expected[..n], "{len} bytes");
+            assert_eq!(gzip.capacity(), n);
+        }
+    }
 
     #[test]
     fn test_gzip_roundtrip() {
