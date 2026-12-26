@@ -38,10 +38,8 @@ Args:
         the build, or `None` for the system temporary directory.
     accumulate_attributes: Aggregation method for each numeric column,
         `sum`, `min`, `max`, or `mean`. Applies to
-        every cell band and requires one. Results keep column names.
-        Integer `sum`, `min`, and `max` use Int64, or UInt64 for an unsigned
-        source. Float32 stays Float32; other results, including
-        integer `mean`, use Float64.
+        every cell band and requires one. Each column's result is a
+        Float64 column of the same name.
     cluster_categories: Column to count by category in every cell band;
         requires a cell band. Writes `COL:label` count columns for the
         top categories plus `other`, ranked as in `tiles()`.

@@ -300,6 +300,7 @@ The overview keeps the number, so
 [`--accumulate-attribute`](cli.md#option-accumulate-attribute) and
 [`--cluster`](cli.md#option-cluster) still read it. [`--feature-order`](cli.md#option-feature-order)
 reads the tiles' value, so it sorts that property as text: `10` before `9`.
+A whole number in a floating-point column, such as a cell band's sum, is written without a fraction (`2385`, not `2385.0`).
 
 ## Output layout
 

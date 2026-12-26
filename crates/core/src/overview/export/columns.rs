@@ -776,7 +776,7 @@ impl<'a> AttrColumns<'a> {
         let col = batch.column(*idx);
         match self.text[k] {
             TextMode::AsIs => Ok(col.clone()),
-            TextMode::Cast => Ok(arrow_cast::cast(col.as_ref(), &DataType::Utf8)?),
+            TextMode::Cast => as_text(col),
             TextMode::WatchWide => {
                 if exceeds_exact_double(col.as_ref()) {
                     let mut wide = self
@@ -819,6 +819,19 @@ impl<'a> AttrColumns<'a> {
             read: vec![false; batch.num_rows()],
         })
     }
+}
+
+/// `col` as `--string-property` text. A whole float has no fraction, as
+/// JavaScript writes it: a cell band's sum is a double, and must read as the
+/// integer column the feature zooms write (#953).
+fn as_text(col: &arrow_array::ArrayRef) -> Result<arrow_array::ArrayRef, ExportError> {
+    let text = arrow_cast::cast(col.as_ref(), &DataType::Utf8)?;
+    if !col.data_type().is_floating() {
+        return Ok(text);
+    }
+    let values = text.as_string::<i32>().iter();
+    let whole = values.map(|v| v.map(|v| v.strip_suffix(".0").unwrap_or(v)));
+    Ok(Arc::new(whole.collect::<arrow_array::StringArray>()))
 }
 
 /// Whether an integer column the encoder writes as an MVT int (64-bit, or

@@ -12495,6 +12495,57 @@ fn string_property_writes_wide_integers_as_exact_text() {
     assert_eq!(fields.get("rank").map(String::as_str), Some("Number"));
 }
 
+/// #953: a whole float reads as an integer does. A cell band's sum is a
+/// double, and the feature zooms write the same column as integers.
+#[test]
+fn string_property_writes_whole_floats_without_a_fraction() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f64", DataType::Float64, true),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let f64s = [Some(2385.0), Some(-10.0), Some(0.5), Some(1e300), None];
+    let f32s = [Some(2.0), Some(0.0), Some(0.1), Some(10.05), None];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(arrow_array::Float64Array::from(f64s.to_vec())) as ArrayRef,
+            Arc::new(arrow_array::Float32Array::from(f32s.to_vec())),
+            Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>; 5])),
+        ],
+    )
+    .unwrap();
+    let published = PublishedNames::identity()
+        .with_string_properties(
+            &schema,
+            2,
+            &["f64".to_string(), "f32".to_string()],
+            &PropertySelection::default(),
+        )
+        .unwrap();
+    let mut attrs = AttrColumns::new(&schema, 2, &published, None)
+        .extract(&batch)
+        .unwrap();
+    let mut text = |row| -> Vec<PropertyValue> {
+        (attrs.props(row).iter())
+            .map(|(_, v)| v.to_owned())
+            .collect()
+    };
+    for (row, expected) in [
+        ["2385", "2"],
+        ["-10", "0"],
+        ["0.5", "0.1"],
+        ["1e300", "10.05"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let expected = expected.map(|v| PropertyValue::String(v.into()));
+        assert_eq!(text(row), expected);
+    }
+    assert!(text(4).is_empty());
+}
+
 /// #942: `--string-property` names published properties; a name the export
 /// does not publish is a typo and fails before any tile is written.
 #[test]
