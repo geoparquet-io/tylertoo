@@ -1394,7 +1394,8 @@ pub fn convert_to_pmtiles_observed(
     if !options.cell_bands.is_empty() {
         return convert_with_cells(input, || input.source(), output, options, observer);
     }
-    convert_to_pmtiles_validated(input, || input.source(), output, &config, observer)
+    let run = crate::diagnostics::Diagnostics::default();
+    convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]
@@ -1407,15 +1408,25 @@ pub(super) fn convert_to_pmtiles_validated(
     output: &Path,
     config: &super::config::ValidatedConfig<'_, TilesOptions>,
     observer: &mut dyn TilesObserver,
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<TilesOutcome, TilesError> {
     let labels = super::export::AbsentOrder::Refuse;
-    convert_to_pmtiles_retaining_overview(input, open, output, config, observer, None, labels)
+    convert_to_pmtiles_retaining_overview(
+        input,
+        open,
+        output,
+        config,
+        observer,
+        None,
+        (labels, run),
+    )
 }
 
 /// The layered path retains its temporary overview through the join without
 /// changing the temporary codec or the public `keep_overview` contract.
 /// `labels` is what to do about a `--feature-order` by a `COL:value` count the
-/// data turns out not to have.
+/// data turns out not to have; the user warnings `run` has logged are not
+/// repeated.
 pub(super) fn convert_to_pmtiles_retaining_overview(
     input: &TilesInput,
     open: impl FnOnce() -> Result<ConvertSource, ConvertError>,
@@ -1423,7 +1434,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     config: &super::config::ValidatedConfig<'_, TilesOptions>,
     observer: &mut dyn TilesObserver,
     retained: Option<(&Path, &mut Option<super::export::JointSource>, &[u8])>,
-    labels: super::export::AbsentOrder,
+    (labels, run): (super::export::AbsentOrder, &crate::diagnostics::Diagnostics),
 ) -> Result<TilesOutcome, TilesError> {
     let options = config.options();
     // #452: before the intermediate is created — which would otherwise be
@@ -1521,7 +1532,8 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     let diagnostics = crate::diagnostics::Diagnostics::for_zooms(
         tile_range.as_ref().map_or(0, TileRange::pivot_zoom)
             ..=coarse_ceiling(options).unwrap_or(u8::MAX),
-    );
+    )
+    .logging_with(run);
     let space_warning = super::disk::DiskFootprint::conversion(
         &source,
         None,
@@ -1642,12 +1654,9 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // #314: the disk cost of the one-shot facade must not be silent — the
     // observer gets the intermediate's path, size and fate before the export
     // starts, so a failed export still named them.
-    let overview_bytes = std::fs::metadata(&overview_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
     let intermediate = IntermediateOverview {
         path: overview_path.clone(),
-        bytes: overview_bytes,
+        bytes: std::fs::metadata(&overview_path).map_or(0, |m| m.len()),
         retained: overview_tmp.is_none() && retained.is_none(),
         space_warning,
     };
@@ -1695,6 +1704,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         output,
         &export_opts,
         retained.as_ref().map_or(&[], |(_, _, zooms)| *zooms),
+        run,
         tally,
     )
     .map_err(TilesError::Export)?;
@@ -1740,19 +1750,20 @@ fn convert_with_cells(
     super::cells::check_rollup_columns(options.cell_rollup())?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
     let features = feature_zooms(&source, options)?;
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let run = &diagnostics;
     if options
         .shard
         .as_ref()
         .is_some_and(|job| job.range.is_some())
     {
         let config = features.validate()?;
-        return convert_to_pmtiles_validated(input, || Ok(source), output, &config, observer);
+        return convert_to_pmtiles_validated(input, || Ok(source), output, &config, observer, run);
     }
     let layer = options
         .layer_name
         .clone()
         .unwrap_or_else(|| input.derive_layer_name());
-    let diagnostics = crate::diagnostics::Diagnostics::default();
     warn_band_gaps(options, &diagnostics);
 
     // A footer check: before the cells read anything.
@@ -1819,6 +1830,7 @@ fn convert_with_cells(
                 &read,
                 (options, &features.export),
                 &layer,
+                run,
             )
             .map_err(in_band)?;
             log::info!(
@@ -1855,19 +1867,13 @@ fn convert_with_cells(
         .as_ref()
         .filter(|_| coarse_owns_no_feature_zoom(options))
     {
-        // Only the plan the data shards share, from the same source, which
-        // the shard binding verifies.
-        let mut convert = features.convert.clone();
-        job.apply_selection(&mut convert);
-        let convert = resolve_on_source(&source, Some(job), Cow::Owned(convert))?;
-        if convert.save_plan.is_some() {
-            write_convert_plan_sources(&source, &convert).map_err(TilesError::Convert)?;
-        }
+        write_coarse_plan(&source, job, &features.convert)?;
         Err(None)
     } else {
         let config = features.validate()?;
         let archive = reserve(".tylertoo-features-", ".pmtiles")?;
-        match convert_to_pmtiles_validated(input, || Ok(source), &archive, &config, observer)? {
+        match convert_to_pmtiles_validated(input, || Ok(source), &archive, &config, observer, run)?
+        {
             TilesOutcome::Converted(report) if report.export.total_tiles == 0 => {
                 diagnostics.warn(format!(
                     "the feature zooms z{}-{} hold no tiles: every feature generalized away",
@@ -1949,6 +1955,22 @@ fn convert_with_cells(
     Ok(TilesOutcome::Converted(report))
 }
 
+/// Write only the plan the data shards share, if one is asked for, from the
+/// same `source`, which the shard binding verifies.
+fn write_coarse_plan(
+    source: &ConvertSource,
+    job: &TilesShard,
+    convert: &ConvertOptions,
+) -> Result<(), TilesError> {
+    let mut convert = convert.clone();
+    job.apply_selection(&mut convert);
+    let convert = resolve_on_source(source, Some(job), Cow::Owned(convert))?;
+    if convert.save_plan.is_some() {
+        write_convert_plan_sources(source, &convert).map_err(TilesError::Convert)?;
+    }
+    Ok(())
+}
+
 /// The accounting of a coarse job that draws only cells: the rows its
 /// cells read, which index no losses (#332).
 fn cells_only_coarse(job: &TilesShard, input_rows: u64) -> EmptyArchive {
@@ -1989,6 +2011,7 @@ fn tile_cell_table(
     read: &ConvertOptions,
     (parent, features): (&TilesOptions, &ExportOptions),
     layer: &str,
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<Box<TilesReport>, TilesError> {
     let input = TilesInput::Path(table.to_path_buf());
     let source = input.source().map_err(TilesError::Convert)?;
@@ -2004,6 +2027,7 @@ fn tile_cell_table(
         archive,
         &cells.validate()?,
         &mut (),
+        run,
     )? {
         TilesOutcome::Converted(report) => Ok(report),
         other => Err(TilesError::Convert(ConvertError::Io(
@@ -4961,6 +4985,7 @@ mod tests {
                     &out,
                     &config.validate().unwrap(),
                     &mut (),
+                    &crate::diagnostics::Diagnostics::default(),
                 )
                 .unwrap();
             } else {

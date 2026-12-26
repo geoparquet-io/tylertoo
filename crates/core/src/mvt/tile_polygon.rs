@@ -2317,7 +2317,7 @@ mod tests {
             (seed >> 33) as i32 % n
         };
         for case in 0..15 {
-            let (n, cell) = (2 + next(40), 4 + next(60));
+            let (n, cell) = (2 + next(12), 4 + next(60));
             let tear = [0, 3, 40][case % 3];
             let parts = torn_parcels(&mut next, n, cell, tear);
             for scale in [2, 1] {

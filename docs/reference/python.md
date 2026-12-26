@@ -255,7 +255,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `include_properties`: Keep only these properties in the tiles. The overview file keeps every column, and the `feature_order` column must stay. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property, writing geometry-only tiles. `include_properties` overrides it.
-* `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID.
+* `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID. For IDs past 2^53, use `string_properties` with MapLibre `promoteId` instead.
 * `string_properties`: Properties to write as text in every tile, such as 64-bit ids (quadbin, S2 cells) that JavaScript clients would round past 2^53 as numbers. Each name must be a property the export writes.
 * `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) used when memory runs short.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
@@ -275,7 +275,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `tile_range`: Export only the tiles in this tile-id range, `"LO..HI"`: one shard of a sharded build.
 * `zoom_ceiling`: Export only the tiles at or below this zoom: the coarse job of a sharded build.
 * `tile_format`: Tile encoding, `"mvt"` (default) or `"mlt"`. MLT needs MapLibre GL JS 5.12 or later, or MapLibre Native. Each finished MVT tile is converted with mlt-core before gzip and both size caps, so the caps measure MLT bytes. MLT stores each attribute of a layer as one typed column, following mlt-core's MVT conversion: integers mixed with floats become f64 (doubles), and other mixes become strings. Attribute order within a feature becomes column order. MLT archives use PMTiles tile type 6 and metadata format `"mlt"`. Merge refuses to combine MVT and MLT archives.
-* `mlt_profile`: MLT profile. Non-default profiles need `tile_format="mlt"`. `"web"` (default) supports web renderers. It omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than 32 bits as doubles when every value is exact (absolute value at most 9007199254740992): GL JS reads 64-bit integers as BigInt, and style expressions do not compare BigInt with numbers. The others are mlt-core's profiles: `"native"` for MapLibre Native with every codec and stored polygon triangles; `"min-size"` for smallest tiles; `"diffable"` for small binary diffs between releases; `"fast-encoding"` for quickest encoding.
+* `mlt_profile`: MLT profile. Non-default profiles need `tile_format="mlt"`. `"web"` (default) supports web renderers. It omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than 32 bits as doubles when every value is exact (absolute value at most 9007199254740992): MapLibre GL JS before 6.21 reads 64-bit integers as BigInt, which style expressions do not compare with numbers. Version 6.21 and later use numbers, rounding past 2^53. The others are mlt-core's profiles: `"native"` for MapLibre Native with every codec and stored polygon triangles; `"min-size"` for smallest tiles; `"diffable"` for small binary diffs between releases; `"fast-encoding"` for quickest encoding.
 
 ### Returns
 
@@ -371,7 +371,7 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `extent`: See `export_pmtiles()`.
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`. Every GeoParquet band must have the column.
-* `string_properties`: See `export_pmtiles()`. Every GeoParquet band must have each column; a cell band writes as text the ones its cells hold, such as `point_count`.
+* `string_properties`: See `export_pmtiles()`. At least one band must have each column. GeoParquet bands without it omit the option with a warning; pre-tiled PMTiles bands keep existing types and warn if the property is not text. A cell band writes as text the columns its cells hold, such as `point_count`.
 * `include_properties`: Keep only these properties in the tiles of GeoParquet bands. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles of GeoParquet bands. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property from the tiles of GeoParquet bands. `include_properties` overrides it.

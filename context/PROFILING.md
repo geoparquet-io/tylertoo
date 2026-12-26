@@ -996,7 +996,7 @@ tile), never around a whole parallel section:
   `MemberStore`. A spill flush triggered while routing is subtracted out and
   charged to `spill_write`.
 - `clip`: `feature_tile_members` (the recursive quadtree clip cascade),
-  timed per geometry inside its `par_iter`.
+  timed once per range of rows a worker takes.
 - `encode`: per-tile MVT encode (including the oversized-tile valve),
   content hash and gzip, timed per tile inside `encode_members`. The
   per-tile member sort before it is not counted.
@@ -1006,7 +1006,7 @@ tile), never around a whole parallel section:
 - `spill_read`: `MemberStore::take_wave`, which reads and decodes a wave's
   spilled segments back (~0 under RAM backing).
 - `spool_write`: the serial `writer.add_tile_precompressed` calls in
-  `export_level`'s per-wave write loop.
+  the export's partition writes.
 - `checkpoint`: `writer.checkpoint(...)` calls (the throttled #229/#459
   salvage snapshots). The final `writer.finalize(...)` is not included; it
   is `phase_walls.finalize`. This stage is **legitimately 0.0** on any export
@@ -1165,7 +1165,7 @@ where known `zoom`, `level` (the export's level index), `wave` and `part`
 | `commit_wait` | an encoded wave waiting for earlier waves' writes | wave fields, `queued` (its share of the cap) |
 | `group`, `serial_level` | a level group, and a level on the serial `export_level` path | `levels`, `zooms`, `cap`; `level`, `zoom`, `waves`, `members` |
 | `fill` | a level's one-level store fill, the coverage fill | `kind` (`level_store`, `coverage`), `level`, `zoom`, `early` |
-| `collect` | a band collect (a store fill's, or a wave's own read), on its driving thread | `level`, `zoom`, `groups`; `recv_ns` (blocked on the reader pipe), `join_ns` (in the finish-and-clip joins), of which `inject_ns` (before a worker took the join), `finish_ns` and `clip_ns` (each half's wall), `clip_core_ns` (the clip's bodies on every thread); `serial_ns` (`finish_group` outside a join); every `finish_group`'s `finish_gaps_ns` (ordered gap walk, serial since #876; its bbox projections run in the clip), `finish_chunks_ns` and `finish_chunks_core_ns` (the parallel member chunks' wall and core), `finish_append_ns` (ordered sink appends) |
+| `collect` | a band collect (a store fill's, or a wave's own read), on its driving thread | `level`, `zoom`, `groups`; `recv_ns` (blocked on the reader pipe), `join_ns` (in the finish-and-clip joins), of which `inject_ns` (before a worker took the join), `clip_core_ns` (the clip's bodies on every thread); `serial_ns` (`finish_group` outside a join); every `finish_group`'s `finish_chunks_ns` and `finish_chunks_core_ns` (the parallel member chunks' wall and core), `finish_append_ns` (ordered sink appends) |
 | `read` | a parallel ordered read (`read_in_parallel`), on its merge thread | `workers`, `segments`; per worker `read_ns` (open and decode) and `send_ns` (blocked on its full queue); `merge_wait_ns` (the merge blocked on a worker), `deliver_ns` (in the consumer's callback: for a band read, blocked on the pipe) |
 
 How to read them:

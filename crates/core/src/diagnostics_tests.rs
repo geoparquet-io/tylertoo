@@ -616,6 +616,48 @@ fn wide_integer_property_names_the_flag_and_is_a_user_warning() {
     assert!(message.contains("--string-property geoid"), "{message}");
 }
 
+/// #953: an MVT id cannot be text, so the way out is a text property and
+/// MapLibre's `promoteId`.
+#[test]
+fn wide_feature_id_names_the_promote_id_route_and_is_a_user_warning() {
+    let event = Diagnostic::WideFeatureId {
+        count: 1,
+        name: "geoid".into(),
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    for part in [
+        "2^53",
+        "--feature-id",
+        "--string-property geoid",
+        "promoteId",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+/// #953: sinks that share a log write a line they have in common once; the
+/// other user warnings, and every event of each report, stay.
+#[test]
+fn child_sinks_log_the_same_user_warning_once() {
+    let wide = |name: &str| Diagnostic::WideIntegerProperty {
+        count: 1,
+        name: name.into(),
+    };
+    let run = Diagnostics::default();
+    let (a, b) = (
+        Diagnostics::default().logging_with(&run),
+        Diagnostics::default().logging_with(&run),
+    );
+    assert!(a.first_to_warn(&wide("id")));
+    assert!(!b.first_to_warn(&wide("id")));
+    assert!(b.first_to_warn(&wide("quadbin")));
+    assert!(Diagnostics::default().first_to_warn(&wide("id")));
+    a.once(wide("id"));
+    b.once(wide("id"));
+    assert_eq!(a.snapshot(), b.snapshot());
+}
+
 /// #949: a `--feature-order` column a layer lacks is advice the caller is
 /// owed, naming the layer and what it could sort by.
 #[test]

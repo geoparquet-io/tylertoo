@@ -84,7 +84,7 @@ times, through three probes in `memory_limit.rs`, each for a reason:
   heap and purges the shared arenas' purgeable pages, and glibc's
   `malloc_trim`. Pages still owned by a live pool worker's heap can stay.
   mimalloc purges freed pages only after a delay, 1 s under `speed` and
-  100 ms under `auto` (#922; it was 1 s there too): on Mato Grosso under a 24 GiB cgroup the probe otherwise
+  100 ms under `auto` (#922): on Mato Grosso under a 24 GiB cgroup the probe otherwise
   counted 1-1.8 GiB the convert had just freed, and the z13 level store
   spilled 2 GiB in 5 of 10 runs. The release costs every run ~50 ms, as the
   export re-faults the pages (#876);
@@ -636,8 +636,12 @@ and whether any line merged, export checks these during the run. If no lines
 merge, export omits `coalesced_count`, leaving the name available for an input
 column, so the check considers both outcomes. `tiles` runs the check before
 conversion, including for layers split by `--layer-column` and alongside cell
-bands. `pyramid` checks every GeoParquet band before tiling the first one. If
-your tiles would lack the `--feature-order` column, `tiles` rejects the name.
+bands. `pyramid` checks every GeoParquet band before tiling the first one.
+Every GeoParquet band must have the `--feature-id` column. Each
+`--string-property` column must appear in at least one band; GeoParquet bands
+without it omit the option with a warning. Pre-tiled PMTiles bands keep
+existing types and warn if the property is not text.
+If your tiles would lack the `--feature-order` column, `tiles` rejects the name.
 If the column is unavailable to `export-pmtiles` or a `pyramid` band, export
 keeps input order and warns with `Diagnostic::FeatureOrderColumnAbsent`.
 After conversion, when the `COL:value` labels are known, `tiles` uses
@@ -721,7 +725,9 @@ The proof is the construction boundary. Only the typed writers in
 UTF-8 `Display` or `serde_json` output, and `Row::finish` asserts (panics on) a table
 whose width differs from the columns written, an internal invariant. Bytes
 from the spill pass `packed_props::validate` in `Run::read`, which checks every
-tag, length, bool and UTF-8 string, and rejects trailing bytes. A value or row over 4 GiB
+tag, length, bool and UTF-8 string, and rejects trailing bytes. A run and a
+tile's unpacked members copy rows whole, so `PackedProps::part_of`, which
+checks nothing, always gets exactly one row. A value or row over 4 GiB
 fails the export with an error, since the lengths are `u32`.
 
 The member spill is **process-private**. A spilled run stores a `u32` index

@@ -385,10 +385,11 @@ pub(super) fn resolve_export_columns(
             col.data_type
         );
     }
-    let (mut published, feature_id) =
+    let (mut published, mut feature_id) =
         resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
+    published.exact_negatives = options.tile_format == TileFormat::Mlt;
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);
-    if let Some(fid) = &feature_id {
+    if let Some(fid) = &mut feature_id {
         validate_feature_id_column((reader, band), fid, level_zooms)?;
     }
     Ok(ResolvedColumns {
