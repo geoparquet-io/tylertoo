@@ -368,7 +368,7 @@ fn polygon_representable(poly: &Polygon<f64>) -> bool {
 /// that lie inside or on the bounds, in the engine's own order, with
 /// zero-length pieces and consecutive duplicate vertices dropped. A part
 /// can be split at an interior vertex where the engine nodes it (see the
-/// pinned cases in `tests/line_clip_pinned.rs`). An empty result means
+/// pinned cases in `tests/core_suite/line_clip_pinned.rs`). An empty result means
 /// nothing of the input lies within the bounds.
 // `pub` only for the hostile-geometry harness (`tests/hostile_geometry_eval.rs`),
 // which scores the raw line clipper as its own engine column (#205); not

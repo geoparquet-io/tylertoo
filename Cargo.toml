@@ -168,12 +168,19 @@ missing_panics_doc = "warn"
 doc_markdown = "warn"
 
 # Line tables only, not full debug info, in dev and test builds. Every
-# integration test is its own binary statically linking arrow, parquet, geo
-# and the AWS SDK, and full DWARF made each one ~600 MB; parallel worktrees
+# integration-test binary statically links arrow, parquet, geo and the AWS
+# SDK, and full DWARF made each one ~600 MB; parallel worktrees
 # each carrying a target/ of these filled the disk. Backtraces keep function
 # names and file:line, which is all test failures need. Lost: inspecting
-# locals in gdb/lldb; for that, build with CARGO_PROFILE_DEV_DEBUG=true.
+# locals in gdb/lldb; for that, build with CARGO_PROFILE_DEV_DEBUG=true and
+# CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=true.
 [profile.dev]
+debug = "line-tables-only"
+
+# Stated because cargo's default varies: it builds a build-only dependency
+# without debug info, unless the selected targets also link it. `--test <x>`
+# then rebuilt the TLS stack and everything above it (#950).
+[profile.dev.build-override]
 debug = "line-tables-only"
 
 [profile.release]

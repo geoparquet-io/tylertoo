@@ -20,8 +20,7 @@ use tylertoo_core::internal::overview::convert::{
 };
 use tylertoo_core::internal::overview::export::{export_pmtiles, ExportOptions, ExportReport};
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 /// A committed fixture of this gate. Committed as plain blobs (not LFS), so
 /// a missing one is a repo bug, not an environment gap.

@@ -3078,7 +3078,7 @@ mod tests {
     /// #600 kept these hard errors: `--plan-only` still requires
     /// `--save-plan`, and `--tile-range` still conflicts with `--shard`.
     /// #779: they are core's rules now, not clap's, so the line parses and
-    /// core refuses it (`tests/config_rules.rs` runs the binary).
+    /// core refuses it (`tests/cli_suite/config_rules.rs` runs the binary).
     #[test]
     fn plan_only_contradictions_parse_and_are_refused_by_core() {
         let a = match Cli::try_parse_from(["tylertoo", "tiles", "in.parquet", "--plan-only"])
@@ -3219,7 +3219,7 @@ mod tests {
 
     /// #443: the flag parses on both `tiles` and `export-pmtiles` (both
     /// copy it verbatim into `ExportOptions::feature_id`; the end-to-end
-    /// behaviour is covered in `tests/tiles_facade.rs` and core's export
+    /// behaviour is covered in `tests/cli_suite/tiles_facade.rs` and core's export
     /// tests).
     #[test]
     fn feature_id_flag_parses_on_both_commands() {

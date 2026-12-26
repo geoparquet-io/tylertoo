@@ -7,8 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 /// PMTiles initial HTTP range request size (16KB)
 const INITIAL_FETCH_SIZE: usize = 16384;

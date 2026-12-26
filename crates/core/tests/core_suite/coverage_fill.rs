@@ -11,9 +11,8 @@ use std::path::Path;
 
 use geo::{Area, BooleanOps, Coord, Rect};
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
-mod mvt_support;
+use crate::fixture;
+use crate::mvt_support;
 
 use mvt_support::{raw_tiles, tile_features, EXTENT};
 

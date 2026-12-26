@@ -25,7 +25,7 @@ the incidents behind this rule.
 | World grid, projection onto it, and packed geometry | `world.rs` |
 | Overview file format: columns, footer, reading, writing, checks | `overview/levels.rs` |
 | Error class: CLI exit code and Python exception | `ErrorKind` and `Classify` in `error.rs`; frontends map the kind, never match variants or message text |
-| What is stable Rust API | the crate root of `tylertoo-core`; everything else lives under the `#[doc(hidden)]` `internal` module. `crates/core/tests/public_api_gate.rs` checks the baseline |
+| What is stable Rust API | the crate root of `tylertoo-core`; everything else lives under the `#[doc(hidden)]` `internal` module. `crates/core/tests/core_suite/public_api_gate.rs` checks the baseline |
 | Parallel ordered Parquet read (convert's passes, export's band reads and scan) | `read_in_order` / `read_in_order_capped` in `overview/read.rs`; the capped form bounds a caller's read-ahead |
 | Members an export level group holds in flight | `group_schedule` and `InFlight` in `overview/export/driver.rs`; the variable-depth export calls the same schedule |
 | Remote footer and staging requests in flight | `StageAdmission::requests_within` in `input.rs` |
@@ -42,9 +42,9 @@ check the current frontend surfaces. `ci/README.md` describes these tools.
 Every feature follows: **failing test → implementation → refactor**
 
 ```bash
-cargo test --package tylertoo-core <module> -- --nocapture  # Verify red
+cargo nt --lib overview::cluster:: --no-capture  # Verify red
 # Implement
-cargo test --package tylertoo-core <module> -- --nocapture  # Verify green
+cargo nt --lib overview::cluster:: --no-capture  # Verify green
 git commit -m "feat: implement X (TDD green)"
 ```
 
@@ -105,29 +105,33 @@ untraced paths unknown.
 
 ### 4. Test Execution: Targeted First, Tiers Before Commit
 
-Tests use [cargo-nextest](https://nexte.st) (`cargo install cargo-nextest --locked`)
-with two tiers in `.config/nextest.toml` (#457). In order:
+Use [cargo-nextest](https://nexte.st) (`cargo install cargo-nextest --locked`)
+through `cargo nt`: CI's features, excluding `dhat-heap`. Run it at workspace
+level; `-p <crate>` fails on other crates' features. Work in this order:
 
 1. **Inner loop (TDD red/green): targeted tests only.**
 
    ```bash
-   cargo nextest run -E 'test(overview::cluster::)'
-   cargo test --package tylertoo-core overview::cluster:: -- --nocapture
-   cargo test --package tylertoo-core --test overview_hostile
+   cargo nt --lib overview::cluster::
+   cargo nt --test core_suite overview_hostile::
+   cargo nt --test cli_suite tiles_facade::
+   cargo nt --test convert_guard_golden --ignore-default-filter
    ```
 
-2. **Before commit/push: `cargo nextest run --profile quick`** (same as plain
-   `cargo nextest run`). The profiles in `.config/nextest.toml` define the
-   test sets. Compiling every integration binary takes minutes; run this
-   tier before commit/push, rather than after every edit.
+   Pass `--lib` or `--test` because name filters apply at run time and
+   otherwise build every test binary. To see output, add `--no-capture`.
 
-3. **`cargo nextest run --profile full`** — `quick` plus the slow end-to-end
-   set (20s–7min per test). Only for changes to pipeline internals,
-   sharding, determinism, or platform-sensitive code; otherwise CI's Slow
-   Tests job covers it.
+2. **Before you commit or push: `cargo nt`** (the `quick` tier).
+   `.config/nextest.toml` defines the tiers. Building every test binary
+   takes longer than most edits need.
 
-**Plain `cargo test` ignores `nextest.toml`**: it runs slow tests with no
-timeout. Use it only for targeted runs; use `cargo nextest run` for tiers.
+3. **For pipeline, sharding, determinism, or platform changes, run
+   `cargo nt --profile full`.** It includes all tests; otherwise CI's
+   Slow Tests job covers the slow set.
+
+Avoid `cargo test`: it ignores nextest's filters and timeouts and builds
+another feature set. Even with a name filter, it builds every core test
+binary plus doctests with `-p tylertoo-core`.
 
 **Skip tests only for documentation-only or formatting-only changes.**
 Behavior changes require targeted tests and the applicable tier above.

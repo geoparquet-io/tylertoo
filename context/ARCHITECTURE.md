@@ -1274,7 +1274,7 @@ the same operation on the direct engine (`FloatClip::clip_by`,
 open clip contour — exactly what `geo`'s `clip_with_fill_rule` did). No code
 of ours references `BooleanOps` any more.
 
-**Behaviour:** pinned before the switch in `crates/core/tests/line_clip_pinned.rs`
+**Behaviour:** pinned before the switch in `crates/core/tests/core_suite/line_clip_pinned.rs`
 through the public `clip::clip_geometry` — 17 hand-built cases with literal
 coordinates (double crossings, corner grazes, edge-collinear runs, boundary
 vertices, degenerate segments, bbox-overlap-only) and a digest sweep over the

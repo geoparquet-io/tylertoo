@@ -15,8 +15,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use tylertoo_io::open_parquet;
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 #[test]
 fn madagascar_adm4_keeps_every_polygon_at_z8_by_default() {

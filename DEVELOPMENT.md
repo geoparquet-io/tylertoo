@@ -16,6 +16,9 @@ brew install protobuf                    # macOS
 sudo apt-get install protobuf-compiler   # Ubuntu/Debian
 protoc --version
 
+# libpython, which the Python crate's Rust tests link
+sudo apt-get install python3-dev         # Ubuntu/Debian
+
 # The repo's git hooks
 git config core.hooksPath .githooks
 
@@ -70,63 +73,56 @@ Tier runs use [cargo-nextest](https://nexte.st):
 cargo install cargo-nextest --locked
 ```
 
-`.config/nextest.toml` splits the suite into two profiles. Work in
-this order:
+Use `cargo nt`, the alias in `.cargo/config.toml`, for CI's features
+(all except `dhat-heap`). Run it at workspace level: `-p <crate>` fails
+on other crates' features. Work in this order:
 
-1. **Inner loop: targeted tests only.** Run one test, one module, or one
-   integration binary with `cargo test` or a nextest filter:
-
-   ```bash
-   # One test
-   cargo test --package tylertoo-core \
-     overview::assign::tests::some_test -- --nocapture
-
-   # One module
-   cargo test --package tylertoo-core \
-     overview::cluster:: -- --nocapture
-   cargo nextest run -E 'test(overview::cluster::)'
-
-   # One integration-test binary
-   cargo test --package tylertoo-core \
-     --test overview_hostile
-   cargo test --package tylertoo --test tiles_facade
-   ```
-
-2. **Before you commit or push: the `quick` tier.** It holds the unit
-   tests and every integration binary except the known-slow set. Plain
-   `cargo nextest run` runs the same set. Its ~1400 tests take minutes,
-   most of it compiling the integration binaries, so run it before a
-   commit, not after every edit:
+1. **Inner loop: targeted tests only.** Pass `--lib` or `--test` because
+   name filters (`-E` or positional) apply at run time and otherwise
+   build every test binary:
 
    ```bash
-   cargo nextest run --profile quick
+   cargo nt --lib overview::cluster::
+   cargo nt --test core_suite overview_hostile::
+   cargo nt --test cli_suite tiles_facade::
+   cargo nt --test convert_guard_golden --ignore-default-filter
    ```
 
-3. **`full`, when the change warrants it.** It adds the slow end-to-end
-   set to `quick`: tests that drive the CLI or the whole pipeline over
-   real-data fixtures, at 20 seconds to 7 minutes each. Run it before you
-   land a change to pipeline internals, sharding, determinism, or other
-   platform-sensitive code. Otherwise CI's Slow Tests job covers it:
+   To see output, add `--no-capture`.
+
+2. **Before you commit or push: the `quick` tier.** It excludes the
+   known-slow set. Building every test binary takes longer than most
+   edits need, so run this tier before a commit:
 
    ```bash
-   cargo nextest run --profile full
+   cargo nt
    ```
 
-Plain `cargo test` ignores `nextest.toml`. It runs every test in the
-target you name, slow ones included, with no timeout. Use it for
-targeted runs, and use `cargo nextest run` for the tiers.
+3. **For pipeline, sharding, determinism, or platform changes, run
+   `full`.** It includes all tests. Otherwise CI's Slow Tests job covers
+   the slow set:
 
-Plain `cargo test` also runs a binary's tests as threads of one process,
-and nextest runs each test in its own process. That matters for one
-`tylertoo-core` unit-test hook: `untrusted::scale_byte_array_limit`
-lowers the byte-array ceiling to a few KiB for the whole process while
-its guard lives, which is up to about 15 seconds. A parquet read that
-another test starts in that window gets the same low ceiling, and can
-fail with "index overflow decoding byte array". If a plain `cargo test`
-run of the core library fails that way, rerun the test alone, or run the
-library under `cargo nextest run`. Integration tests that set
-`TYLERTOO_BYTE_ARRAY_LIMIT_BYTES` set it per child process, so they don't
-have this problem.
+   ```bash
+   cargo nt --profile full
+   ```
+
+Avoid `cargo test`: it ignores nextest's filters and timeouts. Even with
+a name filter, `cargo test -p tylertoo-core <filter>` builds every core
+test binary plus doctests with a different feature set.
+
+Use current stable and one feature set; each additional compiler version or
+feature set requires a separate full build in `target/`. The workspace
+`rust-version` is 1.95; CLI and Python need 1.98 for `mlt-core`. Cargo
+keeps stale builds: use `cargo clean --workspace` to remove workspace
+test executables while keeping dependencies. To remove a stray release
+build, use `cargo clean --profile release`.
+
+Put integration tests in `crates/core/tests/core_suite/` or
+`crates/cli/tests/cli_suite/` and add a `mod` line in the suite's
+`main.rs`. If a test changes process-global state (environment, logger,
+global Rayon pool, allocator), give it its own file in `tests/`.
+Under nextest, each test has its own process; `cargo test` shares a
+process, so core's byte-array-limit hook can break concurrent reads.
 
 CI mirrors the tiers. The Test job runs `quick`, and the Slow Tests job
 runs the set that `quick` excludes, in two shards split by test binary:
@@ -163,15 +159,16 @@ To reproduce one shard, take its filter from the Slow Tests job in
 `.github/workflows/ci.yml`:
 
 ```bash
-cargo nextest run --ignore-default-filter \
-  -E 'not default() & binary(shard_merge_parity)'
+cargo nt --test shard_merge_parity \
+  --ignore-default-filter -E 'not default()'
 ```
 
 When a new test takes more than ~20 seconds, add it to the slow set in
 `.config/nextest.toml` in two places. One is the `default-filter`
 exclusion in `[profile.default]`, which `quick` inherits. The other is
 the matching `[[profile.default.overrides]]` filter, which gives slow
-tests a longer timeout. `full` picks the test up with no edit.
+tests a longer timeout. For a test inside a suite, use
+`test(=<file>::<test>)`. `full` includes it without another edit.
 
 #### Updating CLI snapshots
 
@@ -707,8 +704,7 @@ skips. To run it locally:
 ```bash
 eval "$(benchmarks/e2e/setup_tippecanoe.sh \
   --print-path)"
-cargo test -p tylertoo-core --test decode_roundtrip \
-  decode_golden -- --nocapture
+cargo nt --test core_suite decode_golden --no-capture
 ```
 
 ### Visual gate
@@ -935,8 +931,8 @@ RUST_LOG=tylertoo_core::overview=debug \
   overview in.parquet out.parquet
 
 # Backtrace on a failing test
-RUST_BACKTRACE=1 cargo test \
-  --package tylertoo-core <test-name>
+RUST_BACKTRACE=1 cargo nt --lib <test-name>
+RUST_BACKTRACE=1 cargo nt --test core_suite <test-name>
 ```
 
 | Problem | Fix |

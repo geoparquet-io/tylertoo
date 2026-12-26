@@ -10,7 +10,7 @@
 //! Input: the first 1,500 fields of `ftw-moldova-z10.parquet` (one z10 tile
 //! of the FTW Moldova benchmark input, in Hilbert order), converted once to
 //! an overview of z0–z12 outside the timed loop. The size valve's passes are
-//! held under ratchets by `tests/coverage_fill.rs` instead; a larger input
+//! held under ratchets by `tests/core_suite/coverage_fill.rs` instead; a larger input
 //! that keeps the valve busy is too slow under the `CodSpeed` simulation.
 //!
 //! Run with: cargo bench --package tylertoo-core --bench `coverage_fill`

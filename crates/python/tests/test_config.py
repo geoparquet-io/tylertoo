@@ -4,7 +4,7 @@ Each rule below used to be checked by the CLI, by the bindings, or by
 both, each with its own copy. Core owns them now; these tests show the
 Python surface raises the same rule, as the same class, before reading
 any input (every input below is missing on purpose). The CLI side is
-``crates/cli/tests/config_rules.rs``.
+``crates/cli/tests/cli_suite/config_rules.rs``.
 """
 
 from __future__ import annotations

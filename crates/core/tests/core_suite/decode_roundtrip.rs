@@ -9,7 +9,7 @@
 //! workflow (#420).
 //!
 //! Run with:
-//!   cargo test --package tylertoo-core --test `decode_roundtrip` -- --nocapture
+//!   `cargo nt --test core_suite decode_roundtrip:: --no-capture`
 #![expect(
     clippy::disallowed_methods,
     reason = "#779: trusted fixture construction"
