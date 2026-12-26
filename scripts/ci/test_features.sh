@@ -11,6 +11,7 @@
 #
 # The dhat-only memory guards run in the Check job, with --all-features.
 set -euo pipefail
+cd "$(dirname "$0")/../.."
 
 features=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
   [.packages[] | .name as $p | .features | keys[]

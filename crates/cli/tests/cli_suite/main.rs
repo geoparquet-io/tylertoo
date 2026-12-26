@@ -24,7 +24,9 @@ fn every_file_here_is_a_module() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cli_suite");
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
-        let stem = name.trim_end_matches(".rs");
+        let Some(stem) = name.strip_suffix(".rs") else {
+            continue;
+        };
         assert!(
             stem == "main" || include_str!("main.rs").contains(&format!("\nmod {stem};")),
             "add `mod {stem};` to {dir}/main.rs"

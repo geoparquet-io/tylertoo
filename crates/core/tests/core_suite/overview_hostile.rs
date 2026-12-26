@@ -9,7 +9,7 @@
 //! only ever drove the pipeline through its public API (`convert_to_overviews`,
 //! `export_pmtiles`, `check`, ...) with real parquet I/O -- exactly
 //! the kind of full-pipeline test that used to make `cargo test --lib` a trap. As a
-//! `tests/*.rs` integration binary it no longer runs under `--lib`. It is
+//! module of `core_suite` it no longer runs under `--lib`. It is
 //! fast (tiny synthetic fixtures), so it runs in nextest's `quick` profile
 //! and therefore also `full` (see `.config/nextest.toml`), and under plain
 //! `cargo test`.
@@ -20,7 +20,7 @@
 //! in `crates/core/src/overview/hostile.rs` as a small, fast unit-test module.
 //!
 //! `write_input`/`write_input_with_f64` come from `overview::testutil`,
-//! included by `#[path]` below (that module is `pub(crate)`, so it cannot be
+//! included by `#[path]` in `main.rs` (that module is `pub(crate)`, so it cannot be
 //! imported through the crate's public API).
 #![expect(
     clippy::disallowed_methods,

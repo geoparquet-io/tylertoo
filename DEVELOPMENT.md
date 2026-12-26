@@ -16,6 +16,9 @@ brew install protobuf                    # macOS
 sudo apt-get install protobuf-compiler   # Ubuntu/Debian
 protoc --version
 
+# libpython, which the Python crate's Rust tests link
+sudo apt-get install python3-dev         # Ubuntu/Debian
+
 # The repo's git hooks
 git config core.hooksPath .githooks
 
@@ -156,8 +159,8 @@ To reproduce one shard, take its filter from the Slow Tests job in
 `.github/workflows/ci.yml`:
 
 ```bash
-cargo nextest run --ignore-default-filter \
-  -E 'not default() & binary(shard_merge_parity)'
+cargo nt --test shard_merge_parity \
+  --ignore-default-filter -E 'not default()'
 ```
 
 When a new test takes more than ~20 seconds, add it to the slow set in
@@ -930,6 +933,7 @@ RUST_LOG=tylertoo_core::overview=debug \
 
 # Backtrace on a failing test
 RUST_BACKTRACE=1 cargo nt --lib <test-name>
+RUST_BACKTRACE=1 cargo nt --test core_suite <test-name>
 ```
 
 | Problem | Fix |
