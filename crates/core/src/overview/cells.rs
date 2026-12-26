@@ -438,11 +438,18 @@ pub(crate) struct CellRollup<'a> {
 }
 
 impl CellRollup<'_> {
+    /// The properties of every cell table with these rollups: all but the
+    /// category counts, whose labels are the data's.
+    pub(crate) fn fixed_columns(&self) -> impl Iterator<Item = &str> {
+        let accumulated = self.accumulate.iter().map(|spec| spec.column.as_str());
+        [CELL_COLUMN, POINT_COUNT_COLUMN]
+            .into_iter()
+            .chain(accumulated)
+    }
+
     /// Whether a cell table with these rollups holds a property `name`.
     pub(crate) fn holds(&self, name: &str) -> bool {
-        name == CELL_COLUMN
-            || name == POINT_COUNT_COLUMN
-            || self.accumulate.iter().any(|spec| spec.column == name)
+        self.fixed_columns().any(|column| column == name)
             || self
                 .categories
                 .is_some_and(|column| super::convert::is_category_count(column, name))
