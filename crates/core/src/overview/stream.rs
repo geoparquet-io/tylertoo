@@ -3193,7 +3193,10 @@ const ROW_GROUP_BYTES: u64 = 32 << 20;
 )]
 pub(crate) fn run_stages(
     source: &ConvertSource,
-    (output_path, archive): (&Path, Option<&Path>),
+    (output_path, (archive, mut tally)): (
+        &Path,
+        (Option<&Path>, Option<&mut super::export::ScanTally>),
+    ),
     config: &super::config::ValidatedConfig<'_, ConvertOptions>,
     shape: FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -3371,6 +3374,12 @@ pub(crate) fn run_stages(
         },
     )?;
 
+    if let Some(tally) = tally.as_deref_mut() {
+        let room = super::export::ScanTally::state_bytes(budget.room(options.profile));
+        budget.reserve_up_to(MemoryPhase::Compute, room);
+        tally.begin(writer.meta(), room);
+    }
+
     rss.log_phase_then_enter("pre-pass2 (winner tables freed)", "pass2 (output sink)");
     let t_pass2 = Instant::now();
     let in_flight_batches =
@@ -3400,6 +3409,7 @@ pub(crate) fn run_stages(
             window: grants.window.units,
             row_groups: preflight.selected_row_groups.as_ref(),
         },
+        tally,
         &timers,
     )?;
     let pass2_ledger = budget;

@@ -1534,6 +1534,8 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         log::warn!("{msg}");
     }
 
+    // #922: the export's scan, taken in pass 2.
+    let mut tally = super::export::ScanTally::of(&options.export, options.convert.profile);
     let convert_report = match super::convert::convert_to_overviews_source_diagnostics(
         &source,
         &overview_path,
@@ -1541,7 +1543,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         // Sorted for other readers if it is kept.
         super::stream::FileShape::of(options.keep_overview.is_some(), options.export.extent),
         &diagnostics,
-        Some(output),
+        (Some(output), tally.as_mut()),
     ) {
         Ok(report) => report,
         Err(e) => {
@@ -1693,6 +1695,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
         output,
         &export_opts,
         retained.as_ref().map_or(&[], |(_, _, zooms)| *zooms),
+        tally,
     )
     .map_err(TilesError::Export)?;
     if let Some((_, retained_source, _)) = retained {
@@ -3326,6 +3329,59 @@ mod tests {
             .map(|s| s.as_str())
             .collect();
         assert_eq!(keys, ["convert", "export"]);
+    }
+
+    /// #922: a run takes the export's scan in pass 2, whatever the overview's
+    /// layout and the pool's size, and a scan of the file is the same (the
+    /// export checks that, in tests). `bounded` reads it back.
+    #[test]
+    fn the_exports_scan_is_taken_in_pass_two() {
+        use crate::{overview::export::TALLIED_SCANS, MemoryProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        // Dense tiles at every zoom, a point or a line here and there, rows
+        // that draw nothing, and shapes too small for the coarse levels.
+        let geoms: Vec<Option<Geometry<f64>>> = (0..12_000)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 120) * 0.6, f64::from(i / 120) * 0.5);
+                let side = if i % 5 == 0 { 0.01 } else { 0.45 };
+                match i % 97 {
+                    0 => None,
+                    1 => Some(Geometry::Point(Point::new(x, y))),
+                    2 => Some(Geometry::LineString(LineString::from(vec![
+                        (x, y),
+                        (x + 9.0, y + 1.0),
+                    ]))),
+                    _ => Some(Geometry::Polygon(Polygon::new(
+                        LineString::from(vec![(x, y), (x + side, y), (x + side, y + side), (x, y)]),
+                        vec![],
+                    ))),
+                }
+            })
+            .collect();
+        write_input(&input, &geoms, false, None);
+        let run = |profile, kept: bool, threads| {
+            let output = dir.path().join("out.pmtiles");
+            let mut options = zoomed_options(0, 6);
+            options.convert.profile = profile;
+            options.keep_overview = kept.then(|| dir.path().join("kept.parquet"));
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            // From inside the pool, whose one worker then waits on itself.
+            let taken = pool.build().unwrap().install(|| {
+                let before = TALLIED_SCANS.with(std::cell::Cell::get);
+                convert_to_pmtiles(&TilesInput::Path(input.clone()), &output, &options)
+                    .expect("must convert");
+                TALLIED_SCANS.with(std::cell::Cell::get) - before
+            });
+            (taken, std::fs::read(&output).unwrap())
+        };
+        let (taken, archive) = run(MemoryProfile::Bounded, false, 4);
+        assert_eq!(taken, 0);
+        for (kept, threads) in [(false, 1), (false, 4), (true, 4)] {
+            let (taken, tallied) = run(MemoryProfile::Auto, kept, threads);
+            assert_eq!(taken, 1, "kept {kept}, {threads} threads");
+            assert!(tallied == archive, "kept {kept}, {threads} threads");
+        }
     }
 
     /// #791: the intermediate overview is published by renaming over its

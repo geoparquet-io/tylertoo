@@ -163,19 +163,23 @@ mod plan;
 mod plane;
 mod scan;
 mod store;
+mod tally;
 mod valve;
 pub(crate) mod variable_depth;
 pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
+#[cfg(test)]
+pub(super) use self::scan::TALLIED_SCANS;
 use self::{
     collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
     store::*, valve::*,
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
-    valve::valve_predicts, valve::MAX_DROP_PASSES,
+    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally,
+    valve::draws_one_point, valve::select_kept_by_size, valve::valve_predicts,
+    valve::MAX_DROP_PASSES,
 };
 pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
@@ -1740,7 +1744,7 @@ pub fn predicted_valve_floors(
         plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
-        &mut budget,
+        (&mut budget, None),
         (&ExportTimers::default(), None),
         &diagnostics,
     )?;
@@ -1763,6 +1767,7 @@ pub(crate) fn export_pmtiles_for_join(
     output: &Path,
     options: &ExportOptions,
     shared_zooms: &[u8],
+    tally: Option<ScanTally>,
 ) -> Result<(ExportReport, JointMembers), ExportError> {
     let config = options.validate()?;
     export_pmtiles_validated(
@@ -1771,7 +1776,7 @@ pub(crate) fn export_pmtiles_for_join(
         &config,
         DEFAULT_PARTITION_TARGET,
         &Pass2Knobs::production(false, None),
-        &mut export_budget(),
+        (&mut export_budget(), tally),
         shared_zooms,
     )
     .map(|run| (run.report, run.joint_members))
@@ -2045,7 +2050,7 @@ fn export_pmtiles_run(
         &validated,
         partition_target,
         knobs,
-        &mut budget,
+        (&mut budget, None),
         &[],
     )
 }
@@ -2060,7 +2065,7 @@ fn export_pmtiles_validated(
     config: &super::config::ValidatedConfig<'_, ExportOptions>,
     partition_target: usize,
     knobs: &Pass2Knobs,
-    budget: &mut MemoryBudget,
+    (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
     shared_zooms: &[u8],
 ) -> Result<Pass2Run, ExportError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
@@ -2256,7 +2261,7 @@ fn export_pmtiles_validated(
         plane,
         (&published, feature_id.as_ref()),
         (options, &level_zooms),
-        budget,
+        (budget, tally),
         (&timers, vd_scan.as_mut()),
         diagnostics,
     )?;

@@ -22,6 +22,7 @@ use super::convert::{
     with_member, ConvertError,
 };
 use super::entry::{Draw, RowLevels};
+use super::export::{DrawnRows, ScanTally};
 use super::junction::JunctionNodes;
 use super::level::Crs;
 use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
@@ -80,8 +81,13 @@ pub(super) struct RowPass<'a> {
     pub(super) partial: bool,
 }
 
-/// Where a geometry lies in [`Drawn::packed`], and its vertices.
-type Packed = (Range<usize>, usize);
+/// Where a geometry lies in [`Drawn::packed`], its vertices, and the cells it
+/// spans, inclusive.
+type Packed = (Range<usize>, usize, [i64; 4]);
+
+/// The rows that a batch adds to the file, the vertices drawn at each level,
+/// and the rows drawn at each, if they are asked for.
+type Processed = (ShapedRows, Vec<usize>, Vec<DrawnRows>);
 
 /// What one row draws.
 struct Drawn {
@@ -163,7 +169,7 @@ impl RowPass<'_> {
         let own = || canonical.expect("a row that draws itself was decoded");
         let mut out = Drawn {
             packed: Vec::new(),
-            levels: vec![(0..0, 0); self.levels.len()],
+            levels: vec![(0..0, 0, [0; 4]); self.levels.len()],
             extent: None,
             steps: (0, 0),
         };
@@ -224,20 +230,24 @@ impl RowPass<'_> {
     fn pack(&self, g: &Geometry<f64>, out: &mut Drawn) -> Packed {
         let start = out.packed.len();
         // As the geometry column would hold it: export draws the same parts.
+        let mut span = [0; 4];
         let vertices = with_member(g, |g| {
             let to_world = |c: Coord| from_metres(c.x, c.y);
-            let Some([x0, y0, x1, y1]) = self.grid.pack_from(&mut out.packed, g, to_world) else {
+            let Some(cells) = self.grid.pack_from(&mut out.packed, g, to_world) else {
                 // No vertex, so nothing to draw.
                 out.packed.truncate(start);
                 return 0;
             };
+            debug_assert_eq!(self.grid.span(&out.packed[start..]).ok(), Some(Some(cells)));
+            span = cells;
+            let [x0, y0, x1, y1] = cells;
             out.extent = Some(match out.extent {
-                None => [x0, y0, x1, y1],
+                None => cells,
                 Some(e) => [e[0].min(x0), e[1].min(y0), e[2].max(x1), e[3].max(y1)],
             });
             count_vertices(g)
         });
-        (start..out.packed.len(), vertices)
+        (start..out.packed.len(), vertices, span)
     }
 
     /// Count the polygons that a level draws as points (#947).
@@ -272,9 +282,9 @@ impl RowPass<'_> {
         &self,
         batch: &RecordBatch,
         row_offset: usize,
-        shaper: &RowShaper,
+        (shaper, tallied): (&RowShaper, bool),
         timers: &Pass2Timers,
-    ) -> Result<Option<(ShapedRows, Vec<usize>)>, ConvertError> {
+    ) -> Result<Option<Processed>, ConvertError> {
         let t_decode = Instant::now();
         // Rows that draw, those that draw their own geometry, and where each
         // of the first is among the second.
@@ -352,6 +362,19 @@ impl RowPass<'_> {
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
             .collect();
+        let tally = (0..if tallied { self.levels.len() } else { 0 })
+            .into_par_iter()
+            .map(|j| {
+                let mut rows = DrawnRows::default();
+                for (d, &row) in drawn.iter().zip(&input_rows) {
+                    let (packed, _, cells) = &d.levels[j];
+                    if !packed.is_empty() {
+                        rows.push(self.grid, *cells, row);
+                    }
+                }
+                rows
+            })
+            .collect();
         let out = shaper.shape(LevelsBatch {
             rows,
             input_rows,
@@ -360,7 +383,7 @@ impl RowPass<'_> {
             extents: drawn.iter().map(|d| d.extent).collect(),
         })?;
         Pass2Timers::add(&timers.build, t_build);
-        Ok(Some((out, vertices)))
+        Ok(Some((out, vertices, tally)))
     }
 
     /// Read the input once, in order, and write every row that draws.
@@ -369,8 +392,10 @@ impl RowPass<'_> {
         &self,
         writer: &mut LevelsWriter,
         read: StreamRead<'_>,
+        mut tally: Option<&mut ScanTally>,
         timers: &Pass2Timers,
     ) -> Result<Vec<usize>, ConvertError> {
+        let tallied = tally.as_ref().is_some_and(|t| t.is_running());
         let (read_depth, _) = split_in_flight(read.in_flight);
         let shaper = writer.shaper();
         let mut vertices = vec![0; self.levels.len()];
@@ -397,10 +422,13 @@ impl RowPass<'_> {
                     &rx,
                     read.window,
                     |(batch, offset): &(RecordBatch, usize)| {
-                        self.process(batch, *offset, &shaper, timers)
+                        self.process(batch, *offset, (&shaper, tallied), timers)
                     },
                     |(batch, offset), out| {
-                        if let Some((rows, drawn)) = out {
+                        if let Some((rows, drawn, boxes)) = out {
+                            if let Some(tally) = tally.as_deref_mut() {
+                                tally.add(boxes);
+                            }
                             for (total, n) in vertices.iter_mut().zip(drawn) {
                                 *total += n;
                             }
@@ -423,6 +451,9 @@ impl RowPass<'_> {
                 Ok(())
             },
         )?;
+        if let Some(tally) = tally {
+            tally.finish();
+        }
         self.diagnostics.log_polygons_as_points();
         Ok(vertices)
     }

@@ -4519,7 +4519,7 @@ pub(crate) fn convert_to_overviews_source_shape(
         options,
         shape,
         &crate::diagnostics::Diagnostics::default(),
-        None,
+        (None, None),
     )
 }
 
@@ -4539,7 +4539,7 @@ pub(crate) fn convert_to_overviews_for_archive(
         options,
         super::stream::FileShape::of(false, extent),
         &crate::diagnostics::Diagnostics::default(),
-        Some(archive),
+        (Some(archive), None),
     )
 }
 
@@ -4549,7 +4549,7 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     options: &ConvertOptions,
     shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
-    archive: Option<&Path>,
+    archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
     // Before the normalization, which may open the input.
@@ -4565,7 +4565,7 @@ fn convert_to_overviews_validated(
     config: &super::config::ValidatedConfig<'_, ConvertOptions>,
     shape: super::stream::FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
-    archive: Option<&Path>,
+    archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     source.record_diagnostics(diagnostics);
     super::stream::run_stages(source, (output_path, archive), config, shape, diagnostics)

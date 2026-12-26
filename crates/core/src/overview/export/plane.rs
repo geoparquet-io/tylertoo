@@ -52,6 +52,14 @@ impl FilePlane {
         ))
     }
 
+    /// The box over the centres of the inclusive span `[xmin, ymin, xmax,
+    /// ymax]` of cells.
+    pub(super) fn cells_box(self, [x0, y0, x1, y1]: [i64; 4]) -> TileBounds {
+        // Cells grow south, the plane north.
+        let (min, max) = (self.grid.centre((x0, y1)), self.grid.centre((x1, y0)));
+        TileBounds::new(min.x, min.y, max.x, max.y)
+    }
+
     /// The cells a box of the plane reaches, `[xmin, ymin, xmax, ymax]`
     /// inclusive.
     pub(super) fn cells(self, b: &TileBounds) -> [i64; 4] {

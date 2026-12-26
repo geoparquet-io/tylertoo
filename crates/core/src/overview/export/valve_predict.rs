@@ -118,6 +118,7 @@ pub(crate) type MemberBytes = (f64, f64);
 /// depends only on the tile's own members, in input order, so a shard that
 /// holds all of a tile's rows (any tile in its range) computes what a
 /// monolithic build does, whatever rows around them it pruned.
+#[cfg_attr(test, derive(PartialEq))]
 struct Dense {
     /// Under merge, from the member that reaches [`HIST_MIN_MEMBERS`] on:
     /// each line or polygon member's gap to the tile's previous member.
@@ -152,6 +153,7 @@ const DENSE_FROM: u64 = HIST_MIN_MEMBERS - 1;
 /// [`NON_POINT`] set once it holds a member that is not a point, and the
 /// state of those past [`DENSE_FROM`].
 #[derive(Default)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Part {
     counts: HashMap<u64, u64>,
     dense: HashMap<u64, Dense>,
@@ -571,6 +573,18 @@ impl Scan {
         self.shed
     }
 
+    /// Whether `self` and `other` count and predict the same.
+    #[cfg(test)]
+    pub(super) fn same_state(&self, other: &Self) -> bool {
+        self.levels == other.levels && self.shed == other.shed
+    }
+
+    /// Leave out the levels that `keep` does not name, once all are flushed.
+    pub(crate) fn retain_levels(&mut self, keep: impl Fn(usize) -> bool) {
+        let mut level = 0..;
+        self.levels.retain(|_| level.next().is_some_and(&keep));
+    }
+
     /// Every level's tiles and their member counts: the export scan's tile
     /// counts, which it takes from here when it predicts. Each map is freed
     /// as it is copied, so the two are never both whole.
@@ -632,8 +646,8 @@ impl Scan {
         (self.pending, self.pending_input) = (rows, input);
     }
 
-    /// Size `pending`, the input rows `input`, into the open level's maps, in input order, so a tile's
-    /// state follows its own members one by one.
+    /// Size `pending`, the input rows `input`, into the open level's maps, in
+    /// input order, so a tile's state follows its own members one by one.
     #[expect(
         clippy::disallowed_types,
         reason = "#768: one flush's dense-state charge, shared by its parallel tasks; no diagnostic globals"

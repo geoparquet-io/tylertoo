@@ -357,11 +357,7 @@ fn unpack_one(bytes: &[u8], plane: FilePlane) -> Result<Geometry<f64>, ExportErr
 /// [`FilePlane::join_repeats`] may have a vertex to drop from it.
 fn packed_box(bytes: &[u8], plane: FilePlane) -> Result<Option<(TileBounds, bool)>, ExportError> {
     let (cells, repeats) = plane.grid.walk(bytes).map_err(damaged)?;
-    Ok(cells.map(|[x0, y0, x1, y1]| {
-        // Cells grow south, the plane north.
-        let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
-        (TileBounds::new(min.x, min.y, max.x, max.y), repeats)
-    }))
+    Ok(cells.map(|cells| (plane.cells_box(cells), repeats)))
 }
 
 /// [`shared_tile_members`] of the packed geometry `bytes`, and its gap box.

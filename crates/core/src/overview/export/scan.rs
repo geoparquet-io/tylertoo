@@ -207,6 +207,8 @@ pub(super) const BAND_READ_AHEAD_BATCHES: usize = 4;
 
 #[cfg(test)]
 thread_local! {
+    /// Scans taken in pass 2 that this thread's exports used (test counter, #922).
+    pub(in crate::overview) static TALLIED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Most reader threads one band read of this thread's last scan used
     /// (test counter, #817, #833).
     pub(super) static BAND_READ_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -504,10 +506,55 @@ pub(super) fn scan_with_floors(
     plane: FilePlane,
     cols: (&PublishedNames, Option<&ResolvedFeatureId>),
     (options, level_zooms): (&ExportOptions, &[u8]),
-    budget: &mut MemoryBudget,
+    (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
     (timers, vd): (&ExportTimers, Option<&mut variable_depth::VdScan>),
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(Vec<LevelScan>, valve_predict::ValveFloors), ExportError> {
+    let t_scan = Instant::now();
+    let tallied = tally.and_then(|t| {
+        let room = budget.room(options.profile);
+        t.into_scan(reader, (options, level_zooms), plane, room)
+    });
+    if let Some((mut scans, p)) = tallied {
+        #[cfg(test)]
+        {
+            // Every run of the tests that takes this path checks it.
+            let mut of_file = valve_predict::Scan::new(reader.num_levels());
+            of_file.keep_rows(u64::MAX / 2);
+            let band = BandRead {
+                file: reader,
+                budget: MemoryBudget::with_available(None),
+                profile: options.profile,
+            };
+            let predict = Some(&mut of_file);
+            let read = scan_all_levels(
+                reader,
+                band,
+                plane,
+                options,
+                timers,
+                None,
+                predict,
+                diagnostics,
+            )?;
+            assert_eq!(scans, read);
+            assert!(p.same_state(&of_file));
+            TALLIED_SCANS.with(|n| n.set(n.get() + 1));
+        }
+        log::info!(target: LOG_TARGET,
+            "[export] scan complete: {} levels, taken in pass 2, {:.2}s",
+            scans.len(),
+            t_scan.elapsed().as_secs_f64()
+        );
+        let floors = floors_of_scan(
+            (reader, plane, cols),
+            (options, level_zooms),
+            (&mut scans, p),
+            budget,
+            diagnostics,
+        )?;
+        return Ok((scans, floors));
+    }
     let mut predict = valve_predicts(options).then(|| {
         let mut p = valve_predict::Scan::new(reader.num_levels());
         let room = budget.room(options.profile);
@@ -536,6 +583,28 @@ pub(super) fn scan_with_floors(
     let Some(p) = predict else {
         return Ok((scans, valve_predict::ValveFloors::default()));
     };
+    let floors = floors_of_scan(
+        (reader, plane, cols),
+        (options, level_zooms),
+        (&mut scans, p),
+        budget,
+        diagnostics,
+    )?;
+    Ok((scans, floors))
+}
+
+/// The floors that `p`'s state predicts. Its tile counts go to `scans`.
+fn floors_of_scan(
+    (reader, plane, cols): (
+        &OverviewFile,
+        FilePlane,
+        (&PublishedNames, Option<&ResolvedFeatureId>),
+    ),
+    (options, level_zooms): (&ExportOptions, &[u8]),
+    (scans, p): (&mut [LevelScan], valve_predict::Scan),
+    budget: &mut MemoryBudget,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<valve_predict::ValveFloors, ExportError> {
     log::info!(
         "[export] valve predictor state: {:.1} MiB",
         p.resident_bytes() as f64 / f64::from(1 << 20)
@@ -558,7 +627,7 @@ pub(super) fn scan_with_floors(
     let floors = floors?;
     // Held through pass 2: every tile reads its floor there.
     budget.reserve_up_to(MemoryPhase::Scan, floors.resident_bytes());
-    Ok((scans, floors))
+    Ok(floors)
 }
 
 /// #768: say loudly (the diagnostic logs itself) that the `--valve-scope`
@@ -739,7 +808,7 @@ use valve_predict::SAMPLE_MEMBERS;
 /// What the scan may hold of the tiles' larger samples
 /// ([`valve_predict::Scan::keep_rows`]): 3,300 tiles of NZ parcels take a few
 /// kB each.
-const KEPT_SAMPLE_BYTES: u64 = 64 << 20;
+pub(super) const KEPT_SAMPLE_BYTES: u64 = 64 << 20;
 
 /// A sample that clips to fewer pieces than this prices nothing: below
 /// the first sample's rows, so a row whose bbox reaches the tile but whose

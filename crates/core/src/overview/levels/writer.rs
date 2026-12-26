@@ -187,6 +187,13 @@ pub(in crate::overview) struct LevelsWriter {
     pub(in crate::overview) panic_in_encode: bool,
 }
 
+impl LevelsWriter {
+    /// The footer's `geo:overviews`, whose feature counts are not in yet.
+    pub(in crate::overview) fn meta(&self) -> &LevelsMeta {
+        &self.meta
+    }
+}
+
 impl RowShaper {
     /// The rows `batch` adds to the file.
     ///

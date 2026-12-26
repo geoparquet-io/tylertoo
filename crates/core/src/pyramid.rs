@@ -2568,6 +2568,7 @@ fn tile_source_band(
         &archive,
         &export,
         shared_zooms,
+        None,
     )
     .map_err(|error| PyramidError::BandExport {
         layer: layer.to_string(),
