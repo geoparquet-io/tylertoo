@@ -874,7 +874,8 @@ These limits stay as they are:
 - At 64 workers Moldova runs 454 G instructions, against 380 G at 32. IPC
   falls from 2.6 at 8 threads to 2.3 at 32 and 1.8 at 64.
 - Measured and ruled out: the `glibc` allocator instead of mimalloc, the
-  mimalloc purge delay, larger queues, eager rayon sleep (+14% wall), core
+  mimalloc purge delay (as a speed-up; #922 shortened it under `auto` to save
+  memory), larger queues, eager rayon sleep (+14% wall), core
   affinity, sibling hardware threads, and memory-node placement.
 - More pass-2 readers cut pass 2 by 16–20% on line and wide-property inputs,
   but raised peak RSS by about 75–107 MiB, so the reader count stays. The
@@ -913,7 +914,8 @@ missing export line after a failed run is expected, not a profiling bug.
   "layer": "features",             // the MVT layer name
   "export": {
     "phase_walls": {               // DISJOINT WALL-clock windows, run order
-      "scan": 0.041,               // level scan + range restriction + planning
+      "scan": 0.041,               // level scan (none when pass 2 took it,
+                                   // #922) + range restriction + planning
       "probe": 0.0,                // variable depth only; overlaps `levels`
       "levels": 2.87,              // every level's wave loop + checkpoints
       "finalize": 0.08,            // writer.finalize(): directories, metadata
@@ -1011,7 +1013,8 @@ tile), never around a whole parallel section:
   that finishes before `CHECKPOINT_INTERVAL` elapses, and `checkpoints` (the
   call count) says the same thing as an integer.
 - `scan_read`, `scan_decode`, `scan_size` (#730): the level scan
-  (`scan_all_levels`) inside `phase_walls.scan`. `scan_read` is its
+  (`scan_all_levels`) inside `phase_walls.scan`. All three are 0.0 when a
+  `tiles` run took the scan in pass 2 (#922). `scan_read` is its
   producer thread's reader opens and `next()` calls, like `band_read`.
   `scan_decode` walks each feature's bbox from its packed bytes
   (`packed_boxes`). `scan_size` is

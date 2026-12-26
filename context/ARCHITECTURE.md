@@ -651,9 +651,10 @@ instead.
 the region each read prunes to and shard restriction (#498) all come from
 those counts. A `tiles` run gathers them in pass 2, which has each level's
 boxes at hand (`export/tally.rs`, #922). Where that is not possible (`bounded`,
-`--valve-scope tile`, variable depth, too little room, a separate
-`export-pmtiles`), one read of the file serves every level, and a feature's box
-at each level is walked from its packed bytes, without unpacking the geometry.
+`--valve-scope tile`, no tile size limit, variable depth, too little room, a
+separate `export-pmtiles`), one read of the file serves every level, and a
+feature's box at each level is walked from its packed bytes, without unpacking
+the geometry.
 Both ways give the same counts.
 
 **DIVERGENCE FROM TIPPECANOE: an escaping hole widens the scan.**
@@ -693,8 +694,9 @@ many rows for each one it keeps. `bounded` uses at most 4
 leaves the other cores waiting (1d734e60).
 
 **Members are held in runs (#922).** What one chunk of a read gives one
-partition is a `Run` (`overview/export/run.rs`): fixed-size records over one
-byte buffer of property rows and packed geometries. A feature's properties are
+partition is held in `Run`s (`overview/export/run.rs`): fixed-size records over
+one byte buffer of property rows and packed geometries. A run closes at 8 KiB,
+because mimalloc keeps the pages of larger blocks longer. A feature's properties are
 stored once a run, and so is its geometry where several tiles hold it whole.
 
 **Property rows are packed bytes (#874).** Each source row's properties
@@ -837,15 +839,16 @@ more members. A coarse zoom has a few very large tiles (one z3 tile on
 madagascar-adm4 is 489 KB), and the per-tile parallel section otherwise ran
 each one on a single thread. The threshold counts vertices because the
 encode cost follows them, so a tile of a few large polygons qualifies.
-A polygon union of 65,536 edges or more runs `i_overlay`'s parallel solver on a
-pool of its own, of at most 16 threads, while its worker sleeps (#922).
-All giant unions together get at most as many threads as there are workers, so
-a run has at most twice `--workers` threads busy, under `bounded` too.
 It is well above the size where the parallel encode breaks even. The
 geometry encode is pure per member. Tag interning stays serial in member order, so the key and value
 tables, and so the bytes, do not change. The gzip of one tile stays
 single-threaded, because a parallel deflate would change the compressed
 bytes.
+
+A polygon union of 65,536 edges or more runs `i_overlay`'s parallel solver on a
+pool of its own, of at most 16 threads, while its worker sleeps (#922).
+All giant unions together get at most as many threads as there are workers, so
+a run has at most twice `--workers` threads busy, under `bounded` too.
 
 **The in-tile maps do not use nested `par_iter` (#876).** The member
 geometry encode (`geometry_chunks` in `build_mvt_within`) and the ring
