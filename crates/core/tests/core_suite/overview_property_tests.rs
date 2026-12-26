@@ -38,7 +38,7 @@
 //! the whole file adds only a few seconds). Crank locally with:
 //!
 //! ```text
-//! PROPTEST_CASES=4096 cargo test --package tylertoo-core \
+//! PROPTEST_CASES=4096 cargo nt \
 //!     --test core_suite overview_property_tests::
 //! ```
 

@@ -5,7 +5,7 @@
 //! hand-parsing it.
 //!
 //! Run with:
-//!   `cargo test --package tylertoo-core --test core_suite decode_errors:: -- --nocapture`
+//!   `cargo nt --test core_suite decode_errors:: --no-capture`
 
 use std::path::PathBuf;
 

@@ -704,8 +704,7 @@ skips. To run it locally:
 ```bash
 eval "$(benchmarks/e2e/setup_tippecanoe.sh \
   --print-path)"
-cargo test -p tylertoo-core --test core_suite \
-  decode_golden -- --nocapture
+cargo nt --test core_suite decode_golden --no-capture
 ```
 
 ### Visual gate
