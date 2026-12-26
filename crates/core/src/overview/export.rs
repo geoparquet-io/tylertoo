@@ -1744,8 +1744,7 @@ pub fn predicted_valve_floors(
         plane,
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
-        (&mut budget, None),
-        (&ExportTimers::default(), None),
+        &mut budget,
         &diagnostics,
     )?;
     Ok(floors
@@ -2256,10 +2255,9 @@ fn export_pmtiles_validated(
     // which holds every row of the tiles in its range and of their
     // neighbours (`shard::SHARD_READ_MARGIN_TILES`), predicts the floors the
     // full build does.
-    let (mut scans, floors) = scan_with_floors(
+    let (mut scans, ahead) = scan_before_floors(
         &reader,
         plane,
-        (&published, feature_id.as_ref()),
         (options, &level_zooms),
         (budget, tally),
         (&timers, vd_scan.as_mut()),
@@ -2381,7 +2379,6 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
-    let mut store = None;
     // #571: the per-level wave loop — the analogous phase to convert's
     // pass-2 output sink, and where a single dense level's clip/encode
     // buffers can peak between the (rare) checkpoint boundaries.
@@ -2446,7 +2443,7 @@ fn export_pmtiles_validated(
         level_read,
         member,
         pins: pins.as_ref(),
-        floors: Some(&floors),
+        floors: None,
         #[cfg(test)]
         work: &work,
     };
@@ -2463,6 +2460,7 @@ fn export_pmtiles_validated(
         .collect();
     // The coarse levels of a file in input order share one read. Not with
     // variable depth, which plans its finer levels as it goes.
+    let mut coarse_fill = None;
     if let Some(member) =
         member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
     {
@@ -2473,16 +2471,52 @@ fn export_pmtiles_validated(
         let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
         let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
         let coarse = coarse_levels(&plans, member, limit);
-        if coarse > 0 {
-            store = Some(fill_coarse_levels(
-                &levels[..coarse],
-                &plans[..coarse],
-                backing,
-                &progress.profile.timers,
-                diagnostics,
-            )?);
-        }
+        coarse_fill = (coarse > 0).then_some((coarse, backing));
     }
+    let predict = |beside| {
+        let cols = (&published, feature_id.as_ref());
+        ahead.predict(
+            beside,
+            (&reader, plane, cols),
+            (options, &level_zooms),
+            diagnostics,
+        )
+    };
+    // PERF (#922): the floors are predicted while the coarse levels fill, which
+    // does not read them. `bounded` holds one phase's members at a time.
+    let mut floors = None;
+    if options.profile == MemoryProfile::Bounded || coarse_fill.is_none() {
+        floors = Some(predict(false));
+    }
+    let store = rayon::in_place_scope(|scope| {
+        if floors.is_none() {
+            scope.spawn(|_| floors = Some(predict(true)));
+        }
+        let Some((coarse, backing)) = coarse_fill else {
+            return Ok(None);
+        };
+        fill_coarse_levels(
+            &levels[..coarse],
+            &plans[..coarse],
+            backing,
+            &progress.profile.timers,
+            diagnostics,
+        )
+        .map(Some)
+    });
+    let floors = floors.expect("predicted here or in the scope")?;
+    let mut store = store?;
+    ahead.settle(&floors, budget);
+    let template = ExportLevelCtx {
+        floors: Some(&floors),
+        ..template
+    };
+    let levels: Vec<ExportLevelCtx<'_>> = (levels.iter())
+        .map(|level| ExportLevelCtx {
+            floors: Some(&floors),
+            ..*level
+        })
+        .collect();
     // `concurrent_levels: false` (cap 0) is the serial test oracle.
     let group_cap = if knobs.concurrent_levels {
         let member = member.filter(|_| auto_wave);

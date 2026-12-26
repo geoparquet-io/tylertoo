@@ -740,15 +740,20 @@ impl Scan {
     /// Every level's tiles and their member counts: the export scan's tile
     /// counts, which it takes from here when it predicts. Each map is freed
     /// as it is copied, so the two are never both whole.
-    pub(crate) fn into_tile_counts(self) -> Vec<std::collections::BTreeMap<u64, usize>> {
+    /// The counts of the tiles it predicts for stay.
+    pub(crate) fn take_tile_counts(&mut self) -> Vec<std::collections::BTreeMap<u64, usize>> {
         self.levels
-            .into_iter()
+            .iter_mut()
             .map(|parts| {
                 let mut out = std::collections::BTreeMap::new();
                 for p in parts {
-                    drop(p.dense);
+                    let counts = std::mem::take(&mut p.counts);
+                    let own = |k: &u64| p.dense.contains_key(k);
+                    p.counts = (counts.iter().filter(|(k, _)| own(k)))
+                        .map(|(&k, &c)| (k, c))
+                        .collect();
                     out.extend(
-                        p.counts
+                        counts
                             .into_iter()
                             .map(|(k, c)| (k, (c & !NON_POINT) as usize)),
                     );
@@ -1554,7 +1559,7 @@ mod tests {
         }
         assert!(!whole.priced().is_empty());
         assert_eq!(whole.priced(), by_row.priced());
-        assert_eq!(whole.into_tile_counts(), by_row.into_tile_counts());
+        assert_eq!(whole.take_tile_counts(), by_row.take_tile_counts());
     }
 
     /// #922: rows followed a batch at a time on one thread leave the state a

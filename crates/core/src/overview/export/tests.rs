@@ -3872,8 +3872,7 @@ fn floors_of_file(
         file_plane(&reader),
         (&cols.published, cols.feature_id.as_ref()),
         (&opts, &zooms),
-        (budget, None),
-        (&ExportTimers::default(), None),
+        budget,
         &diagnostics,
     )
     .unwrap();
@@ -4525,7 +4524,7 @@ fn a_scan_counts_the_tiles_its_geometries_reach() {
     };
     let scans = scan(None);
     let predicted: Vec<LevelScan> = scan(Some(&mut predict));
-    for (level, (scan, counts)) in scans.iter().zip(predict.into_tile_counts()).enumerate() {
+    for (level, (scan, counts)) in scans.iter().zip(predict.take_tile_counts()).enumerate() {
         let zoom = zoom_for_level(reader.meta(), level).unwrap();
         let oracle = scan_level(&reader, level, plane, zoom, &opts).unwrap();
         assert_eq!(*scan, oracle, "level {level}");

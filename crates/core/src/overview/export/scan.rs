@@ -497,19 +497,17 @@ pub(super) fn plan_partitions(
 }
 
 /// The export scan ([`scan_all_levels`]), with the #768 valve predictor
-/// riding along under `--valve-scope smooth|zoom`, and the floors it
-/// predicts. The predictor's state is charged to `budget` while the floors
-/// are priced and returned once they are built; the scan's tile counts,
-/// which the predictor holds, are copied out after.
-pub(super) fn scan_with_floors(
+/// riding along under `--valve-scope smooth|zoom`, and what the floors come
+/// from ([`FloorsAhead::predict`]). The predictor's state is charged to
+/// `budget` until [`FloorsAhead::settle`].
+pub(super) fn scan_before_floors(
     reader: &OverviewFile,
     plane: FilePlane,
-    cols: (&PublishedNames, Option<&ResolvedFeatureId>),
     (options, level_zooms): (&ExportOptions, &[u8]),
     (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
     (timers, vd): (&ExportTimers, Option<&mut variable_depth::VdScan>),
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<(Vec<LevelScan>, valve_predict::ValveFloors), ExportError> {
+) -> Result<(Vec<LevelScan>, FloorsAhead), ExportError> {
     let t_scan = Instant::now();
     let tallied = tally.and_then(|t| {
         let room = budget.room(options.profile);
@@ -546,14 +544,8 @@ pub(super) fn scan_with_floors(
             scans.len(),
             t_scan.elapsed().as_secs_f64()
         );
-        let floors = floors_of_scan(
-            (reader, plane, cols),
-            (options, level_zooms),
-            (&mut scans, p),
-            budget,
-            diagnostics,
-        )?;
-        return Ok((scans, floors));
+        let ahead = FloorsAhead::of(Some(p), &mut scans, budget);
+        return Ok((scans, ahead));
     }
     let mut predict = valve_predicts(options).then(|| {
         let mut p = valve_predict::Scan::new(reader.num_levels());
@@ -580,54 +572,108 @@ pub(super) fn scan_with_floors(
         predict.as_mut(),
         diagnostics,
     )?;
-    let Some(p) = predict else {
-        return Ok((scans, valve_predict::ValveFloors::default()));
-    };
-    let floors = floors_of_scan(
-        (reader, plane, cols),
+    let ahead = FloorsAhead::of(predict, &mut scans, budget);
+    Ok((scans, ahead))
+}
+
+/// [`scan_before_floors`] and its floors at once.
+pub(super) fn scan_with_floors(
+    reader: &OverviewFile,
+    plane: FilePlane,
+    cols: (&PublishedNames, Option<&ResolvedFeatureId>),
+    (options, level_zooms): (&ExportOptions, &[u8]),
+    budget: &mut MemoryBudget,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(Vec<LevelScan>, valve_predict::ValveFloors), ExportError> {
+    let (scans, ahead) = scan_before_floors(
+        reader,
+        plane,
         (options, level_zooms),
-        (&mut scans, p),
-        budget,
+        (budget, None),
+        (&ExportTimers::default(), None),
         diagnostics,
     )?;
+    let floors = ahead.predict(
+        false,
+        (reader, plane, cols),
+        (options, level_zooms),
+        diagnostics,
+    )?;
+    ahead.settle(&floors, budget);
     Ok((scans, floors))
 }
 
-/// The floors that `p`'s state predicts. Its tile counts go to `scans`.
-fn floors_of_scan(
-    (reader, plane, cols): (
-        &OverviewFile,
-        FilePlane,
-        (&PublishedNames, Option<&ResolvedFeatureId>),
-    ),
-    (options, level_zooms): (&ExportOptions, &[u8]),
-    (scans, p): (&mut [LevelScan], valve_predict::Scan),
-    budget: &mut MemoryBudget,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<valve_predict::ValveFloors, ExportError> {
-    log::info!(
-        "[export] valve predictor state: {:.1} MiB",
-        p.resident_bytes() as f64 / f64::from(1 << 20)
-    );
-    let held = budget.reserve_up_to(MemoryPhase::Scan, p.resident_bytes());
-    let floors = if p.is_shed() {
-        Ok(valve_predict::ValveFloors::default())
-    } else {
-        predict_floors(reader, cols, plane, (options, level_zooms), &p, budget).map(|f| {
-            f.unwrap_or_else(|| {
-                warn_floors_shed(false, options, diagnostics);
-                valve_predict::ValveFloors::default()
-            })
-        })
-    };
-    budget.unreserve(MemoryPhase::Scan, held);
-    for (scan, counts) in scans.iter_mut().zip(p.into_tile_counts()) {
-        scan.tile_counts = counts;
+/// The predictor's state between the scan and its floors, which no level needs
+/// before its encode.
+pub(super) struct FloorsAhead {
+    /// `None` under `--valve-scope tile`.
+    predict: Option<valve_predict::Scan>,
+    /// Charged for the state.
+    held: u64,
+    /// The budget as the scan left it, which the samples are sized by.
+    budget: MemoryBudget,
+}
+
+impl FloorsAhead {
+    /// Of `predict`, whose tile counts go to `scans`.
+    fn of(
+        mut predict: Option<valve_predict::Scan>,
+        scans: &mut [LevelScan],
+        budget: &mut MemoryBudget,
+    ) -> Self {
+        let mut held = 0;
+        if let Some(p) = &mut predict {
+            let bytes = p.resident_bytes();
+            log::info!(
+                "[export] valve predictor state: {:.1} MiB",
+                bytes as f64 / f64::from(1 << 20)
+            );
+            held = budget.reserve_up_to(MemoryPhase::Scan, bytes);
+            for (scan, counts) in scans.iter_mut().zip(p.take_tile_counts()) {
+                scan.tile_counts = counts;
+            }
+        }
+        Self {
+            predict,
+            held,
+            budget: *budget,
+        }
     }
-    let floors = floors?;
-    // Held through pass 2: every tile reads its floor there.
-    budget.reserve_up_to(MemoryPhase::Scan, floors.resident_bytes());
-    Ok(floors)
+
+    /// The floors. `beside` another phase that holds members, the samples take
+    /// a quarter of what is free at once.
+    pub(super) fn predict(
+        &self,
+        beside: bool,
+        (reader, plane, cols): (
+            &OverviewFile,
+            FilePlane,
+            (&PublishedNames, Option<&ResolvedFeatureId>),
+        ),
+        (options, level_zooms): (&ExportOptions, &[u8]),
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<valve_predict::ValveFloors, ExportError> {
+        let Some(p) = self.predict.as_ref().filter(|p| !p.is_shed()) else {
+            return Ok(valve_predict::ValveFloors::default());
+        };
+        let levels = (options, level_zooms);
+        let mut samples = self.budget;
+        if beside {
+            samples.reserve_up_to(MemoryPhase::Scan, samples.room(options.profile) / 4 * 3);
+        }
+        let budgets = (&samples, &self.budget);
+        let floors = predict_floors(reader, cols, plane, levels, p, budgets)?;
+        Ok(floors.unwrap_or_else(|| {
+            warn_floors_shed(false, options, diagnostics);
+            valve_predict::ValveFloors::default()
+        }))
+    }
+
+    /// Free the state, and charge `floors`: every tile reads its own in pass 2.
+    pub(super) fn settle(self, floors: &valve_predict::ValveFloors, budget: &mut MemoryBudget) {
+        budget.unreserve(MemoryPhase::Scan, self.held);
+        budget.reserve_up_to(MemoryPhase::Scan, floors.resident_bytes());
+    }
 }
 
 /// #768: say loudly (the diagnostic logs itself) that the `--valve-scope`
@@ -697,7 +743,8 @@ fn predict_floors(
     plane: FilePlane,
     (options, level_zooms): (&ExportOptions, &[u8]),
     p: &valve_predict::Scan,
-    budget: &MemoryBudget,
+    // What the samples may take of, and the floors.
+    (budget, floors_budget): (&MemoryBudget, &MemoryBudget),
 ) -> Result<Option<valve_predict::ValveFloors>, ExportError> {
     let t = Instant::now();
     // A sampled member's resident bytes, as pass 2 prices one.
@@ -772,7 +819,7 @@ fn predict_floors(
     // The floors stay resident through the export, so they get what the
     // budget has left beside the predictor's own state.
     let max_floors =
-        usize::try_from(budget.room(options.profile) / valve_predict::FLOOR_ENTRY_BYTES)
+        usize::try_from(floors_budget.room(options.profile) / valve_predict::FLOOR_ENTRY_BYTES)
             .unwrap_or(usize::MAX);
     let floors = valve_predict::valve_floors(&need, options, max_floors);
     log::info!(
