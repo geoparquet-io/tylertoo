@@ -2278,11 +2278,14 @@ fn export_pmtiles_validated(
         ahead.predict(beside, (&reader, plane, cols), levels, diagnostics)
     };
     // PERF (#922): the floors are predicted while the coarse levels fill, which
-    // does not read them. Not where nothing is filled, and `bounded` holds one
-    // phase's members at a time.
+    // does not read them. Not where nothing is filled; `bounded` holds one
+    // phase's members at a time, and the pins need the predictor's memory.
     let mut ahead = Some(ahead);
     let mut floors = None;
-    if options.profile == MemoryProfile::Bounded || options.variable_depth || !reader.shares_reads()
+    if options.profile == MemoryProfile::Bounded
+        || options.variable_depth
+        || !reader.shares_reads()
+        || collect::pins_finest_level(options)
     {
         let predicted = predict(&ahead.take().expect("just scanned"), false)?;
         budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
@@ -2486,12 +2489,18 @@ fn export_pmtiles_validated(
     // The coarse levels of a file in input order share one read. Not with
     // variable depth, which plans its finer levels as it goes.
     let mut coarse_fill = None;
+    // The predictor's state is still held beside the fill.
+    let mut fill_band = template.band;
+    if let Some(ahead) = &ahead {
+        let held = ahead.resident_bytes();
+        fill_band.budget.reserve_up_to(MemoryPhase::Scan, held);
+    }
     if let Some(member) =
         member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
     {
         let one_reader = plans.len() > 1
             && memory_limit_in_force(None)
-            && reads_with_one(template.band, plans.len() - 2)?;
+            && reads_with_one(fill_band, plans.len() - 2)?;
         let boxes = drawn_boxes(&levels, &progress.profile.timers);
         let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
         let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
@@ -2508,8 +2517,14 @@ fn export_pmtiles_validated(
         let Some((coarse, backing)) = coarse_fill else {
             return Ok(None);
         };
+        let levels: Vec<_> = (levels[..coarse].iter())
+            .map(|level| ExportLevelCtx {
+                band: fill_band,
+                ..*level
+            })
+            .collect();
         fill_coarse_levels(
-            &levels[..coarse],
+            &levels,
             &plans[..coarse],
             backing,
             &progress.profile.timers,

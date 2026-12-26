@@ -609,6 +609,11 @@ pub(super) struct FloorsAhead {
 }
 
 impl FloorsAhead {
+    /// What the state holds.
+    pub(super) fn resident_bytes(&self) -> u64 {
+        (self.predict.as_ref()).map_or(0, valve_predict::Scan::resident_bytes)
+    }
+
     /// Of `predict`, whose tile counts go to `scans`.
     fn of(
         mut predict: Option<valve_predict::Scan>,

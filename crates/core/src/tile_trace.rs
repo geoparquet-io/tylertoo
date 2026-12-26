@@ -858,8 +858,8 @@ pub(crate) enum Stage {
     QBoxPairs2,
     /// One feature's geometry encode in a layer build (`encode` closure).
     EncodeGeom,
-    /// Inside a cached encode: cloning cached unions. The union stage copies
-    /// the parts that pass through it.
+    /// Inside a cached encode: cloning a lone polygon's parts, or a cached
+    /// union. The union stage copies the parts that pass through it.
     EClone,
     /// Inside a cached union: finding the interacting pairs.
     EPairs,

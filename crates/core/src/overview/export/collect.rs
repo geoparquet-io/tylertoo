@@ -1045,6 +1045,11 @@ pub(super) fn decode_batch_geometries(
 /// [`finest_zoom_geometry`] thins; `None` at every other level.
 pub(super) type Finest<'p> = Option<(u8, Option<&'p JunctionNodes>)>;
 
+/// Whether [`finest_level_pins`] reads the finest level.
+pub(super) fn pins_finest_level(opts: &ExportOptions) -> bool {
+    opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0)
+}
+
 /// #802: the junction pins of the finest level's polygons, which
 /// [`finest_zoom_geometry`] keeps so that neighbours thin a shared border
 /// alike. Convert's pins key the source's coordinates, which export may see
@@ -1061,8 +1066,7 @@ pub(super) fn finest_level_pins(
     budget: &mut MemoryBudget,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<JunctionNodes>, ExportError> {
-    let pinned = opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0);
-    if !pinned {
+    if !pins_finest_level(opts) {
         return Ok(None);
     }
     let geometry = reader.geometry_index();
