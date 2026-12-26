@@ -29,7 +29,8 @@ impl Row {
 
     pub(in crate::overview::export) fn finish(self, names: Arc<[Arc<str>]>) -> PackedProps {
         self.checked(&names);
-        PackedProps::whole(names, self.bytes)
+        // SAFETY: `Self::value` wrote the whole row.
+        unsafe { PackedProps::whole(names, self.bytes) }
     }
 
     /// The row's bytes, to store under `names`.
@@ -540,8 +541,7 @@ pub(in crate::overview::export) fn packed_column(
             "{:?}, row {i}",
             col.data_type()
         );
-        let reload = PackedProps::from_spill(names.clone(), Arc::from(actual.bytes())).unwrap();
-        assert_eq!(reload.bytes(), expected.bytes());
+        super::validate(&names, actual.bytes()).unwrap();
     }
     if col.len() > 1 {
         let sliced = col.slice(1, col.len() - 1);

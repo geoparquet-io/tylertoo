@@ -3044,6 +3044,9 @@ fn concurrent_levels_are_byte_identical_to_serial() {
                  per-wave {per_wave_reads}, {backing_override:?})"
             );
             assert_eq!(concurrent.report.zooms, serial.report.zooms);
+            let one = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+            let (one_worker, _) = one.unwrap().install(|| run(true));
+            assert_eq!(one_worker, serial_bytes, "one worker, {target}, {wave}");
         }
     }
 }

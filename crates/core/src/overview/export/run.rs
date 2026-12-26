@@ -447,12 +447,16 @@ impl TileRuns {
                 let r = &run.records[at.record as usize];
                 let row = start..start + r.props.range().len();
                 start = row.end;
+                // SAFETY: `row` is a copy of the record's row, which
+                // `RunBuilder::push` copied whole from a `RowBytes`, or
+                // `Run::read` validated.
+                let props = unsafe { SharedProps::part_of(names.clone(), props.clone(), row) };
                 members.push(Member {
                     key: r.key,
                     seq: r.seq + run.seq_base,
                     rank: point_rank(r.seq),
                     geom: run.geometry(r)?,
-                    props: SharedProps::part_of(names.clone(), props.clone(), row),
+                    props,
                     id: run.ids.get(at.record as usize).copied(),
                     bbox: r.bbox,
                     layer: run.layer,
