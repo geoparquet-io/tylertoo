@@ -357,17 +357,14 @@ fn check_pass2_windows(value: &serde_json::Value) {
         w[k].as_u64()
             .unwrap_or_else(|| panic!("pass2.windows.{k} must be an integer (#494): {value}"))
     };
-    let (batches, windows, max_window) = (field("batches"), field("windows"), field("max_window"));
+    let (batches, max_window) = (field("batches"), field("max_window"));
     let mean = w["mean_window"]
         .as_f64()
         .unwrap_or_else(|| panic!("pass2.windows.mean_window must be a number: {value}"));
     let in_flight = value["in_flight"]
         .as_u64()
         .unwrap_or_else(|| panic!("in_flight must be an integer: {value}"));
-    assert!(
-        windows > 0 && batches >= windows,
-        "pass2 must process its batches in at least one window: {value}"
-    );
+    assert!(batches > 0, "pass2 must process a batch: {value}");
     let window_cap = (in_flight / 2).max(1);
     assert!(
         (1..=window_cap).contains(&max_window),
@@ -375,8 +372,8 @@ fn check_pass2_windows(value: &serde_json::Value) {
          {value}"
     );
     assert!(
-        (mean - batches as f64 / windows as f64).abs() < 1e-9 && mean <= max_window as f64,
-        "pass2.windows.mean_window ({mean}) must be batches/windows and <= max_window: {value}"
+        (1.0..=max_window as f64).contains(&mean),
+        "pass2.windows.mean_window ({mean}) must lie in [1, max_window]: {value}"
     );
 }
 

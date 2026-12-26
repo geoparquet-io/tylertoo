@@ -4002,10 +4002,9 @@ fn write_profile_json(
             // the pace.
             "windows": {
                 "batches": inputs.pass2_windows.items,
-                "windows": inputs.pass2_windows.windows,
                 "max_window": inputs.pass2_windows.max_window,
-                "mean_window": if inputs.pass2_windows.windows > 0 {
-                    inputs.pass2_windows.items as f64 / inputs.pass2_windows.windows as f64
+                "mean_window": if inputs.pass2_windows.items > 0 {
+                    inputs.pass2_windows.held as f64 / inputs.pass2_windows.items as f64
                 } else {
                     0.0
                 },
@@ -6383,9 +6382,9 @@ pub(super) struct Pass2Timers {
     /// Input batches the pass-2 consumers took through
     /// [`for_each_window`](super::pipe::for_each_window) (#494).
     window_batches: atomic::AtomicU64,
-    /// Windows those batches were processed in; `window_batches / windows` is
-    /// the mean number of batches processed concurrently.
-    windows: atomic::AtomicU64,
+    /// Batches in flight, summed over those batches; `held / window_batches`
+    /// is the mean number in flight.
+    window_held: atomic::AtomicU64,
     /// The widest window. Stuck at 1 means pass 2 was
     /// reader-bound: the window never had a second batch queued to take.
     max_window: atomic::AtomicU64,
@@ -6439,7 +6438,7 @@ impl Pass2Timers {
     pub(super) fn record_windows(&self, stats: WindowStats) {
         self.window_batches
             .fetch_add(stats.items, Ordering::Relaxed);
-        self.windows.fetch_add(stats.windows, Ordering::Relaxed);
+        self.window_held.fetch_add(stats.held, Ordering::Relaxed);
         self.max_window
             .fetch_max(stats.max_window, Ordering::Relaxed);
     }
@@ -6448,7 +6447,7 @@ impl Pass2Timers {
     pub(super) fn window_stats(&self) -> WindowStats {
         WindowStats {
             items: self.window_batches.load(Ordering::Relaxed),
-            windows: self.windows.load(Ordering::Relaxed),
+            held: self.window_held.load(Ordering::Relaxed),
             max_window: self.max_window.load(Ordering::Relaxed),
         }
     }
