@@ -13,7 +13,6 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
 use geo::{Coord, Geometry};
-use rayon::prelude::*;
 
 use super::cluster::ClusterEntry;
 use super::coalesce::COALESCED_COUNT_COLUMN;
@@ -90,8 +89,18 @@ type Packed = (Range<usize>, usize, [i64; 4]);
 /// and the rows drawn at each, if they are asked for and few enough.
 type Processed = (ShapedRows, Vec<usize>, Option<DrawnRows>);
 
-/// Input rows that one task decodes and draws.
+/// Most input rows that one task decodes and draws.
 const DRAW_ROWS: usize = 256;
+
+/// The rows a task draws of a batch of `rows` on `threads`. A small batch may
+/// be all there is, or few rows of many vertices, so it is split for the pool.
+fn draw_rows_a_task(rows: usize, threads: usize) -> usize {
+    if rows >= 32 * DRAW_ROWS {
+        DRAW_ROWS
+    } else {
+        (rows / (4 * threads)).clamp(1, DRAW_ROWS)
+    }
+}
 
 /// What one row draws.
 struct Drawn {
@@ -139,19 +148,16 @@ impl RowPass<'_> {
     ) -> Result<Vec<Vec<ArrayRef>>, ConvertError> {
         let mut attributes = Vec::new();
         if let Some(c) = &self.clustering {
-            let per_level: Vec<RecordBatch> = self
-                .levels
-                .par_iter()
-                .map(|level| {
-                    apply_cluster_columns(
-                        rows.clone(),
-                        &c.schema,
-                        globals,
-                        level.clusters,
-                        (c.accumulated, c.category),
-                    )
-                })
-                .collect::<Result<_, _>>()?;
+            let per_level = owner_map(&self.levels, |level| {
+                apply_cluster_columns(
+                    rows.clone(),
+                    &c.schema,
+                    globals,
+                    level.clusters,
+                    (c.accumulated, c.category),
+                )
+            });
+            let per_level: Vec<RecordBatch> = per_level.into_iter().collect::<Result<_, _>>()?;
             attributes.extend(
                 self.cluster_columns(c)
                     .map(|i| per_level.iter().map(|b| b.column(i).clone()).collect()),
@@ -333,8 +339,9 @@ impl RowPass<'_> {
         // PERF (#922): decoded where they are drawn, not on one thread. No wait
         // in here runs another job, which could be a whole other batch.
         let rows = batch.num_rows();
-        let chunks = (0..rows).step_by(DRAW_ROWS);
-        let chunks = chunks.map(|at| at..rows.min(at + DRAW_ROWS)).collect();
+        let task = draw_rows_a_task(rows, rayon::current_num_threads());
+        let chunks = (0..rows).step_by(task);
+        let chunks = chunks.map(|at| at..rows.min(at + task)).collect();
         let (mut kept, mut drawn) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
         for chunk in owner_map_into(chunks, |range| {
             self.draw_rows((batch, row_offset), range, timers)
@@ -464,5 +471,19 @@ impl RowPass<'_> {
         }
         self.diagnostics.log_polygons_as_points();
         Ok(vertices)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_rows_a_task;
+
+    /// #922: a small batch still has work for every thread.
+    #[test]
+    fn a_small_batch_is_split_for_the_pool() {
+        assert_eq!(draw_rows_a_task(8_192, 64), 256);
+        assert_eq!(draw_rows_a_task(1_024, 64), 4);
+        assert_eq!(draw_rows_a_task(200, 64), 1);
+        assert_eq!(draw_rows_a_task(8_000, 1), 256);
     }
 }

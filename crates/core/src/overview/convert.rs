@@ -705,13 +705,15 @@ pub struct ConvertOptions {
     /// pass-2 pipeline at once. Pass 2 splits it in half (#494): one half is
     /// the read-ahead channel, the other the window of batches its consumers
     /// process concurrently, so it sets compute overlap across batches as
-    /// well as read-ahead. Default [`IN_FLIGHT_BATCHES_AUTO`], which
+    /// well as read-ahead. An automatic size widens the window past 32 cores,
+    /// to a quarter of them and at most 16 batches, except under `bounded`
+    /// (#922). Default [`IN_FLIGHT_BATCHES_AUTO`], which
     /// [`resolve_in_flight_batches`] expands to the machine's available
     /// parallelism (clamped to `[IN_FLIGHT_BATCHES_MIN, IN_FLIGHT_BATCHES_MAX]`)
     /// at pass-2 setup; any explicit positive value is honoured verbatim, except that pass 2
     /// under `bounded` holds at most 4 in flight.
     /// Higher improves core utilization at proportionally more peak memory
-    /// (`in_flight_batches × read_batch_size` input rows resident, plus the
+    /// (the channel's and the window's input batches resident, plus the
     /// window's output batches). 1 or 2 processes one batch at a time. Output
     /// is byte-identical for every value.
     #[cfg_attr(feature = "cli", arg(
@@ -1154,7 +1156,7 @@ pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 /// read-ahead only, because the consumer took one batch at a time. Since
 /// #494 half of it is the consumer's compute window
 /// (`pipe::split_in_flight`), so 16 means 8 batches processed at
-/// once; the cap stands until Decision 7 is re-swept. The ceiling is also a
+/// once, or more past 32 cores (`pass2_window`); the cap stands until Decision 7 is re-swept. The ceiling is also a
 /// memory bound for wide machines. Without it a 128-core box would hold 128
 /// resident batches (`in_flight × read_batch_size` rows). Power users can
 /// still pass a larger explicit value.
