@@ -510,7 +510,12 @@ pub(super) fn scan_with_floors(
 ) -> Result<(Vec<LevelScan>, valve_predict::ValveFloors), ExportError> {
     let mut predict = valve_predicts(options).then(|| {
         let mut p = valve_predict::Scan::new(reader.num_levels());
-        p.set_room(budget.room(options.profile));
+        let room = budget.room(options.profile);
+        p.set_room(room);
+        // `bounded` holds no more than it did: it reads them again.
+        if options.profile != MemoryProfile::Bounded {
+            p.keep_rows(KEPT_SAMPLE_BYTES.min(room / 8));
+        }
         p
     });
     let band = BandRead {
@@ -675,14 +680,24 @@ fn predict_floors(
     let t_first = t.elapsed();
     let candidates = p.candidates(&bytes, options);
     bytes.extend(sample(&candidates, SAMPLE_MEMBERS, &|tiles| {
-        valve_sample_rows(
-            reader,
-            cols.0,
-            plane,
-            (options, level_zooms),
-            tiles,
-            SAMPLE_MEMBERS,
-        )
+        let mut rows: Vec<_> = tiles.par_iter().map(|t| p.sample_rows(t)).collect();
+        let unkept: Vec<usize> = (0..tiles.len()).filter(|&i| rows[i].is_none()).collect();
+        if !unkept.is_empty() {
+            let of: Vec<_> = unkept.iter().map(|&i| tiles[i]).collect();
+            let read = member_rows(
+                reader,
+                cols.0,
+                plane,
+                (options, level_zooms),
+                &of,
+                SAMPLE_MEMBERS,
+            )?;
+            for (i, read) in unkept.into_iter().zip(read) {
+                rows[i] = Some(read);
+            }
+        }
+        let rows = rows.iter().map(|r| r.as_deref().unwrap_or(&[]));
+        Ok(choose(reader, tiles.iter().zip(rows)))
     })?);
     let need = p.predict(level_zooms, &bytes, options);
     // The floors stay resident through the export, so they get what the
@@ -719,41 +734,44 @@ thread_local! {
     pub(super) static SAMPLE_CLIP_COORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// #768 predict: members in the larger price sample of a tile its first
-/// one ([`valve_predict::PRICE_MEMBERS`]) puts near a cap. A sample that
-/// clips to fewer than `MIN_SAMPLE_MEMBERS` pieces prices nothing: below
+use valve_predict::SAMPLE_MEMBERS;
+
+/// What the scan may hold of the tiles' larger samples
+/// ([`valve_predict::Scan::keep_rows`]): 3,300 tiles of NZ parcels take a few
+/// kB each.
+const KEPT_SAMPLE_BYTES: u64 = 64 << 20;
+
+/// A sample that clips to fewer pieces than this prices nothing: below
 /// the first sample's rows, so a row whose bbox reaches the tile but whose
 /// clip there is empty does not leave the tile unpriced.
-const SAMPLE_MEMBERS: usize = 4096;
 const MIN_SAMPLE_MEMBERS: usize = valve_predict::PRICE_MEMBERS * 3 / 4;
 
 /// By row group: the rows it may hold, and of each tile (its index) sampled
 /// there, the level and input rows.
 type SampleRows = BTreeMap<usize, (file::GroupRows, Vec<((usize, usize), Vec<u64>)>)>;
 
-/// Add tile `i`'s `rows` of a level to `chosen`, under each row group that
-/// may hold them: one, unless a level's groups interleave.
-fn choose(
-    chosen: &mut SampleRows,
-    (level, groups): (usize, &[file::GroupRows]),
-    i: usize,
-    rows: &[u64],
-) {
-    for &row in rows {
-        let reached = groups.partition_point(|g| g.first <= row);
-        let near = groups[..reached].iter().rev();
-        for g in near
-            .take_while(|g| row <= g.reach)
-            .filter(|g| row <= g.last)
-        {
-            let of_group = chosen.entry(g.row_group);
-            let (_, tiles) = of_group.or_insert_with(|| (*g, Vec::new()));
-            match tiles.last_mut() {
-                Some((at, rows)) if *at == (level, i) => rows.push(row),
-                _ => tiles.push(((level, i), vec![row])),
+/// The ascending rows of each of `tiles`, under each row group that may hold
+/// them: one, unless a level's groups interleave.
+fn choose<'a>(
+    reader: &OverviewFile,
+    tiles: impl Iterator<Item = (&'a valve_predict::SampleAt, &'a [u64])>,
+) -> SampleRows {
+    let groups = groups_by_level(reader);
+    let mut chosen = SampleRows::new();
+    for (i, (t, rows)) in tiles.enumerate() {
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            continue;
+        };
+        for g in groups_in_span(&groups[t.level], (first, last)) {
+            let from = rows.partition_point(|&row| row < g.first);
+            let to = rows.partition_point(|&row| row <= g.last);
+            if from < to {
+                let (_, tiles) = chosen.entry(g.row_group).or_insert((g, Vec::new()));
+                tiles.push(((t.level, i), rows[from..to].to_vec()));
             }
         }
     }
+    chosen
 }
 
 /// Of a level's groups, those that may hold a row from `first` to `last`.
@@ -781,12 +799,7 @@ fn stored_sample_rows(
     p: &valve_predict::Scan,
     tiles: &[valve_predict::SampleAt],
 ) -> SampleRows {
-    let groups = groups_by_level(reader);
-    let mut chosen = SampleRows::new();
-    for (i, t) in tiles.iter().enumerate() {
-        choose(&mut chosen, (t.level, &groups[t.level]), i, p.price_rows(t));
-    }
-    chosen
+    choose(reader, tiles.iter().map(|t| (t, p.price_rows(t))))
 }
 
 /// The tiles of `serve`, by their place in `tiles`, in the sets that each read
@@ -935,8 +948,25 @@ fn count_sample_test() {
     SAMPLE_TILE_TESTS.with(|n| n.set(n.get() + 1));
 }
 
-/// #768: the rows [`valve_sample_bytes`] samples, per row group: each
-/// tile's first `sample_members` member rows in its span, read from the
+/// [`member_rows`], per row group.
+#[cfg(test)]
+pub(super) fn valve_sample_rows(
+    reader: &OverviewFile,
+    published: &PublishedNames,
+    plane: FilePlane,
+    levels: (&ExportOptions, &[u8]),
+    tiles: &[valve_predict::SampleAt],
+    sample_members: usize,
+) -> Result<SampleRows, ExportError> {
+    let rows = member_rows(reader, published, plane, levels, tiles, sample_members)?;
+    Ok(choose(
+        reader,
+        tiles.iter().zip(rows.iter().map(Vec::as_slice)),
+    ))
+}
+
+/// #768: the rows [`valve_sample_bytes`] samples of the tiles whose rows the
+/// scan did not keep ([`valve_predict::Scan::sample_rows`]): each tile's first `sample_members` member rows in its span, read from the
 /// geometry alone.
 ///
 /// PERF: in rounds. Each reads, in parallel, the row groups that some tile
@@ -944,14 +974,14 @@ fn count_sample_test() {
 /// row was read and boxed for seven tiles in turn. A tile takes its rows in
 /// order and stops at its sample, so no group past a coarse tile's first is
 /// read for it (France points: a whole band was 6 of 15 s of CPU).
-pub(super) fn valve_sample_rows(
+pub(super) fn member_rows(
     reader: &OverviewFile,
     published: &PublishedNames,
     plane: FilePlane,
     (opts, zooms): (&ExportOptions, &[u8]),
     tiles: &[valve_predict::SampleAt],
     sample_members: usize,
-) -> Result<SampleRows, ExportError> {
+) -> Result<Vec<Vec<u64>>, ExportError> {
     let projection = [reader.geometry_index()];
     let groups = groups_by_level(reader);
     // Each level's groups in runs that follow each other in row order. The
@@ -1037,11 +1067,7 @@ pub(super) fn valve_sample_rows(
             ahead.extend((serve.iter().zip(found)).map(|(&(i, _), rows)| ((i, run), rows)));
         }
     }
-    let mut chosen = SampleRows::new();
-    for (i, (t, rows)) in tiles.iter().zip(per_tile).enumerate() {
-        choose(&mut chosen, (t.level, &groups[t.level]), i, &rows);
-    }
-    Ok(chosen)
+    Ok(per_tile)
 }
 
 /// #768: the raw and gzipped MVT bytes one member of each of `tiles`

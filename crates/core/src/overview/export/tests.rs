@@ -4069,6 +4069,64 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
     }
 }
 
+/// #922: the rows the scan keeps of a tile are those a read of its span would
+/// sample, and a tile it had no room for keeps none.
+#[test]
+fn a_scan_keeps_the_rows_a_read_would_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.parquet");
+    // The two tiles' rows mixed, and one tile with fewer than a sample.
+    let mut squares = two_tile_squares();
+    squares.truncate(9_000);
+    let mixed: Vec<_> = (0..9_000)
+        .map(|i| squares[i * 7_919 % 9_000].clone())
+        .collect();
+    write_grouped_fixture(&path, &[((0..9_000).collect(), mixed)], 700);
+    let reader = OverviewFile::open(&path).unwrap();
+    let zooms = resolve_level_zooms(reader.meta(), reader.num_levels()).unwrap();
+    let opts = ExportOptions::default();
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
+    let kept = |room| {
+        let mut p = valve_predict::Scan::new(reader.num_levels());
+        p.keep_rows(room);
+        scan_all_levels(
+            &reader,
+            test_band(&reader),
+            file_plane(&reader),
+            &opts,
+            &ExportTimers::default(),
+            None,
+            Some(&mut p),
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let tiles = p.priced();
+        let rows: Vec<_> = tiles.iter().map(|t| p.sample_rows(t)).collect();
+        (tiles, rows)
+    };
+    let (tiles, rows) = kept(1 << 20);
+    assert!(tiles.len() >= 2, "{tiles:?}");
+    let read = member_rows(
+        &reader,
+        &cols.published,
+        file_plane(&reader),
+        (&opts, &zooms),
+        &tiles,
+        valve_predict::SAMPLE_MEMBERS,
+    )
+    .unwrap();
+    let lengths: Vec<_> = read.iter().map(Vec::len).collect();
+    assert!(
+        lengths.contains(&4_096) && lengths.iter().any(|&n| n < 4_096),
+        "{lengths:?}"
+    );
+    assert_eq!(rows, read.into_iter().map(Some).collect::<Vec<_>>());
+    // Room for a part of one tile's rows.
+    let (same, rows) = kept(512);
+    assert_eq!(same, tiles);
+    assert!(rows.iter().all(Option::is_none));
+}
+
 /// Rows in no order at all put every tile's span over the whole input. A row
 /// is then tested against the tiles it reaches, not against every open one.
 #[test]

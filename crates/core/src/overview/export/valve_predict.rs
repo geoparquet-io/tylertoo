@@ -83,6 +83,10 @@ const HIST_MIN_MEMBERS: u64 = 1024;
 /// Members in a tile's first price sample.
 pub(crate) const PRICE_MEMBERS: usize = 256;
 
+/// #768 predict: members in the larger price sample of a tile its first
+/// one ([`PRICE_MEMBERS`]) puts near a cap.
+pub(crate) const SAMPLE_MEMBERS: usize = 4096;
+
 /// Predict a need only for tiles estimated below this fit.
 const PREDICT_BELOW_FIT: f64 = 0.9;
 
@@ -127,7 +131,18 @@ struct Dense {
     /// The input rows of the first [`PRICE_MEMBERS`] members from the one
     /// that reaches [`HIST_MIN_MEMBERS`]: the rows it is priced by.
     price_rows: Vec<u64>,
+    /// The members after those, up to [`SAMPLE_MEMBERS`] in all with the
+    /// [`DENSE_FROM`]th: each one's distance from the one before it, as a
+    /// varint. PERF (#922): read back, they are another read of every level.
+    more: Vec<u8>,
+    more_rows: usize,
+    more_last: u64,
+    /// The scan had no room for all of them ([`Scan::keep_rows`]).
+    cut: bool,
 }
+
+/// Bytes [`Dense::more`] grows by.
+const MORE_BYTES: usize = 512;
 
 /// A tile turns [`Dense`] at this member: the one before the histogram's
 /// first, whose centre the first gap is measured from.
@@ -156,7 +171,35 @@ impl Dense {
             prev: None,
             span: (row, row),
             price_rows: Vec::with_capacity(PRICE_MEMBERS),
+            more: Vec::new(),
+            more_rows: 0,
+            more_last: 0,
+            cut: false,
         }
+    }
+
+    /// Keep `row`, the next member past [`Self::price_rows`], if `grow` lets
+    /// this hold more bytes.
+    fn keep(&mut self, row: u64, grow: impl Fn(u64) -> bool) {
+        if self.cut || 1 + PRICE_MEMBERS + self.more_rows >= SAMPLE_MEMBERS {
+            return;
+        }
+        // A varint takes ten bytes at most.
+        if self.more.capacity() - self.more.len() < 10 {
+            if !grow(MORE_BYTES as u64) {
+                self.cut = true;
+                self.more = Vec::new();
+                return;
+            }
+            self.more.reserve_exact(MORE_BYTES);
+        }
+        let last = match self.more_rows {
+            0 => self.price_rows[PRICE_MEMBERS - 1],
+            _ => self.more_last,
+        };
+        crate::pmtiles_writer::encode_varint(row - last, &mut self.more);
+        self.more_rows += 1;
+        self.more_last = row;
     }
 }
 
@@ -182,6 +225,11 @@ pub(crate) struct Scan {
     /// and the scan sheds it ([`Self::outgrew`]).
     room: u64,
     over: bool,
+    /// Bytes [`Dense::more`] may still take, over all tiles
+    /// ([`Self::keep_rows`]).
+    /// shortcut: not charged to the export's budget, so that what is shed
+    /// stays what it was; charge it if it is let grow past tens of MiB.
+    more_room: u64,
     /// The level being read.
     level: usize,
     /// Its rows waiting for [`Self::flush`], and their input rows.
@@ -467,6 +515,7 @@ impl Scan {
             shed: false,
             room: u64::MAX,
             over: false,
+            more_room: 0,
             level: 0,
             pending: Vec::new(),
             pending_input: Vec::new(),
@@ -494,6 +543,12 @@ impl Scan {
     /// batch: a flush stops adding dense state past it.
     pub(crate) fn set_room(&mut self, room: u64) {
         self.room = room;
+    }
+
+    /// Keep the rows of the tiles' larger samples, in up to `bytes`. A tile
+    /// they do not fit for is sampled from the file.
+    pub(crate) fn keep_rows(&mut self, bytes: u64) {
+        self.more_room = bytes;
     }
 
     /// A flush outgrew [`Self::set_room`]: the scan sheds the predictor.
@@ -621,6 +676,14 @@ impl Scan {
                 over.store(true, Ordering::Relaxed);
             }
         };
+        let (more, more_room) = (AtomicU64::new(0), self.more_room);
+        let grow = |bytes: u64| {
+            let room = more.fetch_add(bytes, Ordering::Relaxed) + bytes <= more_room;
+            if !room {
+                more.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            room
+        };
         let dense_bytes = std::mem::size_of::<(u64, Dense)>() as u64 + 1 + PRICE_ROWS_BYTES;
         let (level, zoom) = (&mut self.levels[self.level], zooms[self.level]);
         for window in fan_windows(&rows, zoom, opts) {
@@ -674,8 +737,12 @@ impl Scan {
                     for (n, i) in (before + 1 + u64::from(skip)..).zip(first + skip..=last) {
                         let (b, point, row) = &rows[i as usize];
                         t.span.1 = *row;
-                        if n >= HIST_MIN_MEMBERS && t.price_rows.len() < PRICE_MEMBERS {
-                            t.price_rows.push(*row);
+                        if n >= HIST_MIN_MEMBERS {
+                            if t.price_rows.len() < PRICE_MEMBERS {
+                                t.price_rows.push(*row);
+                            } else {
+                                t.keep(*row, grow);
+                            }
                         }
                         if drop {
                             continue;
@@ -698,6 +765,7 @@ impl Scan {
             });
         }
         self.over |= over.into_inner();
+        self.more_room -= more.into_inner();
         self.spent += t.elapsed();
     }
 
@@ -712,6 +780,25 @@ impl Scan {
     pub(crate) fn price_rows(&self, at: &SampleAt) -> &[u64] {
         let dense = self.levels[at.level][part(at.key)].dense.get(&at.key);
         dense.map_or(&[], |t| &t.price_rows)
+    }
+
+    /// The input rows of `at`'s larger sample: its first [`SAMPLE_MEMBERS`]
+    /// from the [`DENSE_FROM`]th on. `None` if the scan did not keep them.
+    pub(crate) fn sample_rows(&self, at: &SampleAt) -> Option<Vec<u64>> {
+        let t = self.levels[at.level][part(at.key)].dense.get(&at.key)?;
+        if t.cut {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(1 + t.price_rows.len() + t.more_rows);
+        rows.push(t.span.0);
+        rows.extend_from_slice(&t.price_rows);
+        let (mut rest, mut row) = (t.more.as_slice(), rows[rows.len() - 1]);
+        while let Some((step, n)) = crate::pmtiles_writer::decode_varint(rest) {
+            row += step;
+            rows.push(row);
+            rest = &rest[n..];
+        }
+        Some(rows)
     }
 
     /// The tiles worth a larger sample: estimated under `CANDIDATE_FIT` at
