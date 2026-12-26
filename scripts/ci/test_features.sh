@@ -31,4 +31,9 @@ if grep -q '^dhat v' <<<"$graph"; then
   exit 1
 fi
 
+if ! grep -qF "\"$features\"" .cargo/config.toml; then
+  echo "test_features.sh: set the --features of the nt alias in .cargo/config.toml to: $features" >&2
+  exit 1
+fi
+
 echo "$features"
