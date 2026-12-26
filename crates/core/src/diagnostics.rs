@@ -153,6 +153,16 @@ pub enum Diagnostic {
     /// a double and round (#953). `name` is the column.
     #[non_exhaustive]
     WideFeatureId { count: usize, name: String },
+    /// A `pyramid` band that `--string-property` does not apply to (#953): a
+    /// GeoParquet band without the property, or a pre-tiled one that keeps
+    /// it as `kept`, its `vector_layers` type.
+    #[non_exhaustive]
+    StringPropertyNotApplied {
+        count: usize,
+        name: String,
+        band: String,
+        kept: Option<String>,
+    },
     /// `--feature-order` names a property `layer` does not carry, so its
     /// features keep the input order (#361, #949).
     #[non_exhaustive]
@@ -358,6 +368,7 @@ macro_rules! event_count {
             | Self::PropertySkipped { count, .. }
             | Self::WideIntegerProperty { count, .. }
             | Self::WideFeatureId { count, .. }
+            | Self::StringPropertyNotApplied { count, .. }
             | Self::FeatureOrderColumnAbsent { count, .. }
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
@@ -405,6 +416,7 @@ impl Diagnostic {
                 | Self::ValveFloorsShed { .. }
                 | Self::WideIntegerProperty { .. }
                 | Self::WideFeatureId { .. }
+                | Self::StringPropertyNotApplied { .. }
                 | Self::FeatureOrderColumnAbsent { .. }
                 | Self::AssignMemoryUnderestimated { .. }
         )
@@ -581,6 +593,8 @@ impl fmt::Display for Diagnostic {
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
             Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read tile numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
             Self::WideFeatureId {name,..} => write!(f, "--feature-id {name:?} holds ids past 2^53; JavaScript clients such as MapLibre GL JS read feature ids as doubles and round them, so setFeatureState can target a different feature. Instead of --feature-id, pass --string-property {name} and set promoteId to {name:?} on the MapLibre source (#953)"),
+            Self::StringPropertyNotApplied {name,band,kept:None,..} => write!(f, "band {band} has no property {name:?}, so --string-property {name} does not apply to it"),
+            Self::StringPropertyNotApplied {name,band,kept:Some(ty),..} => write!(f, "--string-property {name} does not reach the pre-tiled band {band}, which keeps {name:?} as {ty}: tile that band again from its GeoParquet to write it as text"),
             Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
