@@ -13,8 +13,7 @@ use tylertoo_core::internal::compression::decompress_capped;
 use tylertoo_core::internal::mlt_core::{self, Decoder, Parser, PropValue, TileLayer};
 use tylertoo_core::{Compression, TileType};
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 fn tylertoo(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tylertoo"))

@@ -4,7 +4,7 @@
 //! The bulk of the original H4 suite drove the pipeline only through its
 //! public API (`convert_to_overviews`, `export_pmtiles`, ...) with real parquet I/O, each case run through both the in-memory and
 //! streaming engines. That bulk moved to
-//! `crates/core/tests/overview_hostile.rs` (#457) so it stops running on
+//! `crates/core/tests/core_suite/overview_hostile.rs` (#457) so it stops running on
 //! every `cargo test --lib`. It is still fast, so nextest's `quick` profile
 //! (and therefore `full`, and plain `cargo test`) covers it.
 //!

@@ -3,8 +3,7 @@
 
 use std::process::Command;
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 /// PMTiles v3 archives start with the 7-byte magic "PMTiles" followed by the
 /// spec version byte 3.

@@ -23,8 +23,7 @@
 
 use tylertoo_core::internal::pmtiles_writer::verify_clustered;
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 #[test]
 fn header_clustered_flag_matches_the_actual_entry_layout() {

@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 
 use tylertoo_core::internal::overview::convert::{convert_to_overviews, ConvertOptions, LevelPlan};
 
-#[path = "../../../tests/support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 /// Rows per zoom of a z0–`max_zoom` conversion.
 fn rows_per_zoom(

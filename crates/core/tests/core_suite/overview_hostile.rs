@@ -9,7 +9,7 @@
 //! only ever drove the pipeline through its public API (`convert_to_overviews`,
 //! `export_pmtiles`, `check`, ...) with real parquet I/O -- exactly
 //! the kind of full-pipeline test that used to make `cargo test --lib` a trap. As a
-//! `tests/*.rs` integration binary it no longer runs under `--lib`. It is
+//! module of `core_suite` it no longer runs under `--lib`. It is
 //! fast (tiny synthetic fixtures), so it runs in nextest's `quick` profile
 //! and therefore also `full` (see `.config/nextest.toml`), and under plain
 //! `cargo test`.
@@ -20,7 +20,7 @@
 //! in `crates/core/src/overview/hostile.rs` as a small, fast unit-test module.
 //!
 //! `write_input`/`write_input_with_f64` come from `overview::testutil`,
-//! included by `#[path]` below (that module is `pub(crate)`, so it cannot be
+//! included by `#[path]` in `main.rs` (that module is `pub(crate)`, so it cannot be
 //! imported through the crate's public API).
 #![expect(
     clippy::disallowed_methods,
@@ -46,18 +46,8 @@ use tylertoo_core::internal::overview::export::{export_pmtiles, ExportError, Exp
 use tylertoo_core::internal::overview::reader::ReaderError;
 use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions};
 
-// Shared fixture writers, compiled straight from the crate's in-tree test
-// module rather than copied: `overview::testutil` is `pub(crate)` (invisible
-// to this integration-test crate), but it depends only on std and external
-// crates, so `#[path]` can include the same source here and the two can't
-// drift. Not every helper in it is used by this binary.
-mod levels_support;
-#[expect(
-    dead_code,
-    reason = "#779: this test binary uses a subset of the shared fixture writers"
-)]
-#[path = "../src/overview/testutil.rs"]
-mod testutil;
+use crate::levels_support;
+use crate::testutil;
 
 use levels_support::{near, published_names, Levels};
 use testutil::{write_input, write_input_with_f64};

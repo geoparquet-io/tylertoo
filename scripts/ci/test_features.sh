@@ -11,6 +11,7 @@
 #
 # The dhat-only memory guards run in the Check job, with --all-features.
 set -euo pipefail
+cd "$(dirname "$0")/../.."
 
 features=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
   [.packages[] | .name as $p | .features | keys[]
@@ -28,6 +29,11 @@ graph=$(cargo tree --locked --features "$features" -e normal,build,dev \
   --prefix none --format '{p}')
 if grep -q '^dhat v' <<<"$graph"; then
   echo "test_features.sh: these features still build dhat: $features" >&2
+  exit 1
+fi
+
+if ! grep -qF "\"$features\"" .cargo/config.toml; then
+  echo "test_features.sh: set the --features of the nt alias in .cargo/config.toml to: $features" >&2
   exit 1
 fi
 
