@@ -328,7 +328,7 @@ fn compress_gzip(data: &[u8], _: ()) -> io::Result<Vec<u8>> {
     SCRATCH.with_borrow_mut(|(compressor, scratch)| {
         let bound = compressor.gzip_compress_bound(data.len());
         if scratch.len() < bound {
-            scratch.resize(bound, 0);
+            *scratch = vec![0; bound];
         }
         let len = compressor
             .gzip_compress(data, scratch)
