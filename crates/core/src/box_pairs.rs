@@ -281,7 +281,10 @@ impl BoxTree {
 /// every box with all the boxes that share its x range, however far apart
 /// in y: on a merged feature spanning the tile (#772) that is about 170
 /// candidates per pair that meets.
-fn swept_pairs(boxes: &[(i32, i32, i32, i32)], mut hit: impl FnMut(usize, usize) -> bool) -> bool {
+pub(crate) fn swept_pairs(
+    boxes: &[(i32, i32, i32, i32)],
+    mut hit: impl FnMut(usize, usize) -> bool,
+) -> bool {
     let Some(s) = Strips::cut(boxes) else {
         return any_box_pair(boxes, hit);
     };
@@ -369,7 +372,7 @@ pub(crate) fn par_meeting_pairs<T: Send>(
 ///
 /// PERF (#922): that order pairs a box with its whole column. From
 /// [`PAR_BOXES`] the pairs come from [`par_meeting_pairs`] instead, and the
-/// first by their boxes' places in the order wins.
+/// one whose boxes come first in the order wins.
 #[expect(
     clippy::disallowed_types,
     reason = "#779: one search's best so far; no diagnostic globals"
