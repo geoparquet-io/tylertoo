@@ -98,6 +98,8 @@ const MAX_NODE_PAIRS: f64 = 16.0;
 /// order the boxes are swept ([`swept_pairs`]).
 pub(crate) fn any_meeting_pair(boxes: &[IBox], mut hit: impl FnMut(usize, usize) -> bool) -> bool {
     if boxes.len() <= PAIRWISE_BOXES {
+        #[cfg(test)]
+        SWEEP_CANDIDATES.with(|c| c.set(c.get() + (boxes.len() * boxes.len() / 2) as u64));
         return boxes.iter().enumerate().any(|(i, a)| {
             (i + 1..boxes.len()).any(|j| {
                 let b = &boxes[j];
@@ -150,7 +152,7 @@ impl Block {
     #[inline]
     fn meeting(&self, b: IBox) -> u32 {
         #[cfg(test)]
-        SWEEP_CANDIDATES.with(|c| c.set(c.get() + 1));
+        SWEEP_CANDIDATES.with(|c| c.set(c.get() + LANES as u64));
         let mut lanes = 0;
         for k in 0..LANES {
             let meets = (self.x0[k] <= b.2)
