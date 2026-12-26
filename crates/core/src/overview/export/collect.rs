@@ -1168,11 +1168,11 @@ pub(super) struct ClippedGroup {
     pub(super) row_members: Vec<Vec<TileMembers>>,
 }
 
-/// `clip`, one row's, timed and traced.
+/// `clip`, one row's, traced.
 fn clip_row<T>(ctx: &LevelCtx<'_>, site: &crate::tile_trace::Site, clip: impl FnOnce() -> T) -> T {
     // #876: a clip a tile's thread runs is foreign to the tile.
     let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
-    site.body(|| crate::tile_trace::job(zoom, || ExportTimers::time(&ctx.timers.clip, clip)))
+    site.body(|| crate::tile_trace::job(zoom, clip))
 }
 
 /// The order-free half of a group's collect: decode a group's
@@ -1196,7 +1196,8 @@ pub(super) fn clip_group(
         .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
         .transpose()?;
     // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
-    // range. #535: `clip` is timed per geometry inside the closure.
+    // range. #922: `clip` is charged once per rayon split: every thread adding
+    // to it per row spent a quarter of a fill on its cache line.
     let keep = |mut members: TileMembers| {
         if let Some(tiles) = ctx.tiles {
             members.retain(|(key, _)| tiles.contains_key(key));
@@ -1211,19 +1212,22 @@ pub(super) fn clip_group(
             let packed = b.column(gi).as_binary::<i32>();
             let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
                 .into_par_iter()
-                .map(|row| {
-                    clip_row(ctx, site, || {
-                        let (gap, members) = file::packed_tile_members(
-                            packed.value(row),
-                            finest_zoom,
-                            ctx.zoom,
-                            (ctx.plane, ctx.opts),
-                            (key_lo, key_hi),
-                            diagnostics,
-                        )?;
-                        Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
-                    })
-                })
+                .map_init(
+                    || ExportTimers::scope(&ctx.timers.clip),
+                    |_charge, row| {
+                        clip_row(ctx, site, || {
+                            let (gap, members) = file::packed_tile_members(
+                                packed.value(row),
+                                finest_zoom,
+                                ctx.zoom,
+                                (ctx.plane, ctx.opts),
+                                (key_lo, key_hi),
+                                diagnostics,
+                            )?;
+                            Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
+                        })
+                    },
+                )
                 .collect::<Result<_, ExportError>>()?;
             Ok(rows.into_iter().unzip())
         })
