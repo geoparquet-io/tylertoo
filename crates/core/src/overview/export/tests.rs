@@ -3633,7 +3633,9 @@ fn scan_consumer_error_mid_read_returns_promptly() {
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let out = tempfile::NamedTempFile::new().unwrap();
-        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &Default::default()));
+        // `auto` would gather the whole file before it looked at a row.
+        let options = ExportOptions::default().with_profile(MemoryProfile::Bounded);
+        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &options));
     });
     let result = done_rx
         .recv_timeout(std::time::Duration::from_secs(120))
@@ -12934,4 +12936,71 @@ fn wide_integer_property_is_not_reported_for_mlt() {
         "{:?}",
         report.diagnostics
     );
+}
+
+/// #922: the batches the scan holds are bounded by bytes, whatever their rows,
+/// and come out of the budget its readers are sized by.
+#[test]
+fn the_scan_holds_few_bytes_of_heavy_rows() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let rows = 5 * 8_192;
+    let rings: Vec<Geometry<f64>> = (0..rows)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 300) - 150.0, f64::from(i / 300) * 0.5 - 40.0);
+            let ring = (0..100).map(|v| {
+                let (sin, cos) = (f64::from(v) * std::f64::consts::TAU / 100.0).sin_cos();
+                (x + cos, y + sin)
+            });
+            Geometry::Polygon(geo::Polygon::new(ring.collect(), vec![]))
+        })
+        .collect();
+    let ids = (0..i64::from(rows)).collect();
+    write_fixture(input.path(), &[(ids, rings)]);
+    let reader = OverviewFile::open(input.path()).unwrap();
+    let limit = usize::try_from(tylertoo_io::decoded_batch_limit()).unwrap();
+    let scan = |available: u64| {
+        let band = BandRead {
+            budget: MemoryBudget::with_available(Some(available)),
+            ..test_band(&reader)
+        };
+        let mut left = band;
+        let (group, queue) = scan_holds(&mut left, &[reader.geometry_index()]).unwrap();
+        assert!(group.max_bytes <= limit);
+        let held = band.budget.remaining() - left.budget.remaining();
+        assert!(held > group.max_bytes as u64, "the queue is charged too");
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get);
+        let scans = scan_all_levels(
+            &reader,
+            band,
+            file_plane(&reader),
+            &ExportOptions::default(),
+            &ExportTimers::default(),
+            None,
+            None,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get) - flushes;
+        (scans, (group.max_bytes, queue, flushes))
+    };
+    let (light, (bytes, queue, flushes)) = scan(100 << 30);
+    assert_eq!((bytes, queue, flushes), (limit, 4, 1));
+    // A read share smaller than one batch.
+    let (heavy, (_, queue, flushes)) = scan(16 << 20);
+    assert_eq!((queue, flushes), (2, 5), "each batch is a group");
+    assert_eq!(light, heavy);
+}
+
+/// #922: beside the coarse fill, the samples take a quarter of what they do
+/// alone, with a memory limit or without one.
+#[test]
+fn samples_beside_the_fill_take_a_quarter() {
+    for available in [Some(64 << 30), None] {
+        let alone = MemoryBudget::with_available(available);
+        let mut beside = alone;
+        leave_a_quarter(&mut beside);
+        let tiles = |budget| tiles_a_chunk(MemoryProfile::Auto, budget, Price::model(1 << 10));
+        let (alone, beside) = (tiles(&alone), tiles(&beside));
+        assert!(beside.abs_diff(alone / 4) <= 1, "{beside} of {alone}");
+    }
 }

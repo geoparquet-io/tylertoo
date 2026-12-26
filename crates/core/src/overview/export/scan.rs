@@ -5,8 +5,8 @@ use super::*;
 /// Each level's rows are read once ([`send_bands`]) and sized at its zoom. A
 /// level's bounds union is component-wise `min`/`max` and its per-tile
 /// counts are integer sums, both independent of the order the rows come in.
-/// Peak memory is one batch's boxes plus the per-level `O(#tiles)` count
-/// maps.
+/// Peak memory is what [`scan_holds`] grants and the readers' queues, plus the
+/// per-level `O(#tiles)` count maps.
 ///
 /// PERF (#730): a feature's box is walked from its packed bytes
 /// ([`file::packed_boxes`]), without unpacking the geometry.
@@ -22,7 +22,7 @@ use super::*;
 )]
 pub(super) fn scan_all_levels(
     reader: &OverviewFile,
-    band: BandRead<'_>,
+    mut band: BandRead<'_>,
     plane: FilePlane,
     opts: &ExportOptions,
     timers: &ExportTimers,
@@ -52,12 +52,8 @@ pub(super) fn scan_all_levels(
     // batches in the order the serial loop did; the `LevelScan`s are sums
     // and min/max, identical however the consumer groups the rows.
     //
-    // Memory (#559 review): the scan needs only each feature's box, so the
-    // read is projected to `input_row` and the geometry, and the pipe holds one
-    // group of batches: this runs before any wave preflight, so
-    // its in-flight batches are unbudgeted (shortcut: under `auto` up to 16
-    // readers each hold [`BAND_READ_AHEAD_BATCHES`] of them too; charge a
-    // `grant_read_ahead` if a geometry-column scan shows in peak RSS).
+    // The scan needs only each feature's box, so the read is projected to
+    // `input_row` and the geometry.
     let geometry = Some(reader.geometry_name());
     let mut roots = vec![reader.geometry_index()];
     // #803: rule A′ also reads the cluster and release columns.
@@ -81,12 +77,9 @@ pub(super) fn scan_all_levels(
     let predict_ref = &mut predict;
     // PERF (#817): each band is read by the ordered parallel reader, in
     // the same batches one reader makes; `bounded` keeps the one reader.
-    // PERF (#922): a pipe one group deep keeps the read going while a group is
-    // sized. `bounded` keeps the shallow one.
-    let depth = match band.profile {
-        MemoryProfile::Bounded => WAVE_READ_IN_FLIGHT,
-        MemoryProfile::Auto | MemoryProfile::Speed => valve_predict::FLUSH_ROWS / EXPORT_BATCH_SIZE,
-    };
+    // What sheds the predictor, and so the output, is not the batches in flight.
+    let predictor_budget = band.budget;
+    let (mut group, depth) = scan_holds(&mut band, &roots)?;
     scoped_pipe(
         depth,
         |tx: &Sender<(usize, RecordBatch)>| -> Result<(), ExportError> {
@@ -107,17 +100,14 @@ pub(super) fn scan_all_levels(
             // Counts, unions and feature counts are sums and min/max, and the
             // predictor's state follows the rows in order, so the scans are
             // identical however rows are grouped.
-            // `bounded` goes batch by batch: a pool's worth at once is
-            // outside its scan's memory envelope.
-            let group_rows = match band.profile {
-                MemoryProfile::Bounded => 1,
-                MemoryProfile::Auto | MemoryProfile::Speed => valve_predict::FLUSH_ROWS,
-            };
             // Reused, so that it is not zeroed and copied for every group.
             let mut boxes: Vec<Option<TileBounds>> = Vec::new();
             let mut input: Vec<u64> = Vec::new();
-            let mut size_group = |j: usize, group: &[RecordBatch]| -> Result<(), ExportError> {
-                let geometry = batch_geometry_index(&group[0], geometry)?;
+            let mut size_group = |j: usize, group: Vec<RecordBatch>| {
+                let Some(first) = group.first() else {
+                    return Ok(None);
+                };
+                let geometry = batch_geometry_index(first, geometry)?;
                 let packed: Vec<&dyn arrow_array::Array> =
                     group.iter().map(|b| b.column(geometry).as_ref()).collect();
                 ExportTimers::time(&timers.scan_decode, || {
@@ -135,11 +125,11 @@ pub(super) fn scan_all_levels(
                 }
                 if let Some(p) = predict_ref.as_deref_mut() {
                     input.clear();
-                    for batch in group {
+                    for batch in &group {
                         input.extend_from_slice(file::input_rows(batch));
                     }
                     p.batch(j, &boxes, &input, zooms_ref, opts);
-                    shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
+                    shed_over_budget(p, (&predictor_budget, band.profile), opts, diagnostics);
                 }
                 #[cfg(test)]
                 SCAN_SIZE_FLUSHES.with(|n| n.set(n.get() + 1));
@@ -157,36 +147,25 @@ pub(super) fn scan_all_levels(
                         *scan.tile_counts.entry(key).or_insert(0) += v;
                     }
                 });
-                Ok(())
+                Ok(None)
             };
-            let mut group: Vec<RecordBatch> = Vec::new();
-            let (mut group_band, mut rows) = (0, 0);
+            let mut group_band = 0;
             for (j, batch) in rx.iter() {
-                if !group.is_empty() && (j != group_band || rows + batch.num_rows() > group_rows) {
-                    size_group(group_band, &group)?;
-                    group.clear();
-                    rows = 0;
+                if j != group_band {
+                    group.flush(&mut |g| size_group(group_band, g))?;
+                    group_band = j;
                 }
-                group_band = j;
-                rows += batch.num_rows();
-                group.push(batch);
-                if rows >= group_rows {
-                    size_group(group_band, &group)?;
-                    group.clear();
-                    rows = 0;
-                }
+                let bytes = batch.get_array_memory_size();
+                group.push(batch, bytes, &mut |g| size_group(j, g))?;
             }
-            if !group.is_empty() {
-                size_group(group_band, &group)?;
-            }
-            Ok(())
+            group.flush(&mut |g| size_group(group_band, g))
         },
     )?;
     // The tile counts stay in the predictor until its floors are built
     // ([`scan_with_floors`]).
     if let Some(p) = predict {
         p.flush(zooms_ref, opts);
-        shed_over_budget(p, (&band.budget, band.profile), opts, diagnostics);
+        shed_over_budget(p, (&predictor_budget, band.profile), opts, diagnostics);
     }
     #[cfg(test)]
     BAND_READ_WORKERS.with(|w| w.set(readers));
@@ -198,6 +177,42 @@ pub(super) fn scan_all_levels(
         t_scan.elapsed().as_secs_f64()
     );
     Ok(scans)
+}
+
+/// Batches that wait for the scan's consumer under `auto` and `speed`.
+const SCAN_QUEUE: usize = 4;
+
+/// The group [`scan_all_levels`] sizes at once, and the batches that wait for
+/// it. Both are charged to `band`'s budget, which its readers are then sized
+/// by.
+pub(super) fn scan_holds(
+    band: &mut BandRead<'_>,
+    roots: &[usize],
+) -> Result<(CollectGroup, usize), ExportError> {
+    let mut price = Price::model(1);
+    for j in 0..band.file.num_levels() {
+        let groups = band.file.row_groups(j, None);
+        let tuning = band_tuning(*band, j, &groups, Some(roots), ReadPass::Scan)?;
+        let of_level = super::super::read::read_batch_price(tuning);
+        if of_level.bytes > price.bytes {
+            price = of_level;
+        }
+    }
+    let (profile, read) = (band.profile, MemoryPhase::Read);
+    let (max_rows, queue) = match profile {
+        MemoryProfile::Bounded => (1, WAVE_READ_IN_FLIGHT),
+        MemoryProfile::Auto | MemoryProfile::Speed => (valve_predict::FLUSH_ROWS, SCAN_QUEUE),
+    };
+    let queue = (band.budget).fit(profile, read, price, queue, WAVE_READ_IN_FLIGHT);
+    let limit = usize::try_from(tylertoo_io::decoded_batch_limit()).unwrap_or(usize::MAX);
+    let bytes = (band.budget).fit(profile, read, Price::model(1), limit, 1);
+    let group = CollectGroup {
+        max_rows,
+        max_bytes: bytes.units,
+        share: None,
+        ..CollectGroup::sized(profile, &band.budget)
+    };
+    Ok((group, queue.units))
 }
 
 /// Read-ahead per reader of [`send_bands`], in batches: the scan's
@@ -496,13 +511,12 @@ pub(super) fn plan_partitions(
 
 /// The export scan ([`scan_all_levels`]), with the #768 valve predictor
 /// riding along under `--valve-scope smooth|zoom`, and what the floors come
-/// from ([`FloorsAhead::predict`]). The predictor's state is charged to
-/// `budget` until [`FloorsAhead::settle`].
+/// from ([`FloorsAhead::predict`]).
 pub(super) fn scan_before_floors(
     reader: &OverviewFile,
     plane: FilePlane,
     (options, level_zooms): (&ExportOptions, &[u8]),
-    (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
+    (budget, tally): (&MemoryBudget, Option<ScanTally>),
     (timers, vd): (&ExportTimers, Option<&mut variable_depth::VdScan>),
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(Vec<LevelScan>, FloorsAhead), ExportError> {
@@ -519,7 +533,7 @@ pub(super) fn scan_before_floors(
             scans.len(),
             t_scan.elapsed().as_secs_f64()
         );
-        let ahead = FloorsAhead::of(Some(p), &mut scans, budget);
+        let ahead = FloorsAhead::of(Some(p), &mut scans, *budget);
         return Ok((scans, ahead));
     }
     let mut predict = valve_predicts(options).then(|| {
@@ -547,7 +561,7 @@ pub(super) fn scan_before_floors(
         predict.as_mut(),
         diagnostics,
     )?;
-    let ahead = FloorsAhead::of(predict, &mut scans, budget);
+    let ahead = FloorsAhead::of(predict, &mut scans, *budget);
     Ok((scans, ahead))
 }
 
@@ -574,7 +588,7 @@ pub(super) fn scan_with_floors(
         (options, level_zooms),
         diagnostics,
     )?;
-    ahead.settle(&floors, budget);
+    budget.reserve_up_to(MemoryPhase::Scan, floors.resident_bytes());
     Ok((scans, floors))
 }
 
@@ -583,9 +597,8 @@ pub(super) fn scan_with_floors(
 pub(super) struct FloorsAhead {
     /// `None` under `--valve-scope tile`.
     predict: Option<valve_predict::Scan>,
-    /// Charged for the state.
-    held: u64,
-    /// The budget as the scan left it, which the samples are sized by.
+    /// The budget as the scan left it, with the state charged. The export
+    /// plans by its own, as the state is gone before a level is encoded.
     budget: MemoryBudget,
 }
 
@@ -594,25 +607,20 @@ impl FloorsAhead {
     fn of(
         mut predict: Option<valve_predict::Scan>,
         scans: &mut [LevelScan],
-        budget: &mut MemoryBudget,
+        mut budget: MemoryBudget,
     ) -> Self {
-        let mut held = 0;
         if let Some(p) = &mut predict {
             let bytes = p.resident_bytes();
             log::info!(
                 "[export] valve predictor state: {:.1} MiB",
                 bytes as f64 / f64::from(1 << 20)
             );
-            held = budget.reserve_up_to(MemoryPhase::Scan, bytes);
+            budget.reserve_up_to(MemoryPhase::Scan, bytes);
             for (scan, counts) in scans.iter_mut().zip(p.take_tile_counts()) {
                 scan.tile_counts = counts;
             }
         }
-        Self {
-            predict,
-            held,
-            budget: *budget,
-        }
+        Self { predict, budget }
     }
 
     /// The floors. `beside` another phase that holds members, the samples take
@@ -634,7 +642,7 @@ impl FloorsAhead {
         let levels = (options, level_zooms);
         let mut samples = self.budget;
         if beside {
-            samples.reserve_up_to(MemoryPhase::Scan, samples.room(options.profile) / 4 * 3);
+            leave_a_quarter(&mut samples);
         }
         let budgets = (&samples, &self.budget);
         let floors = predict_floors(reader, cols, plane, levels, p, budgets)?;
@@ -643,12 +651,19 @@ impl FloorsAhead {
             valve_predict::ValveFloors::default()
         }))
     }
+}
 
-    /// Free the state, and charge `floors`: every tile reads its own in pass 2.
-    pub(super) fn settle(self, floors: &valve_predict::ValveFloors, budget: &mut MemoryBudget) {
-        budget.unreserve(MemoryPhase::Scan, self.held);
-        budget.reserve_up_to(MemoryPhase::Scan, floors.resident_bytes());
-    }
+/// Grant three quarters of what `budget` has left. A grant, as the allowance is
+/// only a share of what a reservation takes.
+pub(super) fn leave_a_quarter(budget: &mut MemoryBudget) {
+    let rest = usize::try_from(budget.remaining() / 4 * 3).unwrap_or(usize::MAX);
+    let _held = budget.fit(
+        MemoryProfile::Speed,
+        MemoryPhase::ExportCollect,
+        Price::model(1),
+        rest,
+        0,
+    );
 }
 
 /// #768: say loudly (the diagnostic logs itself) that the `--valve-scope`

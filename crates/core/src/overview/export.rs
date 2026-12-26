@@ -2264,6 +2264,22 @@ fn export_pmtiles_validated(
         (&timers, vd_scan.as_mut()),
         diagnostics,
     )?;
+    let predict = |ahead: &FloorsAhead, beside| {
+        let cols = (&published, feature_id.as_ref());
+        let levels = (options, &level_zooms[..]);
+        ahead.predict(beside, (&reader, plane, cols), levels, diagnostics)
+    };
+    // PERF (#922): the floors are predicted while the coarse levels fill, which
+    // does not read them. Not where nothing is filled, and `bounded` holds one
+    // phase's members at a time.
+    let mut ahead = Some(ahead);
+    let mut floors = None;
+    if options.profile == MemoryProfile::Bounded || options.variable_depth || !reader.shares_reads()
+    {
+        let predicted = predict(&ahead.take().expect("just scanned"), false)?;
+        budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        floors = Some(predicted);
+    }
 
     // #498: a sharded build's export owns a slice of the tile space, not all
     // of it. Restricting the SCAN — the per-zoom tile-count map every
@@ -2348,7 +2364,7 @@ fn export_pmtiles_validated(
     // grant below, like every other plan decision; the cap itself waits for
     // the coarse levels' measured members.
     let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
-    let ungranted = *budget;
+    let mut ungranted = *budget;
     // The not-yet-flushed buffer of whichever member store runs: the coarse
     // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
@@ -2474,24 +2490,12 @@ fn export_pmtiles_validated(
         let coarse = coarse_levels(&plans, member, limit);
         coarse_fill = (coarse > 0).then_some((coarse, backing));
     }
-    let predict = |beside| {
-        let cols = (&published, feature_id.as_ref());
-        ahead.predict(
-            beside,
-            (&reader, plane, cols),
-            (options, &level_zooms),
-            diagnostics,
-        )
-    };
-    // PERF (#922): the floors are predicted while the coarse levels fill, which
-    // does not read them. `bounded` holds one phase's members at a time.
-    let mut floors = None;
-    if options.profile == MemoryProfile::Bounded || coarse_fill.is_none() {
-        floors = Some(predict(false));
-    }
+    let mut beside = None;
     let store = rayon::in_place_scope(|scope| {
-        if floors.is_none() {
-            scope.spawn(|_| floors = Some(predict(true)));
+        if let Some(ahead) = ahead.take() {
+            let filling = coarse_fill.is_some();
+            let beside = &mut beside;
+            scope.spawn(move |_| *beside = Some(predict(&ahead, filling)));
         }
         let Some((coarse, backing)) = coarse_fill else {
             return Ok(None);
@@ -2505,16 +2509,20 @@ fn export_pmtiles_validated(
         )
         .map(Some)
     });
-    let floors = floors.expect("predicted here or in the scope")?;
+    if let Some(predicted) = beside.transpose()? {
+        for budget in [&mut *budget, &mut ungranted] {
+            budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        }
+        floors = Some(predicted);
+    }
     let mut store = store?;
-    ahead.settle(&floors, budget);
     let template = ExportLevelCtx {
-        floors: Some(&floors),
+        floors: floors.as_ref(),
         ..template
     };
     let levels: Vec<ExportLevelCtx<'_>> = (levels.iter())
         .map(|level| ExportLevelCtx {
-            floors: Some(&floors),
+            floors: floors.as_ref(),
             ..*level
         })
         .collect();
