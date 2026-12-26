@@ -410,11 +410,10 @@ a write failure only logs — it never fails the conversion (see
     },
     "windows": {                    // #494: input batches pass 2 took
       "batches": 156,
-      "windows": 31,                // how many windows they ran in
-      "max_window": 8,              // the widest one: at most
-                                    // in_flight / 2; stuck at 1 means
+      "max_window": 8,              // the most in work at once: at most
+                                    // in_flight; stuck at 1 means
                                     // pass 2 was reader-bound
-      "mean_window": 5.03           // batches / windows
+      "mean_window": 5.03           // in work when one was handed on, mean
     }
   },
   "pass1_memory_preflight": {       // #543: the pre-scan verdict
@@ -848,10 +847,11 @@ ended (64-core Neoverse-V1 host, figures from the PR or commit named):
   below; the cap is now `bounded`'s width only (next list).
 - **Export finalize: fixed by #878.** The stall was one `fdatasync` of the
   whole archive after export's compute (#813 saw 3.2 s on Oregon roads; #818
-  measured 0.22–0.25 s there and blamed a slow volume). A writer thread now
-  syncs the archive while export runs, on Linux (ea145e7c). Lines: finalize
+  measured 0.22–0.25 s there and blamed a slow volume). A writer thread then
+  synced the archive while export ran, on Linux (ea145e7c). Lines: finalize
   0.477 → 0.072 s, wall 4.12 → 3.64 s. Wide-property places: finalize
-  1.50 → 0.29 s, wall 6.96 → 5.68 s.
+  1.50 → 0.29 s, wall 6.96 → 5.68 s. Since #922 nothing syncs, and the thread
+  is gone.
 - **S3 reads: fixed by #818; now bandwidth-bound.** The cap was latency
   times a fixed 8 requests in flight. Footer and staging requests now follow
   the 256 MiB staging budget, up to 128 in flight (6a8cd509). Overture
@@ -916,9 +916,8 @@ missing export line after a failed run is expected, not a profiling bug.
       "scan": 0.041,               // level scan + range restriction + planning
       "probe": 0.0,                // variable depth only; overlaps `levels`
       "levels": 2.87,              // every level's wave loop + checkpoints
-      "finalize": 0.08,            // writer.finalize(): mostly the archive's
-                                   // last fdatasync, of what background
-                                   // writeback has not yet written
+      "finalize": 0.08,            // writer.finalize(): directories, metadata
+                                   // and the rename; no sync (#922)
       "total": 3.03                // the whole export
     },
     "stage_secs": {                // CORE-SECONDS (see the callout below)
@@ -1305,7 +1304,7 @@ Key metrics:
 The CLI uses mimalloc by default (#739); dhat replaces it while profiling.
 Under `--profile bounded`, the CLI and Python extension set mimalloc's purge
 delay to 0 before work starts (#851), purging freed pages immediately at a
-speed cost. RSS can still exceed the live heap because it includes allocator
+speed cost; under `auto` or a memory limit, to 100 ms (#922, #870). RSS can still exceed the live heap because it includes allocator
 overhead and non-heap memory; dhat uses a different allocator, so its peak
 alone cannot measure mimalloc retention.
 - **At end bytes** — still allocated at exit (potential leaks)

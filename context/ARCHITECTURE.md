@@ -83,8 +83,8 @@ times, through three probes in `memory_limit.rs`, each for a reason:
   one `mi_collect(true)` on the calling thread, which frees that thread's
   heap and purges the shared arenas' purgeable pages, and glibc's
   `malloc_trim`. Pages still owned by a live pool worker's heap can stay.
-  mimalloc purges freed pages only after its 1 s purge delay under `auto`
-  and `speed`: on Mato Grosso under a 24 GiB cgroup the probe otherwise
+  mimalloc purges freed pages only after a delay, 1 s under `speed` and
+  100 ms under `auto` (#922; it was 1 s there too): on Mato Grosso under a 24 GiB cgroup the probe otherwise
   counted 1-1.8 GiB the convert had just freed, and the z13 level store
   spilled 2 GiB in 5 of 10 runs. The release costs every run ~50 ms, as the
   export re-faults the pages (#876);
@@ -157,8 +157,8 @@ The release CLI and Python extension use mimalloc as their global allocator
 by default (the `mimalloc` feature; a non-musl `--no-default-features` build
 uses the system allocator), and on musl unconditionally; `dhat-heap` excludes
 it. Under `bounded`, both frontends set mimalloc's purge delay to 0 before
-work starts (#851), purging freed pages immediately at a speed cost; under a
-memory limit, to 100 ms (#870). The
+work starts (#851), purging freed pages immediately at a speed cost; under `auto`
+(#922) or a memory limit (#870), to 100 ms. The
 shared setting function lives in `tylertoo-cli`, where Python can call it;
 core does not configure the allocator. A guard holds the setting for the
 duration of each such call and restores the one before when the last live call
@@ -378,10 +378,12 @@ grid (see [The geometry plane](#the-geometry-plane)).
    silently change which feature wins a cell.
 2. **Pass 2** reads the input once more, in order (`overview/pass2.rs`,
    `RowPass::run`). For each batch it keeps the rows that draw at some level
-   and decodes their geometries. Then, in parallel over rows, it folds each
+   and, in parallel over rows, decodes their geometries, folds each
    row through its levels from fine to coarse, packs the geometry of each
    level, and builds the output rows. `pipe::for_each_window` runs a window of
-   batches at once and hands the results to `LevelsWriter` in input order.
+   batches at once and hands the results to `LevelsWriter` in input order. The
+   window rolls (#922): a batch enters as soon as the oldest one leaves. Under
+   `bounded` it empties before it fills again.
    Output is byte-identical for every thread and batch setting.
 
    At each level a row draws one of four things (`entry.rs`, `Draw`): its own
@@ -647,8 +649,12 @@ instead.
 **The pre-export scan reads no geometry (#730, #870).** Before any tiles,
 `scan_all_levels` counts each level's members per tile. Partition planning,
 the region each read prunes to and shard restriction (#498) all come from
-those counts. One read of the file serves every level. A feature's box at each
-level is walked from its packed bytes, without unpacking the geometry.
+those counts. A `tiles` run gathers them in pass 2, which has each level's
+boxes at hand (`export/tally.rs`, #922). Where that is not possible (`bounded`,
+`--valve-scope tile`, variable depth, too little room, a separate
+`export-pmtiles`), one read of the file serves every level, and a feature's box
+at each level is walked from its packed bytes, without unpacking the geometry.
+Both ways give the same counts.
 
 **DIVERGENCE FROM TIPPECANOE: an escaping hole widens the scan.**
 The box covers every vertex, where a clip follows a polygon's shell. For an
@@ -686,38 +692,42 @@ many rows for each one it keeps. `bounded` uses at most 4
 (`READ_WORKERS_BOUNDED_MAX`), and one for the scan. A single reader per level
 leaves the other cores waiting (1d734e60).
 
+**Members are held in runs (#922).** What one chunk of a read gives one
+partition is a `Run` (`overview/export/run.rs`): fixed-size records over one
+byte buffer of property rows and packed geometries. A feature's properties are
+stored once a run, and so is its geometry where several tiles hold it whole.
+
 **Property rows are packed bytes (#874).** Each source row's properties
-live in one immutable byte buffer, `PackedProps` in
-`overview/export/packed_props.rs`. Every tile copy of the row shares the
-buffer and its batch's schema table of published names, so a member holds two
-handles and no per-property allocation. The buffer has one entry per table
-column, in schema order: a tag byte (0 absent, 1 string, 2 float, 3 double,
+are one string of bytes, `RowBytes` in
+`overview/export/packed_props.rs`, and a run holds its batch's schema table of
+published names, so no property has an allocation of its own. The row has one
+entry per table column, in schema order: a tag byte (0 absent, 1 string, 2 float, 3 double,
 4 int, 5 uint, 6 bool) followed by the payload. A string payload is a 4-byte
 little-endian length and the UTF-8 bytes; numbers keep their exact
 little-endian bits, so NaN payloads and `-0.0` survive. The table is the
 only source of names, so nulls cost one byte and the scan skips them.
 
 `packed_props/arrow.rs` writes a row straight from the Arrow columns, with
-no owned `PropertyValue` between them, and the tile encoder reads the
-buffer through `PropertyRef` borrows. Each batch gets its own
+no owned `PropertyValue` between them, and the tile encoder reads it
+from a `PackedProps` through `PropertyRef` borrows. Each batch gets its own
 schema table. The spill deduplicates tables by content, and reload copies
 each table once per spill segment.
 
-The scan trusts the buffer: it borrows strings with `from_utf8_unchecked`.
+That read trusts the bytes: it borrows strings with `from_utf8_unchecked`.
 The proof is the construction boundary. Only the typed writers in
 `packed_props.rs` and `arrow.rs` produce bytes, each from a `&str`, Arrow's
 UTF-8 `Display` or `serde_json` output, and `Row::finish` asserts (panics on) a table
-whose width differs from the columns written, an internal invariant. The one constructor for
-arbitrary bytes, `PackedProps::from_spill`, validates every tag, length,
-bool and UTF-8 run, and rejects trailing bytes. A value or row over 4 GiB
+whose width differs from the columns written, an internal invariant. Bytes
+from the spill pass `packed_props::validate` in `Run::read`, which checks every
+tag, length, bool and UTF-8 string, and rejects trailing bytes. A value or row over 4 GiB
 fails the export with an error, since the lengths are `u32`.
 
-The member spill is **process-private**. A spilled member stores its
-fixed header, a `u32` index into the store's schema tables, the row length
-and the row bytes verbatim, then its geometry. The tables stay in memory
+The member spill is **process-private**. A spilled run stores a `u32` index
+into the store's schema tables, its records and its bytes verbatim. The tables
+stay in memory
 beside the spill file (`SpillNames`), so a segment cannot be decoded by
 another process or version, and the file is never reused. Reload checks the
-table index, every row (through `from_spill`) and every count against the
+table index, every row (`validate`), every span and every count against the
 bytes left, and a corrupt segment is an `ExportError`, never a panic.
 
 Feature→tile splitting takes one of two paths, chosen per feature by the
@@ -778,10 +788,10 @@ the slowest tile of the wave before. With more, Moldova parcels at
 with one full wave.
 
 A coarse wave that stalls on a slow partition does not hold back the finer
-levels: they encode, and their tiles wait in `GroupCommit` for its
-write. So that this queue stays bounded, each encoded partition keeps a share
+levels: they encode, and their tiles wait in `GroupCommit` for the write of
+every earlier partition. So that this queue stays bounded, each encoded partition keeps a share
 of the cap in place of its members, in the same step that releases them, until
-its wave is written (`InFlight::queued_share`): the tiles' bytes at the member
+it is written (`InFlight::queued_share`): the tiles' bytes at the member
 price the cap was sized at, or the partition's members when that price is
 unknown.
 
@@ -807,8 +817,10 @@ The collect stays off the Rayon pool because the read blocks on a
 channel. In a Rayon task it would park a worker, and a worker waiting in a
 nested join could pick up another level's read and block under it.
 
-`GroupCommit` writes each level as soon as it and every coarser level of the
-group are encoded, then takes a due checkpoint. Every tile id at zoom `z` is
+`GroupCommit` writes each partition as soon as it and every earlier one of the
+group are encoded (#922), and takes a due checkpoint after a level's last. While
+the last checkpoint's archive is still readable it waits for a whole wave,
+since the next write ends that. Every tile id at zoom `z` is
 below every id at `z + 1`, so the writer still sees ascending ids and the
 archive is byte-identical to a serial export
 (`concurrent_levels_are_byte_identical_to_serial`,
@@ -825,6 +837,10 @@ more members. A coarse zoom has a few very large tiles (one z3 tile on
 madagascar-adm4 is 489 KB), and the per-tile parallel section otherwise ran
 each one on a single thread. The threshold counts vertices because the
 encode cost follows them, so a tile of a few large polygons qualifies.
+A polygon union of 65,536 edges or more runs `i_overlay`'s parallel solver on a
+pool of its own, of at most 16 threads, while its worker sleeps (#922).
+All giant unions together get at most as many threads as there are workers, so
+a run has at most twice `--workers` threads busy, under `bounded` too.
 It is well above the size where the parallel encode breaks even. The
 geometry encode is pure per member. Tag interning stays serial in member order, so the key and value
 tables, and so the bytes, do not change. The gzip of one tile stays
@@ -1375,7 +1391,7 @@ from `overview::export`):
 2. **Input validity.** O(n) degenerate/duplicate-vertex checks plus, unless
    the feature was proven simple once per feature (`geometry_is_simple`,
    #237), the self-crossing test. That test checks only edge pairs whose
-   bounding boxes meet (the shared `box_pairs.rs` sweep, #832, which
+   bounding boxes meet (the shared `box_pairs.rs` search, #832, which
    replaced the #241 `geo` sweep). A ring that fails
    goes straight to `ioverlay_clip::clip_polygon_ioverlay`
    (`OverlayRule::Intersect`, `FillRule::EvenOdd`).
@@ -1661,32 +1677,22 @@ is either `127 + root + metadata + leaves + tile_data` **or**
 is the only gap an archive may contain, which is exactly what this layout uses.
 
 The cost is a 16 KiB floor on archive size (a 1.6 KB export becomes 17.8 KB)
-and a spool that lives beside the output rather than in `TMPDIR`. Ordering
-gives crash-consistency for free: the tail is flushed before the prefix that
-points at it, and the prefix lives entirely below offset 16384, so a torn
+and a spool that lives beside the output rather than in `TMPDIR`. The order of
+the writes keeps the file consistent when the process is killed: the tail is
+written before the prefix that points at it, and the prefix lives entirely below offset 16384, so a torn
 prefix write cannot touch a tile byte — the next checkpoint rebuilds both.
 Symmetrically, the first tile appended after a checkpoint zeroes the prefix's
 magic before writing a byte, which is what keeps the salvage file either valid
 or *detectably* invalid rather than valid-looking and wrong (see the checkpoint
 section above). One `open`+`write` per checkpoint interval, not per tile.
 
-**Background writeback.** On Linux, a tail-layout writer also runs one thread that
-`fdatasync`s `<output>.partial` each time another 8 MiB of tiles reaches the
-file, so the kernel writes the archive while export still computes. Without
-it, `finalize`'s sync waited on the whole archive's dirty pages at the end
-(ea145e7c). Durability is unchanged: the
-thread stops before every assembly (a checkpoint restarts it), and the tail
-sync and then the prefix sync still run in that order. Its first sync error
-fails that checkpoint or `finalize` and stays latched for every later one,
-because a writeback error reported to its descriptor might not reach the
-assembly's own sync. A `sync_file_range` on the appending thread was
-measured too: it blocked that serial thread in block-layer throttling.
-On other platforms there is no thread and finalize syncs as before:
-macOS `sync_data` is `F_FULLFSYNC` and Windows' is `FlushFileBuffers`, full
-drive-cache flushes too costly every 8 MiB, and the gain was only measured
-on Linux. The thread only saves time, so if it cannot start (spawn or
-descriptor dup failing) the writer logs a warning once and carries on
-without it.
+**No sync (#922).** Neither `finalize` nor a checkpoint waits for the disk, so
+a power cut soon after a run can lose the finished file. This is deliberate:
+the wait cost every run time, and a run can be repeated. A killed
+process loses nothing it wrote, since the page cache outlives it. A write that
+fails, as on a full disk, still fails the run before the rename. On a network
+file system that reports such an error only at `close` or `fsync`, it can go
+unseen.
 
 Export's PMTiles v3 writer streams tile data to a temp file, builds the
 directory incrementally, and deduplicates tiles by XXH3 hash → file offset.
@@ -1733,7 +1739,9 @@ crates/core/src/
 │   ├── export/plan.rs  #   Level zooms, wave sizing, density guard
 │   ├── export/driver.rs #  Level-group schedule and admission, level driver, tile writes
 │   ├── export/store.rs #   Members, the member store and its spill format
+│   ├── export/run.rs   #   Runs of members, as the stores and the spill hold them
 │   ├── export/scan.rs  #   Scan pass: per-tile counts, partitions, the #768 valve prediction and its price samples
+│   ├── export/tally.rs #   The same scan, taken while pass 2 draws the rows
 │   ├── export/valve_predict.rs # #768 predictor state and the valve floors' fade
 │   ├── export/collect.rs # Level reads, the coarse levels' shared read, clip, tile fan-out, world-edge wrap
 │   ├── export/encode.rs #  Within-tile order, MVT encode, joined-tile fitter
@@ -1798,9 +1806,11 @@ crates/core/src/
 │                       # hold and deep collection nesting, which abort the
 │                       # reader (#632)
 ├── clip.rs             # Geometry clipping (dispatcher)
-├── box_pairs.rs        # The one sweep for pairs of boxes that meet: edge
+├── box_pairs.rs        # The one search for pairs of boxes that meet: edge
 │                       # and part pairs for the validity and crossing
-│                       # checks, and the coverage fill's touching shapes
+│                       # checks, and the coverage fill's touching shapes. A
+│                       # tree over runs of neighbours, or a sweep where the
+│                       # list has no spatial order (#922)
 ├── ioverlay_clip.rs    # i_overlay-based robust polygon clipping
 ├── sutherland_hodgman.rs # O(n) polygon clipping for axis-aligned rectangles
 ├── covering.rs         # bbox covering metadata, row-group bounds
