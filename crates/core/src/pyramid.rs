@@ -2456,15 +2456,8 @@ fn check_archive_band(
     }
     let fields = archive.fields.as_object().into_iter();
     held.extend(fields.flat_map(|fields| fields.keys().cloned()));
-    let undeclared = archive.fields.as_object().is_none_or(|f| f.is_empty());
     for name in &opts.export.string_properties {
-        // An archive without field metadata may hold any name.
-        let kept = if undeclared {
-            held.insert(name.clone());
-            Some("an unknown type".to_string())
-        } else {
-            archive.fields.get(name).map(field_type_str)
-        };
+        let kept = archive.fields.get(name).map(field_type_str);
         if let Some(kept) = kept.filter(|ty| ty != "String") {
             diagnostics.once(Diagnostic::StringPropertyNotApplied {
                 count: 1,
@@ -6968,6 +6961,22 @@ mod tests {
         for part in ["band \"c\"", "\"kind:zzz\" is not", "\"kind:a\""] {
             assert!(err.to_string().contains(part), "{err}");
         }
+        // Before a later band is read: this one's rows are not readable.
+        let broken = dir.path().join("broken.parquet");
+        let mut bytes = std::fs::read(&pop).unwrap();
+        bytes[4..200].fill(0xff);
+        std::fs::write(&broken, bytes).unwrap();
+        let bands = [
+            Band::new(&kinds, "c", 0, 1).with_cells(CellSystem::Grid),
+            Band::new(&broken, "p", 2, 3),
+        ];
+        let opts = PyramidOptions {
+            export: text("kind:zzz"),
+            cluster_categories: Some("kind".into()),
+            ..Default::default()
+        };
+        let err = build_pyramid(&bands, &dir.path().join("early.pmtiles"), &opts).unwrap_err();
+        assert!(err.to_string().contains("\"kind:zzz\" is not"), "{err}");
 
         let tiled = [Band::new(&pop, "x", 0, 1)];
         let (reused, _) = build(&tiled, "number.pmtiles", ExportOptions::default()).unwrap();
