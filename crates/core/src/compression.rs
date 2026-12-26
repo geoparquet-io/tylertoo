@@ -306,6 +306,9 @@ fn decompress_zstd(data: &[u8], max_out: u64) -> io::Result<Vec<u8>> {
     read_capped(zstd::stream::read::Decoder::new(data)?, max_out, "zstd")
 }
 
+/// The most bytes of scratch [`compress_gzip`] keeps a thread between tiles.
+const MAX_GZIP_SCRATCH: usize = 1 << 20;
+
 /// Compress data with gzip: libdeflate at level 6. Its output is plain
 /// gzip (RFC 1952) like zlib's, 0.5-1.8% smaller per archive than zlib-rs at
 /// the same level, in less CPU. A tile is compressed whole, which is the
@@ -314,18 +317,31 @@ fn compress_gzip(data: &[u8], _: ()) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     gzip_counter::note();
     use libdeflater::{CompressionLvl, Compressor};
+    use std::cell::RefCell;
 
-    let level = CompressionLvl::new(6).expect("6 is a libdeflate level");
-    let mut compressor = Compressor::new(level);
-    let mut out = vec![0; compressor.gzip_compress_bound(data.len())];
-    let len = compressor
-        .gzip_compress(data, &mut out)
-        .map_err(io::Error::other)?;
-    out.truncate(len);
-    // The buffer was sized for the worst case, about the raw tile; callers
-    // keep compressed tiles in memory, so keep only the compressed bytes.
-    out.shrink_to_fit();
-    Ok(out)
+    thread_local! {
+        static SCRATCH: RefCell<(Compressor, Vec<u8>)> = RefCell::new((
+            Compressor::new(CompressionLvl::new(6).expect("6 is a libdeflate level")),
+            Vec::new(),
+        ));
+    }
+    SCRATCH.with_borrow_mut(|(compressor, scratch)| {
+        let bound = compressor.gzip_compress_bound(data.len());
+        if scratch.len() < bound {
+            scratch.resize(bound, 0);
+        }
+        let len = compressor
+            .gzip_compress(data, scratch)
+            .map_err(io::Error::other)?;
+        // PERF (#922): callers keep compressed tiles in memory, so they get a
+        // buffer of the exact size. Shrinking one sized for the worst case,
+        // about the raw tile, leaves up to twice the bytes in place.
+        let out = scratch[..len].to_vec();
+        if bound > MAX_GZIP_SCRATCH {
+            *scratch = Vec::new();
+        }
+        Ok(out)
+    })
 }
 
 /// An upper bound on [`compress`]'s gzip output for `raw_len` input bytes,
