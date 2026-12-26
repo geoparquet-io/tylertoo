@@ -9574,7 +9574,14 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
         compressed_tile_size_limit: None,
         ..Default::default()
     };
-    let (_, members) = export_pmtiles_for_join(input.path(), output.path(), &opts, &[2]).unwrap();
+    let (_, members) = export_pmtiles_for_join(
+        input.path(),
+        output.path(),
+        &opts,
+        &[2],
+        &crate::diagnostics::Diagnostics::default(),
+    )
+    .unwrap();
     let tiles = stored_tiles(&std::fs::read(output.path()).unwrap());
     let raw = compression::decompress(
         tiles.values().next().unwrap(),
@@ -12488,6 +12495,33 @@ fn string_property_writes_wide_integers_as_exact_text() {
     assert_eq!(fields.get("rank").map(String::as_str), Some("Number"));
 }
 
+/// #953: a whole float reads as an integer does. A cell band's sum is a
+/// double, and the feature zooms write the same column as integers.
+#[test]
+fn string_property_writes_whole_floats_without_a_fraction() {
+    let f64s = [
+        (Some(2385.0), Some("2385")),
+        (Some(-0.0), Some("0")),
+        (Some(5e18), Some("5000000000000000000")),
+        (Some(0.5), Some("0.5")),
+        (Some(1e300), Some("1e300")),
+        (Some(f64::NAN), Some("NaN")),
+        (None, None),
+    ];
+    let (values, expected): (Vec<_>, Vec<_>) = f64s.into_iter().unzip();
+    let plain = Arc::new(arrow_array::Float64Array::from(values)) as ArrayRef;
+    let keys = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+    let dictionary = arrow_cast::cast(&plain, &keys).unwrap();
+    for col in [plain, dictionary] {
+        let text = columns::as_text(&col).unwrap();
+        assert_eq!(text.as_string::<i32>().iter().collect::<Vec<_>>(), expected);
+    }
+    let f32s = Arc::new(arrow_array::Float32Array::from(vec![2.0, 0.1])) as ArrayRef;
+    let text = columns::as_text(&f32s).unwrap();
+    let text: Vec<_> = text.as_string::<i32>().iter().flatten().collect();
+    assert_eq!(text, ["2", "0.1"]);
+}
+
 /// #942: `--string-property` names published properties; a name the export
 /// does not publish is a typo and fails before any tile is written.
 #[test]
@@ -12643,11 +12677,11 @@ fn wide_integer_property_is_reported_once_per_export() {
     assert_eq!(wide(&report), vec![]);
 }
 
-/// #942: an MLT tile keeps an integer past 2^53 as a 64-bit column, which
-/// GL JS reads exactly (as a `BigInt`), so the MVT-only warning stays quiet.
+/// #953: GL JS 6.21 and later turns an MLT `BigInt` property into a number,
+/// and every version does so for a feature id, so MLT warns as MVT does.
 #[cfg(feature = "mlt")]
 #[test]
-fn wide_integer_property_is_not_reported_for_mlt() {
+fn wide_integers_are_reported_for_mlt() {
     use crate::diagnostics::Diagnostic;
 
     let big = (1_i64 << 62) + 1;
@@ -12660,11 +12694,104 @@ fn wide_integer_property_is_not_reported_for_mlt() {
     let mlt = ExportOptions::default().with_tile_format(TileFormat::Mlt);
     let report = export_pmtiles(tin.path(), tout.path(), &mlt).unwrap();
     assert!(
-        !report
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
         "{:?}",
         report.diagnostics
     );
+    let as_id = ExportOptions {
+        feature_id: Some("id".into()),
+        ..mlt
+    };
+    let report = export_pmtiles(tin.path(), tout.path(), &as_id).unwrap();
+    assert!(
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideFeatureId { .. })),
+        "{:?}",
+        report.diagnostics
+    );
+    // MLT holds the value itself, exact to -2^53; MVT's zigzag form is not.
+    let wide = |id: i64, format: TileFormat| {
+        let point = Geometry::Point(Point::new(-3.7, 40.0));
+        write_fixture(tin.path(), &[(vec![id], vec![point])]);
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        (report.diagnostics.iter()).any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. }))
+    };
+    let below = -(1_i64 << 52) - 1;
+    assert!(wide(below, TileFormat::Mvt));
+    assert!(!wide(below, TileFormat::Mlt));
+    assert!(wide(-(1_i64 << 53) - 1, TileFormat::Mlt));
+    // Merged lines give the finest level names of its own.
+    let (lines, overview) = (
+        tempfile::NamedTempFile::new().unwrap(),
+        tempfile::NamedTempFile::new().unwrap(),
+    );
+    let line = |x: f64| LineString::from(vec![(x, 10.0), (x + 5.0, 10.0)]);
+    crate::overview::testutil::write_input_columns(
+        lines.path(),
+        &[0.0, 5.0].map(|x| Some(Geometry::LineString(line(x)))),
+        false,
+        vec![(
+            Field::new("wide", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![below, below])),
+        )],
+    );
+    let converted = crate::overview::convert::ConvertOptions::pre_964().with_levels(
+        crate::overview::convert::LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 1,
+        },
+    );
+    crate::overview::convert::convert_to_overviews(lines.path(), overview.path(), &converted)
+        .unwrap();
+    for (format, warns) in [(TileFormat::Mvt, true), (TileFormat::Mlt, false)] {
+        let options = ExportOptions::default().with_tile_format(format);
+        let report = export_pmtiles(overview.path(), tout.path(), &options).unwrap();
+        assert!(decoded_coalesced_counts(tout.path()).contains(&(0, Some(2))));
+        assert_eq!(
+            (report.diagnostics.iter())
+                .any(|d| matches!(d, Diagnostic::WideIntegerProperty { .. })),
+            warns,
+            "{format}"
+        );
+    }
+}
+
+/// #953: a `--feature-id` past 2^53 is reported once, however many levels
+/// hold it, and one at 2^53, which a double holds exactly, is not.
+#[test]
+fn wide_feature_id_is_reported_once_past_the_edge() {
+    use crate::diagnostics::Diagnostic;
+
+    let edge = 1_i64 << 53;
+    let point = |x: f64| Geometry::Point(Point::new(x, 40.0));
+    for (fine, expected) in [(edge, 0), (edge + 1, 1)] {
+        let tin = tempfile::NamedTempFile::new().unwrap();
+        write_fixture(
+            tin.path(),
+            &[
+                (vec![fine], vec![point(-3.7)]),
+                (vec![1, fine], vec![point(-3.6), point(-3.7)]),
+            ],
+        );
+        let tout = tempfile::NamedTempFile::new().unwrap();
+        let options = ExportOptions {
+            feature_id: Some("id".into()),
+            ..ExportOptions::default()
+        };
+        let report = export_pmtiles(tin.path(), tout.path(), &options).unwrap();
+        let wide: Vec<_> = (report.diagnostics.iter())
+            .filter(|d| {
+                matches!(
+                    d,
+                    Diagnostic::WideFeatureId { .. } | Diagnostic::WideIntegerProperty { .. }
+                )
+            })
+            .collect();
+        assert_eq!(wide.len(), expected, "{fine}: {wide:?}");
+        if let [event] = wide[..] {
+            assert!(
+                matches!(event, Diagnostic::WideFeatureId { name, count: 1, .. } if name == "id")
+            );
+        }
+    }
 }

@@ -510,7 +510,7 @@ pub struct ExportOptions {
             &["web", "native", "min-size", "diffable", "fast-encoding"]
         )
     ))]
-    #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since GL JS reads {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since older MapLibre GL JS versions read {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
     pub mlt_profile: MltProfile,
     /// Experimental (#750): draw, under each tile's own features below the
     /// finest zoom, the area its child tiles cover, built from the finest
@@ -708,7 +708,7 @@ pub struct ExportOptions {
     ///
     /// Default `None`: features have no MVT id.
     #[cfg_attr(feature = "cli", arg(long, value_name = "COLUMN"))]
-    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. By default features have no id", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as the MVT feature id for `setFeatureState` across tiles and zooms. Every row must contain 0 to 2^64-1. For IDs past 2^53, use `--string-property` with MapLibre `promoteId` instead. By default features have no id", long_help = None))]
     pub feature_id: Option<String>,
     /// Properties written as text in every tile (tippecanoe's
     /// `-T NAME:string`). For 64-bit ids such as quadbin or S2 cells:
@@ -1757,12 +1757,14 @@ pub fn predicted_valve_floors(
 }
 
 /// Intermediate archives run their ordinary valves; only over-limit tile
-/// reporting at shared zooms belongs to the merge.
+/// reporting at shared zooms belongs to the merge. The user warnings `run`
+/// has logged are not repeated.
 pub(crate) fn export_pmtiles_for_join(
     input: &Path,
     output: &Path,
     options: &ExportOptions,
     shared_zooms: &[u8],
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<(ExportReport, JointMembers), ExportError> {
     let config = options.validate()?;
     export_pmtiles_validated(
@@ -1772,7 +1774,7 @@ pub(crate) fn export_pmtiles_for_join(
         DEFAULT_PARTITION_TARGET,
         &Pass2Knobs::production(false, None),
         &mut export_budget(),
-        shared_zooms,
+        (shared_zooms, run),
     )
     .map(|run| (run.report, run.joint_members))
 }
@@ -2046,7 +2048,7 @@ fn export_pmtiles_run(
         partition_target,
         knobs,
         &mut budget,
-        &[],
+        (&[], &crate::diagnostics::Diagnostics::default()),
     )
 }
 
@@ -2061,9 +2063,9 @@ fn export_pmtiles_validated(
     partition_target: usize,
     knobs: &Pass2Knobs,
     budget: &mut MemoryBudget,
-    shared_zooms: &[u8],
+    (shared_zooms, run): (&[u8], &crate::diagnostics::Diagnostics),
 ) -> Result<Pass2Run, ExportError> {
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
+    let diagnostics = &crate::diagnostics::Diagnostics::default().logging_with(run);
     super::memory_limit::memory_diagnostic(diagnostics);
     diagnostics.set_python_loss_budget(budget.python_loss_allowance());
     let options = config.options();
@@ -2182,6 +2184,12 @@ fn export_pmtiles_validated(
         options,
         &level_zooms,
     )?;
+    if let Some(fid) = feature_id.as_ref().filter(|fid| fid.wide) {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideFeatureId {
+            count: 1,
+            name: fid.name.clone(),
+        });
+    }
     let fit_member_bytes = export_member_bytes(&reader, &published, mean_member_bytes);
     let member = export_member_price(&reader, &published, mean_member_bytes, options);
     let sampled = sampled_member_bytes(&reader, &published)?;
@@ -2580,7 +2588,9 @@ fn export_pmtiles_validated(
         },
         diagnostics,
     );
-    report_wide_integer_properties(&published, options.tile_format, diagnostics);
+    for name in published.wide_integer_columns() {
+        diagnostics.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
+    }
 
     #[cfg(test)]
     let work = work.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2630,22 +2640,6 @@ fn export_pmtiles_validated(
         #[cfg(test)]
         per_zoom: progress.profile.per_zoom.clone(),
     })
-}
-
-/// Name, once each, the properties an MVT export wrote as numbers past 2^53
-/// (#942). An MLT tile keeps such a column 64-bit, which GL JS reads
-/// exactly, as a `BigInt`; only MVT's doubles round it.
-fn report_wide_integer_properties(
-    published: &PublishedNames,
-    format: TileFormat,
-    sink: &crate::diagnostics::Diagnostics,
-) {
-    if !matches!(format, TileFormat::Mvt) {
-        return;
-    }
-    for name in published.wide_integer_columns() {
-        sink.once(crate::diagnostics::Diagnostic::WideIntegerProperty { count: 1, name });
-    }
 }
 
 impl ExportReport {

@@ -719,6 +719,11 @@ pub tylertoo_core::Diagnostic::SavedPlan::count: usize
 pub tylertoo_core::Diagnostic::SavedPlan::diagnostics: alloc::vec::Vec<tylertoo_core::Diagnostic>
 #[non_exhaustive] pub tylertoo_core::Diagnostic::SharedBordersUnpinned
 pub tylertoo_core::Diagnostic::SharedBordersUnpinned::count: usize
+#[non_exhaustive] pub tylertoo_core::Diagnostic::StringPropertyNotApplied
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::band: alloc::string::String
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::count: usize
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::kept: core::option::Option<alloc::string::String>
+pub tylertoo_core::Diagnostic::StringPropertyNotApplied::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::TilesOverLimit
 pub tylertoo_core::Diagnostic::TilesOverLimit::count: usize
 pub tylertoo_core::Diagnostic::TilesOverLimit::largest: alloc::vec::Vec<tylertoo_core::LargestTile>
@@ -742,6 +747,9 @@ pub tylertoo_core::Diagnostic::ValveDropped::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::count: usize
 pub tylertoo_core::Diagnostic::ValveFloorsShed::predictor: bool
 pub tylertoo_core::Diagnostic::ValveFloorsShed::scope: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::Diagnostic::WideFeatureId
+pub tylertoo_core::Diagnostic::WideFeatureId::count: usize
+pub tylertoo_core::Diagnostic::WideFeatureId::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::Diagnostic::WideIntegerProperty
 pub tylertoo_core::Diagnostic::WideIntegerProperty::count: usize
 pub tylertoo_core::Diagnostic::WideIntegerProperty::name: alloc::string::String

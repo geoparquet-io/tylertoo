@@ -4525,12 +4525,14 @@ pub(crate) fn convert_to_overviews_source_shape(
 
 /// [`convert_to_overviews`] for a caller that exports the result to `archive`
 /// while the intermediate still exists (a pyramid band), so the disk preflight
-/// prices that archive, whose tiles have `extent` units.
+/// prices that archive, whose tiles have `extent` units. The user warnings
+/// `run` has logged are not repeated.
 pub(crate) fn convert_to_overviews_for_archive(
     input: &Path,
     (output_path, extent): (&Path, u32),
     options: &ConvertOptions,
     archive: &Path,
+    run: &crate::diagnostics::Diagnostics,
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
     convert_to_overviews_source_diagnostics(
@@ -4538,7 +4540,7 @@ pub(crate) fn convert_to_overviews_for_archive(
         output_path,
         options,
         super::stream::FileShape::of(false, extent),
-        &crate::diagnostics::Diagnostics::default(),
+        &crate::diagnostics::Diagnostics::default().logging_with(run),
         Some(archive),
     )
 }

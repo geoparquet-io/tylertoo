@@ -68,9 +68,11 @@ Args:
     partition_wave: See `export_pmtiles()`.
     feature_id: See `export_pmtiles()`. Every GeoParquet band must
         have the column.
-    string_properties: See `export_pmtiles()`. Every GeoParquet band
-        must have each column; a cell band writes as text the ones its
-        cells hold, such as `point_count`.
+    string_properties: See `export_pmtiles()`. At least one band must
+        have each column. GeoParquet bands without it omit the option
+        with a warning; pre-tiled PMTiles bands keep existing types and
+        warn if the property is not text. A cell band writes as text the
+        columns its cells hold, such as `point_count`.
     include_properties: Keep only these properties in the tiles of
         GeoParquet bands. `[]` keeps none.
     exclude_properties: Drop these properties from the tiles of

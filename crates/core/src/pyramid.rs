@@ -31,6 +31,7 @@ use crate::atomic_output::Reserved;
 use crate::archive_index::{ArchiveIndex, MergedTiles, TileRef};
 use crate::compression::{self, Compression, MAX_INTERNAL_BYTES, MAX_TILE_BYTES};
 use crate::dedup::TileHasher;
+use crate::diagnostics::Diagnostic;
 use crate::input::{redact_query, url_scheme};
 use crate::overview::cells::{CellRollup, CellSystem};
 use crate::overview::config::{check_ignored_export_fields, ExportField};
@@ -1950,6 +1951,9 @@ pub struct PyramidOptions {
     pub convert: ConvertOptions,
     /// Export knobs applied to every source band, with the band's own layer
     /// name substituted for [`ExportOptions::layer_name`].
+    /// Each `string_properties` column must appear in at least one band.
+    /// GeoParquet bands without it omit the option with a warning; pre-tiled
+    /// bands keep existing types and warn if the property is not text.
     #[cfg_attr(feature = "cli", arg(skip = Self::default().export))]
     pub export: ExportOptions,
     /// Directory for the per-band intermediates (one overview GeoParquet and
@@ -2119,11 +2123,16 @@ impl PyramidOptions {
             PyramidError::InvalidConfig(crate::InvalidConfigError::BandConvertOptions(Box::new(e)))
         })?;
         check_ignored_export_fields(&self.export, "pyramid", &PYRAMID_IGNORED_EXPORT_FIELDS)?;
-        crate::overview::cells::check_rollup_columns(CellRollup {
+        crate::overview::cells::check_rollup_columns(self.cell_rollup())?;
+        Ok(())
+    }
+
+    /// What every cell band rolls up.
+    fn cell_rollup(&self) -> CellRollup<'_> {
+        CellRollup {
             accumulate: &self.accumulate,
             categories: self.cluster_categories.as_deref(),
-        })?;
-        Ok(())
+        }
     }
 }
 
@@ -2250,20 +2259,11 @@ fn build_pyramid_validated(
     // per Archive band is the cheaper half of that trade — it is bounded by
     // the directories alone, never the tile bodies, and it buys failing
     // before any band is converted or any tile is read.
+    // The properties the bands not tiled from their own columns hold.
+    let mut held: BTreeSet<String> = BTreeSet::new();
     for (band, kind) in bands.iter().zip(&kinds) {
         if *kind == BandSource::Archive {
-            let archive = BandArchive::open(&band.input, &band.layer, diagnostics)?;
-            check_band_zoom_range(band, &archive, opts.allow_missing_zooms, diagnostics)?;
-            // Before any band is tiled, which would otherwise be wasted on
-            // a merge that refuses the mix.
-            let tile_type = archive.index.header().tile_type;
-            if tile_type != opts.export.tile_format.tile_type() {
-                return Err(PyramidError::BandMismatch(format!(
-                    "band {}: holds {tile_type:?} tiles, but --tile-format is {}",
-                    band_label(band),
-                    opts.export.tile_format
-                )));
-            }
+            check_archive_band(band, opts, &mut held, diagnostics)?;
         }
     }
 
@@ -2283,7 +2283,7 @@ fn build_pyramid_validated(
 
     // #949: the export's columns too, from each GeoParquet band's footer. A
     // cell band takes only the names its tables hold.
-    check_band_columns(bands.iter().zip(&kinds), opts)?;
+    let exports = band_exports(bands, &kinds, opts, &mut held, diagnostics)?;
 
     // Keeps every intermediate alive for the merge and unlinks them on drop —
     // including the early-return paths below. TempPaths, not open
@@ -2294,7 +2294,7 @@ fn build_pyramid_validated(
     let mut joint_sources = Vec::with_capacity(bands.len());
     let shared_zooms = shared_cap_zooms(bands, &opts.export);
 
-    for (band, kind) in bands.iter().zip(&kinds) {
+    for (i, ((band, kind), export)) in bands.iter().zip(&kinds).zip(&exports).enumerate() {
         if *kind == BandSource::Archive {
             log::info!(
                 "[pyramid] z{}-{} layer {:?}: using the pre-tiled archive {}",
@@ -2332,26 +2332,32 @@ fn build_pyramid_validated(
                 error,
             })
         };
-        let tile =
-            |input: &Path, (lo, hi): (u8, u8), convert: &ConvertOptions, export: &ExportOptions| {
-                tile_source_band(
-                    input,
-                    &band.layer,
-                    (lo, hi),
-                    convert,
-                    opts,
-                    diagnostics,
-                    &SourceBandWork {
-                        named: &named,
-                        shared_zooms: &shared_zooms,
-                        export,
-                    },
-                )
-            };
+        let later = &exports[i + 1..];
+        let tile = |input: &Path,
+                    (lo, hi): (u8, u8),
+                    convert: &ConvertOptions,
+                    export: &ExportOptions,
+                    held: &mut BTreeSet<String>| {
+            tile_source_band(
+                input,
+                band,
+                (lo, hi),
+                convert,
+                opts,
+                diagnostics,
+                SourceBandWork {
+                    named: &named,
+                    shared_zooms: &shared_zooms,
+                    export,
+                    held,
+                    later,
+                },
+            )
+        };
 
         let range = (band.min_zoom, band.max_zoom);
         let (archive, retained) = match band.cells {
-            None => tile(&band.input, range, &opts.convert, &opts.export)?,
+            None => tile(&band.input, range, &opts.convert, export, &mut held)?,
             Some(system) => {
                 // #332: one cell table per zoom, each tiled verbatim at its
                 // own zoom, then stitched into the band's one archive.
@@ -2359,10 +2365,7 @@ fn build_pyramid_validated(
                     .map(|_| named(".parquet"))
                     .collect::<Result<Vec<_>, _>>()?;
                 let paths: Vec<&Path> = tables.iter().map(|t| &**t).collect();
-                let rollup = CellRollup {
-                    accumulate: &opts.accumulate,
-                    categories: opts.cluster_categories.as_deref(),
-                };
+                let rollup = opts.cell_rollup();
                 let resources = cell_resources(opts);
                 let source = crate::input_set::ConvertSource::resolve_path(&band.input)
                     .map_err(|e| PyramidError::band_convert(band.layer.clone(), e.into()))?;
@@ -2378,10 +2381,17 @@ fn build_pyramid_validated(
                 )
                 .map_err(|error| PyramidError::band_convert(band.layer.clone(), error))?;
                 let verbatim = resources.verbatim();
+                let exports = (tables.iter())
+                    .map(|table| cell_table_export(table, &band.layer, export, &mut held))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for name in &export.string_properties {
+                    if !exports.iter().any(|t| t.string_properties.contains(name)) {
+                        cells_lack(name, band, &held, later, diagnostics)?;
+                    }
+                }
                 let mut zooms = Vec::with_capacity(tables.len());
-                for (z, table) in (band.min_zoom..=band.max_zoom).zip(&tables) {
-                    let export = cell_table_export(table, &band.layer, &opts.export)?;
-                    zooms.push((z, tile(table, (z, z), &verbatim, &export)?));
+                for ((z, table), export) in (band.min_zoom..).zip(&tables).zip(&exports) {
+                    zooms.push((z, tile(table, (z, z), &verbatim, export, &mut held)?));
                 }
                 drop(tables);
                 let parts: Vec<Band> = zooms
@@ -2433,38 +2443,177 @@ fn build_pyramid_validated(
     Ok(report)
 }
 
-/// Refuse an export option naming a column a GeoParquet band will not have,
-/// before any band is tiled (#949). A `--feature-order` column a band lacks is
-/// not one: its export warns.
-fn check_band_columns<'a>(
-    bands: impl Iterator<Item = (&'a Band, &'a BandSource)>,
+/// Check that a pre-tiled `band` can join the merge, and add its properties
+/// to `held`, warning about each `--string-property` it holds as another
+/// type, which the merge copies as it is (#953).
+fn check_archive_band(
+    band: &Band,
     opts: &PyramidOptions,
+    held: &mut BTreeSet<String>,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), PyramidError> {
-    let export = &opts.export;
-    if export.feature_id.is_none()
-        && export.string_properties.is_empty()
-        && export.properties.is_identity()
-    {
-        return Ok(());
+    let archive = BandArchive::open(&band.input, &band.layer, diagnostics)?;
+    check_band_zoom_range(band, &archive, opts.allow_missing_zooms, diagnostics)?;
+    // Before any band is tiled, which would otherwise be wasted on
+    // a merge that refuses the mix.
+    let tile_type = archive.index.header().tile_type;
+    if tile_type != opts.export.tile_format.tile_type() {
+        return Err(PyramidError::BandMismatch(format!(
+            "band {}: holds {tile_type:?} tiles, but --tile-format is {}",
+            band_label(band),
+            opts.export.tile_format
+        )));
     }
-    for (band, _) in
-        bands.filter(|(band, kind)| **kind == BandSource::Source && band.cells.is_none())
-    {
-        let source = crate::input_set::ConvertSource::resolve_path(&band.input)
-            .map_err(|e| PyramidError::band_convert(band.layer.clone(), e.into()))?;
-        crate::overview::export::check_columns(
-            &source,
-            &opts.convert,
-            export,
-            crate::overview::export::AbsentOrder::Warn,
-        )
-        .map_err(|error| PyramidError::band_convert(band.layer.clone(), error))?
-        .map_err(|error| PyramidError::BandExport {
-            layer: band.layer.clone(),
-            error,
-        })?;
+    let fields = archive.fields.as_object().into_iter();
+    held.extend(fields.flat_map(|fields| fields.keys().cloned()));
+    for name in &opts.export.string_properties {
+        let kept = archive.fields.get(name).map(field_type_str);
+        if let Some(kept) = kept.filter(|ty| ty != "String") {
+            diagnostics.once(Diagnostic::StringPropertyNotApplied {
+                count: 1,
+                name: name.clone(),
+                band: band_label(band),
+                kept: Some(kept),
+            });
+        }
     }
     Ok(())
+}
+
+/// A `--string-property` that no band writes, beside the properties `held`.
+fn unknown_string_property(name: &str, layer: &str, held: &BTreeSet<String>) -> PyramidError {
+    let held: Vec<String> = held.iter().map(|name| format!("{name:?}")).collect();
+    PyramidError::BandExport {
+        layer: layer.to_string(),
+        error: ExportError::UnknownStringProperty {
+            name: name.to_string(),
+            available: held.join(", "),
+        },
+    }
+}
+
+/// The warning that `band` is tiled without the `--string-property` `name`.
+/// It gives the zooms: two bands of one file can differ in what they hold.
+fn band_lacks(name: &str, band: &Band) -> Diagnostic {
+    let (lo, hi) = (band.min_zoom, band.max_zoom);
+    Diagnostic::StringPropertyNotApplied {
+        count: 1,
+        name: name.to_string(),
+        band: format!("{} z{lo}-{hi}", band_label(band)),
+        kept: None,
+    }
+}
+
+/// Whether a band other than the one being tiled writes the
+/// `--string-property` `name`, or still may: one tiled before `later`
+/// `held` it, or one of the `later` exports asks for it.
+fn may_be_held(name: &str, held: &BTreeSet<String>, later: &[ExportOptions]) -> bool {
+    let asks = |export: &ExportOptions| export.string_properties.iter().any(|n| n == name);
+    held.contains(name) || later.iter().any(asks)
+}
+
+/// Warn that no table of the cell `band` has the `--string-property` `name`,
+/// or refuse a name that no other band can have.
+fn cells_lack(
+    name: &str,
+    band: &Band,
+    held: &BTreeSet<String>,
+    later: &[ExportOptions],
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<(), PyramidError> {
+    if !may_be_held(name, held, later) {
+        return Err(unknown_string_property(name, &band.layer, held));
+    }
+    diagnostics.once(band_lacks(name, band));
+    Ok(())
+}
+
+/// The options each band exports with, refusing one that names a column a
+/// GeoParquet band will not have, before any band is tiled (#949). A
+/// `--feature-order` column a band lacks is not one: its export warns. Nor is
+/// a `--string-property` that another band writes: a band without it is
+/// tiled without the option, with a warning (#953).
+///
+/// Each band's options keep the `--string-property` names it may write. The
+/// data settles some, a `COL:value` count or `coalesced_count`, so the build
+/// checks them again as each band is tiled ([`may_be_held`]). `held` has the
+/// properties of the pre-tiled bands, and gains the cell bands' fixed ones.
+fn band_exports(
+    bands: &[Band],
+    kinds: &[BandSource],
+    opts: &PyramidOptions,
+    held: &mut BTreeSet<String>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<Vec<ExportOptions>, PyramidError> {
+    let mut exports = vec![opts.export.clone(); bands.len()];
+    let names = &opts.export.string_properties;
+    if opts.export.feature_id.is_none() && names.is_empty() && opts.export.properties.is_identity()
+    {
+        return Ok(exports);
+    }
+    let mut absent: Vec<(&str, &Band, PyramidError)> = Vec::new();
+    for ((band, kind), export) in bands.iter().zip(kinds).zip(&mut exports) {
+        if *kind == BandSource::Archive {
+            export.string_properties.clear();
+            continue;
+        }
+        if band.cells.is_some() {
+            let rollup = opts.cell_rollup();
+            export.string_properties.retain(|name| rollup.holds(name));
+            held.extend(rollup.fixed_columns().map(str::to_string));
+            continue;
+        }
+        let source = crate::input_set::ConvertSource::resolve_path(&band.input)
+            .map_err(|e| PyramidError::band_convert(band.layer.clone(), e.into()))?;
+        let check = |export: &ExportOptions| {
+            crate::overview::export::check_columns(
+                &source,
+                &opts.convert,
+                export,
+                crate::overview::export::AbsentOrder::Warn,
+            )
+            .map_err(|error| PyramidError::band_convert(band.layer.clone(), error))
+        };
+        let failed = |error| PyramidError::BandExport {
+            layer: band.layer.clone(),
+            error,
+        };
+        export.string_properties.clear();
+        check(export)?.map_err(failed)?;
+        let mut kept = Vec::new();
+        for name in names {
+            export.string_properties = vec![name.clone()];
+            match check(export)? {
+                // The check passes over a category count, whatever the
+                // selection does with it.
+                Ok(()) if !export.properties.keeps(name) => {
+                    return Err(failed(ExportError::PropertyRequiredByKnob {
+                        name: name.clone(),
+                        knob: "--string-property".to_string(),
+                    }));
+                }
+                Ok(()) => kept.push(name.clone()),
+                Err(error @ ExportError::UnknownStringProperty { .. }) => {
+                    absent.push((name, band, failed(error)));
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        export.string_properties = kept;
+    }
+    let unheld = names.iter().find(|name| !may_be_held(name, held, &exports));
+    if let Some(name) = unheld {
+        return Err(
+            match absent.iter().position(|(absent, ..)| absent == name) {
+                Some(i) => absent.swap_remove(i).2,
+                None => unknown_string_property(name, &bands[0].layer, held),
+            },
+        );
+    }
+    for (name, band, _) in absent {
+        diagnostics.once(band_lacks(name, band));
+    }
+    Ok(exports)
 }
 
 /// The caller's resource settings for a cell band; the cell tables need no
@@ -2486,15 +2635,23 @@ fn cell_resources(opts: &PyramidOptions) -> ConvertOptions {
 
 /// The options the cell table at `table` exports with: the run's, less
 /// what names a column the table does not hold
-/// ([`crate::overview::cells::cell_table_export`]).
+/// ([`crate::overview::cells::cell_table_export`]). Adds the table's
+/// properties to `held`.
 fn cell_table_export(
     table: &Path,
     layer: &str,
     export: &ExportOptions,
+    held: &mut BTreeSet<String>,
 ) -> Result<ExportOptions, PyramidError> {
     let columns = crate::input_set::ConvertSource::resolve_path(table)
         .and_then(|table| table.schema())
         .map_err(|e| PyramidError::band_convert(layer.to_string(), e.into()))?;
+    let names = columns.fields().iter().map(|field| field.name());
+    held.extend(
+        names
+            .filter(|name| *name != crate::resolved_schema::DEFAULT_GEOMETRY_COLUMN)
+            .cloned(),
+    );
     Ok(crate::overview::cells::cell_table_export(export, &columns))
 }
 
@@ -2507,25 +2664,33 @@ struct SourceBandWork<'a> {
     /// spill: the run's for a source band, a cell table's for a cell band
     /// ([`crate::overview::cells::cell_table_export`]).
     export: &'a ExportOptions,
+    /// The properties of the bands so far, which gain the band's
+    /// `--string-property` ones.
+    held: &'a mut BTreeSet<String>,
+    /// The options of the bands after this one.
+    later: &'a [ExportOptions],
 }
 
-/// Tile one GeoParquet `input` into `layer` across zooms `lo..=hi`: the
+/// Tile one GeoParquet `input` into `band`'s layer across zooms `lo..=hi`: the
 /// ordinary convert → export chain, with intermediates from `named`. Returns
 /// the band's archive.
 fn tile_source_band(
     input: &Path,
-    layer: &str,
+    band: &Band,
     (lo, hi): (u8, u8),
     convert: &ConvertOptions,
     opts: &PyramidOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
-    work: &SourceBandWork<'_>,
+    work: SourceBandWork<'_>,
 ) -> Result<TiledSourceBand, PyramidError> {
     let SourceBandWork {
         named,
         shared_zooms,
         export,
-    } = *work;
+        held,
+        later,
+    } = work;
+    let layer = band.layer.as_str();
     let overview = named(".parquet")?;
     let archive = named(".pmtiles")?;
 
@@ -2541,15 +2706,20 @@ fn tile_source_band(
         memory_limit: opts.export.memory_limit,
         ..convert.clone()
     };
-    let report =
-        convert_to_overviews_for_archive(input, (&overview, export.extent), &convert, &archive)
-            .map_err(|error| PyramidError::BandConvert {
-                layer: layer.to_string(),
-                error,
-            })?;
+    let report = convert_to_overviews_for_archive(
+        input,
+        (&overview, export.extent),
+        &convert,
+        &archive,
+        diagnostics,
+    )
+    .map_err(|error| PyramidError::BandConvert {
+        layer: layer.to_string(),
+        error,
+    })?;
     diagnostics.extend(report.diagnostics);
 
-    let export = ExportOptions {
+    let mut export = ExportOptions {
         layer_name: layer.to_string(),
         // The band's own range, not a caller-wide value: a `min_zoom`
         // set on `opts.export` would apply to every band alike, and be
@@ -2563,16 +2733,31 @@ fn tile_source_band(
         metadata: TilesetMetadata::default(),
         ..export.clone()
     };
-    let (report, members) = crate::overview::export::export_pmtiles_for_join(
-        &overview,
-        &archive,
-        &export,
-        shared_zooms,
-    )
-    .map_err(|error| PyramidError::BandExport {
-        layer: layer.to_string(),
-        error,
-    })?;
+    let (report, members) = loop {
+        match crate::overview::export::export_pmtiles_for_join(
+            &overview,
+            &archive,
+            &export,
+            shared_zooms,
+            diagnostics,
+        ) {
+            Ok(done) => break done,
+            // The export refuses the name before it reads a row (#953).
+            Err(ExportError::UnknownStringProperty { name, .. })
+                if may_be_held(&name, held, later) =>
+            {
+                export.string_properties.retain(|n| *n != name);
+                diagnostics.once(band_lacks(&name, band));
+            }
+            Err(error) => {
+                return Err(PyramidError::BandExport {
+                    layer: layer.to_string(),
+                    error,
+                })
+            }
+        }
+    };
+    held.extend(export.string_properties.iter().cloned());
     diagnostics.extend(report.diagnostics);
     if !shared_zooms.iter().any(|&z| lo <= z && z <= hi) {
         return Ok((archive, Vec::new()));
@@ -4064,7 +4249,6 @@ fn finish_merge(
     writer.finalize(output).map_err(|e| Error::at(output, e))?;
 
     let sink = diagnostics;
-    use crate::diagnostics::Diagnostic;
     sink.record(Diagnostic::PyramidSharedTiles {
         count: per_band
             .iter()
@@ -4819,15 +5003,17 @@ mod tests {
             };
             let (archive, overviews) = tile_source_band(
                 &input,
-                "a",
+                &bands[0],
                 (0, 2),
                 &opts.convert,
                 &opts,
                 &crate::diagnostics::Diagnostics::default(),
-                &SourceBandWork {
+                SourceBandWork {
                     named: &named,
                     shared_zooms: &shared_zooms,
                     export: &opts.export,
+                    held: &mut BTreeSet::new(),
+                    later: &[],
                 },
             )
             .unwrap();
@@ -4871,15 +5057,17 @@ mod tests {
         crate::test_log::take_thread_lines();
         tile_source_band(
             &input,
-            "layer",
+            &Band::new(&input, "layer", 0, 2),
             (0, 2),
             &ConvertOptions::default(),
             &opts,
             &crate::diagnostics::Diagnostics::default(),
-            &SourceBandWork {
+            SourceBandWork {
                 named: &named,
                 shared_zooms: &[],
                 export: &opts.export,
+                held: &mut BTreeSet::new(),
+                later: &[],
             },
         )
         .unwrap();
@@ -6720,7 +6908,6 @@ mod tests {
                 feature_id: Some("pop".into()),
                 ..Default::default()
             },
-            ExportOptions::default().with_string_properties(vec!["pop".into()]),
             ExportOptions {
                 properties: include,
                 ..Default::default()
@@ -6732,6 +6919,289 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// #953: a `--string-property` one band holds is written as text there,
+    /// and the band without it is tiled as it is, with a warning. A name no
+    /// band holds is refused, and a pre-tiled band says what it keeps.
+    #[test]
+    fn a_string_property_applies_to_the_bands_that_hold_it() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let geoms = [Some(geo::Geometry::Point(geo::Point::new(10.0, 10.0)))];
+        let input = |column: &str| {
+            let input = dir.path().join(format!("{column}.parquet"));
+            let field = arrow_schema::Field::new(column, arrow_schema::DataType::Int64, false);
+            let values = Arc::new(arrow_array::Int64Array::from(vec![7]));
+            crate::overview::testutil::write_input_columns(
+                &input,
+                &geoms,
+                false,
+                vec![(field, values)],
+            );
+            input
+        };
+        let (pop, rank) = (input("pop"), input("rank"));
+        let kinds = dir.path().join("kinds.parquet");
+        let field = arrow_schema::Field::new("kind", arrow_schema::DataType::Utf8, false);
+        let values = Arc::new(arrow_array::StringArray::from(vec!["a"]));
+        crate::overview::testutil::write_input_columns(
+            &kinds,
+            &geoms,
+            false,
+            vec![(field, values)],
+        );
+        let build = |bands: &[Band], name: &str, export: ExportOptions| {
+            let output = dir.path().join(name);
+            let opts = PyramidOptions {
+                export,
+                work_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            build_pyramid(bands, &output, &opts).map(|report| {
+                let warned: Vec<_> = (report.diagnostics.into_iter())
+                    .filter(|d| matches!(d, Diagnostic::StringPropertyNotApplied { .. }))
+                    .map(|d| d.to_string())
+                    .collect();
+                (output, warned)
+            })
+        };
+        let text = |name: &str| ExportOptions::default().with_string_properties(vec![name.into()]);
+
+        let bands = [Band::new(&rank, "x", 0, 1), Band::new(&pop, "x", 2, 3)];
+        let (output, warned) = build(&bands, "mixed.pmtiles", text("pop")).unwrap();
+        let archive =
+            BandArchive::open(&output, "x", &crate::diagnostics::Diagnostics::silent()).unwrap();
+        assert_eq!(archive.fields["pop"], "String");
+        assert_eq!(archive.fields["rank"], "Number");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("rank.parquet"), "{warned:?}");
+
+        let err = build(&bands, "none.pmtiles", text("ppo")).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PyramidError::BandExport {
+                    error: ExportError::UnknownStringProperty { name, .. },
+                    ..
+                } if name == "ppo"
+            ),
+            "{err:?}"
+        );
+
+        // Nor does a set without a GeoParquet band drop a name in silence.
+        let refused = |bands: &[Band], name: &str| {
+            let err = build(bands, "refused.pmtiles", text(name)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name:?} is not a property")),
+                "{err}"
+            );
+        };
+        let cells = Band::new(&pop, "c", 0, 1).with_cells(CellSystem::Grid);
+        refused(std::slice::from_ref(&cells), "ppo");
+        // A category label is known once the cells are counted.
+        let counted = |name: &str| {
+            let opts = PyramidOptions {
+                export: text(name),
+                cluster_categories: Some("kind".into()),
+                ..Default::default()
+            };
+            let bands = [
+                Band::new(&pop, "p", 2, 3),
+                Band::new(&kinds, "c", 0, 1).with_cells(CellSystem::Grid),
+            ];
+            build_pyramid(&bands, &dir.path().join("labels.pmtiles"), &opts)
+        };
+        counted("kind:a").unwrap();
+        let err = counted("kind:zzz").unwrap_err();
+        for part in ["band \"c\"", "\"kind:zzz\" is not", "\"kind:a\""] {
+            assert!(err.to_string().contains(part), "{err}");
+        }
+        // Before a later band is read: this one's rows are not readable.
+        let broken = dir.path().join("broken.parquet");
+        let mut bytes = std::fs::read(&pop).unwrap();
+        bytes[4..200].fill(0xff);
+        std::fs::write(&broken, bytes).unwrap();
+        let bands = [
+            Band::new(&kinds, "c", 0, 1).with_cells(CellSystem::Grid),
+            Band::new(&broken, "p", 2, 3),
+        ];
+        let opts = PyramidOptions {
+            export: text("kind:zzz"),
+            cluster_categories: Some("kind".into()),
+            ..Default::default()
+        };
+        let err = build_pyramid(&bands, &dir.path().join("early.pmtiles"), &opts).unwrap_err();
+        assert!(err.to_string().contains("\"kind:zzz\" is not"), "{err}");
+
+        let tiled = [Band::new(&pop, "x", 0, 1)];
+        let (reused, _) = build(&tiled, "number.pmtiles", ExportOptions::default()).unwrap();
+        refused(&[Band::new(&reused, "x", 0, 1)], "ppo");
+        let bands = [Band::new(&reused, "x", 0, 1), Band::new(&pop, "x", 2, 3)];
+        let (_, warned) = build(&bands, "reused.pmtiles", text("pop")).unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        for part in ["number.pmtiles", "Number"] {
+            assert!(warned[0].contains(part), "{warned:?}");
+        }
+
+        // Tiled again as text and reused, it counts as the band that holds it.
+        let (reused, _) = build(&tiled, "text.pmtiles", text("pop")).unwrap();
+        let bands = [Band::new(&reused, "x", 0, 1), Band::new(&rank, "x", 2, 3)];
+        let (_, warned) = build(&bands, "held.pmtiles", text("pop")).unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("rank.parquet"), "{warned:?}");
+    }
+
+    /// #953: which GeoParquet band has a category count or `coalesced_count`
+    /// is known once it is converted. The band without it is tiled all the
+    /// same, and a label that no band has is refused.
+    #[test]
+    fn a_string_property_only_the_data_settles_applies_to_the_bands_that_hold_it() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let input = |name: &str, kinds: [&str; 2], geoms: [geo::Geometry<f64>; 2]| {
+            let path = dir.path().join(format!("{name}.parquet"));
+            let field = arrow_schema::Field::new("kind", arrow_schema::DataType::Utf8, false);
+            let values = Arc::new(arrow_array::StringArray::from(kinds.to_vec()));
+            crate::overview::testutil::write_input_columns(
+                &path,
+                &geoms.map(Some),
+                false,
+                vec![(field, values)],
+            );
+            path
+        };
+        let build = |bands: &[Band], convert: &ConvertOptions, name: &str| {
+            let output = dir.path().join("out.pmtiles");
+            let opts = PyramidOptions {
+                export: ExportOptions::default().with_string_properties(vec![name.into()]),
+                convert: convert.clone(),
+                work_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            build_pyramid(bands, &output, &opts).map(|report| {
+                let warned: Vec<_> = (report.diagnostics.iter())
+                    .filter(|d| matches!(d, Diagnostic::StringPropertyNotApplied { .. }))
+                    .map(ToString::to_string)
+                    .collect();
+                let silent = crate::diagnostics::Diagnostics::silent();
+                let fields = BandArchive::open(&output, "x", &silent).unwrap().fields;
+                (fields[name].clone(), warned)
+            })
+        };
+        // The band that lacks the name is warned about, in either order.
+        let check = |with: &Path, without: &Path, convert: &ConvertOptions, name: &str| {
+            for (first, second) in [(with, without), (without, with)] {
+                let bands = [Band::new(first, "x", 0, 1), Band::new(second, "x", 2, 3)];
+                let (field, warned) = build(&bands, convert, name).unwrap();
+                assert_eq!(field, "String", "{name}");
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                let without = without.file_name().unwrap().to_str().unwrap();
+                assert!(warned[0].contains(without), "{warned:?}");
+            }
+        };
+
+        let points = || [(10.0, 10.0), (10.0001, 10.0)].map(|p| geo::Point::from(p).into());
+        let (a, b) = (
+            input("a", ["a", "a"], points()),
+            input("b", ["b", "b"], points()),
+        );
+        let clustered = ConvertOptions {
+            cluster: true,
+            cluster_categories: Some("kind".into()),
+            ..Default::default()
+        };
+        check(&a, &b, &clustered, "kind:a");
+        let bands = [Band::new(&a, "x", 0, 1), Band::new(&b, "x", 2, 3)];
+        let err = build(&bands, &clustered, "kind:zzz").unwrap_err();
+        assert!(err.to_string().contains("\"kind:zzz\" is not"), "{err}");
+        let with = |bands: &[Band], export: ExportOptions| {
+            let opts = PyramidOptions {
+                export,
+                convert: clustered.clone(),
+                cluster_categories: (bands.iter().any(|b| b.cells.is_some()))
+                    .then(|| "kind".into()),
+                ..Default::default()
+            };
+            let output = dir.path().join("with.pmtiles");
+            build_pyramid(bands, &output, &opts).map(|report| {
+                let warned: Vec<_> = (report.diagnostics.iter())
+                    .filter(|d| matches!(d, Diagnostic::StringPropertyNotApplied { .. }))
+                    .map(ToString::to_string)
+                    .collect();
+                let silent = crate::diagnostics::Diagnostics::silent();
+                let fields =
+                    |layer: &str| BandArchive::open(&output, layer, &silent).unwrap().fields;
+                (
+                    bands.iter().map(|b| fields(&b.layer)).collect::<Vec<_>>(),
+                    warned,
+                )
+            })
+        };
+        let text = |names: &[&str]| {
+            ExportOptions::default()
+                .with_string_properties(names.iter().map(ToString::to_string).collect())
+        };
+        // A cell band can be the last to settle it, or not, or lack it.
+        let cells = |path: &Path, lo, hi| Band::new(path, "x", lo, hi).with_cells(CellSystem::Grid);
+        for bands in [
+            [cells(&b, 0, 1), Band::new(&a, "x", 2, 3)],
+            [Band::new(&b, "x", 2, 3), cells(&a, 0, 1)],
+            [Band::new(&a, "x", 2, 3), cells(&b, 0, 1)],
+        ] {
+            let (fields, warned) = with(&bands, text(&["kind:a"])).unwrap();
+            assert_eq!(fields[0]["kind:a"], "String");
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(warned[0].contains("b.parquet"), "{warned:?}");
+        }
+        // Each layer lacks one name, and the joint size cap reads both again.
+        let bands = [Band::new(&a, "a", 0, 1), Band::new(&b, "b", 0, 1)];
+        let capped = ExportOptions {
+            tile_size_limit: Some(1),
+            ..text(&["kind:a", "kind:b"])
+        };
+        let (fields, warned) = with(&bands, capped).unwrap();
+        assert_eq!(fields[0]["kind:a"], "String");
+        assert_eq!(fields[1]["kind:b"], "String");
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        // One band can lack several names.
+        let bands = [
+            Band::new(input("c", ["c", "c"], points()), "x", 0, 1),
+            Band::new(input("ab", ["a", "b"], points()), "x", 2, 3),
+        ];
+        let (_, warned) = with(&bands, text(&["kind:a", "kind:b"])).unwrap();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        // A selection that drops the count is refused before any band is tiled.
+        let selected = ExportOptions {
+            properties: crate::overview::properties::PropertySelection {
+                include: Some(vec!["kind".into()]),
+                ..Default::default()
+            },
+            ..text(&["kind:a"])
+        };
+        let err = with(&bands, selected).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PyramidError::BandExport {
+                    error: ExportError::PropertyRequiredByKnob { .. },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let line = |x: f64| geo::LineString::from(vec![(x, 10.0), (x + 5.0, 10.0)]).into();
+        let (joined, apart) = (
+            input("joined", ["a", "a"], [line(0.0), line(5.0)]),
+            input("apart", ["a", "a"], [line(0.0), line(50.0)]),
+        );
+        let coalesced = ConvertOptions {
+            coalesce_lines: true,
+            ..Default::default()
+        };
+        check(&joined, &apart, &coalesced, "coalesced_count");
     }
 
     /// #949: a pyramid of cells alone may write `point_count` as text beside

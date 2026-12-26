@@ -47,8 +47,9 @@ pub enum MltProfile {
     /// Compatibility with GL JS before 6.0 and its @maplibre/mlt 1.1
     /// decoder: no `FastPFOR`, `FSST` or shared dictionaries. Integer columns
     /// wider than 32 bits become doubles when every value is exact
-    /// (absolute value at most 2^53), since GL JS reads 64-bit integers as
-    /// `BigInt` and style expressions do not compare `BigInt` with numbers.
+    /// (absolute value at most 2^53), since MapLibre GL JS before 6.21 reads
+    /// 64-bit integers as `BigInt`, which style expressions do not compare
+    /// with numbers. Version 6.21 and later use numbers, rounding past 2^53.
     #[default]
     Web,
     /// mlt-core's MapLibre Native profile: every codec, and stored
@@ -179,8 +180,9 @@ pub(crate) const MAX_EXACT_DOUBLE_INTEGER: i128 = 1 << f64::MANTISSA_DIGITS;
 
 /// `layer` with each integer column the encoder would store as 64-bit (a
 /// value outside both `i32` and `u32` ranges) turned into doubles, when
-/// every value is exact in one (|v| <= 2^53). GL JS reads a 64-bit integer
-/// as a `BigInt`, which style expressions do not compare with numbers.
+/// every value is exact in one (|v| <= 2^53). MapLibre GL JS before 6.21 reads
+/// 64-bit integers as `BigInt`, which style expressions do not compare with
+/// numbers. Version 6.21 and later use numbers, rounding past 2^53.
 #[cfg(feature = "mlt")]
 fn doubles_for_gl_js(layer: mlt_core::TileLayer) -> mlt_core::MltResult<mlt_core::TileLayer> {
     use mlt_core::{PropKind, PropValue};

@@ -634,8 +634,12 @@ and whether any line merged, export checks these during the run. If no lines
 merge, export omits `coalesced_count`, leaving the name available for an input
 column, so the check considers both outcomes. `tiles` runs the check before
 conversion, including for layers split by `--layer-column` and alongside cell
-bands. `pyramid` checks every GeoParquet band before tiling the first one. If
-your tiles would lack the `--feature-order` column, `tiles` rejects the name.
+bands. `pyramid` checks every GeoParquet band before tiling the first one.
+Every GeoParquet band must have the `--feature-id` column. Each
+`--string-property` column must appear in at least one band; GeoParquet bands
+without it omit the option with a warning. Pre-tiled PMTiles bands keep
+existing types and warn if the property is not text.
+If your tiles would lack the `--feature-order` column, `tiles` rejects the name.
 If the column is unavailable to `export-pmtiles` or a `pyramid` band, export
 keeps input order and warns with `Diagnostic::FeatureOrderColumnAbsent`.
 After conversion, when the `COL:value` labels are known, `tiles` uses

@@ -11,8 +11,9 @@ pub(crate) const MAX_PYTHON_LOSS_BYTES: usize = 64 << 20;
 /// Advice shared by empty-level diagnostics and frontend flag checks.
 #[doc(hidden)]
 pub const EMPTY_LEVEL_ADVICE: &str = "To draw small polygons there as points, pass --collapse --polygon-visibility 0 and add a point layer to the map style. To keep short lines, lower --line-visibility. See https://geoparquet-io.github.io/tylertoo/reference/tuning/#geometry-detail";
+use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::overview::convert::{crs_coordinate_range, reprojection_advice, OutOfRangeExemplar};
 use crate::overview::level::Crs;
@@ -142,12 +143,26 @@ pub enum Diagnostic {
         name: String,
         data_type: String,
     },
-    /// An integer property written as an MVT int (64-bit, or a decimal
-    /// with scale <= 0) holds a value past 2^53, or below -2^52 (a negative
-    /// int is zigzag-encoded), which JavaScript decoders read as a double
-    /// and round (#942). `name` is the published name `--string-property` takes.
+    /// An integer property written as an int (64-bit, or a decimal with
+    /// scale <= 0) holds a value past 2^53, or below -2^52 in MVT (a negative
+    /// int is zigzag-encoded) and -2^53 in MLT, which JavaScript decoders read
+    /// as a double and round (#942). `name` is the published name `--string-property` takes.
     #[non_exhaustive]
     WideIntegerProperty { count: usize, name: String },
+    /// A `--feature-id` value is past 2^53, which JavaScript clients read as
+    /// a double and round (#953). `name` is the column.
+    #[non_exhaustive]
+    WideFeatureId { count: usize, name: String },
+    /// A `pyramid` band that `--string-property` does not apply to (#953): a
+    /// GeoParquet or cell band without the property, or a pre-tiled one that keeps
+    /// it as `kept`, its `vector_layers` type.
+    #[non_exhaustive]
+    StringPropertyNotApplied {
+        count: usize,
+        name: String,
+        band: String,
+        kept: Option<String>,
+    },
     /// `--feature-order` names a property `layer` does not carry, so its
     /// features keep the input order (#361, #949).
     #[non_exhaustive]
@@ -352,6 +367,8 @@ macro_rules! event_count {
             | Self::TilesOverLimit { count, .. }
             | Self::PropertySkipped { count, .. }
             | Self::WideIntegerProperty { count, .. }
+            | Self::WideFeatureId { count, .. }
+            | Self::StringPropertyNotApplied { count, .. }
             | Self::FeatureOrderColumnAbsent { count, .. }
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
@@ -398,6 +415,8 @@ impl Diagnostic {
                 | Self::UnsortedInput { .. }
                 | Self::ValveFloorsShed { .. }
                 | Self::WideIntegerProperty { .. }
+                | Self::WideFeatureId { .. }
+                | Self::StringPropertyNotApplied { .. }
                 | Self::FeatureOrderColumnAbsent { .. }
                 | Self::AssignMemoryUnderestimated { .. }
         )
@@ -482,9 +501,9 @@ impl Diagnostic {
     /// (#434, #942); `None` for every other kind.
     fn property_name(&self) -> Option<&str> {
         match self {
-            Self::PropertySkipped { name, .. } | Self::WideIntegerProperty { name, .. } => {
-                Some(name)
-            }
+            Self::PropertySkipped { name, .. }
+            | Self::WideIntegerProperty { name, .. }
+            | Self::WideFeatureId { name, .. } => Some(name),
             _ => None,
         }
     }
@@ -572,7 +591,10 @@ impl fmt::Display for Diagnostic {
                 Ok(())
             }
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
-            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read MVT numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
+            Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read tile numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
+            Self::WideFeatureId {name,..} => write!(f, "--feature-id {name:?} holds ids past 2^53; JavaScript clients such as MapLibre GL JS read feature ids as doubles and round them, so setFeatureState can target a different feature. Instead of --feature-id, pass --string-property {name} and set promoteId to {name:?} on the MapLibre source (#953)"),
+            Self::StringPropertyNotApplied {name,band,kept:None,..} => write!(f, "band {band} has no property {name:?}, so --string-property {name} does not apply to it"),
+            Self::StringPropertyNotApplied {name,band,kept:Some(ty),..} => write!(f, "--string-property {name} does not reach the pre-tiled band {band}, which keeps {name:?} as {ty}: tile that band again from its GeoParquet to write it as text"),
             Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
@@ -670,6 +692,8 @@ pub struct Diagnostics {
     events: Mutex<Vec<Diagnostic>>,
     accounting: Mutex<accounting::Accounting>,
     input_rows: Mutex<Option<crate::input_set::StreamRowLocator>>,
+    /// The user warnings logged so far, shared by the sinks of one run.
+    warned: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Diagnostics {
@@ -680,6 +704,7 @@ impl Default for Diagnostics {
             events: Mutex::default(),
             accounting: Mutex::default(),
             input_rows: Mutex::default(),
+            warned: Arc::default(),
         }
     }
 }
@@ -699,6 +724,21 @@ impl Diagnostics {
             zooms,
             ..Self::default()
         }
+    }
+
+    /// A sink of the same run as `run`: a user warning either has logged is
+    /// not logged again by the other (#953).
+    pub(crate) fn logging_with(mut self, run: &Self) -> Self {
+        self.warned = Arc::clone(&run.warned);
+        self
+    }
+
+    /// Whether no sink of this run has logged the user warning `event`.
+    fn first_to_warn(&self, event: &Diagnostic) -> bool {
+        self.warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(event.to_string())
     }
 
     /// Defer metadata warnings until the input is used by an operation.
@@ -862,7 +902,9 @@ impl Diagnostics {
                     // The first batch cannot name every zoom: pass 2 logs it.
                     Diagnostic::PolygonsAsPoints { .. } => {}
                     _ if event.is_user_warning() => {
-                        log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");
+                        if self.first_to_warn(&event) {
+                            log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");
+                        }
                     }
                     _ => log::warn!("{event}"),
                 }
