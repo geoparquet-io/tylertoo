@@ -3,7 +3,6 @@
 //! parallel WKB and Parquet encodes with their `geo` footer.
 
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -16,6 +15,8 @@ use geoparquet::writer::{
     GeoParquetRecordBatchEncoder, GeoParquetWriterEncoding, GeoParquetWriterOptions,
     GeoParquetWriterOptionsBuilder,
 };
+
+use super::pipe::wait_in_pool;
 
 /// Default ZSTD compression level (spec §4.5 recommends ZSTD).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
@@ -160,34 +161,13 @@ pub(super) fn poisoned_writer_error() -> WriterError {
     ))
 }
 
-/// Wait for a task this writer handed to rayon, without starving it.
-///
-/// Off the pool (the CLI's main thread) this is a plain blocking `recv`.
-/// On a pool worker, which is where the writer runs when a library caller
-/// converts inside `pool.install` or a rayon-parallel loop, a blocking
-/// `recv` parks the worker the spawned task may be queued behind: with one
-/// thread nothing ever ran it (`tests/rayon_pool_reentry.rs`). So the
-/// worker runs queued pool work while it waits, and naps briefly only when
-/// the pool has none (the task is running on another worker).
+/// Receive from a task handed to rayon, without starving it
+/// ([`wait_in_pool`]).
 pub(super) fn recv_in_pool<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
-    if rayon::current_thread_index().is_none() {
-        return rx.recv();
-    }
-    loop {
-        match rx.recv_timeout(Duration::ZERO) {
-            Ok(value) => return Ok(value),
-            Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
-            Err(RecvTimeoutError::Timeout) => {
-                if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                    match rx.recv_timeout(Duration::from_millis(1)) {
-                        Ok(value) => return Ok(value),
-                        Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                }
-            }
-        }
-    }
+    wait_in_pool(|nap| match rx.recv_timeout(nap) {
+        Err(RecvTimeoutError::Timeout) => None,
+        received => Some(received.map_err(|_| RecvError)),
+    })
 }
 
 /// Run one detached encode task's body, turning a panic into an error string

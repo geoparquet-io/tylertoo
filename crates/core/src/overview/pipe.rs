@@ -243,12 +243,26 @@ enum Event<T, D> {
     Done(Result<D, RecvError>),
 }
 
-/// The next item from `input` or the `oldest` task's result, input first. A
-/// pool worker runs queued pool work while it waits, as
-/// [`super::writer::recv_in_pool`] does.
+/// The next item from `input` or the `oldest` task's result, input first.
 fn next_event<T, D>(input: &Receiver<T>, oldest: Option<&Receiver<D>>) -> Event<T, D> {
     let none = never();
     let oldest = oldest.unwrap_or(&none);
+    wait_in_pool(|nap| {
+        select_biased! {
+            recv(input) -> item => Some(Event::Input(item)),
+            recv(oldest) -> done => Some(Event::Done(done)),
+            default(nap) => None,
+        }
+    })
+}
+
+/// Call `poll` with how long it may wait until it has something.
+///
+/// A pool worker, which is where a library caller inside `pool.install` runs
+/// this, executes queued pool work meanwhile: what it waits for may be queued
+/// behind it, and with one thread nothing else would run that
+/// (`tests/rayon_pool_reentry.rs`). It naps only when the pool has none.
+pub(super) fn wait_in_pool<T>(mut poll: impl FnMut(Duration) -> Option<T>) -> T {
     let on_worker = rayon::current_thread_index().is_some();
     let mut nap = if on_worker {
         Duration::ZERO
@@ -256,10 +270,8 @@ fn next_event<T, D>(input: &Receiver<T>, oldest: Option<&Receiver<D>>) -> Event<
         Duration::MAX
     };
     loop {
-        select_biased! {
-            recv(input) -> item => return Event::Input(item),
-            recv(oldest) -> done => return Event::Done(done),
-            default(nap) => {}
+        if let Some(ready) = poll(nap) {
+            return ready;
         }
         if on_worker {
             nap = match rayon::yield_now() {
