@@ -27,9 +27,8 @@ fn tylertoo_bin() -> &'static str {
 /// own follow-up checks), the parsed `--report` JSON, and the two parsed
 /// profile JSONL lines (convert, export).
 ///
-/// [`profile_json_written_and_parses`] runs it once and checks both lines
-/// from that single subprocess run (see the module doc: this MUST stay a
-/// subprocess test).
+/// [`profile_json_written_and_parses`] checks both lines of one subprocess
+/// run (see the module doc: this MUST stay a subprocess test).
 ///
 /// #535 step 1: a one-shot `tiles` run now writes TWO JSONL lines to
 /// `TYLERTOO_PROFILE_JSON` — convert's (unchanged schema, emitted the instant
@@ -112,7 +111,8 @@ fn run_tiles_with_profile(
 
 /// One `tiles` run, both of its profile lines: convert's
 /// ([`check_convert_line`]), export's ([`check_export_line`]), and the fields
-/// that pair them (#535 review).
+/// that pair them (#535 review). A second, `bounded` run has the level scan's
+/// timers.
 #[test]
 fn profile_json_written_and_parses() {
     let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
