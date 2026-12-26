@@ -824,14 +824,23 @@ impl<'a> AttrColumns<'a> {
 /// `col` as `--string-property` text. A whole float has no fraction, as
 /// JavaScript writes it: a cell band's sum is a double, and must read as the
 /// integer column the feature zooms write (#953).
-fn as_text(col: &arrow_array::ArrayRef) -> Result<arrow_array::ArrayRef, ExportError> {
+pub(super) fn as_text(col: &arrow_array::ArrayRef) -> Result<arrow_array::ArrayRef, ExportError> {
     let text = arrow_cast::cast(col.as_ref(), &DataType::Utf8)?;
-    if !col.data_type().is_floating() {
+    let value_type = match col.data_type() {
+        DataType::Dictionary(_, values) => values.as_ref(),
+        other => other,
+    };
+    if !value_type.is_floating() {
         return Ok(text);
     }
-    let values = text.as_string::<i32>().iter();
-    let whole = values.map(|v| v.map(|v| v.strip_suffix(".0").unwrap_or(v)));
-    Ok(Arc::new(whole.collect::<arrow_array::StringArray>()))
+    let doubles = arrow_cast::cast(col.as_ref(), &DataType::Float64)?;
+    let doubles = doubles.as_primitive::<arrow_array::types::Float64Type>();
+    let whole = |v: f64| v.fract() == 0.0 && v.abs() < 1e21;
+    let written = (doubles.iter().zip(text.as_string::<i32>())).map(|(v, text)| match v {
+        Some(v) if whole(v) => Some((v as i128).to_string()),
+        _ => text.map(str::to_string),
+    });
+    Ok(Arc::new(written.collect::<arrow_array::StringArray>()))
 }
 
 /// Whether an integer column the encoder writes as an MVT int (64-bit, or
