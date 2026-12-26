@@ -150,6 +150,16 @@ fn profile_json_written_and_parses() {
 
     check_convert_line(dir.path(), &report, &convert);
     check_export_line(&report, &export);
+
+    // The level scan's own stages (#730) run where the export reads the file
+    // back for it, not where pass 2 took it (#922).
+    let bounded = ["--profile", "bounded"];
+    let (_dir, _, _, reads_back) = run_tiles_with_profile(&fixture, "0", "6", None, &bounded);
+    for name in ["scan_read", "scan_decode", "scan_size"] {
+        let secs = |line: &serde_json::Value| line["export"]["stage_secs"][name].as_f64();
+        assert_eq!(secs(&export), Some(0.0), "{name}: {export}");
+        assert!(secs(&reads_back) > Some(0.0), "{name}: {reads_back}");
+    }
 }
 
 /// #810: the saturation fields on a committed fixture (a plain git blob,
@@ -692,17 +702,7 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
     };
     // Every stage of the per-wave path runs; whether members spill depends
     // on free memory.
-    // The level scan's own stages (#730) run on every export.
-    for name in [
-        "band_read",
-        "decode",
-        "clip",
-        "encode",
-        "spool_write",
-        "scan_read",
-        "scan_decode",
-        "scan_size",
-    ] {
+    for name in ["band_read", "decode", "clip", "encode", "spool_write"] {
         assert!(
             export_stage_field(name) > 0.0,
             "export.stage_secs.{name} must be > 0 for a run that wrote tiles: {export_value}"
