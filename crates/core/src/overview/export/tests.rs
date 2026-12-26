@@ -12299,6 +12299,29 @@ fn collect_chunks_are_one_per_pool_thread() {
     assert_eq!(rows, [1, 1, 3, 100]);
 }
 
+/// The ranges cover every row once and in order, and a huge row has a range to
+/// itself, so no other row waits for it.
+#[test]
+fn a_huge_row_is_a_clip_range_of_its_own() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut first = vec![7];
+    for row in 0..200 {
+        first.push(first[row] + if row == 90 { 1_000_000 } else { 10 });
+    }
+    let ranges = pool.install(|| clip_ranges(&[&first, &[5], &[0, 0, 0]]));
+    assert!(ranges.contains(&(0, 90..91)), "{ranges:?}");
+    let rows = |batch| {
+        let own = ranges.iter().filter(move |(b, _)| *b == batch);
+        own.flat_map(|(_, r)| r.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(0), (0..200).collect::<Vec<_>>());
+    assert_eq!(rows(1), Vec::<usize>::new());
+    assert_eq!(rows(2), [0, 1]);
+}
+
 /// The consumer-thread guard counts every row a chunk collects outside
 /// the pool, so a regression to the serial loop would show.
 #[test]

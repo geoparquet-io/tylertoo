@@ -123,7 +123,8 @@ pub(super) fn fill_level_store(
         },
         diagnostics,
     )?;
-    store.finish_fill()?;
+    // On the pool, as its flush encodes.
+    rayon::scope(|_| store.finish_fill())?;
     super::super::stream::add_nanos(&ctx.timers.spill_write, store.flush_time);
     #[cfg(test)]
     {
@@ -236,50 +237,59 @@ pub(super) fn fill_coarse_levels(
     let ctxs: Vec<LevelCtx<'_>> = levels.iter().map(|l| l.level_ctx(timers)).collect();
     let mut tr = FinishTrace::default();
     let mut step = |batches: Vec<RecordBatch>| -> Result<Option<GroupResidency>, ExportError> {
-        let clipped: Vec<Option<ClippedGroup>> = crate::tile_trace::wait("fill_clip", |site| {
-            let clip = |ctx: &LevelCtx<'_>| {
-                let wave = &plans[ctx.level_idx].partitions;
-                if wave.is_empty() {
-                    return Ok(None);
+        // Every wait is an owner's ([`owner_map`](crate::owner_map)), on the pool.
+        rayon::scope(|_| {
+            crate::tile_trace::wait("fill_clip", |site| {
+                let drawing = |ctx: &&LevelCtx<'_>| !plans[ctx.level_idx].partitions.is_empty();
+                let drawing: Vec<&LevelCtx<'_>> = ctxs.iter().filter(drawing).collect();
+                let pairs = (drawing.iter())
+                    .flat_map(|ctx| batches.iter().map(|b| (b, ctx.level_idx)))
+                    .collect();
+                let mut drawn =
+                    crate::owner_map::owner_map_into(pairs, |(b, level)| reader.drawn_at(b, level))
+                        .into_iter();
+                let mut groups = Vec::new();
+                for ctx in drawing {
+                    let mut own: Vec<RecordBatch> =
+                        (drawn.by_ref().take(batches.len())).collect::<Result<_, _>>()?;
+                    own.retain(|b| b.num_rows() > 0);
+                    if !own.is_empty() {
+                        groups.push(ClipGroup::new(ctx, &plans[ctx.level_idx].partitions, own)?);
+                    }
                 }
-                let mut drawn: Vec<RecordBatch> = (batches.par_iter())
-                    .map(|b| reader.drawn_at(b, ctx.level_idx))
-                    .collect::<Result<_, _>>()?;
-                drawn.retain(|b| b.num_rows() > 0);
-                if drawn.is_empty() {
-                    return Ok(None);
+                let mut rows = clip_groups(&groups, site, diagnostics).into_iter();
+                let mut held = GroupResidency {
+                    arrow: batches.iter().map(RecordBatch::get_array_memory_size).sum(),
+                    members: 0,
+                    rows: batches.iter().map(RecordBatch::num_rows).sum(),
+                    max_batch_rows: batches.iter().map(RecordBatch::num_rows).max().unwrap_or(0),
+                };
+                let clipped: Vec<(&LevelCtx<'_>, ClippedGroup)> = groups
+                    .into_iter()
+                    .map(|g| Ok((g.ctx, g.clipped(&mut rows)?)))
+                    .collect::<Result<_, ExportError>>()?;
+                for (ctx, group) in clipped {
+                    let plan = &plans[ctx.level_idx];
+                    let mut sink = LevelStoreSink {
+                        store: &mut store,
+                        level: ctx.level_idx,
+                        plan,
+                    };
+                    let level = finish_group(
+                        (ctx, &plan.partitions),
+                        group,
+                        &mut sink,
+                        &mut tr,
+                        (&[], site),
+                        diagnostics,
+                    )
+                    .0?;
+                    held.arrow += level.arrow;
+                    held.members += level.members;
                 }
-                clip_group(ctx, wave, drawn, site, diagnostics).map(Some)
-            };
-            (ctxs.par_iter())
-                .map(clip)
-                .collect::<Result<_, ExportError>>()
-        })?;
-        let mut held = GroupResidency {
-            arrow: batches.iter().map(RecordBatch::get_array_memory_size).sum(),
-            members: 0,
-            rows: batches.iter().map(RecordBatch::num_rows).sum(),
-            max_batch_rows: batches.iter().map(RecordBatch::num_rows).max().unwrap_or(0),
-        };
-        for (ctx, group) in ctxs.iter().zip(clipped) {
-            let Some(group) = group else { continue };
-            let plan = &plans[ctx.level_idx];
-            let level = finish_group(
-                ctx,
-                &plan.partitions,
-                group,
-                &mut LevelStoreSink {
-                    store: &mut store,
-                    level: ctx.level_idx,
-                    plan,
-                },
-                &mut tr,
-                diagnostics,
-            )?;
-            held.arrow += level.arrow;
-            held.members += level.members;
-        }
-        Ok(Some(held))
+                Ok(Some(held))
+            })
+        })
     };
     let boxes = drawn_boxes(levels, timers);
     let mut group = CollectGroup::sized(band.profile, &band.budget);
@@ -317,7 +327,8 @@ pub(super) fn fill_coarse_levels(
     if !group.batches.is_empty() {
         group.flush(&mut step)?;
     }
-    store.finish_fill()?;
+    // On the pool, as its flush encodes.
+    rayon::scope(|_| store.finish_fill())?;
     add_nanos(&timers.spill_write, store.flush_time);
     log::debug!(target: LOG_TARGET,
         "[profile]     {} coarse levels read at once: rows_read={rows_read} collect={:.2}s \
@@ -408,58 +419,48 @@ pub(super) fn collect_into(
     // Returns what the group finished alongside held (#876), for `group`
     // to resize by.
     let mut step = |batches: Vec<RecordBatch>| -> Result<Option<GroupResidency>, ExportError> {
-        let mut serial = None;
-        if !overlap {
-            if let Some(c) = clipped.take() {
-                let t = crate::tile_trace::mark();
-                serial = Some(finish_group(
-                    ctx,
-                    wave,
-                    c,
-                    sink,
-                    &mut tr.finish,
-                    diagnostics,
-                )?);
-                tr.serial_ns += crate::tile_trace::since(t);
-            }
-        }
+        let next = [ClipGroup::new(ctx, wave, batches)?];
         #[cfg(test)]
-        if clipped.is_some() {
+        if overlap && clipped.is_some() {
             ctx.work
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .collect_overlaps += 1;
         }
         let t_join = crate::tile_trace::mark();
-        let ((t_finish, finish_ns, finished), (clip_ns, next)) =
+        // #922: one owner on the pool finishes the last group and then helps clip
+        // this one. It never steals, so no tile's work can hold the fill.
+        let (finished, rows) = rayon::scope(|_| {
+            tr.inject_ns += crate::tile_trace::since(t_join);
             crate::tile_trace::wait("fill_clip", |site| {
-                let joined = rayon::join(
-                    || {
-                        let t = crate::tile_trace::mark();
-                        let r = clipped.take().map_or(Ok(None), |c| {
-                            finish_group(ctx, wave, c, sink, &mut tr.finish, diagnostics).map(Some)
-                        });
-                        (t, crate::tile_trace::since(t), r)
-                    },
-                    || {
-                        let t = crate::tile_trace::mark();
-                        let r = clip_group(ctx, wave, batches, site, diagnostics);
-                        (crate::tile_trace::since(t), r)
-                    },
-                );
+                let last = clipped.take();
+                let alongside = if overlap { &next[..] } else { &[] };
+                let (finished, mut rows) = match last {
+                    Some(c) => {
+                        let (held, rows) = finish_group(
+                            (ctx, wave),
+                            c,
+                            sink,
+                            &mut tr.finish,
+                            (alongside, site),
+                            diagnostics,
+                        );
+                        (Some(held), rows)
+                    }
+                    None => (None, Vec::new()),
+                };
+                if rows.is_empty() && !matches!(finished, Some(Err(_))) {
+                    rows = clip_groups(&next, site, diagnostics);
+                }
                 tr.clip_core_ns += site.core_ns();
-                joined
-            });
-        if let (Some(t0), Some(t1)) = (t_join, t_finish) {
-            tr.groups += 1;
-            tr.join_ns += crate::tile_trace::since(t_join);
-            // The join's first half starts when a worker takes the injected join.
-            tr.inject_ns += t1.saturating_sub(t0);
-            tr.finish_ns += finish_ns;
-            tr.clip_ns += clip_ns;
-        }
-        let finished = finished?.or(serial);
-        clipped = Some(next?);
+                (finished, rows)
+            })
+        });
+        tr.groups += 1;
+        tr.join_ns += crate::tile_trace::since(t_join);
+        let finished = finished.transpose()?;
+        let [next] = next;
+        clipped = Some(next.clipped(&mut rows.into_iter())?);
         Ok(finished)
     };
     // #876: the time between batches is this thread blocked on the pipe.
@@ -486,7 +487,19 @@ pub(super) fn collect_into(
     if let Some(c) = clipped.take() {
         let t = crate::tile_trace::mark();
         // It resizes nothing, but counts in the peaks.
-        let m = finish_group(ctx, wave, c, sink, &mut tr.finish, diagnostics)?;
+        let m = rayon::scope(|_| {
+            crate::tile_trace::wait("fill_clip", |site| {
+                finish_group(
+                    (ctx, wave),
+                    c,
+                    sink,
+                    &mut tr.finish,
+                    (&[], site),
+                    diagnostics,
+                )
+                .0
+            })
+        })?;
         group.rescale(m);
         tr.serial_ns += crate::tile_trace::since(t);
     }
@@ -498,8 +511,9 @@ pub(super) fn collect_into(
             "recv_ns": tr.recv_ns,
             "join_ns": tr.join_ns,
             "inject_ns": tr.inject_ns,
-            "finish_ns": tr.finish_ns,
-            "clip_ns": tr.clip_ns,
+            "finish_ns": tr.finish.chunks_ns + tr.finish.append_ns,
+            // The clip has the whole of the step to run in.
+            "clip_ns": tr.join_ns - tr.inject_ns,
             "clip_core_ns": tr.clip_core_ns,
             "serial_ns": tr.serial_ns,
             "finish_chunks_ns": tr.finish.chunks_ns,
@@ -529,10 +543,7 @@ struct CollectTrace {
     /// In the joins, and of that, before a worker started the injected join.
     join_ns: u64,
     inject_ns: u64,
-    /// Inside the joins: `finish_group`'s and `clip_group`'s wall, and the
-    /// clip's closure bodies' core time on every thread.
-    finish_ns: u64,
-    clip_ns: u64,
+    /// The clip's closure bodies' core time on every thread.
     clip_core_ns: u64,
     /// `finish_group` on this thread, outside a join.
     serial_ns: u64,
@@ -1159,105 +1170,189 @@ pub(super) type TileMembers = Vec<(u64, MemberGeom)>;
 /// once per 8,192-row batch, whose joins would leave the pool spinning.
 /// Batches and their chunks are still merged in row order.
 pub(super) struct ClippedGroup {
-    pub(super) batches: Vec<RecordBatch>,
-    pub(super) geom_idxs: Vec<usize>,
-    /// The decoded geometries' boxes; the geometries themselves went to
-    /// their members.
-    pub(super) boxes: Vec<Vec<GapBox>>,
-    /// Per batch, per row: the row's `(key, clipped geometry)` members.
-    pub(super) row_members: Vec<Vec<TileMembers>>,
-}
-
-/// `clip`, one row's, traced.
-fn clip_row<T>(ctx: &LevelCtx<'_>, site: &crate::tile_trace::Site, clip: impl FnOnce() -> T) -> T {
-    // #876: a clip a tile's thread runs is foreign to the tile.
-    let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
-    site.body(|| crate::tile_trace::job(zoom, clip))
-}
-
-/// The order-free half of a group's collect: decode a group's
-/// geometries and clip every feature into its tiles, all in the pool.
-pub(super) fn clip_group(
-    ctx: &LevelCtx<'_>,
-    wave: &[Partition],
     batches: Vec<RecordBatch>,
+    geom_idxs: Vec<usize>,
+    /// In row order.
+    rows: Vec<ClippedRows>,
+}
+
+/// One of a [`ClipGroup`]'s ranges, clipped.
+struct ClippedRows {
+    batch: usize,
+    /// Its first row in the batch.
+    first: usize,
+    /// Per row: its geometry's box, and its `(key, clipped geometry)` members.
+    boxes: Vec<GapBox>,
+    members: Vec<TileMembers>,
+}
+
+/// A group of read batches to clip, cut into the row ranges the pool claims.
+struct ClipGroup<'a, 'b> {
+    ctx: &'a LevelCtx<'b>,
+    wave: &'a [Partition],
+    batches: Vec<RecordBatch>,
+    geom_idxs: Vec<usize>,
+    /// The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
+    /// clips canonical geometry at an ancestor's zoom (#803).
+    finest: Finest<'a>,
+    ranges: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+/// The ranges per pool thread a [`ClipGroup`] is cut into, by rows and by bytes.
+const CLIP_RANGES_PER_THREAD: usize = 8;
+
+/// The packed bytes a range may hold whatever its group's size.
+const MIN_CLIP_RANGE_BYTES: usize = if cfg!(test) { 1 } else { 16 << 10 };
+
+impl<'a, 'b> ClipGroup<'a, 'b> {
+    fn new(
+        ctx: &'a LevelCtx<'b>,
+        wave: &'a [Partition],
+        batches: Vec<RecordBatch>,
+    ) -> Result<Self, ExportError> {
+        let geom_idxs: Vec<usize> = batches
+            .iter()
+            .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
+            .collect::<Result<_, _>>()?;
+        let finest = (ctx.level_idx + 1 == ctx.reader.num_levels())
+            .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
+            .transpose()?;
+        let offsets: Vec<&[i32]> = (batches.iter().zip(&geom_idxs))
+            .map(|(b, &gi)| b.column(gi).as_binary::<i32>().value_offsets())
+            .collect();
+        let ranges = clip_ranges(&offsets);
+        Ok(Self {
+            ctx,
+            wave,
+            batches,
+            geom_idxs,
+            finest,
+            ranges,
+        })
+    }
+
+    fn clip(
+        &self,
+        (batch, range): &(usize, std::ops::Range<usize>),
+        site: &crate::tile_trace::Site,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<ClippedRows, ExportError> {
+        let ctx = self.ctx;
+        // #922: charged once per range: every thread adding to `clip` per row
+        // spent a quarter of a fill on its cache line.
+        let _charge = ExportTimers::scope(&ctx.timers.clip);
+        let packed = self.batches[*batch]
+            .column(self.geom_idxs[*batch])
+            .as_binary::<i32>();
+        let window = (self.wave[0].key_lo, self.wave[self.wave.len() - 1].key_hi);
+        let gaps = valve_merges(ctx.opts);
+        let mut out = ClippedRows {
+            batch: *batch,
+            first: range.start,
+            boxes: Vec::with_capacity(range.len()),
+            members: Vec::with_capacity(range.len()),
+        };
+        // #876: a clip a tile's thread runs is foreign to the tile.
+        let zoom = || crate::tile_trace::Ctx::zoom(ctx.zoom);
+        site.body(|| {
+            crate::tile_trace::job(zoom, || {
+                for row in range.clone() {
+                    let (gap, mut members) = file::packed_tile_members(
+                        packed.value(row),
+                        self.finest,
+                        ctx.zoom,
+                        (ctx.plane, ctx.opts),
+                        window,
+                        diagnostics,
+                    )?;
+                    if let Some(tiles) = ctx.tiles {
+                        members.retain(|(key, _)| tiles.contains_key(key));
+                    }
+                    out.boxes.push(if gaps { gap } else { GapBox::NONE });
+                    out.members.push(members);
+                }
+                Ok(out)
+            })
+        })
+    }
+
+    /// The group with its share of `rows`, the results of [`clip_groups`].
+    fn clipped(
+        self,
+        rows: &mut impl Iterator<Item = Result<ClippedRows, ExportError>>,
+    ) -> Result<ClippedGroup, ExportError> {
+        Ok(ClippedGroup {
+            rows: rows.take(self.ranges.len()).collect::<Result<_, _>>()?,
+            batches: self.batches,
+            geom_idxs: self.geom_idxs,
+        })
+    }
+}
+
+/// Cut batches, given the offsets of their packed geometries, into ranges in
+/// row order. A range ends before the row that takes it past its bytes, so a
+/// huge geometry has a range to itself and holds no other row up.
+pub(super) fn clip_ranges(offsets: &[&[i32]]) -> Vec<(usize, std::ops::Range<usize>)> {
+    let parts = rayon::current_num_threads() * CLIP_RANGES_PER_THREAD;
+    let bytes_of = |o: &&[i32]| (o[o.len() - 1] - o[0]) as usize;
+    let rows: usize = offsets.iter().map(|o| o.len() - 1).sum();
+    let bytes: usize = offsets.iter().map(bytes_of).sum();
+    let max_rows = rows.div_ceil(parts).max(MIN_COLLECT_CHUNK_ROWS);
+    let max_bytes = bytes.div_ceil(parts).max(MIN_CLIP_RANGE_BYTES) as i64;
+    let mut ranges = Vec::new();
+    for (batch, offsets) in offsets.iter().enumerate() {
+        let (mut start, rows) = (0, offsets.len() - 1);
+        while start < rows {
+            let last = rows.min(start + max_rows);
+            let within = |&end: &i32| i64::from(end) - i64::from(offsets[start]) <= max_bytes;
+            let end = start + offsets[start + 1..=last].partition_point(within).max(1);
+            ranges.push((batch, start..end));
+            start = end;
+        }
+    }
+    ranges
+}
+
+fn clip_tasks<'g, 'a, 'b>(
+    groups: &'g [ClipGroup<'a, 'b>],
+) -> Vec<(&'g ClipGroup<'a, 'b>, &'g (usize, std::ops::Range<usize>))> {
+    (groups.iter())
+        .flat_map(|g| g.ranges.iter().map(move |r| (g, r)))
+        .collect()
+}
+
+/// The order-free half of the collect of `groups`: clip every feature into
+/// its tiles, one flat map of row ranges over the pool, so one worker waits.
+/// The results are in range order ([`ClipGroup::clipped`]).
+fn clip_groups(
+    groups: &[ClipGroup<'_, '_>],
     site: &crate::tile_trace::Site,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<ClippedGroup, ExportError> {
-    let key_lo = wave[0].key_lo;
-    let key_hi = wave[wave.len() - 1].key_hi;
-    let geom_idxs: Vec<usize> = batches
-        .iter()
-        .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
-        .collect::<Result<_, _>>()?;
-    // The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
-    // clips canonical geometry at an ancestor's zoom (#803).
-    let finest_zoom = (ctx.level_idx + 1 == ctx.reader.num_levels())
-        .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
-        .transpose()?;
-    // Parallel per-feature clip (H3(c) lever 2), over the wave's whole key
-    // range. #922: `clip` is charged once per rayon split: every thread adding
-    // to it per row spent a quarter of a fill on its cache line.
-    let keep = |mut members: TileMembers| {
-        if let Some(tiles) = ctx.tiles {
-            members.retain(|(key, _)| tiles.contains_key(key));
-        }
-        members
-    };
-    let gaps = valve_merges(ctx.opts);
-    let clipped: Vec<(Vec<GapBox>, Vec<TileMembers>)> = batches
-        .par_iter()
-        .zip(&geom_idxs)
-        .map(|(b, &gi)| {
-            let packed = b.column(gi).as_binary::<i32>();
-            let rows: Vec<(GapBox, TileMembers)> = (0..b.num_rows())
-                .into_par_iter()
-                .map_init(
-                    || ExportTimers::scope(&ctx.timers.clip),
-                    |_charge, row| {
-                        clip_row(ctx, site, || {
-                            let (gap, members) = file::packed_tile_members(
-                                packed.value(row),
-                                finest_zoom,
-                                ctx.zoom,
-                                (ctx.plane, ctx.opts),
-                                (key_lo, key_hi),
-                                diagnostics,
-                            )?;
-                            Ok((if gaps { gap } else { GapBox::NONE }, keep(members)))
-                        })
-                    },
-                )
-                .collect::<Result<_, ExportError>>()?;
-            Ok(rows.into_iter().unzip())
-        })
-        .collect::<Result<_, ExportError>>()?;
-    let (boxes, row_members) = clipped.into_iter().unzip();
-    Ok(ClippedGroup {
-        batches,
-        geom_idxs,
-        boxes,
-        row_members,
+) -> Vec<Result<ClippedRows, ExportError>> {
+    crate::owner_map::owner_map_into(clip_tasks(groups), |(g, range)| {
+        g.clip(range, site, diagnostics)
     })
 }
 
-/// The ordered half of a group's collect ([`clip_group`] is the other): materialize and route their members and
-/// append them to `sink` in row order. Returns what the group held; its
+/// The ordered half of a group's collect ([`clip_groups`] is the other): materialize and route their members and
+/// append them to `sink` in row order, while the pool clips `next`. Returns what the group held; its
 /// members' bytes only under `auto`, the one profile that resizes by them.
-pub(super) fn finish_group(
-    ctx: &LevelCtx<'_>,
-    wave: &[Partition],
+fn finish_group(
+    (ctx, wave): (&LevelCtx<'_>, &[Partition]),
     group: ClippedGroup,
     sink: &mut dyn MemberSink,
     tr: &mut FinishTrace,
+    (next, clip_site): (&[ClipGroup<'_, '_>], &crate::tile_trace::Site),
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<GroupResidency, ExportError> {
+) -> (
+    Result<GroupResidency, ExportError>,
+    Vec<Result<ClippedRows, ExportError>>,
+) {
     let timers = ctx.timers;
     let ClippedGroup {
         batches,
         geom_idxs,
-        boxes,
-        mut row_members,
+        rows,
     } = group;
     let batches = &batches;
     let measure = matches!(ctx.band.profile, MemoryProfile::Auto);
@@ -1284,88 +1379,68 @@ pub(super) fn finish_group(
             AttrColumns::new(&b.schema(), gi, published, ctx.feature_id)
         })
         .collect();
-    let chunk_inputs: Vec<ChunkInput<'_>> = batches
-        .iter()
-        .zip(&attrs)
-        .zip(&boxes)
-        .map(|((batch, attrs), boxes)| ChunkInput {
-            #[cfg(test)]
-            work: ctx.work,
-            wave,
-            batch,
-            attrs,
-            boxes,
-        })
-        .collect();
-    let t = crate::tile_trace::mark();
-    let chunks: Vec<Vec<Result<(ChunkMembers, usize), ExportError>>> =
-        crate::tile_trace::wait("fill_finish", |site| {
-            let chunks = row_members
-                .par_iter_mut()
-                .zip(&chunk_inputs)
-                .map(|(row_members, chunk)| {
-                    let chunk_rows = collect_chunk_rows(chunk.batch.num_rows());
-                    row_members
-                        .par_chunks_mut(chunk_rows)
-                        .enumerate()
-                        .map(|(i, items)| {
-                            site.body(|| {
-                                ExportTimers::time(&timers.decode, || {
-                                    collect_member_chunk(chunk, i * chunk_rows, items).map(|c| {
-                                        let bytes = if measure {
-                                            c.buckets
-                                                .iter()
-                                                .flatten()
-                                                .map(member_bytes_estimate)
-                                                .sum()
-                                        } else {
-                                            0
-                                        };
-                                        (c, bytes)
-                                    })
-                                })
-                            })
-                        })
-                        .collect()
+    let member_chunk = |site: &crate::tile_trace::Site, mut rows: ClippedRows| {
+        site.body(|| {
+            ExportTimers::time(&timers.decode, || {
+                let input = ChunkInput {
+                    #[cfg(test)]
+                    work: ctx.work,
+                    wave,
+                    batch: &batches[rows.batch],
+                    attrs: &attrs[rows.batch],
+                    boxes: &rows.boxes,
+                };
+                collect_member_chunk(&input, rows.first, &mut rows.members).map(|c| {
+                    let members = c.buckets.iter().flatten();
+                    let bytes = if measure {
+                        members.map(member_bytes_estimate).sum()
+                    } else {
+                        0
+                    };
+                    (c, bytes)
                 })
-                .collect();
-            tr.chunks_core_ns += site.core_ns();
-            chunks
-        });
-    tr.chunks_ns += crate::tile_trace::since(t);
-    drop(row_members);
-    let t = crate::tile_trace::mark();
-
-    for chunk in chunks.into_iter().flatten() {
-        let (
-            ChunkMembers {
-                buckets: chunk_buckets,
-                losses,
-            },
-            bytes,
-        ) = chunk?;
-        held.members += bytes;
-        // Recorded here, in row order, as the serial loop recorded them.
-        ExportTimers::time(&timers.decode, || {
-            losses.into_iter().try_for_each(|(source_row, id)| {
-                diagnostics.source_member_loss(
-                    source_row,
-                    id,
-                    ctx.zoom,
-                    crate::diagnostics::SourceLossCause::ClipDropped,
-                )
             })
-        })?;
-        // Not `decode`: a spilling sink charges its own writes to
-        // `spill_write`.
-        for (partition, members) in chunk_buckets.into_iter().enumerate() {
-            if !members.is_empty() {
-                sink.append(partition, members)?;
+        })
+    };
+    let t = crate::tile_trace::mark();
+    crate::tile_trace::wait("fill_finish", |site| {
+        let append = |chunks: Vec<Result<(ChunkMembers, usize), ExportError>>| {
+            tr.chunks_core_ns += site.core_ns();
+            tr.chunks_ns += crate::tile_trace::since(t);
+            let t = crate::tile_trace::mark();
+            for chunk in chunks {
+                let (ChunkMembers { buckets, losses }, bytes) = chunk?;
+                held.members += bytes;
+                // Recorded here, in row order, as the serial loop recorded them.
+                ExportTimers::time(&timers.decode, || {
+                    losses.into_iter().try_for_each(|(source_row, id)| {
+                        diagnostics.source_member_loss(
+                            source_row,
+                            id,
+                            ctx.zoom,
+                            crate::diagnostics::SourceLossCause::ClipDropped,
+                        )
+                    })
+                })?;
+                // Not `decode`: a spilling sink charges its own writes to
+                // `spill_write`.
+                for (partition, members) in buckets.into_iter().enumerate() {
+                    if !members.is_empty() {
+                        sink.append(partition, members)?;
+                    }
+                }
             }
-        }
-    }
-    tr.append_ns += crate::tile_trace::since(t);
-    Ok(held)
+            tr.append_ns += crate::tile_trace::since(t);
+            Ok(held)
+        };
+        crate::owner_map::owner_map_then(
+            (rows, |rows| member_chunk(site, rows)),
+            append,
+            (&clip_tasks(next), |(g, range)| {
+                g.clip(range, clip_site, diagnostics)
+            }),
+        )
+    })
 }
 
 /// Where [`finish_group`] puts a read's members: one call per
@@ -1420,6 +1495,7 @@ pub(super) struct ChunkInput<'a> {
     pub(super) wave: &'a [Partition],
     pub(super) batch: &'a RecordBatch,
     pub(super) attrs: &'a AttrColumns<'a>,
+    /// The chunk's own rows', from its first.
     pub(super) boxes: &'a [GapBox],
 }
 
@@ -1455,7 +1531,6 @@ pub(super) fn collect_member_chunk(
         losses: Vec::new(),
     };
     for (i, items) in items.iter_mut().enumerate() {
-        let row = first + i;
         let id = attrs.id(i)?;
         if let Some(id) = id {
             out.losses.push((attrs.input_row(i), id));
@@ -1472,7 +1547,7 @@ pub(super) fn collect_member_chunk(
                 geom,
                 props: props.clone(),
                 id,
-                bbox: input.boxes[row],
+                bbox: input.boxes[i],
                 layer: 0,
             });
         }
@@ -2182,21 +2257,12 @@ pub(super) fn fanout_children(
     {
         #[cfg(test)]
         CASCADE_FORKS.with(|c| c.set(c.get() + 1));
-        let subtrees: Vec<Vec<(u64, TilePiece)>> = children
-            .par_iter()
-            .map(|&child| {
-                let mut members = Vec::new();
-                split_feature_into_tiles(
-                    child,
-                    child_geom,
-                    child_bbox,
-                    inputs,
-                    ranges,
-                    &mut members,
-                );
-                members
-            })
-            .collect();
+        // #922: an owner's wait, so a fill's clip never takes up a tile.
+        let subtrees = crate::owner_map::owner_map_into(children.to_vec(), |child| {
+            let mut members = Vec::new();
+            split_feature_into_tiles(child, child_geom, child_bbox, inputs, ranges, &mut members);
+            members
+        });
         for mut members in subtrees {
             out.append(&mut members);
         }

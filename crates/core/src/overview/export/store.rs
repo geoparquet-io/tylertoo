@@ -1029,20 +1029,23 @@ impl MemberStore {
         // encoded bytes held before their write stay a small, bounded
         // transient next to the bucket (dhat: encoding a whole bucket into
         // one buffer was half of a Moldova export's peak live heap).
-        let group = SPILL_SEGMENT_MEMBERS * rayon::current_num_threads().clamp(1, 16);
-        for members in members.chunks(group) {
-            let encoded: Vec<(Vec<u8>, usize)> = members
-                .par_chunks(SPILL_SEGMENT_MEMBERS)
-                .map(|chunk| {
-                    let bytes = chunk.iter().map(member_bytes_estimate).sum();
-                    let mut buf = Vec::with_capacity(bytes);
-                    put_u64(&mut buf, chunk.len() as u64);
-                    for m in chunk {
-                        encode_member(&mut buf, m, &spill.names);
-                    }
-                    (buf, chunk.len())
-                })
+        let group = rayon::current_num_threads().clamp(1, 16);
+        let mut members = members.into_iter();
+        while members.len() > 0 {
+            let chunks: Vec<Vec<PackedMember>> = (0..group)
+                .map(|_| members.by_ref().take(SPILL_SEGMENT_MEMBERS).collect())
+                .take_while(|chunk: &Vec<_>| !chunk.is_empty())
                 .collect();
+            // #922: each chunk's members are freed where it is encoded.
+            let encoded = crate::owner_map::owner_map_into(chunks, |chunk| {
+                let bytes = chunk.iter().map(member_bytes_estimate).sum();
+                let mut buf = Vec::with_capacity(bytes);
+                put_u64(&mut buf, chunk.len() as u64);
+                for m in &chunk {
+                    encode_member(&mut buf, m, &spill.names);
+                }
+                (buf, chunk.len())
+            });
             for (buf, n) in encoded {
                 (spill.writer.write_all(&buf)).map_err(|e| spill.write_error(e))?;
                 spill.segments[level][wave].push(SpillSegment {
@@ -1053,7 +1056,6 @@ impl MemberStore {
                 spill.offset += buf.len() as u64;
             }
         }
-        members.into_par_iter().for_each(drop);
         self.flush_time += t_flush.elapsed();
         Ok(())
     }
