@@ -18,7 +18,7 @@ use super::pass2_tests::{cases, input, square, zooms};
 use super::tiles::{convert_to_pmtiles, TilesInput, TilesOptions, TilesOutcome};
 use crate::compression::{decompress, Compression};
 use crate::diagnostics::Diagnostic;
-use crate::pyramid::{build_pyramid, Band, PyramidError, PyramidOptions};
+use crate::pyramid::{build_pyramid, Band, PyramidOptions};
 use crate::vector_tile::tile::Value;
 use crate::vector_tile::Tile;
 
@@ -82,12 +82,13 @@ fn build(input: &Path, out: &Path, options: &TilesOptions) -> Vec<Diagnostic> {
     }
 }
 
-/// `(rule zoom, archive zoom)` of each warning that the finest zoom ignores a
-/// rule.
+/// `(rule zoom, last zoom)` of each warning that the archive, or a band, ends
+/// before a rule's zoom.
 fn warned(diagnostics: &[Diagnostic]) -> Vec<(u8, u8)> {
     (diagnostics.iter())
         .filter_map(|d| match d {
             Diagnostic::PropertyMinZoomPastTop { zoom, top, .. } => Some((*zoom, *top)),
+            Diagnostic::PropertyMinZoomPastBand { zoom, end, .. } => Some((*zoom, *end)),
             _ => None,
         })
         .collect()
@@ -157,6 +158,41 @@ fn a_property_waits_for_its_zoom_or_its_size() {
     assert_eq!(warned(&warnings), [(15, 13)]);
     let [with, without] = carriers(&at("out"), "name");
     assert!(with.iter().all(|(z, _)| *z == 13) && without.iter().all(|(z, _)| *z == 12));
+}
+
+/// The size is that of the shape drawn: two lines joined into one, and the
+/// square that stands in for a polygon too small to draw.
+#[test]
+fn a_size_is_that_of_the_drawn_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (x, y) = (10.0, 0.01);
+    let line = |i: u32| {
+        let from = x + 20.0 * PX * f64::from(i);
+        LineString::from(vec![(from, y), (from + 20.0 * PX, y)]).into()
+    };
+    // Whether the features of z12 carry the name.
+    let named = |rule: &str, join: bool| -> BTreeSet<bool> {
+        let mut options = options(12, 13, &[rule]);
+        options.convert = zooms(12, 13);
+        options.convert.coalesce_lines = join;
+        build(&at("in"), &at("out"), &options);
+        let coarse = features(&at("out")).into_iter().filter(|(z, ..)| *z == 12);
+        let named = coarse.map(|(_, _, (_, props, ..))| props.contains_key("name"));
+        named.collect()
+    };
+    write(&at("in"), (0..2).map(line).collect());
+    assert_eq!(named("name:13:30px", false), [false].into());
+    assert_eq!(named("name:13:30px", true), [true].into());
+
+    // A tenth of a pixel wide, drawn a quarter wide: a diagonal of 0.35.
+    let tiny = |i: u32| {
+        let (i, j) = (f64::from(i % 20), f64::from(i / 20));
+        square(x + i * 0.2 * PX, y + j * 0.2 * PX, 0.05 * PX).into()
+    };
+    write(&at("in"), (0..400).map(tiny).collect());
+    assert_eq!(named("name:13:0.3px", false), [true].into());
+    assert_eq!(named("name:13:0.4px", false), [false].into());
 }
 
 proptest! {
@@ -316,6 +352,13 @@ fn cell_zooms_follow_the_rules() {
     );
     assert_eq!(zooms_with("out", "name"), [set(&[4]), set(&[0, 1, 2, 3])]);
 
+    // Features below the cells never have the name; cells do not hold it.
+    let mut under = options.clone();
+    under.convert.levels = zooms(0, 2).levels;
+    under.cell_bands = vec![CellBand::new(3, 4, CellSystem::Grid)];
+    assert_eq!(warned(&build(&at("in"), &at("out"), &under)), [(9, 2)]);
+    assert_eq!(zooms_with("out", "name")[0], set(&[]));
+
     let bands = [
         Band::new(at("in"), "l", 0, 2).with_cells(CellSystem::Grid),
         Band::new(at("in"), "other", 0, 4),
@@ -338,8 +381,61 @@ fn cell_zooms_follow_the_rules() {
         zooms_with("cells", "point_count"),
         [set(&[2]), set(&[0, 1])]
     );
-    let refused = pyramid(&bands[..1], "name:2").unwrap_err();
-    assert!(refused.to_string().contains("no band"), "{refused}");
+
+    let under = [
+        Band::new(at("in"), "l", 0, 1),
+        Band::new(at("in"), "l", 2, 2),
+        Band::new(at("in"), "l", 3, 4).with_cells(CellSystem::Grid),
+    ];
+    let warnings = pyramid(&under, "name:9").unwrap().diagnostics;
+    assert_eq!(warned(&warnings), [(9, 2)]);
+
+    // A pre-tiled band is copied, and says so if a rule would change it.
+    build(&at("in"), &at("tiled"), &self::options(3, 4, &[]));
+    let tiled = [bands[1].clone(), Band::new(at("tiled"), "l", 3, 4)];
+    let kept = |rule| {
+        let said = pyramid(&tiled, rule).unwrap().diagnostics;
+        let kept = |d: &&Diagnostic| matches!(d, Diagnostic::PropertyMinZoomNotApplied { .. });
+        said.iter().filter(kept).count()
+    };
+    assert_eq!((kept("name:4"), kept("name:3")), (1, 0));
+
+    // Only the data says which counts there are.
+    let counted = |bands: &[Band], rule| {
+        let options = PyramidOptions {
+            cluster_categories: Some("name".into()),
+            export: export(&[rule]),
+            work_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        build_pyramid(bands, &at("cells"), &options)
+    };
+    counted(&bands, "name:a name:2").unwrap();
+    let count = zooms_with("cells", "name:a name");
+    assert_eq!(count, [set(&[2]), set(&[0, 1, 2, 3, 4])]);
+    for bands in [
+        &bands[..],
+        &bands[..1],
+        &[bands[1].clone(), bands[0].clone()],
+    ] {
+        let refused = counted(bands, "name:XX:2").unwrap_err().to_string();
+        assert!(
+            refused.contains("--property-min-zoom \"name:XX\""),
+            "{refused}"
+        );
+    }
+
+    // One band with the property is enough.
+    let plain = [Some(Point::new(1.0, 1.0).into())];
+    super::testutil::write_input(&at("plain"), &plain, false, None);
+    let two = [
+        Band::new(at("plain"), "l", 0, 2),
+        Band::new(at("in"), "other", 3, 4),
+    ];
+    pyramid(&two, "name:4").unwrap();
+    assert_eq!(zooms_with("cells", "name"), [set(&[4]), set(&[0, 1, 2, 3])]);
+    let refused = pyramid(&two, "nmae:4").unwrap_err().to_string();
+    assert!(refused.contains("\"nmae\""), "{refused}");
 }
 
 /// A pyramid ends where its finest band does, and the tile that two bands
@@ -380,7 +476,7 @@ fn a_bands_last_zoom_is_not_the_pyramids() {
         (3, "b", true),
     ]
     .map(|(z, layer, held)| (z, layer.to_string(), held));
-    assert_eq!(warned(&run("name:9", None).diagnostics), [(9, 3)]);
+    assert_eq!(warned(&run("name:9", None).diagnostics), [(9, 2), (9, 3)]);
     let whole = features(&at("out")).len();
     assert_eq!(named(), want);
     run("name:9", Some(6_000));
@@ -390,24 +486,9 @@ fn a_bands_last_zoom_is_not_the_pyramids() {
     );
     assert_eq!(named(), want);
 
-    let refused = build_pyramid(
-        &bands,
-        &at("out"),
-        &PyramidOptions {
-            export: export(&["nmae:9"]),
-            work_dir: Some(dir.path().into()),
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(refused, PyramidError::BandMismatch(_)),
-        "{refused:?}"
-    );
-    let refused = refused.to_string();
-    for part in ["band a (", "\"nmae\"", "\"name\"", "every GeoParquet band"] {
-        assert!(refused.contains(part), "{refused}");
-    }
+    // Said of a layer that ends first, too: it never has every name.
+    assert_eq!(warned(&run("name:3", None).diagnostics), [(3, 2)]);
+    assert!(warned(&run("name:2", None).diagnostics).is_empty());
 }
 
 /// Clients draw a tile that stops early at every zoom below it.
@@ -475,6 +556,7 @@ fn a_rule_that_cannot_apply_is_refused() {
     for (said, part) in [
         (refused(&["nmae:3"], &none), "\"nmae\""),
         (refused(&["name:14:16"], &none), "name:14:32px"),
+        (refused(&[" name :1"], &none), "\" name \""),
         (refused(&["name:3", "name:4:9px"], &none), "two rules"),
         (
             refused(&["id:3"], &|o| o.export.feature_id = Some("id".into())),

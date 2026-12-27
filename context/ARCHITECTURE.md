@@ -641,8 +641,7 @@ Every GeoParquet band must have the `--feature-id` column. Each
 `--string-property` column must appear in at least one band; GeoParquet bands
 without it omit the option with a warning. Pre-tiled PMTiles bands keep
 existing types and warn if the property is not text.
-A `--property-min-zoom` property must be in every GeoParquet band, unless a
-cell band holds it.
+A `--property-min-zoom` property must be in at least one band.
 If your tiles would lack the `--feature-order` column, `tiles` rejects the name.
 If the column is unavailable to `export-pmtiles` or a `pyramid` band, export
 keeps input order and warns with `Diagnostic::FeatureOrderColumnAbsent`.

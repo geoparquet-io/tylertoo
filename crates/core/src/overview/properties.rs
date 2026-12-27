@@ -114,8 +114,7 @@ pub enum PropertySelectionError {
 /// A property left out of the tiles below a zoom, except on large features
 /// (#794): `NAME:ZOOM[:SIZEpx]`, read from the right, as a name may hold
 /// colons.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropertyMinZoom {
     pub(crate) name: String,
     /// Every feature carries the property from here on.
@@ -129,7 +128,7 @@ impl PropertyMinZoom {
     /// What to say when `name` ends as a rule without its `px` would.
     pub(crate) fn px_hint(name: &str) -> &'static str {
         match name.rsplit_once(':') {
-            Some((_, last)) if last.trim().parse::<f64>().is_ok() => {
+            Some((_, last)) if last.parse::<f64>().is_ok() => {
                 "; a size needs its unit, as in name:14:32px"
             }
             _ => "",
@@ -143,22 +142,18 @@ impl std::str::FromStr for PropertyMinZoom {
     fn from_str(s: &str) -> Result<Self, String> {
         let bad = |why: String| format!("invalid --property-min-zoom '{s}': {why}");
         let (rest, size) = match s.rsplit_once(':') {
-            Some((rest, last)) if last.trim_end().ends_with("px") => (rest, Some(last)),
+            Some((rest, last)) if last.ends_with("px") => (rest, Some(last)),
             _ => (s, None),
         };
         let min_px = size
             .map(|size| {
-                let px = size
-                    .trim()
-                    .strip_suffix("px")
-                    .and_then(|px| px.parse().ok());
+                let px = size.strip_suffix("px").and_then(|px| px.parse().ok());
                 px.filter(|px: &f64| px.is_finite() && *px > 0.0)
-                    .ok_or_else(|| bad(format!("{size:?} is no size above 0px")))
+                    .ok_or_else(|| bad(format!("the size must be above 0px, not {size:?}")))
             })
             .transpose()?;
         let (name, zoom) = rest
             .rsplit_once(':')
-            .map(|(name, zoom)| (name.trim(), zoom.trim()))
             .filter(|(name, _)| !name.is_empty())
             .ok_or_else(|| bad("expected NAME:ZOOM or NAME:ZOOM:SIZEpx".to_string()))?;
         let max = crate::tile::MAX_ZOOM;
@@ -185,17 +180,53 @@ impl std::fmt::Display for PropertyMinZoom {
     }
 }
 
-impl TryFrom<String> for PropertyMinZoom {
-    type Error = String;
+/// The zooms that one band of an archive ends, for [`warn_rules_cut_short`].
+pub(crate) struct RuledBand<'a> {
+    /// The layer, and whether the band draws cells: bands alike in both
+    /// continue each other.
+    pub(crate) of: (&'a str, bool),
+    pub(crate) end: u8,
+    pub(crate) label: String,
+    /// The rules on what the band holds; `None` for a pre-tiled band, which
+    /// has its own properties on every feature.
+    pub(crate) rules: Option<&'a [PropertyMinZoom]>,
+}
 
-    fn try_from(s: String) -> Result<Self, String> {
-        s.parse()
+/// Warn about each rule whose property no zoom has on every feature, because
+/// the last band with it ends before the rule's zoom and the archive (#794).
+pub(crate) fn warn_rules_cut_short(
+    bands: &[RuledBand<'_>],
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    let top = bands.iter().map(|band| band.end).max();
+    for band in bands.iter().filter(|band| Some(band.end) < top) {
+        for rule in band.rules.unwrap_or_default() {
+            let continues = |other: &RuledBand<'_>| {
+                let has = |rules: &[PropertyMinZoom]| rules.iter().any(|r| r.name == rule.name);
+                other.of == band.of && other.end > band.end && other.rules.is_none_or(has)
+            };
+            if rule.zoom > band.end && !bands.iter().any(continues) {
+                diagnostics.once(crate::diagnostics::Diagnostic::PropertyMinZoomPastBand {
+                    count: 1,
+                    name: rule.name.clone(),
+                    zoom: rule.zoom,
+                    end: band.end,
+                    band: band.label.clone(),
+                });
+            }
+        }
     }
 }
 
-impl From<PropertyMinZoom> for String {
-    fn from(rule: PropertyMinZoom) -> Self {
-        rule.to_string()
+impl serde::Serialize for PropertyMinZoom {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        super::config::spelled::serialize(self, s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PropertyMinZoom {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        super::config::spelled::deserialize(d)
     }
 }
 
@@ -407,6 +438,7 @@ mod tests {
             ("name:0:0.5px", "name", 0, Some(0.5)),
             ("ns:name:30", "ns:name", 30, None),
             ("kind:1:14:32px", "kind:1", 14, Some(32.0)),
+            (" lead :3", " lead ", 3, None),
         ] {
             let name = name.to_string();
             assert_eq!(rule(s), Ok(PropertyMinZoom { name, zoom, min_px }));

@@ -731,17 +731,20 @@ pub struct ExportOptions {
     #[cfg_attr(feature = "cli", arg(help = "Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53", long_help = None))]
     pub string_properties: Vec<String>,
     /// Properties left out below a zoom, except on features drawn large
-    /// enough (#794). A feature's size is the diagonal of its whole box at
-    /// that zoom, before it is cut into tiles, so every tile it reaches
-    /// agrees. Features and their shapes stay as they are; smaller tiles can
-    /// keep more of them under a size limit. The archive's finest zoom
-    /// carries every property, since clients draw it at every zoom past it.
+    /// enough (#794). A feature's size is the diagonal of the box of its
+    /// shape at that zoom, before it is cut into tiles, so every tile it
+    /// reaches agrees. A `MultiPoint` is as large as its spread, a point has
+    /// no size, and a feature split at ±180° is as wide as the world. No feature is removed or reshaped, but smaller tiles can
+    /// keep more of them under a size limit.
+    ///
+    /// The archive's finest zoom, and a tile that `variable_depth` stops
+    /// early, carry every property, since maps draw them at deeper zooms too.
     #[serde(
         serialize_with = "super::properties::serialize_names",
         deserialize_with = "super::properties::deserialize_names"
     )]
     #[cfg_attr(feature = "cli", arg(long = "property-min-zoom", action = clap::ArgAction::Append, value_name = "NAME:ZOOM[:SIZEpx]"))]
-    #[cfg_attr(feature = "cli", arg(help = "Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` puts a name on large buildings, and on every building from zoom 14. The size is the diagonal of the feature's bounding box at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. A `MultiPoint` is as large as its spread, a point has no size. The finest zoom of the archive, and a tile that `--generate-variable-depth-tile-pyramid` stops early, carry every property, since maps draw them at deeper zooms too. No feature is removed or reshaped, but smaller tiles can keep more features under the size caps", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` names large buildings, and every building from zoom 14. SIZE is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property", long_help = None))]
     pub property_min_zooms: Vec<PropertyMinZoom>,
     /// The archive's finest zoom, where that is not this file's: a pyramid
     /// band's or a cell zoom's export writes only a part of the archive.

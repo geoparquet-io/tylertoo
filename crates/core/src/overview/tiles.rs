@@ -34,6 +34,7 @@ use super::convert::{
     ConvertOptions, ConvertReport, LevelPlan, PlanReport,
 };
 use super::export::{write_empty_archive, ExportError, ExportOptions, ExportReport, FeatureOrder};
+use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
@@ -1307,13 +1308,16 @@ fn drop_cell_only_columns(
 fn feature_zooms(
     source: &ConvertSource,
     options: &TilesOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<TilesOptions, TilesError> {
+    super::cells::check_rollup_columns(options.cell_rollup())?;
     let mut features = options.features().into_owned();
     let (convert, export) = (&features.convert, &mut features.export);
     drop_cell_only_columns(export, options.cell_rollup(), |export| {
         check_export_columns(source, convert, export).is_ok()
     });
     check_export_columns(source, convert, export)?;
+    warn_rules(options, &export.property_min_zooms, diagnostics);
     Ok(features)
 }
 
@@ -1739,17 +1743,6 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     })))
 }
 
-/// The finest zoom of an archive with cell bands, whose zooms are each an
-/// export of their own.
-fn top_zoom(options: &TilesOptions) -> Option<u8> {
-    let features = match options.convert.levels {
-        LevelPlan::ZoomRange { max_zoom, .. } => Some(max_zoom),
-        LevelPlan::Gsds(_) => None,
-    };
-    let cells = options.cell_bands.iter().map(|b| b.max_zoom);
-    cells.chain(features).max()
-}
-
 /// A run with [`TilesOptions::cell_bands`] (#332): one read of the input
 /// for the cells, then the feature zooms' ordinary run on the same source,
 /// then one merge into `output`. Each cell zoom is a table of cells tiled
@@ -1772,13 +1765,15 @@ fn convert_with_cells(
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
     let mut options = with_first_names(&source, options)?.into_owned();
-    options.export.top_zoom = top_zoom(&options);
+    if let LevelPlan::ZoomRange { max_zoom, .. } = options.convert.levels {
+        let cells = options.cell_bands.iter().map(|b| b.max_zoom);
+        options.export.top_zoom = cells.chain([max_zoom]).max();
+    }
     let options = &options;
-    super::cells::check_rollup_columns(options.cell_rollup())?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
-    let features = feature_zooms(&source, options)?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let run = &diagnostics;
+    let features = feature_zooms(&source, options, run)?;
     if options
         .shard
         .as_ref()
@@ -2142,6 +2137,33 @@ fn cell_read_options(run: &ConvertOptions, selected: &ConvertOptions) -> Convert
         remote_staging: selected.remote_staging,
         ..ConvertOptions::default()
     }
+}
+
+/// Warn about each `--property-min-zoom` that the feature zooms, which apply
+/// `features`, or the cell zooms end before.
+fn warn_rules(
+    options: &TilesOptions,
+    features: &[PropertyMinZoom],
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    let LevelPlan::ZoomRange { min_zoom, max_zoom } = options.convert.levels else {
+        return;
+    };
+    let mut cells = options.export.property_min_zooms.clone();
+    cells.retain(|rule| options.cell_rollup().holds(&rule.name));
+    let mut bands = vec![RuledBand {
+        of: ("", false),
+        end: max_zoom,
+        label: format!("{min_zoom}-{max_zoom} (the feature zooms)"),
+        rules: Some(features),
+    }];
+    bands.extend(options.cell_bands.iter().map(|band| RuledBand {
+        of: ("", true),
+        end: band.max_zoom,
+        label: band.to_string(),
+        rules: Some(&cells),
+    }));
+    warn_rules_cut_short(&bands, diagnostics);
 }
 
 /// Warn about each zoom range between two bands that no band covers

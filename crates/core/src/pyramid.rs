@@ -41,6 +41,7 @@ use crate::overview::convert::{
 use crate::overview::export::{
     ExportError, ExportOptions, JoinedTile, JoinedTileFitter, JointSource,
 };
+use crate::overview::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
 use crate::pmtiles_writer::{Header, StreamingPmtilesWriter, TileType, MAX_TILE_ID_ZOOM};
 use crate::tile::TileBounds;
@@ -2384,11 +2385,7 @@ fn build_pyramid_validated(
                 let exports = (tables.iter())
                     .map(|table| cell_table_export(table, &band.layer, export, &mut held))
                     .collect::<Result<Vec<_>, _>>()?;
-                for name in &export.string_properties {
-                    if !exports.iter().any(|t| t.string_properties.contains(name)) {
-                        cells_lack(name, band, &held, later, diagnostics)?;
-                    }
-                }
+                cells_lack(band, export, &exports, &held, later, diagnostics)?;
                 let mut zooms = Vec::with_capacity(tables.len());
                 for ((z, table), export) in (band.min_zoom..).zip(&tables).zip(&exports) {
                     zooms.push((z, tile(table, (z, z), &verbatim, export, &mut held)?));
@@ -2445,7 +2442,8 @@ fn build_pyramid_validated(
 
 /// Check that a pre-tiled `band` can join the merge, and add its properties
 /// to `held`, warning about each `--string-property` it holds as another
-/// type, which the merge copies as it is (#953).
+/// type, which the merge copies as it is (#953), and each
+/// `--property-min-zoom` that would leave one out of it (#794).
 fn check_archive_band(
     band: &Band,
     opts: &PyramidOptions,
@@ -2477,17 +2475,41 @@ fn check_archive_band(
             });
         }
     }
+    for rule in &opts.export.property_min_zooms {
+        if band.min_zoom < rule.zoom && archive.fields.get(&rule.name).is_some() {
+            diagnostics.once(Diagnostic::PropertyMinZoomNotApplied {
+                count: 1,
+                name: rule.name.clone(),
+                band: band_label(band),
+            });
+        }
+    }
     Ok(())
+}
+
+fn quoted(names: &BTreeSet<String>) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("{name:?}")).collect();
+    names.join(", ")
 }
 
 /// A `--string-property` that no band writes, beside the properties `held`.
 fn unknown_string_property(name: &str, layer: &str, held: &BTreeSet<String>) -> PyramidError {
-    let held: Vec<String> = held.iter().map(|name| format!("{name:?}")).collect();
     PyramidError::BandExport {
         layer: layer.to_string(),
         error: ExportError::UnknownStringProperty {
             name: name.to_string(),
-            available: held.join(", "),
+            available: quoted(held),
+        },
+    }
+}
+
+/// A `--property-min-zoom` rule that no band applies (#794).
+fn unknown_rule(name: &str, layer: &str, available: String) -> PyramidError {
+    PyramidError::BandExport {
+        layer: layer.to_string(),
+        error: ExportError::UnknownPropertyMinZoom {
+            name: name.to_string(),
+            available,
         },
     }
 }
@@ -2504,27 +2526,45 @@ fn band_lacks(name: &str, band: &Band) -> Diagnostic {
     }
 }
 
-/// Whether a band other than the one being tiled writes the
-/// `--string-property` `name`, or still may: one tiled before `later`
-/// `held` it, or one of the `later` exports asks for it.
+/// Whether a band other than the one being tiled writes the property `name`
+/// of a `--string-property` or `--property-min-zoom`, or still may: one
+/// tiled before `later` `held` it, or one of the `later` exports asks for it.
 fn may_be_held(name: &str, held: &BTreeSet<String>, later: &[ExportOptions]) -> bool {
-    let asks = |export: &ExportOptions| export.string_properties.iter().any(|n| n == name);
+    let asks = |export: &ExportOptions| {
+        let rules = export.property_min_zooms.iter().map(|rule| &rule.name);
+        export
+            .string_properties
+            .iter()
+            .chain(rules)
+            .any(|n| n == name)
+    };
     held.contains(name) || later.iter().any(asks)
 }
 
-/// Warn that no table of the cell `band` has the `--string-property` `name`,
-/// or refuse a name that no other band can have.
+/// Warn of each `--string-property` of `export` that no table of the cell
+/// `band` has, as its `tables` export, or refuse a name of it or of a
+/// `--property-min-zoom` that no other band can have.
 fn cells_lack(
-    name: &str,
     band: &Band,
+    export: &ExportOptions,
+    tables: &[ExportOptions],
     held: &BTreeSet<String>,
     later: &[ExportOptions],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), PyramidError> {
-    if !may_be_held(name, held, later) {
-        return Err(unknown_string_property(name, &band.layer, held));
+    for rule in &export.property_min_zooms {
+        if !may_be_held(&rule.name, held, later) {
+            return Err(unknown_rule(&rule.name, &band.layer, quoted(held)));
+        }
     }
-    diagnostics.once(band_lacks(name, band));
+    for name in &export.string_properties {
+        if !may_be_held(name, held, later) {
+            return Err(unknown_string_property(name, &band.layer, held));
+        }
+        if !tables.iter().any(|t| t.string_properties.contains(name)) {
+            diagnostics.once(band_lacks(name, band));
+        }
+    }
     Ok(())
 }
 
@@ -2532,7 +2572,9 @@ fn cells_lack(
 /// GeoParquet band will not have, before any band is tiled (#949). A
 /// `--feature-order` column a band lacks is not one: its export warns. Nor is
 /// a `--string-property` that another band writes: a band without it is
-/// tiled without the option, with a warning (#953).
+/// tiled without the option, with a warning (#953). A `--property-min-zoom`
+/// rule needs one band that has its property; the others have nothing to
+/// withhold.
 ///
 /// Each band's options keep the `--string-property` names it may write. The
 /// data settles some, a `COL:value` count or `coalesced_count`, so the build
@@ -2559,26 +2601,21 @@ fn band_exports(
     {
         return Ok(exports);
     }
-    let in_cells =
-        |name: &str| bands.iter().any(|b| b.cells.is_some()) && opts.cell_rollup().holds(name);
-    let features = (bands.iter().zip(kinds))
-        .any(|(band, kind)| band.cells.is_none() && *kind == BandSource::Source);
-    if let Some(rule) = (rules.iter()).find(|rule| !features && !in_cells(&rule.name)) {
-        return Err(PyramidError::Bands(format!(
-            "--property-min-zoom {:?}: no band tiled from GeoParquet has this property, and \
-             pre-tiled bands are copied as they are",
-            rule.name
-        )));
-    }
     let mut absent: Vec<(&str, &Band, PyramidError)> = Vec::new();
+    // What a GeoParquet band that lacks a rule's property has.
+    let mut properties = None;
     for ((band, kind), export) in bands.iter().zip(kinds).zip(&mut exports) {
         if *kind == BandSource::Archive {
             export.string_properties.clear();
+            export.property_min_zooms.clear();
             continue;
         }
         if band.cells.is_some() {
             let rollup = opts.cell_rollup();
             export.string_properties.retain(|name| rollup.holds(name));
+            export
+                .property_min_zooms
+                .retain(|rule| rollup.holds(&rule.name));
             held.extend(rollup.fixed_columns().map(str::to_string));
             continue;
         }
@@ -2601,15 +2638,9 @@ fn band_exports(
         loop {
             match check(export)? {
                 Ok(()) => break,
-                // As `tiles` has it, a rule may be the cells' alone.
-                Err(ExportError::UnknownPropertyMinZoom { name, .. }) if in_cells(&name) => {
+                Err(ExportError::UnknownPropertyMinZoom { name, available }) => {
                     export.property_min_zooms.retain(|rule| rule.name != name);
-                }
-                Err(error @ ExportError::UnknownPropertyMinZoom { .. }) => {
-                    return Err(PyramidError::BandMismatch(format!(
-                        "band {}: {error}; every GeoParquet band needs the property",
-                        band_label(band)
-                    )));
+                    properties.get_or_insert(available);
                 }
                 Err(error) => return Err(failed(error)),
             }
@@ -2647,6 +2678,21 @@ fn band_exports(
     for (name, band, _) in absent {
         diagnostics.once(band_lacks(name, band));
     }
+    let unheld = |rule: &&PropertyMinZoom| !may_be_held(&rule.name, held, &exports);
+    if let Some(rule) = rules.iter().find(unheld) {
+        let available = properties.unwrap_or_else(|| quoted(held));
+        return Err(unknown_rule(&rule.name, &bands[0].layer, available));
+    }
+    let ends = bands.iter().zip(kinds).zip(&exports);
+    let ends: Vec<_> = ends
+        .map(|((band, kind), export)| RuledBand {
+            of: (&band.layer, band.cells.is_some()),
+            end: band.max_zoom,
+            label: band_label(band),
+            rules: (*kind == BandSource::Source).then_some(&export.property_min_zooms[..]),
+        })
+        .collect();
+    warn_rules_cut_short(&ends, diagnostics);
     Ok(exports)
 }
 
@@ -2778,6 +2824,11 @@ fn tile_source_band(
         ) {
             Ok(done) => break done,
             // The export refuses the name before it reads a row (#953).
+            Err(ExportError::UnknownPropertyMinZoom { name, .. })
+                if may_be_held(&name, held, later) =>
+            {
+                export.property_min_zooms.retain(|rule| rule.name != name);
+            }
             Err(ExportError::UnknownStringProperty { name, .. })
                 if may_be_held(&name, held, later) =>
             {
@@ -2793,6 +2844,7 @@ fn tile_source_band(
         }
     };
     held.extend(export.string_properties.iter().cloned());
+    held.extend(export.property_min_zooms.iter().map(|r| r.name.clone()));
     diagnostics.extend(report.diagnostics);
     if !shared_zooms.iter().any(|&z| lo <= z && z <= hi) {
         return Ok((archive, Vec::new()));
