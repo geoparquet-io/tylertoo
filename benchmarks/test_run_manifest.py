@@ -167,6 +167,32 @@ def test_scratch_fraction_is_measured_once_before_setup_and_rounds(tmp_path, mon
     assert all(caps == {'rss_gib': 247 * .8, 'scratch_gib': 400, 'wall_s': 1800} for caps in seen)
 
 
+def test_each_binary_reads_the_setup_it_built(tmp_path, monkeypatch):
+    # A plan or overview from one format version is refused by the next (#968).
+    cell = {'input': 'a', 'env': {}, 'warmup': 1,
+            'setup': {'command': 'overview', 'args': ['{setup}/ov.parquet']}}
+    built, read = [], []
+    def run(argv, **kw):
+        built.append((argv[0], argv[2]))
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+    monkeypatch.setattr(rm.subprocess, 'run', run)
+    monkeypatch.setattr(rm, 'resolve_input', lambda *args: tmp_path / 'input')
+    monkeypatch.setattr(rm, 'resolve_caps', lambda *args: {})
+    monkeypatch.setattr(rm, 'write_report', lambda *args: None)
+    runner = SimpleNamespace(results=tmp_path, bench_out=tmp_path / 'out', data=tmp_path,
+        input_dirs=[], min_free_gb=0, args=SimpleNamespace(force=False, name='suite', warmup=None),
+        m={'cells': {'c': cell}, 'inputs': {'a': {}}},
+        bins=[{'label': b, 'path': b, 'env': {}, 'allocator': 'any'} for b in ('base', 'head')],
+        pairs=lambda cell: 2, substitutions=lambda *a: {},
+        run_one=lambda name, spec, r, label, subs, *a, **kw:
+            read.append((label, f"{subs['setup']}/ov.parquet")))
+    runner.bench_out.mkdir()
+    runner.setup = lambda *args: rm.Runner.setup(runner, *args)
+    rm.Runner.run_cell(runner, 'c')
+    assert len(read) == 5  # The warm-up and two rounds of each binary.
+    assert set(read) == set(built) and len({path for _, path in built}) == 2
+
+
 def test_unknown_input_is_rejected(tmp_path):
     p = _write(tmp_path, f"""
 [inputs.a]

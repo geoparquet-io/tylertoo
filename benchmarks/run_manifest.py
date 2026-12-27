@@ -19,8 +19,9 @@ Standard library only. What one `run` does, cell by cell:
             checked against its sha256; a `<file>.sha256` beside it caches
             the check. `fetch` downloads the ones that are missing.
   setup     a cell's untimed `setup` command (an overview to export, a plan
-            to replay) runs once per cell with the FIRST binary, in the
-            cell's scratch under .bench-out/, deleted when the cell ends.
+            to replay) runs once per cell and binary, in the cell's scratch
+            under .bench-out/, deleted when the cell ends. Each binary reads
+            its own: builds refuse each other's formats (#968).
   rounds    `pairs` rounds (manifest, at least 3 unless --dry-run); each
             round runs every binary once, and the order flips every round
             (A B, B A, A B...) so drift on the host cancels. One --bin is a
@@ -1038,8 +1039,11 @@ class Runner:
             server = Server(root, local, cell["serve"], cdir / "server.log")
         try:
             subs = self.substitutions(name, local, server)
+            bin_subs = {b["label"]: dict(subs) for b in self.bins}
             if "setup" in cell:
-                subs["setup"] = str(self.setup(name, cell, subs, scratch / "setup"))
+                for b in self.bins:
+                    sdir = scratch / "setup" / b["label"]
+                    bin_subs[b["label"]]["setup"] = str(self.setup(name, cell, subs, sdir, b))
             prefix = scope_prefix(cell["memory_max"]) if "memory_max" in cell else []
             labels = [b["label"] for b in self.bins]
             todo = [(r, lb) for r in range(self.pairs(cell)) for lb in round_order(labels, r)
@@ -1049,10 +1053,10 @@ class Runner:
                 # Untimed runs of the first binary bring the inputs into the page
                 # cache, so round 0's first binary does not pay a cold read alone.
                 for w in range(warmups):
-                    self.run_one(name, cell, w, labels[0], subs, prefix, server, warmup=True)
+                    self.run_one(name, cell, w, labels[0], bin_subs[labels[0]], prefix, server, warmup=True)
             for r in range(self.pairs(cell)):
                 for label in round_order(labels, r):
-                    self.run_one(name, cell, r, label, subs, prefix, server)
+                    self.run_one(name, cell, r, label, bin_subs[label], prefix, server)
         finally:
             if server:
                 server.stop()
@@ -1081,25 +1085,24 @@ class Runner:
             subs["inputs_dir"] = str(directory)
         return subs
 
-    def setup(self, name: str, cell: dict, subs: dict, sdir: Path) -> Path:
-        """Run the cell's untimed setup with the first binary, in the cell's
+    def setup(self, name: str, cell: dict, subs: dict, sdir: Path, b: dict) -> Path:
+        """Run the cell's untimed setup with one binary, in the cell's
         scratch (deleted with the cell, so it is rebuilt on a resume)."""
-        base = self.bins[0]
         require_disk(self.bench_out, self.min_free_gb)
         shutil.rmtree(sdir, ignore_errors=True)
         (sdir / "tmp").mkdir(parents=True)
-        argv = [base["path"], *build_argv(cell["setup"], {**subs, "setup": str(sdir), "out": str(sdir)})]
-        print(f"setup {name}: {' '.join(argv)}", flush=True)
+        argv = [b["path"], *build_argv(cell["setup"], {**subs, "setup": str(sdir), "out": str(sdir)})]
+        print(f"setup {name} {b['label']}: {' '.join(argv)}", flush=True)
         t0 = time.monotonic()
-        env = {**os.environ, **{k: str(v) for k, v in cell["env"].items()}, **base["env"],
+        env = {**os.environ, **{k: str(v) for k, v in cell["env"].items()}, **b["env"],
                "TMPDIR": str(sdir / "tmp")}
         res = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)  # noqa: S603
-        (self.results / name / "setup.log").write_text(
+        (self.results / name / f"setup-{b['label']}.log").write_text(
             " ".join(argv) + "\n" + res.stdout + "\n--- stderr ---\n" + res.stderr)
         if res.returncode != 0:
-            raise RuntimeError(f"setup {name} failed ({res.returncode}): {res.stderr[-1500:]}")
+            raise RuntimeError(f"setup {name} {b['label']} failed ({res.returncode}): {res.stderr[-1500:]}")
         shutil.rmtree(sdir / "tmp", ignore_errors=True)
-        print(f"setup {name}: done in {time.monotonic() - t0:.1f}s, "
+        print(f"setup {name} {b['label']}: done in {time.monotonic() - t0:.1f}s, "
               f"{dir_bytes(sdir) >> 20} MiB", flush=True)
         return sdir
 
