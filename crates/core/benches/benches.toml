@@ -32,6 +32,7 @@ global_paths = [
     'ci/exemptions\.toml',
     '\.github/workflows/codspeed\.yml',
     'scripts/bench_list\.py',
+    'scripts/ci/test_features\.sh',
 ]
 
 [bench.pass1_decode]
