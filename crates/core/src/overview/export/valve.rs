@@ -411,19 +411,23 @@ const VERTEX_POWER: f64 = 1.6;
 const OUTLINE_GZIP: f64 = 1.36;
 
 /// The share of its features a tile may keep, if outlines stay as they are
-/// and each feature has its share of the attributes.
-pub(super) fn attributes_fit(mvt: &mut TileMvt, opts: &ExportOptions) -> f64 {
+/// and each feature has its share of the attributes. Also the share of its
+/// outlines, if attributes stay.
+pub(super) fn parts_fit(mvt: &mut TileMvt, opts: &ExportOptions) -> (f64, f64) {
     let share = |limit: Option<usize>, size: usize, outlines: f64| match limit {
         Some(limit) if limit > 0 && size > limit => {
-            (AIM * limit as f64 / size as f64 - outlines) / (1.0 - outlines).max(f64::EPSILON)
+            let fits = AIM * limit as f64 / size as f64;
+            let of = |rest: f64, part: f64| (fits - rest) / part.max(f64::EPSILON);
+            (of(outlines, 1.0 - outlines), of(1.0 - outlines, outlines))
         }
-        _ => 1.0,
+        _ => (1.0, 1.0),
     };
     let raw = share(opts.tile_size_limit, mvt.data.len(), mvt.outline_share);
     let gzip = mvt.data.gzipped(&mvt.gzip_cache).map_or(0, |gz| gz.len());
     let outlines = mvt.outline_share * OUTLINE_GZIP;
     let outlines = outlines / (outlines + 1.0 - mvt.outline_share);
-    raw.min(share(opts.compressed_tile_size_limit, gzip, outlines))
+    let gzip = share(opts.compressed_tile_size_limit, gzip, outlines);
+    (raw.0.min(gzip.0), raw.1.min(gzip.1))
 }
 
 /// Half the grid costs a tile less than merging does where merging takes this
@@ -584,7 +588,8 @@ impl Drawn {
         keep: (usize, usize),
     ) -> (Vec<coalesce_valve::Merged<'b>>, usize) {
         let boxes: Vec<_> = self.geometry.iter().map(|g| g.drawn_box()).collect();
-        let touch = |a, b| self.geometry.get(a).touches(&self.geometry.get(b));
+        let mut touching = crate::mvt::Touching::new(&self.geometry);
+        let touch = |a, b| touching.touch(a, b);
         coalesce_valve::collect_apart(merged, &boxes, touch, self.extent, keep)
     }
 
@@ -824,7 +829,7 @@ pub(super) fn merge_to_fit(
         let left = pass.merged.len() as f64;
         let fit = match before {
             Some(before) => collected_fit(before, (left, size)),
-            None => attributes_fit(&mut pass.mvt, opts),
+            None => parts_fit(&mut pass.mvt, opts).0,
         };
         // Collected further apart where that alone may do, before any border
         // goes.
@@ -859,8 +864,13 @@ pub(super) fn merge_to_fit(
         let coarser = grid > 2 * MIN_VALVE_EXTENT
             && of_borders > over * borders_for_coarser(grid == opts.extent);
         let no_borders = of_borders.is_infinite();
+        // No coarser grid helps a tile whose attributes alone are too much.
+        let attributes = no_borders && parts_fit(&mut pass.mvt, opts).1 <= 0.0;
+        if attributes {
+            extent = grid;
+        }
         if coarser || no_borders || (level == last && extent == grid) {
-            if grid / 2 >= MIN_VALVE_EXTENT {
+            if grid / 2 >= MIN_VALVE_EXTENT && !attributes {
                 (extent, level) = (grid / 2, last);
             } else if no_borders && fit <= 0.0 && !pass.merged.iter().any(|m| m.is_line()) {
                 // One feature's tags would not make it fit either, and of one

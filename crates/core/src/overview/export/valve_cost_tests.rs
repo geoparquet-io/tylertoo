@@ -14,7 +14,7 @@ fn valve_encode_peak_live_bytes_matches_price() {
     valve_encode_ledger(
         "squares",
         square_members(100_000, true),
-        (15_892_958_161_985_343_834, Some(11_773_382_987_902_254_934)),
+        (10_000_525_575_992_102_258, Some(1_309_880_097_083_469_923)),
     );
 }
 
@@ -24,7 +24,7 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
     valve_encode_ledger(
         "vertex-heavy",
         vertex_heavy_members(100_000),
-        (12_392_724_818_945_803_707, Some(10_317_671_096_464_248_183)),
+        (10_242_239_287_657_011_044, Some(1_119_876_145_616_845_285)),
     );
 }
 
@@ -79,8 +79,8 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
     );
     assert!(passes >= 2, "fixture must exercise merging");
     assert_eq!(dropped, 0);
-    // Captured before changing the memory price and draw-order scratch:
-    // both the raw and gzip bytes must stay exact.
+    // Both the raw and gzip bytes must stay exact. Pinned again for #922: these
+    // tiles are now drawn on a coarser grid as they merge.
     assert_eq!(fingerprints, expected);
     assert!(
         (estimate * 9 / 20..=estimate * 5 / 4).contains(&(peak as u64)),

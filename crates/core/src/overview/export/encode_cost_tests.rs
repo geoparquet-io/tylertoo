@@ -268,8 +268,6 @@ fn tile_fit_reuses_only_unchanged_bytes_and_rechecks_active_limits() {
     );
 }
 
-/// #823: a tile whose MVT did not convert to MLT fails the export with a
-/// runtime error, at the fit check and at the write, instead of a panic.
 /// Outlines keep their bytes when features are collected, so the more of a
 /// tile is attributes, the more of its features may stay.
 #[test]
@@ -284,13 +282,18 @@ fn the_features_a_tile_keeps_follow_its_attributes() {
             outline_share,
             ..fit_payload()
         };
-        attributes_fit(&mut mvt, &opts)
+        parts_fit(&mut mvt, &opts)
     };
-    assert!((fit(0.0) - 0.48).abs() < 1e-9, "{}", fit(0.0));
-    assert!((fit(0.4) - 0.08 / 0.6).abs() < 1e-9, "{}", fit(0.4));
-    assert!(fit(0.5) < 0.0 && fit(1.0) < 0.0);
+    assert!((fit(0.0).0 - 0.48).abs() < 1e-9, "{:?}", fit(0.0));
+    assert!((fit(0.4).0 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.4));
+    assert!(fit(0.5).0 < 0.0 && fit(1.0).0 < 0.0);
+    // The other way round for the outlines.
+    assert!((fit(0.6).1 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.6));
+    assert!(fit(0.5).1 < 0.0 && fit(0.0).1 < 0.0);
 }
 
+/// #823: a tile whose MVT did not convert to MLT fails the export with a
+/// runtime error, at the fit check and at the write, instead of a panic.
 #[test]
 fn an_mlt_conversion_failure_is_an_export_error() {
     use crate::error::{Classify, ErrorKind};

@@ -514,7 +514,7 @@ pub(super) fn few(limit: usize, members: usize) -> usize {
 pub(super) fn collect_apart<'a>(
     features: Vec<Merged<'a>>,
     boxes: &[Option<[i32; 4]>],
-    touch: impl Fn(usize, usize) -> bool,
+    mut touch: impl FnMut(usize, usize) -> bool,
     extent: u32,
     (keep, few): (usize, usize),
 ) -> (Vec<Merged<'a>>, usize) {
@@ -528,12 +528,9 @@ pub(super) fn collect_apart<'a>(
         }
     }
     curve.sort_unstable();
-    let mut told: HashMap<(u32, u32), bool> = HashMap::new();
     let mut within = |reach: i32| {
         groups_within(&features, boxes, &curve, reach, |a, b| {
-            *told
-                .entry((a, b))
-                .or_insert_with(|| touch(a as usize, b as usize))
+            touch(a as usize, b as usize)
         })
     };
     let members: usize = features.iter().map(|m| m.members.len()).sum();

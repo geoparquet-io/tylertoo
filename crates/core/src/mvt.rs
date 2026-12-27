@@ -26,7 +26,7 @@ use crate::{
 };
 
 mod drawn;
-pub(crate) use drawn::{vertices_by_place, Outlines, Packed};
+pub(crate) use drawn::{vertices_by_place, Outlines, Packed, Touching};
 mod streaming_layer;
 mod tag_index;
 mod tile_polygon;

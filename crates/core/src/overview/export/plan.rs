@@ -250,11 +250,11 @@ const HELD_PROPERTY_BYTES: u64 = 24;
 ///
 /// | fixture | peak live bytes | bytes/member |
 /// |---|---|---|
-/// | squares | 26,776,484 | 267.76 |
-/// | vertex-heavy | 47,494,375 | 474.94 |
+/// | squares | 25,556,760 | 255.57 |
+/// | vertex-heavy | 48,317,343 | 483.17 |
 ///
 /// With the separately charged 8 MiB gzip cache, 400 B/member estimates
-/// 48,388,608 B: measured/estimated is 0.55× and 0.98× respectively. Refit
+/// 48,388,608 B: measured/estimated is 0.53× and 1.00× respectively. Refit
 /// with the process-isolated `valve_encode_peak_live_bytes_matches_price`
 /// ledgers; their 0.45–1.25× bound guards both underpricing and waste
 /// returning. Drop/unlimited add nothing.

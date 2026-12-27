@@ -2,6 +2,8 @@
 //! what the pass before it drew, in tile units, so it never goes back to the
 //! source geometry, and the features it starts from hold only what shows.
 
+use std::rc::Rc;
+
 use super::{
     encode_tile_polygons, resolve_part_overlaps, ring_area2, zigzag_decode, zigzag_encode,
     EncodedFeatureGeometry, TileRing, CMD_CLOSE_PATH, CMD_LINE_TO, CMD_MOVE_TO,
@@ -196,62 +198,6 @@ impl EncodedFeatureGeometry {
         (b[0] <= b[2]).then_some(b)
     }
 
-    /// Whether two drawn polygons share a point. Two long outlines close
-    /// together are taken to, rather than compared.
-    pub(crate) fn touches(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (self.drawn_box(), other.drawn_box()) else {
-            return false;
-        };
-        let common = [
-            a[0].max(b[0]),
-            a[1].max(b[1]),
-            a[2].min(b[2]),
-            a[3].min(b[3]),
-        ];
-        let rings = |g: &Self| {
-            let mut polygons = Vec::new();
-            if let Self::Parts(parts) = g {
-                for (commands, _) in parts {
-                    decode_polygons(commands, &mut polygons);
-                }
-            }
-            polygons.concat()
-        };
-        let (a, b) = (rings(self), rings(other));
-        // The edges that could reach the other's.
-        let near = |rings: &[TileRing]| -> Vec<Edge> {
-            let edges = rings.iter().flat_map(|r| r.windows(2));
-            edges
-                .map(|w| (w[0], w[1]))
-                .filter(|&((x0, y0), (x1, y1))| {
-                    x0.max(x1) >= common[0]
-                        && y0.max(y1) >= common[1]
-                        && x0.min(x1) <= common[2]
-                        && y0.min(y1) <= common[3]
-                })
-                .collect()
-        };
-        let (near_a, near_b) = (near(&a), near(&b));
-        if near_a.len() * near_b.len() > MOST_EDGE_PAIRS
-            || near_a.iter().any(|&p| near_b.iter().any(|&q| cross(p, q)))
-        {
-            return true;
-        }
-        // No edges cross, so each ring is all inside the other or all outside.
-        let starts = |rings: &[TileRing]| -> Vec<(i32, i32)> {
-            let first = rings.iter().map(|r| r[0]);
-            let near = |&(x, y): &(i32, i32)| {
-                (common[0]..=common[2]).contains(&x) && (common[1]..=common[3]).contains(&y)
-            };
-            first.filter(near).collect()
-        };
-        let edges = |rings: &[TileRing]| rings.iter().map(Vec::len).sum::<usize>();
-        let (from_a, from_b) = (starts(&a), starts(&b));
-        from_a.len() * edges(&b) + from_b.len() * edges(&a) > MOST_START_EDGES
-            || from_a.into_iter().any(|p| within(p, &b))
-            || from_b.into_iter().any(|p| within(p, &a))
-    }
-
     /// The features `drawn`, all lines or all polygons, one after the other as
     /// one feature.
     pub(crate) fn collect_drawn(drawn: impl Iterator<Item = Self>) -> Self {
@@ -315,7 +261,7 @@ impl EncodedFeatureGeometry {
 type Edge = ((i32, i32), (i32, i32));
 
 /// More pairs of edges than this are not compared
-/// ([`EncodedFeatureGeometry::touches`]).
+/// ([`Shape::touches`]).
 const MOST_EDGE_PAIRS: usize = 4096;
 
 /// Nor are more pairs than this of a ring and an edge of the other feature.
@@ -337,18 +283,121 @@ fn cross(p: Edge, q: Edge) -> bool {
         && side(q, p.0) * side(q, p.1) <= 0
 }
 
-/// Whether `p`, on none of the edges of `rings`, is inside them.
-fn within(p: (i32, i32), rings: &[TileRing]) -> bool {
-    let edges = rings.iter().flat_map(|r| r.windows(2));
-    let passed = edges.filter(|w| {
-        let (a, b) = if w[0].1 < w[1].1 {
-            (w[0], w[1])
+/// Whether `p`, on none of `edges`, is inside the rings they make.
+fn within(p: (i32, i32), edges: &[Edge]) -> bool {
+    let passed = edges.iter().filter(|w| {
+        let (a, b) = if w.0 .1 < w.1 .1 {
+            (w.0, w.1)
         } else {
-            (w[1], w[0])
+            (w.1, w.0)
         };
         a.1 <= p.1 && p.1 < b.1 && side((a, b), p) > 0
     });
     passed.count() % 2 == 1
+}
+
+/// The polygons of a drawn feature, to ask whether they touch another's.
+struct Shape {
+    /// `[x0, y0, x1, y1]`
+    bounds: [i32; 4],
+    edges: Vec<Edge>,
+    /// The first vertex of each ring.
+    starts: Vec<(i32, i32)>,
+}
+
+impl Shape {
+    /// `None` if `drawn` shows nothing.
+    fn of(drawn: &EncodedFeatureGeometry) -> Option<Self> {
+        let bounds = drawn.drawn_box()?;
+        let mut polygons = Vec::new();
+        if let EncodedFeatureGeometry::Parts(parts) = drawn {
+            for (commands, _) in parts {
+                decode_polygons(commands, &mut polygons);
+            }
+        }
+        let rings = || polygons.iter().flatten();
+        Some(Self {
+            bounds,
+            edges: rings()
+                .flat_map(|r| r.windows(2).map(|w| (w[0], w[1])))
+                .collect(),
+            starts: rings().map(|r| r[0]).collect(),
+        })
+    }
+
+    /// Whether the two share a point. Two long outlines close together are
+    /// taken to, rather than compared.
+    fn touches(&self, other: &Self) -> bool {
+        let (a, b) = (self.bounds, other.bounds);
+        let low = (a[0].max(b[0]), a[1].max(b[1]));
+        let high = (a[2].min(b[2]), a[3].min(b[3]));
+        // The edges that could reach the other's.
+        let near = |&((x0, y0), (x1, y1)): &Edge| {
+            x0.max(x1) >= low.0
+                && y0.max(y1) >= low.1
+                && x0.min(x1) <= high.0
+                && y0.min(y1) <= high.1
+        };
+        let near_a = self.edges.iter().copied().filter(near);
+        let near_b: Vec<Edge> = other.edges.iter().copied().filter(near).collect();
+        if near_a.clone().count() * near_b.len() > MOST_EDGE_PAIRS
+            || near_a
+                .into_iter()
+                .any(|p| near_b.iter().any(|&q| cross(p, q)))
+        {
+            return true;
+        }
+        // No edges cross, so each ring is all inside the other or all outside.
+        let starts = |of: &Self| -> Vec<(i32, i32)> {
+            let near = |&(x, y): &(i32, i32)| {
+                (low.0..=high.0).contains(&x) && (low.1..=high.1).contains(&y)
+            };
+            of.starts.iter().copied().filter(near).collect()
+        };
+        let (from_a, from_b) = (starts(self), starts(other));
+        from_a.len() * other.edges.len() + from_b.len() * self.edges.len() > MOST_START_EDGES
+            || from_a.into_iter().any(|p| within(p, &other.edges))
+            || from_b.into_iter().any(|p| within(p, &self.edges))
+    }
+}
+
+/// Tells which of the features `drawn` touch. Collecting asks for each feature
+/// about those of a few open groups, so the last ones asked for stay decoded.
+pub(crate) struct Touching<'a> {
+    drawn: &'a Packed,
+    last: Vec<Option<(usize, Rc<Shape>)>>,
+}
+
+impl<'a> Touching<'a> {
+    const LAST: usize = 1024;
+
+    /// A larger feature is decoded each time, or the last ones could take more
+    /// memory than the tile.
+    const MOST_EDGES: usize = 128;
+
+    pub(crate) fn new(drawn: &'a Packed) -> Self {
+        Self {
+            drawn,
+            last: vec![None; drawn.len().min(Self::LAST)],
+        }
+    }
+
+    pub(crate) fn touch(&mut self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.shape(a), self.shape(b));
+        a.zip(b).is_some_and(|(a, b)| a.touches(&b))
+    }
+
+    fn shape(&mut self, i: usize) -> Option<Rc<Shape>> {
+        let at = i % self.last.len();
+        if let Some((_, shape)) = self.last[at].as_ref().filter(|last| last.0 == i) {
+            return Some(Rc::clone(shape));
+        }
+        let shape = Rc::new(Shape::of(&self.drawn.get(i))?);
+        if shape.edges.len() <= Self::MOST_EDGES {
+            self.last[at] = Some((i, Rc::clone(&shape)));
+        }
+        Some(shape)
+    }
 }
 
 /// One vertex in this many is looked at to tell what merging would save.
@@ -539,6 +588,10 @@ mod tests {
 
     const SIDE: i32 = 120;
 
+    fn meet(a: &EncodedFeatureGeometry, b: &EncodedFeatureGeometry) -> bool {
+        Shape::of(a).unwrap().touches(&Shape::of(b).unwrap())
+    }
+
     /// Which unit cells `features` cover (their rings run along the grid).
     fn covered(features: &[&EncodedFeatureGeometry]) -> Vec<bool> {
         let mut cells = vec![false; (SIDE * SIDE) as usize];
@@ -679,16 +732,16 @@ mod tests {
             (&corner, draw(vec![square(26, 26, 20)]), false),
             (&corner, draw(vec![square(25, 25, 20)]), true),
         ] {
-            assert_eq!(a.touches(&b), touch, "{b:?}");
-            assert_eq!(b.touches(a), touch, "{b:?}");
+            assert_eq!(meet(a, &b), touch, "{b:?}");
+            assert_eq!(meet(&b, a), touch, "{b:?}");
         }
         // Whichever of its polygons lies in the other.
         let far = vec![vec![square(500, 0, 9)], vec![square(20, 20, 9)]];
         let commands = encode_tile_polygons(far, &Diagnostics::default());
         let far = EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]);
         let filled = draw(vec![square(0, 0, 100)]);
-        assert!(far.touches(&filled) && filled.touches(&far));
-        assert!(!far.touches(&frame) && !frame.touches(&far));
+        assert!(meet(&far, &filled) && meet(&filled, &far));
+        assert!(!meet(&far, &frame) && !meet(&frame, &far));
     }
 
     /// A sample that misses every vertex of a few small polygons would make
