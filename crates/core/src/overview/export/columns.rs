@@ -261,9 +261,9 @@ pub(super) struct PublishedNames {
     /// type in every tile, level, input partition and shard.
     pub(super) stringified: HashSet<String>,
     /// Per level, the schema field names a `--property-min-zoom` rule
-    /// withholds there (#794), and the size in cells of `grid` that keeps one.
-    pub(super) min_sizes: Vec<HashMap<String, f64>>,
-    pub(super) grid: Option<Grid>,
+    /// withholds there (#794), and the size in cells of the grid that keeps
+    /// one.
+    pub(super) min_sizes: Option<(Grid, Vec<HashMap<String, f64>>)>,
     /// Published names of the 64-bit integer properties seen holding a
     /// value past 2^53 (#942), shared by every view and batch of one export,
     /// so the report names each once. Sorted, so the report is too.
@@ -296,8 +296,7 @@ impl PublishedNames {
             properties: None,
             canonical: None,
             stringified: HashSet::new(),
-            min_sizes: Vec::new(),
-            grid: None,
+            min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
         }
@@ -370,8 +369,7 @@ impl PublishedNames {
             properties: Some(reader.properties().collect()),
             canonical: None,
             stringified: HashSet::new(),
-            min_sizes: Vec::new(),
-            grid: None,
+            min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
         };
@@ -609,8 +607,7 @@ impl PublishedNames {
         let grid = meta.grid();
         let top = top_zoom(meta, level_zooms, options);
         let rules = || options.property_min_zooms.iter().zip(columns);
-        self.grid = Some(grid);
-        self.min_sizes = (level_zooms.iter())
+        let sizes = (level_zooms.iter())
             .map(|&z| {
                 let pixel = (1u64 << (grid.exponent() - z)) as f64 / NOMINAL_TILE_PIXELS;
                 rules()
@@ -622,6 +619,7 @@ impl PublishedNames {
                     .collect()
             })
             .collect();
+        self.min_sizes = Some((grid, sizes));
     }
 
     /// Whether a schema column is written as text (#942).
@@ -807,11 +805,11 @@ pub(super) struct AttrColumns<'a> {
     pub(super) input_row: Option<usize>,
     /// Per entry of `props`: how the column is written (#942).
     text: Vec<TextMode>,
-    /// Per entry of `props`: the size in cells that keeps it, where a
-    /// `--property-min-zoom` rule applies (#794).
-    min_sizes: Vec<Option<f64>>,
-    /// The geometry column and its grid, which the sizes are read from.
-    geometry: (usize, Option<Grid>),
+    /// Where a `--property-min-zoom` rule applies (#794): the grid of the
+    /// geometry column, and per entry of `props` the size in cells that
+    /// keeps it.
+    min_sizes: Option<(Grid, Vec<Option<f64>>)>,
+    geom_idx: usize,
     wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
     exact_negatives: bool,
 }
@@ -865,10 +863,10 @@ impl<'a> AttrColumns<'a> {
                 }
             })
             .collect();
-        let rules = published.min_sizes.get(level_idx);
-        let min_sizes = (props.iter())
-            .map(|(idx, _)| rules?.get(schema.field(*idx).name()).copied())
-            .collect();
+        let min_sizes = published.min_sizes.as_ref().map(|(grid, levels)| {
+            let least = |(idx, _): &(usize, _)| levels[level_idx].get(schema.field(*idx).name());
+            (*grid, props.iter().map(|p| least(p).copied()).collect())
+        });
         let names: PropertyNames = props
             .iter()
             .map(|(_, n)| n.clone())
@@ -881,7 +879,7 @@ impl<'a> AttrColumns<'a> {
             input_row: input_row_column(schema),
             text,
             min_sizes,
-            geometry: (geom_idx, published.grid),
+            geom_idx,
             wide_columns: published.wide_columns.clone(),
             exact_negatives: published.exact_negatives,
         }
@@ -914,28 +912,30 @@ impl<'a> AttrColumns<'a> {
         }
     }
 
-    /// Each row's size in cells, the diagonal of its box, if a rule asks.
-    fn sizes(&self, batch: &RecordBatch) -> Result<Vec<f64>, ExportError> {
-        let (geometry, Some(grid)) = self.geometry else {
-            return Ok(Vec::new());
+    /// Per entry of `props`, the rows a rule withholds it from: those whose
+    /// size, the diagonal of their box, is below the least the rule keeps.
+    fn withheld(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<Vec<Option<arrow_array::BooleanArray>>, ExportError> {
+        let Some((grid, least)) = &self.min_sizes else {
+            return Ok(vec![None; self.props.len()]);
         };
-        if !self
-            .min_sizes
-            .iter()
-            .flatten()
-            .any(|least| least.is_finite())
-        {
-            return Ok(vec![0.0; batch.num_rows()]);
-        }
-        let packed = batch.column(geometry).as_binary::<i32>();
-        (0..packed.len())
-            .map(|i| {
-                let cells = grid.span(packed.value(i)).map_err(file::damaged)?;
-                Ok(cells.map_or(0.0, |[x0, y0, x1, y1]| {
-                    libm::hypot((x1 - x0) as f64, (y1 - y0) as f64)
-                }))
-            })
-            .collect()
+        let sizes = if least.iter().flatten().any(|least| least.is_finite()) {
+            let packed = batch.column(self.geom_idx).as_binary::<i32>();
+            (0..packed.len())
+                .map(|i| {
+                    let cells = grid.span(packed.value(i)).map_err(file::damaged)?;
+                    Ok(cells.map_or(0.0, |[x0, y0, x1, y1]| {
+                        libm::hypot((x1 - x0) as f64, (y1 - y0) as f64)
+                    }))
+                })
+                .collect::<Result<Vec<_>, ExportError>>()?
+        } else {
+            vec![0.0; batch.num_rows()]
+        };
+        let small = |least: f64| sizes.iter().map(|size| Some(*size < least)).collect();
+        Ok(least.iter().map(|least| least.map(small)).collect())
     }
 
     /// Extract every column of one batch once, for per-row materialization.
@@ -949,16 +949,13 @@ impl<'a> AttrColumns<'a> {
         Ok(BatchAttributes {
             names: self.names.iter().cloned().collect::<Vec<_>>().into(),
             rows: {
-                let sizes = self.sizes(batch)?;
-                let cols = (0..self.props.len())
-                    .map(|k| {
+                let cols = (self.withheld(batch)?.iter().enumerate())
+                    .map(|(k, withheld)| {
                         let column = self.column(batch, k)?;
-                        let Some(least) = self.min_sizes[k] else {
-                            return Ok(column);
-                        };
-                        let small: arrow_array::BooleanArray =
-                            sizes.iter().map(|size| Some(*size < least)).collect();
-                        arrow_select::nullif::nullif(&column, &small).map_err(ExportError::from)
+                        Ok(match withheld {
+                            Some(rows) => arrow_select::nullif::nullif(&column, rows)?,
+                            None => column,
+                        })
                     })
                     .collect::<Result<Vec<_>, ExportError>>()?;
                 packed_props::arrow::extract(cols.iter().map(AsRef::as_ref), batch.num_rows())?
