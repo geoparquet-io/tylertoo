@@ -1199,7 +1199,8 @@ struct ClipGroup<'a, 'b> {
     batches: Vec<RecordBatch>,
     geom_idxs: Vec<usize>,
     /// The canonical level's own zoom, not `ctx.zoom`: a variable-depth probe
-    /// clips canonical geometry at an ancestor's zoom (#803).
+    /// clips canonical geometry at an ancestor's zoom (#803). `None` in a file
+    /// cut at a zoom ceiling, which has no canonical level.
     finest: Finest<'a>,
     ranges: Vec<(usize, std::ops::Range<usize>)>,
 }
@@ -1220,8 +1221,10 @@ impl<'a, 'b> ClipGroup<'a, 'b> {
             .iter()
             .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
             .collect::<Result<_, _>>()?;
-        let finest = (ctx.level_idx + 1 == ctx.reader.num_levels())
-            .then(|| zoom_for_level(ctx.reader.meta(), ctx.level_idx).map(|z| (z, ctx.pins)))
+        let meta = ctx.reader.meta();
+        let cut = (meta.generalization.as_ref()).is_some_and(|g| g.zoom_ceiling.is_some());
+        let finest = (ctx.level_idx + 1 == ctx.reader.num_levels() && !cut)
+            .then(|| zoom_for_level(meta, ctx.level_idx).map(|z| (z, ctx.pins)))
             .transpose()?;
         let offsets: Vec<&[i32]> = (batches.iter().zip(&geom_idxs))
             .map(|(b, &gi)| b.column(gi).as_binary::<i32>().value_offsets())
