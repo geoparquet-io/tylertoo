@@ -189,7 +189,7 @@ def test_each_binary_reads_the_setup_it_built(tmp_path, monkeypatch):
     runner.bench_out.mkdir()
     runner.setup = lambda *args: rm.Runner.setup(runner, *args)
     rm.Runner.run_cell(runner, 'c')
-    assert len(read) == 5  # The warm-up and two rounds of each binary.
+    assert len(read) == 6  # A warm-up and two rounds of each binary.
     assert set(read) == set(built) and len({path for _, path in built}) == 2
 
 

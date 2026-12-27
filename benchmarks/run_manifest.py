@@ -26,9 +26,9 @@ Standard library only. What one `run` does, cell by cell:
             round runs every binary once, and the order flips every round
             (A B, B A, A B...) so drift on the host cancels. One --bin is a
             baseline: the same rounds, one binary. Before them, `warmup`
-            untimed runs of the first binary (manifest default 1) bring the
-            inputs into the page cache; they are kept under <cell>/warmup/
-            and never summarized.
+            untimed runs of the first binary (every binary, in a cell with a
+            setup; manifest default 1) bring the inputs into the page cache;
+            they are kept under <cell>/warmup/ and never summarized.
   each run  waits for a quiet host (load gate below), runs the command under
             `/usr/bin/time -v` with a fresh TYLERTOO_PROFILE_JSON, records
             wall, user+sys CPU, effective cores (CPU / wall), peak RSS, the
@@ -1052,8 +1052,10 @@ class Runner:
             if todo:
                 # Untimed runs of the first binary bring the inputs into the page
                 # cache, so round 0's first binary does not pay a cold read alone.
+                # With a setup, every binary has its own input to warm.
                 for w in range(warmups):
-                    self.run_one(name, cell, w, labels[0], bin_subs[labels[0]], prefix, server, warmup=True)
+                    for label in labels if "setup" in cell else labels[:1]:
+                        self.run_one(name, cell, w, label, bin_subs[label], prefix, server, warmup=True)
             for r in range(self.pairs(cell)):
                 for label in round_order(labels, r):
                     self.run_one(name, cell, r, label, bin_subs[label], prefix, server)
