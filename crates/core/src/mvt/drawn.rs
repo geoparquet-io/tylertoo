@@ -134,9 +134,13 @@ impl Packed {
         self
     }
 
-    pub(crate) fn get(&self, i: usize) -> EncodedFeatureGeometry {
+    fn bytes(&self, i: usize) -> &[u8] {
         let start = i.checked_sub(1).map_or(0, |before| self.ends[before]);
-        let mut bytes = &self.bytes[start..self.ends[i]];
+        &self.bytes[start..self.ends[i]]
+    }
+
+    pub(crate) fn get(&self, i: usize) -> EncodedFeatureGeometry {
+        let mut bytes = self.bytes(i);
         if bytes.is_empty() {
             return EncodedFeatureGeometry::Unencodable;
         }
@@ -377,6 +381,10 @@ impl<'a> Touching<'a> {
     /// the tile.
     const MOST_EDGES: usize = 1 << 17;
 
+    /// An outline of more bytes, at least two an edge, is taken to touch, so
+    /// none is decoded that would push most others out.
+    const LONG: usize = Self::MOST_EDGES / 4;
+
     pub(crate) fn new(drawn: &'a Packed) -> Self {
         Self {
             drawn,
@@ -385,7 +393,14 @@ impl<'a> Touching<'a> {
         }
     }
 
+    /// Of two whose boxes meet.
     pub(crate) fn touch(&mut self, a: usize, b: usize) -> bool {
+        if [a, b]
+            .iter()
+            .any(|&i| self.drawn.bytes(i).len() > Self::LONG)
+        {
+            return true;
+        }
         let (a, b) = (self.shape(a), self.shape(b));
         a.zip(b).is_some_and(|(a, b)| a.touches(&b))
     }
@@ -400,11 +415,9 @@ impl<'a> Touching<'a> {
             self.last.fill(None);
             self.edges = 0;
         }
-        if shape.edges.len() <= Self::MOST_EDGES {
-            self.edges += shape.edges.len();
-            let before = self.last[at].replace((i, Rc::clone(&shape)));
-            self.edges -= before.map_or(0, |(_, shape)| shape.edges.len());
-        }
+        self.edges += shape.edges.len();
+        let before = self.last[at].replace((i, Rc::clone(&shape)));
+        self.edges -= before.map_or(0, |(_, shape)| shape.edges.len());
         Some(shape)
     }
 }
@@ -762,20 +775,19 @@ mod tests {
             let ring = [(0, 0), (vertices - 1, 0)].into_iter().chain(top);
             let rings = vec![ring.chain([(0, 0)]).collect()];
             let commands = encode_tile_polygons(vec![rings], &Diagnostics::default());
-            let mut packed = Packed::default();
-            packed.push(&EncodedFeatureGeometry::Parts(vec![(
-                commands,
-                GeomType::Polygon,
-            )]));
-            packed
+            EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)])
         };
-        for (vertices, kept) in [(500, true), (Touching::MOST_EDGES as i32, false)] {
-            let drawn = shape(vertices);
-            let mut touching = Touching::new(&drawn);
-            assert!(touching.shape(0).is_some());
-            assert_eq!(touching.last[0].is_some(), kept, "{vertices} vertices");
-            assert_eq!(touching.edges > 0, kept);
+        let mut drawn = Packed::default();
+        for vertices in [500, 600, Touching::LONG as i32] {
+            drawn.push(&shape(vertices));
         }
+        let mut touching = Touching::new(&drawn);
+        assert!(touching.touch(0, 1));
+        let edges = touching.edges;
+        assert!(edges > 1000 && touching.last.iter().flatten().count() == 2);
+        // The long one is not decoded, and pushes none out.
+        assert!(touching.touch(0, 2) && touching.touch(2, 1));
+        assert!(touching.edges == edges && touching.last[2].is_none());
     }
 
     /// A sample that misses every vertex of a few small polygons would make
