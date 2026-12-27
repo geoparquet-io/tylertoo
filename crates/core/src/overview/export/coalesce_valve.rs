@@ -211,11 +211,36 @@ pub(super) struct Level {
 pub(super) struct Partners {
     /// [`GAP_NONE`] for a member that has no partner.
     gaps: Vec<u64>,
-    /// Indices into the tile's members; read only where there is a gap.
-    to: Vec<u32>,
+    /// The same groups at each threshold, with no member far from the one that
+    /// stands for it: the smaller group joined to the larger, least gap first.
+    /// [`GAP_NONE`] for a member that never joins another.
+    joined: Vec<(u64, u32)>,
 }
 
 impl Partners {
+    /// Of members each with the gap to their partner in `to`. Those lead on to
+    /// one another for as long as a tile has members (#922: lines always do),
+    /// so no walk may follow them.
+    fn new(gaps: Vec<u64>, to: &[u32]) -> Self {
+        let mut p = Self {
+            joined: vec![(GAP_NONE, 0); gaps.len()],
+            gaps,
+        };
+        let mut size = vec![1u32; to.len()];
+        let mut order: Vec<u32> = (0..to.len() as u32)
+            .filter(|&i| p.gaps[i as usize] != GAP_NONE)
+            .collect();
+        order.sort_unstable_by_key(|&i| (p.gaps[i as usize], i));
+        for i in order {
+            let (i, gap) = (i as usize, p.gaps[i as usize]);
+            let (a, b) = (p.root(i, GAP_NONE), p.root(to[i] as usize, GAP_NONE));
+            let (small, large) = if size[a] < size[b] { (a, b) } else { (b, a) };
+            p.joined[small] = (gap, large as u32);
+            size[large] += size[small];
+        }
+        p
+    }
+
     /// Of one tile's members in `seq` order.
     ///
     /// The nearest better-ranked member is searched for on both sides along
@@ -225,10 +250,7 @@ impl Partners {
     pub(super) fn of(ordered: &[&Member]) -> Self {
         #[cfg(test)]
         crate::valve_counter::note(|c| c.gap_rows += ordered.len());
-        let mut p = Self {
-            gaps: vec![GAP_NONE; ordered.len()],
-            to: vec![0; ordered.len()],
-        };
+        let mut found = (vec![GAP_NONE; ordered.len()], vec![0; ordered.len()]);
         let mut curve: Vec<(u64, u32)> = Vec::with_capacity(ordered.len());
         for shift in [0, (1 << 29) / 3] {
             curve.clear();
@@ -238,33 +260,34 @@ impl Partners {
                 .filter(|(m, _)| m.bbox != GapBox::NONE && merge_kind(&m.geom).is_some());
             curve.extend(mergeable.map(|(m, i)| (m.bbox.curve_key(shift), i)));
             curve.sort_unstable();
-            p.search(ordered, curve.iter().map(|&(_, i)| i));
-            p.search(ordered, curve.iter().rev().map(|&(_, i)| i));
+            Self::search(&mut found, ordered, curve.iter().map(|&(_, i)| i));
+            Self::search(&mut found, ordered, curve.iter().rev().map(|&(_, i)| i));
         }
-        p
+        Self::new(found.0, &found.1)
     }
 
     /// Of one tile's members in `seq` order, each the one before it of its
     /// layer and kind, as tippecanoe has it. For lines: many cross, and the
     /// nearest of those are all at the same gap of 0.
     pub(super) fn in_order(ordered: &[&Member]) -> Self {
-        let mut p = Self {
-            gaps: tile_gaps(ordered),
-            to: vec![0; ordered.len()],
-        };
+        let (mut gaps, mut to) = (tile_gaps(ordered), vec![0; ordered.len()]);
         let mut last: HashMap<(u16, MergeKind), u32> = HashMap::new();
-        for ((m, gap), i) in ordered.iter().zip(&mut p.gaps).zip(0..) {
+        for ((m, gap), i) in ordered.iter().zip(&mut gaps).zip(0..) {
             let before = merge_kind(&m.geom).and_then(|kind| last.insert((m.layer, kind), i));
             match before {
-                Some(before) => p.to[i as usize] = before,
+                Some(before) => to[i as usize] = before,
                 None => *gap = GAP_NONE,
             }
         }
-        p
+        Self::new(gaps, &to)
     }
 
     /// Take, for each member of `walk`, a better partner among those before it.
-    fn search(&mut self, ordered: &[&Member], walk: impl Iterator<Item = u32>) {
+    fn search(
+        (gaps, to): &mut (Vec<u64>, Vec<u32>),
+        ordered: &[&Member],
+        walk: impl Iterator<Item = u32>,
+    ) {
         // Per layer and kind, the members passed that no later one outranks,
         // the best first: each is the last passed of those above its rank.
         let mut passed: HashMap<(u16, MergeKind), Vec<u32>> = HashMap::new();
@@ -284,7 +307,7 @@ impl Partners {
                     .bbox
                     .bounds()
                     .map_or(GAP_NONE, |from| gap_to_box(box_centre(&from), &b));
-                let (best, to) = (&mut self.gaps[i as usize], &mut self.to[i as usize]);
+                let (best, to) = (&mut gaps[i as usize], &mut to[i as usize]);
                 // Not by row: of neighbours equally near, as in a grid, those
                 // the input runs along would win.
                 if gap < *best || gap == *best && rank(p) < rank(*to) {
@@ -336,26 +359,23 @@ impl Partners {
     }
 
     /// The threshold from which `a` and `b` are in one group.
-    pub(super) fn joins_at(&self, a: usize, b: usize) -> u64 {
-        // The way from `a`, with the threshold each step of it takes.
-        let mut way = vec![(a, 0)];
-        let (mut at, mut takes) = (a, 0);
-        while self.gaps[at] != GAP_NONE {
-            takes = takes.max(self.gaps[at] + 1);
-            at = self.to[at] as usize;
-            way.push((at, takes));
-        }
-        let (mut at, mut takes) = (b, 0);
-        loop {
-            if let Some(&(_, other)) = way.iter().find(|w| w.0 == at) {
-                return takes.max(other);
-            }
-            if self.gaps[at] == GAP_NONE {
+    pub(super) fn joins_at(&self, mut a: usize, mut b: usize) -> u64 {
+        let mut at = 0;
+        while a != b {
+            // Gaps only grow along a way, so the lesser never passes the
+            // member where the two meet.
+            let from = if self.joined[a].0 <= self.joined[b].0 {
+                &mut a
+            } else {
+                &mut b
+            };
+            let (gap, to) = self.joined[*from];
+            if gap == GAP_NONE {
                 return GAP_NONE;
             }
-            takes = takes.max(self.gaps[at] + 1);
-            at = self.to[at] as usize;
+            (at, *from) = (gap + 1, to as usize);
         }
+        at
     }
 
     /// Those of the members that have a partner, ascending.
@@ -371,11 +391,12 @@ impl Partners {
         self.gaps.iter().all(|&gap| gap == GAP_NONE)
     }
 
-    /// The member that stands for `i`'s group: the end of the partners it
-    /// leads to over gaps below `mingap`.
+    /// The member that stands for `i`'s group, joined by gaps below `mingap`.
     fn root(&self, mut i: usize, mingap: u64) -> usize {
-        while self.gaps[i] < mingap {
-            i = self.to[i] as usize;
+        while self.joined[i].0 < mingap {
+            #[cfg(test)]
+            crate::valve_counter::note(|c| c.root_steps += 1);
+            i = self.joined[i].1 as usize;
         }
         i
     }
@@ -527,7 +548,7 @@ pub(super) fn coalesce_members<'a>(
     #[cfg(test)]
     crate::valve_counter::note(|c| c.coalesce_calls += 1);
     let mut merged: Vec<Merged<'a>> = Vec::new();
-    // By the member partners lead to: its group's place in `merged`.
+    // By the member that stands for a group: its place in `merged`.
     let mut group = vec![u32::MAX; ordered.len()];
     for (i, member) in ordered.iter().enumerate() {
         let root = partners.map_or(i, |p| p.root(i, mingap));
@@ -750,17 +771,14 @@ mod tests {
                 && merge_kind(&ordered[i].geom) == merge_kind(&ordered[j].geom)
         };
         let before = |i: usize| (0..i).rev().find(|&j| like(i, j));
-        Partners {
-            gaps: (0..ordered.len())
-                .map(|i| match (merge_kind(&ordered[i].geom), before(i)) {
-                    (Some(_), Some(_)) => gaps[i],
-                    _ => GAP_NONE,
-                })
-                .collect(),
-            to: (0..ordered.len())
-                .map(|i| before(i).unwrap_or(0) as u32)
-                .collect(),
-        }
+        let gaps = (0..ordered.len()).map(|i| match (merge_kind(&ordered[i].geom), before(i)) {
+            (Some(_), Some(_)) => gaps[i],
+            _ => GAP_NONE,
+        });
+        let to: Vec<u32> = (0..ordered.len())
+            .map(|i| before(i).unwrap_or(0) as u32)
+            .collect();
+        Partners::new(gaps.collect(), &to)
     }
 
     /// Features in strips, as in a file sorted over a box far wider than its
@@ -1227,6 +1245,48 @@ mod tests {
                     partners.root(b, at - 1),
                     "{a} {b}"
                 );
+            }
+        }
+    }
+
+    /// #922: groups by the partners themselves, however long the way, are the
+    /// groups told; and no way told is long.
+    #[test]
+    fn groups_do_not_depend_on_how_far_partners_lead() {
+        const N: usize = 4_096;
+        let hash = |i: usize| xxhash_rust::xxh3::xxh3_64(&i.to_le_bytes());
+        let one_way: Vec<u32> = (0..N as u32).map(|i| i.saturating_sub(1)).collect();
+        let any: Vec<u32> = (0..N).map(|i| (hash(i) % i.max(1) as u64) as u32).collect();
+        for to in [one_way, any] {
+            // Few enough gaps that many are equal.
+            let gap = |i: usize| match i % 100 {
+                0 => GAP_NONE,
+                _ => hash(!i) % 50,
+            };
+            let gaps: Vec<u64> = (0..N).map(gap).collect();
+            let partners = Partners::new(gaps.clone(), &to);
+            for mingap in [0, 1, 7, 49, 50, GAP_NONE] {
+                let (ends, counts) = crate::valve_counter::measure(|| {
+                    (0..N).map(|i| partners.root(i, mingap)).collect::<Vec<_>>()
+                });
+                assert!(counts.root_steps <= N * 12, "{}", counts.root_steps);
+                let mut group: Vec<usize> = (0..N).collect();
+                let mut seen = HashMap::new();
+                for i in 0..N {
+                    if gaps[i] < mingap {
+                        group[i] = group[to[i] as usize];
+                    }
+                    assert_eq!(*seen.entry(ends[i]).or_insert(group[i]), group[i]);
+                }
+                let groups = (0..N).filter(|&i| group[i] == i).count();
+                assert_eq!(seen.len(), groups);
+                let near = |a: usize| (a, hash(a) as usize % N);
+                for (a, b) in (0..N).map(near) {
+                    assert_eq!(
+                        partners.joins_at(a, b) <= mingap,
+                        group[a] == group[b] || mingap == GAP_NONE
+                    );
+                }
             }
         }
     }

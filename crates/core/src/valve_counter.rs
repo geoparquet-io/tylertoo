@@ -13,6 +13,8 @@ pub(crate) struct Counts {
     pub coalesce_calls: usize,
     /// Source geometries a tile gave back once a pass had drawn them.
     pub released: usize,
+    /// Steps from a member to the one that stands for its group.
+    pub root_steps: usize,
     pub draw_sorts: usize,
     pub draw_elements: usize,
     pub gap_rows: usize,
@@ -57,6 +59,7 @@ pub(crate) fn measure<T: Send>(f: impl FnOnce() -> T + Send) -> (T, Counts) {
         total.forked_part_checks += c.forked_part_checks;
         total.coalesce_calls += c.coalesce_calls;
         total.released += c.released;
+        total.root_steps += c.root_steps;
         total.draw_sorts += c.draw_sorts;
         total.draw_elements += c.draw_elements;
         total.gap_rows += c.gap_rows;
