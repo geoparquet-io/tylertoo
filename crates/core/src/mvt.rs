@@ -26,7 +26,7 @@ use crate::{
 };
 
 mod drawn;
-pub(crate) use drawn::{shared_vertices, vertices_by_place, Packed};
+pub(crate) use drawn::{vertices_by_place, Outlines, Packed};
 mod streaming_layer;
 mod tag_index;
 mod tile_polygon;
@@ -380,8 +380,7 @@ fn quantize_ring(ring: &LineString, proj: &TileProjector) -> Option<TileRing> {
     }
     let first = out[0];
     out.push(first);
-    // A coarse zoom snaps most vertices together; the valve's
-    // `QuantizedPolygons` keeps every ring of the tile for all its passes.
+    // A coarse zoom snaps most vertices together.
     if out.len() * 2 < out.capacity() {
         out.shrink_to_fit();
     }
@@ -536,8 +535,7 @@ fn resolve_part_overlaps(parts: Vec<Vec<TileRing>>) -> Vec<Vec<TileRing>> {
     union_interacting_with(parts, interacting_pairs, union_group)
 }
 
-/// One part of a feature: its own, or lent by [`QuantizedPolygons`], which
-/// can hold most of a tile.
+/// One part of a feature.
 type Part<'a> = std::borrow::Cow<'a, [TileRing]>;
 
 /// Join a candidate pair, testing interaction only if it can connect two
@@ -1496,7 +1494,7 @@ mod tests {
     // ------------------------------------------------------------------------
 
     // ------------------------------------------------------------------------
-    // QuantizedPolygons (#758): any grouping encodes as the merged geometry
+    // Merged parts (#758): any grouping encodes as the merged geometry
     // ------------------------------------------------------------------------
 
     /// #908: the parallel sweep's joins give the components an all-pairs

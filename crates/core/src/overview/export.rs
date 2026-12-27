@@ -1114,10 +1114,11 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
-    /// #873 tiles at this zoom that the merge valve re-encoded at a reduced
-    /// extent (halved down to 512) to fit their cap.
+    /// #873 tiles at this zoom that the merge valve drew on a coarser grid
+    /// (halved down to 512) to fit their cap. A tile may state a larger
+    /// extent: such a grid is written on one twice as fine (#922).
     pub reduced_extent_tiles: usize,
-    /// The smallest extent among those tiles; `None` when there are none.
+    /// The coarsest grid among those tiles; `None` when there are none.
     pub min_reduced_extent: Option<u32>,
     /// #873 merged features the merge valve dropped at the extent floor.
     pub dropped_merged_features: usize,

@@ -305,8 +305,8 @@ ZoomReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
 ZoomReport.__doc__ = """Tile and feature counts for one exported zoom.
 
 Attributes:
-    reduced_extent_tiles: Tiles written at a coarser grid by the merge valve.
-    min_reduced_extent: Smallest grid used for those tiles; None otherwise.
+    reduced_extent_tiles: Tiles drawn on a coarser grid by the merge valve.
+    min_reduced_extent: Coarsest grid used for those tiles; None otherwise.
     dropped_merged_features: Whole merged features shed at the extent floor.
     dropped_merged_sources: Source features carried by those dropped merges.
     stopped_tiles: Tiles at this zoom that end their branch, with

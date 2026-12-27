@@ -413,7 +413,11 @@ fn valve_work_overlapping_parts_is_bounded() {
     assert!(mvt.valve.passes >= 2, "fixture must exercise merging");
     assert_eq!(mvt.valve.dropped, 0);
     assert!(
-        c.rings_quantized <= 3 * rows && c.draw_elements <= 2 * rows,
+        c.rings_quantized <= 3 * rows
+            && c.parts_interact <= 2 * rows
+            // One for each 256 features unioned at once.
+            && c.part_sweeps <= rows / 128
+            && c.draw_elements <= 2 * rows,
         "dense tile exceeded work budgets: {c:#?}"
     );
 }
@@ -446,9 +450,61 @@ fn an_unmerged_polygon_that_collapses_on_a_coarser_grid_stays() {
     let drawn = Drawn::draw(None, &merged, (&tb, 4096), &diagnostics);
     let coarse = Drawn::draw(Some(&drawn), &merged, (&tb, 1024), &diagnostics);
     assert!(matches!(
-        coarse.of(&merged[0]),
+        coarse.of(&merged[0], 1024),
         crate::mvt::EncodedFeatureGeometry::Parts(_)
     ));
+}
+
+/// A collection's polygons and lines stay apart when the valve redraws it.
+#[test]
+fn a_collection_keeps_its_kinds_when_redrawn() {
+    let mut members = dense_members(1);
+    let square = geo::Rect::new((0.0, 0.0), (WORLD / 64.0, WORLD / 64.0)).to_polygon();
+    let line = geo::LineString::from(vec![(0.0, 0.0), (-WORLD / 64.0, WORLD / 32.0)]);
+    members[0].geom = geo::Geometry::GeometryCollection(geo::GeometryCollection(vec![
+        square.into(),
+        line.into(),
+    ]));
+    let ordered: Vec<&Member> = members.iter().collect();
+    let merged = coalesce_valve::coalesce_members(&ordered, None, 0);
+    let tb = tile_box(TileCoord::new(0, 0, 0));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let drawn = Drawn::draw(None, &merged, (&tb, 4096), &diagnostics);
+    for extent in [4096, 8192] {
+        let crate::mvt::EncodedFeatureGeometry::Parts(parts) = drawn.of(&merged[0], extent) else {
+            panic!("nothing drawn");
+        };
+        assert_eq!(parts.len(), 2, "at {extent}: {parts:?}");
+    }
+}
+
+/// A tile of lines alone over its limit keeps as many of them apart as fit,
+/// rather than the layer as one feature.
+#[test]
+fn an_oversized_tile_of_lines_keeps_features() {
+    let mut members = dense_members(3_000);
+    for (i, m) in members.iter_mut().enumerate() {
+        let (x, y) = ((i % 60) as f64, (i / 60) as f64);
+        let at = |dx: f64, dy: f64| ((x + dx) * 0.01, (y + dy) * 0.01);
+        m.geom = geo::LineString::from(vec![at(0.0, 0.0), at(0.5, 0.9), at(0.8, 0.1)]).into();
+    }
+    for limit in [40_000, 30_000, 20_000] {
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: Some(limit),
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            },
+            &[],
+            &mut FillTally::default(),
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        assert!(mvt.data.len() <= limit);
+        assert!(mvt.features > 1, "{limit}: {:?}", mvt.valve);
+    }
 }
 
 /// #922, `BR_MS` 6/22/35: a tile 1% over on half the grid went to a quarter of
@@ -505,7 +561,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             members.reverse();
             members.rotate_left(37);
             let opts = ExportOptions {
-                tile_size_limit: Some(7_000),
+                tile_size_limit: Some(8_000),
                 compressed_tile_size_limit: None,
                 feature_order: order,
                 ..Default::default()
@@ -535,9 +591,9 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             let merged =
                 coalesce_valve::coalesce_members(&ordered, Some(&partners), mvt.valve.mingap);
             let units = Drawn::draw(None, &merged, (&bounds, opts.extent), &diagnostics);
-            let merged = units.collect(merged, |_| true);
+            let (merged, _) = units.collect(merged, (mvt.features, 0));
             let mut feats: Vec<_> = merged.iter().collect();
-            // The valve collected all of them too, on the full grid.
+            // The valve collected them so too, on the full grid.
             assert!(drop_only || mvt.features == merged.len(), "{:?}", mvt.valve);
             assert_eq!(mvt.valve.reduced_extent, None);
             // Reference: the original two stable sorts, followed by plain

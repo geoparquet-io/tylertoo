@@ -7,7 +7,8 @@
 //!
 //! 1. **Collect** ([`collect_apart`]): features near each other that do not
 //!    touch become one, up to [`COLLECTED`] of them. This saves their tags and
-//!    changes nothing in the picture.
+//!    changes nothing in the picture. A click lights all of one, so they come
+//!    from no wider a place than the size of the tile asks for ([`REACH`]).
 //! 2. **Dissolve** ([`coalesce_members`]), only if the outlines alone are too
 //!    much: this is tippecanoe's `--coalesce-densest-as-needed` (`tile.cpp`,
 //!    `write_tile` and `find_feature_to_accumulate_onto`). Each line and
@@ -46,7 +47,7 @@
 //!   Tippecanoe uses the gap itself; on a regular grid, where every gap is
 //!   equal, that never merges anything, because the test is `gap < mingap`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use geo::{CoordsIter, Geometry};
 
@@ -165,7 +166,7 @@ pub(super) fn tile_gaps(ordered: &[&Member]) -> Vec<u64> {
 
 /// Which members can merge into which: only lines with lines and polygons
 /// with polygons. Points and geometry collections never merge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum MergeKind {
     Line,
     Polygon,
@@ -194,8 +195,9 @@ fn mixed_rank(m: &Member) -> u64 {
 /// How far a tile is merged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Level {
-    /// Features with a gap below this are collected ([`collect_apart`]).
-    pub(super) takes: u64,
+    /// Features are collected ([`collect_apart`]) until so many are left. 0
+    /// when that is all it can.
+    pub(super) keep: Option<usize>,
     /// Features with a gap below this first merge with their partner.
     pub(super) mingap: u64,
 }
@@ -287,24 +289,15 @@ impl Partners {
         erased.sort_unstable();
         let goal = vertices.len() as f64 * (1.0 - fraction);
         let all: usize = erased.iter().map(|&(_, n)| n).sum();
+        if all == 0 {
+            return (GAP_NONE, f64::INFINITY);
+        }
         let mut sum = 0;
         let at = erased.iter().find(|&&(_, n)| {
             sum += n;
             sum as f64 >= goal
         });
         (at.map_or(GAP_NONE, |&(at, _)| at), goal / all as f64)
-    }
-
-    /// The gap below which features are to be collected ([`Level::takes`]) to
-    /// save `saves` of them.
-    pub(super) fn takes(&self, saves: usize) -> u64 {
-        let mut gaps = self.mergeable_gaps();
-        let n = (saves as f64 / (1.0 - 1.0 / COLLECTED as f64)).ceil() as usize;
-        match n {
-            0 => 0,
-            n if n >= gaps.len() => GAP_NONE,
-            n => *gaps.select_nth_unstable(n - 1).1 + 1,
-        }
     }
 
     /// How many features `floor` saves over the gaps in input order, which
@@ -340,16 +333,6 @@ impl Partners {
     /// Whether no two of the members can merge.
     pub(super) fn is_empty(&self) -> bool {
         self.gaps.iter().all(|&gap| gap == GAP_NONE)
-    }
-
-    pub(super) fn gap(&self, i: usize) -> u64 {
-        self.gaps[i]
-    }
-
-    /// The gaps the threshold is chosen from.
-    pub(super) fn mergeable_gaps(&self) -> Vec<u64> {
-        let gaps = self.gaps.iter().copied();
-        gaps.filter(|&gap| gap != GAP_NONE).collect()
     }
 
     /// The member that stands for `i`'s group: the end of the partners it
@@ -465,20 +448,40 @@ pub(super) const COLLECTED: usize = 32;
 /// How many features [`collect_apart`] fills at once.
 const OPEN: usize = 16;
 
+/// The widest place a collected feature may lie in, in pixels of a tile 512
+/// wide: a click lights all of it. Few features may lie further apart than
+/// that, so it is at least [`REACH_MEMBERS`].
+const REACH: f64 = 96.0;
+
+/// [`REACH`] in mean distances between a tile's members.
+const REACH_MEMBERS: f64 = 5.0;
+
+/// To how many features a tile of so many members is collected where that does
+/// not make it fit. Their tags then take a quarter of its `limit`, and less
+/// where it has more than 24,000 members: those lie 3 pixels apart, too close
+/// to click one, so borders count for more.
+pub(super) fn few(limit: usize, members: usize) -> usize {
+    let dense = (members as f64 / 24e3).max(1.0);
+    (limit as f64 / (110.0 * dense * dense).min(400.0)) as usize
+}
+
 /// Collect features that lie apart, up to [`COLLECTED`] in one. It saves
 /// their tags and erases no border, for no two of one feature touch.
 ///
-/// `boxes` are those of `features` in tile units. Only features `takes` says
-/// yes to are collected, with others of their layer and kind near them.
+/// `boxes` are those of `features` on the grid of `extent`, and `touch` tells
+/// of two whose boxes meet if they do. Those of a layer and kind are collected
+/// within the least distance that leaves no more than `keep`, or if none does,
+/// than `few`. Also returns the fewest it could have left.
 pub(super) fn collect_apart<'a>(
     features: Vec<Merged<'a>>,
     boxes: &[Option<[i32; 4]>],
-    takes: impl Fn(&Merged<'a>) -> bool,
-) -> Vec<Merged<'a>> {
+    touch: impl Fn(usize, usize) -> bool,
+    extent: u32,
+    (keep, few): (usize, usize),
+) -> (Vec<Merged<'a>>, usize) {
     let mut curve: Vec<(u64, u32)> = Vec::new();
     for ((m, b), i) in features.iter().zip(boxes).zip(0..) {
-        let takes = m.target.bbox != GapBox::NONE && takes(m);
-        if let (Some([x0, y0, x1, y1]), true) = (*b, takes) {
+        if let (Some([x0, y0, x1, y1]), true) = (*b, m.target.bbox != GapBox::NONE) {
             // Twice the centre, from past the largest buffer.
             let cell = |a: i32, b: i32| (a + b + (1 << 17)).max(0) as u32;
             let key = crate::pmtiles_writer::xy_to_hilbert(31, cell(x0, x1), cell(y0, y1));
@@ -486,37 +489,38 @@ pub(super) fn collect_apart<'a>(
         }
     }
     curve.sort_unstable();
-    let mut open: HashMap<(u16, MergeKind), Vec<Vec<u32>>> = HashMap::new();
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    for (_, i) in curve {
-        let m = &features[i as usize];
-        let Some(kind) = merge_kind(&m.target.geom) else {
-            continue;
-        };
-        let touches = |&j: &u32| {
-            let (Some(a), Some(b)) = (boxes[i as usize], boxes[j as usize]) else {
-                return false;
-            };
-            a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
-        };
-        let open = open.entry((m.target.layer, kind)).or_default();
-        let free = |g: &Vec<u32>| kind == MergeKind::Line || !g.iter().any(touches);
-        match open.iter().position(free) {
-            Some(at) => {
-                open[at].push(i);
-                if open[at].len() == COLLECTED {
-                    groups.push(open.remove(at));
-                }
-            }
-            None => {
-                if open.len() == OPEN {
-                    groups.push(open.remove(0));
-                }
-                open.push(vec![i]);
-            }
+    let mut told: HashMap<(u32, u32), bool> = HashMap::new();
+    let mut within = |reach: i32| {
+        groups_within(&features, boxes, &curve, reach, |a, b| {
+            *told
+                .entry((a, b))
+                .or_insert_with(|| touch(a as usize, b as usize))
+        })
+    };
+    let members: usize = features.iter().map(|m| m.members.len()).sum();
+    let apart = REACH_MEMBERS / (members as f64).sqrt();
+    let most = f64::from(extent) * apart.max(REACH / 512.0);
+    let alone = features.len() - curve.len();
+    let (mut short, mut enough) = (0, most as i32);
+    let mut groups = within(enough);
+    let least = alone + groups.len();
+    let aim = if least <= keep { keep } else { few.max(least) };
+    while alone + groups.len() < aim && enough - short > (extent / 128).max(1) as i32 {
+        let reach = (short + enough) / 2;
+        let nearer = within(reach);
+        if alone + nearer.len() <= aim {
+            (groups, enough) = (nearer, reach);
+        } else {
+            short = reach;
         }
     }
-    groups.extend(open.into_values().flatten());
+    // A step of the reach may take more than it has to.
+    let mut spare = keep.saturating_sub(alone + groups.len());
+    groups.retain(|group| {
+        let undo = group.len() - 1 <= spare;
+        spare -= if undo { group.len() - 1 } else { 0 };
+        !undo
+    });
     let mut features: Vec<Option<Merged<'a>>> = features.into_iter().map(Some).collect();
     let mut out: Vec<Merged<'a>> = Vec::with_capacity(groups.len());
     for mut group in groups {
@@ -538,7 +542,57 @@ pub(super) fn collect_apart<'a>(
     }
     out.extend(features.into_iter().flatten());
     out.sort_unstable_by_key(|m| m.members[0]);
-    out
+    (out, least)
+}
+
+/// The features on `curve` in groups of up to [`COLLECTED`] that do not touch,
+/// each in a box at most `reach` across.
+fn groups_within(
+    features: &[Merged<'_>],
+    boxes: &[Option<[i32; 4]>],
+    curve: &[(u64, u32)],
+    reach: i32,
+    mut touch: impl FnMut(u32, u32) -> bool,
+) -> Vec<Vec<u32>> {
+    type Box = [i32; 4];
+    type Open = Vec<(Box, Vec<u32>)>;
+    let meet = |a: &Box, b: &Box| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let around = |a: &Box, b: &Box| {
+        let [x0, y0] = [a[0].min(b[0]), a[1].min(b[1])];
+        [x0, y0, a[2].max(b[2]), a[3].max(b[3])]
+    };
+    let across = |b: &Box| i64::from(b[2] - b[0]).pow(2) + i64::from(b[3] - b[1]).pow(2);
+    let reach = i64::from(reach).pow(2);
+    let mut open: BTreeMap<(u16, MergeKind), Open> = BTreeMap::new();
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    for &(_, i) in curve {
+        let m = &features[i as usize];
+        let (Some(kind), Some(at)) = (merge_kind(&m.target.geom), &boxes[i as usize]) else {
+            groups.push(vec![i]);
+            continue;
+        };
+        let mut touches = |&j: &u32| boxes[j as usize].is_some_and(|b| meet(at, &b)) && touch(j, i);
+        let open = open.entry((m.target.layer, kind)).or_default();
+        let mut free = |(all, g): &(Box, Vec<u32>)| {
+            across(&around(all, at)) <= reach
+                && (kind == MergeKind::Line || !g.iter().any(&mut touches))
+        };
+        if let Some(n) = open.iter().position(&mut free) {
+            let (all, group) = &mut open[n];
+            *all = around(all, at);
+            group.push(i);
+            if group.len() == COLLECTED {
+                groups.push(open.remove(n).1);
+            }
+        } else {
+            if open.len() == OPEN {
+                groups.push(open.remove(0).1);
+            }
+            open.push((*at, vec![i]));
+        }
+    }
+    groups.extend(open.into_values().flatten().map(|(_, group)| group));
+    groups
 }
 
 /// The gaps the threshold is chosen from: those of the members that can
@@ -633,7 +687,8 @@ mod tests {
             .collect();
         let ordered: Vec<&Member> = ms.iter().collect();
         let partners = Partners::of(&ordered);
-        let mut gaps = partners.mergeable_gaps();
+        let mut gaps: Vec<u64> = partners.gaps.clone();
+        gaps.retain(|&gap| gap != GAP_NONE);
         gaps.sort_unstable();
         let mingap = gaps[gaps.len() * 3 / 4] + 1;
         let merged = coalesce_members(&ordered, Some(&partners), mingap);
@@ -1050,22 +1105,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// Enough features are taken that collecting them saves what was asked,
-    /// at equal gaps all of them.
-    #[test]
-    fn takes_saves_what_it_is_asked_to() {
-        let ms: Vec<Member> = (0..1_001)
-            .map(|i| member(i, square(i as f64), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let gaps: Vec<u64> = (0..1_001).map(|i| 1_000 + i).collect();
-        let partners = runs(&ordered, &gaps);
-        assert_eq!(partners.takes(0), 0);
-        assert_eq!(partners.takes(310), 1_321);
-        assert_eq!(partners.takes(990), GAP_NONE);
-        assert_eq!(runs(&ordered, &[100; 1_001]).takes(310), 101);
-    }
-
     /// Two members are in one group from the threshold `joins_at` gives.
     #[test]
     fn members_join_at_the_threshold_told() {
@@ -1102,7 +1141,13 @@ mod tests {
             .map(|i| ((i % N) as i32 * 10, (i / N) as i32 * 10))
             .map(|(x, y)| Some([x, y, x + 10, y + 10]))
             .collect();
-        let out = collect_apart(coalesce_members(&ordered, None, 0), &boxes, |_| true);
+        let (out, _) = collect_apart(
+            coalesce_members(&ordered, None, 0),
+            &boxes,
+            |_, _| true,
+            4096,
+            (0, 0),
+        );
         assert!(out.len() < 2 * N * N / COLLECTED, "{} left", out.len());
         let mut seen: Vec<usize> = Vec::new();
         for m in &out {
@@ -1120,6 +1165,107 @@ mod tests {
         seen.sort_unstable();
         assert!(seen.into_iter().eq(0..N * N));
         assert!(out.windows(2).all(|w| w[0].members[0] < w[1].members[0]));
+    }
+
+    /// A click lights all of a collected feature, so it stays in one place: it
+    /// does not take a few of each of many dense places far apart (#922).
+    #[test]
+    fn a_collected_feature_stays_in_one_place() {
+        const PLACES: usize = 400;
+        let ms: Vec<Member> = (0..(PLACES * 5) as u64)
+            .map(|i| member(i, square(i as f64), 0, 0).0)
+            .collect();
+        let ordered: Vec<&Member> = ms.iter().collect();
+        let boxes: Vec<_> = (0..PLACES * 5)
+            .map(|i| (i / 5, (i % 5) as i32 * 20))
+            .map(|(p, y)| ((p % 20) as i32 * 1_000, (p / 20) as i32 * 1_000 + y))
+            .map(|(x, y)| Some([x, y, x + 10, y + 10]))
+            .collect();
+        let (out, _) = collect_apart(
+            coalesce_members(&ordered, None, 0),
+            &boxes,
+            |_, _| true,
+            4096,
+            (0, 0),
+        );
+        // A walk along the curve may leave a place and come back.
+        assert!(out.len() <= PLACES + PLACES / 50, "{}", out.len());
+        for m in &out {
+            assert!(m.members.iter().all(|i| i / 5 == m.members[0] / 5));
+        }
+    }
+
+    /// On a tiny grid too the search for the reach ends.
+    #[test]
+    fn collecting_ends_on_a_tiny_grid() {
+        let ms: Vec<Member> = (0..64)
+            .map(|i| member(i, square(i as f64), 0, 0).0)
+            .collect();
+        let ordered: Vec<&Member> = ms.iter().collect();
+        let boxes: Vec<_> = (0..64).map(|i| Some([i, 0, i, 1])).collect();
+        for extent in [1, 16, 64, 127, 128] {
+            for keep in 0..64 {
+                let all = coalesce_members(&ordered, None, 0);
+                collect_apart(all, &boxes, |_, _| false, extent, (keep, 0));
+            }
+        }
+    }
+
+    /// Lines have no borders to erase: no threshold saves anything.
+    #[test]
+    fn a_tile_without_polygons_has_no_borders() {
+        let (m, _) = member(0, square(0.0), 0, 0);
+        let (_, of_borders) = Partners::of(&[&m]).for_vertices(&[], 0.5);
+        assert!(of_borders.is_infinite());
+    }
+
+    /// The same tile comes out the same: which of the surplus is undone does
+    /// not hang on the order of a hash map (#922).
+    #[test]
+    fn layers_are_collected_alike_each_time() {
+        let ms: Vec<Member> = (0..64)
+            .map(|i| member(i, square(i as f64), 0, i as u16 % 8).0)
+            .collect();
+        let ordered: Vec<&Member> = ms.iter().collect();
+        let boxes: Vec<_> = (0..64).map(|i| Some([i, 0, i + 1, 1])).collect();
+        let collect = || {
+            let all = coalesce_members(&ordered, None, 0);
+            let (out, _) = collect_apart(all, &boxes, |_, _| false, 4096, (30, 0));
+            out.into_iter().map(|m| m.members).collect::<Vec<_>>()
+        };
+        let first = collect();
+        assert!((0..20).all(|_| collect() == first));
+    }
+
+    /// Features are collected no further apart than it takes.
+    #[test]
+    fn collecting_reaches_no_further_than_it_has_to() {
+        let ms: Vec<Member> = (0..4_096)
+            .map(|i| member(i, square(i as f64), 0, 0).0)
+            .collect();
+        let ordered: Vec<&Member> = ms.iter().collect();
+        let boxes: Vec<_> = (0..4_096)
+            .map(|i| (i % 64 * 64, i / 64 * 64))
+            .map(|(x, y)| Some([x, y, x + 10, y + 10]))
+            .collect();
+        let widest = |keep, few| {
+            let all = coalesce_members(&ordered, None, 0);
+            let (out, _) = collect_apart(all, &boxes, |_, _| true, 4096, (keep, few));
+            assert!(out.len() <= keep.max(few).max(200), "{}", out.len());
+            let across = |m: &Merged<'_>| {
+                let of = |f: fn(usize) -> usize| {
+                    let at = m.members.iter().map(|&i| f(i));
+                    at.clone().max().unwrap() - at.min().unwrap()
+                };
+                of(|i| i % 64).max(of(|i| i / 64))
+            };
+            out.iter().map(across).max().unwrap()
+        };
+        assert!(widest(2_000, 0) <= 2);
+        assert!(widest(0, 1_000) <= 4);
+        // It cannot leave 10, and does not try for them.
+        assert!(widest(10, 1_000) <= 4);
+        assert!(widest(0, 0) > 4);
     }
 
     #[test]

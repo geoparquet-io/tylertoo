@@ -7,7 +7,6 @@ use super::{
     EncodedFeatureGeometry, TileRing, CMD_CLOSE_PATH, CMD_LINE_TO, CMD_MOVE_TO,
 };
 use crate::vector_tile::tile::GeomType;
-use std::collections::HashSet;
 
 /// The polygons of a command stream [`super::encode_finalized`] wrote.
 fn decode_polygons(commands: &[u32], out: &mut Vec<Vec<TileRing>>) {
@@ -45,11 +44,12 @@ const UNION_AT_ONCE: usize = 256;
 
 impl EncodedFeatureGeometry {
     /// The features `drawn` as one, on the grid of `extent`: their polygons,
-    /// unioned where they touch. They were drawn on the grid of `from`.
+    /// unioned where they touch. They were drawn on the grid of `from`, and if
+    /// that is another one, among `outlines`.
     pub(crate) fn merge_drawn(
         drawn: impl Iterator<Item = Self>,
         (from, extent): (u32, u32),
-        shared: &HashSet<(i32, i32)>,
+        outlines: Option<&Outlines>,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Self {
         let (mut polygons, mut some) = (Vec::new(), Vec::new());
@@ -72,8 +72,8 @@ impl EncodedFeatureGeometry {
         if count > 1 {
             polygons = resolve_part_overlaps(polygons);
         }
-        if from != extent {
-            let stays = |r: &mut TileRing| rescale(r, from.into(), extent.into(), shared);
+        if let Some(outlines) = outlines {
+            let stays = |r: &mut TileRing| rescale(r, from.into(), extent.into(), outlines);
             polygons.retain_mut(|rings| {
                 let outer = stays(&mut rings[0]);
                 let mut holes = rings.split_off(1);
@@ -153,7 +153,7 @@ impl Packed {
         EncodedFeatureGeometry::Parts(parts)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = EncodedFeatureGeometry> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = EncodedFeatureGeometry> + Clone + '_ {
         (0..self.len()).map(|i| self.get(i))
     }
 }
@@ -196,6 +196,62 @@ impl EncodedFeatureGeometry {
         (b[0] <= b[2]).then_some(b)
     }
 
+    /// Whether two drawn polygons share a point. Two long outlines close
+    /// together are taken to, rather than compared.
+    pub(crate) fn touches(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.drawn_box(), other.drawn_box()) else {
+            return false;
+        };
+        let common = [
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+            a[2].min(b[2]),
+            a[3].min(b[3]),
+        ];
+        let rings = |g: &Self| {
+            let mut polygons = Vec::new();
+            if let Self::Parts(parts) = g {
+                for (commands, _) in parts {
+                    decode_polygons(commands, &mut polygons);
+                }
+            }
+            polygons.concat()
+        };
+        let (a, b) = (rings(self), rings(other));
+        // The edges that could reach the other's.
+        let near = |rings: &[TileRing]| -> Vec<Edge> {
+            let edges = rings.iter().flat_map(|r| r.windows(2));
+            edges
+                .map(|w| (w[0], w[1]))
+                .filter(|&((x0, y0), (x1, y1))| {
+                    x0.max(x1) >= common[0]
+                        && y0.max(y1) >= common[1]
+                        && x0.min(x1) <= common[2]
+                        && y0.min(y1) <= common[3]
+                })
+                .collect()
+        };
+        let (near_a, near_b) = (near(&a), near(&b));
+        if near_a.len() * near_b.len() > MOST_EDGE_PAIRS
+            || near_a.iter().any(|&p| near_b.iter().any(|&q| cross(p, q)))
+        {
+            return true;
+        }
+        // No edges cross, so each ring is all inside the other or all outside.
+        let starts = |rings: &[TileRing]| -> Vec<(i32, i32)> {
+            let first = rings.iter().map(|r| r[0]);
+            let near = |&(x, y): &(i32, i32)| {
+                (common[0]..=common[2]).contains(&x) && (common[1]..=common[3]).contains(&y)
+            };
+            first.filter(near).collect()
+        };
+        let edges = |rings: &[TileRing]| rings.iter().map(Vec::len).sum::<usize>();
+        let (from_a, from_b) = (starts(&a), starts(&b));
+        from_a.len() * edges(&b) + from_b.len() * edges(&a) > MOST_START_EDGES
+            || from_a.into_iter().any(|p| within(p, &b))
+            || from_b.into_iter().any(|p| within(p, &a))
+    }
+
     /// The features `drawn`, all lines or all polygons, one after the other as
     /// one feature.
     pub(crate) fn collect_drawn(drawn: impl Iterator<Item = Self>) -> Self {
@@ -225,6 +281,74 @@ impl EncodedFeatureGeometry {
             None => Self::Unencodable,
         }
     }
+
+    /// The same on a grid twice as fine, half a unit back. All its coordinates
+    /// are odd there, so no edge falls on the edge or the centre of a pixel,
+    /// where MapLibre leaves holes along the borders of what it fills (#922).
+    pub(crate) fn between_lines(mut self) -> Self {
+        if let Self::Parts(parts) = &mut self {
+            for (commands, _) in parts {
+                let (mut at, mut back) = (0, 1);
+                while let Some(&command) = commands.get(at) {
+                    at += 1;
+                    if command & 7 == CMD_CLOSE_PATH {
+                        continue;
+                    }
+                    let end = at + 2 * (command >> 3) as usize;
+                    for step in &mut commands[at..end] {
+                        *step = zigzag_encode(2 * zigzag_decode(*step));
+                    }
+                    if back != 0 {
+                        for step in &mut commands[at..at + 2] {
+                            *step = zigzag_encode(zigzag_decode(*step) - back);
+                        }
+                        back = 0;
+                    }
+                    at = end;
+                }
+            }
+        }
+        self
+    }
+}
+
+type Edge = ((i32, i32), (i32, i32));
+
+/// More pairs of edges than this are not compared
+/// ([`EncodedFeatureGeometry::touches`]).
+const MOST_EDGE_PAIRS: usize = 4096;
+
+/// Nor are more pairs than this of a ring and an edge of the other feature.
+const MOST_START_EDGES: usize = 1 << 20;
+
+/// On which side of `edge` the point `p` lies: 0 on its line.
+fn side((a, b): Edge, p: (i32, i32)) -> i64 {
+    let [ax, ay, bx, by, px, py] = [a.0, a.1, b.0, b.1, p.0, p.1].map(i64::from);
+    ((bx - ax) * (py - ay) - (by - ay) * (px - ax)).signum()
+}
+
+/// Whether two edges share a point, their ends included.
+fn cross(p: Edge, q: Edge) -> bool {
+    let apart =
+        |a0: i32, a1: i32, b0: i32, b1: i32| a0.max(a1) < b0.min(b1) || b0.max(b1) < a0.min(a1);
+    !apart(p.0 .0, p.1 .0, q.0 .0, q.1 .0)
+        && !apart(p.0 .1, p.1 .1, q.0 .1, q.1 .1)
+        && side(p, q.0) * side(p, q.1) <= 0
+        && side(q, p.0) * side(q, p.1) <= 0
+}
+
+/// Whether `p`, on none of the edges of `rings`, is inside them.
+fn within(p: (i32, i32), rings: &[TileRing]) -> bool {
+    let edges = rings.iter().flat_map(|r| r.windows(2));
+    let passed = edges.filter(|w| {
+        let (a, b) = if w[0].1 < w[1].1 {
+            (w[0], w[1])
+        } else {
+            (w[1], w[0])
+        };
+        a.1 <= p.1 && p.1 < b.1 && side((a, b), p) > 0
+    });
+    passed.count() % 2 == 1
 }
 
 /// One vertex in this many is looked at to tell what merging would save.
@@ -232,9 +356,20 @@ const SAMPLE: u64 = 8;
 
 /// A sample of the places where the rings of `features`, given with their
 /// names, have a vertex: each with the features that have one there. Merged,
-/// they have none.
+/// they have none. All places, if the sample misses them all.
 pub(crate) fn vertices_by_place(
+    features: impl Iterator<Item = (u32, EncodedFeatureGeometry)> + Clone,
+) -> Vec<((i32, i32), u32)> {
+    let sampled = sample_vertices(features.clone(), SAMPLE);
+    if sampled.is_empty() {
+        return sample_vertices(features, 1);
+    }
+    sampled
+}
+
+fn sample_vertices(
     features: impl Iterator<Item = (u32, EncodedFeatureGeometry)>,
+    one_in: u64,
 ) -> Vec<((i32, i32), u32)> {
     let mut vertices = Vec::new();
     let mut polygons = Vec::new();
@@ -247,7 +382,7 @@ pub(crate) fn vertices_by_place(
         for ring in polygons.drain(..).flatten() {
             let sampled = ring[1..].iter().filter(|&&(x, y)| {
                 let place = u64::from(x as u32) << 32 | u64::from(y as u32);
-                place.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40 & (SAMPLE - 1) == 0
+                place.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40 & (one_in - 1) == 0
             });
             vertices.extend(sampled.map(|&at| (at, name)));
         }
@@ -256,15 +391,47 @@ pub(crate) fn vertices_by_place(
     vertices
 }
 
-/// The vertices that more than one ring of `features` has.
-pub(crate) fn shared_vertices(features: &Packed) -> HashSet<(i32, i32)> {
-    // A quarter of the grid's columns at a time holds a quarter of the vertices.
-    const TURNS: i32 = 4;
-    let mut shared = HashSet::new();
-    let mut vertices: Vec<(i32, i32)> = Vec::new();
-    let mut polygons = Vec::new();
-    for turn in 0..TURNS {
-        vertices.clear();
+/// The coarsest grid that still has a line for every pixel of a retina screen.
+const SPECK_EXTENT: i64 = 1024;
+
+/// The outlines a tile drew, for [`rescale`] to see how close they lie.
+pub(crate) struct Outlines {
+    /// The least coordinate, and how many there are from it.
+    low: i32,
+    side: i32,
+    /// A bit for each point: whether an outline passes through it, has a
+    /// vertex there, and has the vertex of a second ring there.
+    lines: Vec<u64>,
+    corners: Vec<u64>,
+    shared: Vec<u64>,
+}
+
+impl Outlines {
+    /// The points [`Self::of`] marks at most: 20 times what a full tile of
+    /// fields has. Only gaps past them may widen.
+    const MOST_POINTS: i64 = 1 << 25;
+
+    /// None are kept on a finer grid than this: 3 bits a point would take
+    /// gigabytes at 65,536, where a gap of one unit is far below a pixel.
+    const MOST_EXTENT: i32 = 8192;
+
+    /// Those of `features`, on the grid of `extent`.
+    pub(crate) fn of(features: &Packed, extent: u32) -> Self {
+        let extent = extent as i32;
+        let (low, side) = match extent {
+            ..=Self::MOST_EXTENT => (-extent / 8, extent + extent / 4),
+            _ => (0, 0),
+        };
+        let none = vec![0; (side as usize).pow(2).div_ceil(64)];
+        let mut all = Self {
+            low,
+            side,
+            lines: none.clone(),
+            corners: none.clone(),
+            shared: none,
+        };
+        let mut left = Self::MOST_POINTS;
+        let mut polygons = Vec::new();
         for feature in features.iter() {
             if let EncodedFeatureGeometry::Parts(parts) = feature {
                 for (commands, _) in parts {
@@ -272,68 +439,98 @@ pub(crate) fn shared_vertices(features: &Packed) -> HashSet<(i32, i32)> {
                 }
             }
             for ring in polygons.drain(..).flatten() {
-                vertices.extend(ring[1..].iter().filter(|v| v.0.rem_euclid(TURNS) == turn));
+                for w in ring.windows(2) {
+                    let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                    let n = dx.abs().max(dy.abs());
+                    left -= i64::from(n);
+                    if left < 0 {
+                        return all;
+                    }
+                    let part = |d: i32, k: i32| {
+                        let n = i64::from(n);
+                        (2 * i64::from(d) * i64::from(k) + n).div_euclid(2 * n) as i32
+                    };
+                    for k in 1..=n {
+                        if let Some((word, bit)) =
+                            all.at(w[0].0 + part(dx, k), w[0].1 + part(dy, k))
+                        {
+                            all.lines[word] |= bit;
+                            if k == n {
+                                all.shared[word] |= all.corners[word] & bit;
+                                all.corners[word] |= bit;
+                            }
+                        }
+                    }
+                }
             }
         }
-        vertices.sort_unstable();
-        shared.extend(vertices.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]));
+        all
     }
-    shared
+
+    fn at(&self, x: i32, y: i32) -> Option<(usize, u64)> {
+        let (x, y) = (x - self.low, y - self.low);
+        let inside = (0..self.side).contains(&x) && (0..self.side).contains(&y);
+        inside.then(|| {
+            let at = y as usize * self.side as usize + x as usize;
+            (at / 64, 1 << (at % 64))
+        })
+    }
+
+    fn has(&self, bits: &[u64], x: i32, y: i32) -> bool {
+        self.at(x, y)
+            .is_some_and(|(word, bit)| bits[word] & bit != 0)
+    }
 }
 
-/// The coarsest grid that still has a line for every pixel of a retina screen.
-const SPECK_EXTENT: i64 = 1024;
+/// The length of an edge, in units, along which [`rescale`] closes a narrow gap.
+/// Along shorter ones it would make one outline of two all over a dense place,
+/// which fades; from 8 on, more gaps show than in the unlimited tile.
+const LONG_EDGE: i32 = 6;
 
-/// Move `ring` from the grid of `from` to the coarser one of `to`.
+/// Move `ring` from the grid of `from` to the nearest lines of the coarser one
+/// of `to`; a coordinate midway goes up, in every feature alike, so a border
+/// that two share stays one line.
 ///
-/// Half of all coordinates lie midway between two lines of half the grid.
-/// Rounded all one way, half of the thin gaps between features widen, and a
-/// gap a pixel wide shows: twice as many did (#922). So a vertex midway goes
-/// to the side outside the fill, where it narrows the gap, but for one that
-/// two features share: that goes one way, or their border would be two lines.
+/// It goes down where that closes a gap one unit wide along a [`LONG_EDGE`],
+/// which would show if it widened to two. Rounded all one way, half of those
+/// gaps widen; rounded outwards everywhere, shapes grow (#922).
 ///
-/// A gap this closes is rounded one way after all, and a ring that collapses
-/// even so stays as the smallest triangle: a dense place is made of such
-/// rings, and would fade without them. Not on a grid coarser than
-/// [`SPECK_EXTENT`], where that would draw it far larger than it is: `false`.
-fn rescale(ring: &mut TileRing, from: i64, to: i64, shared: &HashSet<(i32, i32)>) -> bool {
-    let scaled = |v: i32, up: bool| {
-        (2 * i64::from(v) * to + from - i64::from(!up)).div_euclid(2 * from) as i32
+/// A ring that collapses stays as the smallest triangle: a dense place is made
+/// of such rings, and would fade without them. Not on a grid coarser than
+/// [`SPECK_EXTENT`], where that would draw it far larger than it is, nor if it
+/// is one unit already: of those, as many stay as cover the same.
+/// `false` if it goes.
+fn rescale(ring: &mut TileRing, from: i64, to: i64, outlines: &Outlines) -> bool {
+    let scaled = |v: i32, down: bool| {
+        (2 * i64::from(v) * to + from - i64::from(down)).div_euclid(2 * from) as i32
     };
-    let outer = ring_area2(ring) > 0;
+    let area2 = ring_area2(ring);
     let n = ring.len() - 1;
-    let round = |narrow: bool| {
-        // The fill lies left of a ring's direction, so outside is to the right.
-        let mut moved: TileRing = (0..n)
-            .map(|i| {
-                let (before, (x, y), after) = (ring[(i + n - 1) % n], ring[i], ring[i + 1]);
-                let one_way = !narrow || shared.contains(&(x, y));
-                (
-                    scaled(x, one_way || after.1 > before.1),
-                    scaled(y, one_way || after.0 < before.0),
-                )
-            })
-            .collect();
-        moved.push(moved[0]);
-        moved.dedup();
-        (moved.len() >= 4 && ring_area2(&moved) != 0).then_some(moved)
-    };
-    // Twice the area, so a speck or a square of one unit.
-    if to < SPECK_EXTENT && ring_area2(ring).abs() <= 2 {
-        return false;
-    }
-    if let Some(moved) = round(true).or_else(|| round(false)) {
-        *ring = moved;
+    // The fill lies left of a ring's direction, so outside is to the right.
+    let mut moved: TileRing = (0..n)
+        .map(|i| {
+            let (before, (x, y), after) = (ring[(i + n - 1) % n], ring[i], ring[i + 1]);
+            let alone = !outlines.has(&outlines.shared, x, y);
+            let gap = |x, y| alone && outlines.has(&outlines.lines, x, y);
+            let wide = (after.0 - x).abs().max((before.0 - x).abs()) >= LONG_EDGE;
+            let tall = (after.1 - y).abs().max((before.1 - y).abs()) >= LONG_EDGE;
+            (
+                scaled(x, tall && after.1 < before.1 && gap(x - 1, y)),
+                scaled(y, wide && after.0 > before.0 && gap(x, y - 1)),
+            )
+        })
+        .collect();
+    moved.push(moved[0]);
+    moved.dedup();
+    *ring = moved;
+    if ring.len() >= 4 && ring_area2(ring) != 0 {
         return true;
     }
-    if to < SPECK_EXTENT {
-        return false;
-    }
-    let (x, y) = (scaled(ring[0].0, true), scaled(ring[0].1, true));
+    let (x, y) = ring[0];
     let (a, b) = ((x + 1, y), (x, y + 1));
-    let (a, b) = if outer { (a, b) } else { (b, a) };
+    let (a, b) = if area2 > 0 { (a, b) } else { (b, a) };
     *ring = vec![(x, y), a, b, (x, y)];
-    true
+    to >= SPECK_EXTENT && area2.abs() > 2
 }
 
 #[cfg(test)]
@@ -400,47 +597,187 @@ mod tests {
             let merged = EncodedFeatureGeometry::merge_drawn(
                 all.iter().map(|&g| g.clone()),
                 (4096, 4096),
-                &HashSet::new(),
+                None,
                 &diagnostics,
             );
             assert!(covered(&all) == covered(&[&merged]));
         }
     }
 
+    /// On half the grid fields cover as much as they did, but for a gap one
+    /// unit wide between long edges: twice as wide it would show, so it closes.
+    /// Between short ones it stays, or a town becomes one plot (#922).
+    #[test]
+    fn half_the_grid_closes_only_long_narrow_gaps() {
+        let diagnostics = Diagnostics::default();
+        for (gap, size) in [
+            (1, LONG_EDGE),
+            (2, LONG_EDGE),
+            (3, LONG_EDGE),
+            (1, 4),
+            (2, 4),
+        ] {
+            let (mut packed, mut before, mut after) = (Packed::default(), 0, 0);
+            for i in 0..400 {
+                let (w, h) = (size + i % 20 % 2, size + i / 20 % 2);
+                let x = i % 20 * (size + gap) + i % 20 / 2;
+                let y = i / 20 * (size + gap) + i / 20 / 2;
+                let ring = vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
+                before += ring_area2(&ring);
+                packed.push(&EncodedFeatureGeometry::Parts(vec![(
+                    encode_tile_polygons(vec![vec![ring]], &diagnostics),
+                    GeomType::Polygon,
+                )]));
+            }
+            let all = packed.iter().collect::<Vec<_>>();
+            let outlines = Outlines::of(&packed, 4096);
+            let half = EncodedFeatureGeometry::merge_drawn(
+                all.into_iter(),
+                (4096, 2048),
+                Some(&outlines),
+                &diagnostics,
+            );
+            let EncodedFeatureGeometry::Parts(parts) = half else {
+                panic!("the fields are gone");
+            };
+            let mut polygons = Vec::new();
+            decode_polygons(&parts[0].0, &mut polygons);
+            after += 4 * polygons
+                .iter()
+                .flatten()
+                .map(|r| ring_area2(r))
+                .sum::<i64>();
+            let grown = after as f64 / before as f64 - 1.0;
+            if gap == 1 && size == LONG_EDGE {
+                assert_eq!(polygons.len(), 1, "a gap is left");
+            } else {
+                assert!(polygons.len() > 90, "gaps of {gap} closed");
+                assert!(grown.abs() < 0.05, "{grown:+.3} of the area at {gap}");
+            }
+        }
+    }
+
+    /// Polygons touch if they share a point, not if only their boxes do.
+    #[test]
+    fn touching_is_told_from_boxes_that_meet() {
+        let draw = |rings: Vec<TileRing>| {
+            let commands = encode_tile_polygons(vec![rings], &Diagnostics::default());
+            EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)])
+        };
+        let square =
+            |x: i32, y: i32, w: i32| vec![(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+        let mut hole = square(10, 10, 80);
+        hole.reverse();
+        let frame = draw(vec![square(0, 0, 100), hole]);
+        let corner = draw(vec![vec![(0, 0), (50, 0), (0, 50), (0, 0)]]);
+        for (a, b, touch) in [
+            (&frame, draw(vec![square(100, 20, 9)]), true),
+            (&frame, draw(vec![square(101, 20, 9)]), false),
+            (&frame, draw(vec![square(2, 2, 3)]), true),
+            (&frame, draw(vec![square(20, 20, 9)]), false),
+            (&frame, draw(vec![square(90, 20, 3)]), true),
+            (&frame, draw(vec![square(-9, -9, 300)]), true),
+            (&corner, draw(vec![square(26, 26, 20)]), false),
+            (&corner, draw(vec![square(25, 25, 20)]), true),
+        ] {
+            assert_eq!(a.touches(&b), touch, "{b:?}");
+            assert_eq!(b.touches(a), touch, "{b:?}");
+        }
+        // Whichever of its polygons lies in the other.
+        let far = vec![vec![square(500, 0, 9)], vec![square(20, 20, 9)]];
+        let commands = encode_tile_polygons(far, &Diagnostics::default());
+        let far = EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]);
+        let filled = draw(vec![square(0, 0, 100)]);
+        assert!(far.touches(&filled) && filled.touches(&far));
+        assert!(!far.touches(&frame) && !frame.touches(&far));
+    }
+
+    /// A sample that misses every vertex of a few small polygons would make
+    /// them pass for lines, which have no borders.
+    #[test]
+    fn a_polygon_always_has_vertices_to_look_at() {
+        for at in 0..50 {
+            let ring = vec![(at, 0), (at + 3, 0), (at + 3, 3), (at, 3), (at, 0)];
+            let commands = encode_tile_polygons(vec![vec![ring]], &Diagnostics::default());
+            let square = EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]);
+            let mut packed = Packed::default();
+            packed.push(&square);
+            packed.push(&square);
+            assert!(
+                vertices_by_place((0..).zip(packed.iter())).len() >= 2,
+                "{at}"
+            );
+        }
+    }
+
+    /// `--extent` has no upper bound, so what is kept for each point has.
+    #[test]
+    fn outlines_of_a_huge_grid_take_little_memory() {
+        for extent in [4096, 65_536, 1 << 30] {
+            let outlines = Outlines::of(&Packed::default(), extent);
+            assert!(outlines.lines.len() < 1 << 21, "{extent}");
+            assert!(!outlines.has(&outlines.lines, 1, 1));
+        }
+    }
+
+    /// Written between the lines of a grid twice as fine, every coordinate is
+    /// odd and every part keeps its shape and place.
+    #[test]
+    fn a_coarse_grid_is_written_between_the_lines() {
+        let ring = |x: i32| vec![(x, 1), (x + 9, 1), (x + 9, 8), (x, 1)];
+        let commands = encode_tile_polygons(
+            vec![vec![ring(-3)], vec![ring(20)]],
+            &Diagnostics::default(),
+        );
+        let drawn = EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]);
+        let decoded = |g: EncodedFeatureGeometry| {
+            let EncodedFeatureGeometry::Parts(parts) = g else {
+                panic!("nothing drawn");
+            };
+            let mut polygons = Vec::new();
+            decode_polygons(&parts[0].0, &mut polygons);
+            polygons.concat()
+        };
+        let mut expected = decoded(drawn.clone());
+        for at in expected.iter_mut().flatten() {
+            *at = (2 * at.0 - 1, 2 * at.1 - 1);
+        }
+        assert_eq!(decoded(drawn.between_lines()), expected);
+    }
+
     #[test]
     fn a_ring_that_collapses_on_a_coarser_grid_stays_as_a_speck() {
+        let alone = Outlines::of(&Packed::default(), 4096);
         let scaled = |mut ring: TileRing| {
-            rescale(&mut ring, 4096, 1024, &HashSet::new());
+            rescale(&mut ring, 4096, 1024, &alone);
             ring
         };
         assert_eq!(
             scaled(vec![(0, 0), (9, 0), (9, 9), (0, 9), (0, 0)]),
             [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]
         );
-        let outer = scaled(vec![(8, 8), (9, 8), (9, 9), (8, 8)]);
+        let outer = scaled(vec![(8, 8), (9, 8), (9, 11), (8, 8)]);
         assert_eq!(outer, [(2, 2), (3, 2), (2, 3), (2, 2)]);
-        let hole = scaled(vec![(8, 8), (9, 9), (9, 8), (8, 8)]);
+        let hole = scaled(vec![(8, 8), (9, 11), (9, 8), (8, 8)]);
         assert_eq!(hole, [(2, 2), (2, 3), (3, 2), (2, 2)]);
-        let mut ring = vec![(8, 8), (9, 8), (9, 9), (8, 8)];
-        assert!(!rescale(&mut ring, 4096, 512, &HashSet::new()));
+        let mut ring = vec![(8, 8), (9, 8), (9, 11), (8, 8)];
+        assert!(!rescale(&mut ring, 4096, 512, &alone));
     }
 
-    /// Half of all coordinates lie midway between two lines of half the grid.
+    /// Every fourth square of one unit rounds to one four times as large. A
+    /// speck for each of the others drew a tile of such squares 7 times over.
     #[test]
-    fn half_the_grid_never_narrows_the_fill() {
-        let square =
-            |x: i32, y: i32, w: i32| vec![(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
-        for (x, y) in [(20, 20), (21, 20), (20, 21), (21, 21), (-21, -20)] {
-            for w in 5..9 {
-                let mut outer = square(x, y, w);
-                let mut hole: TileRing = outer.iter().rev().copied().collect();
-                rescale(&mut outer, 4096, 2048, &HashSet::new());
-                rescale(&mut hole, 4096, 2048, &HashSet::new());
-                let exact = i64::from(2 * w * w);
-                let (fill, gap) = (4 * ring_area2(&outer), -4 * ring_area2(&hole));
-                assert!(gap <= exact && exact <= fill, "{x},{y},{w}: {gap} {fill}");
-                assert!(gap > 0, "a gap that shows stays");
-            }
+    fn specks_do_not_grow_with_the_grid() {
+        let mut rings: Vec<TileRing> = (0..4096)
+            .map(|i| (i % 64 * 5, i / 64 * 5))
+            .map(|(x, y)| vec![(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1), (x, y)])
+            .collect();
+        let alone = Outlines::of(&Packed::default(), 4096);
+        for (from, to) in [(4096, 2048), (2048, 1024), (1024, 512)] {
+            rings.retain_mut(|ring| rescale(ring, from, to, &alone));
+            let area2: i64 = rings.iter().map(|r| ring_area2(r)).sum();
+            let area = area2 * (4096 / to).pow(2) / 2;
+            assert!((3700..4500).contains(&area), "{area} of 4096 on {to}");
         }
     }
 }

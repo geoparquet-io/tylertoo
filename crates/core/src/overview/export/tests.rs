@@ -7416,21 +7416,23 @@ fn merge_fallback_reduces_extent_before_dropping_merged_features() {
         10,
         &ExportOptions {
             tile_size_limit: None,
-            // Not a quarter: on the coarsest grid a ring is 5 units in radius
-            // and not 4.5, since coarser grids round outwards (#922).
-            compressed_tile_size_limit: Some(gzip_size * 3 / 10),
+            // Not a quarter: each grid rounds what the last one drew, so these
+            // equal rings end up a little different, and compress less (#922).
+            compressed_tile_size_limit: Some(gzip_size / 3),
             ..Default::default()
         },
     )
     .unwrap();
-    let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    let written = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    // The grid it is drawn on: half the grid is written on the full one.
+    let extent = tiles[0].valve.reduced_extent.unwrap();
     let (_, area, _, _) = tile_area_stats(&tiles[0]);
     let (_, full_area, _, _) = tile_area_stats(&full[0]);
     assert!((MIN_VALVE_EXTENT..4096).contains(&extent));
-    assert_eq!(tiles[0].valve.reduced_extent, Some(extent));
+    assert!(written == extent || written == 2 * extent);
     assert_eq!(tiles[0].valve.dropped, 0);
     assert_eq!(tiles[0].valve.over_limit, 0);
-    let normalized = area * (4096.0 / f64::from(extent)).powi(2);
+    let normalized = area * (4096.0 / f64::from(written)).powi(2);
     // The fine-grid radius is about 35 units. Moving its boundary by
     // half a coarse diagonal bounds the area error by perimeter * d.
     let d = std::f64::consts::FRAC_1_SQRT_2 * (4096.0 / f64::from(extent) + 1.0);
@@ -8669,8 +8671,8 @@ proptest::proptest! {
             ..Default::default()
         };
         let full = encode_level_tiles(&feats, 10, &opts).unwrap();
-        // Not half, as in the test of the fallback: rings grow as the grid does (#922).
-        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() * 2 / 3;
+        // Not half, for the reason given in the test of the fallback (#922).
+        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() * 3 / 5;
         let tiles = encode_level_tiles(&feats, 10, &ExportOptions {
             compressed_tile_size_limit: Some(limit), ..opts
         }).unwrap();
@@ -8685,7 +8687,6 @@ proptest::proptest! {
         }
         let layer = &decode_tile(&tiles[0].data).layers[0];
         let extent = layer.extent.unwrap();
-        proptest::prop_assert!(extent < 4096);
         let mut area = 0.0;
         for f in &layer.features {
             let polygons = valve_test_polygons(&f.geometry);
@@ -8695,7 +8696,8 @@ proptest::proptest! {
         let full_area = tile_area_stats(&full[0]).1;
         let scale = 4096.0 / f64::from(extent);
         // Two independent roundings, each within half a grid diagonal.
-        let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
+        let drawn = 4096.0 / f64::from(tiles[0].valve.reduced_extent.unwrap());
+        let d = std::f64::consts::FRAC_1_SQRT_2 * (drawn + 1.0);
         let tolerance = 120.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
         proptest::prop_assert!((area * scale * scale - full_area).abs() <= tolerance);
     }

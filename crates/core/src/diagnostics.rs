@@ -118,7 +118,7 @@ pub enum Diagnostic {
     /// they carried. Sources also count in `ValveDropped`.
     #[non_exhaustive]
     MergedDropped { count: usize, sources: usize },
-    /// Written tiles at a coarser grid, grouped by zoom.
+    /// Tiles drawn on a coarser grid, grouped by zoom.
     #[non_exhaustive]
     ExtentReduced {
         count: usize,
@@ -578,7 +578,7 @@ impl fmt::Display for Diagnostic {
             Self::Merged {..} => write!(f, "{n} tile feature(s) merged by the size valve"),
             Self::ValveDropped {..} => write!(f, "{n} tile feature(s) dropped by the size valve"),
             Self::MergedDropped {sources,..} => write!(f, "{n} merged feature(s) carrying {sources} source feature(s) dropped by the size valve"),
-            Self::ExtentReduced {zoom,min_extent,..} => write!(f, "{n} tile(s) at z{zoom} written at reduced extent; smallest extent {min_extent}"),
+            Self::ExtentReduced {zoom,min_extent,..} => write!(f, "{n} tile(s) at z{zoom} drawn on a coarser grid; coarsest {min_extent} units a side"),
             Self::TilesOverLimit {largest,merged_tiles,..} => {
                 write!(f, "{n} tile(s) still over the size limit, written as is")?;
                 if !largest.is_empty() {
