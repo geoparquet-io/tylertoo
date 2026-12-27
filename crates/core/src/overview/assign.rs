@@ -5370,4 +5370,238 @@ mod tests {
         );
         assert_eq!(plain.assignments, banded.assignments);
     }
+
+    // ---- #930: brute-force oracle -------------------------------------------
+
+    /// Cell winners and the density budget, one level and one feature at a
+    /// time over ordered maps. It shares the cell rules, the priority order
+    /// and the quota arithmetic with the engine, and none of its storage,
+    /// sharding, sorting or bookkeeping. Returns the levels before and after
+    /// the budget.
+    fn brute_force(
+        feats: &[AssignFeature],
+        gsds: &[f64],
+        cfg: &AssignConfig,
+        reprs: &[Representation],
+        budget: &DensityBudgetConfig,
+        gsd_base: f64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use std::collections::BTreeMap;
+        let dir = cfg.sort_direction;
+        let better = |a: usize, b: usize| {
+            Priority::new(feats[a].row(), dir).beats(&Priority::new(feats[b].row(), dir))
+        };
+        let best_first = |a: &usize, b: &usize| match (better(*a, *b), better(*b, *a)) {
+            (true, _) => Ordering::Less,
+            (_, true) => Ordering::Greater,
+            _ => a.cmp(b),
+        };
+        let finest = gsds.len() - 1;
+        let mut won: Vec<u8> = feats
+            .iter()
+            .map(|f| f.entry_level.map_or(finest, |e| finest.min(e.into())) as u8)
+            .collect();
+        for level in (0..finest).rev() {
+            let mut cells: BTreeMap<CellKey, usize> = BTreeMap::new();
+            for (i, f) in feats.iter().enumerate() {
+                match place_feature(f.row(), cfg, gsds[level], reprs[level]) {
+                    Placement::Skip => {}
+                    Placement::Wins => won[i] = level as u8,
+                    Placement::Cell(key) => {
+                        let holder = cells.entry(key).or_insert(i);
+                        if better(i, *holder) {
+                            *holder = i;
+                        }
+                    }
+                }
+            }
+            for i in cells.into_values() {
+                won[i] = level as u8;
+            }
+        }
+
+        let counted: Vec<usize> = (0..feats.len())
+            .filter(|&i| budget.kinds.includes(feats[i].kind))
+            .collect();
+        if !budget.enabled {
+            return (won.clone(), won);
+        }
+        let mut kept: Vec<Option<u8>> = vec![None; feats.len()];
+        for (level, &gsd) in gsds.iter().enumerate() {
+            let pool: Vec<usize> = counted
+                .iter()
+                .copied()
+                .filter(|&i| usize::from(won[i]) <= level)
+                .collect();
+            let (held, new): (Vec<usize>, Vec<usize>) =
+                pool.iter().partition(|&&i| kept[i].is_some());
+            let rate = (1.0 / budget.drop_rate).powi((finest - level) as i32);
+            let room =
+                ((counted.len() as f64 * rate).round() as usize).max(MIN_DENSITY_LEVEL_FEATURES);
+            let mut share = 0.0;
+            if level < finest && pool.len() > room && budget.kinds == BudgetKinds::POINTS {
+                let zoom =
+                    super::super::simplify::export_zoom(gsd * gsd_base / GSD_TILE_BASE, None);
+                let half = crate::tile::WEBMERC_HALF_M;
+                let at = |v: f64| ((v + half) / (2.0 * half) * libm::exp2(zoom)).floor() as i64;
+                let mut tiles: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+                for &i in &pool {
+                    let (x, y) = feats[i].center();
+                    if y.abs() <= half {
+                        *tiles.entry((at(x), at(-y))).or_default() += 1;
+                    }
+                }
+                let busiest = tiles.into_values().max().unwrap_or(1);
+                share = budget.tile_target as f64 / busiest as f64;
+            }
+            if level == finest || pool.len() <= room || share >= 1.0 {
+                new.iter().for_each(|&i| kept[i] = Some(level as u8));
+                continue;
+            }
+            let cell = |i: usize| {
+                let (x, y) = feats[i].center();
+                super_cell(x, y, gsd * SUPERCELL_GSD_FACTOR)
+            };
+            let mut held_cells: Vec<SuperCell> = held.iter().map(|&i| cell(i)).collect();
+            held_cells.sort_unstable();
+            let mut cells: BTreeMap<SuperCell, Vec<usize>> = BTreeMap::new();
+            for &i in &new {
+                cells.entry(cell(i)).or_default().push(i);
+            }
+            let quotas = newcomer_allocs(
+                &cells.keys().copied().collect::<Vec<_>>(),
+                &cells.values().map(Vec::len).collect::<Vec<_>>(),
+                &held_cells,
+                (room.saturating_sub(held.len()), share),
+                1.0 / budget.gamma,
+            );
+            for (members, quota) in cells.values_mut().zip(quotas) {
+                members.sort_by(best_first);
+                for &i in members.iter().take(quota) {
+                    kept[i] = Some(level as u8);
+                }
+            }
+        }
+        let after = (won.iter().zip(&kept))
+            .map(|(&w, k)| k.unwrap_or(w))
+            .collect();
+        (won, after)
+    }
+
+    /// Clustered and scattered features of every kind, some past the Mercator
+    /// edge, with gaps in the row numbers, exact twins, unrankable keys and
+    /// ladder levels.
+    fn mixed_features() -> impl proptest::strategy::Strategy<Value = Vec<AssignFeature>> {
+        use proptest::prelude::*;
+        let one = (
+            (0..8i32, 0..60i32, 0..60i32),
+            prop_oneof![3 => Just(0), 1 => Just(1), 2 => Just(2)],
+            prop_oneof![Just(0.0), Just(900.0), 10.0..200_000.0f64],
+            prop_oneof![
+                4 => Just(None),
+                1 => Just(Some(f64::NAN)),
+                1 => Just(Some(f64::INFINITY)),
+                1 => Just(Some(-0.0)),
+                4 => (0..5i32).prop_map(|k| Some(f64::from(k))),
+            ],
+            prop_oneof![9 => Just(None), 1 => (0..9u8).prop_map(Some)],
+            prop_oneof![20 => Just(0), 1 => Just(1), 1 => Just(2)],
+        );
+        prop::collection::vec(one, 1..1500).prop_map(|parts| {
+            let mut feats: Vec<AssignFeature> = Vec::with_capacity(parts.len());
+            for (i, ((hot, dx, dy), kind, size, sort_key, entry_level, twist)) in
+                parts.into_iter().enumerate()
+            {
+                if twist == 1 && i > 0 {
+                    feats.push(feats[i / 2]);
+                    continue;
+                }
+                // Six hot spots, a wide scatter, and one past the edge.
+                let step = if hot == 6 { 90_000.0 } else { 700.0 };
+                let north = if hot == 7 { 20_030_000.0 } else { 0.0 };
+                let x = f64::from(hot) * 1.1e6 + f64::from(dx) * step;
+                let y = north + f64::from(hot % 3) * 9.0e5 + f64::from(dy) * step;
+                let kind = [FeatureKind::Point, FeatureKind::Line, FeatureKind::Polygon][kind];
+                let size = if kind == FeatureKind::Point {
+                    0.0
+                } else {
+                    size
+                };
+                feats.push(AssignFeature {
+                    // A skipped row leaves a gap.
+                    index: feats.last().map_or(0, |f| f.index + 1) + usize::from(twist == 2),
+                    bbox: [x, y, x + size, y + size],
+                    kind,
+                    sort_key,
+                    entry_level,
+                });
+            }
+            feats
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(96))]
+
+        /// #930: the engine's levels are the brute-force ones, for every
+        /// thinning, band, budget, tile base and `--gsd` spacing, whatever
+        /// shape the parallel build takes.
+        #[test]
+        fn engine_matches_brute_force(
+            feats in mixed_features(),
+            first_zoom in 0..5u8,
+            // Zoom levels, or `--gsd` levels between zooms.
+            steps in proptest::collection::vec(
+                proptest::prop_oneof![proptest::strategy::Just(2.0), 1.2..5.0f64], 0..7),
+            gsd_base in proptest::sample::select(vec![256.0, 1024.0, 4096.0, 1500.0]),
+            thinning in proptest::array::uniform3(
+                proptest::sample::select(vec![0.0, 1.0, 2.0, 16.0])),
+            visibility in proptest::array::uniform2(
+                proptest::sample::select(vec![0.0, 2.0, 12.0])),
+            ascending in proptest::prelude::any::<bool>(),
+            bands in proptest::array::uniform8(proptest::sample::select(vec![
+                Representation::Geometry, Representation::Point, Representation::Square])),
+            kinds in proptest::sample::select(vec!["points", "polygons,lines", "points,lines,polygons"]),
+            drop_rate in proptest::sample::select(vec![1.05, 1.75, 3.0]),
+            gamma in 1.0..3.0f64,
+            tile_target in proptest::sample::select(vec![1usize, 40, 250, 4000]),
+            enabled in proptest::sample::select(vec![true, true, true, false]),
+            shape in (1..400usize, 0..4u32, 1..4usize),
+        ) {
+            let mut gsds = vec![gsd_with_base(first_zoom, gsd_base)];
+            for step in &steps {
+                gsds.push(gsds[gsds.len() - 1] / step);
+            }
+            let cfg = AssignConfig {
+                point_thinning: thinning[0],
+                line_thinning: thinning[1],
+                polygon_thinning: thinning[2],
+                line_visibility: visibility[0],
+                polygon_visibility: visibility[1],
+                sort_direction: [SortDirection::Desc, SortDirection::Asc][usize::from(ascending)],
+            };
+            let budget = DensityBudgetConfig {
+                enabled, drop_rate, gamma, tile_target,
+                kinds: kinds.parse().unwrap(),
+            };
+            let (won, kept) = brute_force(&feats, &gsds, &cfg, &bands, &budget, gsd_base);
+            let features = table(&feats);
+            let cw = assign_levels_banded(&features, &gsds, &cfg, &bands);
+            proptest::prop_assert_eq!(&levels_of(&cw), &won, "cell winners");
+            let out = apply_density_budget(&cw, &features, &gsds, &cfg, &budget, gsd_base);
+            proptest::prop_assert_eq!(&levels_of(&out), &kept, "budget");
+
+            // The sharded build, which these sizes would not reach.
+            let (chunk_features, shards, block_chunks) = shape;
+            let build = WinnerBuild::Sharded { chunk_features, shards: 1 << shards, block_chunks };
+            for (level, &g) in gsds.iter().enumerate() {
+                let winners = |b| level_winner_positions_in(&features, &cfg, g, bands[level], b);
+                proptest::prop_assert_eq!(winners(build), winners(WinnerBuild::Serial));
+            }
+        }
+    }
+
+    fn levels_of(a: &Assignment) -> Vec<u8> {
+        a.assignments.iter().map(|a| a.min_level).collect()
+    }
 }
