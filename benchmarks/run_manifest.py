@@ -1450,7 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cells", help="comma-separated cells (default: every cell not marked heavy)")
     run.add_argument("--set", help="a [sets] entry of the manifest")
     run.add_argument("--pairs", type=int, help=f"rounds per cell (at least {MIN_PAIRS})")
-    run.add_argument("--warmup", type=int, help="untimed runs of the first binary before a cell's rounds "
+    run.add_argument("--warmup", type=int, help="untimed runs before a cell's rounds "
                      "(manifest default)")
     run.add_argument("--few-pairs", action="store_true",
                      help=f"allow --pairs below {MIN_PAIRS} on a light cell (a short, asked-for check)")

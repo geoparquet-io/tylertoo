@@ -19,7 +19,7 @@
 
 [defaults]
 pairs = 3
-# Untimed runs of the first binary before a cell's rounds, so the first timed
+# Untimed runs before a cell's rounds, so the first timed
 # run does not read its input cold (w1-convert: a cold first run took 9.9 s
 # in pass 1 against 0.9 s warm).
 warmup = 1
