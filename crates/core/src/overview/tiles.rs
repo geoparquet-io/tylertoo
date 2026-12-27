@@ -2155,13 +2155,15 @@ fn warn_rules(
         of: ("", false),
         end: max_zoom,
         label: format!("{min_zoom}-{max_zoom} (the feature zooms)"),
-        rules: Some(features),
+        rules: features,
+        whole: None,
     }];
     bands.extend(options.cell_bands.iter().map(|band| RuledBand {
         of: ("", true),
         end: band.max_zoom,
         label: band.to_string(),
-        rules: Some(&cells),
+        rules: &cells,
+        whole: None,
     }));
     warn_rules_cut_short(&bands, diagnostics);
 }

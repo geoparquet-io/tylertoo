@@ -400,6 +400,20 @@ fn cell_zooms_follow_the_rules() {
     };
     assert_eq!((kept("name:4"), kept("name:3")), (1, 0));
 
+    // It continues a property only if it has it.
+    let mut nameless = self::options(3, 4, &[]);
+    nameless.convert.properties.exclude = vec!["name".into()];
+    build(&at("in"), &at("nameless"), &nameless);
+    let then = |name: &str| {
+        let bands = [
+            Band::new(at("in"), "l", 0, 2),
+            Band::new(at(name), "l", 3, 4),
+        ];
+        warned(&pyramid(&bands, "name:9").unwrap().diagnostics)
+    };
+    assert!(then("tiled").is_empty());
+    assert_eq!(then("nameless"), [(9, 2)]);
+
     // Only the data says which counts there are.
     let counted = |bands: &[Band], rule| {
         let options = PyramidOptions {

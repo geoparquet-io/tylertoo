@@ -187,9 +187,10 @@ pub(crate) struct RuledBand<'a> {
     pub(crate) of: (&'a str, bool),
     pub(crate) end: u8,
     pub(crate) label: String,
-    /// The rules on what the band holds; `None` for a pre-tiled band, which
-    /// has its own properties on every feature.
-    pub(crate) rules: Option<&'a [PropertyMinZoom]>,
+    /// The rules on what the band holds.
+    pub(crate) rules: &'a [PropertyMinZoom],
+    /// What a pre-tiled band holds, which no rule reaches.
+    pub(crate) whole: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 /// Warn about each rule whose property no zoom has on every feature, because
@@ -200,10 +201,11 @@ pub(crate) fn warn_rules_cut_short(
 ) {
     let top = bands.iter().map(|band| band.end).max();
     for band in bands.iter().filter(|band| Some(band.end) < top) {
-        for rule in band.rules.unwrap_or_default() {
+        for rule in band.rules {
             let continues = |other: &RuledBand<'_>| {
-                let has = |rules: &[PropertyMinZoom]| rules.iter().any(|r| r.name == rule.name);
-                other.of == band.of && other.end > band.end && other.rules.is_none_or(has)
+                let has = other.rules.iter().any(|r| r.name == rule.name)
+                    || other.whole.is_some_and(|names| names.contains(&rule.name));
+                other.of == band.of && other.end > band.end && has
             };
             if rule.zoom > band.end && !bands.iter().any(continues) {
                 diagnostics.once(crate::diagnostics::Diagnostic::PropertyMinZoomPastBand {

@@ -2262,9 +2262,11 @@ fn build_pyramid_validated(
     // before any band is converted or any tile is read.
     // The properties the bands not tiled from their own columns hold.
     let mut held: BTreeSet<String> = BTreeSet::new();
-    for (band, kind) in bands.iter().zip(&kinds) {
+    let mut tiled_with = vec![BTreeSet::new(); bands.len()];
+    for ((band, kind), has) in bands.iter().zip(&kinds).zip(&mut tiled_with) {
         if *kind == BandSource::Archive {
-            check_archive_band(band, opts, &mut held, diagnostics)?;
+            *has = check_archive_band(band, opts, diagnostics)?;
+            held.extend(has.iter().cloned());
         }
     }
 
@@ -2284,7 +2286,7 @@ fn build_pyramid_validated(
 
     // #949: the export's columns too, from each GeoParquet band's footer. A
     // cell band takes only the names its tables hold.
-    let exports = band_exports(bands, &kinds, opts, &mut held, diagnostics)?;
+    let exports = band_exports(bands, &kinds, &tiled_with, opts, &mut held, diagnostics)?;
 
     // Keeps every intermediate alive for the merge and unlinks them on drop —
     // including the early-return paths below. TempPaths, not open
@@ -2440,16 +2442,15 @@ fn build_pyramid_validated(
     Ok(report)
 }
 
-/// Check that a pre-tiled `band` can join the merge, and add its properties
-/// to `held`, warning about each `--string-property` it holds as another
+/// Check that a pre-tiled `band` can join the merge, and return its
+/// properties, warning about each `--string-property` it holds as another
 /// type, which the merge copies as it is (#953), and each
 /// `--property-min-zoom` that would leave one out of it (#794).
 fn check_archive_band(
     band: &Band,
     opts: &PyramidOptions,
-    held: &mut BTreeSet<String>,
     diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<(), PyramidError> {
+) -> Result<BTreeSet<String>, PyramidError> {
     let archive = BandArchive::open(&band.input, &band.layer, diagnostics)?;
     check_band_zoom_range(band, &archive, opts.allow_missing_zooms, diagnostics)?;
     // Before any band is tiled, which would otherwise be wasted on
@@ -2463,7 +2464,7 @@ fn check_archive_band(
         )));
     }
     let fields = archive.fields.as_object().into_iter();
-    held.extend(fields.flat_map(|fields| fields.keys().cloned()));
+    let has = fields.flat_map(|fields| fields.keys().cloned()).collect();
     for name in &opts.export.string_properties {
         let kept = archive.fields.get(name).map(field_type_str);
         if let Some(kept) = kept.filter(|ty| ty != "String") {
@@ -2484,7 +2485,7 @@ fn check_archive_band(
             });
         }
     }
-    Ok(())
+    Ok(has)
 }
 
 fn quoted(names: &BTreeSet<String>) -> String {
@@ -2579,10 +2580,12 @@ fn cells_lack(
 /// Each band's options keep the `--string-property` names it may write. The
 /// data settles some, a `COL:value` count or `coalesced_count`, so the build
 /// checks them again as each band is tiled ([`may_be_held`]). `held` has the
-/// properties of the pre-tiled bands, and gains the cell bands' fixed ones.
+/// properties of the pre-tiled bands, and gains the cell bands' fixed ones;
+/// `tiled_with` has the former by band.
 fn band_exports(
     bands: &[Band],
     kinds: &[BandSource],
+    tiled_with: &[BTreeSet<String>],
     opts: &PyramidOptions,
     held: &mut BTreeSet<String>,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -2683,13 +2686,14 @@ fn band_exports(
         let available = properties.unwrap_or_else(|| quoted(held));
         return Err(unknown_rule(&rule.name, &bands[0].layer, available));
     }
-    let ends = bands.iter().zip(kinds).zip(&exports);
+    let ends = bands.iter().zip(tiled_with).zip(&exports);
     let ends: Vec<_> = ends
-        .map(|((band, kind), export)| RuledBand {
+        .map(|((band, whole), export)| RuledBand {
             of: (&band.layer, band.cells.is_some()),
             end: band.max_zoom,
             label: band_label(band),
-            rules: (*kind == BandSource::Source).then_some(&export.property_min_zooms[..]),
+            rules: &export.property_min_zooms,
+            whole: Some(whole),
         })
         .collect();
     warn_rules_cut_short(&ends, diagnostics);
