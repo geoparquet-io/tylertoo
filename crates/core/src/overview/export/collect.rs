@@ -1046,8 +1046,10 @@ pub(super) fn decode_batch_geometries(
 pub(super) type Finest<'p> = Option<(u8, Option<&'p JunctionNodes>)>;
 
 /// Whether [`finest_level_pins`] reads the finest level.
-pub(super) fn pins_finest_level(opts: &ExportOptions) -> bool {
-    opts.shared_nodes && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0)
+pub(super) fn pins_finest_level(meta: &LevelsMeta, opts: &ExportOptions) -> bool {
+    meta.has_canonical()
+        && opts.shared_nodes
+        && opts.max_zoom_simplify_factor.is_some_and(|f| f > 0.0)
 }
 
 /// #802: the junction pins of the finest level's polygons, which
@@ -1066,7 +1068,7 @@ pub(super) fn finest_level_pins(
     budget: &mut MemoryBudget,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Option<JunctionNodes>, ExportError> {
-    if !pins_finest_level(opts) {
+    if !pins_finest_level(reader.meta(), opts) {
         return Ok(None);
     }
     let geometry = reader.geometry_index();
@@ -1222,8 +1224,7 @@ impl<'a, 'b> ClipGroup<'a, 'b> {
             .map(|b| batch_geometry_index(b, ctx.published.geometry.as_deref()))
             .collect::<Result<_, _>>()?;
         let meta = ctx.reader.meta();
-        let cut = (meta.generalization.as_ref()).is_some_and(|g| g.zoom_ceiling.is_some());
-        let finest = (ctx.level_idx + 1 == ctx.reader.num_levels() && !cut)
+        let finest = (ctx.level_idx + 1 == ctx.reader.num_levels() && meta.has_canonical())
             .then(|| zoom_for_level(meta, ctx.level_idx).map(|z| (z, ctx.pins)))
             .transpose()?;
         let offsets: Vec<&[i32]> = (batches.iter().zip(&geom_idxs))

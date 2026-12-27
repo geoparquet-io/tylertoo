@@ -2355,7 +2355,7 @@ fn export_pmtiles_validated(
     if options.profile == MemoryProfile::Bounded
         || options.variable_depth
         || !reader.shares_reads()
-        || collect::pins_finest_level(options)
+        || collect::pins_finest_level(&meta, options)
     {
         let predicted = predict(&ahead.take().expect("just scanned"), false)?;
         budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());

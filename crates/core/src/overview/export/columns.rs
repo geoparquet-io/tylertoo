@@ -667,9 +667,8 @@ pub(super) fn top_zoom(
     level_zooms: &[u8],
     options: &ExportOptions,
 ) -> Option<u8> {
-    let cut = (meta.generalization.as_ref()).is_some_and(|g| g.zoom_ceiling.is_some());
     let last = level_zooms.last().copied();
-    options.top_zoom.or(last.filter(|_| !cut))
+    options.top_zoom.or(last.filter(|_| meta.has_canonical()))
 }
 
 /// Log, once per export, the names restored and what `selection` (#386) did to

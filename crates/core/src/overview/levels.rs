@@ -222,6 +222,12 @@ pub(super) fn partial(z: u8) -> String {
 }
 
 impl LevelsMeta {
+    /// Whether the last level is the canonical one: a file cut at a zoom
+    /// ceiling (#541) has none.
+    pub(super) fn has_canonical(&self) -> bool {
+        (self.generalization.as_ref()).is_none_or(|g| g.zoom_ceiling.is_none())
+    }
+
     pub(super) fn new(
         grid: Grid,
         levels: Vec<FileLevel>,
