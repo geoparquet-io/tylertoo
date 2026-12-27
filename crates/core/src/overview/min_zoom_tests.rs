@@ -27,9 +27,13 @@ use crate::vector_tile::Tile;
 type Feature = (String, BTreeMap<String, String>, Option<i32>, Vec<u32>);
 
 fn features(path: &Path) -> Vec<(u8, u64, Feature)> {
+    features_of(path, |tile| tile)
+}
+
+fn features_of(path: &Path, to_mvt: impl Fn(Vec<u8>) -> Vec<u8>) -> Vec<(u8, u64, Feature)> {
     let mut out = Vec::new();
     for (id, tile) in tiles(path) {
-        let raw = decompress(&tile, Compression::Gzip).unwrap();
+        let raw = to_mvt(decompress(&tile, Compression::Gzip).unwrap());
         let (z, ..) = crate::pmtiles_writer::tile_id_to_zxy(id).unwrap();
         for layer in Tile::decode(&raw[..]).unwrap().layers {
             for f in &layer.features {
@@ -191,6 +195,62 @@ proptest! {
             prop_assert_eq!((tile, want), (at, got));
         }
     }
+}
+
+/// MLT stores a property by column, so one that no feature of a tile has is
+/// the case to check: withheld by a rule, or null in the source.
+#[cfg(feature = "mlt")]
+#[test]
+fn mlt_carries_what_mvt_does() {
+    use crate::tile_format::{mlt_to_mvt, TileFormat};
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    // Tiles apart: one of small features with no `code`, one with a large one.
+    let sides = [(10.0, 2.5), (10.01, 2.5), (20.0, 2.5), (20.0, 20.0)];
+    let geoms = sides.map(|(x, half)| Some(square(x, 0.05, half * PX).into()));
+    let codes = Int64Array::from(vec![None, None, Some(1 << 40), Some(7)]);
+    super::testutil::write_input_columns(
+        &at("in"),
+        &geoms,
+        false,
+        vec![
+            (
+                Field::new("name", DataType::Utf8, true),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+            ),
+            (Field::new("code", DataType::Int64, true), Arc::new(codes)),
+        ],
+    );
+    let run = |format| {
+        let mut options = options(12, 14, &["name:13", "code:14:24px"]);
+        options.export.tile_format = format;
+        build(&at("in"), &at("out"), &options);
+        let held = |(z, tile, (layer, props, kind, shape)): (u8, u64, Feature)| {
+            let names: Vec<_> = props.into_keys().collect();
+            (z, tile, layer, names, kind, shape)
+        };
+        let mvt = |tile: Vec<u8>| match format {
+            TileFormat::Mlt => mlt_to_mvt(&tile).unwrap(),
+            TileFormat::Mvt => tile,
+        };
+        let features = features_of(&at("out"), mvt).into_iter();
+        features.map(held).collect::<Vec<_>>()
+    };
+    let mlt = run(TileFormat::Mlt);
+    assert_eq!(mlt, run(TileFormat::Mvt));
+    let names = |zoom| -> Vec<_> {
+        let of = mlt.iter().filter(|f| f.0 == zoom);
+        let mut names: Vec<_> = of.map(|f| f.3.join(" ")).collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(names(12), ["code id", "id", "id", "id"]);
+    assert_eq!(names(13), ["code id name", "id name", "id name", "id name"]);
+    assert_eq!(
+        names(14),
+        ["code id name", "code id name", "id name", "id name"]
+    );
 }
 
 /// The valve prices a tile by the properties it will carry there: a rule and
