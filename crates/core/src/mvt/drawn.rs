@@ -366,19 +366,22 @@ impl Shape {
 pub(crate) struct Touching<'a> {
     drawn: &'a Packed,
     last: Vec<Option<(usize, Rc<Shape>)>>,
+    /// How many edges those have.
+    edges: usize,
 }
 
 impl<'a> Touching<'a> {
     const LAST: usize = 1024;
 
-    /// A larger feature is decoded each time, or the last ones could take more
-    /// memory than the tile.
-    const MOST_EDGES: usize = 128;
+    /// Of so many edges in all, some 2 MB, or they could take more memory than
+    /// the tile.
+    const MOST_EDGES: usize = 1 << 17;
 
     pub(crate) fn new(drawn: &'a Packed) -> Self {
         Self {
             drawn,
             last: vec![None; drawn.len().min(Self::LAST)],
+            edges: 0,
         }
     }
 
@@ -393,8 +396,14 @@ impl<'a> Touching<'a> {
             return Some(Rc::clone(shape));
         }
         let shape = Rc::new(Shape::of(&self.drawn.get(i))?);
+        if self.edges + shape.edges.len() > Self::MOST_EDGES {
+            self.last.fill(None);
+            self.edges = 0;
+        }
         if shape.edges.len() <= Self::MOST_EDGES {
-            self.last[at] = Some((i, Rc::clone(&shape)));
+            self.edges += shape.edges.len();
+            let before = self.last[at].replace((i, Rc::clone(&shape)));
+            self.edges -= before.map_or(0, |(_, shape)| shape.edges.len());
         }
         Some(shape)
     }
@@ -742,6 +751,31 @@ mod tests {
         let filled = draw(vec![square(0, 0, 100)]);
         assert!(meet(&far, &filled) && meet(&filled, &far));
         assert!(!meet(&far, &frame) && !meet(&frame, &far));
+    }
+
+    /// Fields with hundreds of vertices are as common as squares: decoded for
+    /// each question, they took most of a tile's time (#922).
+    #[test]
+    fn detailed_shapes_stay_decoded_within_the_budget() {
+        let shape = |vertices: i32| {
+            let top = (0..vertices).rev().map(|i| (i, 9 + i % 2));
+            let ring = [(0, 0), (vertices - 1, 0)].into_iter().chain(top);
+            let rings = vec![ring.chain([(0, 0)]).collect()];
+            let commands = encode_tile_polygons(vec![rings], &Diagnostics::default());
+            let mut packed = Packed::default();
+            packed.push(&EncodedFeatureGeometry::Parts(vec![(
+                commands,
+                GeomType::Polygon,
+            )]));
+            packed
+        };
+        for (vertices, kept) in [(500, true), (Touching::MOST_EDGES as i32, false)] {
+            let drawn = shape(vertices);
+            let mut touching = Touching::new(&drawn);
+            assert!(touching.shape(0).is_some());
+            assert_eq!(touching.last[0].is_some(), kept, "{vertices} vertices");
+            assert_eq!(touching.edges > 0, kept);
+        }
     }
 
     /// A sample that misses every vertex of a few small polygons would make
