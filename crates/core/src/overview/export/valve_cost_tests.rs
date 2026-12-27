@@ -14,7 +14,7 @@ fn valve_encode_peak_live_bytes_matches_price() {
     valve_encode_ledger(
         "squares",
         square_members(100_000, true),
-        (14_815_927_911_049_792_667, Some(6_434_140_669_707_662_032)),
+        (15_892_958_161_985_343_834, Some(11_773_382_987_902_254_934)),
     );
 }
 
@@ -24,7 +24,7 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
     valve_encode_ledger(
         "vertex-heavy",
         vertex_heavy_members(100_000),
-        (363_951_026_236_773_233, Some(6_045_468_877_876_651_176)),
+        (12_392_724_818_945_803_707, Some(10_317_671_096_464_248_183)),
     );
 }
 
@@ -352,17 +352,10 @@ fn check_work(rows: usize) {
 
 fn assert_budgets(rows: usize, passes: usize, c: &Counts) {
     let mut failures = Vec::new();
-    // The cache promises at most one exact test per distinct box-meeting
-    // pair over ALL passes, not one per pair per pass. These inputs each
-    // have one part, one ring and the same merge key, so its candidate count
-    // is the tile's complete distinct-pair budget.
-    if c.parts_interact > c.candidate_pairs {
-        failures.push("parts_interact exceeds distinct candidate pairs");
-    }
-    // Projection/quantization and bbox-gap measurement belong to the input,
-    // not each new grouping. Each input ring/row is processed at most once.
-    if c.quantized_new != 1 || c.quantized_none != 0 || c.rings_quantized > rows {
-        failures.push("quantization is repeated or the sparse fixture lost its cache");
+    // The first pass merges nothing here, so the second goes back to the
+    // source once more; every later one starts from what the last one drew.
+    if c.rings_quantized > 2 * rows {
+        failures.push("quantization is repeated: a pass went back to the source");
     }
     if c.gap_rows != rows || c.coalesce_calls != passes {
         failures.push("unexpected row measurement or coalescing work");
@@ -420,23 +413,68 @@ fn valve_work_overlapping_parts_is_bounded() {
     assert!(mvt.valve.passes >= 2, "fixture must exercise merging");
     assert_eq!(mvt.valve.dropped, 0);
     assert!(
-        c.candidate_pairs > 64 * rows,
-        "fixture must exceed the pair cap"
-    );
-    assert!(
-        c.quantized_new == 1
-            && c.quantized_none == 0
-            && c.rings_quantized <= rows
-            && c.parts_interact <= 4 * rows
-            && c.draw_elements <= 2 * rows,
+        c.rings_quantized <= 3 * rows && c.draw_elements <= 2 * rows,
         "dense tile exceeded work budgets: {c:#?}"
     );
-    // #908: a group a pass already swept is replayed, not swept again
-    // (3948 sweeps here when every pass re-sweeps its groups).
-    assert!(
-        c.part_sweeps <= 2_600,
-        "dense groups swept again on later passes: {c:#?}"
-    );
+}
+
+/// A tile's features in draw order: tags, and vertices in no order, since a
+/// later pass joins what an earlier one drew and not the source's parts.
+fn drawn_features(mvt: &TileMvt) -> Vec<impl PartialEq + std::fmt::Debug> {
+    let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+    let features = tile.layers.into_iter().flat_map(|l| l.features);
+    features
+        .map(|f| {
+            let mut coords = super::tests::decode_coords(&f.geometry);
+            coords.sort_unstable();
+            (f.tags, coords)
+        })
+        .collect()
+}
+
+/// #922: on a coarser grid the squares nothing merged stay as specks, as the
+/// merged ones beside them do.
+#[test]
+fn an_unmerged_polygon_that_collapses_on_a_coarser_grid_stays() {
+    let mut members = dense_members(1);
+    let side = 2.0 * WORLD / 4096.0;
+    members[0].geom = geo::Rect::new((0.0, 0.0), (side, side)).to_polygon().into();
+    let ordered: Vec<&Member> = members.iter().collect();
+    let merged = coalesce_valve::coalesce_members(&ordered, None, 0);
+    let tb = tile_box(TileCoord::new(0, 0, 0));
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let drawn = Drawn::draw(None, &merged, (&tb, 4096), &diagnostics);
+    let coarse = Drawn::draw(Some(&drawn), &merged, (&tb, 1024), &diagnostics);
+    assert!(matches!(
+        coarse.of(&merged[0]),
+        crate::mvt::EncodedFeatureGeometry::Parts(_)
+    ));
+}
+
+/// #922, `BR_MS` 6/22/35: a tile 1% over on half the grid went to a quarter of
+/// it and used half its limit, where one more merge fits.
+#[test]
+fn a_tile_over_its_limit_uses_most_of_it() {
+    let members = dense_members(3_000);
+    for limit in (8_000..9_000).step_by(100) {
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: None,
+                compressed_tile_size_limit: Some(limit),
+                ..Default::default()
+            },
+            &[],
+            &mut FillTally::default(),
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        let v = &mvt.valve;
+        assert_eq!(v.over_limit, 0, "{limit}: {v:?}");
+        let used = mvt.gzip.as_ref().unwrap().len();
+        assert!(used > limit * 3 / 4, "{limit}: {used} {v:?}");
+    }
 }
 
 #[test]
@@ -467,7 +505,7 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             members.reverse();
             members.rotate_left(37);
             let opts = ExportOptions {
-                tile_size_limit: Some(8_000),
+                tile_size_limit: Some(7_000),
                 compressed_tile_size_limit: None,
                 feature_order: order,
                 ..Default::default()
@@ -493,9 +531,15 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             if !matches!(opts.feature_order, FeatureOrder::Input) {
                 ordered.sort_unstable_by_key(|m| m.seq);
             }
-            let gaps = coalesce_valve::tile_gaps(&ordered);
-            let merged = coalesce_valve::coalesce_members(&ordered, &gaps, mvt.valve.mingap);
+            let partners = coalesce_valve::Partners::of(&ordered);
+            let merged =
+                coalesce_valve::coalesce_members(&ordered, Some(&partners), mvt.valve.mingap);
+            let units = Drawn::draw(None, &merged, (&bounds, opts.extent), &diagnostics);
+            let merged = units.collect(merged, |_| true);
             let mut feats: Vec<_> = merged.iter().collect();
+            // The valve collected all of them too, on the full grid.
+            assert!(drop_only || mvt.features == merged.len(), "{:?}", mvt.valve);
+            assert_eq!(mvt.valve.reduced_extent, None);
             // Reference: the original two stable sorts, followed by plain
             // encoding, independent of the valve's ranks and geometry cache.
             feats.sort_by_key(|m| m.target.seq);
@@ -514,7 +558,8 @@ fn valve_work_draw_rank_matches_stable_sorts() {
             }
             let reference = build_mvt(&cache, &feats, &bounds, &opts, &[], &diagnostics);
             assert_eq!(
-                mvt.data, reference.data,
+                drawn_features(&mvt),
+                drawn_features(&reference),
                 "drop={drop_only}, {:?}",
                 opts.feature_order
             );

@@ -845,26 +845,11 @@ impl TileSpan {
 pub(crate) enum Stage {
     Coalesce,
     Build,
-    Quantize,
     Union,
     Finalize,
     Gzip,
-    /// Inside `quantize`: projecting and flattening the parts (its parallel
-    /// `quantize` site included).
-    QProject,
-    /// Inside `quantize`: the counting `any_meeting_pair` sweep.
-    QBoxPairs1,
-    /// Inside `quantize`: the storing sweep (the stored path only).
-    QBoxPairs2,
     /// One feature's geometry encode in a layer build (`encode` closure).
     EncodeGeom,
-    /// Inside a cached encode: cloning a lone polygon's parts, or a cached
-    /// union. The union stage copies the parts that pass through it.
-    EClone,
-    /// Inside a cached union: finding the interacting pairs.
-    EPairs,
-    /// Inside a cached encode: the finalized parts to commands.
-    ECommands,
     /// A layer build's serial feature add (tags interned).
     LAdd,
     /// A layer build's `layer.build()` and `finish_tile`.
@@ -874,31 +859,20 @@ pub(crate) enum Stage {
 const STAGES: [(Stage, &str); N_STAGES] = [
     (Stage::Coalesce, "coalesce"),
     (Stage::Build, "build"),
-    (Stage::Quantize, "quantize"),
     (Stage::Union, "union"),
     (Stage::Finalize, "finalize"),
     (Stage::Gzip, "gzip"),
-    (Stage::QProject, "q_project"),
-    (Stage::QBoxPairs1, "q_box_pairs_1"),
-    (Stage::QBoxPairs2, "q_box_pairs_2"),
     (Stage::EncodeGeom, "encode_geom"),
-    (Stage::EClone, "e_clone"),
-    (Stage::EPairs, "e_pairs"),
-    (Stage::ECommands, "e_commands"),
     (Stage::LAdd, "l_add"),
     (Stage::LFinish, "l_finish"),
 ];
 
-const N_STAGES: usize = 15;
+const N_STAGES: usize = 8;
 
 /// Counts a valve pass keeps beside its stage times ([`note`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Count {
-    UnionHit,
-    UnionMiss,
     Repaired,
-    /// A quantized tile took the dense (on-demand sweep) path.
-    Dense,
 }
 
 /// One valve pass's accumulators, shared with the pool threads that run
@@ -907,7 +881,7 @@ pub(crate) enum Count {
 pub(crate) struct PassAcc {
     core: [AtomicU64; N_STAGES],
     wall: [AtomicU64; N_STAGES],
-    counts: [AtomicU64; 4],
+    counts: [AtomicU64; 1],
     largest_component: AtomicU64,
 }
 
@@ -1053,10 +1027,7 @@ impl PassSpan {
             "end_ns": end,
             "core_ns": stage_map(&acc.core),
             "wall_ns": stage_map(&acc.wall),
-            "union_hits": acc.counts[Count::UnionHit as usize].load(Relaxed),
-            "union_misses": acc.counts[Count::UnionMiss as usize].load(Relaxed),
             "repaired": acc.counts[Count::Repaired as usize].load(Relaxed),
-            "dense": acc.counts[Count::Dense as usize].load(Relaxed),
             "largest_component_vertices": acc.largest_component.load(Relaxed),
         });
         ctx.fields(&mut v);

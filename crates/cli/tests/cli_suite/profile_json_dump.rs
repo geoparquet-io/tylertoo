@@ -1320,23 +1320,10 @@ fn tile_trace_has_one_tile_event_per_written_tile_and_changes_no_byte() {
         cfg!(target_os = "linux"),
         "start carries the monotonic anchor for perf on Linux only"
     );
-    let quantized: Vec<_> = of("pass")
-        .filter(|p| p["core_ns"]["quantize"].as_u64() > Some(0))
-        .collect();
-    assert!(!quantized.is_empty(), "a merge pass quantizes the tile");
-    for p in quantized {
-        let ns = |k: &str| {
-            p["core_ns"][k]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{k}: {p}"))
-        };
-        assert!(ns("q_project") > 0 && ns("q_box_pairs_1") > 0, "{p}");
-        assert!(
-            ns("q_project") + ns("q_box_pairs_1") + ns("q_box_pairs_2") <= ns("quantize"),
-            "{p}"
-        );
-        assert!(p["dense"].is_u64(), "{p}");
-    }
+    assert!(
+        of("pass").any(|p| p["core_ns"]["union"].as_u64() > Some(0)),
+        "a merge pass unions what it merges"
+    );
     assert!(of("pass").any(|p| p["core_ns"]["l_finish"].as_u64() > Some(0)));
     for s in of("span") {
         let (a, b) = (

@@ -1176,7 +1176,7 @@ How to read them:
   bodies), which rayon runs while a thread waits in a join. Each span is
   charged once, at the outermost foreign frame. A tile's own work is its
   wall minus both.
-- **Stages** nest: `build` (one valve encode) holds `quantize`, `union`
+- **Stages** nest: `build` (one valve encode) holds `union`
   and `finalize`; `coalesce` and `gzip` stand alone. `core_ns` sums every
   thread's time in a stage; `wall_ns` is the pass's own thread's, which is
   the part of the stage on the tile's critical path.
@@ -1187,9 +1187,9 @@ How to read them:
   tiles), `encode_buckets` (a wave's partitions), `fill_clip` (a collect's
   finish-and-clip join; bodies are the clip's), `fill_finish` (a finish's
   member chunks), `geometry_chunks`,
-  `layers`, `quantize`, `part_clean`, `box_pairs`, `pairs_within`.
+  `layers`, `draw`, `part_clean`, `box_pairs`.
   `wall_ns` is the caller's time in the call; `core_ns` is its bodies' time
-  on every thread. `sort` and `pairs_within` record wall only: a timed body
+  on every thread. `sort` records wall only: a timed body
   there would cost more than the work.
 - **Not traced**: the variable-depth probe's tiles (`probe_wave`) have no
   `tile` events, and the merge's joint-valve tiles have no level or wave.

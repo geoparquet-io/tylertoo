@@ -387,7 +387,7 @@ fn first_containers<'a>(
             })
             .collect();
         // Share one edge scan across the candidates. The exact locator also
-        // retries boundary vertices and midpoints when necessary.
+        // retries boundary vertices when necessary.
         let near: Vec<&TileRing> = candidates.iter().map(|&k| rings[k]).collect();
         for (k, location) in candidates.into_iter().zip(locate_rings(&near, container)) {
             if location == Loc::Inside {
@@ -908,9 +908,8 @@ fn boxes_meet(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 
 /// Where `ring` lies relative to `other`, for two rings that do not cross:
 /// the location of its first vertex that is not on `other`, else of its
-/// first edge midpoint that is not. `Boundary` only when every vertex and
-/// every midpoint lies on `other`, which rings that do not overlap cannot
-/// do.
+/// first [`candidate_point`] on an edge. `Boundary` only when the rings
+/// overlap.
 fn locate_ring(ring: &TileRing, other: &TileRing) -> Loc {
     (0..2 * (ring.len() - 1))
         .map(|k| locate2(candidate_point(ring, k), other))
@@ -919,16 +918,27 @@ fn locate_ring(ring: &TileRing, other: &TileRing) -> Loc {
 }
 
 /// The `k`-th point [`locate_ring`] tries on a closed ring, in doubled
-/// coordinates: its vertices in order, then its edge midpoints.
+/// coordinates: its vertices in order, then a point on each edge between its
+/// start and the next grid point on it. Another ring can have a vertex on any
+/// grid point of the edge, its midpoint too (#922), but never between two.
 fn candidate_point(ring: &TileRing, k: usize) -> (i64, i64) {
     let n = ring.len() - 1;
     if k < n {
         (2 * i64::from(ring[k].0), 2 * i64::from(ring[k].1))
     } else {
         let (a, b) = (ring[k - n], ring[k - n + 1]);
+        let (dx, dy) = (
+            i64::from(b.0) - i64::from(a.0),
+            i64::from(b.1) - i64::from(a.1),
+        );
+        let (mut steps, mut rest) = (dx.abs(), dy.abs());
+        while rest != 0 {
+            (steps, rest) = (rest, steps % rest);
+        }
+        let steps = steps.max(1);
         (
-            i64::from(a.0) + i64::from(b.0),
-            i64::from(a.1) + i64::from(b.1),
+            2 * i64::from(a.0) + dx / steps,
+            2 * i64::from(a.1) + dy / steps,
         )
     }
 }
@@ -938,11 +948,11 @@ fn candidate_point(ring: &TileRing, k: usize) -> (i64, i64) {
 /// thousands of holes checks them against its exterior in about the time of
 /// one. Each ring is tried at its first vertex; the rare ring whose
 /// candidate lies on `other` is retried at its next candidate point
-/// (vertices, then edge midpoints), as [`locate_ring`] does.
+/// (vertices, then points on its edges), as [`locate_ring`] does.
 fn locate_rings(rings: &[&TileRing], other: &TileRing) -> Vec<Loc> {
     let mut out = vec![Loc::Boundary; rings.len()];
     // Per ring, the index of its next candidate point: 0..n are vertices,
-    // n..2n edge midpoints.
+    // n..2n points on its edges.
     let mut next = vec![0usize; rings.len()];
     let mut todo: Vec<usize> = (0..rings.len()).collect();
     while !todo.is_empty() {
@@ -1497,6 +1507,29 @@ mod tests {
     /// NZ tile 11/2018/1250 merges into one part with thousands of holes and
     /// an island in many of them: each island must not walk the whole shell
     /// and every hole.
+    /// #922, Moldova: the lake's shore meets every vertex of the island and
+    /// the middle of every edge.
+    #[test]
+    fn an_island_its_lake_touches_all_around_is_valid() {
+        let island = ring(&[(993, 1693), (995, 1691), (995, 1693)]);
+        let lake = ring(&[
+            (993, 1692),
+            (993, 1694),
+            (994, 1693),
+            (994, 1694),
+            (995, 1693),
+            (996, 1693),
+            (996, 1692),
+            (995, 1692),
+            (996, 1691),
+            (994, 1691),
+            (994, 1692),
+        ]);
+        let land = ring(&[(980, 1680), (1010, 1680), (1010, 1710), (980, 1710)]);
+        assert_eq!(first_containers(&[&island], [&lake].into_iter()), [Some(0)]);
+        assert_eq!(check_polygons(&[vec![land, lake], vec![island]]), Ok(()));
+    }
+
     #[test]
     fn nesting_work_follows_the_edges_not_islands_times_edges() {
         const N: i32 = 40;

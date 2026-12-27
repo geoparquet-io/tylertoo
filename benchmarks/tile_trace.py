@@ -28,7 +28,7 @@ import json
 import sys
 from collections import defaultdict
 
-STAGES = ["coalesce", "build", "quantize", "union", "finalize", "gzip"]
+STAGES = ["coalesce", "build", "union", "finalize", "gzip"]
 NS = 1e9
 
 
@@ -104,8 +104,6 @@ def summarize(events, top):
                 "pass_wall_s": secs(sum(p["end_ns"] - p["start_ns"] for p in ps)),
                 "stage_core_s": {s: secs(sum(p["core_ns"][s] for p in ps)) for s in STAGES},
                 "stage_wall_s": {s: secs(sum(p["wall_ns"][s] for p in ps)) for s in STAGES},
-                "union_hits": sum(p["union_hits"] for p in ps),
-                "union_misses": sum(p["union_misses"] for p in ps),
                 "repaired": sum(p["repaired"] for p in ps),
                 "largest_component_vertices": max((p["largest_component_vertices"] for p in ps), default=0),
             })
@@ -217,7 +215,7 @@ def report(s):
             wall = " ".join(f"{k}={v:.2f}" for k, v in r["stage_wall_s"].items() if v)
             p(f"   {r['tile']:>14} {r['wall_s']:7.3f}s @{r['start_s']:.2f} m={r['members']} v={r['vertices']} "
               f"passes={r['passes']} {r['pass_kinds']} stolen={r['stolen_s']:.3f} foreign={r['foreign_s']:.3f}")
-            p(f"   {'':>14} core[{core}] own-wall[{wall}] hits={r['union_hits']} misses={r['union_misses']} "
+            p(f"   {'':>14} core[{core}] own-wall[{wall}] "
               f"repaired={r['repaired']} largest_comp={r['largest_component_vertices']}")
     p("\n(b) per zoom: occupancy mean and timeline (20 slices of the zoom's wall)")
     for z, d in s["zooms"].items():

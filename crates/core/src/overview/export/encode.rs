@@ -432,6 +432,8 @@ pub(super) struct TileMvt {
     /// Raw bytes and the gzip of exactly those bytes. Mutable access to the
     /// raw buffer invalidates gzip before exposing the buffer.
     pub(super) data: TileData,
+    /// The share of the MVT's bytes that is outlines; the rest is attributes.
+    pub(super) outline_share: f64,
     /// MVT features actually written to the layer. A `GeometryCollection`
     /// member contributes one per geometry kind it holds (#431).
     pub(super) features: usize,
@@ -1266,6 +1268,7 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     debug_assert!(fill.is_empty());
     let mut out = build_mvt_with(cache, &[] as &[M], opts, &[], &encode);
     let mut bytes = Vec::new();
+    let mut outlines = 0.0;
     // Group in one member walk, preserving both the first occurrence of
     // each layer and the draw order within it. Rescanning all members for
     // every layer, with a layer-list search per member, was quadratic in
@@ -1305,11 +1308,13 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     for layer in built {
         bytes.extend_from_slice(&layer.data);
         out.features += layer.features;
+        outlines += layer.outline_share * layer.data.len() as f64;
         out.unencodable += layer.unencodable;
         out.quantized += layer.quantized;
         out.source_ids.extend(layer.source_ids);
         out.source_losses.extend(layer.source_losses);
     }
+    out.outline_share = outlines / bytes.len().max(1) as f64;
     let (data, error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(bytes, opts.tile_format, opts.mlt_profile)
     }) {
@@ -1415,6 +1420,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
     let features = layer.feature_count() - fill.len();
     let unencodable = layer.dropped_features();
     let quantized = layer.quantized_features();
+    let outline_share = layer.outline_bytes() as f64 / layer.encoded_len().max(1) as f64;
     let (data, mlt_error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(layer.build(), opts.tile_format, opts.mlt_profile)
     }) {
@@ -1426,6 +1432,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
         source_ids,
         source_losses,
         data: data.into(),
+        outline_share,
         features,
         unencodable,
         quantized,

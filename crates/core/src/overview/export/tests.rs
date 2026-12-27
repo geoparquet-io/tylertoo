@@ -7393,24 +7393,6 @@ fn merging_valves_keep_a_coverage_whole() {
     }
 }
 
-/// #758: a pass that did not shrink the tile, or shrank it too slowly
-/// to fit within [`MAX_PROJECTED_PASSES`] more, is a stall; a steady
-/// shrink is not.
-#[test]
-fn stalled_tells_a_slow_shrink_from_a_steady_one() {
-    for (prev, fit, want) in [
-        (0.5, 0.5, true),   // no shrink
-        (0.5, 0.45, true),  // grew
-        (0.5, 0.52, true),  // ~17 more passes at this rate
-        (0.9, 0.91, true),  // ~9 more
-        (0.5, 0.7, false),  // ~1 more
-        (0.9, 0.98, false), // well under 1 more
-        (0.3, 0.6, false),  // ~0.7 more
-    ] {
-        assert_eq!(stalled(prev, fit), want, "{prev} -> {fit}");
-    }
-}
-
 /// #873: lower the extent before shedding merged geometry. Compare
 /// area on the same grid, with room for half a coarse unit per axis.
 #[test]
@@ -7434,7 +7416,9 @@ fn merge_fallback_reduces_extent_before_dropping_merged_features() {
         10,
         &ExportOptions {
             tile_size_limit: None,
-            compressed_tile_size_limit: Some(gzip_size / 4),
+            // Not a quarter: on the coarsest grid a ring is 5 units in radius
+            // and not 4.5, since coarser grids round outwards (#922).
+            compressed_tile_size_limit: Some(gzip_size * 3 / 10),
             ..Default::default()
         },
     )
@@ -7686,8 +7670,10 @@ fn merge_valve_starts_from_the_tiles_floor() {
     assert!(!alone.oversized);
     let floored = encode(Some(&floors));
     let v = floored.valve;
-    // The gaps of steps 1..=100 sit under the floor.
-    assert_eq!((v.merged, v.passes), (100, 1), "{v:?}");
+    // The gaps of steps 1..=100 sit under the floor. As many merge with their
+    // partners, and those at the same gap as the last.
+    assert!((100..=105).contains(&v.merged), "{v:?}");
+    assert_eq!(v.passes, 1, "{v:?}");
     assert_eq!(v.over_limit, 0, "{v:?}");
     // A neighbour's floor merged a tile that fits on its own: not an
     // oversized tile. Its own predicted need would make it one.
@@ -8683,7 +8669,8 @@ proptest::proptest! {
             ..Default::default()
         };
         let full = encode_level_tiles(&feats, 10, &opts).unwrap();
-        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() / 2;
+        // Not half, as in the test of the fallback: rings grow as the grid does (#922).
+        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() * 2 / 3;
         let tiles = encode_level_tiles(&feats, 10, &ExportOptions {
             compressed_tile_size_limit: Some(limit), ..opts
         }).unwrap();
@@ -8836,7 +8823,8 @@ fn merge_valve_writes_a_lone_merged_feature_over_the_floor_and_warns() {
         },
     )
     .unwrap();
-    let limit = full[0].data.len() / 20;
+    // Less than one collected feature takes.
+    let limit = full[0].data.len() / 200;
     let tiles = encode_level_tiles(
         &feats,
         10,
@@ -9022,14 +9010,14 @@ fn merge_valve_fits_detailed_polygons_under_the_compressed_cap() {
     );
 }
 
-/// #758: merging features that do not touch saves only their tags, so
-/// on a tile of detailed, disjoint polygons each pass barely shrinks the
-/// tile. Once a pass shows the tile cannot fit within a few more at that
-/// rate, the valve merges everything it can in one step instead of
-/// raising the threshold pass after pass (it took 13 passes, each
-/// re-encoding the whole tile, on an FTW Moldova z6 tile that never fit).
+/// #758: merging features that do not touch saves only their tags, so on
+/// a tile of detailed, disjoint polygons each pass barely shrinks the tile.
+/// Once a pass shows that no merge would fit the tile, the valve
+/// draws them on a coarser grid instead of raising the threshold pass after
+/// pass (it took 13 passes, each re-encoding the whole tile, on an FTW
+/// Moldova z6 tile that never fit).
 #[test]
-fn a_stalled_merge_jumps_to_merging_everything() {
+fn a_stalled_merge_gives_up_detail_before_features() {
     let feats: Vec<Feature> = (0..200)
         .map(|i| {
             let (cx, cy) = (0.1 + (i % 20) as f64 * 0.01, 0.1 + (i / 20) as f64 * 0.01);
@@ -9068,14 +9056,10 @@ fn a_stalled_merge_jumps_to_merging_everything() {
     .unwrap();
     let (_, area, _, features) = tile_area_stats(&tiles[0]);
     let v = tiles[0].valve;
-    // Two passes that barely shrink it, then one that merges everything.
     let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
-    let detail_passes = 4096u32.ilog2() - extent.ilog2();
-    assert!(
-        v.passes - detail_passes <= 4,
-        "the merge should stop inching: {v:?}"
-    );
-    assert_eq!((features, v.merged), (1, 199), "everything merges: {v:?}");
+    assert!(v.passes <= 5, "the merge should stop inching: {v:?}");
+    // They share their tags, and no two became one.
+    assert_eq!((v.mingap, v.over_limit), (0, 0), "{features}: {v:?}");
     let scale = 4096.0 / f64::from(extent);
     let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
     let tolerance = 200.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
