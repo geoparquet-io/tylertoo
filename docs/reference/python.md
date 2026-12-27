@@ -215,6 +215,7 @@ export_pmtiles(
     exclude_all_properties: bool = False,
     feature_id: str | None = None,
     string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     spill_dir: str | os.PathLike[str] | None = None,
     profile: Literal['auto', 'speed', 'bounded'] = "auto",
     workers: int | None = None,
@@ -257,6 +258,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `exclude_all_properties`: Drop every property, writing geometry-only tiles. `include_properties` overrides it.
 * `feature_id`: Integer column to use as the MVT feature ID. By default, features have no ID. For IDs past 2^53, use `string_properties` with MapLibre `promoteId` instead.
 * `string_properties`: Properties to write as text in every tile, such as 64-bit ids (quadbin, S2 cells) that JavaScript clients would round past 2^53 as numbers. Each name must be a property the export writes.
+* `property_min_zooms`: Properties to leave out of the tiles below a zoom, as `"NAME:ZOOM[:SIZEpx]"`. `["name:14:32px"]` puts a name on features of 32 pixels or more, and on every feature from zoom 14. The size is the diagonal of the feature's bounding box at each zoom, in pixels of a tile 256 wide. MapLibre draws a tile at twice that. A `MultiPoint` is as large as its spread, and a point has no size. The finest zoom of the archive carries every property. No feature is removed or reshaped, but smaller tiles can keep more features under the size limits.
 * `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) used when memory runs short.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
 * `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
@@ -331,6 +333,7 @@ pyramid(
     partition_wave: int = 0,
     feature_id: str | None = None,
     string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
     exclude_all_properties: bool = False,
@@ -372,6 +375,7 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`. Every GeoParquet band must have the column.
 * `string_properties`: See `export_pmtiles()`. At least one band must have each column. GeoParquet bands without it omit the option with a warning; pre-tiled PMTiles bands keep existing types and warn if the property is not text. A cell band writes as text the columns its cells hold, such as `point_count`.
+* `property_min_zooms`: See `export_pmtiles()`. Every GeoParquet band must have each property, except one that a cell band holds. Pre-tiled bands keep all their properties.
 * `include_properties`: Keep only these properties in the tiles of GeoParquet bands. `[]` keeps none.
 * `exclude_properties`: Drop these properties from the tiles of GeoParquet bands. `include_properties` overrides it.
 * `exclude_all_properties`: Drop every property from the tiles of GeoParquet bands. `include_properties` overrides it.
@@ -605,6 +609,7 @@ convert(
     partition_wave: int = 0,
     feature_id: str | None = None,
     string_properties: Sequence[str] | None = None,
+    property_min_zooms: Sequence[str] | None = None,
     keep_overview: str | os.PathLike[str] | None = None,
     temp_compression: Literal['lz4', 'zstd'] = "lz4",
     tile_range: str | None = None,
@@ -701,6 +706,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `partition_wave`: See `export_pmtiles()`.
 * `feature_id`: See `export_pmtiles()`.
 * `string_properties`: See `export_pmtiles()`.
+* `property_min_zooms`: See `export_pmtiles()`.
 * `keep_overview`: Keep the overview file at this path instead of removing it: each feature once, with its source geometry and its geometry at every zoom. Its directory must exist.
 * `temp_compression`: Compression of the temporary intermediate overview, `"lz4"` (default) or `"zstd"`. Choose the codec for your temporary storage. No effect with `keep_overview`, whose file is always ZSTD.
 * `tile_range`: See `export_pmtiles()`.
