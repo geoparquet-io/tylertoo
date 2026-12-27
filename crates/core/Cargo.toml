@@ -97,6 +97,9 @@ memory-stats = { workspace = true }
 flate2 = { version = "1", features = ["zlib-rs"] }
 # #928: a fast hasher for the assignment's cell and patch maps.
 foldhash = "0.2"
+# #930: a hash table whose entries look their key up elsewhere, which std's
+# HashMap cannot do; the version indexmap and arrow already pull in.
+hashbrown = { version = "0.17", default-features = false }
 # Tile and directory gzip: smaller than zlib at level 6, and faster.
 libdeflater = "1.26"
 # brotli and zstd follow parquet's majors (8 / 0.13) so each compiles once (#435).

@@ -941,7 +941,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         assert_eq!(tables.len(), 2);
@@ -971,7 +971,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         let vals = vec![vec![Some(10.0), Some(30.0), None, Some(20.0)]; 4];
         let ops = [
@@ -1008,7 +1008,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         // Specs 0..3 read the source column {NaN, 1.0, +inf} as the extractor
         // hands it over; spec 4 is an all-finite {NaN, 1.0, 3.0} whose mean
@@ -1049,7 +1049,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
         let vals = vec![vec![None, None, None]];
         let tables = build_cluster_tables(
             &table(&feats),
@@ -1085,7 +1085,7 @@ mod tests {
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         let vals = vec![vec![Some(0.0), Some(0.0), Some(0.0), Some(8.0)]];
         let tables = build_cluster_tables(
@@ -1129,7 +1129,7 @@ mod tests {
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
 
@@ -1207,7 +1207,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
 
         let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
         // Only the two points cluster (into one 2-point cluster on feature 0).
@@ -1230,7 +1230,7 @@ mod tests {
             ..Default::default()
         };
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
         assert_eq!(min_levels[3], 0, "sort-key holder wins the coarse cell");
 
         let tables = build_cluster_tables(&table(&feats), &min_levels, &gsds, &cfg, &[], &[]);
@@ -1705,7 +1705,7 @@ mod tests {
         let gsds = [gsd(2), gsd(10)];
         let cfg = AssignConfig::default();
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
-        let min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
+        let min_levels = assignment.min_levels;
         let tables = build_cluster_tables_summing(
             &table(&feats),
             &min_levels,

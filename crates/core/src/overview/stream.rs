@@ -36,7 +36,7 @@ use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::accumulate::{level_accumulates, tiny_polygon_carriers, AccumulateLevel, CarrierRows};
 use super::assign::{
-    apply_density_budget, assign_levels_bounded, AssignFeature, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels_banded, AssignFeature, FeatureKind, FeatureTable,
     NO_ENTRY_LEVEL,
 };
 use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner};
@@ -1778,7 +1778,6 @@ fn resolve_winner_tables(
         line_tally,
         num_rows,
     } = inputs;
-    let memory = *ctx.budget;
     let options = ctx.config.options();
     let diagnostics = ctx.diagnostics;
     // --- Winner tables (assignment + Q2 density budget). ---------------------
@@ -1786,8 +1785,6 @@ fn resolve_winner_tables(
     let level_gsds: Vec<f64> = level_specs.iter().map(|(g, _)| *g).collect();
 
     let t_assign = Instant::now();
-    // #306: cap the transient winner-grid memory (the pass-1 peak #300's [rss]
-    // logs pinned) at the profile-derived RAM budget; `speed` stays unbounded.
     // Zoom-band representation selector (#317 / #279): per-level
     // representations, parallel to the plan.
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
@@ -1795,19 +1792,8 @@ fn resolve_winner_tables(
     // feature left over lands.
     let base = options.thinning_level(&level_specs);
     let thinned_gsds = &level_gsds[..level_gsds.len().min(base + 1)];
-    let mut assignment = assign_levels_bounded(
-        features,
-        thinned_gsds,
-        &options.assign,
-        memory
-            .allowance(options.profile)
-            .saturating_sub(memory.estimate(
-                super::memory::MemoryPhase::Assign,
-                features.len() as u64,
-                None,
-            )),
-        &level_reprs,
-    );
+    let mut assignment =
+        assign_levels_banded(features, thinned_gsds, &options.assign, &level_reprs);
     let assign_secs = t_assign.elapsed().as_secs_f64();
     let t_budget = Instant::now();
     // #875: the accumulator reads the levels from before the budget, so a
@@ -1820,11 +1806,10 @@ fn resolve_winner_tables(
         && accumulate_levels(options, &level_specs, &level_reprs)
             .iter()
             .any(|l| l.enabled);
-    let cell_winner_levels: Option<Vec<u8>> =
-        snapshot.then(|| assignment.assignments.iter().map(|a| a.min_level).collect());
+    let cell_winner_levels: Option<Vec<u8>> = snapshot.then(|| assignment.min_levels.clone());
     if options.density.enabled {
         assignment = apply_density_budget(
-            &assignment,
+            assignment,
             features,
             thinned_gsds,
             &options.assign,
@@ -1853,8 +1838,7 @@ fn resolve_winner_tables(
 
     // The feature-parallel winner table (coarsest level per FEATURE, in
     // `features` order) feeds the cluster stage and the per-level counts.
-    let mut feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
-    drop(assignment);
+    let mut feat_min_levels = assignment.min_levels;
     // An entry-zoom ladder is authoritative past the base level too.
     if base + 1 < level_gsds.len() {
         for (level, &entry) in feat_min_levels.iter_mut().zip(features.entry_levels()) {
@@ -9992,18 +9976,18 @@ pub(super) mod tests {
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
             let reprs = [Representation::Geometry; 2];
-            let cw = assign_levels_bounded(&features, &gsds, &options.assign, u64::MAX, &reprs);
+            let cw = assign_levels_banded(&features, &gsds, &options.assign, &reprs);
             let budgeted = apply_density_budget(
-                &cw,
+                cw.clone(),
                 &features,
                 &gsds,
                 &options.assign,
                 &options.density,
                 GSD_TILE_BASE,
             );
-            assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
-            assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);
-            let levels: Vec<u8> = budgeted.assignments.iter().map(|a| a.min_level).collect();
+            assert_eq!(&cw.min_levels[..610], &budgeted.min_levels[..610]);
+            assert_ne!(&cw.min_levels[610..], &budgeted.min_levels[610..]);
+            let levels = budgeted.min_levels;
             let expected = build_carriers(
                 &options,
                 &features,

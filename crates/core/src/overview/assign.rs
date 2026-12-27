@@ -35,90 +35,44 @@
 //!
 //! # Memory
 //!
-//! Per level, the only state is a hashmap `cell -> winner-position-so-far`,
-//! `O(occupied cells)` — never `O(features)` retained across levels. The coarse
-//! levels are built concurrently (#264, see below), so the transient peak is
-//! the sum of the *concurrently live* grids. On large simple-geometry layers
-//! that sum IS the whole-convert peak RSS (#295/#300: 5.9 GiB on
-//! germany-segments, ~24 GiB at Brazil scale), so it is **bounded** (#306):
-//! grid footprints are estimated up front and levels are scheduled in
-//! memory-budgeted waves ([`assign_levels_bounded`]), trading cross-wave
-//! concurrency for a capped peak when the budget binds. Grid entries store
-//! only the winner position (priorities are recomputed on contest), roughly
-//! halving per-entry cost. Splitting a level's pass across threads (#534) does
-//! not change the grid accounting: a cell lives in exactly one shard of the
-//! grid, so a level still holds one entry per occupied cell however many
-//! threads built it. What it adds is a block of pending placements between
-//! shard reduces, budgeted per WAVE rather than per level
-//! (`WINNER_BLOCK_BYTES_PER_THREAD`: ≈ 2 MiB per pool thread across the whole
-//! wave, floor 1 MiB per level) and freed after every reduce. That term is not
-//! in the #306 estimate; it is bounded instead.
+//! On top of the feature table ([`FeatureTable`]) and one level byte per
+//! feature, the phase holds one winner grid at a time, `O(occupied cells)`. A
+//! cell is a bare row number: its key and its winner's priority are read back
+//! from the table (#930). The levels are built one after another, each across
+//! the whole pool. Building them at once, as #264 did, held every level's grid
+//! together, which set the whole-convert peak on simple geometry (#295, #306).
 //!
-//! The **density budget** ([`apply_density_budget`]) is the other half of the
-//! phase's footprint, and it is `O(features)` by nature: it decides every
-//! feature's final level in one coarse→fine fold, so it holds an
-//! admitted/admitted-at pair per feature plus the per-level candidate list and
-//! its super-cell tags. What it does NOT hold any more is a priority table
-//! (#565). A `Vec<Priority>` parallel to the feature slice was 40 B/feature live
-//! for the whole fold — the single largest allocation here, 2.1 GiB on a 55M-row
-//! job and ~59 GiB at the 1.58B-row global scale, stacked on the pass-1 feature
-//! table ([`FeatureTable`], `convert::PASS1_BYTES_PER_ROW` — 64 B/row when #565
-//! measured this, 33–42 B/row since #543 item 2) that is still live throughout.
-//! Every field of a `Priority` is a pure function of three of the row's
-//! columns (`FeatureTable::priority`), so `priority_order` derives both
-//! sides per comparison instead. Measured on the `assign_scaling` harness (8M
-//! rows, 14 levels, 1 GiB grid budget), the budget's transient fell from 72.1
-//! to 32.1 B/feature — the phase's peak is now dominated by the per-level
-//! candidate list and its super-cell tags, both already allocated and freed per
-//! level. The trade was comparison cost: against the array-of-structs table
-//! #565 measured on, the budget phase was 7–16% slower (more at one thread,
-//! less at twelve) for removing ~5/8 of its footprint. With the column-major
-//! table the cost depends on how many columns a comparison reads; see
-//! `priority_order` for why it reads three and what that measured.
+//! The **density budget** ([`apply_density_budget`]) works in the same level
+//! bytes. What it adds is per level and freed after it: the super-cell tags of
+//! the level's candidates and of the features it keeps already. It holds no
+//! priority table (#565): every field of a `Priority` is a pure function of
+//! three of the row's columns, so `priority_order` derives both sides per
+//! comparison.
 //!
 //! # Parallelism & determinism
 //!
-//! Four decompositions, all of them **scheduling only** — every one produces
-//! the assignment a fully serial build would, byte for byte:
+//! Two decompositions, both **scheduling only** — each produces the
+//! assignment a fully serial build would, byte for byte:
 //!
-//! 1. **Across levels** (#264): each level's cell-winner pass is independent,
-//!    so the coarse levels run concurrently across rayon threads, within the
-//!    memory-bounded waves described above (#306).
-//! 2. **Within a level** (#534): the feature range is split across threads,
-//!    each thread buckets its placements by grid **shard**, and the shards are
-//!    then reduced in parallel into one map each — disjoint, so lock-free (see
-//!    `level_winner_positions`). This is the decomposition that survives the
-//!    memory bound: once the #306 budget packs the levels into waves, (1) has
-//!    almost nothing left to overlap and the per-level pass is the whole cost.
-//! 3. **The winner fold** (#534): folding a wave's winners into `min_levels` is
-//!    a commutative min, so it is split by *position range* — each thread owns
-//!    a slice of `min_levels` and binary-searches each level's (sorted) winner
-//!    list for the positions in its slice.
-//! 4. **Inside the density budget** (#534): the per-level candidate scan and
+//! 1. **Within a level** (#534): the feature range is split across threads,
+//!    each thread buckets its contestants by grid **shard**, and the shards
+//!    are then reduced in parallel into one table each — disjoint, so
+//!    lock-free (see `for_each_winner`). Every cell sees its contests in
+//!    ascending position, so it keeps the serial build's winner even for
+//!    priority-identical twins.
+//! 2. **Inside the density budget** (#534): the per-level candidate scan and
 //!    the super-cell partition/sort are element-wise over the dataset and go
 //!    wide. The admission **fold** itself does NOT: it threads a running
 //!    `kept_count` coarse→fine and stays strictly serial, as does
-//!    `newcomer_allocs`.
+//!    `newcomer_allocs`. Every sort is by a strict total order
+//!    (`priority_order`: `Priority::beats` plus a position tie-break), so its
+//!    output is unique.
 //!
-//! Results are unaffected. The sharded winner build **preserves position
-//! order** per cell (chunks are collected in order, each chunk's shard group is
-//! in ascending position, and each shard drains the chunks in order — see
-//! `level_winner_positions`), so every cell sees the serial build's contests
-//! in the serial build's order and keeps the same winner, even for
-//! priority-identical twins. A feature takes the *coarsest* level at which it
-//! wins regardless of the order levels finish, and every sort in the budget
-//! stage is by a strict total order (`priority_order`: `Priority::beats`
-//! plus a position tie-break), so its output is unique. Output is identical
-//! across runs, across thread counts and to a fully serial build. The unit
-//! tests pin that at the production thresholds — `oracle_fixture_reproduces_main`
-//! runs a 150k-feature adversarial fixture (dup indices, exact twins,
-//! non-finite keys, ladder levels, `+inf` diagonals) above both the sharded-
-//! build and the parallel-sort cutoffs, under pools of 1/2/7/16 threads and an
-//! unbounded vs. 1-byte grid budget, against a golden digest produced by the
-//! pre-#534 serial code; `parallel_winner_chunking_matches_the_serial_grid`
-//! sweeps chunk/shard/block shapes; `bounded_waves_match_unbounded_assignment`
-//! the wave plans. The CLI-level `thread_count_determinism` test covers the
-//! end-to-end artifact, though its fixtures are below the sharded-build size.
+//! `engine_matches_brute_force` holds both stages to a one-row-at-a-time
+//! oracle over random inputs, configurations and grid shapes;
+//! `oracle_fixture_reproduces_main` runs a 150k-feature adversarial fixture
+//! above the parallel-sort cutoff under pools of 1/2/7/16 threads. The
+//! CLI-level `thread_count_determinism` test covers the end-to-end artifact.
 //!
 //! # DIVERGENCE FROM TIPPECANOE / cogp-rs
 //!
@@ -129,9 +83,10 @@
 //! (plan V2) shows artifacts.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Range;
 
+use hashbrown::hash_table::{Entry, HashTable};
 use rayon::prelude::*;
 
 pub use super::simplify::Representation;
@@ -392,7 +347,7 @@ pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 /// Every column is either empty or exactly [`FeatureTable::len`] long.
 #[derive(Debug, Default, Clone)]
 pub struct FeatureTable {
-    /// Caller-owned identifier, echoed into [`FeatureAssignment::index`].
+    /// Caller-owned identifier, echoed by [`FeatureTable::indices`].
     /// **Not** the row's position in this table: the streaming engine skips
     /// rows (null/unusable geometry, `--bbox`/`--filter`), so this is the
     /// input ROW index and the two diverge.
@@ -893,45 +848,31 @@ impl AssignConfig {
     }
 }
 
-/// One feature's assignment result, parallel to the input slice order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FeatureAssignment {
-    /// Echo of [`AssignFeature::index`].
-    pub index: usize,
-    /// Coarsest level at which the feature appears (`0` = coarsest level).
-    pub min_level: u8,
-}
-
 /// Output of [`assign_levels`].
-///
-/// `assignments` is parallel to the input `features` slice.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
-    /// Per-feature results, in input order.
-    pub assignments: Vec<FeatureAssignment>,
+    /// The coarsest level each feature appears at (`0` = coarsest), parallel
+    /// to the feature table.
+    pub min_levels: Vec<u8>,
     /// Total number of levels (`= level_gsds.len()`, capped at 255).
     pub num_levels: u8,
 }
 
 impl Assignment {
-    /// Feature indices drawn at `level`: every feature whose
-    /// `min_level <= level`. Returned in input order.
+    /// Table positions drawn at `level`: every feature whose
+    /// `min_level <= level`, in order.
     pub fn drawn_at_level(&self, level: u8) -> Vec<usize> {
-        self.assignments
-            .iter()
-            .filter(|a| a.min_level <= level)
-            .map(|a| a.index)
-            .collect()
+        self.positions(|l| l <= level)
     }
 
-    /// Feature indices that `level` is the coarsest for: every feature whose
-    /// `min_level == level`. Returned in input order.
+    /// Table positions that `level` is the coarsest for, in order.
     pub fn entering_at_level(&self, level: u8) -> Vec<usize> {
-        self.assignments
-            .iter()
-            .filter(|a| a.min_level == level)
-            .map(|a| a.index)
-            .collect()
+        self.positions(|l| l == level)
+    }
+
+    fn positions(&self, keep: impl Fn(u8) -> bool) -> Vec<usize> {
+        let levels = self.min_levels.iter().enumerate();
+        levels.filter(|(_, &l)| keep(l)).map(|(i, _)| i).collect()
     }
 }
 
@@ -1116,9 +1057,17 @@ pub(super) enum Placement {
     Cell(CellKey),
 }
 
-/// Classify one feature for one level: the gate + banding + cell-size rules,
-/// shared verbatim by the serial and the parallel build so the two cannot
-/// drift.
+/// The kind whose gate and grid a feature of `kind` takes at a level drawn as
+/// `repr` (see [`place_feature`]).
+#[inline]
+fn thinned_as(kind: FeatureKind, repr: Representation) -> FeatureKind {
+    match repr {
+        Representation::Point if kind == FeatureKind::Polygon => FeatureKind::Point,
+        _ => kind,
+    }
+}
+
+/// Classify one feature for one level: the gate + banding + cell-size rules.
 #[inline]
 pub(super) fn place_feature(
     feat: FeatureRow,
@@ -1137,10 +1086,7 @@ pub(super) fn place_feature(
     // bypassed too — the tiny polygons are exactly the ones the dither
     // must see, and area lost to the gate would silently deflate the
     // aggregate-area invariant.
-    let effective_kind = match repr {
-        Representation::Point if feat.kind == FeatureKind::Polygon => FeatureKind::Point,
-        _ => feat.kind,
-    };
+    let effective_kind = thinned_as(feat.kind, repr);
 
     // Ladder features (#364) never enter a grid: their level is decided by
     // the attribute, and letting them win cells would suppress features
@@ -1179,52 +1125,25 @@ pub(super) fn place_feature(
     if cell_size <= 0.0 || cell_size.is_nan() {
         return Placement::Skip;
     }
-    let (cx, cy) = feat.center();
-    Placement::Cell((
-        feat.kind.discriminant(),
+    Placement::Cell(cell_key(feat.kind, feat.center(), cell_size))
+}
+
+/// The cell of `kind`'s grid that `center` lies in.
+#[inline]
+fn cell_key(kind: FeatureKind, (cx, cy): (f64, f64), cell_size: f64) -> CellKey {
+    (
+        kind.discriminant(),
         (cx / cell_size).floor() as i64,
         (cy / cell_size).floor() as i64,
-    ))
+    )
 }
 
-/// Resolve one contest inside a grid map (#306: the grid is the dominant pass-1
-/// allocation, so the entry stores ONLY the winner position — the incumbent's
-/// `Priority` is recomputed on each contest instead of cached. `Priority::new`
-/// is a handful of arithmetic ops plus a murmur finalizer, so the recompute is
-/// noise next to the hash-map probe, while dropping the cached 40-byte
-/// `Priority` shrinks each entry from 72 to 32 bytes — ~55% off the grid, the
-/// structure the level count multiplies).
-///
-/// A challenger takes the cell only if it strictly [`Priority::beats`] the
-/// incumbent, so on a priority-identical pair (an exact twin — a duplicated
-/// `index`, reachable only through the public API) the EARLIER position keeps
-/// the cell. That rule is order-dependent, and it is why every build must feed
-/// a cell its contests in ascending position — which both do (see
-/// [`level_winner_positions`]).
-#[inline]
-fn contest_cell(
-    grid: &mut HashMap<CellKey, usize>,
-    key: CellKey,
-    pos: usize,
-    features: &FeatureTable,
-    dir: SortDirection,
-) {
-    grid.entry(key)
-        .and_modify(|slot| {
-            let challenger = features.priority(pos, dir);
-            let incumbent = features.priority(*slot, dir);
-            if challenger.beats(&incumbent) {
-                *slot = pos;
-            }
-        })
-        .or_insert(pos);
-}
-
-/// Features one rayon task classifies before the shard reduce takes over.
-/// Sized so a task's placement buffer (at most `32 Ki × 32 B` = 1 MiB) stays
-/// near L2 while it is being filled, and so a wave's whole pending block
-/// ([`WINNER_BLOCK_BYTES_PER_THREAD`]) stays small next to the grids it feeds.
+/// Rows one rayon task places before the shards take them: a task's rows (at
+/// most `32 Ki × 8 B`) stay in L2.
 const WINNER_CHUNK_FEATURES: usize = 32 * 1024;
+
+/// Chunks per rayon thread placed before each reduce.
+const WINNER_CHUNKS_PER_THREAD: usize = 2;
 
 /// Grid shards per rayon thread. The reduce is parallel **over shards**, so
 /// more shards than threads is what lets work stealing even out a level whose
@@ -1232,312 +1151,167 @@ const WINNER_CHUNK_FEATURES: usize = 32 * 1024;
 /// exactly one task, so this is not a lock-granularity knob.
 const WINNER_SHARDS_PER_THREAD: usize = 4;
 
-/// Bytes one pending placement occupies in a block buffer: a `(CellKey, usize)`
-/// = `((u8, i64, i64), usize)`, 32 bytes after padding (pinned by
-/// `pending_placement_size_matches_the_documented_budget`).
-const WINNER_BLOCK_PLACEMENT_BYTES: usize = 32;
-
-/// Pending-placement bytes per pool thread that a whole WAVE may hold between
-/// shard reduces — the one memory term #534 adds on top of the #306 grid
-/// accounting.
-///
-/// It is a per-wave budget, not a per-level one: a wave builds its levels
-/// concurrently, and each level classifies with the whole pool, so if every
-/// level sized its own block from the thread count a wave of `k` levels would
-/// hold `k ×` this (a 13-level coarse wave on 48 threads: ~1.5–2.5 GiB outside
-/// the #306 estimate, precisely on the levels whose tiny grid estimates let
-/// the planner pack them together). [`WinnerBuild::for_pool`] therefore splits
-/// it across the wave's levels, so the wave's pending placements total
-/// ≈ `max(threads × this, levels × 1 MiB)` (≈ 24 MiB on a 12-core box; the
-/// floor is one chunk per level), plus one chunk-sized scratch buffer per
-/// running classify task during its scatter. Buffers are sized exactly (a
-/// counting-sort scatter, no `Vec` doubling slack) and freed after each reduce.
-const WINNER_BLOCK_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
-
-/// How one level's winner grid is built. A test seam: production always takes
-/// [`WinnerBuild::for_pool`], but pinning the shape lets the tests prove every
-/// chunking and shard count reduces to the serial result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WinnerBuild {
-    /// One plain map, one thread, no buckets and no reduce.
-    Serial,
-    /// Shard-bucketed parallel build: classify `chunk_features` per task,
-    /// `shards` grid shards, `block_chunks` chunks per reduce round.
-    Sharded {
-        chunk_features: usize,
-        shards: usize,
-        block_chunks: usize,
-    },
+/// How one level's winner grid is split. A test seam: production always takes
+/// [`GridShape::for_pool`].
+#[derive(Debug, Clone, Copy)]
+struct GridShape {
+    chunk_features: usize,
+    /// A power of two.
+    shards: usize,
+    /// Chunks placed per reduce.
+    block_chunks: usize,
 }
 
-impl WinnerBuild {
-    /// The build for the current rayon pool and feature count, when
-    /// `concurrent_levels` levels (the wave's size) build at the same time and
-    /// share the wave's pending-placement budget
-    /// ([`WINNER_BLOCK_BYTES_PER_THREAD`]).
-    fn for_pool(features: usize, concurrent_levels: usize) -> Self {
+impl GridShape {
+    fn for_pool() -> Self {
         let threads = rayon::current_num_threads().max(1);
-        if threads == 1 || features <= WINNER_CHUNK_FEATURES {
-            return WinnerBuild::Serial;
-        }
-        let chunks_per_thread = (WINNER_BLOCK_BYTES_PER_THREAD
-            / (WINNER_CHUNK_FEATURES * WINNER_BLOCK_PLACEMENT_BYTES))
-            .max(1);
-        WinnerBuild::Sharded {
+        GridShape {
             chunk_features: WINNER_CHUNK_FEATURES,
             shards: (threads * WINNER_SHARDS_PER_THREAD).next_power_of_two(),
-            block_chunks: (threads * chunks_per_thread / concurrent_levels.max(1)).max(1),
+            block_chunks: threads * WINNER_CHUNKS_PER_THREAD,
         }
     }
 }
 
-/// What one classify task hands the shard reduce: its placements grouped by
-/// owning shard in one exact-size buffer (shard `s` owns
-/// `placements[offsets[s]..offsets[s + 1]]`, each group in ascending position),
-/// plus the positions that bypassed the grid entirely (thinning disabled for
-/// their kind — every one of them wins).
-struct ChunkPlacements {
-    placements: Vec<(CellKey, usize)>,
-    offsets: Vec<usize>,
-    wins: Vec<usize>,
-}
-
-/// Which shard owns a cell. A cheap multiply-xor mix: the shard only has to
-/// spread cells evenly, the map's own hasher still does the real work. Taking
-/// the *high* bits keeps this independent of the low-bit structure hashbrown
-/// uses for its own bucket index.
-#[inline]
-fn shard_of(key: &CellKey, shard_mask: u64) -> usize {
-    let (kind, x, y) = *key;
-    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= u64::from(kind).wrapping_mul(0x1656_67B1_9E37_79F9);
-    h ^= h >> 31;
-    ((h >> 13) & shard_mask) as usize
-}
-
-/// Classify one chunk (positions `base..base + chunk.len()`) and group its
-/// placements by owning shard with a counting-sort scatter: one pass collects
-/// the placements (capacity = chunk length, so no growth) and counts per shard,
-/// a prefix sum turns the counts into offsets, and a stable scatter writes one
-/// exact-size buffer. Two allocations per chunk instead of one growing `Vec`
-/// per shard — no doubling slack held through the reduce, and no per-shard
-/// mallocs.
-fn classify_chunk(
-    features: &FeatureTable,
-    chunk: Range<usize>,
-    config: &AssignConfig,
+/// One level's rules over the feature table: everything a grid needs to turn
+/// the row number it holds back into a cell and a priority.
+struct LevelCells<'a> {
+    features: &'a FeatureTable,
+    config: &'a AssignConfig,
     gsd_units: f64,
     repr: Representation,
-    shards: usize,
-    shard_mask: u64,
-) -> ChunkPlacements {
-    let mut raw: Vec<(CellKey, usize)> = Vec::with_capacity(chunk.len());
-    let mut wins: Vec<usize> = Vec::new();
-    let mut offsets = vec![0usize; shards + 1];
-    for pos in chunk {
-        match place_feature(features.row(pos), config, gsd_units, repr) {
-            Placement::Skip => {}
-            Placement::Wins => wins.push(pos),
-            Placement::Cell(key) => {
-                offsets[shard_of(&key, shard_mask) + 1] += 1;
-                raw.push((key, pos));
+}
+
+impl LevelCells<'_> {
+    /// The cell that row `pos`, a contestant, lies in.
+    fn key(&self, pos: usize) -> CellKey {
+        let kind = self.features.kind(pos);
+        let factor = self.config.thinning_factor(thinned_as(kind, self.repr));
+        cell_key(kind, self.features.center(pos), self.gsd_units * factor)
+    }
+
+    /// Resolve one contest. The grid is the phase's dominant transient, so a
+    /// cell holds ONLY its winner's row number (#306, #930): the key and the
+    /// priority of that row are read back from the table.
+    ///
+    /// A challenger takes the cell only if it strictly [`Priority::beats`] the
+    /// incumbent, so on a priority-identical pair (an exact twin — a duplicated
+    /// `index`, reachable only through the public API) the EARLIER position
+    /// keeps the cell. That rule is order-dependent, so a cell must see its
+    /// contests in ascending position.
+    fn contest(&self, grid: &mut HashTable<usize>, pos: usize) {
+        let key = self.key(pos);
+        let slot = grid.entry(
+            cell_hash(&key),
+            |&held| self.key(held) == key,
+            |&held| cell_hash(&self.key(held)),
+        );
+        match slot {
+            Entry::Occupied(mut held) => {
+                let dir = self.config.sort_direction;
+                let challenger = self.features.priority(pos, dir);
+                if challenger.beats(&self.features.priority(*held.get(), dir)) {
+                    *held.get_mut() = pos;
+                }
+            }
+            Entry::Vacant(cell) => {
+                cell.insert(pos);
             }
         }
     }
-    for s in 0..shards {
-        offsets[s + 1] += offsets[s];
-    }
-    let mut cursor = offsets.clone();
-    let mut placements: Vec<(CellKey, usize)> = vec![((0, 0, 0), 0); raw.len()];
-    for &(key, pos) in &raw {
-        let slot = &mut cursor[shard_of(&key, shard_mask)];
-        placements[*slot] = (key, pos);
-        *slot += 1;
-    }
-    ChunkPlacements {
-        placements,
-        offsets,
-        wins,
-    }
 }
 
-/// Build one overview level's cell-winner grid and return the winning feature
-/// positions (one per occupied cell), sorted.
+fn cell_hash(key: &CellKey) -> u64 {
+    foldhash::fast::FixedState::default().hash_one(key)
+}
+
+/// The shard that owns the cell hashed to `hash`, from bits a shard's own
+/// table reads neither for its buckets (the low ones) nor its tags (the top
+/// seven).
+fn shard_of(hash: u64, shards: usize) -> usize {
+    (hash >> 40) as usize & (shards - 1)
+}
+
+/// Call `win` with every row that wins at one level: the best row of each
+/// occupied cell, and every row whose kind is not thinned.
 ///
-/// The feature range is split across rayon threads (#534) — this is the
-/// parallelism that survives the #306 memory bound: when the wave planner has
-/// to serialize the levels, cross-level parallelism (#264) is nearly gone and
-/// this pass is what keeps the cores busy. `concurrent_levels` is the size of
-/// the wave this level builds in, which divides the wave's pending-placement
-/// budget (see [`WINNER_BLOCK_BYTES_PER_THREAD`]).
+/// The grid is **shard-partitioned** (#534): a cell belongs to exactly one of
+/// the shards' tables, decided by [`shard_of`]. One block of rows at a time:
 ///
-/// # Shape
+/// 1. *Place* (parallel over chunks): each task runs [`place_feature`] over
+///    its chunk and groups the contestants by the shard that owns their cell.
+/// 2. *Reduce* (parallel over shards): each task owns one shard's table and
+///    drains every chunk's group for it.
 ///
-/// The grid is **shard-partitioned**: a cell belongs to exactly one of
-/// `shards` maps, decided by [`shard_of`]. One block at a time:
+/// No locks and no merge: the shards hold exactly one entry per occupied cell
+/// between them.
 ///
-/// 1. *Classify* (parallel over feature chunks): each task runs
-///    [`place_feature`] over its chunk and groups its placements by the shard
-///    that owns each cell ([`classify_chunk`]). Nothing is shared.
-/// 2. *Reduce* (parallel over shards): each task owns one shard's map
-///    exclusively and drains every chunk's group for that shard into it.
-///
-/// No locks and no merge tail: step 2 touches disjoint maps, and the union of
-/// the shard maps holds exactly one entry per occupied cell — the same
-/// footprint the serial single-map build had, so the #306 grid estimate
-/// ([`estimate_level_grid_bytes`]) still describes the grids. The pending
-/// placements of step 1 are the only addition, bounded per wave and freed
-/// after every reduce.
-///
-/// # Order preservation — why the result is the serial one
-///
-/// The reduce preserves **position order** per cell: the chunks come back in
-/// order (an indexed `par_chunks().enumerate().collect()`), each chunk's shard
-/// group is in ascending position, a shard drains the chunks in order, and
-/// blocks run one after another. So every cell sees exactly the contests the
-/// serial build would, in exactly the same order, and [`contest_cell`]'s
-/// incumbent-keeps-ties rule resolves them identically — including
-/// priority-identical twins, where the earlier position keeps the cell.
+/// The result is the serial one. Chunks are collected in order, each chunk's
+/// groups are in ascending position, a shard drains the chunks in order, and
+/// blocks run one after another, so every cell sees the contests a serial
+/// build would in the same order ([`LevelCells::contest`]).
 ///
 /// (The two obvious alternatives are worse. Per-chunk *private* maps merged
 /// afterwards multiply the live entries by the chunk count and pay a serial
-/// merge proportional to the whole grid, so on a fine level — where cells
-/// approach the feature count — the merge becomes a second serial pass and caps
-/// the speedup near 2×. One shard-*locked* grid avoids the merge but pays a
-/// mutex acquisition per placement, and on a coarse level, where the whole
-/// dataset funnels into a few hundred cells, every thread queues on the handful
-/// of shards holding them.)
-fn level_winner_positions(
-    features: &FeatureTable,
-    config: &AssignConfig,
-    gsd_units: f64,
-    repr: Representation,
-    concurrent_levels: usize,
-) -> Vec<usize> {
-    level_winner_positions_in(
-        features,
-        config,
-        gsd_units,
-        repr,
-        WinnerBuild::for_pool(features.len(), concurrent_levels),
-    )
-}
-
-/// [`level_winner_positions`] with the build shape fixed by the caller.
-fn level_winner_positions_in(
-    features: &FeatureTable,
-    config: &AssignConfig,
-    gsd_units: f64,
-    repr: Representation,
-    build: WinnerBuild,
-) -> Vec<usize> {
-    let dir = config.sort_direction;
-    // Features that bypass the grid entirely because their kind's thinning is
-    // disabled (factor 0) — every one of them wins.
-    let mut winners: Vec<usize> = Vec::new();
-
-    let (chunk_features, shards, block_chunks) = match build {
-        WinnerBuild::Serial => (0, 0, 0),
-        WinnerBuild::Sharded {
-            chunk_features,
-            shards,
-            block_chunks,
-        } => (
-            chunk_features.max(1),
-            shards.max(1).next_power_of_two(),
-            block_chunks.max(1),
-        ),
-    };
-
-    if build == WinnerBuild::Serial || features.len() <= chunk_features {
-        let mut grid: HashMap<CellKey, usize> = HashMap::new();
-        for pos in 0..features.len() {
-            match place_feature(features.row(pos), config, gsd_units, repr) {
+/// merge proportional to the whole grid. One shard-*locked* grid pays a mutex
+/// acquisition per placement, and on a coarse level, where the whole dataset
+/// funnels into a few hundred cells, every thread queues on the handful of
+/// shards holding them.)
+fn for_each_winner(level: &LevelCells<'_>, shape: GridShape, win: impl Fn(usize) + Sync) {
+    let GridShape {
+        chunk_features,
+        shards,
+        block_chunks,
+    } = shape;
+    let rows = level.features.len();
+    let mut grid: Vec<HashTable<usize>> = vec![HashTable::new(); shards];
+    // One chunk's contestants grouped by shard: shard `s` owns
+    // `placed[ends[s - 1]..ends[s]]`.
+    let place = |chunk: Range<usize>| -> (Vec<usize>, Vec<usize>) {
+        let mut contestants: Vec<(usize, usize)> = Vec::with_capacity(chunk.len());
+        let mut next = vec![0usize; shards + 1];
+        for pos in chunk {
+            let row = level.features.row(pos);
+            match place_feature(row, level.config, level.gsd_units, level.repr) {
                 Placement::Skip => {}
-                Placement::Wins => winners.push(pos),
-                Placement::Cell(key) => contest_cell(&mut grid, key, pos, features, dir),
+                Placement::Wins => win(pos),
+                Placement::Cell(key) => {
+                    let shard = shard_of(cell_hash(&key), shards);
+                    next[shard + 1] += 1;
+                    contestants.push((shard, pos));
+                }
             }
         }
-        winners.extend(grid.into_values());
-    } else {
-        let shard_mask = (shards - 1) as u64;
-        let mut shard_grids: Vec<HashMap<CellKey, usize>> =
-            (0..shards).map(|_| HashMap::new()).collect();
-        let block_features = chunk_features.saturating_mul(block_chunks);
-
-        let mut block_start = 0usize;
-        while block_start < features.len() {
-            let block_end = (block_start + block_features).min(features.len());
-
-            // 1. Classify in parallel; group each chunk's placements by shard.
-            //    An indexed collect over the block's chunk ranges: `parts` is
-            //    in chunk (= position) order, exactly as the `par_chunks`
-            //    over an array-of-structs slice was before #543.
-            let num_chunks = (block_end - block_start).div_ceil(chunk_features);
-            let parts: Vec<ChunkPlacements> = (0..num_chunks)
-                .into_par_iter()
-                .map(|ci| {
-                    let base = block_start + ci * chunk_features;
-                    let end = (base + chunk_features).min(block_end);
-                    classify_chunk(
-                        features,
-                        base..end,
-                        config,
-                        gsd_units,
-                        repr,
-                        shards,
-                        shard_mask,
-                    )
-                })
-                .collect();
-
-            // 2. Reduce in parallel over shards — disjoint maps, no locks. Each
-            //    shard drains the chunks in order, so its cells see their
-            //    contests in ascending position, exactly as the serial build.
-            shard_grids
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(shard, grid)| {
-                    for part in &parts {
-                        let group = &part.placements[part.offsets[shard]..part.offsets[shard + 1]];
-                        for &(key, pos) in group {
-                            contest_cell(grid, key, pos, features, dir);
-                        }
-                    }
-                });
-
-            for part in &parts {
-                winners.extend_from_slice(&part.wins);
-            }
-            // `parts` — the block's pending placements — is freed here, before
-            // the next block allocates.
-            block_start = block_end;
+        for s in 0..shards {
+            next[s + 1] += next[s];
         }
-        // `flat_map` has a lower size hint of 0, so reserve the exact total up
-        // front rather than let `extend` double its way there (and retain up to
-        // 2× through the wave fold).
-        winners.reserve_exact(shard_grids.iter().map(HashMap::len).sum());
-        winners.extend(shard_grids.into_iter().flat_map(HashMap::into_values));
+        let mut placed = vec![0usize; contestants.len()];
+        for (shard, pos) in contestants {
+            placed[next[shard]] = pos;
+            next[shard] += 1;
+        }
+        (placed, next)
+    };
+    for block in (0..rows).step_by(chunk_features * block_chunks) {
+        let end = (block + chunk_features * block_chunks).min(rows);
+        let parts: Vec<(Vec<usize>, Vec<usize>)> = (0..(end - block).div_ceil(chunk_features))
+            .into_par_iter()
+            .map(|c| {
+                let start = block + c * chunk_features;
+                place(start..(start + chunk_features).min(end))
+            })
+            .collect();
+        grid.par_iter_mut().enumerate().for_each(|(s, cells)| {
+            for (placed, ends) in &parts {
+                let start = if s == 0 { 0 } else { ends[s - 1] };
+                for &pos in &placed[start..ends[s]] {
+                    level.contest(cells, pos);
+                }
+            }
+        });
     }
-
-    // Determinism contract (#423): draining a HashMap yields its internal
-    // bucket order, which is a function of the (randomized, per-process) hash
-    // of `CellKey` — and, now that the grid is shard-partitioned (#534), of
-    // which shard a cell landed in. Neither is a function of this run's input.
-    // The caller folds `winners` through a commutative min, so that order is
-    // harmless in itself. But it is the one place in this module where raw
-    // HashMap iteration order reaches a `Vec` at all, and it takes only one
-    // future refactor of the caller (e.g. anything positional, or a tie-break
-    // that isn't truly order-independent) to turn that into a build-to-build /
-    // thread-count-to-thread-count byte diff. Sorting also makes `winners` a
-    // sorted position list, which the caller's fold *relies* on to split itself
-    // by position range (see [`fold_wave_winners`]). It is cheap: `winners`
-    // holds feature positions (`usize`, `Ord`), one per occupied cell, so this
-    // is O(cells log cells), not O(features log features), and cells are
-    // bounded by the memory budget in `estimate_level_grid_bytes` above.
-    sort_unstable_maybe_par(&mut winners, usize::cmp);
-    winners
+    grid.par_iter()
+        .for_each(|cells| cells.iter().for_each(|&pos| win(pos)));
 }
 
 /// Below this length a sort stays sequential: rayon's split and merge cost more
@@ -1562,186 +1336,6 @@ where
     }
 }
 
-/// Estimated retained bytes per occupied winner-grid cell (#306).
-///
-/// A compacted grid entry is a `(CellKey, usize)` bucket (32 bytes payload);
-/// hashbrown adds control bytes and up to 2× capacity slack from power-of-two
-/// growth, and each winner also occupies one `usize` slot in the per-level
-/// winner vec. 96 bytes covers all of that with margin — biased HIGH (the #294
-/// convention: an overestimate merely serializes a wave earlier; an
-/// underestimate defeats the memory bound). Steers scheduling only, never
-/// output.
-const GRID_ENTRY_EST_BYTES: u64 = 96;
-
-/// Extent of the feature centers (grid keys are derived from centers) and
-/// per-kind feature counts — the two inputs of the per-level grid estimate.
-/// Empty input yields a zero extent and zero counts.
-///
-/// An O(dataset) scan, so it runs in parallel (#534). `min`/`max` and integer
-/// addition are associative, so the reduce yields the same answer as the serial
-/// fold for every finite input, and the result steers the wave plan only —
-/// never output.
-fn center_extent_and_kind_counts(features: &FeatureTable) -> ((f64, f64), [usize; 3]) {
-    type Acc = (f64, f64, f64, f64, [usize; 3]);
-    const IDENTITY: Acc = (
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-        [0usize; 3],
-    );
-    let (min_x, min_y, max_x, max_y, counts) = (0..features.len())
-        .into_par_iter()
-        .fold(
-            || IDENTITY,
-            |mut acc: Acc, pos| {
-                let (cx, cy) = features.center(pos);
-                acc.0 = acc.0.min(cx);
-                acc.1 = acc.1.min(cy);
-                acc.2 = acc.2.max(cx);
-                acc.3 = acc.3.max(cy);
-                acc.4[features.kind(pos).discriminant() as usize] += 1;
-                acc
-            },
-        )
-        .reduce(
-            || IDENTITY,
-            |a: Acc, b: Acc| {
-                let mut counts = a.4;
-                for (slot, add) in counts.iter_mut().zip(b.4) {
-                    *slot += add;
-                }
-                (
-                    a.0.min(b.0),
-                    a.1.min(b.1),
-                    a.2.max(b.2),
-                    a.3.max(b.3),
-                    counts,
-                )
-            },
-        );
-    if features.is_empty() {
-        return ((0.0, 0.0), counts);
-    }
-    ((max_x - min_x, max_y - min_y), counts)
-}
-
-/// Estimated peak bytes of one level's winner grid (#306): per kind present,
-/// occupied cells ≤ min(kind count, cells the center extent spans at that
-/// kind's cell size), times [`GRID_ENTRY_EST_BYTES`]. The visibility gate can
-/// only shrink the eligible set, so ignoring it keeps the estimate biased high.
-fn estimate_level_grid_bytes(
-    config: &AssignConfig,
-    gsd_units: f64,
-    extent: (f64, f64),
-    kind_counts: &[usize; 3],
-) -> u64 {
-    let kinds = [FeatureKind::Point, FeatureKind::Line, FeatureKind::Polygon];
-    let mut entries: u64 = 0;
-    for kind in kinds {
-        let count = kind_counts[kind.discriminant() as usize];
-        if count == 0 {
-            continue;
-        }
-        if config.thinning_factor(kind) == 0.0 {
-            // Thinning disabled: every feature survives, so the winner vec
-            // holds one slot per feature (no grid entries).
-            entries = entries.saturating_add(count as u64);
-            continue;
-        }
-        let cell = gsd_units * config.thinning_factor(kind);
-        if cell <= 0.0 || cell.is_nan() {
-            continue; // such features are skipped by the grid pass too
-        }
-        // +1.0: an extent spanning k full cells touches k+1 cell columns.
-        let cells = ((extent.0 / cell).floor() + 1.0) * ((extent.1 / cell).floor() + 1.0);
-        let capped = if cells.is_finite() && cells < count as f64 {
-            cells as u64
-        } else {
-            count as u64
-        };
-        entries = entries.saturating_add(capped);
-    }
-    entries.saturating_mul(GRID_ENTRY_EST_BYTES)
-}
-
-/// Pack coarse levels (order preserved, coarse→fine) into contiguous waves
-/// whose summed grid estimates fit `budget_bytes` (#306). Greedy: a wave always
-/// holds at least one level (a level's grid cannot be split), so an oversized
-/// level gets a wave of its own — fully serialized, the tightest bound this
-/// scheme can give. With a large budget the result is a single wave, i.e. the
-/// pre-#306 all-levels-concurrent build.
-fn plan_level_waves(estimates: &[u64], budget_bytes: u64) -> Vec<std::ops::Range<usize>> {
-    let mut waves = Vec::new();
-    let mut start = 0usize;
-    let mut sum = 0u64;
-    for (i, &est) in estimates.iter().enumerate() {
-        if i > start && sum.saturating_add(est) > budget_bytes {
-            waves.push(start..i);
-            start = i;
-            sum = 0;
-        }
-        sum = sum.saturating_add(est);
-    }
-    if start < estimates.len() {
-        waves.push(start..estimates.len());
-    }
-    waves
-}
-
-/// Chunks of `min_levels` per rayon thread in [`fold_wave_winners`]. More
-/// chunks than threads keeps the tail balanced: a position range that few
-/// levels admitted costs almost nothing.
-const FOLD_CHUNKS_PER_THREAD: usize = 4;
-
-/// Fold one wave's winner lists into `min_levels`: a feature takes the
-/// *coarsest* (smallest) level at which it wins.
-///
-/// Split by **position range** (#534). Each task owns a disjoint slice of
-/// `min_levels` — so the writes need no synchronisation — and binary-searches
-/// every level's winner list for the positions inside its slice. That works
-/// only because [`level_winner_positions`] returns its positions **sorted**;
-/// the search is `O(levels · log cells)` per task, negligible against the
-/// `O(cells)` writes it saves from being serial.
-///
-/// `winners_per_level[i]` holds the winners of level `wave_start + i`. Ladder
-/// features (#364) are in no winner list, so this fold cannot touch them.
-fn fold_wave_winners(min_levels: &mut [u8], wave_start: usize, winners_per_level: &[Vec<usize>]) {
-    let threads = rayon::current_num_threads().max(1);
-    if threads == 1 || min_levels.len() < 4096 {
-        for (offset, winners) in winners_per_level.iter().enumerate() {
-            let level = (wave_start + offset) as u8;
-            for &pos in winners {
-                if level < min_levels[pos] {
-                    min_levels[pos] = level;
-                }
-            }
-        }
-        return;
-    }
-    let chunk = min_levels
-        .len()
-        .div_ceil(threads * FOLD_CHUNKS_PER_THREAD)
-        .max(1);
-    min_levels
-        .par_chunks_mut(chunk)
-        .enumerate()
-        .for_each(|(ci, slice)| {
-            let lo = ci * chunk;
-            let hi = lo + slice.len();
-            for (offset, winners) in winners_per_level.iter().enumerate() {
-                let level = (wave_start + offset) as u8;
-                let from = winners.partition_point(|&p| p < lo);
-                let to = winners.partition_point(|&p| p < hi);
-                for &pos in &winners[from..to] {
-                    if level < slice[pos - lo] {
-                        slice[pos - lo] = level;
-                    }
-                }
-            }
-        });
-}
-
 /// Assign every feature its coarsest surviving level.
 ///
 /// - `features`: input features (any order; output is parallel to this slice).
@@ -1752,16 +1346,12 @@ fn fold_wave_winners(min_levels: &mut [u8], wave_start: usize, winners_per_level
 /// Returns per-feature `min_level`. If `level_gsds` is empty, `num_levels` is 0
 /// and every feature is assigned `min_level = 0` (degenerate; callers should
 /// pass at least one level).
-///
-/// This variant places no bound on concurrent grid memory (single wave —
-/// the pre-#306 behavior). Production paths pass a RAM budget through
-/// [`assign_levels_bounded`]; the two produce identical assignments.
 pub fn assign_levels(
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
 ) -> Assignment {
-    assign_levels_bounded(features, level_gsds, config, u64::MAX, &[])
+    assign_levels_banded(features, level_gsds, config, &[])
 }
 
 /// [`assign_levels`] with a zoom-band representation selector (#317).
@@ -1782,59 +1372,25 @@ pub fn assign_levels(
 /// levels' output (or collapse per the disposition); per the #259 sweep
 /// (corpus/SWEEPS.md Decision 6), polygons between the 1×GSD write gate and
 /// the 2×GSD assign gate are mostly killed by RDP anyway.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#930: the shards of one level's grid write disjoint rows of the levels"
+)]
 pub fn assign_levels_banded(
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
     level_reprs: &[Representation],
 ) -> Assignment {
-    assign_levels_bounded(features, level_gsds, config, u64::MAX, level_reprs)
-}
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-/// [`assign_levels`] with a cap on the transient winner-grid memory (#306)
-/// and a zoom-band representation selector (#317; see
-/// [`assign_levels_banded`] for the `level_reprs` semantics).
-///
-/// The #264 design builds every coarse level's cell-winner grid concurrently,
-/// so the transient peak scales with `level_count × grid size` — the pass-1
-/// peak the `[rss]` instrumentation pinned in #300 (5.9 GiB on
-/// germany-segments; the ~24 GiB Brazil-scale peak of #295). This variant
-/// schedules the levels in **memory-bounded waves**: per-level grid footprints
-/// are estimated up front (`estimate_level_grid_bytes`, biased high), levels
-/// are greedily packed coarse→fine into waves whose summed estimate fits
-/// `grid_budget_bytes` (`plan_level_waves`), and each wave's winners are
-/// folded into `min_levels` and freed before the next wave starts. Peak grid
-/// memory is `O(max wave)` instead of `O(sum of all levels)`.
-///
-/// Tradeoff (documented in #306): when the budget binds, levels in different
-/// waves no longer run concurrently — on a roomy box the plan is a single wave
-/// and #264's parallelism (and wall time) is untouched; on a constrained box
-/// waves shrink toward one-level-per-wave — each level still built across
-/// every thread (#534), just not overlapped with other levels — rather than an
-/// OOM. The wave schedule is pure scheduling:
-/// the assignment is **identical** for every budget (a feature takes the
-/// coarsest level at which it wins, a fold that is order-independent).
-pub fn assign_levels_bounded(
-    features: &FeatureTable,
-    level_gsds: &[f64],
-    config: &AssignConfig,
-    grid_budget_bytes: u64,
-    level_reprs: &[Representation],
-) -> Assignment {
     let num_levels_usize = level_gsds.len();
     let num_levels = num_levels_usize.min(u8::MAX as usize) as u8;
 
     // Degenerate: no levels defined.
     if num_levels_usize == 0 {
         return Assignment {
-            assignments: features
-                .indices()
-                .iter()
-                .map(|&index| FeatureAssignment {
-                    index,
-                    min_level: 0,
-                })
-                .collect(),
+            min_levels: vec![0; features.len()],
             num_levels: 0,
         };
     }
@@ -1885,62 +1441,23 @@ pub fn assign_levels_bounded(
     // also removes the biggest allocation. Only coarse levels can *lower* a
     // feature's `min_level`.
     //
-    // Parallelism (#264) + memory bound (#306): each coarse level's grid is
-    // fully independent, so the per-level cell-winner passes run concurrently
-    // across rayon threads WITHIN a wave (no merge — each level owns one
-    // HashMap). The wave plan caps how many grids are live at once; each
-    // wave's winner vecs are folded and dropped before the next wave
-    // allocates. The fold is deterministic regardless of completion order: a
-    // feature takes the *coarsest* (smallest) level at which it wins.
-    let gsd_units = &level_gsds[..finest as usize];
-    let (extent, kind_counts) = center_extent_and_kind_counts(features);
-    let estimates: Vec<u64> = gsd_units
-        .iter()
-        .map(|&g| estimate_level_grid_bytes(config, g, extent, &kind_counts))
-        .collect();
-    let waves = plan_level_waves(&estimates, grid_budget_bytes);
-    if waves.len() > 1 {
-        let total_mib = estimates.iter().copied().sum::<u64>() / (1024 * 1024);
-        let budget_mib = grid_budget_bytes / (1024 * 1024);
-        log::info!(
-            "[assign] winner grids est {total_mib} MiB exceed the {budget_mib} MiB \
-             budget: building {} coarse level(s) in {} memory-bounded wave(s) (#306)",
-            estimates.len(),
-            waves.len()
-        );
+    // One level at a time: each runs across the whole pool, so overlapping
+    // them would only add up their grids (#306, #930).
+    let min_levels: Vec<AtomicU8> = min_levels.into_iter().map(AtomicU8::new).collect();
+    for (level, &gsd_units) in level_gsds[..finest as usize].iter().enumerate() {
+        let cells = LevelCells {
+            features,
+            config,
+            gsd_units,
+            repr: level_reprs.get(level).copied().unwrap_or_default(),
+        };
+        for_each_winner(&cells, GridShape::for_pool(), |pos| {
+            min_levels[pos].fetch_min(level as u8, Relaxed);
+        });
     }
-
-    for wave in waves {
-        let concurrent_levels = wave.len();
-        let winners_per_level: Vec<Vec<usize>> = wave
-            .clone()
-            .into_par_iter()
-            .map(|level_idx| {
-                let repr = level_reprs.get(level_idx).copied().unwrap_or_default();
-                level_winner_positions(
-                    features,
-                    config,
-                    gsd_units[level_idx],
-                    repr,
-                    concurrent_levels,
-                )
-            })
-            .collect();
-
-        fold_wave_winners(&mut min_levels, wave.start, &winners_per_level);
-        // `winners_per_level` (and the wave's grids, already dropped inside
-        // `level_winner_positions`) are freed here, before the next wave.
-    }
-
-    let assignments = features
-        .indices()
-        .par_iter()
-        .zip(min_levels)
-        .map(|(&index, min_level)| FeatureAssignment { index, min_level })
-        .collect();
 
     Assignment {
-        assignments,
+        min_levels: min_levels.into_iter().map(AtomicU8::into_inner).collect(),
         num_levels,
     }
 }
@@ -2204,12 +1721,12 @@ impl Default for DensityBudgetConfig {
 /// Apply the Q2 per-level density budget on top of a cell-winner [`Assignment`].
 ///
 /// `features`, `level_gsds` and `config` (for the [`SortDirection`]) must
-/// be the exact inputs passed to [`assign_levels`] that produced `assignment`;
-/// the returned assignment is parallel to `features` in the same way. When the
-/// budget is disabled (or degenerate) the input assignment is returned unchanged.
+/// be the exact inputs passed to [`assign_levels`] that produced `assignment`,
+/// which is updated in place. When the budget is disabled (or degenerate) it
+/// comes back unchanged.
 /// `gsd_base` is the number of GSDs across one of the levels' tiles.
 pub fn apply_density_budget(
-    assignment: &Assignment,
+    mut assignment: Assignment,
     features: &FeatureTable,
     level_gsds: &[f64],
     config: &AssignConfig,
@@ -2224,164 +1741,102 @@ pub fn apply_density_budget(
         || features.is_empty()
         || num_levels < 2
     {
-        return assignment.clone();
+        return assignment;
     }
 
     // #745: the features of a kind the budget leaves alone keep their
     // cell-winner level and do not count toward N.
-    let budgeted: Option<Vec<bool>> = (budget.kinds != BudgetKinds::ALL).then(|| {
-        (0..features.len())
-            .into_par_iter()
-            .map(|i| budget.kinds.includes(features.kind(i)))
-            .collect()
-    });
-    let n = budgeted
-        .as_ref()
-        .map_or(features.len(), |b| b.iter().filter(|&&x| x).count());
+    let budgeted = |i: usize| budget.kinds.includes(features.kind(i));
+    let n = (0..features.len())
+        .into_par_iter()
+        .filter(|&i| budgeted(i))
+        .count();
     if n == 0 {
-        return assignment.clone();
+        return assignment;
     }
     let finest = num_levels - 1;
 
-    // The coarsest level cell-winner permits each feature to appear at. An
-    // element-wise map over the whole dataset, so it goes wide (#534); the
-    // ADMISSION FOLD below stays strictly serial.
-    let cw_min: Vec<u8> = assignment
-        .assignments
-        .par_iter()
-        .map(|a| a.min_level)
-        .collect();
-
-    // NO priority table here (#565). The Q1 priority of a candidate is derived
-    // from `features[pos]` inside `priority_order`, where the comparison needs
-    // it. A `Vec<Priority>` over the whole dataset — which is what this used to
-    // build, in one parallel pass, and hold live across the entire admission
-    // fold — was 40 B/feature: 2.1 GiB on a 55M-row job and ~59 GiB at the
-    // 1.58B-row global scale, stacked on the pass-1 feature table
-    // (`convert::PASS1_BYTES_PER_ROW`) that is still live at this point and on
-    // the cell-winner assignment being budgeted. It was the largest single
-    // allocation in the phase, and every byte of it was recomputable from a
-    // feature the comparator already has to read.
+    let min_levels = &mut assignment.min_levels;
     let dir = config.sort_direction;
 
     let keep_frac = 1.0 / budget.drop_rate;
     let total = n as f64;
     let effective_budget = |level: usize| -> usize {
-        if level >= finest {
-            return n; // canonical keeps everything
-        }
         let raw = total * keep_frac.powi((finest - level) as i32);
         (raw.round() as usize).max(MIN_DENSITY_LEVEL_FEATURES)
     };
 
-    // Greedy admission, coarse→fine. `admitted_at[pos]` becomes the feature's
-    // final (budgeted) min_level. Features not admitted at a level are deferred
-    // to a finer one; the finest level admits all remaining (canonical fidelity).
-    let mut admitted = vec![false; features.len()];
-    let mut admitted_at = vec![finest as u8; features.len()];
+    // Greedy admission, coarse→fine, in the one byte per feature the levels
+    // take (#930). At `level`, a feature below it was admitted by a coarser
+    // level and stays; the ones AT it are its candidates; and a candidate the
+    // budget turns away moves to the next level, where it is a candidate
+    // again. The finest level admits all that are left (canonical fidelity).
     let mut kept_count = 0usize;
 
     // The fold itself is STRICTLY SERIAL and stays that way (#534): it threads
     // `kept_count` coarse→fine, and what a level may admit depends on what every
-    // coarser level already spent. Only the O(dataset) work *inside* one level —
-    // the candidate scan here, and the super-cell partition and priority sort in
-    // `select_budget_survivors` — runs in parallel.
-    //
-    // `level` is a scalar used in arithmetic/comparisons throughout the body
-    // (not merely an index), so a range loop is the clearest form here.
-    #[expect(
-        clippy::needless_range_loop,
-        reason = "#534: serial coarse-to-fine admission uses the level index in arithmetic and state"
-    )]
-    for level in 0..num_levels {
-        // Nothing downstream depends on the ORDER of `cands`: the "everything
-        // fits" branch only sets flags, and both paths of
-        // `select_budget_survivors` re-sort by a strict total order. (Rayon's
-        // `collect` does preserve the source order here, but the result would be
-        // identical if it did not.)
+    // coarser level already spent. Only the O(dataset) work *inside* one level
+    // runs in parallel.
+    for (level, &gsd_m) in level_gsds.iter().enumerate().take(finest) {
         let level_u8 = level as u8;
-        let cands: Vec<usize> = (0..features.len())
-            .into_par_iter()
-            .filter(|&i| {
-                !admitted[i] && cw_min[i] <= level_u8 && budgeted.as_ref().is_none_or(|b| b[i])
-            })
-            .collect();
-        if cands.is_empty() {
-            continue;
-        }
+        let rows = |keep: fn(&u8, &u8) -> bool| {
+            let levels = min_levels.par_iter().enumerate();
+            levels
+                .filter(move |&(i, l)| keep(l, &level_u8) && budgeted(i))
+                .map(|(i, _)| i)
+        };
+        let cands = rows(u8::eq).count();
         let budget_l = effective_budget(level);
         // The share of its points the level's busiest tile needs to reach the
         // target. One share for the whole level, so tiles stay as dense
         // against each other as their points are.
-        let share = if level == finest || kept_count + cands.len() <= budget_l {
+        let share = if cands == 0 || kept_count + cands <= budget_l {
             1.0
         } else if let Some(tile_target) = budget.active_tile_target() {
-            // What the level keeps already and its candidates.
-            let pool = (0..features.len())
-                .into_par_iter()
-                .filter(|&i| cw_min[i] <= level_u8 && budgeted.as_ref().is_none_or(|b| b[i]));
             // The tile of the zoom the level exports at, which a `--gsd` level
             // is rounded to.
-            let nominal = level_gsds[level] * gsd_base / super::level::GSD_TILE_BASE;
+            let nominal = gsd_m * gsd_base / super::level::GSD_TILE_BASE;
             let tile_m = 2.0 * crate::tile::WEBMERC_HALF_M
                 / libm::exp2(super::simplify::export_zoom(nominal, None));
-            tile_target as f64 / busiest_tile(pool, features, tile_m) as f64
+            // What the level keeps already and its candidates.
+            tile_target as f64 / busiest_tile(rows(u8::le), features, tile_m) as f64
         } else {
             0.0
         };
 
         if share >= 1.0 {
-            // Everything fits (or this is the canonical level): admit all.
-            for &i in &cands {
-                admitted[i] = true;
-                admitted_at[i] = level as u8;
-            }
-            kept_count += cands.len();
+            // Everything fits: admit all.
+            kept_count += cands;
             continue;
         }
-
-        // Zero when grandfathered survivors already fill the budget: newcomers
-        // are deferred, except to a tile that would be empty (#850).
-        let available = budget_l.saturating_sub(kept_count);
 
         // Budget binds: keep the top `available` candidates, fairly distributed
         // across super-cells, by Q1 priority within each cell. The share is of
         // all the level keeps, so the features coarser levels admitted count
         // against their cell's (#850).
-        let held: Vec<usize> = (0..features.len())
-            .into_par_iter()
-            .filter(|&i| admitted[i])
-            .collect();
         let chosen = select_budget_survivors(
-            &cands,
-            &held,
-            (available, share),
+            rows(u8::eq),
+            rows(u8::lt),
+            // Zero when grandfathered survivors already fill the budget:
+            // newcomers are deferred, except to a tile that would be empty
+            // (#850).
+            (budget_l.saturating_sub(kept_count), share),
             features,
             dir,
-            level_gsds[level],
+            gsd_m,
             budget.gamma,
         );
+        min_levels.par_iter_mut().enumerate().for_each(|(i, l)| {
+            if *l == level_u8 && budgeted(i) {
+                *l += 1;
+            }
+        });
         for &i in &chosen {
-            admitted[i] = true;
-            admitted_at[i] = level as u8;
+            min_levels[i] = level_u8;
         }
         kept_count += chosen.len();
     }
-    if let Some(b) = &budgeted {
-        for (i, _) in b.iter().enumerate().filter(|(_, &x)| !x) {
-            admitted_at[i] = cw_min[i];
-        }
-    }
-
-    Assignment {
-        assignments: features
-            .indices()
-            .par_iter()
-            .zip(admitted_at)
-            .map(|(&index, min_level)| FeatureAssignment { index, min_level })
-            .collect(),
-        num_levels: assignment.num_levels,
-    }
+    assignment
 }
 
 /// Order two candidates, identified by their position in `features`, best-first
@@ -2446,14 +1901,14 @@ fn priority_order(features: &FeatureTable, dir: SortDirection, a: usize, b: usiz
 /// sparse cell's share was rounded afresh at each level, so the levels'
 /// roundings compounded and emptied it.
 ///
-/// `cands` holds *positions* in `features`, and each candidate's priority is
+/// `cands` gives *positions* in `features`, and each candidate's priority is
 /// derived from `features[pos]` and `dir` as it is needed (#565) — there is no
 /// priority table. Taking `dir` rather than a `&[Priority]` also makes the
 /// old "the table must be parallel to `features` and built with the same
 /// direction" precondition unrepresentable.
 pub(super) fn select_budget_survivors(
-    cands: &[usize],
-    held: &[usize],
+    cands: impl ParallelIterator<Item = usize>,
+    held: impl ParallelIterator<Item = usize>,
     (available, share): (usize, f64),
     features: &FeatureTable,
     dir: SortDirection,
@@ -2466,27 +1921,40 @@ pub(super) fn select_budget_survivors(
     // Degenerate super-cell size (non-positive or NaN): fall back to a global
     // priority cut.
     if super_m <= 0.0 || super_m.is_nan() {
-        let mut all = cands.to_vec();
+        let mut all: Vec<usize> = cands.collect();
         sort_unstable_maybe_par(&mut all, |&a, &b| priority_order(features, dir, a, b));
         all.truncate(available);
         return all;
     }
+
+    let cell_of = |&i: &usize| {
+        let (cx, cy) = features.center(i);
+        super_cell(cx, cy, super_m)
+    };
+    // Positions first, then tags of a known count: collecting the tags through
+    // the filter would hold them twice.
+    let held: Vec<usize> = held.collect();
+    let mut held_cells: Vec<SuperCell> = held.par_iter().map(cell_of).collect();
+    drop(held);
+    sort_unstable_maybe_par(&mut held_cells, Ord::cmp);
 
     // Super-cell partition by SORT rather than by hashmap-of-vecs (#534):
     // tagging is an element-wise map and both sorts below are parallel sorts, so
     // this whole stage — the O(dataset) half of the density budget — goes wide,
     // where the hashmap it replaces was serial and could not be split across
     // threads without either a lock per candidate or a merge tail.
-    let mut tagged: Vec<(SuperCell, usize)> = cands
+    let cands: Vec<usize> = cands.collect();
+    let mut tagged: Vec<Tagged> = cands
         .par_iter()
-        .map(|&i| {
-            let (cx, cy) = features.center(i);
-            (super_cell(cx, cy, super_m), i)
+        .map(|i| Tagged {
+            cell: cell_of(i),
+            pos: *i,
         })
         .collect();
+    drop(cands);
     // A sort, then a per-cell partition, not one combined `(cell, Priority)`
-    // sort. The cheap sort groups the cells — a derived `Ord` on
-    // `(SuperCell, usize)`, no indirection — and the expensive comparison
+    // sort. The cheap sort groups the cells — a derived `Ord` on [`Tagged`],
+    // no indirection — and the expensive comparison
     // (`priority_order`, random probes into the table) then runs only WITHIN
     // a cell, as a linear selection, and in parallel.
     sort_unstable_maybe_par(&mut tagged, Ord::cmp);
@@ -2495,7 +1963,7 @@ pub(super) fn select_budget_survivors(
     let mut pops: Vec<usize> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     for (i, entry) in tagged.iter().enumerate() {
-        if i == 0 || tagged[i - 1].0 != entry.0 {
+        if i == 0 || { tagged[i - 1].cell } != entry.cell {
             starts.push(i);
             pops.push(0);
         }
@@ -2505,15 +1973,7 @@ pub(super) fn select_budget_survivors(
     // validate_options refuses gamma < 1; the clamp keeps direct library callers
     // (apply_density_budget, CoalesceParams::budget) on their previous behavior.
     let alpha = 1.0 / gamma.max(1.0);
-    let mut held_cells: Vec<SuperCell> = held
-        .par_iter()
-        .map(|&i| {
-            let (cx, cy) = features.center(i);
-            super_cell(cx, cy, super_m)
-        })
-        .collect();
-    sort_unstable_maybe_par(&mut held_cells, Ord::cmp);
-    let cells: Vec<SuperCell> = starts.iter().map(|&s| tagged[s].0).collect();
+    let cells: Vec<SuperCell> = starts.iter().map(|&s| tagged[s].cell).collect();
     let allocs = newcomer_allocs(&cells, &pops, &held_cells, (available, share), alpha);
 
     // Move each run's best `alloc` to its front. The runs are disjoint
@@ -2522,7 +1982,7 @@ pub(super) fn select_budget_survivors(
     // — and therefore the SET `chosen` — is unique: partitioning in parallel
     // cannot change it. A run that keeps none or all is not compared at all,
     // so a level with no room left (#850) costs no priority comparison.
-    let mut runs: Vec<(&mut [(SuperCell, usize)], usize)> = Vec::with_capacity(starts.len());
+    let mut runs: Vec<(&mut [Tagged], usize)> = Vec::with_capacity(starts.len());
     let mut rest = tagged.as_mut_slice();
     for (&pop, &alloc) in pops.iter().zip(&allocs) {
         let (run, tail) = rest.split_at_mut(pop);
@@ -2531,20 +1991,27 @@ pub(super) fn select_budget_survivors(
     }
     runs.par_iter_mut().for_each(|(run, alloc)| {
         if *alloc > 0 && *alloc < run.len() {
-            run.select_nth_unstable_by(*alloc - 1, |a, b| priority_order(features, dir, a.1, b.1));
+            run.select_nth_unstable_by(*alloc - 1, |a, b| {
+                priority_order(features, dir, a.pos, b.pos)
+            });
         }
     });
     drop(runs);
 
     let mut chosen = Vec::with_capacity(available);
     for ((&start, &pop), alloc) in starts.iter().zip(&pops).zip(allocs) {
-        chosen.extend(
-            tagged[start..start + alloc.min(pop)]
-                .iter()
-                .map(|&(_, i)| i),
-        );
+        chosen.extend(tagged[start..start + alloc.min(pop)].iter().map(|t| t.pos));
     }
     chosen
+}
+
+/// A candidate and its super-cell. Packed, or `u128`'s alignment would pad its
+/// 24 bytes to 32.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(Rust, packed(8))]
+struct Tagged {
+    cell: SuperCell,
+    pos: usize,
 }
 
 /// Each candidate cell's allocation when the level keeps `held` already
@@ -2814,11 +2281,11 @@ mod tests {
 
         let out = assign_levels(&table(&[nan_row, valued]), &gsds, &cfg);
         assert_eq!(
-            out.assignments[1].min_level, 0,
+            out.min_levels[1], 0,
             "the row with a real sort key must win the cell"
         );
         assert_eq!(
-            out.assignments[0].min_level, 1,
+            out.min_levels[0], 1,
             "the NaN row ranks as keyless and loses the cell"
         );
     }
@@ -2853,11 +2320,11 @@ mod tests {
 
                 let out = assign_levels(&table(&[incumbent, challenger]), &gsds, &cfg);
                 assert_eq!(
-                    out.assignments[1].min_level, 0,
+                    out.min_levels[1], 0,
                     "{label}/{dir:?}: the row with a real key must win the cell"
                 );
                 assert_eq!(
-                    out.assignments[0].min_level, 1,
+                    out.min_levels[0], 1,
                     "{label}/{dir:?}: an unrankable key ranks as keyless and loses"
                 );
             }
@@ -2898,11 +2365,11 @@ mod tests {
             &AssignConfig::default(),
         );
         assert_eq!(
-            out.assignments[1].min_level, 0,
+            out.min_levels[1], 0,
             "the really-ranked class wins the cell"
         );
         assert_eq!(
-            out.assignments[0].min_level, 1,
+            out.min_levels[0], 1,
             "the NaN-ranked class ranks as unranked and loses it"
         );
     }
@@ -3221,7 +2688,7 @@ mod tests {
         // Control: the gate drops the core to the canonical level.
         let control = assign_levels(&table(&[core, ring]), &gsds, &cfg);
         assert_eq!(
-            control.assignments[0].min_level, 2,
+            control.min_levels[0], 2,
             "without a ladder the tiny core is gated out of every coarse level"
         );
 
@@ -3229,7 +2696,7 @@ mod tests {
         core.entry_level = Some(0);
         let laddered = assign_levels(&table(&[core, ring]), &gsds, &cfg);
         assert_eq!(
-            laddered.assignments[0].min_level, 0,
+            laddered.min_levels[0], 0,
             "an entry level must override the visibility gate"
         );
     }
@@ -3244,7 +2711,7 @@ mod tests {
 
         let mut ring = poly_deg(0, -2.0, -2.0, 2.0, 2.0);
         let control = assign_levels(&table(&[ring]), &gsds, &cfg);
-        assert_eq!(control.assignments[0].min_level, 0, "large: wins level 0");
+        assert_eq!(control.min_levels[0], 0, "large: wins level 0");
 
         // Deliberately an INTERMEDIATE level, not the finest: on a 3-level
         // plan `Some(2)` is indistinguishable from "the ladder did nothing and
@@ -3253,7 +2720,7 @@ mod tests {
         ring.entry_level = Some(1);
         let laddered = assign_levels(&table(&[ring]), &gsds, &cfg);
         assert_eq!(
-            laddered.assignments[0].min_level, 1,
+            laddered.min_levels[0], 1,
             "an entry level must also delay a feature the grid would admit"
         );
     }
@@ -3273,16 +2740,16 @@ mod tests {
 
         // Control: they contest one cell and `b` loses the coarse level.
         let control = assign_levels(&table(&[a, b]), &gsds, &cfg);
-        assert_eq!(control.assignments[0].min_level, 0);
-        assert_eq!(control.assignments[1].min_level, 1, "b loses the cell");
+        assert_eq!(control.min_levels[0], 0);
+        assert_eq!(control.min_levels[1], 1, "b loses the cell");
 
         // With `a` on the ladder it leaves the grid, so `b` wins the cell it
         // was previously denied — and `a` still appears, by its entry level.
         a.entry_level = Some(0);
         let laddered = assign_levels(&table(&[a, b]), &gsds, &cfg);
-        assert_eq!(laddered.assignments[0].min_level, 0, "a: by ladder");
+        assert_eq!(laddered.min_levels[0], 0, "a: by ladder");
         assert_eq!(
-            laddered.assignments[1].min_level, 0,
+            laddered.min_levels[1], 0,
             "b should now win the cell a vacated"
         );
     }
@@ -3302,10 +2769,10 @@ mod tests {
 
         let out = assign_levels(&table(&[big, laddered]), &gsds, &cfg);
         assert_eq!(
-            out.assignments[0].min_level, 0,
+            out.min_levels[0], 0,
             "the unlabelled feature is unaffected by another feature's ladder"
         );
-        assert_eq!(out.assignments[1].min_level, 1);
+        assert_eq!(out.min_levels[1], 1);
     }
 
     /// An entry level past the finest level clamps rather than producing a
@@ -3324,47 +2791,15 @@ mod tests {
         near.entry_level = Some(0);
         let both = assign_levels(&table(&[far, near]), &gsds, &cfg);
         assert_eq!(
-            both.assignments[1].min_level, 0,
+            both.min_levels[1], 0,
             "an in-range entry level is honoured, so the value is read"
         );
-        assert_eq!(both.assignments[0].min_level, 1, "200 clamps to the finest");
+        assert_eq!(both.min_levels[0], 1, "200 clamps to the finest");
 
         let mut p = point(0, 5.0, 5.0);
         p.entry_level = Some(200);
         let out = assign_levels(&table(&[p]), &gsds, &cfg);
-        assert_eq!(
-            out.assignments[0].min_level, 1,
-            "clamped to the finest level"
-        );
-    }
-
-    /// The memory-bounded wave scheduler must not change a laddered
-    /// assignment: entry levels are applied outside the winner passes, so
-    /// every budget agrees.
-    #[test]
-    fn ladder_assignment_is_identical_under_every_grid_budget() {
-        let gsds = [gsd(2), gsd(4), gsd(6)];
-        let cfg = AssignConfig::default();
-        let feats: Vec<AssignFeature> = (0..40)
-            .map(|i| {
-                let mut f = poly_deg(i, i as f64 * 0.5, 0.0, i as f64 * 0.5 + 0.2, 0.2);
-                if i % 3 == 0 {
-                    // Spread across levels: `i % 3` inside this branch is
-                    // always 0, so the original only ever exercised entry
-                    // level 0 — the one case where "pinned" and "coarsest"
-                    // coincide and a bug could hide.
-                    f.entry_level = Some((i % 5) as u8);
-                }
-                f
-            })
-            .collect();
-
-        let unbounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, u64::MAX, &[]);
-        let one_wave = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &[]);
-        assert_eq!(
-            unbounded.assignments, one_wave.assignments,
-            "the wave plan is scheduling only; it must not move a feature"
-        );
+        assert_eq!(out.min_levels[0], 1, "clamped to the finest level");
     }
 
     // ---- empty input --------------------------------------------------------
@@ -3372,7 +2807,7 @@ mod tests {
     #[test]
     fn empty_input_yields_empty_assignments() {
         let out = assign_levels(&table(&[]), &[gsd(4), gsd(6)], &AssignConfig::default());
-        assert!(out.assignments.is_empty());
+        assert!(out.min_levels.is_empty());
         assert_eq!(out.num_levels, 2);
         assert!(out.drawn_at_level(0).is_empty());
         assert!(out.entering_at_level(1).is_empty());
@@ -3388,9 +2823,9 @@ mod tests {
         let small = poly(1, 1000.0, 1000.0, 2000.0, 2000.0);
         let gsds = [gsd(2), gsd(6)];
         let out = assign_levels(&table(&[big, small]), &gsds, &AssignConfig::default());
-        assert_eq!(out.assignments[0].min_level, 0, "big polygon wins coarse");
+        assert_eq!(out.min_levels[0], 0, "big polygon wins coarse");
         // small is gated out at level 0 anyway, but assert it is not at level 0.
-        assert!(out.assignments[1].min_level > 0);
+        assert!(out.min_levels[1] > 0);
     }
 
     #[test]
@@ -3404,112 +2839,10 @@ mod tests {
         let out1 = assign_levels(&table(&[a, b]), &gsds, &cfg);
         let out2 = assign_levels(&table(&[b, a]), &gsds, &cfg);
         // Find level-0 winner index in each ordering; must match.
-        let w1: Vec<usize> = out1
-            .assignments
-            .iter()
-            .filter(|x| x.min_level == 0)
-            .map(|x| x.index)
-            .collect();
-        let w2: Vec<usize> = out2
-            .assignments
-            .iter()
-            .filter(|x| x.min_level == 0)
-            .map(|x| x.index)
-            .collect();
+        let w1: Vec<usize> = (out1.drawn_at_level(0).iter().map(|&p| [7, 42][p])).collect();
+        let w2: Vec<usize> = (out2.drawn_at_level(0).iter().map(|&p| [42, 7][p])).collect();
         assert_eq!(w1, w2, "winner must not depend on input order");
         assert_eq!(w1.len(), 1, "exactly one winner in the shared cell");
-    }
-
-    // ---- intra-level parallel winner pass (#534) ----------------------------
-
-    /// A contended, spatially clustered fixture: many features per cell across
-    /// many cells, so the winner pass actually has contests to resolve and the
-    /// chunk boundaries fall inside cells.
-    fn contended_fixture(n: usize) -> Vec<AssignFeature> {
-        let mut feats = Vec::with_capacity(n);
-        for i in 0..n {
-            // 97 spatial clusters, deliberately coprime with the chunk counts
-            // the tests force, so cell membership straddles chunk boundaries.
-            let c = (i % 97) as f64;
-            let jitter = ((i / 97) % 13) as f64;
-            let x = c * 3_000.0 + jitter * 40.0;
-            let y = c * 2_000.0 + jitter * 25.0;
-            let span = 300.0 + ((i * 7919) % 5_000) as f64;
-            if i % 5 == 0 {
-                feats.push(point(i, x, y));
-            } else {
-                feats.push(poly(i, x, y, x + span, y + span));
-            }
-        }
-        feats
-    }
-
-    /// The memory note on [`WINNER_BLOCK_PLACEMENT_BYTES`] quotes a per-placement
-    /// size; if the layout ever changes, the #306 accounting in the module docs
-    /// goes stale silently. Pin it.
-    #[test]
-    fn pending_placement_size_matches_the_documented_budget() {
-        assert_eq!(
-            std::mem::size_of::<(CellKey, usize)>(),
-            WINNER_BLOCK_PLACEMENT_BYTES
-        );
-    }
-
-    /// #534: the per-level cell-winner pass now splits the feature range across
-    /// threads, buckets placements by grid shard and reduces the shards in
-    /// parallel. The winner of a cell is the maximum under a strict total order,
-    /// so it may depend on neither the build nor how the range was chunked,
-    /// blocked or sharded: every shape — from "one chunk" to "one feature per
-    /// chunk", 1 shard to many, one block to many — must yield the serial
-    /// winner set exactly.
-    #[test]
-    fn parallel_winner_chunking_matches_the_serial_grid() {
-        let feats = contended_fixture(4_000);
-        let cfg = AssignConfig::default();
-
-        // Coarse levels (few cells, heavy contention) and a fine one (many
-        // cells): the two regimes the shard reduce has to balance.
-        for z in [4u32, 6, 14] {
-            let gsd_units = gsd(z);
-            for repr in [
-                Representation::Geometry,
-                Representation::Point,
-                Representation::Square,
-            ] {
-                let serial = level_winner_positions_in(
-                    &table(&feats),
-                    &cfg,
-                    gsd_units,
-                    repr,
-                    WinnerBuild::Serial,
-                );
-                assert!(!serial.is_empty(), "fixture must produce winners");
-                for chunks in [2usize, 3, 7, 16, 64, 512, 4_000] {
-                    let chunk_features = feats.len().div_ceil(chunks);
-                    for shards in [1usize, 2, 8, 64] {
-                        for block_chunks in [1usize, 3, 1_000] {
-                            let build = WinnerBuild::Sharded {
-                                chunk_features,
-                                shards,
-                                block_chunks,
-                            };
-                            let got = level_winner_positions_in(
-                                &table(&feats),
-                                &cfg,
-                                gsd_units,
-                                repr,
-                                build,
-                            );
-                            assert_eq!(
-                                got, serial,
-                                "z{z} {repr:?} {build:?}: winner set differs at {chunks} chunk(s) \
-                                 — every build must reduce to the serial result"
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// `SplitMix64` — a self-contained deterministic generator for the oracle
@@ -3617,17 +2950,17 @@ mod tests {
     }
 
     /// FNV-1a 64 over a `min_level` sequence (length-prefixed).
-    fn min_level_digest(assignments: &[FeatureAssignment]) -> u64 {
+    fn min_level_digest(min_levels: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |b: u8| {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01B3);
         };
-        for b in (assignments.len() as u64).to_le_bytes() {
+        for b in (min_levels.len() as u64).to_le_bytes() {
             eat(b);
         }
-        for a in assignments {
-            eat(a.min_level);
+        for &level in min_levels {
+            eat(level);
         }
         h
     }
@@ -3644,9 +2977,8 @@ mod tests {
     /// since this branch's merge-base, b506d94..044360d), by pasting
     /// `splitmix64` / `unit` / `oracle_fixture` / `min_level_digest` /
     /// `oracle_gsds` verbatim into that commit's test module and printing
-    /// `min_level_digest` of `assign_levels_bounded(.., grid, &[])` and of
-    /// `apply_density_budget` on top of it (default configs, EPSG:3857), for
-    /// `grid` = `u64::MAX` and `1` (identical there). Being independent of the
+    /// `min_level_digest` of its level assignment and of
+    /// `apply_density_budget` on top of it (default configs, EPSG:3857). Being independent of the
     /// #534 code, they are what `oracle_fixture_reproduces_main` holds the
     /// parallel build to. Regenerate the same way if the fixture or the
     /// assignment semantics change on purpose.
@@ -3655,19 +2987,17 @@ mod tests {
     /// Z-order, shares rounded as a running total, coarser survivors counted
     /// against their cell's share), so the budget digest is
     /// this test's own single-thread output from then on; every other pool
-    /// size and grid budget must still reproduce it.
+    /// size must still reproduce it.
     const ORACLE_CELL_WINNER_DIGEST: u64 = 0xc233_4757_b303_6e6c;
     const ORACLE_BUDGET_DIGEST: u64 = 0x553c_a0b4_32be_07af;
 
     /// #534, the end-to-end oracle: the whole assignment phase (cell-winner
     /// passes + the density-budget fold) must reproduce the pre-#534 serial
-    /// output at every pool size and grid budget.
+    /// output at every pool size.
     ///
-    /// The fixture is sized ABOVE the production cutoffs — so under a
-    /// multi-thread pool the sharded winner build ([`WinnerBuild::for_pool`])
-    /// and the parallel sorts ([`PAR_SORT_MIN_LEN`]) really run; the test
-    /// asserts that — and the 1-byte budget forces one level per wave (the
-    /// largest per-level pending block), the unbounded one a single wave.
+    /// The fixture is sized ABOVE the production cutoffs — so the winner grid
+    /// takes several chunks and the parallel sorts ([`PAR_SORT_MIN_LEN`])
+    /// really run.
     #[test]
     fn oracle_fixture_reproduces_main() {
         let feats = oracle_fixture();
@@ -3682,131 +3012,35 @@ mod tests {
             ..DensityBudgetConfig::default()
         };
 
-        // Production shapes are really exercised at this size.
-        assert!(feats.len() > WINNER_CHUNK_FEATURES);
-        let pool7 = rayon::ThreadPoolBuilder::new()
-            .num_threads(7)
-            .build()
-            .expect("thread pool");
-        pool7.install(|| {
-            assert!(matches!(
-                WinnerBuild::for_pool(feats.len(), 1),
-                WinnerBuild::Sharded { .. }
-            ));
-        });
-        let longest = gsds[..gsds.len() - 1]
-            .iter()
-            .map(|&g| {
-                level_winner_positions_in(
-                    &table(&feats),
-                    &cfg,
-                    g,
-                    Representation::Geometry,
-                    WinnerBuild::Serial,
-                )
-                .len()
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            longest >= PAR_SORT_MIN_LEN,
-            "some level's winner list must take the parallel sort ({longest})"
-        );
-
+        assert!(feats.len() > 4 * WINNER_CHUNK_FEATURES);
         for threads in [1usize, 2, 7, 16] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("thread pool");
-            for grid in [u64::MAX, 1] {
-                let (cw, budgeted) = pool.install(|| {
-                    let cw = assign_levels_bounded(&table(&feats), &gsds, &cfg, grid, &[]);
-                    let b = apply_density_budget(
-                        &cw,
-                        &table(&feats),
-                        &gsds,
-                        &cfg,
-                        &budget,
-                        GSD_TILE_BASE,
-                    );
-                    (cw, b)
-                });
-                assert_eq!(
-                    min_level_digest(&cw.assignments),
-                    ORACLE_CELL_WINNER_DIGEST,
-                    "cell-winner assignment differs from main at {threads} thread(s), \
-                     grid budget {grid}"
+            let (cw, budgeted) = pool.install(|| {
+                let features = table(&feats);
+                let cw = assign_levels(&features, &gsds, &cfg);
+                let b = apply_density_budget(
+                    cw.clone(),
+                    &features,
+                    &gsds,
+                    &cfg,
+                    &budget,
+                    GSD_TILE_BASE,
                 );
-                assert_eq!(
-                    min_level_digest(&budgeted.assignments),
-                    ORACLE_BUDGET_DIGEST,
-                    "density-budget assignment differs from main at {threads} thread(s), \
-                     grid budget {grid}"
-                );
-            }
-        }
-    }
-
-    /// #564 review: the pending-placement budget is per WAVE. A wave of `k`
-    /// levels splits `threads × chunks-per-thread` chunks between them (floor
-    /// one chunk per level), rather than every level sizing its own block from
-    /// the whole pool.
-    #[test]
-    fn pending_block_budget_is_split_across_a_wave() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(8)
-            .build()
-            .expect("thread pool");
-        let per_thread =
-            WINNER_BLOCK_BYTES_PER_THREAD / (WINNER_CHUNK_FEATURES * WINNER_BLOCK_PLACEMENT_BYTES);
-        let block = |levels: usize| match pool.install(|| WinnerBuild::for_pool(1 << 24, levels)) {
-            WinnerBuild::Sharded { block_chunks, .. } => block_chunks,
-            WinnerBuild::Serial => panic!("expected the sharded build"),
-        };
-        assert_eq!(block(1), 8 * per_thread);
-        assert_eq!(block(4), 8 * per_thread / 4);
-        assert_eq!(block(1_000), 1, "floor: one chunk per level");
-        for levels in 1..=64usize {
-            let total = block(levels) * levels;
-            assert!(
-                total <= (8 * per_thread).max(levels),
-                "{levels} level(s) hold {total} chunks"
+                (cw, b)
+            });
+            assert_eq!(
+                min_level_digest(&cw.min_levels),
+                ORACLE_CELL_WINNER_DIGEST,
+                "cell-winner assignment differs from main at {threads} thread(s)"
             );
-        }
-    }
-
-    /// #534: the wave fold is split by position range and binary-searches each
-    /// level's winner list, which only works because the lists are sorted and
-    /// the fold is a commutative min. Prove it against the straightforward
-    /// serial fold, including positions no level admits and duplicate wins.
-    #[test]
-    fn wave_fold_matches_the_serial_min_fold() {
-        let n = 10_000usize;
-        let winners: Vec<Vec<usize>> = (0..5)
-            .map(|level| {
-                let stride = level + 2;
-                (0..n).filter(|p| p % stride == level % stride).collect()
-            })
-            .collect();
-        for wave_start in [0usize, 3] {
-            let mut want = vec![9u8; n];
-            for (offset, w) in winners.iter().enumerate() {
-                let level = (wave_start + offset) as u8;
-                for &p in w {
-                    if level < want[p] {
-                        want[p] = level;
-                    }
-                }
-            }
-            for threads in [1usize, 2, 7] {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .expect("thread pool");
-                let mut got = vec![9u8; n];
-                pool.install(|| fold_wave_winners(&mut got, wave_start, &winners));
-                assert_eq!(got, want, "fold differs at {threads} thread(s)");
-            }
+            assert_eq!(
+                min_level_digest(&budgeted.min_levels),
+                ORACLE_BUDGET_DIGEST,
+                "density-budget assignment differs from main at {threads} thread(s)"
+            );
         }
     }
 
@@ -3852,8 +3086,8 @@ mod tests {
             &[gsd(0), gsd(20)],
             &AssignConfig::default(),
         );
-        assert_eq!(out.assignments[1].min_level, 0, "the +inf diagonal wins");
-        assert_eq!(out.assignments[0].min_level, 1);
+        assert_eq!(out.min_levels[1], 0, "the +inf diagonal wins");
+        assert_eq!(out.min_levels[0], 1);
 
         // Totality across NaN, +inf and finite.
         let feats = [poly(3, 0.0, 0.0, f64::NAN, 1.0), big, huge];
@@ -3923,30 +3157,19 @@ mod tests {
         let cfg = AssignConfig::default();
 
         let baseline = assign_levels(&table(&feats), &gsds, &cfg);
-        let levels_of = |a: &Assignment| -> Vec<(usize, u8)> {
-            let mut v: Vec<(usize, u8)> = a
-                .assignments
-                .iter()
-                .map(|x| (x.index, x.min_level))
-                .collect();
-            v.sort_unstable();
-            v
-        };
-        let want = levels_of(&baseline);
+        let want = baseline.min_levels;
 
         // Repeated runs must be identical (parallel merge determinism).
         for _ in 0..8 {
             let got = assign_levels(&table(&feats), &gsds, &cfg);
-            assert_eq!(levels_of(&got), want, "assignment unstable across runs");
+            assert_eq!(got.min_levels, want, "assignment unstable across runs");
         }
         // Reversed input order must yield the same per-feature levels.
         let mut rev = feats.clone();
         rev.reverse();
-        assert_eq!(
-            levels_of(&assign_levels(&table(&rev), &gsds, &cfg)),
-            want,
-            "assignment must not depend on input order",
-        );
+        let mut got = assign_levels(&table(&rev), &gsds, &cfg).min_levels;
+        got.reverse();
+        assert_eq!(got, want, "assignment must not depend on input order");
     }
 
     // ---- visibility gating per kind -----------------------------------------
@@ -3958,7 +3181,7 @@ mod tests {
         let p = point(0, 0.0, 0.0);
         let gsds = [gsd(2), gsd(6)];
         let out = assign_levels(&table(&[p]), &gsds, &AssignConfig::default());
-        assert_eq!(out.assignments[0].min_level, 0);
+        assert_eq!(out.min_levels[0], 0);
     }
 
     #[test]
@@ -3976,10 +3199,7 @@ mod tests {
         let small = poly(0, 0.0, 0.0, side, side);
         let gsds = [gsd(2), gsd(4), gsd(6)];
         let out = assign_levels(&table(&[small]), &gsds, &AssignConfig::default());
-        assert_eq!(
-            out.assignments[0].min_level, 2,
-            "polygon only visible at finest level"
-        );
+        assert_eq!(out.min_levels[0], 2, "polygon only visible at finest level");
     }
 
     #[test]
@@ -4001,9 +3221,9 @@ mod tests {
         };
         let out = assign_levels(&table(&[line, polygon]), &gsds, &cfg);
         // line: diag 3*gsd4 >= 2*gsd4 → eligible at level 0.
-        assert_eq!(out.assignments[0].min_level, 0, "line visible at level 0");
+        assert_eq!(out.min_levels[0], 0, "line visible at level 0");
         // polygon: diag 3*gsd4 < 4*gsd4 → gated at level 0, appears finer.
-        assert!(out.assignments[1].min_level > 0, "polygon gated at level 0");
+        assert!(out.min_levels[1] > 0, "polygon gated at level 0");
     }
 
     #[test]
@@ -4033,10 +3253,10 @@ mod tests {
         let gsds = [gsd(2), gsd(8)];
         let out = assign_levels(&table(&[big_null, small_key]), &gsds, &thinning_cfg());
         assert!(
-            out.assignments[0].min_level > 0,
+            out.min_levels[0] > 0,
             "null sort_key loses despite larger size"
         );
-        assert_eq!(out.assignments[1].min_level, 0, "sort_key holder wins");
+        assert_eq!(out.min_levels[1], 0, "sort_key holder wins");
     }
 
     #[test]
@@ -4058,17 +3278,14 @@ mod tests {
             ..Default::default()
         };
         let out_desc = assign_levels(&table(&[a, b]), &gsds, &desc);
-        assert_eq!(
-            out_desc.assignments[1].min_level, 0,
-            "desc: larger key wins"
-        );
+        assert_eq!(out_desc.min_levels[1], 0, "desc: larger key wins");
 
         let asc = AssignConfig {
             sort_direction: SortDirection::Asc,
             ..Default::default()
         };
         let out_asc = assign_levels(&table(&[a, b]), &gsds, &asc);
-        assert_eq!(out_asc.assignments[0].min_level, 0, "asc: smaller key wins");
+        assert_eq!(out_asc.min_levels[0], 0, "asc: smaller key wins");
     }
 
     // ---- both mode expansions -----------------------------------------------
@@ -4077,28 +3294,15 @@ mod tests {
     fn drawn_and_entering_features_of_a_level() {
         // Construct a known assignment: three features at min_levels 0,1,2.
         let out = Assignment {
-            assignments: vec![
-                FeatureAssignment {
-                    index: 10,
-                    min_level: 0,
-                },
-                FeatureAssignment {
-                    index: 11,
-                    min_level: 1,
-                },
-                FeatureAssignment {
-                    index: 12,
-                    min_level: 2,
-                },
-            ],
+            min_levels: vec![0, 1, 2],
             num_levels: 3,
         };
-        assert_eq!(out.drawn_at_level(0), vec![10]);
-        assert_eq!(out.drawn_at_level(1), vec![10, 11]);
-        assert_eq!(out.drawn_at_level(2), vec![10, 11, 12]);
-        assert_eq!(out.entering_at_level(0), vec![10]);
-        assert_eq!(out.entering_at_level(1), vec![11]);
-        assert_eq!(out.entering_at_level(2), vec![12]);
+        assert_eq!(out.drawn_at_level(0), vec![0]);
+        assert_eq!(out.drawn_at_level(1), vec![0, 1]);
+        assert_eq!(out.drawn_at_level(2), vec![0, 1, 2]);
+        assert_eq!(out.entering_at_level(0), vec![0]);
+        assert_eq!(out.entering_at_level(1), vec![1]);
+        assert_eq!(out.entering_at_level(2), vec![2]);
     }
 
     #[test]
@@ -4124,12 +3328,7 @@ mod tests {
     /// keeps all features at every level) so the *budget* alone drives counts.
     fn all_at_level_zero(n: usize, num_levels: u8) -> Assignment {
         Assignment {
-            assignments: (0..n)
-                .map(|i| FeatureAssignment {
-                    index: i,
-                    min_level: 0,
-                })
-                .collect(),
+            min_levels: vec![0; n],
             num_levels,
         }
     }
@@ -4163,7 +3362,7 @@ mod tests {
             })
             .collect();
         let kept = apply_density_budget(
-            &all_at_level_zero(feats.len(), 2),
+            all_at_level_zero(feats.len(), 2),
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4231,16 +3430,13 @@ mod tests {
             .map(|(i, &(x, y))| point(i, x, y))
             .collect();
         let assignment = Assignment {
-            assignments: (0..feats.len())
-                .map(|index| FeatureAssignment {
-                    index,
-                    min_level: u8::from(index < 16_000 && index % 4 != 0),
-                })
+            min_levels: (0..feats.len())
+                .map(|i| u8::from(i < 16_000 && i % 4 != 0))
                 .collect(),
             num_levels: 3,
         };
         let out = apply_density_budget(
-            &assignment,
+            assignment,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4298,7 +3494,7 @@ mod tests {
         };
         let run = |feats: &[AssignFeature], cfg: &DensityBudgetConfig| {
             apply_density_budget(
-                &all_at_level_zero(feats.len(), num_levels),
+                all_at_level_zero(feats.len(), num_levels),
                 &table(feats),
                 &gsds,
                 &AssignConfig::default(),
@@ -4308,14 +3504,11 @@ mod tests {
         };
         let out = run(&mixed, &points_only);
         // Every polygon keeps its cell-winner level (0 here).
-        assert!(out.assignments[4096..].iter().all(|a| a.min_level == 0));
+        assert!(out.min_levels[4096..].iter().all(|&l| l == 0));
         // The points get exactly the budget they would get alone.
         let alone = run(&points, &budget_cfg(true, 2.0, 1.0));
-        let mixed_points: Vec<u8> = out.assignments[..4096]
-            .iter()
-            .map(|a| a.min_level)
-            .collect();
-        let alone_points: Vec<u8> = alone.assignments.iter().map(|a| a.min_level).collect();
+        let mixed_points: Vec<u8> = out.min_levels[..4096].to_vec();
+        let alone_points: Vec<u8> = alone.min_levels.clone();
         assert_eq!(mixed_points, alone_points);
         assert!(
             mixed_points.iter().any(|&l| l > 0),
@@ -4324,7 +3517,7 @@ mod tests {
         // With no budgeted feature at all, the budget is the identity.
         let polys = &mixed[4096..];
         let none = run(polys, &points_only);
-        assert!(none.assignments.iter().all(|a| a.min_level == 0));
+        assert!(none.min_levels.iter().all(|&l| l == 0));
     }
 
     /// #850: 8 × 8 super-cells are one tile of the level, in either CRS, so
@@ -4396,7 +3589,7 @@ mod tests {
         let gsds: Vec<f64> = (10..15).map(gsd).collect();
         let finest = gsds.len() - 1;
         let out = apply_density_budget(
-            &all_at_level_zero(feats.len(), gsds.len() as u8),
+            all_at_level_zero(feats.len(), gsds.len() as u8),
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4404,9 +3597,9 @@ mod tests {
             GSD_TILE_BASE,
         );
         let empty = |level: usize| {
-            out.assignments[20_000..]
+            out.min_levels[20_000..]
                 .chunks(7)
-                .filter(|g| g.iter().all(|a| a.min_level as usize > level))
+                .filter(|g| g.iter().all(|&l| l as usize > level))
                 .count()
         };
         assert_eq!(empty(finest - 2), 0, "a group due 1.12 points is empty");
@@ -4435,7 +3628,7 @@ mod tests {
         let base = all_at_level_zero(n, num_levels);
 
         let out = apply_density_budget(
-            &base,
+            base,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4478,7 +3671,7 @@ mod tests {
         let base = all_at_level_zero(n, 2);
 
         let out = apply_density_budget(
-            &base,
+            base,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4489,11 +3682,7 @@ mod tests {
         // Budget(0) = 1024/2 = 512 < 1024 → binds.
         assert_eq!(out.drawn_at_level(0).len(), 512, "level-0 budget");
         // All high-key features present at the coarsest level.
-        let high_at_0 = out
-            .assignments
-            .iter()
-            .filter(|a| a.index < high && a.min_level == 0)
-            .count();
+        let high_at_0 = out.min_levels[..high].iter().filter(|&&l| l == 0).count();
         assert_eq!(
             high_at_0, high,
             "all high-priority features survive the cut"
@@ -4519,7 +3708,7 @@ mod tests {
         let base = all_at_level_zero(n, 2);
 
         let out = apply_density_budget(
-            &base,
+            base,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4528,11 +3717,7 @@ mod tests {
         );
 
         // Budget(0) = 640/2 = 320 → binds.
-        let a_kept = out
-            .assignments
-            .iter()
-            .filter(|a| a.index < a_n && a.min_level == 0)
-            .count();
+        let a_kept = out.min_levels[..a_n].iter().filter(|&&l| l == 0).count();
 
         // A global priority cut (top 320 across everything) keeps far fewer A.
         let mut order: Vec<usize> = (0..n).collect();
@@ -4559,7 +3744,7 @@ mod tests {
         let gsds: Vec<f64> = (0..num_levels).map(|z| gsd(z as u32)).collect();
         let base = all_at_level_zero(n, num_levels);
         let out = apply_density_budget(
-            &base,
+            base,
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4584,7 +3769,7 @@ mod tests {
             .collect();
         let gsds: Vec<f64> = (0..num_levels).map(|z| gsd(z as u32)).collect();
         let out = apply_density_budget(
-            &all_at_level_zero(n, num_levels),
+            all_at_level_zero(n, num_levels),
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
@@ -4607,17 +3792,14 @@ mod tests {
         let gsds = [gsd(2), gsd(4), gsd(6)];
         let cw = assign_levels(&table(&feats), &gsds, &AssignConfig::default());
         let out = apply_density_budget(
-            &cw,
+            cw.clone(),
             &table(&feats),
             &gsds,
             &AssignConfig::default(),
             &budget_cfg(false, 2.0, 1.5),
             GSD_TILE_BASE,
         );
-        assert_eq!(
-            cw.assignments, out.assignments,
-            "disabled budget must be an identity"
-        );
+        assert_eq!(cw, out, "disabled budget must be an identity");
     }
 
     // ---- #565: Priority is derived, not stored ------------------------------
@@ -4912,7 +4094,7 @@ mod tests {
         let config = AssignConfig::default();
         let cw = assign_levels(&table(&feats), &gsds, &config);
         let out = apply_density_budget(
-            &cw,
+            cw.clone(),
             &table(&feats),
             &gsds,
             &config,
@@ -4920,7 +4102,7 @@ mod tests {
             GSD_TILE_BASE,
         );
         assert_ne!(
-            cw.assignments, out.assignments,
+            cw, out,
             "fixture no longer exercises a binding density budget"
         );
 
@@ -4928,7 +4110,7 @@ mod tests {
         // every feature the cell-winner pass admits anywhere reaches) both ways.
         let level = gsds.len() - 2;
         let cands: Vec<usize> = (0..feats.len())
-            .filter(|&i| (cw.assignments[i].min_level as usize) <= level)
+            .filter(|&i| (cw.min_levels[i] as usize) <= level)
             .collect();
         assert!(
             cands.len() > 20_000,
@@ -4938,8 +4120,8 @@ mod tests {
         let available = cands.len() / 3;
         let gamma = DensityBudgetConfig::default().gamma;
         let derived = select_budget_survivors(
-            &cands,
-            &[],
+            cands.par_iter().copied(),
+            rayon::iter::empty(),
             (available, 0.0),
             &table(&feats),
             config.sort_direction,
@@ -5072,12 +4254,12 @@ mod tests {
             &AssignConfig::default(),
         );
         assert_eq!(
-            out.assignments[0].min_level, 0,
+            out.min_levels[0], 0,
             "PIN: inflated antimeridian bbox promotes a 0.2°-wide feature \
              to the coarsest level"
         );
         assert_eq!(
-            out.assignments[1].min_level, 1,
+            out.min_levels[1], 1,
             "the same feature at its true extent is visibility-gated to the \
              finest level"
         );
@@ -5094,139 +4276,13 @@ mod tests {
         let gsds = [gsd(2), gsd(6)];
         let out = assign_levels(&table(&[antimeridian, local]), &gsds, &thinning_cfg());
         assert_eq!(
-            out.assignments[0].min_level, 0,
+            out.min_levels[0], 0,
             "PIN: antimeridian feature wins the prime-meridian cell"
         );
         assert_eq!(
-            out.assignments[1].min_level, 1,
+            out.min_levels[1], 1,
             "PIN: genuine prime-meridian feature is displaced to the finest \
              level by the antimeridian feature's inflated priority"
-        );
-    }
-
-    // ---- #306: memory-bounded winner-grid waves -----------------------------
-
-    #[test]
-    fn plan_waves_single_when_under_budget() {
-        // Everything fits in one wave → identical to the pre-#306 all-at-once
-        // parallel build.
-        assert_eq!(plan_level_waves(&[100, 200, 300], 1_000), vec![0..3]);
-        // Exactly at budget still fits.
-        assert_eq!(plan_level_waves(&[100, 200, 300], 600), vec![0..3]);
-        // No levels → no waves.
-        assert!(plan_level_waves(&[], 1).is_empty());
-    }
-
-    #[test]
-    fn plan_waves_splits_preserving_order_with_min_one_level() {
-        // Budget smaller than any single level: one wave per level (a level
-        // never splits — its grid must be materialized whole).
-        assert_eq!(
-            plan_level_waves(&[500, 500, 500], 100),
-            vec![0..1, 1..2, 2..3]
-        );
-        // Mixed sizes: greedy coarse→fine packing, order preserved.
-        assert_eq!(
-            plan_level_waves(&[100, 100, 300, 50], 250),
-            vec![0..2, 2..3, 3..4]
-        );
-        // Saturating: absurd estimates never panic; a finite budget splits them.
-        assert_eq!(
-            plan_level_waves(&[u64::MAX, u64::MAX], u64::MAX - 1),
-            vec![0..1, 1..2]
-        );
-    }
-
-    #[test]
-    fn grid_estimate_caps_entries_at_feature_count() {
-        // A tiny cell over a huge extent would imply astronomically many cells,
-        // but a grid can never hold more entries than there are features.
-        let cfg = AssignConfig::default();
-        let est = estimate_level_grid_bytes(&cfg, 1.0, (1e12, 1e12), &[1_000, 0, 0]);
-        assert_eq!(est, 1_000 * GRID_ENTRY_EST_BYTES);
-        // No features → no grid.
-        assert_eq!(
-            estimate_level_grid_bytes(&cfg, 1.0, (1e12, 1e12), &[0, 0, 0]),
-            0
-        );
-    }
-
-    #[test]
-    fn grid_estimate_extent_bound_binds_at_coarse_levels() {
-        // A coarse cell over a small extent bounds the grid by cell count, not
-        // feature count: 1M points in a 10×10-cell extent ≈ ~121 cells.
-        let cfg = AssignConfig {
-            point_thinning: 1.0,
-            ..AssignConfig::default()
-        };
-        let est = estimate_level_grid_bytes(&cfg, 100.0, (1_000.0, 1_000.0), &[1_000_000, 0, 0]);
-        assert_eq!(est, 121 * GRID_ENTRY_EST_BYTES);
-        let fine = estimate_level_grid_bytes(&cfg, 10.0, (1_000.0, 1_000.0), &[1_000_000, 0, 0]);
-        assert!(fine > est, "finer GSD ⇒ more cells ⇒ larger estimate");
-    }
-
-    #[test]
-    fn bounded_waves_match_unbounded_assignment() {
-        // A scattered mix of kinds and sizes across several levels. A 1-byte
-        // grid budget forces one level per wave (fully serialized build); the
-        // resulting assignment must be identical to the unbounded single-wave
-        // build — the wave schedule is pure scheduling, never policy.
-        let mut feats: Vec<AssignFeature> = Vec::new();
-        let mut idx = 0usize;
-        for c in 0..40 {
-            let base = c as f64 * 7_000.0;
-            for k in 0..25 {
-                let span = 150.0 + (k as f64) * 400.0;
-                feats.push(poly(idx, base, base, base + span, base + span));
-                idx += 1;
-                feats.push(point(idx, base + k as f64 * 31.0, base + k as f64 * 17.0));
-                idx += 1;
-            }
-        }
-        let gsds = [gsd(2), gsd(5), gsd(8), gsd(11), gsd(14)];
-        let cfg = AssignConfig::default();
-
-        let unbounded = assign_levels(&table(&feats), &gsds, &cfg);
-        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &[]);
-        assert_eq!(unbounded.assignments, bounded.assignments);
-        assert_eq!(unbounded.num_levels, bounded.num_levels);
-
-        // An intermediate budget (some multi-level waves) must also match.
-        let mid_budget = 200 * GRID_ENTRY_EST_BYTES;
-        let mid = assign_levels_bounded(&table(&feats), &gsds, &cfg, mid_budget, &[]);
-        assert_eq!(unbounded.assignments, mid.assignments);
-    }
-
-    /// #306 × #317: the wave schedule is pure scheduling under banding too —
-    /// a 1-byte budget (one level per wave, serialized) must produce the
-    /// identical banded assignment as the unbounded single-wave build.
-    #[test]
-    fn bounded_waves_match_unbounded_banded_assignment() {
-        let mut feats: Vec<AssignFeature> = Vec::new();
-        for i in 0..200 {
-            let base = (i % 20) as f64 * 0.01;
-            feats.push(poly_deg(
-                i,
-                base,
-                base,
-                base + 0.0005 + (i as f64) * 1e-6,
-                base + 0.0005,
-            ));
-        }
-        let gsds = [gsd(2), gsd(5), gsd(8), gsd(12)];
-        let cfg = AssignConfig::default();
-        let reprs = [
-            Representation::Point,
-            Representation::Point,
-            Representation::Square,
-            Representation::Geometry,
-        ];
-        let unbounded = assign_levels_banded(&table(&feats), &gsds, &cfg, &reprs);
-        let bounded = assign_levels_bounded(&table(&feats), &gsds, &cfg, 1, &reprs);
-        assert_eq!(unbounded.assignments, bounded.assignments);
-        assert!(
-            unbounded.assignments.iter().any(|a| a.min_level == 0),
-            "point band must admit coarse winners"
         );
     }
 
@@ -5243,7 +4299,7 @@ mod tests {
 
         let plain = assign_levels(&table(&[small]), &gsds, &cfg);
         assert_eq!(
-            plain.assignments[0].min_level, 1,
+            plain.min_levels[0], 1,
             "precondition: gated out of the coarse level without a band"
         );
 
@@ -5254,7 +4310,7 @@ mod tests {
             &[Representation::Point, Representation::Geometry],
         );
         assert_eq!(
-            banded.assignments[0].min_level, 0,
+            banded.min_levels[0], 0,
             "point-band level must admit the sub-gate polygon"
         );
     }
@@ -5268,13 +4324,12 @@ mod tests {
         let gsds = [gsd(2), gsd(6), gsd(12)];
         let cfg = AssignConfig::default();
         assert_eq!(
-            assign_levels(&table(&feats), &gsds, &cfg).assignments,
-            assign_levels_banded(&table(&feats), &gsds, &cfg, &[]).assignments
+            assign_levels(&table(&feats), &gsds, &cfg),
+            assign_levels_banded(&table(&feats), &gsds, &cfg, &[])
         );
         assert_eq!(
-            assign_levels(&table(&feats), &gsds, &cfg).assignments,
+            assign_levels(&table(&feats), &gsds, &cfg),
             assign_levels_banded(&table(&feats), &gsds, &cfg, &[Representation::Geometry; 3])
-                .assignments
         );
     }
 
@@ -5294,14 +4349,14 @@ mod tests {
             &cfg,
             &[Representation::Point, Representation::Geometry],
         );
-        let coarse = out.assignments.iter().filter(|x| x.min_level == 0).count();
+        let coarse = out.drawn_at_level(0).len();
         assert_eq!(
             coarse, 1,
             "one winner per point-grid cell at the band level"
         );
         // The larger polygon (bigger diag) wins the cell.
-        assert_eq!(out.assignments[0].min_level, 0);
-        assert_eq!(out.assignments[1].min_level, 1);
+        assert_eq!(out.min_levels[0], 0);
+        assert_eq!(out.min_levels[1], 1);
     }
 
     #[test]
@@ -5317,7 +4372,7 @@ mod tests {
 
         let plain = assign_levels(&table(&[a, b]), &gsds, &cfg);
         assert!(
-            plain.assignments.iter().all(|x| x.min_level == 1),
+            plain.min_levels.iter().all(|&l| l == 1),
             "precondition: both gated out of the coarse level without a band"
         );
 
@@ -5328,10 +4383,10 @@ mod tests {
             &[Representation::Square, Representation::Geometry],
         );
         assert!(
-            square_band.assignments.iter().all(|x| x.min_level == 0),
+            square_band.min_levels.iter().all(|&l| l == 0),
             "square band must admit both tiny polygons (polygon grid cells \
              differ): {:?}",
-            square_band.assignments
+            square_band.min_levels
         );
 
         let point_band = assign_levels_banded(
@@ -5341,11 +4396,7 @@ mod tests {
             &[Representation::Point, Representation::Geometry],
         );
         assert_eq!(
-            point_band
-                .assignments
-                .iter()
-                .filter(|x| x.min_level == 0)
-                .count(),
+            point_band.drawn_at_level(0).len(),
             1,
             "point band thins the same pair on the coarser point grid"
         );
@@ -5368,7 +4419,7 @@ mod tests {
             &cfg,
             &[Representation::Point, Representation::Geometry],
         );
-        assert_eq!(plain.assignments, banded.assignments);
+        assert_eq!(plain, banded);
     }
 
     // ---- #930: brute-force oracle -------------------------------------------
@@ -5587,21 +4638,26 @@ mod tests {
             let (won, kept) = brute_force(&feats, &gsds, &cfg, &bands, &budget, gsd_base);
             let features = table(&feats);
             let cw = assign_levels_banded(&features, &gsds, &cfg, &bands);
-            proptest::prop_assert_eq!(&levels_of(&cw), &won, "cell winners");
-            let out = apply_density_budget(&cw, &features, &gsds, &cfg, &budget, gsd_base);
-            proptest::prop_assert_eq!(&levels_of(&out), &kept, "budget");
+            proptest::prop_assert_eq!(&cw.min_levels, &won, "cell winners");
+            let out = apply_density_budget(cw.clone(), &features, &gsds, &cfg, &budget, gsd_base);
+            proptest::prop_assert_eq!(&out.min_levels, &kept, "budget");
 
-            // The sharded build, which these sizes would not reach.
+            // Chunks and blocks far smaller than these sizes would fill.
             let (chunk_features, shards, block_chunks) = shape;
-            let build = WinnerBuild::Sharded { chunk_features, shards: 1 << shards, block_chunks };
-            for (level, &g) in gsds.iter().enumerate() {
-                let winners = |b| level_winner_positions_in(&features, &cfg, g, bands[level], b);
-                proptest::prop_assert_eq!(winners(build), winners(WinnerBuild::Serial));
+            let shape = GridShape { chunk_features, shards: 1 << shards, block_chunks };
+            for (level, &gsd_units) in gsds.iter().enumerate() {
+                let cells = LevelCells {
+                    features: &features, config: &cfg, gsd_units, repr: bands[level],
+                };
+                let winners = |shape| {
+                    let won = std::sync::Mutex::new(Vec::new());
+                    for_each_winner(&cells, shape, |pos| won.lock().unwrap().push(pos));
+                    let mut won = won.into_inner().unwrap();
+                    won.sort_unstable();
+                    won
+                };
+                proptest::prop_assert_eq!(winners(shape), winners(GridShape::for_pool()));
             }
         }
-    }
-
-    fn levels_of(a: &Assignment) -> Vec<u8> {
-        a.assignments.iter().map(|a| a.min_level).collect()
     }
 }

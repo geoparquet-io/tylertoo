@@ -476,10 +476,9 @@ fn coalesce_chains<'g>(
                 .enumerate()
                 .map(|(pos, (_, f))| AssignFeature { index: pos, ..*f })
                 .collect();
-            let cands: Vec<usize> = (0..survivors.len()).collect();
             let mut chosen = super::assign::select_budget_survivors(
-                &cands,
-                &[],
+                (0..survivors.len()).into_par_iter(),
+                rayon::iter::empty(),
                 (max_chains, 0.0),
                 &feats,
                 config.sort_direction,

@@ -16,10 +16,11 @@
 //! The assignment is **not** a per-feature function. It threads dataset-wide
 //! fold state:
 //!
-//! - [`assign_levels_bounded`] walks levels coarse → fine carrying a running
-//!   `kept_count` across levels;
-//! - [`apply_density_budget`] water-fills a 128 × GSD super-cell budget over
-//!   **all** candidates of a level (see `assign.rs`);
+//! - [`assign_levels_banded`] gives a cell to the best of **all** the features
+//!   in it;
+//! - [`apply_density_budget`] walks levels coarse → fine carrying a running
+//!   `kept_count`, and water-fills a 128 × GSD super-cell budget over **all**
+//!   candidates of a level (see `assign.rs`);
 //! - the entry-zoom ladder dense-ranks the **global** distinct values of its
 //!   column (`ladder.rs`);
 //! - the Q1 ranking auto-detection picks its column from a **global**
@@ -73,7 +74,7 @@
 //! ladder's footer block (`entry_zoom`, #446): a `--plan` run never sees the
 //! column values, so it stamps the block it loaded.
 //!
-//! [`assign_levels_bounded`]: super::assign::assign_levels_bounded
+//! [`assign_levels_banded`]: super::assign::assign_levels_banded
 //! [`apply_density_budget`]: super::assign::apply_density_budget
 
 use std::collections::{BTreeMap, HashMap};

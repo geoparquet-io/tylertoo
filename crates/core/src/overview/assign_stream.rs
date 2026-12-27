@@ -7,11 +7,11 @@
 //! computed while pass 1 reads, keeping only the per-row byte (`min_levels`),
 //! the per-cell incumbents of the line grids, and the accumulator's patches.
 //!
-//! Byte identity with [`super::assign::assign_levels_bounded`] rests on:
+//! Byte identity with [`super::assign::assign_levels_banded`] rests on:
 //! - the per-level placement is the same [`place_feature`];
 //! - a cell's contests run in ascending row order, as the table's do, and the
 //!   contest is the same strict [`Priority::beats`];
-//! - the fold takes the coarsest level a row wins, as `fold_wave_winners`;
+//! - the fold takes the coarsest level a row wins, as the table's does;
 //! - the accumulator is the same [`LevelAccumulator`], fed in row order.
 //!
 //! The path is chosen in the preflight ([`AssignPath::decide`]) and never
