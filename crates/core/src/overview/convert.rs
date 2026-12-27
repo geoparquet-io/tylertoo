@@ -5656,7 +5656,7 @@ impl Pass1Price {
         bytes_per_row: PASS1_BYTES_PER_ROW,
         required_per_row: FeatureTable::BASE_BYTES_PER_ROW,
         factor: PASS1_RECOMMENDED_FACTOR,
-        holds: "the first-pass feature table",
+        holds: "the first-pass feature table at its largest",
     };
 
     /// The streamed path (#928) at its per-row floor
@@ -5824,7 +5824,7 @@ fn pass1_memory_warn_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     let floor_over = if estimated_bytes > limit.bytes {
-        format!(" Memory for {} alone is over it.", price.holds)
+        format!(" By itself, memory for {} may be over it.", price.holds)
     } else {
         String::new()
     };
@@ -5895,7 +5895,7 @@ fn pass1_memory_floor_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     format!(
-        "Memory preflight failed. The row count is exact. Memory for {} alone \
+        "Memory preflight failed. The row count is exact. By itself, memory for {} \
          exceeds the hard cgroup limit, so this run cannot fit. {}",
         price.holds,
         pass1_memory_calculation(
@@ -9391,7 +9391,7 @@ mod tests {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
         assert!(!msg.contains("upper bound"), "{msg}");
-        assert!(!msg.contains("alone is over it"), "{msg}");
+        assert!(!msg.contains("By itself, memory"), "{msg}");
 
         let filtered = pass1_memory_warn_message(
             Pass1Price::TABLE,
@@ -9407,7 +9407,7 @@ mod tests {
         for want in [
             "TYLERTOO_AUTO_MEM_LIMIT_BYTES override",
             "upper bound",
-            "alone is over it",
+            "By itself, memory",
         ] {
             assert!(filtered.contains(want), "missing {want:?}: {filtered}");
         }
