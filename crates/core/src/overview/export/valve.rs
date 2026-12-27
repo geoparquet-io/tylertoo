@@ -794,9 +794,10 @@ pub(super) fn merge_to_fit(
         if coarser || no_borders || (level == last && extent == grid) {
             if grid / 2 >= MIN_VALVE_EXTENT {
                 (extent, level) = (grid / 2, last);
-            } else if no_borders && fit <= 0.0 {
+            } else if no_borders && fit <= 0.0 && !pass.merged.iter().any(|m| m.is_line()) {
                 // One feature's tags would not make it fit either, and of one
-                // feature nothing could be dropped.
+                // feature nothing could be dropped. Lines all join instead,
+                // since that keeps them.
                 break;
             } else {
                 level.mingap = coalesce_valve::GAP_NONE;

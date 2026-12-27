@@ -478,32 +478,77 @@ fn a_collection_keeps_its_kinds_when_redrawn() {
     }
 }
 
-/// A tile of lines alone over its limit keeps as many of them apart as fit,
-/// rather than the layer as one feature.
-#[test]
-fn an_oversized_tile_of_lines_keeps_features() {
-    let mut members = dense_members(3_000);
-    for (i, m) in members.iter_mut().enumerate() {
-        let (x, y) = ((i % 60) as f64, (i / 60) as f64);
-        let at = |dx: f64, dy: f64| ((x + dx) * 0.01, (y + dy) * 0.01);
-        m.geom = geo::LineString::from(vec![at(0.0, 0.0), at(0.5, 0.9), at(0.8, 0.1)]).into();
+/// The total length of the lines of a tile, in shares of its side.
+fn line_length(mvt: &TileMvt) -> f64 {
+    let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+    let mut sum = 0.0;
+    for layer in tile.layers {
+        let extent = f64::from(layer.extent());
+        let line = crate::vector_tile::tile::GeomType::Linestring;
+        for f in layer.features.iter().filter(|f| f.r#type() == line) {
+            let mut words = f.geometry.iter().copied();
+            while let Some(command) = words.next() {
+                for _ in 0..command >> 3 {
+                    let mut step = || f64::from(crate::mvt::zigzag_decode(words.next().unwrap()));
+                    let step = step().hypot(step());
+                    // Only a move leaves no line.
+                    sum += if command & 7 == 1 { 0.0 } else { step / extent };
+                }
+            }
+        }
     }
-    for limit in [40_000, 30_000, 20_000] {
-        let mvt = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tile_box(TileCoord::new(0, 0, 0)),
-            &ExportOptions {
-                tile_size_limit: Some(limit),
-                compressed_tile_size_limit: None,
-                ..Default::default()
-            },
-            &[],
-            &mut FillTally::default(),
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        assert!(mvt.data.len() <= limit);
-        assert!(mvt.features > 1, "{limit}: {:?}", mvt.valve);
+    sum
+}
+
+/// A tile that merging cannot make fit keeps every line it has, as one feature
+/// over the limit if it comes to that, whether polygons lie beside them or not.
+#[test]
+fn an_oversized_tile_keeps_the_length_of_its_lines() {
+    let unit = WORLD / 4096.0;
+    for polygons in [0, 1] {
+        let mut members = dense_members(3_000);
+        for (i, m) in members.iter_mut().enumerate() {
+            let (x, y) = ((i % 60) as f64 * 64.0, (i / 60) as f64 * 64.0);
+            let at = |dx: f64, dy: f64| geo::coord! { x: (x + dx - 2000.0) * unit, y: (y + dy - 2000.0) * unit };
+            m.geom = if i % 3 < polygons {
+                geo::Rect::new(at(4.0, 4.0), at(36.0, 36.0))
+                    .to_polygon()
+                    .into()
+            } else {
+                geo::LineString::new(vec![at(0.0, 0.0), at(16.0, 48.0), at(48.0, 8.0)]).into()
+            };
+            m.bbox = GapBox::of(&m.geom);
+        }
+        let tile = |limit| {
+            encode_tile(
+                &test_gzip_cache(),
+                &members,
+                &tile_box(TileCoord::new(0, 0, 0)),
+                &ExportOptions {
+                    tile_size_limit: limit,
+                    compressed_tile_size_limit: None,
+                    ..Default::default()
+                },
+                &[],
+                &mut FillTally::default(),
+                &crate::diagnostics::Diagnostics::default(),
+            )
+        };
+        let all = line_length(&tile(None));
+        assert!(all > 10.0);
+        for limit in [60_000, 50_000, 40_000, 34_000, 30_000, 10_000] {
+            let mvt = tile(Some(limit));
+            let kept = line_length(&mvt) / all;
+            assert!(
+                kept > 0.98,
+                "{polygons} in 3 at {limit}: {kept} {:?}",
+                mvt.valve
+            );
+            if polygons == 0 && limit == 10_000 {
+                assert_eq!((mvt.features, mvt.valve.dropped), (1, 0));
+                assert!(mvt.valve.over_limit_merged, "{:?}", mvt.valve);
+            }
+        }
     }
 }
 

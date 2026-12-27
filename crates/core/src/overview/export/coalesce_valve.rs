@@ -276,6 +276,10 @@ impl Partners {
     /// the share it erases of all that merging can. [`GAP_NONE`] if no
     /// threshold leaves so few.
     pub(super) fn for_vertices(&self, vertices: &[((i32, i32), u32)], fraction: f64) -> (u64, f64) {
+        if vertices.is_empty() {
+            // Lines only: joining them erases nothing, so all of them may.
+            return (GAP_NONE, 0.0);
+        }
         let mut erased: Vec<(u64, usize)> = Vec::new();
         for place in vertices.chunk_by(|a, b| a.0 == b.0) {
             let first = place[0].1 as usize;
@@ -365,6 +369,10 @@ impl Merged<'_> {
         let mut members = self.members.clone();
         members.sort_by_cached_key(|&i| self.ordered[i].bbox.curve_key(0));
         members
+    }
+
+    pub(super) fn is_line(&self) -> bool {
+        merge_kind(&self.target.geom) == Some(MergeKind::Line)
     }
 
     pub(super) fn is_polygon(&self) -> bool {
@@ -1211,12 +1219,17 @@ mod tests {
         }
     }
 
-    /// Lines have no borders to erase: no threshold saves anything.
+    /// Without a polygon there is no border to spare, and joining is all that
+    /// is left; polygons that share none have none to erase.
     #[test]
-    fn a_tile_without_polygons_has_no_borders() {
+    fn a_tile_without_borders_is_told_from_one_without_polygons() {
         let (m, _) = member(0, square(0.0), 0, 0);
-        let (_, of_borders) = Partners::of(&[&m]).for_vertices(&[], 0.5);
-        assert!(of_borders.is_infinite());
+        let partners = Partners::of(&[&m]);
+        assert_eq!(partners.for_vertices(&[], 0.5), (GAP_NONE, 0.0));
+        for fraction in [0.5, 1.0] {
+            let (at, of_borders) = partners.for_vertices(&[((0, 0), 0)], fraction);
+            assert_eq!((at, of_borders), (GAP_NONE, f64::INFINITY));
+        }
     }
 
     /// The same tile comes out the same: which of the surplus is undone does
