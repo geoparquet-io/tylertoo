@@ -113,8 +113,8 @@ pub(crate) const RESERVED_COLUMNS: [&str; 3] = [CELL_COLUMN, POINT_COUNT_COLUMN,
 /// The export options a cell table is tiled with, from the run's: `tiles`
 /// and `pyramid` both tile their cell tables with these. A cell table
 /// holds `cell`, `point_count`, its accumulators and category counts,
-/// never a feature column. So a `--feature-order` or `--string-property`
-/// (#942) applies where the table holds its column, as on the layer's
+/// never a feature column. So a `--feature-order`, `--string-property`
+/// (#942) or `--property-min-zoom` (#794) applies where the table holds its column, as on the layer's
 /// feature zooms, and the others name feature columns; there is no
 /// feature id, and the property selection is the feature bands' (the
 /// table writes only its rollups). The merged archive's metadata is the

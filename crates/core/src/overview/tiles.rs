@@ -2088,27 +2088,21 @@ fn check_cell_only_columns(
             }));
         }
     }
-    let kept = &features.string_properties;
-    let left = |name: &&String| !kept.contains(name) && lacks(name);
-    if let Some(name) = export.string_properties.iter().find(left) {
-        return Err(TilesError::ExportColumns(
-            ExportError::UnknownStringProperty {
-                name: name.clone(),
-                available: available(),
-            },
-        ));
-    }
-    let kept = |name: &String| (features.property_min_zooms.iter()).any(|r| r.name == *name);
-    let mut rules = export.property_min_zooms.iter().map(|rule| &rule.name);
-    if let Some(name) = rules.find(|name| !kept(name) && lacks(name)) {
-        return Err(TilesError::ExportColumns(
-            ExportError::UnknownPropertyMinZoom {
-                name: name.clone(),
-                available: available(),
-            },
-        ));
-    }
-    Ok(())
+    let texts = &features.string_properties;
+    let text = (export.string_properties.iter()).find(|name| !texts.contains(name) && lacks(name));
+    let rules = &features.property_min_zooms;
+    let rule = (export.property_min_zooms.iter()).find(|r| !rules.contains(r) && lacks(&r.name));
+    Err(TilesError::ExportColumns(match (text, rule) {
+        (Some(name), _) => ExportError::UnknownStringProperty {
+            name: name.clone(),
+            available: available(),
+        },
+        (None, Some(rule)) => ExportError::UnknownPropertyMinZoom {
+            name: rule.name.clone(),
+            available: available(),
+        },
+        (None, None) => return Ok(()),
+    }))
 }
 
 /// The run that tiles one zoom's cell table: the parent's export and temp
