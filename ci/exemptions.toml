@@ -30,7 +30,7 @@ reason = "Writes the overview and archive to disk in the timed closure: syscall-
 reason = "export_pmtiles writes the archive to disk in the timed closure: syscall-dominated in simulation (#799, #805)."
 
 [codspeed.assign]
-reason = "assign_levels_bounded wakes rayon workers in the timed closure: syscall-dominated in simulation (#799, #805; see benches/pipeline.rs)."
+reason = "assign_levels wakes rayon workers in the timed closure: syscall-dominated in simulation (#799, #805; see benches/pipeline.rs)."
 
 [codspeed.assign_scaling]
 reason = "A plain wall-clock thread-scaling harness (harness = false, no Criterion groups); nothing for CodSpeed to measure."

@@ -42,7 +42,7 @@ covers = "Arrow columnar decode: `from_arrow_array` and `extract_geometries_from
 [bench.assign]
 kind = "syscall"
 paths = ['crates/core/src/overview/(assign|level)\.rs']
-covers = "`assign_levels_bounded` and `apply_density_budget` at a fixed, CI-sized feature count"
+covers = "`assign_levels` and `apply_density_budget` at a fixed, CI-sized feature count"
 
 [bench.simplify_cascade]
 kind = "cpu"

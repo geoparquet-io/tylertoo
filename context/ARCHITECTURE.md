@@ -453,9 +453,10 @@ Pass 1 and the assignment can be **persisted and replayed** (`plan_state.rs`,
   input and depends on nothing the write side does, so re-running with
   different write-side knobs should not pay for it twice.
 - *Sharding consistency (the load-bearing one).* The assignment is **not** a
-  per-feature function: `apply_density_budget` water-fills a 128 × GSD
-  super-cell budget over *every* candidate of a level, `assign_levels_bounded`
-  walks levels coarse → fine carrying a running `kept_count`, the entry-zoom
+  per-feature function: `assign_levels_banded` gives a cell to the best of
+  *every* feature in it, `apply_density_budget` walks levels coarse → fine
+  carrying a running `kept_count` and water-fills a 128 × GSD super-cell
+  budget over *every* candidate of a level, the entry-zoom
   ladder dense-ranks the *global* distinct values of its column, and the Q1
   auto-detection picks its column from a global vocabulary scan. A shard that
   recomputed the assignment locally would fold over its own subset and reach a
