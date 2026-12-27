@@ -60,18 +60,26 @@ ln -s "$repo/tests/fixtures/realdata" "$wt/tests/fixtures/realdata"
 base_targets=$(awk '/^\[\[bench\]\]/{b=1; next} b && /^name *=/{gsub(/^name *= *"|"$/, ""); print; b=0}' \
   "$wt/crates/core/Cargo.toml")
 
+# Both sides build this checkout's CI features (no dhat-heap, #950), minus any
+# the base revision does not define.
+features=$(scripts/ci/test_features.sh tylertoo-core)
+base_features=$(cargo metadata --no-deps --format-version 1 --manifest-path "$wt/Cargo.toml" |
+  jq -r '.packages[] | select(.name == "tylertoo-core") | .features | keys[] | "tylertoo-core/\(.)"')
+features=$(tr , '\n' <<<"$features" | grep -Fx "$base_features" | paste -sd, -)
+echo "features: $features"
+
 echo "== base ${base_sha} =="
 for b in $BENCHES; do
   if ! grep -qx "$b" <<<"$base_targets"; then
     echo "-- $b: not defined at base, will be reported as new"
     continue
   fi
-  (cd "$wt" && cargo bench -p tylertoo-core --all-features --bench "$b" -- --save-baseline base "$@")
+  (cd "$wt" && cargo bench -p tylertoo-core --features "$features" --bench "$b" -- --save-baseline base "$@")
 done
 
 find "$CRITERION_HOME" -type d \( -name new -o -name change \) -prune -exec rm -rf {} +
 
 echo "== head ${head_sha} =="
 for b in $BENCHES; do
-  cargo bench -p tylertoo-core --all-features --bench "$b" -- --baseline-lenient base "$@"
+  cargo bench -p tylertoo-core --features "$features" --bench "$b" -- --baseline-lenient base "$@"
 done

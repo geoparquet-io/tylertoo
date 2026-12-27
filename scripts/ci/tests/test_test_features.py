@@ -1,4 +1,4 @@
-"""`test_features.sh` keeps only the named packages' features (#950)."""
+"""The feature lists CI builds with: `test_features.sh` and its callers (#950)."""
 
 import json
 import os
@@ -40,3 +40,44 @@ def test_named_packages_only(tmp_path):
 
 def test_misspelled_package_fails(tmp_path):
     assert _run(tmp_path, "tylertoo-cor").returncode != 0
+
+
+def test_criterion_compare_builds_both_sides_alike(tmp_path):
+    def metadata(*features):
+        return json.dumps(
+            {"packages": [{"name": "tylertoo-core", "features": dict.fromkeys(features, [])}]}
+        )
+
+    # The base revision (read by --manifest-path) lacks `mlt`.
+    (tmp_path / "base.json").write_text(metadata("cli", "dhat-heap"))
+    features = tmp_path / "features"
+    features.mkdir()
+    head = _run(features, "tylertoo-core").stdout.strip()
+    assert "tylertoo-core/mlt" in head
+    cargo = tmp_path / "cargo"
+    cargo.write_text(f"""#!/bin/sh
+case "$*" in
+  bench*) echo "$*" >> "{tmp_path}/benches" ;;
+  *--manifest-path*) cat "{tmp_path}/base.json" ;;
+  metadata*) cat "{features}/metadata.json" ;;
+esac
+""")
+    cargo.chmod(0o755)
+    subprocess.run(
+        [ROOT / "scripts/criterion_compare.sh", "HEAD"],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CARGO_TARGET_DIR": str(tmp_path / "target"),
+            "CRITERION_HOME": str(tmp_path / "criterion"),
+            "CRITERION_BENCHES": "algorithmic",
+            "GIT_LFS_SKIP_SMUDGE": "1",
+        },
+        cwd=ROOT,
+        check=True,
+    )
+    build = "bench -p tylertoo-core --features tylertoo-core/cli --bench algorithmic -- "
+    assert (tmp_path / "benches").read_text().splitlines() == [
+        build + "--save-baseline base",
+        build + "--baseline-lenient base",
+    ]

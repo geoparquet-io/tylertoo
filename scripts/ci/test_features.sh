@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_features.sh: print the --features list the Test, Slow Tests, Coverage
-# and CodSpeed jobs build: every feature of every workspace package except
+# and bench jobs build: every feature of every workspace package except
 # `default` and the dhat ones. dhat-heap makes dhat::Alloc the global
 # allocator of every test and bench binary and of the CLI they spawn, and
 # dhat takes one global lock on every allocation even when no profiler runs
