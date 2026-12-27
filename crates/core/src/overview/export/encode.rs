@@ -341,7 +341,7 @@ pub(super) fn encode_layer_members(
     // match the writer's `tile_compression` (Gzip) so `add_tile_precompressed`
     // stays byte-identical to the old serial `add_tile_with_count` path.
     // #535: `encode` is timed per tile, inside this closure (core-seconds).
-    let encode_tile = |g: &[Member]| -> Option<Result<EncodedTile, ExportError>> {
+    let encode_tile = |g: &mut [Member]| -> Option<Result<EncodedTile, ExportError>> {
         let (x, y) = key_to_xy(g[0].key, zoom);
         let tb = tile_box(TileCoord::new(x, y, zoom));
         // #788: the tile's fill is owned for the encode and dropped once
@@ -387,12 +387,16 @@ pub(super) fn encode_layer_members(
             let layer = opts.layers.get(usize::from(g[0].layer));
             sort_tile_for_encode(g, layer.map_or(&opts.feature_order, |l| &l.order));
         }
-        let done = encode_tile(&g);
+        let vertices = match &span {
+            Some(_) => g.iter().map(|m| m.geom.coords_count()).sum(),
+            None => 0,
+        };
+        let done = encode_tile(&mut g);
         if let Some(span) = span {
             let t = done.as_ref().and_then(|r| r.as_ref().ok());
             span.close(&crate::tile_trace::TileFacts {
                 members: g.len(),
-                vertices: g.iter().map(|m| m.geom.coords_count()).sum(),
+                vertices,
                 passes: t.map_or(0, |t| t.valve.passes),
                 merged: t.map_or(0, |t| t.valve.merged),
                 raw_bytes: t.map_or(0, |t| t.raw_len),
@@ -811,7 +815,7 @@ pub(super) fn encode_tile(
 ) -> TileMvt {
     encode_tile_layers(
         gzip_cache,
-        members,
+        &mut members.to_vec(),
         tb,
         &TileEncoding::single(opts),
         fill,
@@ -820,9 +824,10 @@ pub(super) fn encode_tile(
     )
 }
 
+/// The merge valve takes the geometries of `members` ([`coalesce_valve::Source`]).
 pub(super) fn encode_tile_layers(
     gzip_cache: &Arc<TileGzipCache>,
-    members: &[Member],
+    members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
     fill: &[FillFeature],

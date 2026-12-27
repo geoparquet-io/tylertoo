@@ -66,6 +66,7 @@ pub(super) enum TilePiece {
 ///
 /// The stores hold members packed in a [`Run`]; a tile's encode unpacks its
 /// own ([`TileRuns::unpack`]).
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Member<G = Geometry<f64>> {
     pub(super) key: u64,
     pub(super) seq: u64,

@@ -2609,6 +2609,77 @@ mod tests {
         }
     }
 
+    /// #922: a tile that merges gives its source points back after the first
+    /// pass that draws them. One that fits at once needs them for its fill.
+    #[test]
+    fn a_merging_tile_gives_its_source_points_back() {
+        let (tb, members, fill) = crowded_tile();
+        let released = |limit| {
+            let opts = ExportOptions {
+                tile_size_limit: limit,
+                compressed_tile_size_limit: None,
+                ..ExportOptions::default()
+            };
+            let cache = test_gzip_cache();
+            let encode = || {
+                encode_tile(
+                    &cache,
+                    &members,
+                    &tb,
+                    &opts,
+                    &fill,
+                    &mut FillTally::default(),
+                    &crate::diagnostics::Diagnostics::default(),
+                )
+            };
+            let (mvt, counts) = crate::valve_counter::measure(encode);
+            (mvt.valve.passes > 2, counts.released)
+        };
+        assert_eq!(released(None), (false, 0));
+        assert_eq!(released(Some(6_000)), (true, members.len()));
+    }
+
+    /// #922: on the coarsest grid only dropping whole features is left. The
+    /// fill is then added to what was drawn, for the source points are gone.
+    #[test]
+    fn the_last_drops_leave_their_drawing_for_the_fill() {
+        let (tb, mut members, fill) = crowded_tile();
+        // Nothing merges, and two features alone are over: every cut leaves
+        // both, so the cuts run out with more than one left.
+        for (i, m) in members.iter_mut().enumerate() {
+            m.bbox = GapBox::NONE;
+            if i < 2 {
+                let text = PropertyValue::String(["x", "y"][i].repeat(15_100));
+                m.props = SharedProps::new(vec![(Arc::from(format!("t{i}")), text)]);
+                let Geometry::Polygon(p) = &m.geom else {
+                    unreachable!()
+                };
+                let mut ring = p.exterior().0.clone();
+                ring.insert(1, (ring[0] + ring[1]) / 2.0);
+                m.geom = Geometry::Polygon(geo::Polygon::new(ring.into(), vec![]));
+            }
+        }
+        let opts = ExportOptions {
+            extent: MIN_VALVE_EXTENT,
+            tile_size_limit: Some(30_000),
+            compressed_tile_size_limit: None,
+            ..ExportOptions::default()
+        };
+        let mut tally = FillTally::default();
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tb,
+            &opts,
+            &fill[..1],
+            &mut tally,
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        assert!(mvt.valve.passes > MAX_DROP_PASSES + 1, "{:?}", mvt.valve);
+        assert_eq!((mvt.valve.merged, mvt.valve.over_limit), (0, 0));
+        assert!(mvt.data.len() <= 30_000 && tally.polygons > 0, "{tally:?}");
+    }
+
     /// #750: a tile with no room for any of its fill is written without it,
     /// and the encodes spent trying still count as valve passes, so the
     /// work ratchets see them.

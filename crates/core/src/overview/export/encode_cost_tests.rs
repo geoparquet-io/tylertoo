@@ -124,7 +124,7 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
         .into_iter()
         .map(Arc::from)
         .collect();
-    let members: Vec<_> = (0..ROWS)
+    let mut members: Vec<_> = (0..ROWS)
         .map(|i| {
             let mut m = point_member(0, i as u64);
             m.props = SharedProps::new(vec![
@@ -160,11 +160,11 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
             size_valve: SizeValve::Drop,
             ..Default::default()
         };
-        let mvt = encode_tile(
+        let mvt = encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members,
             &tile_box(TileCoord::new(0, 0, 1)),
-            &opts,
+            &TileEncoding::single(&opts),
             &[],
             &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),

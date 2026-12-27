@@ -48,6 +48,7 @@
 //!   equal, that never merges anything, because the test is `gap < mingap`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use geo::{CoordsIter, Geometry};
 
@@ -384,6 +385,8 @@ impl Partners {
 /// now carries besides its own.
 pub(super) struct Merged<'a> {
     pub(super) target: &'a Member,
+    /// Where its members' geometries are, if not on them.
+    pub(super) source: Option<&'a Source>,
     ordered: &'a [&'a Member],
     /// How many members were merged into this one.
     pub(super) absorbed: usize,
@@ -419,16 +422,28 @@ impl Merged<'_> {
         extent: u32,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> EncodedFeatureGeometry {
+        let source = self.source.map(Source::read);
+        let geom = |&i: &usize| match &source {
+            Some(geoms) => &geoms[i],
+            None => &self.ordered[i].geom,
+        };
         if self.absorbed == 0 {
-            return EncodedFeatureGeometry::encode(&self.target.geom, tb, extent, diagnostics);
+            return EncodedFeatureGeometry::encode(geom(&self.members[0]), tb, extent, diagnostics);
         }
-        let parts = self.members.iter().map(|&i| &self.ordered[i].geom);
+        let parts = self.members.iter().map(geom);
         EncodedFeatureGeometry::encode_merged(parts, tb, extent, diagnostics)
     }
 
     /// Same count as the concatenated geometry, without deep copies just
     /// to decide whether encoding is large enough to parallelize.
     pub(super) fn coords_count(&self) -> usize {
+        if let Some(source) = self.source {
+            return self
+                .members
+                .iter()
+                .map(|&i| source.coords[i] as usize)
+                .sum();
+        }
         if self.absorbed == 0 {
             return self.target.geom.coords_count();
         }
@@ -444,6 +459,58 @@ impl Merged<'_> {
 
     pub(super) fn props(&self) -> &SharedProps {
         &self.target.props
+    }
+}
+
+/// The geometries of a tile of polygons, taken off its members so that they
+/// can go once a pass has drawn them: the passes after work on what it drew,
+/// and an open tile held 16 bytes for each of its millions of source points.
+pub(super) struct Source {
+    geoms: RwLock<Vec<Geometry<f64>>>,
+    coords: Vec<u32>,
+}
+
+impl Source {
+    /// The coordinates a tile holds from which it is worth it: 32 MiB. A usual
+    /// tile fits at once and would only pay for the move. Unit tests take all.
+    const HEAVY: usize = if cfg!(test) { 1 } else { 1 << 21 };
+
+    /// Those of `members`, in `seq` order if `sort`, which keep an empty
+    /// polygon each. `None`, and nothing taken, if they hold little, or some
+    /// are not polygons: those are drawn again from their source.
+    pub(super) fn take(members: &mut [Member], sort: bool) -> Option<Self> {
+        let mut members: Vec<&mut Member> = members.iter_mut().collect();
+        if sort {
+            members.sort_unstable_by_key(|m| m.seq);
+        }
+        let polygons =
+            |m: &&mut Member| matches!(m.geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
+        let coords = || members.iter().map(|m| m.geom.coords_count());
+        if !members.iter().all(polygons) || coords().sum::<usize>() < Self::HEAVY {
+            return None;
+        }
+        let empty = || Geometry::Polygon(geo::Polygon::new(geo::LineString::new(vec![]), vec![]));
+        let coords = coords().map(|n| n as u32).collect();
+        let geoms = members
+            .iter_mut()
+            .map(|m| std::mem::replace(&mut m.geom, empty()));
+        Some(Self {
+            geoms: RwLock::new(geoms.collect()),
+            coords,
+        })
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Vec<Geometry<f64>>> {
+        self.geoms.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Give them back: every member is drawn.
+    pub(super) fn release(&self) {
+        #[cfg(test)]
+        crate::valve_counter::note(|c| c.released += self.read().len());
+        drop(std::mem::take(
+            &mut *self.geoms.write().unwrap_or_else(PoisonError::into_inner),
+        ));
     }
 }
 
@@ -471,6 +538,7 @@ pub(super) fn coalesce_members<'a>(
             group[root] = merged.len() as u32;
             merged.push(Merged {
                 target: member,
+                source: None,
                 ordered,
                 absorbed: 0,
                 members: vec![i],

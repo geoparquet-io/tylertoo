@@ -691,7 +691,7 @@ impl Drawn {
 )]
 pub(super) fn merge_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
-    members: &[Member],
+    members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
     fill: &[FillFeature],
@@ -701,8 +701,10 @@ pub(super) fn merge_to_fit(
     let layers = opts.layers;
     // The floor's gaps run in the input's order; `--feature-order` sorted the
     // tile by a column instead.
+    let sort = !matches!(opts.feature_order, FeatureOrder::Input);
+    let source = coalesce_valve::Source::take(members, sort);
     let mut ordered: Vec<&Member> = members.iter().collect();
-    if !matches!(opts.feature_order, FeatureOrder::Input) {
+    if sort {
         ordered.sort_unstable_by_key(|m| m.seq);
     }
     // Every pass keeps targets from `ordered`. Restricting this global
@@ -776,11 +778,13 @@ pub(super) fn merge_to_fit(
             let partners = (level.mingap > 0).then(|| &*partners);
             coalesce_valve::coalesce_members(&ordered, partners, level.mingap)
         });
+        merged.iter_mut().for_each(|m| m.source = source.as_ref());
         let (mut drawn, mut least) = (None, 0);
         if let Some(keep) = level.keep {
             let grid = (tb, extent);
             let units = Drawn::draw(last.as_ref(), &merged, grid, diagnostics);
             drop(last);
+            source.iter().for_each(coalesce_valve::Source::release);
             (merged, least) = units.collect(merged, (keep, few(extent)));
             if merged.len() > keep {
                 // That was all it can.
@@ -1006,7 +1010,7 @@ pub(super) fn merge_to_fit(
         out = reduce_merged_to_fit(
             gzip_cache,
             &mut kept,
-            (tb, extent, drawn.take()),
+            (tb, extent, &mut drawn),
             (opts, opts.layers),
             diagnostics,
             out,
@@ -1016,7 +1020,7 @@ pub(super) fn merge_to_fit(
     log::debug!(target: LOG_TARGET,
         "oversized tile: merged {absorbed} of {} features and dropped {} sources \
          ({} merged features carrying {} sources){}",
-        members.len(),
+        ordered.len(),
         tally.dropped,
         tally.dropped_merged,
         tally.dropped_merged_sources,
@@ -1045,7 +1049,7 @@ pub(super) fn merge_to_fit(
 pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,
-    (tb, extent, mut drawn): (&TileBounds, u32, Option<Drawn>),
+    (tb, extent, drawn): (&TileBounds, u32, &mut Option<Drawn>),
     (opts, layers): (&ExportOptions, &[JoinedLayer]),
     diagnostics: &crate::diagnostics::Diagnostics,
     mut out: TileMvt,
@@ -1088,7 +1092,7 @@ pub(super) fn reduce_merged_to_fit(
             if let Some(last) = drawn.take() {
                 kept.sort_unstable_by_key(|m| m.members[0]);
                 let grid = (tb, reduced.extent);
-                drawn = Some(Drawn::draw(Some(&last), kept, grid, diagnostics));
+                *drawn = Some(Drawn::draw(Some(&last), kept, grid, diagnostics));
                 kept.clone_from(&order);
             }
             encode(kept, &reduced, drawn.as_ref())

@@ -29,7 +29,7 @@ fn valve_encode_peak_live_bytes_matches_price_vertex_heavy() {
 }
 
 #[cfg(feature = "dhat-heap")]
-fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Option<u64>)) {
+fn valve_encode_ledger(fixture: &str, mut members: Vec<Member>, expected: (u64, Option<u64>)) {
     if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
         != Some(std::ffi::OsStr::new("process-per-test"))
     {
@@ -48,11 +48,11 @@ fn valve_encode_ledger(fixture: &str, members: Vec<Member>, expected: (u64, Opti
         .unwrap();
     let (peak, passes, dropped, fingerprints) = pool.install(|| {
         let profiler = dhat::Profiler::builder().testing().build();
-        let mvt = encode_tile(
+        let mvt = encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members,
             &tile_box(TileCoord::new(0, 0, 0)),
-            &opts,
+            &TileEncoding::single(&opts),
             &[],
             &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
@@ -666,7 +666,7 @@ fn an_oversized_tile_of_a_huge_extent_fits() {
             encoding.floor.merge = merge;
             let mvt = encode_tile_layers(
                 &test_gzip_cache(),
-                &members,
+                &mut members.clone(),
                 &tile_box(TileCoord::new(0, 0, 0)),
                 &encoding,
                 &[],

@@ -7652,7 +7652,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
     let encode = |floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(&opts)
                 .with_floors(floors)
@@ -7715,7 +7715,7 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
     let encode = |opts: &ExportOptions, floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(opts)
                 .with_floors(floors)
@@ -7791,7 +7791,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         |members: &[Member], opts: &ExportOptions, floors, (z, x, y): valve_predict::Key| {
             encode_tile_layers(
                 &test_gzip_cache(),
-                members,
+                &mut members.to_vec(),
                 &tile_box(TileCoord::new(x, y, z)),
                 &TileEncoding::single(opts)
                     .with_floors(floors)
@@ -8138,7 +8138,7 @@ fn a_point_floor_short_of_the_need_still_keeps_the_cap() {
     let drop_at = |floors: Option<&valve_predict::ValveFloors>, opts: &ExportOptions| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(opts)
                 .with_floors(floors)
@@ -8204,7 +8204,7 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
         };
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(&opts)
                 .with_floors(Some(&floors))
