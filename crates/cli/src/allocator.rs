@@ -3,13 +3,16 @@ use tylertoo_core::MemoryProfile;
 /// Apply the frontend allocator policy for the lifetime of the returned guard.
 ///
 /// How long mimalloc keeps freed pages: not at all under `bounded`, 100 ms
-/// under a memory limit, else its own 1 s. While guards overlap, the shortest
-/// delay holds; the last one dropped restores the prior setting. Builds using
-/// the system allocator or dhat do nothing.
+/// under `auto` or a memory limit, else its own 1 s. While guards overlap, the
+/// shortest delay holds; the last one dropped restores the prior setting.
+/// Builds using the system allocator or dhat do nothing.
 ///
 /// PERF (#870): at `--memory-limit 1G` a segments export held 1.1 GB for 0.3
 /// live, all of it freed within the last second. 100 ms holds 0.9 GB; purging
 /// at once costs a quarter more time.
+///
+/// PERF (#922): with many cores, what `auto` frees within a second is a large
+/// part of its peak.
 #[must_use = "the purge setting is restored when the guard drops"]
 pub fn apply_memory_profile_allocator(
     profile: MemoryProfile,
@@ -41,10 +44,11 @@ impl Drop for AllocatorGuard {
 /// The policy decision in milliseconds, compiled in every configuration so
 /// `--all-features` (dhat) CI still tests it.
 fn purge_delay(profile: MemoryProfile, limited: bool) -> Option<i64> {
-    if profile == MemoryProfile::Bounded {
-        return Some(0);
+    match profile {
+        MemoryProfile::Bounded => Some(0),
+        MemoryProfile::Auto => Some(100),
+        _ => limited.then_some(100),
     }
-    limited.then_some(100)
 }
 
 /// The delays of the live guards, and the setting to restore after the last.
@@ -139,13 +143,12 @@ mod policy_tests {
     use std::cell::Cell;
 
     #[test]
-    fn bounded_purges_at_once_and_a_limit_soon() {
+    fn bounded_purges_at_once_and_auto_or_a_limit_soon() {
         use MemoryProfile::{Auto, Bounded, Speed};
         for limited in [false, true] {
             assert_eq!(purge_delay(Bounded, limited), Some(0));
-            for profile in [Auto, Speed] {
-                assert_eq!(purge_delay(profile, limited), limited.then_some(100));
-            }
+            assert_eq!(purge_delay(Auto, limited), Some(100));
+            assert_eq!(purge_delay(Speed, limited), limited.then_some(100));
         }
     }
 

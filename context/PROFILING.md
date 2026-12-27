@@ -230,9 +230,9 @@ widths. A row's properties are one shared byte buffer, and each property
 measured 80–110 B while its tile encodes; 120 B is the smallest round value
 that covers every measured shape with properties.
 
-The spill fill buffer charges a member its struct, its packed geometry, and
-its packed row's bytes. Each spilled member carries these bytes verbatim
-and a table index; the schema tables stay in RAM beside the file and are
+The spill fill buffer charges each run its price: 120 B a member plus its row
+and geometry bytes, or what the run holds if that is more. A spilled run is a
+table index, its records and its bytes; the schema tables stay in RAM beside the file and are
 small (one per distinct published column set).
 
 Export collection and encoding use shares equivalent to half the probed
@@ -410,11 +410,10 @@ a write failure only logs — it never fails the conversion (see
     },
     "windows": {                    // #494: input batches pass 2 took
       "batches": 156,
-      "windows": 31,                // how many windows they ran in
-      "max_window": 8,              // the widest one: at most
-                                    // in_flight / 2; stuck at 1 means
+      "max_window": 8,              // the most in work at once: at most
+                                    // in_flight; stuck at 1 means
                                     // pass 2 was reader-bound
-      "mean_window": 5.03           // batches / windows
+      "mean_window": 5.03           // in work when one was handed on, mean
     }
   },
   "pass1_memory_preflight": {       // #543: the pre-scan verdict
@@ -848,10 +847,11 @@ ended (64-core Neoverse-V1 host, figures from the PR or commit named):
   below; the cap is now `bounded`'s width only (next list).
 - **Export finalize: fixed by #878.** The stall was one `fdatasync` of the
   whole archive after export's compute (#813 saw 3.2 s on Oregon roads; #818
-  measured 0.22–0.25 s there and blamed a slow volume). A writer thread now
-  syncs the archive while export runs, on Linux (ea145e7c). Lines: finalize
+  measured 0.22–0.25 s there and blamed a slow volume). A writer thread then
+  synced the archive while export ran, on Linux (ea145e7c). Lines: finalize
   0.477 → 0.072 s, wall 4.12 → 3.64 s. Wide-property places: finalize
-  1.50 → 0.29 s, wall 6.96 → 5.68 s.
+  1.50 → 0.29 s, wall 6.96 → 5.68 s. Since #922 nothing syncs, and the thread
+  is gone.
 - **S3 reads: fixed by #818; now bandwidth-bound.** The cap was latency
   times a fixed 8 requests in flight. Footer and staging requests now follow
   the 256 MiB staging budget, up to 128 in flight (6a8cd509). Overture
@@ -874,7 +874,8 @@ These limits stay as they are:
 - At 64 workers Moldova runs 454 G instructions, against 380 G at 32. IPC
   falls from 2.6 at 8 threads to 2.3 at 32 and 1.8 at 64.
 - Measured and ruled out: the `glibc` allocator instead of mimalloc, the
-  mimalloc purge delay, larger queues, eager rayon sleep (+14% wall), core
+  mimalloc purge delay (as a speed-up; #922 shortened it under `auto` to save
+  memory), larger queues, eager rayon sleep (+14% wall), core
   affinity, sibling hardware threads, and memory-node placement.
 - More pass-2 readers cut pass 2 by 16–20% on line and wide-property inputs,
   but raised peak RSS by about 75–107 MiB, so the reader count stays. The
@@ -913,12 +914,12 @@ missing export line after a failed run is expected, not a profiling bug.
   "layer": "features",             // the MVT layer name
   "export": {
     "phase_walls": {               // DISJOINT WALL-clock windows, run order
-      "scan": 0.041,               // level scan + range restriction + planning
+      "scan": 0.041,               // level scan (none when pass 2 took it,
+                                   // #922) + range restriction + planning
       "probe": 0.0,                // variable depth only; overlaps `levels`
       "levels": 2.87,              // every level's wave loop + checkpoints
-      "finalize": 0.08,            // writer.finalize(): mostly the archive's
-                                   // last fdatasync, of what background
-                                   // writeback has not yet written
+      "finalize": 0.08,            // writer.finalize(): directories, metadata
+                                   // and the rename; no sync (#922)
       "total": 3.03                // the whole export
     },
     "stage_secs": {                // CORE-SECONDS (see the callout below)
@@ -980,7 +981,7 @@ windows, so `scan + levels + finalize <= total` always holds. The remainder of
 variable-depth probe, which runs inside `levels`.
 
 **Stages** (`crates/core/src/overview/export/`). Each timer's `Instant`
-window is taken inside the innermost per-item closure (one geometry, one
+window is taken inside the parallel closure (one worker's range of rows, one
 tile), never around a whole parallel section:
 
 - `band_read`: reading overview rows, in the readers' core-seconds. It covers
@@ -995,7 +996,7 @@ tile), never around a whole parallel section:
   `MemberStore`. A spill flush triggered while routing is subtracted out and
   charged to `spill_write`.
 - `clip`: `feature_tile_members` (the recursive quadtree clip cascade),
-  timed per geometry inside its `par_iter`.
+  timed once per range of rows a worker takes.
 - `encode`: per-tile MVT encode (including the oversized-tile valve),
   content hash and gzip, timed per tile inside `encode_members`. The
   per-tile member sort before it is not counted.
@@ -1005,14 +1006,15 @@ tile), never around a whole parallel section:
 - `spill_read`: `MemberStore::take_wave`, which reads and decodes a wave's
   spilled segments back (~0 under RAM backing).
 - `spool_write`: the serial `writer.add_tile_precompressed` calls in
-  `export_level`'s per-wave write loop.
+  the export's partition writes.
 - `checkpoint`: `writer.checkpoint(...)` calls (the throttled #229/#459
   salvage snapshots). The final `writer.finalize(...)` is not included; it
   is `phase_walls.finalize`. This stage is **legitimately 0.0** on any export
   that finishes before `CHECKPOINT_INTERVAL` elapses, and `checkpoints` (the
   call count) says the same thing as an integer.
 - `scan_read`, `scan_decode`, `scan_size` (#730): the level scan
-  (`scan_all_levels`) inside `phase_walls.scan`. `scan_read` is its
+  (`scan_all_levels`) inside `phase_walls.scan`. All three are 0.0 when a
+  `tiles` run took the scan in pass 2 (#922). `scan_read` is its
   producer thread's reader opens and `next()` calls, like `band_read`.
   `scan_decode` walks each feature's bbox from its packed bytes
   (`packed_boxes`). `scan_size` is
@@ -1051,7 +1053,7 @@ a coarser zoom of the group to be written first. The zooms of a group
 overlap, so their `wall_secs` values do **not** add up to
 `phase_walls.levels`. The debug `[profile]` line for such a zoom gives its
 own work as `clip+encode+gzip` (read, decode, clip, encode and gzip), without
-the write or the wait.
+the wait. It includes the partition writes made while the zoom still encodes.
 
 `export.per_zoom[].bytes` is the **compressed** (gzipped) tile bytes the zoom
 produced, summed over every tile handed to the writer and counted **before
@@ -1163,7 +1165,7 @@ where known `zoom`, `level` (the export's level index), `wave` and `part`
 | `commit_wait` | an encoded wave waiting for earlier waves' writes | wave fields, `queued` (its share of the cap) |
 | `group`, `serial_level` | a level group, and a level on the serial `export_level` path | `levels`, `zooms`, `cap`; `level`, `zoom`, `waves`, `members` |
 | `fill` | a level's one-level store fill, the coverage fill | `kind` (`level_store`, `coverage`), `level`, `zoom`, `early` |
-| `collect` | a band collect (a store fill's, or a wave's own read), on its driving thread | `level`, `zoom`, `groups`; `recv_ns` (blocked on the reader pipe), `join_ns` (in the finish-and-clip joins), of which `inject_ns` (before a worker took the join), `finish_ns` and `clip_ns` (each half's wall), `clip_core_ns` (the clip's bodies on every thread); `serial_ns` (`finish_group` outside a join); every `finish_group`'s `finish_gaps_ns` (ordered gap walk, serial since #876; its bbox projections run in the clip), `finish_chunks_ns` and `finish_chunks_core_ns` (the parallel member chunks' wall and core), `finish_append_ns` (ordered sink appends) |
+| `collect` | a band collect (a store fill's, or a wave's own read), on its driving thread | `level`, `zoom`, `groups`; `recv_ns` (blocked on the reader pipe), `join_ns` (in the finish-and-clip joins), of which `inject_ns` (before a worker took the join), `clip_core_ns` (the clip's bodies on every thread); `serial_ns` (`finish_group` outside a join); every `finish_group`'s `finish_chunks_ns` and `finish_chunks_core_ns` (the parallel member chunks' wall and core), `finish_append_ns` (ordered sink appends) |
 | `read` | a parallel ordered read (`read_in_parallel`), on its merge thread | `workers`, `segments`; per worker `read_ns` (open and decode) and `send_ns` (blocked on its full queue); `merge_wait_ns` (the merge blocked on a worker), `deliver_ns` (in the consumer's callback: for a band read, blocked on the pipe) |
 
 How to read them:
@@ -1174,7 +1176,7 @@ How to read them:
   bodies), which rayon runs while a thread waits in a join. Each span is
   charged once, at the outermost foreign frame. A tile's own work is its
   wall minus both.
-- **Stages** nest: `build` (one valve encode) holds `quantize`, `union`
+- **Stages** nest: `build` (one valve encode) holds `union`
   and `finalize`; `coalesce` and `gzip` stand alone. `core_ns` sums every
   thread's time in a stage; `wall_ns` is the pass's own thread's, which is
   the part of the stage on the tile's critical path.
@@ -1185,9 +1187,9 @@ How to read them:
   tiles), `encode_buckets` (a wave's partitions), `fill_clip` (a collect's
   finish-and-clip join; bodies are the clip's), `fill_finish` (a finish's
   member chunks), `geometry_chunks`,
-  `layers`, `quantize`, `part_clean`, `box_pairs`, `pairs_within`.
+  `layers`, `draw`, `part_clean`, `box_pairs`.
   `wall_ns` is the caller's time in the call; `core_ns` is its bodies' time
-  on every thread. `sort` and `pairs_within` record wall only: a timed body
+  on every thread. `sort` records wall only: a timed body
   there would cost more than the work.
 - **Not traced**: the variable-depth probe's tiles (`probe_wave`) have no
   `tile` events, and the merge's joint-valve tiles have no level or wave.
@@ -1305,7 +1307,7 @@ Key metrics:
 The CLI uses mimalloc by default (#739); dhat replaces it while profiling.
 Under `--profile bounded`, the CLI and Python extension set mimalloc's purge
 delay to 0 before work starts (#851), purging freed pages immediately at a
-speed cost. RSS can still exceed the live heap because it includes allocator
+speed cost; under `auto` or a memory limit, to 100 ms (#922, #870). RSS can still exceed the live heap because it includes allocator
 overhead and non-heap memory; dhat uses a different allocator, so its peak
 alone cannot measure mimalloc retention.
 - **At end bytes** — still allocated at exit (potential leaks)

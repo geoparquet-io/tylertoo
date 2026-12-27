@@ -1319,17 +1319,16 @@ impl Pass2Grants {
 
 /// Grant one pass-2 read (#716): the read-ahead `read_tuning` resolves
 /// (every reader's queue plus the channel to the consumer), then a window of
-/// up to `in_flight`'s compute half, each batch priced as the input batch
+/// up to `want` batches, each priced as the input batch
 /// plus what it builds, `fanout` times the input batch.
 /// `read_tuning.budget` must be `budget` as it stands; the read layer
 /// re-resolves the same shape from it.
 fn grant_pass2_read(
     budget: &mut MemoryBudget,
     read_tuning: ReadTuning,
-    in_flight: usize,
+    (channel, want): (usize, usize),
     fanout: f64,
 ) -> Pass2Grants {
-    let (channel, want) = split_in_flight(in_flight);
     let read = grant_read_ahead(budget, read_tuning, channel);
     let price = budget.window_price(
         read_tuning.batch_size.max(1),
@@ -3193,7 +3192,10 @@ const ROW_GROUP_BYTES: u64 = 32 << 20;
 )]
 pub(crate) fn run_stages(
     source: &ConvertSource,
-    (output_path, archive): (&Path, Option<&Path>),
+    (output_path, (archive, mut tally)): (
+        &Path,
+        (Option<&Path>, Option<&mut super::export::ScanTally>),
+    ),
     config: &super::config::ValidatedConfig<'_, ConvertOptions>,
     shape: FileShape,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -3371,6 +3373,12 @@ pub(crate) fn run_stages(
         },
     )?;
 
+    if let Some(tally) = tally.as_deref_mut() {
+        let room = super::export::ScanTally::room(budget.room(options.profile));
+        budget.reserve_up_to(MemoryPhase::Compute, room);
+        tally.begin(writer.meta(), room);
+    }
+
     rss.log_phase_then_enter("pre-pass2 (winner tables freed)", "pass2 (output sink)");
     let t_pass2 = Instant::now();
     let in_flight_batches =
@@ -3389,7 +3397,16 @@ pub(crate) fn run_stages(
     // geometries, which together are less than the input's row, and every
     // level's attributes.
     let fanout = footer.map_or(1.0, |f| price as f64 / f.row_bytes.max(1) as f64);
-    let grants = grant_pass2_read(&mut budget, read_tuning, in_flight_batches, fanout);
+    let batches = (
+        split_in_flight(in_flight_batches).0,
+        super::convert::pass2_window(
+            options.profile,
+            options.in_flight_batches,
+            in_flight_batches,
+            super::convert::run_cores().unwrap_or(1),
+        ),
+    );
+    let grants = grant_pass2_read(&mut budget, read_tuning, batches, fanout);
     let timers = Pass2Timers::default();
     let vertices = pass.run(
         &mut writer,
@@ -3400,6 +3417,7 @@ pub(crate) fn run_stages(
             window: grants.window.units,
             row_groups: preflight.selected_row_groups.as_ref(),
         },
+        tally,
         &timers,
     )?;
     let pass2_ledger = budget;
@@ -3992,10 +4010,9 @@ fn write_profile_json(
             // the pace.
             "windows": {
                 "batches": inputs.pass2_windows.items,
-                "windows": inputs.pass2_windows.windows,
                 "max_window": inputs.pass2_windows.max_window,
-                "mean_window": if inputs.pass2_windows.windows > 0 {
-                    inputs.pass2_windows.items as f64 / inputs.pass2_windows.windows as f64
+                "mean_window": if inputs.pass2_windows.items > 0 {
+                    inputs.pass2_windows.held as f64 / inputs.pass2_windows.items as f64
                 } else {
                     0.0
                 },
@@ -4219,8 +4236,8 @@ fn nanos_secs(cell: &atomic::AtomicU64) -> f64 {
 /// Units: every field is CORE-SECONDS — the sum of per-item (or
 /// single-threaded) `Instant` windows across all threads, exactly the
 /// `pass2.stage_secs` convention. Where the work is rayon-parallel, the window
-/// is taken INSIDE the innermost per-item closure (one geometry for `clip`,
-/// one tile for `encode`), never around a whole parallel section, so a
+/// is taken INSIDE the parallel closure (one worker's range of rows for
+/// `clip`, one tile for `encode`), never around a whole parallel section, so a
 /// stage's number is the CPU time actually spent in it: it routinely exceeds
 /// a level's wall time under parallelism, and never double-counts through
 /// nested `par_iter`s or work stealing. Work these windows do not cover (the
@@ -4249,7 +4266,7 @@ pub(super) struct ExportTimers {
     /// `spill_write` instead.
     pub(super) decode: atomic::AtomicU64,
     /// [`super::export::feature_tile_members`] (the recursive quadtree clip
-    /// cascade), timed per geometry inside the `par_iter` that drives it.
+    /// cascade), timed once per range of rows a worker takes.
     pub(super) clip: atomic::AtomicU64,
     /// Per-tile MVT encode (including the oversized-tile valve) + content
     /// hash + gzip, timed per tile inside [`super::export::encode_members`]'s
@@ -6332,8 +6349,8 @@ fn stream_group_spans(
 // Pass 2: per-level streaming filter → simplify → write
 // ============================================================================
 
-/// Pass-2 [profile] counters: wall-time accumulators per stage (stored as
-/// nanoseconds), plus two cascade-fold step counters (#499) that piggyback on
+/// Pass-2 [profile] counters: time per stage in nanoseconds, summed over the
+/// threads that ran it (`decode` and `simplify` are per row task), plus two cascade-fold step counters (#499) that piggyback on
 /// the same shared-atomics lifecycle rather than nanosecond timings. Atomic so
 /// the reader and the batches of a window share one set.
 #[derive(Default)]
@@ -6373,9 +6390,9 @@ pub(super) struct Pass2Timers {
     /// Input batches the pass-2 consumers took through
     /// [`for_each_window`](super::pipe::for_each_window) (#494).
     window_batches: atomic::AtomicU64,
-    /// Windows those batches were processed in; `window_batches / windows` is
-    /// the mean number of batches processed concurrently.
-    windows: atomic::AtomicU64,
+    /// Batches in flight, summed over those batches; `held / window_batches`
+    /// is the mean number in flight.
+    window_held: atomic::AtomicU64,
     /// The widest window. Stuck at 1 means pass 2 was
     /// reader-bound: the window never had a second batch queued to take.
     max_window: atomic::AtomicU64,
@@ -6429,7 +6446,7 @@ impl Pass2Timers {
     pub(super) fn record_windows(&self, stats: WindowStats) {
         self.window_batches
             .fetch_add(stats.items, Ordering::Relaxed);
-        self.windows.fetch_add(stats.windows, Ordering::Relaxed);
+        self.window_held.fetch_add(stats.held, Ordering::Relaxed);
         self.max_window
             .fetch_max(stats.max_window, Ordering::Relaxed);
     }
@@ -6438,7 +6455,7 @@ impl Pass2Timers {
     pub(super) fn window_stats(&self) -> WindowStats {
         WindowStats {
             items: self.window_batches.load(Ordering::Relaxed),
-            windows: self.windows.load(Ordering::Relaxed),
+            held: self.window_held.load(Ordering::Relaxed),
             max_window: self.max_window.load(Ordering::Relaxed),
         }
     }
@@ -8870,7 +8887,7 @@ pub(super) mod tests {
                 }),
                 profile: MemoryProfile::Auto,
             };
-            grant_pass2_read(&mut budget, tuning, 2, 3.0)
+            grant_pass2_read(&mut budget, tuning, split_in_flight(2), 3.0)
                 .window
                 .unit_bytes
         };

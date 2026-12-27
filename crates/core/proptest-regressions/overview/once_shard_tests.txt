@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c3fd99d9398a916e0f72753aaf965b4f36b8baddd8d48590fe7eef10392ac2ba # shrinks to input = Input { geoms: [Some(MULTIPOLYGON(((-190.4 -90.4,-189.6 -90.4,-189.6 -89.6,-190.4 -89.6,-190.4 -90.4)))), None, None, None, None, None, None, None, None, None], crs: None, others: [], odd: None, rows_a_group: 1000, parts: 1 }, (pivot, more, shards) = (1, 0, 1), (cluster, coalesce_lines, keep, tile_scope) = (false, false, false, false), collapse = Drop, limit = None, max_row_group_size = 1

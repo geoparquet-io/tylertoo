@@ -357,11 +357,7 @@ fn unpack_one(bytes: &[u8], plane: FilePlane) -> Result<Geometry<f64>, ExportErr
 /// [`FilePlane::join_repeats`] may have a vertex to drop from it.
 fn packed_box(bytes: &[u8], plane: FilePlane) -> Result<Option<(TileBounds, bool)>, ExportError> {
     let (cells, repeats) = plane.grid.walk(bytes).map_err(damaged)?;
-    Ok(cells.map(|[x0, y0, x1, y1]| {
-        // Cells grow south, the plane north.
-        let (min, max) = (plane.grid.centre((x0, y1)), plane.grid.centre((x1, y0)));
-        (TileBounds::new(min.x, min.y, max.x, max.y), repeats)
-    }))
+    Ok(cells.map(|cells| (plane.cells_box(cells), repeats)))
 }
 
 /// [`shared_tile_members`] of the packed geometry `bytes`, and its gap box.
@@ -386,8 +382,7 @@ pub(super) fn packed_tile_members(
             3 | 6 => finest_factor(false, opts) > 0.0,
             _ => false,
         };
-    let mut whole =
-        (!repeats && !simplified).then(|| MemberGeom::of_packed(plane.grid, bytes, &bbox));
+    let mut whole = (!repeats && !simplified).then(|| MemberGeom::of_row(bytes, &bbox));
     if let Some(geom) = &whole {
         if let Some(keys) = tiles_if_whole(&bbox, zoom, opts, window) {
             return Ok((gap, keys.into_iter().map(|k| (k, geom.clone())).collect()));
@@ -404,17 +399,33 @@ pub(super) fn packed_tile_members(
     Ok((gap, members))
 }
 
-/// Each row's box, over every vertex as a covering's is.
+/// Rows of a batch one task of [`packed_boxes`] walks.
+const BOX_ROWS: usize = 1024;
+
+/// Each row's box, over every vertex as a covering's is, of `columns` one
+/// after the other, written over `out`.
 pub(super) fn packed_boxes(
-    column: &dyn arrow_array::Array,
+    columns: &[&dyn arrow_array::Array],
     plane: FilePlane,
-) -> Result<Vec<Option<TileBounds>>, ExportError> {
-    let packed = column.as_binary::<i32>();
-    (0..packed.len())
-        .into_par_iter()
-        .with_min_len(256)
-        .map(|i| Ok(packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox)))
-        .collect()
+    out: &mut Vec<Option<TileBounds>>,
+) -> Result<(), ExportError> {
+    let rows = columns.iter().map(|c| c.len()).sum();
+    out.resize(rows, None);
+    let mut rest = out.as_mut_slice();
+    let mut tasks = Vec::new();
+    for column in columns {
+        let (of_column, after) = rest.split_at_mut(column.len());
+        rest = after;
+        let packed = column.as_binary::<i32>();
+        let chunks = of_column.chunks_mut(BOX_ROWS).enumerate();
+        tasks.extend(chunks.map(|(n, boxes)| (packed, n * BOX_ROWS, boxes)));
+    }
+    tasks.into_par_iter().try_for_each(|(packed, at, boxes)| {
+        for (i, bbox) in (at..).zip(boxes) {
+            *bbox = packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox);
+        }
+        Ok(())
+    })
 }
 
 /// [`packed_boxes`] of row `i` alone.

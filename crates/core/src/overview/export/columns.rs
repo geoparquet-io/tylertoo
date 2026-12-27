@@ -17,11 +17,37 @@ pub(super) fn test_gzip_cache() -> Arc<TileGzipCache> {
     Arc::new(TileGzipCache::new(8 * 1024 * 1024))
 }
 
-/// Test-support: a member as the stores hold it.
+/// Test-support: a member as the stores hold it, a run of its own.
 #[cfg(test)]
-pub(super) fn packed(m: Member) -> PackedMember {
-    let geom = MemberGeom::pack(plane::lonlat::plane().grid, &m.geom);
-    m.with_geom(geom)
+pub(super) fn packed(m: Member) -> Run {
+    assert_eq!(m.rank, point_rank(m.seq));
+    let grid = plane::lonlat::plane().grid;
+    let geom = MemberGeom::clipped(grid, &m.geom);
+    let mut run = RunBuilder::default();
+    run.push(&NewMember {
+        row: 0,
+        key: m.key,
+        seq: m.seq,
+        id: m.id,
+        bbox: m.bbox,
+        props: m.props.row_bytes(),
+        geom: geom.to_store(&[]),
+    })
+    .unwrap();
+    let mut run = run.finish(m.props.names().clone(), grid);
+    run.layer = m.layer;
+    run
+}
+
+/// Test-support: the members of `runs`, unpacked in run order.
+#[cfg(test)]
+pub(super) fn unpacked(runs: Vec<Run>) -> Vec<Member> {
+    (runs.into_iter())
+        .flat_map(|run| {
+            let all = 0..run.len();
+            TileRuns::new(vec![run]).unpack(all).unwrap()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -928,6 +954,13 @@ impl BatchAttributes<'_> {
                 )))
             })?),
         })
+    }
+
+    /// Row `row`'s properties, to store.
+    pub(super) fn row_bytes(&self, row: usize) -> packed_props::RowBytes<'_> {
+        #[cfg(test)]
+        PROPS_BUILT.with(|n| n.set(n.get() + 1));
+        self.rows[row].checked(&self.names)
     }
 
     /// Row `row`'s properties, shared across its members via `Arc`.

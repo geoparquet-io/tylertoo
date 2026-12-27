@@ -280,7 +280,7 @@ pub(super) fn write_fixture(path: &Path, level_geoms: &[(Vec<i64>, Vec<Geometry<
 }
 
 /// Decode all (`geom_type`, coords, keys) of a raw MVT tile's single layer.
-fn decode_tile(bytes: &[u8]) -> Tile {
+pub(super) fn decode_tile(bytes: &[u8]) -> Tile {
     Tile::decode(bytes).unwrap()
 }
 
@@ -1401,8 +1401,8 @@ proptest::proptest! {
             for &(members, tiles, bytes) in wave {
                 let tiles: Vec<EncodedTile> = (0..tiles).map(|_| tile(bytes)).collect();
                 let before = held();
-                admitted.encoded(members, &tiles);
                 let kept = gate.queued_share(members, &tiles);
+                proptest::prop_assert_eq!(admitted.encoded(members, &tiles), kept);
                 if overlap && price.unwrap_or(0) == 0 && !tiles.is_empty() {
                     proptest::prop_assert_eq!(kept, members);
                 }
@@ -1415,10 +1415,10 @@ proptest::proptest! {
             if k == failed {
                 let before = held();
                 drop(admitted);
+                gate.release(share);
                 proptest::prop_assert_eq!(held(), before - share);
             } else {
-                queued.push(admitted.take_queued());
-                proptest::prop_assert_eq!(*queued.last().unwrap(), share);
+                queued.push(share);
                 drop(admitted);
             }
         }
@@ -1710,7 +1710,7 @@ fn in_flight_admits_a_level_only_within_the_cap() {
 }
 
 /// A point member of `row` property bytes.
-fn weighing(row: usize) -> PackedMember {
+fn weighing(row: usize) -> Run {
     let text = PropertyValue::String("x".repeat(row));
     packed(Member {
         key: 0,
@@ -1745,16 +1745,16 @@ proptest::proptest! {
             let planned: usize = wave.iter().map(Vec::len).sum();
             while !open.is_empty() && gate.held() + gate.charge(planned, *gate.lock_mean()) > cap {
                 let (admitted, parts, _) = open.remove(0);
-                parts.into_iter().for_each(|n| admitted.encoded(n, &[]));
+                parts.into_iter().for_each(|n| _ = admitted.encoded(n, &[]));
                 proptest::prop_assert_eq!(admitted.charged(), 0);
             }
             let mut admitted = gate.admit(planned);
-            let buckets: Vec<Vec<PackedMember>> = wave
+            let buckets: Vec<Vec<Run>> = wave
                 .iter()
                 .map(|part| part.iter().map(|&row| weighing(row)).collect())
                 .collect();
             admitted.collected(&buckets);
-            let bytes = buckets.iter().flatten().map(member_bytes_estimate).sum();
+            let bytes = buckets.iter().flatten().map(|run| run.price).sum();
             let parts = buckets.iter().map(Vec::len).collect();
             open.push((admitted, parts, bytes));
             let held: usize = open.iter().map(|w| w.2).sum();
@@ -3044,6 +3044,9 @@ fn concurrent_levels_are_byte_identical_to_serial() {
                  per-wave {per_wave_reads}, {backing_override:?})"
             );
             assert_eq!(concurrent.report.zooms, serial.report.zooms);
+            let one = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+            let (one_worker, _) = one.unwrap().install(|| run(true));
+            assert_eq!(one_worker, serial_bytes, "one worker, {target}, {wave}");
         }
     }
 }
@@ -3630,7 +3633,9 @@ fn scan_consumer_error_mid_read_returns_promptly() {
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let out = tempfile::NamedTempFile::new().unwrap();
-        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &Default::default()));
+        // `auto` would gather the whole file before it looked at a row.
+        let options = ExportOptions::default().with_profile(MemoryProfile::Bounded);
+        let _ = done_tx.send(export_pmtiles(&bad_path, out.path(), &options));
     });
     let result = done_rx
         .recv_timeout(std::time::Duration::from_secs(120))
@@ -3873,7 +3878,6 @@ fn floors_of_file(
         (&cols.published, cols.feature_id.as_ref()),
         (&opts, &zooms),
         budget,
-        (&ExportTimers::default(), None),
         &diagnostics,
     )
     .unwrap();
@@ -4044,7 +4048,7 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
         })
         .collect();
     for sample in [1, 90, 900, 10_000] {
-        let chosen = valve_sample_rows(
+        let of_tiles = member_rows(
             &reader,
             &cols.published,
             file_plane(&reader),
@@ -4053,6 +4057,8 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
             sample,
         )
         .unwrap();
+        let of_tiles = of_tiles.iter().map(Vec::as_slice);
+        let chosen = choose(&reader, tiles.iter().zip(of_tiles));
         let mut found = vec![Vec::new(); tiles.len()];
         for (_, of_group) in chosen.into_values() {
             for ((_, tile), rows) in of_group {
@@ -4067,6 +4073,64 @@ fn a_shared_read_gives_each_tile_its_own_first_rows() {
             );
         }
     }
+}
+
+/// #922: the rows the scan keeps of a tile are those a read of its span would
+/// sample, and a tile it had no room for keeps none.
+#[test]
+fn a_scan_keeps_the_rows_a_read_would_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.parquet");
+    // The two tiles' rows mixed, and one tile with fewer than a sample.
+    let mut squares = two_tile_squares();
+    squares.truncate(9_000);
+    let mixed: Vec<_> = (0..9_000)
+        .map(|i| squares[i * 7_919 % 9_000].clone())
+        .collect();
+    write_grouped_fixture(&path, &[((0..9_000).collect(), mixed)], 700);
+    let reader = OverviewFile::open(&path).unwrap();
+    let zooms = resolve_level_zooms(reader.meta(), reader.num_levels()).unwrap();
+    let opts = ExportOptions::default();
+    let cols = resolve_export_columns((&reader, test_band(&reader)), &opts, &zooms).unwrap();
+    let kept = |room| {
+        let mut p = valve_predict::Scan::new(reader.num_levels());
+        p.keep_rows(room);
+        scan_all_levels(
+            &reader,
+            test_band(&reader),
+            file_plane(&reader),
+            &opts,
+            &ExportTimers::default(),
+            None,
+            Some(&mut p),
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let tiles = p.priced();
+        let rows: Vec<_> = tiles.iter().map(|t| p.sample_rows(t)).collect();
+        (tiles, rows)
+    };
+    let (tiles, rows) = kept(1 << 20);
+    assert!(tiles.len() >= 2, "{tiles:?}");
+    let read = member_rows(
+        &reader,
+        &cols.published,
+        file_plane(&reader),
+        (&opts, &zooms),
+        &tiles,
+        valve_predict::SAMPLE_MEMBERS,
+    )
+    .unwrap();
+    let lengths: Vec<_> = read.iter().map(Vec::len).collect();
+    assert!(
+        lengths.contains(&4_096) && lengths.iter().any(|&n| n < 4_096),
+        "{lengths:?}"
+    );
+    assert_eq!(rows, read.into_iter().map(Some).collect::<Vec<_>>());
+    // Room for a part of one tile's rows.
+    let (same, rows) = kept(512);
+    assert_eq!(same, tiles);
+    assert!(rows.iter().all(Option::is_none));
 }
 
 /// Rows in no order at all put every tile's span over the whole input. A row
@@ -4467,7 +4531,7 @@ fn a_scan_counts_the_tiles_its_geometries_reach() {
     };
     let scans = scan(None);
     let predicted: Vec<LevelScan> = scan(Some(&mut predict));
-    for (level, (scan, counts)) in scans.iter().zip(predict.into_tile_counts()).enumerate() {
+    for (level, (scan, counts)) in scans.iter().zip(predict.take_tile_counts()).enumerate() {
         let zoom = zoom_for_level(reader.meta(), level).unwrap();
         let oracle = scan_level(&reader, level, plane, zoom, &opts).unwrap();
         assert_eq!(*scan, oracle, "level {level}");
@@ -4765,7 +4829,7 @@ fn tiles_holding_a_feature_whole_share_its_geometry() {
         )
     };
     let shares = |g: &MemberGeom, whole: &Option<MemberGeom>| match (g, whole) {
-        (MemberGeom::Packed(_, a), Some(MemberGeom::Packed(_, b))) => Arc::ptr_eq(a, b),
+        (MemberGeom::Whole(a), Some(MemberGeom::Whole(b))) => Arc::ptr_eq(a, b),
         _ => false,
     };
     // On the x=7 | x=8 border: inside both tiles' buffers, at every level.
@@ -5633,10 +5697,10 @@ fn member_codec_survives_truncation_and_byte_flips() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &packed(member), &names);
+    packed(member).write(&mut bytes, &names);
     for end in 0..bytes.len() {
         assert!(
-            decode_member(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
+            Run::read(&mut SpillCursor::new(&bytes[..end]), &names).is_err(),
             "accepted truncation at {end}"
         );
     }
@@ -5645,10 +5709,13 @@ fn member_codec_survives_truncation_and_byte_flips() {
         for value in 0..=255u8 {
             let mut bad = bytes.clone();
             bad[at] = value;
-            if let Ok(m) = decode_member(&mut SpillCursor::new(&bad), &names) {
+            if let Ok(run) = Run::read(&mut SpillCursor::new(&bad), &names) {
                 ok += 1;
-                // Whatever decoded must iterate without panicking.
-                m.props.iter().for_each(drop);
+                // Whatever decoded must unpack and iterate without panicking.
+                let all = 0..run.len();
+                let members = TileRuns::new(vec![run]).unpack(all);
+                let members = members.unwrap_or_default();
+                members.iter().flat_map(|m| m.props.iter()).for_each(drop);
             }
         }
     }
@@ -7326,24 +7393,6 @@ fn merging_valves_keep_a_coverage_whole() {
     }
 }
 
-/// #758: a pass that did not shrink the tile, or shrank it too slowly
-/// to fit within [`MAX_PROJECTED_PASSES`] more, is a stall; a steady
-/// shrink is not.
-#[test]
-fn stalled_tells_a_slow_shrink_from_a_steady_one() {
-    for (prev, fit, want) in [
-        (0.5, 0.5, true),   // no shrink
-        (0.5, 0.45, true),  // grew
-        (0.5, 0.52, true),  // ~17 more passes at this rate
-        (0.9, 0.91, true),  // ~9 more
-        (0.5, 0.7, false),  // ~1 more
-        (0.9, 0.98, false), // well under 1 more
-        (0.3, 0.6, false),  // ~0.7 more
-    ] {
-        assert_eq!(stalled(prev, fit), want, "{prev} -> {fit}");
-    }
-}
-
 /// #873: lower the extent before shedding merged geometry. Compare
 /// area on the same grid, with room for half a coarse unit per axis.
 #[test]
@@ -7367,19 +7416,23 @@ fn merge_fallback_reduces_extent_before_dropping_merged_features() {
         10,
         &ExportOptions {
             tile_size_limit: None,
-            compressed_tile_size_limit: Some(gzip_size / 4),
+            // Not a quarter: each grid rounds what the last one drew, so these
+            // equal rings end up a little different, and compress less (#922).
+            compressed_tile_size_limit: Some(gzip_size / 3),
             ..Default::default()
         },
     )
     .unwrap();
-    let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    let written = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
+    // The grid it is drawn on: half the grid is written on the full one.
+    let extent = tiles[0].valve.reduced_extent.unwrap();
     let (_, area, _, _) = tile_area_stats(&tiles[0]);
     let (_, full_area, _, _) = tile_area_stats(&full[0]);
     assert!((MIN_VALVE_EXTENT..4096).contains(&extent));
-    assert_eq!(tiles[0].valve.reduced_extent, Some(extent));
+    assert!(written == extent || written == 2 * extent);
     assert_eq!(tiles[0].valve.dropped, 0);
     assert_eq!(tiles[0].valve.over_limit, 0);
-    let normalized = area * (4096.0 / f64::from(extent)).powi(2);
+    let normalized = area * (4096.0 / f64::from(written)).powi(2);
     // The fine-grid radius is about 35 units. Moving its boundary by
     // half a coarse diagonal bounds the area error by perimeter * d.
     let d = std::f64::consts::FRAC_1_SQRT_2 * (4096.0 / f64::from(extent) + 1.0);
@@ -7599,7 +7652,7 @@ fn merge_valve_starts_from_the_tiles_floor() {
     let encode = |floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(&opts)
                 .with_floors(floors)
@@ -7619,8 +7672,10 @@ fn merge_valve_starts_from_the_tiles_floor() {
     assert!(!alone.oversized);
     let floored = encode(Some(&floors));
     let v = floored.valve;
-    // The gaps of steps 1..=100 sit under the floor.
-    assert_eq!((v.merged, v.passes), (100, 1), "{v:?}");
+    // The gaps of steps 1..=100 sit under the floor. As many merge with their
+    // partners, and those at the same gap as the last.
+    assert!((100..=105).contains(&v.merged), "{v:?}");
+    assert_eq!(v.passes, 1, "{v:?}");
     assert_eq!(v.over_limit, 0, "{v:?}");
     // A neighbour's floor merged a tile that fits on its own: not an
     // oversized tile. Its own predicted need would make it one.
@@ -7660,7 +7715,7 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
     let encode = |opts: &ExportOptions, floors| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tile_box(TileCoord::new(512, 511, 10)),
             &TileEncoding::single(opts)
                 .with_floors(floors)
@@ -7736,7 +7791,7 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         |members: &[Member], opts: &ExportOptions, floors, (z, x, y): valve_predict::Key| {
             encode_tile_layers(
                 &test_gzip_cache(),
-                members,
+                &mut members.to_vec(),
                 &tile_box(TileCoord::new(x, y, z)),
                 &TileEncoding::single(opts)
                     .with_floors(floors)
@@ -8083,7 +8138,7 @@ fn a_point_floor_short_of_the_need_still_keeps_the_cap() {
     let drop_at = |floors: Option<&valve_predict::ValveFloors>, opts: &ExportOptions| {
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(opts)
                 .with_floors(floors)
@@ -8149,7 +8204,7 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
         };
         encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members.clone(),
             &tb,
             &TileEncoding::single(&opts)
                 .with_floors(Some(&floors))
@@ -8340,29 +8395,31 @@ fn members_of(features: &[AnyFeature]) -> Vec<Member> {
 }
 
 #[test]
-fn split_tiles_keeps_the_members_of_each_key_together_in_order() {
-    let keys = |runs: &[u64]| -> Vec<Vec<u64>> {
-        let members = runs
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| Member {
+fn tile_runs_keep_the_members_of_each_key_together_in_order() {
+    let keys = |keys: &[u64]| -> Vec<Vec<u64>> {
+        let runs = keys.iter().zip(0..).map(|(&key, i)| {
+            packed(Member {
                 key,
-                ..packed(point_member(0.0, 0.0, i as u64))
+                ..point_member(0.0, 0.0, i)
             })
-            .collect();
-        split_tiles(members)
-            .iter()
+        });
+        let members = TileRuns::new(runs.collect());
+        let tiles = members.tiles().into_iter();
+        tiles
             .map(|t| {
-                assert!(t
+                let key = members.key(&t);
+                let tile = members.unpack(t).unwrap();
+                assert!(tile
                     .iter()
-                    .all(|m| m.key == t[0].key && runs[m.seq as usize] == m.key));
-                t.iter().map(|m| m.seq).collect()
+                    .all(|m| m.key == key && keys[m.seq as usize] == key));
+                tile.iter().map(|m| m.seq).collect()
             })
             .collect()
     };
     assert!(keys(&[]).is_empty());
     assert_eq!(keys(&[7, 7, 7]), [vec![0, 1, 2]]);
     assert_eq!(keys(&[1, 2, 2, 5]), [vec![0], vec![1, 2], vec![3]]);
+    assert_eq!(keys(&[2, 1, 2, 1]), [vec![1, 3], vec![0, 2]]);
 }
 
 proptest::proptest! {
@@ -8408,19 +8465,19 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
         let want = encode(&members);
         let mut names = SpillNames::default();
         let mut bytes = Vec::new();
-        let packed: Vec<PackedMember> = members.into_iter().map(packed).collect();
-        for m in &packed {
-            names.register(m.props.names());
-            encode_member(&mut bytes, m, &names);
+        let packed: Vec<Run> = members.into_iter().map(packed).collect();
+        for run in &packed {
+            names.register(&run.names);
+            run.write(&mut bytes, &names);
         }
         let mut cur = SpillCursor::new(&bytes);
-        let back: Vec<PackedMember> = packed
+        let back: Vec<Run> = packed
             .iter()
-            .map(|_| decode_member(&mut cur, &names).unwrap())
+            .map(|_| Run::read(&mut cur, &names).unwrap())
             .collect();
         assert!(cur.is_empty());
-        for members in [packed, back] {
-            assert_eq!(want, encode(&unpack_tile(members).unwrap()));
+        for runs in [packed, back] {
+            assert_eq!(want, encode(&unpacked(runs)));
         }
     }
 }
@@ -8470,7 +8527,9 @@ fn assert_passing_free((kind, edge, parts): &PackedShape, factor: Option<f64>, f
     let shown = |members: TileMembers| -> BTreeMap<u64, String> {
         let shown = |g: MemberGeom| match g {
             MemberGeom::Point(p) => format!("{p:?}"),
-            MemberGeom::Packed(_, bytes) => format!("{bytes:?}"),
+            MemberGeom::Row => format!("{bytes:?}"),
+            MemberGeom::Whole(bytes) => format!("{bytes:?}"),
+            MemberGeom::Clipped(bytes) => format!("{bytes:?}"),
         };
         members.into_iter().map(|(k, g)| (k, shown(g))).collect()
     };
@@ -8612,7 +8671,8 @@ proptest::proptest! {
             ..Default::default()
         };
         let full = encode_level_tiles(&feats, 10, &opts).unwrap();
-        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() / 2;
+        // Not half, for the reason given in the test of the fallback (#922).
+        let limit = crate::compression::compress(&full[0].data, Compression::Gzip).unwrap().len() * 3 / 5;
         let tiles = encode_level_tiles(&feats, 10, &ExportOptions {
             compressed_tile_size_limit: Some(limit), ..opts
         }).unwrap();
@@ -8627,7 +8687,6 @@ proptest::proptest! {
         }
         let layer = &decode_tile(&tiles[0].data).layers[0];
         let extent = layer.extent.unwrap();
-        proptest::prop_assert!(extent < 4096);
         let mut area = 0.0;
         for f in &layer.features {
             let polygons = valve_test_polygons(&f.geometry);
@@ -8637,7 +8696,8 @@ proptest::proptest! {
         let full_area = tile_area_stats(&full[0]).1;
         let scale = 4096.0 / f64::from(extent);
         // Two independent roundings, each within half a grid diagonal.
-        let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
+        let drawn = 4096.0 / f64::from(tiles[0].valve.reduced_extent.unwrap());
+        let d = std::f64::consts::FRAC_1_SQRT_2 * (drawn + 1.0);
         let tolerance = 120.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
         proptest::prop_assert!((area * scale * scale - full_area).abs() <= tolerance);
     }
@@ -8765,7 +8825,8 @@ fn merge_valve_writes_a_lone_merged_feature_over_the_floor_and_warns() {
         },
     )
     .unwrap();
-    let limit = full[0].data.len() / 20;
+    // Less than one collected feature takes.
+    let limit = full[0].data.len() / 200;
     let tiles = encode_level_tiles(
         &feats,
         10,
@@ -8951,14 +9012,14 @@ fn merge_valve_fits_detailed_polygons_under_the_compressed_cap() {
     );
 }
 
-/// #758: merging features that do not touch saves only their tags, so
-/// on a tile of detailed, disjoint polygons each pass barely shrinks the
-/// tile. Once a pass shows the tile cannot fit within a few more at that
-/// rate, the valve merges everything it can in one step instead of
-/// raising the threshold pass after pass (it took 13 passes, each
-/// re-encoding the whole tile, on an FTW Moldova z6 tile that never fit).
+/// #758: merging features that do not touch saves only their tags, so on
+/// a tile of detailed, disjoint polygons each pass barely shrinks the tile.
+/// Once a pass shows that no merge would fit the tile, the valve
+/// draws them on a coarser grid instead of raising the threshold pass after
+/// pass (it took 13 passes, each re-encoding the whole tile, on an FTW
+/// Moldova z6 tile that never fit).
 #[test]
-fn a_stalled_merge_jumps_to_merging_everything() {
+fn a_stalled_merge_gives_up_detail_before_features() {
     let feats: Vec<Feature> = (0..200)
         .map(|i| {
             let (cx, cy) = (0.1 + (i % 20) as f64 * 0.01, 0.1 + (i / 20) as f64 * 0.01);
@@ -8997,14 +9058,10 @@ fn a_stalled_merge_jumps_to_merging_everything() {
     .unwrap();
     let (_, area, _, features) = tile_area_stats(&tiles[0]);
     let v = tiles[0].valve;
-    // Two passes that barely shrink it, then one that merges everything.
     let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
-    let detail_passes = 4096u32.ilog2() - extent.ilog2();
-    assert!(
-        v.passes - detail_passes <= 4,
-        "the merge should stop inching: {v:?}"
-    );
-    assert_eq!((features, v.merged), (1, 199), "everything merges: {v:?}");
+    assert!(v.passes <= 5, "the merge should stop inching: {v:?}");
+    // They share their tags, and no two became one.
+    assert_eq!((v.mingap, v.over_limit), (0, 0), "{features}: {v:?}");
     let scale = 4096.0 / f64::from(extent);
     let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
     let tolerance = 200.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
@@ -9580,6 +9637,7 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
         &opts,
         &[2],
         &crate::diagnostics::Diagnostics::default(),
+        None,
     )
     .unwrap();
     let tiles = stored_tiles(&std::fs::read(output.path()).unwrap());
@@ -9765,13 +9823,10 @@ fn joined_layer_encoder_groups_members_once() {
             ..point_member(i as f64, 0.0, i)
         })
         .collect();
-    let layers = [
-        (0, "a".into()),
-        (1, "b".into()),
-        (2, "a".into()),
-        (3, "b".into()),
-        (4, "empty".into()),
-    ];
+    let layers = ["a", "b", "a", "b", "empty"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
     let cache = test_gzip_cache();
     let opts = ExportOptions::default();
     let bounds = tile_box(TileCoord::new(0, 0, 0));
@@ -9797,10 +9852,9 @@ fn joined_layer_encoder_groups_members_once() {
     );
 }
 
-/// A wave's buckets hold exactly their members: grown by pushes they
-/// held up to twice their member structs at the export's peak.
+/// A wave's runs go to their partitions, in order.
 #[test]
-fn wave_buckets_hold_exactly_their_members() {
+fn wave_buckets_hold_their_partitions_runs() {
     let wave: Vec<Partition> = [(0, 9), (10, 19), (20, 29)]
         .into_iter()
         .map(|(key_lo, key_hi)| Partition {
@@ -9810,19 +9864,35 @@ fn wave_buckets_hold_exactly_their_members() {
             members: 0,
         })
         .collect();
-    let members = (0..29)
+    let runs = (0..29)
         .map(|i| Member {
             key: i,
             ..point_member(0.0, 0.0, i)
         })
         .map(packed)
         .collect();
-    let buckets = bucket_members(members, &wave).unwrap();
+    let buckets = bucket_runs(runs, &wave).unwrap();
     assert_eq!(
         buckets.iter().map(Vec::len).collect::<Vec<_>>(),
         [10, 10, 9]
     );
-    assert!(buckets.iter().all(|b| b.capacity() == b.len()));
+    // A key that a damaged spill moved out of its run's partition.
+    let mut run = RunBuilder::default();
+    let props = SharedProps::new(vec![]);
+    for (row, key) in [5, 15].into_iter().enumerate() {
+        let new = NewMember {
+            row,
+            key,
+            seq: row as u64,
+            id: None,
+            bbox: GapBox::NONE,
+            props: props.row_bytes(),
+            geom: NewGeom::Point(geo::Point::new(0.0, 0.0)),
+        };
+        run.push(&new).unwrap();
+    }
+    let run = run.finish(props.names().clone(), plane().grid);
+    assert!(bucket_runs(vec![run], &wave).is_err());
 }
 
 // --- the member store (#235, #740) ---------------------------------------
@@ -9914,11 +9984,19 @@ fn member_spill_codec_roundtrip_is_exact() {
         let mut buf = Vec::new();
         let mut names = SpillNames::default();
         names.register(m.props.names());
-        let m = packed(m);
-        encode_member(&mut buf, &m, &names);
+        let run = packed(m);
+        run.write(&mut buf, &names);
+        assert_eq!(buf.len(), run.wire_len());
         let mut cur = SpillCursor::new(&buf);
-        let back = decode_member(&mut cur, &names).unwrap();
+        let back = Run::read(&mut cur, &names).unwrap();
         assert!(cur.is_empty(), "trailing bytes after decode (geometry {i})");
+        let mut buf2 = Vec::new();
+        back.write(&mut buf2, &names);
+        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        let (m, back) = (
+            unpacked(vec![run]).remove(0),
+            unpacked(vec![back]).remove(0),
+        );
         assert_eq!(back.key, m.key);
         assert_eq!(back.seq, m.seq);
         assert_eq!((back.bbox, back.layer), (m.bbox, m.layer));
@@ -9927,10 +10005,7 @@ fn member_spill_codec_roundtrip_is_exact() {
             "feature id must survive the spill (geometry {i})"
         );
         assert_eq!(back.props, m.props);
-        assert_eq!(back.geom.unpack().unwrap(), m.geom.unpack().unwrap());
-        let mut buf2 = Vec::new();
-        encode_member(&mut buf2, &back, &names);
-        assert_eq!(buf, buf2, "re-encoded member bytes differ (geometry {i})");
+        assert_eq!(back.geom, m.geom);
     }
 }
 
@@ -9952,13 +10027,13 @@ fn member_spill_rejects_invalid_utf8() {
     let mut names = SpillNames::default();
     names.register(member.props.names());
     let mut bytes = Vec::new();
-    encode_member(&mut bytes, &packed(member), &names);
+    packed(member).write(&mut bytes, &names);
     let offset = bytes
         .windows(b"utf8-marker".len())
         .position(|w| w == b"utf8-marker")
         .unwrap();
     bytes[offset] = 0xff;
-    assert!(decode_member(&mut SpillCursor::new(&bytes), &names).is_err());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 #[test]
@@ -9984,15 +10059,13 @@ fn spill_segment_with_hostile_counts_is_an_error() {
         assert!(decode_segment(&buf, &names).is_err(), "count {count}");
     }
     // A property table id that was never registered.
-    let mut cur = Vec::new();
-    for v in [0u64, 0, 0] {
-        cur.extend_from_slice(&v.to_le_bytes());
-    }
-    cur.extend_from_slice(&0u32.to_le_bytes()); // band
-    cur.push(0); // no feature id
-    cur.extend_from_slice(&7u32.to_le_bytes());
-    cur.extend_from_slice(&0u32.to_le_bytes());
-    assert!(decode_member(&mut SpillCursor::new(&cur), &names).is_err());
+    let mut bytes = Vec::new();
+    let mut known = SpillNames::default();
+    let run = packed(point_member(0.0, 0.0, 0));
+    known.register(&run.names);
+    run.write(&mut bytes, &known);
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &known).is_ok());
+    assert!(Run::read(&mut SpillCursor::new(&bytes), &names).is_err());
 }
 
 /// #427: a `spill_dir` that is not an existing directory fails the
@@ -10160,10 +10233,15 @@ fn member_store_ram_wave_reuses_its_allocation() {
                 )
                 .unwrap();
         }
-        let allocation = store.buckets[0][0].as_ptr();
-        let members = store.take_wave(0, 0).unwrap();
+        let allocation = store.buckets[0][0][0].buffer();
+        let runs = store.take_wave(0, 0).unwrap();
         assert_eq!(store.buckets[0][0].capacity(), 0, "drained bucket released");
-        assert_eq!(members.as_ptr(), allocation, "no second wave allocation");
+        assert_eq!(
+            runs[0].buffer(),
+            allocation,
+            "no second copy of the members"
+        );
+        let members = unpacked(runs);
         assert_eq!(members.iter().map(|m| m.seq).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(store.buffered_bytes, 0);
         assert_eq!(store.bucket_bytes[0][0], 0);
@@ -10203,8 +10281,8 @@ fn member_store_spill_segments_roundtrip() {
     // Also exercise a RAM remainder after the completed spill segments.
     store.push(0, 0, packed(mk(0, 3))).unwrap();
 
-    let w0 = store.take_wave(0, 0).unwrap();
-    let w1 = store.take_wave(0, 1).unwrap();
+    let w0 = unpacked(store.take_wave(0, 0).unwrap());
+    let w1 = unpacked(store.take_wave(0, 1).unwrap());
     assert_eq!(w0.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![0, 2, 3]);
     assert_eq!(w1.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
     assert!(store.buckets[0].iter().all(|bucket| bucket.capacity() == 0));
@@ -10217,46 +10295,206 @@ fn member_store_spill_segments_roundtrip() {
     );
 }
 
-/// The fill-phase budget's per-member cost: the `Member` struct, the
-/// packed geometry with its `Arc`'s counts, and the packed row's bytes (a tag per column, a 4 B length
-/// and the text for a string, else the 1-8 B payload). The schema table
-/// is shared and not charged (#461).
+/// The budgets' per-member cost: [`MEMBER_PRICE`], the packed geometry and its
+/// share, and the packed row's bytes (a tag per column, a 4 B length and the
+/// text for a string, else the 1-8 B payload). The schema table is shared and
+/// not charged (#461).
 #[test]
-fn member_bytes_estimate_charges_handles_and_payloads() {
-    let m = |props: Vec<(Arc<str>, PropertyValue)>| {
+fn a_run_is_priced_by_its_members_payloads() {
+    let geom = placed(&Geometry::LineString(LineString::from(vec![
+        (0.0, 0.0),
+        (1.0, 1.0),
+    ])));
+    let price = |props: Vec<(Arc<str>, PropertyValue)>| {
         packed(Member {
-            key: 0,
-            seq: 0,
-            rank: point_rank(0),
-            geom: placed(&Geometry::LineString(LineString::from(vec![
-                (0.0, 0.0),
-                (1.0, 1.0),
-            ]))),
+            geom: geom.clone(),
             props: SharedProps::new(props),
-            id: None,
-            bbox: GapBox::NONE,
-            layer: 0,
+            ..point_member(0.0, 0.0, 0)
         })
+        .price
     };
-    let MemberGeom::Packed(_, geom) = m(vec![]).geom else {
-        panic!("a line is packed");
-    };
-    let base = std::mem::size_of::<PackedMember>() + 16 + geom.len();
-    assert_eq!(member_bytes_estimate(&m(vec![])), base);
+    let mut bytes = Vec::new();
+    plane().grid.pack(&mut bytes, &geom);
+    // A run of one member holds more than a member's price.
+    let base = size_of::<Run>() + 48 + bytes.len();
+    assert_eq!(price(vec![]), base);
     let long_name: Arc<str> = "a_very_long_property_name".into();
     assert_eq!(
-        member_bytes_estimate(&m(vec![
+        price(vec![
             (long_name, PropertyValue::String("hello world!".into())),
             ("rank".into(), PropertyValue::Int(7)),
-        ])),
+        ]),
         base + (1 + 4 + 12) + (1 + 8)
     );
 }
 
-/// #461: a wave read back from the spill shares one schema table per
-/// distinct column set within a segment, instead of allocating names per
-/// member. Each segment gets its own copy, so the threads decoding
-/// segments do not share one refcount (#803).
+/// #922: a run stores a row's properties, and its geometry where several
+/// tiles hold it whole, once; a clipped piece is its own.
+#[test]
+fn a_run_stores_what_a_rows_members_share_once() {
+    let grid = plane().grid;
+    let packed_line = |x: f64| {
+        let mut bytes = Vec::new();
+        let line = LineString::from(vec![(x, 0.0), (x + 9.0, 1.0)]);
+        grid.pack(&mut bytes, &placed(&Geometry::LineString(line)));
+        bytes
+    };
+    let (whole, piece) = (packed_line(0.0), packed_line(4.0));
+    let rows = [1u64, 2].map(|v| SharedProps::new(vec![("n".into(), PropertyValue::UInt(v))]));
+    let mut run = RunBuilder::default();
+    for (row, props) in rows.iter().enumerate() {
+        for (key, geom) in [
+            (5, NewGeom::Packed(&whole, true)),
+            (3, NewGeom::Packed(&piece, false)),
+            (4, NewGeom::Packed(&whole, true)),
+        ] {
+            let new = NewMember {
+                row,
+                key,
+                seq: row as u64,
+                id: Some(row as u64),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom,
+            };
+            run.push(&new).unwrap();
+        }
+    }
+    let run = run.finish(rows[0].names().clone(), grid);
+    assert_eq!(
+        run.buffer().1,
+        2 * (rows[0].bytes().len() + whole.len() + piece.len())
+    );
+    let members = unpacked(vec![run]);
+    let facts: Vec<_> = members.iter().map(|m| (m.key, m.seq, m.id)).collect();
+    let of = |key, row| (key, row, Some(row));
+    assert_eq!(
+        facts,
+        [of(3, 0), of(3, 1), of(4, 0), of(4, 1), of(5, 0), of(5, 1)]
+    );
+    for m in &members {
+        let bytes = if m.key == 3 { &piece } else { &whole };
+        assert_eq!(m.geom, grid.unpack(bytes).unwrap());
+        assert_eq!(m.props, rows[m.seq as usize]);
+    }
+}
+
+/// #922: what a row's members share is held for few of its tiles, however
+/// large it is, and a run is never charged less than it holds.
+#[test]
+fn a_wide_row_is_not_held_for_every_tile() {
+    let wide = SharedProps::new(vec![(
+        "names".into(),
+        PropertyValue::String("x".repeat(10_000)),
+    )]);
+    let narrow = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let whole = vec![1u8; 100_000];
+    let tiles = 10_000;
+    for (props, bytes, shared) in [(&wide, &whole[..20], false), (&narrow, &whole[..], true)] {
+        let (mut open, mut runs) = (RunBuilder::default(), Vec::new());
+        for key in 0..tiles {
+            let new = NewMember {
+                row: 0,
+                key,
+                seq: 0,
+                id: Some(0),
+                bbox: GapBox::NONE,
+                props: props.row_bytes(),
+                geom: NewGeom::Packed(bytes, shared),
+            };
+            if !open.fits(&new) {
+                runs.push(open.finish(props.names().clone(), plane().grid));
+            }
+            open.push(&new).unwrap();
+        }
+        runs.push(open.finish(props.names().clone(), plane().grid));
+        assert_eq!(runs.iter().map(Run::len).sum::<usize>(), tiles as usize);
+        let held: usize = runs.iter().map(|r| r.buffer().1).sum();
+        assert!(
+            held < tiles as usize * 100,
+            "{held} bytes in {}",
+            runs.len()
+        );
+        assert!(runs.iter().all(|r| r.price > r.buffer().1 + 56 * r.len()));
+    }
+}
+
+/// #922: a run closes once small, but not between the tiles that share one
+/// large geometry, and takes any member first.
+#[test]
+fn a_run_closes_small_but_keeps_a_shared_geometry_once() {
+    let props = SharedProps::new(vec![("n".into(), PropertyValue::UInt(1))]);
+    let (large, small) = (vec![1u8; 100_000], vec![1u8; 1000]);
+    let new = |row: usize, bytes, shared| NewMember {
+        row,
+        key: 1,
+        seq: row as u64,
+        id: None,
+        bbox: GapBox::NONE,
+        props: props.row_bytes(),
+        geom: NewGeom::Packed(bytes, shared),
+    };
+    let mut run = RunBuilder::default();
+    assert!(run.fits(&new(0, &large, true)));
+    run.push(&new(0, &large, true)).unwrap();
+    assert!(run.fits(&new(0, &large, true)), "stored already");
+    assert!(run.fits(&new(0, &small, false)), "a piece of the same row");
+    assert!(!run.fits(&new(1, &small, false)), "past its size");
+    let mut run = RunBuilder::default();
+    run.push(&new(0, &large[..5000], true)).unwrap();
+    assert!(run.fits(&new(0, &large[..5000], true)), "stored already");
+    assert!(!run.fits(&new(1, &large[..5000], true)));
+    let mut pushed = 1;
+    while run.fits(&new(pushed, &small, false)) {
+        run.push(&new(pushed, &small, false)).unwrap();
+        pushed += 1;
+    }
+    assert_eq!(pushed, 4);
+    let grid = plane().grid;
+    assert_eq!(run.finish(props.names().clone(), grid).len(), pushed);
+    assert!(run.is_empty(), "room for another");
+}
+
+/// A spill file cut short or overwritten is an error, not a panic or a tile.
+#[test]
+fn a_damaged_spill_file_is_an_error() {
+    let plans = [LevelPlan::cut(
+        0,
+        vec![Partition {
+            key_lo: 0,
+            key_hi: 0,
+            bbox: PruneRegion::of(TileBounds::new(0.0, 0.0, 1.0, 1.0)),
+            members: 2,
+        }],
+        1,
+        usize::MAX,
+    )];
+    for damage in [None, Some(false), Some(true)] {
+        let mut store = MemberStore::new(&plans, SinkBacking::Spill, 1, None);
+        for seq in 0..2 {
+            let run = packed(point_member(0.0, 0.0, seq));
+            store.push(0, 0, run).unwrap();
+        }
+        store.finish_fill().unwrap();
+        let file = store.spill.as_ref().unwrap().temp.as_file();
+        let len = file.metadata().unwrap().len();
+        match damage {
+            None => {}
+            Some(false) => file.set_len(len - 1).unwrap(),
+            Some(true) => {
+                std::io::Write::write_all(&mut &*file, &vec![0xff; len as usize]).unwrap();
+            }
+        }
+        assert_eq!(
+            store.take_wave(0, 0).is_err(),
+            damage.is_some(),
+            "{damage:?}"
+        );
+    }
+}
+
+/// #461: members of equal column sets share one schema table in a tile, and
+/// each run keeps its own column set through the spill.
 #[test]
 fn member_store_spill_reload_shares_schema_tables() {
     let plans = vec![LevelPlan::cut(
@@ -10299,27 +10537,20 @@ fn member_store_spill_reload_shares_schema_tables() {
     store.push(0, 0, packed(full(3))).unwrap();
     store.finish_fill().unwrap();
 
-    let w = store.take_wave(0, 0).unwrap();
+    let runs = store.take_wave(0, 0).unwrap();
+    let w = TileRuns::new(runs).unpack(0..4).unwrap();
     assert_eq!(
         w.iter().map(|m| m.seq).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
-    let names: Vec<_> = w[0].props.names().iter().map(|n| &**n).collect();
-    assert_eq!(names, ["name", "rank"]);
-    assert_eq!(
-        w[1].props.names().len(),
-        1,
-        "the null-shifted row's own table"
-    );
+    let names = |i: usize| w[i].props.names().iter().map(|n| &**n).collect::<Vec<_>>();
+    assert_eq!(names(0), ["name", "rank"]);
+    assert_eq!(names(1), ["rank"], "the null-shifted row's own table");
+    assert_eq!(names(3), names(0));
     assert!(
-        Arc::ptr_eq(w[0].props.names(), w[2].props.names()),
-        "equal tables share one handle within a segment"
+        Arc::ptr_eq(w[2].props.names(), w[3].props.names()),
+        "equal tables share one handle"
     );
-    assert!(
-        !Arc::ptr_eq(w[0].props.names(), w[3].props.names()),
-        "each segment copies its tables"
-    );
-    assert_eq!(w[0].props.names(), w[3].props.names());
     assert_eq!(
         w[3].props.iter().next().unwrap().1.to_owned(),
         PropertyValue::String("f3".into())
@@ -10328,8 +10559,7 @@ fn member_store_spill_reload_shares_schema_tables() {
 
 /// #740: a flushed bucket larger than [`SPILL_SEGMENT_MEMBERS`] is cut
 /// into segments that are encoded and decoded in parallel; the wave comes
-/// back whole, in push order, at its exact length, and still sharing one
-/// name handle per property name across every segment.
+/// back whole, in push order.
 /// The member store's fill buffer is priced from the members it has
 /// measured, not the 128 MiB model: once one segment's worth is pushed,
 /// it narrows to two whole segments per bucket at their mean size, and
@@ -10353,7 +10583,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
         bbox: GapBox::NONE,
         layer: 0,
     };
-    let per_member = member_bytes_estimate(&packed(member(0)));
+    let per_member = packed(member(0)).price;
     let n = 20 * SPILL_SEGMENT_MEMBERS;
     for seq in 0..n as u64 {
         store
@@ -10384,7 +10614,7 @@ fn member_store_buffer_is_priced_from_measured_members() {
     store.finish_fill().unwrap();
     let mut seen = 0;
     for wave in 0..3 {
-        let w = store.take_wave(0, wave).unwrap();
+        let w = unpacked(store.take_wave(0, wave).unwrap());
         assert!(w.iter().all(|m| m.seq % 3 == wave as u64));
         seen += w.len();
     }
@@ -10425,14 +10655,10 @@ fn member_store_parallel_segments_roundtrip_in_order() {
         store.spill.as_ref().unwrap().segments[0][0].len() >= 3,
         "the bucket must span several segments"
     );
-    let w = store.take_wave(0, 0).unwrap();
-    assert_eq!((w.len(), w.capacity()), (n, n));
+    let w = unpacked(store.take_wave(0, 0).unwrap());
+    assert_eq!(w.len(), n);
     assert!(w.iter().enumerate().all(|(i, m)| m.seq == i as u64
         && m.props.iter().next().unwrap().1.to_owned() == PropertyValue::UInt(i as u64)));
-    for m in &w[3..] {
-        let first = &w[(m.seq % 3) as usize].props.names()[0];
-        assert!(Arc::ptr_eq(&m.props.names()[0], first), "seq {}", m.seq);
-    }
 }
 
 /// A 40×40 grid of touching 0.5° squares spanning several z4 and many z6
@@ -12306,6 +12532,29 @@ fn collect_chunks_are_one_per_pool_thread() {
     assert_eq!(rows, [1, 1, 3, 100]);
 }
 
+/// The ranges cover every row once and in order, and a huge row has a range to
+/// itself, so no other row waits for it.
+#[test]
+fn a_huge_row_is_a_clip_range_of_its_own() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut first = vec![7];
+    for row in 0..200 {
+        first.push(first[row] + if row == 90 { 1_000_000 } else { 10 });
+    }
+    let ranges = pool.install(|| clip_ranges(&[&first, &[5], &[0, 0, 0]]));
+    assert!(ranges.contains(&(0, 90..91)), "{ranges:?}");
+    let rows = |batch| {
+        let own = ranges.iter().filter(move |(b, _)| *b == batch);
+        own.flat_map(|(_, r)| r.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(0), (0..200).collect::<Vec<_>>());
+    assert_eq!(rows(1), Vec::<usize>::new());
+    assert_eq!(rows(2), [0, 1]);
+}
+
 /// The consumer-thread guard counts every row a chunk collects outside
 /// the pool, so a regression to the serial loop would show.
 #[test]
@@ -12329,6 +12578,8 @@ fn a_chunk_collected_off_the_pool_is_counted() {
         work: &work,
         wave: &[],
         batch: &batch,
+        geometry: 1,
+        grid: plane().grid,
         attrs: &attrs,
         boxes: &[GapBox::NONE; 3],
     };
@@ -12373,9 +12624,13 @@ fn a_flush_writes_whole_segments_on_any_pool() {
                 .map(packed)
                 .collect();
             store.flush_bucket(0, 0).unwrap();
-            store.spill.as_ref().unwrap().segments[0][0]
-                .iter()
-                .map(|s| s.members)
+            std::io::Write::flush(&mut store.spill.as_mut().unwrap().writer).unwrap();
+            let spill = store.spill.as_ref().unwrap();
+            let file = std::fs::read(spill.temp.path()).unwrap();
+            (spill.segments[0][0].iter())
+                .map(|s| &file[s.offset as usize..][..s.len as usize])
+                .map(|bytes| decode_segment(bytes, &spill.names).unwrap())
+                .map(|runs| runs.iter().map(Run::len).sum::<usize>())
                 .collect::<Vec<_>>()
         });
         assert_eq!(
@@ -12793,5 +13048,72 @@ fn wide_feature_id_is_reported_once_past_the_edge() {
                 matches!(event, Diagnostic::WideFeatureId { name, count: 1, .. } if name == "id")
             );
         }
+    }
+}
+
+/// #922: the batches the scan holds are bounded by bytes, whatever their rows,
+/// and come out of the budget its readers are sized by.
+#[test]
+fn the_scan_holds_few_bytes_of_heavy_rows() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let rows = 5 * 8_192;
+    let rings: Vec<Geometry<f64>> = (0..rows)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 300) - 150.0, f64::from(i / 300) * 0.5 - 40.0);
+            let ring = (0..100).map(|v| {
+                let (sin, cos) = (f64::from(v) * std::f64::consts::TAU / 100.0).sin_cos();
+                (x + cos, y + sin)
+            });
+            Geometry::Polygon(geo::Polygon::new(ring.collect(), vec![]))
+        })
+        .collect();
+    let ids = (0..i64::from(rows)).collect();
+    write_fixture(input.path(), &[(ids, rings)]);
+    let reader = OverviewFile::open(input.path()).unwrap();
+    let limit = usize::try_from(tylertoo_io::decoded_batch_limit()).unwrap();
+    let scan = |available: u64| {
+        let band = BandRead {
+            budget: MemoryBudget::with_available(Some(available)),
+            ..test_band(&reader)
+        };
+        let mut left = band;
+        let (group, queue) = scan_holds(&mut left, &[reader.geometry_index()]).unwrap();
+        assert!(group.max_bytes <= limit);
+        let held = band.budget.remaining() - left.budget.remaining();
+        assert!(held > group.max_bytes as u64, "the queue is charged too");
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get);
+        let scans = scan_all_levels(
+            &reader,
+            band,
+            file_plane(&reader),
+            &ExportOptions::default(),
+            &ExportTimers::default(),
+            None,
+            None,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        let flushes = SCAN_SIZE_FLUSHES.with(std::cell::Cell::get) - flushes;
+        (scans, (group.max_bytes, queue, flushes))
+    };
+    let (light, (bytes, queue, flushes)) = scan(100 << 30);
+    assert_eq!((bytes, queue, flushes), (limit, 4, 1));
+    // A read share smaller than one batch.
+    let (heavy, (_, queue, flushes)) = scan(16 << 20);
+    assert_eq!((queue, flushes), (2, 5), "each batch is a group");
+    assert_eq!(light, heavy);
+}
+
+/// #922: beside the coarse fill, the samples take a quarter of what they do
+/// alone, with a memory limit or without one.
+#[test]
+fn samples_beside_the_fill_take_a_quarter() {
+    for available in [Some(64 << 30), None] {
+        let alone = MemoryBudget::with_available(available);
+        let mut beside = alone;
+        leave_a_quarter(&mut beside);
+        let tiles = |budget| tiles_a_chunk(MemoryProfile::Auto, budget, Price::model(1 << 10));
+        let (alone, beside) = (tiles(&alone), tiles(&beside));
+        assert!(beside.abs_diff(alone / 4) <= 1, "{beside} of {alone}");
     }
 }

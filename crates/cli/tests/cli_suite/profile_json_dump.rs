@@ -27,9 +27,8 @@ fn tylertoo_bin() -> &'static str {
 /// own follow-up checks), the parsed `--report` JSON, and the two parsed
 /// profile JSONL lines (convert, export).
 ///
-/// [`profile_json_written_and_parses`] runs it once and checks both lines
-/// from that single subprocess run (see the module doc: this MUST stay a
-/// subprocess test).
+/// [`profile_json_written_and_parses`] checks both lines of one subprocess
+/// run (see the module doc: this MUST stay a subprocess test).
 ///
 /// #535 step 1: a one-shot `tiles` run now writes TWO JSONL lines to
 /// `TYLERTOO_PROFILE_JSON` — convert's (unchanged schema, emitted the instant
@@ -112,7 +111,8 @@ fn run_tiles_with_profile(
 
 /// One `tiles` run, both of its profile lines: convert's
 /// ([`check_convert_line`]), export's ([`check_export_line`]), and the fields
-/// that pair them (#535 review).
+/// that pair them (#535 review). A second, `bounded` run has the level scan's
+/// timers.
 #[test]
 fn profile_json_written_and_parses() {
     let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
@@ -150,6 +150,15 @@ fn profile_json_written_and_parses() {
 
     check_convert_line(dir.path(), &report, &convert);
     check_export_line(&report, &export);
+
+    // The level scan's own stages (#730) run where the export reads the file
+    // back for it, not where pass 2 took it (#922).
+    let bounded = ["--profile", "bounded"];
+    let (_dir, _, _, reads_back) = run_tiles_with_profile(&fixture, "0", "6", None, &bounded);
+    for name in ["scan_read", "scan_decode", "scan_size"] {
+        let secs = reads_back["export"]["stage_secs"][name].as_f64();
+        assert!(secs > Some(0.0), "{name}: {reads_back}");
+    }
 }
 
 /// #810: the saturation fields on a committed fixture (a plain git blob,
@@ -349,34 +358,28 @@ fn check_convert_line(
 /// processed at once. Every Pipelined run streams at least its finest level
 /// through a window, so the counters are never zero here; how wide the windows
 /// got depends on whether the reader kept ahead, so only the bounds are
-/// pinned: a window is at least one batch and at most half of `in_flight`
-/// (the other half is the read-ahead channel).
+/// pinned: at least one batch and at most `in_flight`.
 fn check_pass2_windows(value: &serde_json::Value) {
     let w = &value["pass2"]["windows"];
     let field = |k: &str| {
         w[k].as_u64()
             .unwrap_or_else(|| panic!("pass2.windows.{k} must be an integer (#494): {value}"))
     };
-    let (batches, windows, max_window) = (field("batches"), field("windows"), field("max_window"));
+    let (batches, max_window) = (field("batches"), field("max_window"));
     let mean = w["mean_window"]
         .as_f64()
         .unwrap_or_else(|| panic!("pass2.windows.mean_window must be a number: {value}"));
     let in_flight = value["in_flight"]
         .as_u64()
         .unwrap_or_else(|| panic!("in_flight must be an integer: {value}"));
+    assert!(batches > 0, "pass2 must process a batch: {value}");
     assert!(
-        windows > 0 && batches >= windows,
-        "pass2 must process its batches in at least one window: {value}"
-    );
-    let window_cap = (in_flight / 2).max(1);
-    assert!(
-        (1..=window_cap).contains(&max_window),
-        "pass2.windows.max_window ({max_window}) must lie in [1, in_flight/2 = {window_cap}]: \
-         {value}"
+        (1..=in_flight).contains(&max_window),
+        "pass2.windows.max_window ({max_window}) must lie in [1, {in_flight}]: {value}"
     );
     assert!(
-        (mean - batches as f64 / windows as f64).abs() < 1e-9 && mean <= max_window as f64,
-        "pass2.windows.mean_window ({mean}) must be batches/windows and <= max_window: {value}"
+        (1.0..=max_window as f64).contains(&mean),
+        "pass2.windows.mean_window ({mean}) must lie in [1, max_window]: {value}"
     );
 }
 
@@ -698,21 +701,15 @@ fn check_export_line(report: &serde_json::Value, export_value: &serde_json::Valu
     };
     // Every stage of the per-wave path runs; whether members spill depends
     // on free memory.
-    // The level scan's own stages (#730) run on every export.
-    for name in [
-        "band_read",
-        "decode",
-        "clip",
-        "encode",
-        "spool_write",
-        "scan_read",
-        "scan_decode",
-        "scan_size",
-    ] {
+    for name in ["band_read", "decode", "clip", "encode", "spool_write"] {
         assert!(
             export_stage_field(name) > 0.0,
             "export.stage_secs.{name} must be > 0 for a run that wrote tiles: {export_value}"
         );
+    }
+    // #922: the convert took the level scan, so the export reads nothing for it.
+    for name in ["scan_read", "scan_decode", "scan_size"] {
+        assert_eq!(export_stage_field(name), 0.0, "{name}: {export_value}");
     }
     for name in ["spill_write", "spill_read"] {
         assert!(
@@ -1323,23 +1320,10 @@ fn tile_trace_has_one_tile_event_per_written_tile_and_changes_no_byte() {
         cfg!(target_os = "linux"),
         "start carries the monotonic anchor for perf on Linux only"
     );
-    let quantized: Vec<_> = of("pass")
-        .filter(|p| p["core_ns"]["quantize"].as_u64() > Some(0))
-        .collect();
-    assert!(!quantized.is_empty(), "a merge pass quantizes the tile");
-    for p in quantized {
-        let ns = |k: &str| {
-            p["core_ns"][k]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{k}: {p}"))
-        };
-        assert!(ns("q_project") > 0 && ns("q_box_pairs_1") > 0, "{p}");
-        assert!(
-            ns("q_project") + ns("q_box_pairs_1") + ns("q_box_pairs_2") <= ns("quantize"),
-            "{p}"
-        );
-        assert!(p["dense"].is_u64(), "{p}");
-    }
+    assert!(
+        of("pass").any(|p| p["core_ns"]["union"].as_u64() > Some(0)),
+        "a merge pass unions what it merges"
+    );
     assert!(of("pass").any(|p| p["core_ns"]["l_finish"].as_u64() > Some(0)));
     for s in of("span") {
         let (a, b) = (

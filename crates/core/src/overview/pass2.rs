@@ -13,7 +13,6 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
 use geo::{Coord, Geometry};
-use rayon::prelude::*;
 
 use super::cluster::ClusterEntry;
 use super::coalesce::COALESCED_COUNT_COLUMN;
@@ -22,8 +21,9 @@ use super::convert::{
     with_member, ConvertError,
 };
 use super::entry::{Draw, RowLevels};
+use super::export::{DrawnRows, ScanTally, Sizing};
 use super::junction::JunctionNodes;
-use super::level::Crs;
+use super::level::{Crs, MemoryProfile};
 use super::levels::writer::{LevelsBatch, LevelsWriter, RowShaper, ShapedRows};
 use super::pipe::{for_each_window, scoped_pipe, split_in_flight};
 use super::read::ReadFlow;
@@ -33,6 +33,7 @@ use super::simplify::{
 };
 use super::stream::{decode_selected_geometries, Pass2Timers, StreamRead};
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::owner_map::{owner_map, owner_map_into};
 use crate::world::{from_metres, Grid};
 
 /// How one emitted level draws its rows.
@@ -80,8 +81,26 @@ pub(super) struct RowPass<'a> {
     pub(super) partial: bool,
 }
 
-/// Where a geometry lies in [`Drawn::packed`], and its vertices.
-type Packed = (Range<usize>, usize);
+/// Where a geometry lies in [`Drawn::packed`], its vertices, and the cells it
+/// spans, inclusive.
+type Packed = (Range<usize>, usize, [i64; 4]);
+
+/// The rows that a batch adds to the file, the vertices drawn at each level,
+/// and the rows drawn at each, if they are asked for and few enough.
+type Processed = (ShapedRows, Vec<usize>, Option<DrawnRows>);
+
+/// Most input rows that one task decodes and draws.
+const DRAW_ROWS: usize = 256;
+
+/// The rows a task draws of a batch of `rows` on `threads`. A small batch may
+/// be all there is, or few rows of many vertices, so it is split for the pool.
+fn draw_rows_a_task(rows: usize, threads: usize) -> usize {
+    if rows >= 32 * DRAW_ROWS {
+        DRAW_ROWS
+    } else {
+        (rows / (4 * threads)).clamp(1, DRAW_ROWS)
+    }
+}
 
 /// What one row draws.
 struct Drawn {
@@ -90,6 +109,8 @@ struct Drawn {
     levels: Vec<Packed>,
     /// The cells it spans, inclusive.
     extent: Option<[i64; 4]>,
+    /// Whether the row's own geometry is a polygon.
+    polygon: bool,
     /// Cascade steps that changed nothing, and all of them.
     steps: (u64, u64),
 }
@@ -127,19 +148,16 @@ impl RowPass<'_> {
     ) -> Result<Vec<Vec<ArrayRef>>, ConvertError> {
         let mut attributes = Vec::new();
         if let Some(c) = &self.clustering {
-            let per_level: Vec<RecordBatch> = self
-                .levels
-                .par_iter()
-                .map(|level| {
-                    apply_cluster_columns(
-                        rows.clone(),
-                        &c.schema,
-                        globals,
-                        level.clusters,
-                        (c.accumulated, c.category),
-                    )
-                })
-                .collect::<Result<_, _>>()?;
+            let per_level = owner_map(&self.levels, |level| {
+                apply_cluster_columns(
+                    rows.clone(),
+                    &c.schema,
+                    globals,
+                    level.clusters,
+                    (c.accumulated, c.category),
+                )
+            });
+            let per_level: Vec<RecordBatch> = per_level.into_iter().collect::<Result<_, _>>()?;
             attributes.extend(
                 self.cluster_columns(c)
                     .map(|i| per_level.iter().map(|b| b.column(i).clone()).collect()),
@@ -163,8 +181,12 @@ impl RowPass<'_> {
         let own = || canonical.expect("a row that draws itself was decoded");
         let mut out = Drawn {
             packed: Vec::new(),
-            levels: vec![(0..0, 0); self.levels.len()],
+            levels: vec![(0..0, 0, [0; 4]); self.levels.len()],
             extent: None,
+            polygon: matches!(
+                canonical.map(|g| g.as_ref()),
+                Some(Geometry::Polygon(_) | Geometry::MultiPolygon(_))
+            ),
             steps: (0, 0),
         };
         let mut fold = CascadeFold::new(self.pins);
@@ -224,36 +246,29 @@ impl RowPass<'_> {
     fn pack(&self, g: &Geometry<f64>, out: &mut Drawn) -> Packed {
         let start = out.packed.len();
         // As the geometry column would hold it: export draws the same parts.
+        let mut span = [0; 4];
         let vertices = with_member(g, |g| {
             let to_world = |c: Coord| from_metres(c.x, c.y);
-            let Some([x0, y0, x1, y1]) = self.grid.pack_from(&mut out.packed, g, to_world) else {
+            let Some(cells) = self.grid.pack_from(&mut out.packed, g, to_world) else {
                 // No vertex, so nothing to draw.
                 out.packed.truncate(start);
                 return 0;
             };
+            debug_assert_eq!(self.grid.span(&out.packed[start..]).ok(), Some(Some(cells)));
+            span = cells;
+            let [x0, y0, x1, y1] = cells;
             out.extent = Some(match out.extent {
-                None => [x0, y0, x1, y1],
+                None => cells,
                 Some(e) => [e[0].min(x0), e[1].min(y0), e[2].max(x1), e[3].max(y1)],
             });
             count_vertices(g)
         });
-        (start..out.packed.len(), vertices)
+        (start..out.packed.len(), vertices, span)
     }
 
     /// Count the polygons that a level draws as points (#947).
-    fn record_polygons_as_points(
-        &self,
-        drawn: &[Drawn],
-        place: &[Option<usize>],
-        geoms: &[Arc<Geometry<f64>>],
-    ) {
-        let polygons: Vec<&Drawn> = (drawn.iter().zip(place))
-            .filter(|(_, at)| {
-                let geom = at.map(|at| geoms[at].as_ref());
-                matches!(geom, Some(Geometry::Polygon(_) | Geometry::MultiPolygon(_)))
-            })
-            .map(|(d, _)| d)
-            .collect();
+    fn record_polygons_as_points(&self, drawn: &[Drawn]) {
+        let polygons: Vec<&Drawn> = drawn.iter().filter(|d| d.polygon).collect();
         for (j, level) in self.levels.iter().enumerate() {
             let Some(zoom) = level.exported_zoom.filter(|_| !level.verbatim) else {
                 continue;
@@ -266,20 +281,19 @@ impl RowPass<'_> {
         }
     }
 
-    /// The rows of `batch` the file may hold, with what they draw, and the
-    /// vertices drawn at each level.
-    fn process(
+    /// Rows `range` of `batch`, whose first row is input row `row_offset`: those
+    /// that the file may hold, and what each draws.
+    fn draw_rows(
         &self,
-        batch: &RecordBatch,
-        row_offset: usize,
-        shaper: &RowShaper,
+        (batch, row_offset): (&RecordBatch, usize),
+        range: Range<usize>,
         timers: &Pass2Timers,
-    ) -> Result<Option<(ShapedRows, Vec<usize>)>, ConvertError> {
+    ) -> Result<(Vec<usize>, Vec<Drawn>), ConvertError> {
         let t_decode = Instant::now();
         // Rows that draw, those that draw their own geometry, and where each
         // of the first is among the second.
         let (mut kept, mut own, mut place) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..batch.num_rows() {
+        for i in range {
             let mut draws = (0..self.levels.len())
                 .rev()
                 .filter_map(|j| self.rows.draw(row_offset + i, j))
@@ -293,9 +307,6 @@ impl RowPass<'_> {
                 own.len() - 1
             }));
         }
-        if kept.is_empty() {
-            return Ok(None);
-        }
         let geoms: Vec<Arc<Geometry<f64>>> =
             decode_selected_geometries(batch, &own, (self.geom_idx, self.crs), self.diagnostics)?
                 .into_iter()
@@ -304,26 +315,49 @@ impl RowPass<'_> {
         Pass2Timers::add(&timers.decode, t_decode);
 
         let t_simplify = Instant::now();
-        let mut drawn: Vec<Drawn> = kept
-            .par_iter()
-            .zip(&place)
+        let mut drawn: Vec<Drawn> = (kept.iter().zip(&place))
             .map(|(&i, at)| self.draw(row_offset + i, at.map(|at| &geoms[at])))
             .collect();
-        self.record_polygons_as_points(&drawn, &place, &geoms);
-        drop(geoms);
-        let (shared, steps) = drawn
-            .iter()
-            .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
-        timers.record_cascade_steps(shared, steps);
         Pass2Timers::add(&timers.simplify, t_simplify);
         if self.partial {
             (kept, drawn) = (kept.into_iter().zip(drawn))
                 .filter(|(_, d)| d.extent.is_some())
                 .unzip();
-            if kept.is_empty() {
-                return Ok(None);
-            }
         }
+        Ok((kept, drawn))
+    }
+
+    /// The rows of `batch` the file may hold, with what they draw, and the
+    /// vertices drawn at each level.
+    fn process(
+        &self,
+        batch: &RecordBatch,
+        row_offset: usize,
+        (shaper, sizing): (&RowShaper, Option<&Sizing>),
+        timers: &Pass2Timers,
+    ) -> Result<Option<Processed>, ConvertError> {
+        // PERF (#922): decoded where they are drawn, not on one thread. No wait
+        // in here runs another job, which could be a whole other batch.
+        let rows = batch.num_rows();
+        let task = draw_rows_a_task(rows, rayon::current_num_threads());
+        let chunks = (0..rows).step_by(task);
+        let chunks = chunks.map(|at| at..rows.min(at + task)).collect();
+        let (mut kept, mut drawn) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        for chunk in owner_map_into(chunks, |range| {
+            self.draw_rows((batch, row_offset), range, timers)
+        }) {
+            let (rows, draws) = chunk?;
+            kept.extend(rows);
+            drawn.extend(draws);
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        self.record_polygons_as_points(&drawn);
+        let (shared, steps) = drawn
+            .iter()
+            .fold((0, 0), |(s, t), d| (s + d.steps.0, t + d.steps.1));
+        timers.record_cascade_steps(shared, steps);
 
         let t_build = Instant::now();
         // The input's columns, then the row numbers the read added.
@@ -338,17 +372,20 @@ impl RowPass<'_> {
         }
         let globals: Vec<usize> = kept.iter().map(|&i| row_offset + i).collect();
         let attributes = self.attributes(&rows, &globals)?;
-        let geometry: Vec<BinaryArray> = (0..self.levels.len())
-            .into_par_iter()
-            .map(|j| {
-                let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
-                let mut b = BinaryBuilder::with_capacity(drawn.len(), bytes);
-                for d in &drawn {
-                    b.append_value(&d.packed[d.levels[j].0.clone()]);
-                }
-                b.finish()
-            })
-            .collect();
+        let levels: Vec<usize> = (0..self.levels.len()).collect();
+        let (geometry, tally): (Vec<BinaryArray>, Vec<_>) = owner_map(&levels, |&j| {
+            let bytes = drawn.iter().map(|d| d.levels[j].0.len()).sum();
+            let mut b = BinaryBuilder::with_capacity(drawn.len(), bytes);
+            for d in &drawn {
+                b.append_value(&d.packed[d.levels[j].0.clone()]);
+            }
+            let rows = (drawn.iter().zip(&input_rows))
+                .filter(|(d, _)| !d.levels[j].0.is_empty())
+                .map(|(d, &row)| (d.levels[j].2, row));
+            (b.finish(), sizing.and_then(|s| s.fan(j, rows)))
+        })
+        .into_iter()
+        .unzip();
         let vertices = (0..self.levels.len())
             .map(|j| drawn.iter().map(|d| d.levels[j].1).sum())
             .collect();
@@ -360,7 +397,7 @@ impl RowPass<'_> {
             extents: drawn.iter().map(|d| d.extent).collect(),
         })?;
         Pass2Timers::add(&timers.build, t_build);
-        Ok(Some((out, vertices)))
+        Ok(Some((out, vertices, tally.into_iter().collect())))
     }
 
     /// Read the input once, in order, and write every row that draws.
@@ -369,9 +406,12 @@ impl RowPass<'_> {
         &self,
         writer: &mut LevelsWriter,
         read: StreamRead<'_>,
+        mut tally: Option<&mut ScanTally>,
         timers: &Pass2Timers,
     ) -> Result<Vec<usize>, ConvertError> {
+        let sizing = tally.as_ref().and_then(|t| t.sizing());
         let (read_depth, _) = split_in_flight(read.in_flight);
+        let rolling = read.read_tuning.profile != MemoryProfile::Bounded;
         let shaper = writer.shaper();
         let mut vertices = vec![0; self.levels.len()];
         let mut last_progress = Instant::now();
@@ -395,12 +435,15 @@ impl RowPass<'_> {
             |rx| -> Result<(), ConvertError> {
                 let stats = for_each_window(
                     &rx,
-                    read.window,
+                    (read.window, rolling),
                     |(batch, offset): &(RecordBatch, usize)| {
-                        self.process(batch, *offset, &shaper, timers)
+                        self.process(batch, *offset, (&shaper, sizing.as_deref()), timers)
                     },
                     |(batch, offset), out| {
-                        if let Some((rows, drawn)) = out {
+                        if let Some((rows, drawn, boxes)) = out {
+                            if let Some(tally) = tally.as_deref_mut() {
+                                tally.add(boxes);
+                            }
                             for (total, n) in vertices.iter_mut().zip(drawn) {
                                 *total += n;
                             }
@@ -423,7 +466,24 @@ impl RowPass<'_> {
                 Ok(())
             },
         )?;
+        if let Some(tally) = tally {
+            tally.finish();
+        }
         self.diagnostics.log_polygons_as_points();
         Ok(vertices)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_rows_a_task;
+
+    /// #922: a small batch still has work for every thread.
+    #[test]
+    fn a_small_batch_is_split_for_the_pool() {
+        assert_eq!(draw_rows_a_task(8_192, 64), 256);
+        assert_eq!(draw_rows_a_task(1_024, 64), 4);
+        assert_eq!(draw_rows_a_task(200, 64), 1);
+        assert_eq!(draw_rows_a_task(8_000, 1), 256);
     }
 }

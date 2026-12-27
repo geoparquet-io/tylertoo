@@ -593,6 +593,12 @@ fn valve_losses_and_reduced_extents_aggregate_by_zoom() {
         zoom: 9,
         min_extent: 1024
     }));
+    // The grid they are drawn on: the extent a tile states may be larger.
+    let said: Vec<_> = events.iter().map(ToString::to_string).collect();
+    assert!(
+        said.contains(&"5 tile(s) at z8 drawn on a coarser grid; coarsest 512 units a side".into()),
+        "{said:?}"
+    );
     let json = serde_json::to_string(&events).unwrap();
     assert_eq!(
         serde_json::from_str::<Vec<Diagnostic>>(&json).unwrap(),

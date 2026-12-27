@@ -177,13 +177,6 @@ pub(super) fn published_property_names(schema: &Schema, published: &PublishedNam
         .collect()
 }
 
-/// Order members for encoding: tile-major always, then within each tile by
-/// `order`.
-///
-/// The `(key, seq)` sort is load-bearing beyond aesthetics — `encode_members`
-/// groups tiles by scanning runs of equal `key`, so members must stay
-/// contiguous per tile. A within-tile reorder therefore runs as a second,
-/// per-run pass rather than as a different global sort key.
 /// Compare two members of one tile under a [`FeatureOrder::Column`] request.
 ///
 /// The column decides, and `seq` — the source row index — breaks ties, so the
@@ -203,32 +196,20 @@ pub(super) fn compare_by_feature_order<G>(
     ord.then_with(|| a.seq.cmp(&b.seq))
 }
 
-/// Members sorted as one task of [`sort_members_for_encode`].
+/// Items sorted as one task of [`sort_chunked`].
 const SORT_CHUNK_MEMBERS: usize = 16 * 1024;
 
-pub(super) fn sort_members_for_encode<G: Send>(members: &mut [Member<G>], order: &FeatureOrder) {
-    // #876: timed as a wall only; a per-key body would cost more than the key.
-    crate::tile_trace::wait("sort", |_| {
-        if members.len() > SORT_CHUNK_MEMBERS {
-            let chunks = members.chunks_mut(SORT_CHUNK_MEMBERS).collect();
-            crate::owner_map::owner_map_into(chunks, |c: &mut [Member<G>]| {
-                c.sort_unstable_by_key(|m| (m.key, m.seq));
-            });
-        }
-        // The stable sort merges the sorted chunks.
-        members.sort_by_key(|m| (m.key, m.seq));
-    });
-    let FeatureOrder::Column { name, descending } = order else {
-        return;
-    };
-    // `chunk_by_mut` yields the same runs `encode_members` will group on.
-    for tile in members.chunk_by_mut(|a, b| a.key == b.key) {
-        tile.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
+/// Sort by a `key` no two items share, in chunks over the pool.
+pub(super) fn sort_chunked<T: Send, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K + Sync) {
+    if items.len() > SORT_CHUNK_MEMBERS {
+        let chunks = items.chunks_mut(SORT_CHUNK_MEMBERS).collect();
+        crate::owner_map::owner_map_into(chunks, |c: &mut [T]| c.sort_unstable_by_key(&key));
     }
+    // The stable sort merges the sorted chunks.
+    items.sort_by_key(key);
 }
 
-/// One tile's members, already in `(key, seq)` order, into feature order:
-/// [`sort_members_for_encode`]'s per-tile step.
+/// One tile's members, already in `seq` order, into feature order.
 pub(super) fn sort_tile_for_encode<G>(tile: &mut [Member<G>], order: &FeatureOrder) {
     if let FeatureOrder::Column { name, descending } = order {
         tile.sort_by(|a, b| compare_by_feature_order(a, b, name, *descending));
@@ -344,29 +325,23 @@ pub(super) fn encode_members(
 
 pub(super) fn encode_layer_members(
     gzip_cache: &Arc<TileGzipCache>,
-    mut members: Vec<PackedMember>,
+    runs: Vec<Run>,
     zoom: u8,
     opts: &TileEncoding<'_>,
     fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
-    if opts.layers.is_empty() {
-        sort_members_for_encode(&mut members, &opts.feature_order);
-    } else {
-        // Joint reads already ordered each layer; preserve their concatenation.
-        members.sort_by_key(|m| m.key);
-    }
-
-    let mut tiles: Vec<(usize, Vec<PackedMember>)> =
-        split_tiles(members).into_iter().enumerate().collect();
+    // #876: timed as a wall only; a per-key body would cost more than the key.
+    let members = crate::tile_trace::wait("sort", |_| TileRuns::new(runs));
+    let mut tiles: Vec<_> = members.tiles().into_iter().enumerate().collect();
 
     // Encode AND gzip-compress every tile in the parallel section, so the serial
     // writer loop only dedups and appends bytes (issue #227). Compression must
     // match the writer's `tile_compression` (Gzip) so `add_tile_precompressed`
     // stays byte-identical to the old serial `add_tile_with_count` path.
     // #535: `encode` is timed per tile, inside this closure (core-seconds).
-    let encode_tile = |g: &[Member]| -> Option<Result<EncodedTile, ExportError>> {
+    let encode_tile = |g: &mut [Member]| -> Option<Result<EncodedTile, ExportError>> {
         let (x, y) = key_to_xy(g[0].key, zoom);
         let tb = tile_box(TileCoord::new(x, y, zoom));
         // #788: the tile's fill is owned for the encode and dropped once
@@ -400,19 +375,28 @@ pub(super) fn encode_layer_members(
         Some(encoded_tile(x, y, mvt, fill_tally))
     };
     // #876: each tile's span in the trace, with what it encoded to.
-    let encode_group = |g: Vec<PackedMember>| {
-        let span = crate::tile_trace::tile(g[0].key, zoom);
+    let encode_group = |tile: std::ops::Range<usize>| {
+        let span = crate::tile_trace::tile(members.key(&tile), zoom);
         let _encode = ExportTimers::scope(&timers.encode);
-        let g = match unpack_tile(g) {
+        let mut g = match members.unpack(tile) {
             Ok(g) => g,
             Err(error) => return Some(Err(error)),
         };
-        let done = encode_tile(&g);
+        // Joined layers follow each other, each in its own order.
+        for g in g.chunk_by_mut(|a, b| a.layer == b.layer) {
+            let layer = opts.layers.get(usize::from(g[0].layer));
+            sort_tile_for_encode(g, layer.map_or(&opts.feature_order, |l| &l.order));
+        }
+        let vertices = match &span {
+            Some(_) => g.iter().map(|m| m.geom.coords_count()).sum(),
+            None => 0,
+        };
+        let done = encode_tile(&mut g);
         if let Some(span) = span {
             let t = done.as_ref().and_then(|r| r.as_ref().ok());
             span.close(&crate::tile_trace::TileFacts {
                 members: g.len(),
-                vertices: g.iter().map(|m| m.geom.coords_count()).sum(),
+                vertices,
                 passes: t.map_or(0, |t| t.valve.passes),
                 merged: t.map_or(0, |t| t.valve.merged),
                 raw_bytes: t.map_or(0, |t| t.raw_len),
@@ -452,6 +436,8 @@ pub(super) struct TileMvt {
     /// Raw bytes and the gzip of exactly those bytes. Mutable access to the
     /// raw buffer invalidates gzip before exposing the buffer.
     pub(super) data: TileData,
+    /// The share of the MVT's bytes that is outlines; the rest is attributes.
+    pub(super) outline_share: f64,
     /// MVT features actually written to the layer. A `GeometryCollection`
     /// member contributes one per geometry kind it holds (#431).
     pub(super) features: usize,
@@ -757,12 +743,19 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
     }
 }
 
+/// A layer of a joined tile.
+pub(super) struct JoinedLayer {
+    pub(super) name: String,
+    pub(super) order: FeatureOrder,
+}
+
 /// The valve's export options and optional joint layer mapping. A normal
 /// export uses an empty mapping and the original single-layer build path.
 #[derive(Clone, Copy)]
 pub(super) struct TileEncoding<'a> {
     pub(super) options: &'a ExportOptions,
-    pub(super) layers: &'a [(u16, String)],
+    /// The layers of a joined tile, by [`Member::layer`]; empty for one export's own.
+    pub(super) layers: &'a [JoinedLayer],
     /// #768: every tile's valve floors (`--valve-scope smooth|zoom`).
     floors: Option<&'a valve_predict::ValveFloors>,
     /// The valve floors of the tile being encoded.
@@ -822,7 +815,7 @@ pub(super) fn encode_tile(
 ) -> TileMvt {
     encode_tile_layers(
         gzip_cache,
-        members,
+        &mut members.to_vec(),
         tb,
         &TileEncoding::single(opts),
         fill,
@@ -831,9 +824,10 @@ pub(super) fn encode_tile(
     )
 }
 
+/// The merge valve takes the geometries of `members` ([`coalesce_valve::Source`]).
 pub(super) fn encode_tile_layers(
     gzip_cache: &Arc<TileGzipCache>,
-    members: &[Member],
+    members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
     fill: &[FillFeature],
@@ -1011,7 +1005,7 @@ impl<'a> JoinedTileFitter<'a> {
         );
         let mut replacements = BTreeMap::new();
         for wave in plan.waves() {
-            let mut buckets: Vec<Vec<PackedMember>> = (0..wave.len()).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<Vec<Run>> = (0..wave.len()).map(|_| Vec::new()).collect();
             let mut layers = Vec::new();
             let mut seq_base = 0;
             for OpenedJointSource {
@@ -1056,16 +1050,17 @@ impl<'a> JoinedTileFitter<'a> {
                 let layer = u16::try_from(layers.len()).map_err(|_| {
                     ExportError::Io(std::io::Error::other("too many joint valve layers"))
                 })?;
-                layers.push((layer, source.options.layer_name.clone()));
+                layers.push(JoinedLayer {
+                    name: source.options.layer_name.clone(),
+                    order: source.options.feature_order.clone(),
+                });
                 let mut next_seq = seq_base;
-                for (bucket, mut members) in buckets.iter_mut().zip(collected) {
-                    sort_members_for_encode(&mut members, &source.options.feature_order);
-                    for m in &mut members {
-                        m.layer = layer;
-                        m.seq += seq_base;
-                        next_seq = next_seq.max(m.seq + 1);
+                for (bucket, runs) in buckets.iter_mut().zip(collected) {
+                    for mut run in runs {
+                        (run.layer, run.seq_base) = (layer, seq_base);
+                        next_seq = next_seq.max(run.seq_end());
+                        bucket.push(run);
                     }
-                    bucket.extend(members);
                 }
                 seq_base = next_seq;
             }
@@ -1074,7 +1069,7 @@ impl<'a> JoinedTileFitter<'a> {
             // spatial stream (tile.cpp:1176-1195, 2016-2050).
             let encoded = encode_buckets(
                 &cache,
-                (buckets, None),
+                buckets,
                 zoom,
                 &TileEncoding {
                     layers: &layers,
@@ -1249,7 +1244,7 @@ pub(super) fn build_mvt<M: TileFeature>(
 // path; only a joint retry supplies the layers.
 pub(super) fn build_tile_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[(u16, String)],
+    layers: &[JoinedLayer],
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
@@ -1266,7 +1261,7 @@ pub(super) fn build_tile_layers<M: TileFeature>(
 
 pub(super) fn build_tile_layers_with<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[(u16, String)],
+    layers: &[JoinedLayer],
     members: &[M],
     opts: &ExportOptions,
     fill: &[&FillFeature],
@@ -1278,13 +1273,14 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     debug_assert!(fill.is_empty());
     let mut out = build_mvt_with(cache, &[] as &[M], opts, &[], &encode);
     let mut bytes = Vec::new();
+    let mut outlines = 0.0;
     // Group in one member walk, preserving both the first occurrence of
     // each layer and the draw order within it. Rescanning all members for
     // every layer, with a layer-list search per member, was quadratic in
     // the number of layers on every valve pass.
     let mut grouped: Vec<(&String, Vec<&M>)> = Vec::new();
     let mut indices = BTreeMap::new();
-    for (layer, name) in layers {
+    for (layer, JoinedLayer { name, .. }) in (0u16..).zip(layers) {
         let index = grouped
             .iter()
             .position(|(n, _)| *n == name)
@@ -1292,7 +1288,7 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
                 grouped.push((name, Vec::new()));
                 grouped.len() - 1
             });
-        indices.insert(*layer, index);
+        indices.insert(layer, index);
     }
     for member in members {
         if let Some(&index) = indices.get(&member.layer()) {
@@ -1317,11 +1313,13 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     for layer in built {
         bytes.extend_from_slice(&layer.data);
         out.features += layer.features;
+        outlines += layer.outline_share * layer.data.len() as f64;
         out.unencodable += layer.unencodable;
         out.quantized += layer.quantized;
         out.source_ids.extend(layer.source_ids);
         out.source_losses.extend(layer.source_losses);
     }
+    out.outline_share = outlines / bytes.len().max(1) as f64;
     let (data, error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(bytes, opts.tile_format, opts.mlt_profile)
     }) {
@@ -1427,6 +1425,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
     let features = layer.feature_count() - fill.len();
     let unencodable = layer.dropped_features();
     let quantized = layer.quantized_features();
+    let outline_share = layer.outline_bytes() as f64 / layer.encoded_len().max(1) as f64;
     let (data, mlt_error) = match crate::tile_trace::stage(Stage::LFinish, || {
         crate::tile_format::finish_tile(layer.build(), opts.tile_format, opts.mlt_profile)
     }) {
@@ -1438,6 +1437,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
         source_ids,
         source_losses,
         data: data.into(),
+        outline_share,
         features,
         unencodable,
         quantized,
@@ -1527,7 +1527,8 @@ mod tests {
     /// features in iteration order, so this is the paint sequence.
     fn paint_order(members: Vec<Member>, order: &FeatureOrder) -> Vec<u64> {
         let mut m = members;
-        sort_members_for_encode(&mut m, order);
+        m.sort_by_key(|x| x.seq);
+        sort_tile_for_encode(&mut m, order);
         m.iter().map(|x| x.seq).collect()
     }
 
@@ -1547,17 +1548,17 @@ mod tests {
     #[test]
     fn members_sorted_and_unpacked_in_chunks_keep_their_order() {
         let n = 3 * SORT_CHUNK_MEMBERS as u64 + 1;
-        let mut members: Vec<PackedMember> = (0..n)
+        let runs: Vec<Run> = (0..n)
             .map(|k| {
                 let mut m = ordered_member(k * 7919 % n, 0.0);
                 m.key = m.seq / 9_000;
                 packed(m)
             })
             .collect();
-        sort_members_for_encode(&mut members, &FeatureOrder::Input);
-        let tiles = split_tiles(members).into_iter();
+        let members = TileRuns::new(runs);
+        let tiles = members.tiles().into_iter();
         let seqs: Vec<u64> = tiles
-            .flat_map(|t| unpack_tile(t).unwrap())
+            .flat_map(|t| members.unpack(t).unwrap())
             .map(|m| m.seq)
             .collect();
         assert_eq!(seqs, (0..n).collect::<Vec<_>>());
@@ -1686,7 +1687,7 @@ mod tests {
     }
 
     /// Ordering is per tile: a sort must never move a member across tile keys,
-    /// or `encode_members`' run-grouping would silently split tiles.
+    /// which would silently split tiles.
     #[test]
     fn column_feature_order_never_reorders_across_tiles() {
         let mk = |key: u64, seq: u64, level: f64| Member {
@@ -1700,20 +1701,88 @@ mod tests {
             layer: 0,
         };
         // Tile 1's low value must not migrate ahead of tile 0's high value.
-        let mut members = vec![mk(1, 0, 0.1), mk(0, 1, 0.9), mk(0, 2, 0.2)];
-        sort_members_for_encode(
-            &mut members,
-            &FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: false,
-            },
-        );
+        let runs = [mk(1, 0, 0.1), mk(0, 1, 0.9), mk(0, 2, 0.2)].map(packed);
+        let order = FeatureOrder::Column {
+            name: "level".to_string(),
+            descending: false,
+        };
+        let runs = TileRuns::new(runs.into());
+        let mut members = Vec::new();
+        for tile in runs.tiles() {
+            let mut tile = runs.unpack(tile).unwrap();
+            sort_tile_for_encode(&mut tile, &order);
+            members.append(&mut tile);
+        }
         let keys: Vec<u64> = members.iter().map(|m| m.key).collect();
         assert_eq!(keys, vec![0, 0, 1], "tiles must stay grouped and ascending");
         assert_eq!(
             members.iter().map(|m| m.seq).collect::<Vec<_>>(),
             vec![2, 1, 0],
             "sorting applies within each tile, not across the whole level"
+        );
+    }
+
+    /// A joined tile draws each layer in the order its own export asked for,
+    /// whatever order the runs come in.
+    #[test]
+    fn joined_layers_keep_their_own_feature_orders() {
+        let column = |descending| FeatureOrder::Column {
+            name: "level".into(),
+            descending,
+        };
+        let layers = [
+            ("up", column(false)),
+            ("down", column(true)),
+            ("input", FeatureOrder::Input),
+        ]
+        .map(|(name, order)| JoinedLayer {
+            name: name.into(),
+            order,
+        });
+        let levels = [0.5, 0.2, 0.9];
+        let mut runs = Vec::new();
+        for layer in 0..3u16 {
+            for (seq, level) in (0..).zip(levels) {
+                let mut run = packed(ordered_member(seq, level));
+                (run.layer, run.seq_base) = (layer, 3 * u64::from(layer));
+                assert_eq!(run.seq_end(), 3 * u64::from(layer) + seq + 1);
+                runs.push(run);
+            }
+        }
+        runs.reverse();
+        let opts = ExportOptions::default();
+        let tiles = encode_layer_members(
+            &test_gzip_cache(),
+            runs,
+            0,
+            &TileEncoding {
+                layers: &layers,
+                ..TileEncoding::single(&opts)
+            },
+            None,
+            &ExportTimers::default(),
+            &crate::diagnostics::Diagnostics::silent(),
+        )
+        .unwrap();
+        assert_eq!(tiles.len(), 1);
+        let gzip = crate::compression::Compression::Gzip;
+        let raw = crate::compression::decompress(&tiles[0].data, gzip).unwrap();
+        let drawn: Vec<(String, Vec<f64>)> = (decode_tile(&raw).layers.iter())
+            .map(|l| {
+                let level = |f: &crate::vector_tile::tile::Feature| {
+                    let v = &l.values[f.tags[1] as usize];
+                    v.double_value.or(v.float_value.map(f64::from)).unwrap()
+                };
+                (l.name.clone(), l.features.iter().map(level).collect())
+            })
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                ("up".into(), vec![0.2, 0.5, 0.9]),
+                ("down".into(), vec![0.9, 0.5, 0.2]),
+                ("input".into(), levels.to_vec()),
+            ]
         );
     }
 

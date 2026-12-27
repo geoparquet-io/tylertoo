@@ -306,6 +306,9 @@ fn decompress_zstd(data: &[u8], max_out: u64) -> io::Result<Vec<u8>> {
     read_capped(zstd::stream::read::Decoder::new(data)?, max_out, "zstd")
 }
 
+/// The most scratch bytes a thread keeps in [`compress_gzip`] between tiles.
+const MAX_GZIP_SCRATCH: usize = 1 << 20;
+
 /// Compress data with gzip: libdeflate at level 6. Its output is plain
 /// gzip (RFC 1952) like zlib's, 0.5-1.8% smaller per archive than zlib-rs at
 /// the same level, in less CPU. A tile is compressed whole, which is the
@@ -314,18 +317,30 @@ fn compress_gzip(data: &[u8], _: ()) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     gzip_counter::note();
     use libdeflater::{CompressionLvl, Compressor};
+    use std::cell::RefCell;
 
-    let level = CompressionLvl::new(6).expect("6 is a libdeflate level");
-    let mut compressor = Compressor::new(level);
-    let mut out = vec![0; compressor.gzip_compress_bound(data.len())];
-    let len = compressor
-        .gzip_compress(data, &mut out)
-        .map_err(io::Error::other)?;
-    out.truncate(len);
-    // The buffer was sized for the worst case, about the raw tile; callers
-    // keep compressed tiles in memory, so keep only the compressed bytes.
-    out.shrink_to_fit();
-    Ok(out)
+    thread_local! {
+        static SCRATCH: RefCell<(Compressor, Vec<u8>)> = RefCell::new((
+            Compressor::new(CompressionLvl::new(6).expect("6 is a libdeflate level")),
+            Vec::new(),
+        ));
+    }
+    SCRATCH.with_borrow_mut(|(compressor, scratch)| {
+        let bound = compressor.gzip_compress_bound(data.len());
+        if scratch.len() < bound {
+            *scratch = vec![0; bound];
+        }
+        let len = compressor
+            .gzip_compress(data, scratch)
+            .map_err(io::Error::other)?;
+        // A copy of the exact size, because callers keep compressed tiles in
+        // memory, and shrinking a worst-case buffer can leave it in place.
+        let out = scratch[..len].to_vec();
+        if bound > MAX_GZIP_SCRATCH {
+            *scratch = Vec::new();
+        }
+        Ok(out)
+    })
 }
 
 /// An upper bound on [`compress`]'s gzip output for `raw_len` input bytes,
@@ -501,6 +516,22 @@ mod tests {
     // -------------------------------------------------------------------------
     // Decompression Roundtrip Tests
     // -------------------------------------------------------------------------
+
+    /// The kept compressor and scratch leave nothing of one tile in the next,
+    /// also across a tile too large for the scratch to be kept.
+    #[test]
+    fn gzip_scratch_changes_no_tile() {
+        use libdeflater::{CompressionLvl, Compressor};
+        for len in [70_000, 0, 3 * MAX_GZIP_SCRATCH, 1, 5_000] {
+            let tile: Vec<u8> = (0..len).map(|i: usize| (i * i / 7) as u8).collect();
+            let mut fresh = Compressor::new(CompressionLvl::new(6).unwrap());
+            let mut expected = vec![0; fresh.gzip_compress_bound(len)];
+            let n = fresh.gzip_compress(&tile, &mut expected).unwrap();
+            let gzip = compress(&tile, Compression::Gzip).unwrap();
+            assert!(gzip == expected[..n], "{len} bytes");
+            assert_eq!(gzip.capacity(), n);
+        }
+    }
 
     #[test]
     fn test_gzip_roundtrip() {

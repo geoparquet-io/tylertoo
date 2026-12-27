@@ -124,7 +124,7 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
         .into_iter()
         .map(Arc::from)
         .collect();
-    let members: Vec<_> = (0..ROWS)
+    let mut members: Vec<_> = (0..ROWS)
         .map(|i| {
             let mut m = point_member(0, i as u64);
             m.props = SharedProps::new(vec![
@@ -160,11 +160,11 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
             size_valve: SizeValve::Drop,
             ..Default::default()
         };
-        let mvt = encode_tile(
+        let mvt = encode_tile_layers(
             &test_gzip_cache(),
-            &members,
+            &mut members,
             &tile_box(TileCoord::new(0, 0, 1)),
-            &opts,
+            &TileEncoding::single(&opts),
             &[],
             &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
@@ -198,6 +198,7 @@ fn fit_payload() -> TileMvt {
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>()
             .into(),
+        outline_share: 0.0,
         features: 1,
         unencodable: 0,
         quantized: 0,
@@ -265,6 +266,30 @@ fn tile_fit_reuses_only_unchanged_bytes_and_rechecks_active_limits() {
         missing_calls, 1,
         "a missing cache uses the normal compression path"
     );
+}
+
+/// Outlines keep their bytes when features are collected, so the more of a
+/// tile is attributes, the more of its features may stay.
+#[test]
+fn the_features_a_tile_keeps_follow_its_attributes() {
+    let opts = ExportOptions {
+        tile_size_limit: Some(4096),
+        compressed_tile_size_limit: None,
+        ..Default::default()
+    };
+    let fit = |outline_share| {
+        let mut mvt = TileMvt {
+            outline_share,
+            ..fit_payload()
+        };
+        parts_fit(&mut mvt, &opts)
+    };
+    assert!((fit(0.0).0 - 0.48).abs() < 1e-9, "{:?}", fit(0.0));
+    assert!((fit(0.4).0 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.4));
+    assert!(fit(0.5).0 < 0.0 && fit(1.0).0 < 0.0);
+    // The other way round for the outlines.
+    assert!((fit(0.6).1 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.6));
+    assert!(fit(0.5).1 < 0.0 && fit(0.0).1 < 0.0);
 }
 
 /// #823: a tile whose MVT did not convert to MLT fails the export with a

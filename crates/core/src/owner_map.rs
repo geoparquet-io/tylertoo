@@ -65,6 +65,26 @@ struct Shared {
 }
 
 impl Shared {
+    /// # Safety
+    ///
+    /// As [`Work::new`]: before `work` or what it borrows dies, admission must
+    /// be closed and drained, by [`Self::finish`] or an [`OwnerGuard`] made
+    /// before any helper is spawned.
+    unsafe fn new(
+        len: usize,
+        batch_size: usize,
+        work: &(impl Fn(Range<usize>) + Sync),
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            len,
+            batch_size,
+            // SAFETY: passed on to the caller.
+            work: unsafe { Work::new(work) },
+            state: Mutex::new(State::default()),
+            done: Condvar::new(),
+        })
+    }
+
     fn claim(&self) -> Option<Batch<'_>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
@@ -101,6 +121,19 @@ impl Shared {
             }
             // Release the admission before trying to claim another batch.
             drop(batch);
+        }
+    }
+
+    /// The owner's part: work, wait for the admitted batches, and raise the
+    /// first panic.
+    fn finish(&self) {
+        self.run();
+        self.close_and_wait();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let panic = state.panic.take();
+        drop(state);
+        if let Some(panic) = panic {
+            resume_unwind(panic);
         }
     }
 
@@ -153,6 +186,36 @@ pub(crate) fn owner_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Syn
     batched_map(items, batch_size.max(1), f)
 }
 
+/// The results of each batch, filled in any order.
+type Slots<R> = [Mutex<Option<Vec<R>>>];
+
+fn slots<R>(len: usize, batch_size: usize) -> Vec<Mutex<Option<Vec<R>>>> {
+    (0..len.div_ceil(batch_size))
+        .map(|_| Mutex::new(None))
+        .collect()
+}
+
+fn batch_into<'a, T: Sync, R: Send>(
+    (items, batch_size): (&'a [T], usize),
+    f: &'a (impl Fn(&T) -> R + Sync),
+    slots: &'a Slots<R>,
+) -> impl Fn(Range<usize>) + Sync + 'a {
+    move |range| {
+        let slot = &slots[range.start / batch_size];
+        let values = items[range].iter().map(f).collect();
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(values);
+    }
+}
+
+fn take_slots<R>(len: usize, slots: &Slots<R>) -> Vec<R> {
+    let mut result = Vec::with_capacity(len);
+    for slot in slots {
+        let values = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        result.extend(values.expect("every batch completed"));
+    }
+    result
+}
+
 fn batched_map<T: Sync, R: Send>(
     items: &[T],
     batch_size: usize,
@@ -162,54 +225,69 @@ fn batched_map<T: Sync, R: Send>(
     if items.len() <= 1 || threads == 1 {
         return items.iter().map(f).collect();
     }
-    let batch_count = items.len().div_ceil(batch_size);
-    let batches: Vec<_> = (0..batch_count).map(|_| Mutex::new(None)).collect();
-    let work = |range: Range<usize>| {
-        let index = range.start / batch_size;
-        let values: Vec<R> = items[range].iter().map(&f).collect();
-        *batches[index]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(values);
-    };
-    let shared = Arc::new(Shared {
-        len: items.len(),
-        batch_size,
-        // SAFETY: No jobs have been offered yet. The guard below is created
-        // before spawning and dropped before work, batches, f, or items can
-        // die, on both normal return and unwind. It closes admission and
-        // drains in-flight accesses; late helpers only inspect owned state.
-        work: unsafe { Work::new(&work) },
-        state: Mutex::new(State::default()),
-        done: Condvar::new(),
-    });
-    let owner = OwnerGuard(&shared);
-    for _ in 0..(threads - 1).min(batch_count - 1) {
+    let slots = slots(items.len(), batch_size);
+    let work = batch_into((items, batch_size), &f, &slots);
+    // SAFETY: The guard is made before spawning and dropped before work,
+    // slots, f, or items can die, on both normal return and unwind. It closes
+    // admission and drains in-flight accesses; late helpers only inspect
+    // owned state.
+    let shared = unsafe { Shared::new(items.len(), batch_size, &work) };
+    let _owner = OwnerGuard(&shared);
+    for _ in 0..(threads - 1).min(slots.len() - 1) {
         let shared = Arc::clone(&shared);
         // On a worker this targets its current (possibly custom) pool;
         // outside a pool it uses the global pool. No scope-end join.
         rayon::spawn(move || shared.run());
     }
-    shared.run();
-    drop(owner);
-    let panic = shared
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .panic
-        .take();
-    if let Some(panic) = panic {
-        resume_unwind(panic);
+    shared.finish();
+    take_slots(items.len(), &slots)
+}
+
+/// `first` of each of `firsts`; then `then` of the results, in order, on the
+/// owner, while the helpers go on to `rest` of each of `rests`, which the owner
+/// joins. Items are claimed one at a time. The whole of it has one owner, so
+/// it parks one worker at most. `first` is dropped before `then` runs.
+pub(crate) fn owner_map_then<A: Send, B: Sync, R: Send, S, Q: Send>(
+    (firsts, first): (Vec<A>, impl Fn(A) -> R + Sync),
+    then: impl FnOnce(Vec<R>) -> S,
+    (rests, rest): (&[B], impl Fn(&B) -> Q + Sync),
+) -> (S, Vec<Q>) {
+    let threads = rayon::current_num_threads();
+    if threads == 1 {
+        let done = then(firsts.into_iter().map(first).collect());
+        return (done, rests.iter().map(rest).collect());
     }
-    let mut result = Vec::with_capacity(items.len());
-    for batch in batches {
-        result.extend(
-            batch
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .expect("every batch completed"),
-        );
+    let firsts: Vec<_> = firsts.into_iter().map(|a| Mutex::new(Some(a))).collect();
+    let first = move |a: &Mutex<Option<A>>| {
+        let a = a.lock().unwrap_or_else(PoisonError::into_inner).take();
+        first(a.expect("each item is mapped once"))
+    };
+    let (first_slots, rest_slots) = (slots(firsts.len(), 1), slots(rests.len(), 1));
+    let first_work = batch_into((&firsts, 1), &first, &first_slots);
+    let rest_work = batch_into((rests, 1), &rest, &rest_slots);
+    // SAFETY: as in `batched_map`; both guards are made before spawning. Only
+    // `first_work` and `first` die before their guard, after `a.finish()`.
+    let (a, b) = unsafe {
+        (
+            Shared::new(firsts.len(), 1, &first_work),
+            Shared::new(rests.len(), 1, &rest_work),
+        )
+    };
+    let _owners = (OwnerGuard(&a), OwnerGuard(&b));
+    for _ in 0..(threads - 1).min(firsts.len() + rests.len()) {
+        let (a, b) = (Arc::clone(&a), Arc::clone(&b));
+        rayon::spawn(move || {
+            a.run();
+            b.run();
+        });
     }
-    result
+    a.finish();
+    // `a` is closed and drained, so what `first` owns is freed before the rests end.
+    drop(first_work);
+    drop(first);
+    let done = then(take_slots(firsts.len(), &first_slots));
+    b.finish();
+    (done, take_slots(rests.len(), &rest_slots))
 }
 
 /// Levels of [`stealing_map`] and its items on a thread from which it no
@@ -270,7 +348,7 @@ pub(crate) fn owner_map_into<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R
     reason = "#876: per-test thread coordination, not global diagnostic state"
 )]
 mod tests {
-    use super::owner_map;
+    use super::{owner_map, owner_map_then};
     use std::cell::Cell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -469,6 +547,53 @@ mod tests {
         }
     }
 
+    /// The rests run while the owner is in `then`, the results are in order,
+    /// and a panic on either side is raised once the borrows are drained.
+    #[test]
+    fn then_runs_beside_the_rests() {
+        for threads in [1, 2, 4] {
+            pool(threads).install(|| {
+                let rests: Vec<usize> = (0..500).collect();
+                let (tx, rx) = mpsc::channel();
+                let ran = Mutex::new(tx);
+                // What `first` owns is gone before `then`.
+                let owned = std::sync::Arc::new(());
+                let (first_owns, seen) = (owned.clone(), &owned);
+                let (sum, rest) = owner_map_then(
+                    ((0..100).collect(), move |n: usize| {
+                        let _ = &first_owns;
+                        n * 2
+                    }),
+                    |firsts| {
+                        assert_eq!(std::sync::Arc::strong_count(seen), 1);
+                        assert_eq!(firsts, (0..100).map(|n| n * 2).collect::<Vec<_>>());
+                        if threads > 1 {
+                            rx.recv_timeout(Duration::from_secs(10))
+                                .expect("a helper takes a rest while the owner is here");
+                        }
+                        firsts.len()
+                    },
+                    (&rests, |n: &usize| {
+                        let _ = ran.lock().unwrap().send(());
+                        n + 1
+                    }),
+                );
+                assert_eq!(sum, 100);
+                assert_eq!(rest, (1..501).collect::<Vec<_>>());
+                for bad in [3, 1_003] {
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        owner_map_then(
+                            ((0..100).collect(), |n: usize| assert_ne!(n, bad)),
+                            |_| (),
+                            (&rests, |n: &usize| assert_ne!(n + 1_000, bad)),
+                        )
+                    }));
+                    assert!(r.is_err(), "item {bad} on {threads} threads");
+                }
+            });
+        }
+    }
+
     type Map = fn(&[usize], &(dyn Fn(&usize) -> usize + Sync)) -> Vec<usize>;
 
     /// Runs `map` from a worker of a 4-thread pool. Its first item queues an
@@ -543,5 +668,8 @@ mod tests {
         let owner: Map = |items, f| owner_map(items, f);
         assert!(returns_while_unrelated_job_held(owner, true));
         assert!(returns_while_unrelated_job_held(owner, false));
+        let then: Map = |items, f| owner_map_then((vec![0], |n| f(&n)), |_| (), (items, f)).1;
+        assert!(returns_while_unrelated_job_held(then, true));
+        assert!(returns_while_unrelated_job_held(then, false));
     }
 }

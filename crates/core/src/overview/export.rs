@@ -161,21 +161,26 @@ mod encode;
 mod file;
 mod plan;
 mod plane;
+mod run;
 mod scan;
 mod store;
+mod tally;
 mod valve;
 pub(crate) mod variable_depth;
 pub(crate) use self::driver::{check_category_order, check_columns, AbsentOrder};
 #[cfg(test)]
 pub(crate) use self::encode::joined_tile_probe;
+#[cfg(test)]
+pub(super) use self::tally::{ROOM as TALLY_ROOM, TALLIED_SCANS};
 use self::{
-    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, scan::*,
-    store::*, valve::*,
+    collect::*, columns::*, driver::*, encode::*, file::OverviewFile, plan::*, plane::*, run::*,
+    scan::*, store::*, valve::*,
 };
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, valve::draws_one_point, valve::select_kept_by_size,
-    valve::valve_predicts, valve::MAX_DROP_PASSES,
+    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
+    valve::draws_one_point, valve::select_kept_by_size, valve::valve_predicts,
+    valve::MAX_DROP_PASSES,
 };
 pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
@@ -1109,10 +1114,11 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
-    /// #873 tiles at this zoom that the merge valve re-encoded at a reduced
-    /// extent (halved down to 512) to fit their cap.
+    /// #873 tiles at this zoom that the merge valve drew on a coarser grid
+    /// (halved down to 512) to fit their cap. A tile may state a larger
+    /// extent: such a grid is written on one twice as fine (#922).
     pub reduced_extent_tiles: usize,
-    /// The smallest extent among those tiles; `None` when there are none.
+    /// The coarsest grid among those tiles; `None` when there are none.
     pub min_reduced_extent: Option<u32>,
     /// #873 merged features the merge valve dropped at the extent floor.
     pub dropped_merged_features: usize,
@@ -1741,7 +1747,6 @@ pub fn predicted_valve_floors(
         (&cols.published, cols.feature_id.as_ref()),
         (options, &zooms),
         &mut budget,
-        (&ExportTimers::default(), None),
         &diagnostics,
     )?;
     Ok(floors
@@ -1765,6 +1770,7 @@ pub(crate) fn export_pmtiles_for_join(
     options: &ExportOptions,
     shared_zooms: &[u8],
     run: &crate::diagnostics::Diagnostics,
+    tally: Option<ScanTally>,
 ) -> Result<(ExportReport, JointMembers), ExportError> {
     let config = options.validate()?;
     export_pmtiles_validated(
@@ -1773,7 +1779,7 @@ pub(crate) fn export_pmtiles_for_join(
         &config,
         DEFAULT_PARTITION_TARGET,
         &Pass2Knobs::production(false, None),
-        &mut export_budget(),
+        (&mut export_budget(), tally),
         (shared_zooms, run),
     )
     .map(|run| (run.report, run.joint_members))
@@ -2047,7 +2053,7 @@ fn export_pmtiles_run(
         &validated,
         partition_target,
         knobs,
-        &mut budget,
+        (&mut budget, None),
         (&[], &crate::diagnostics::Diagnostics::default()),
     )
 }
@@ -2062,7 +2068,7 @@ fn export_pmtiles_validated(
     config: &super::config::ValidatedConfig<'_, ExportOptions>,
     partition_target: usize,
     knobs: &Pass2Knobs,
-    budget: &mut MemoryBudget,
+    (budget, tally): (&mut MemoryBudget, Option<ScanTally>),
     (shared_zooms, run): (&[u8], &crate::diagnostics::Diagnostics),
 ) -> Result<Pass2Run, ExportError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default().logging_with(run);
@@ -2259,15 +2265,33 @@ fn export_pmtiles_validated(
     // which holds every row of the tiles in its range and of their
     // neighbours (`shard::SHARD_READ_MARGIN_TILES`), predicts the floors the
     // full build does.
-    let (mut scans, floors) = scan_with_floors(
+    let (mut scans, ahead) = scan_before_floors(
         &reader,
         plane,
-        (&published, feature_id.as_ref()),
         (options, &level_zooms),
-        budget,
+        (budget, tally),
         (&timers, vd_scan.as_mut()),
         diagnostics,
     )?;
+    let predict = |ahead: &FloorsAhead, beside| {
+        let cols = (&published, feature_id.as_ref());
+        let levels = (options, &level_zooms[..]);
+        ahead.predict(beside, (&reader, plane, cols), levels, diagnostics)
+    };
+    // PERF (#922): the floors are predicted while the coarse levels fill, which
+    // does not read them. Not where nothing is filled; `bounded` holds one
+    // phase's members at a time, and the pins need the predictor's memory.
+    let mut ahead = Some(ahead);
+    let mut floors = None;
+    if options.profile == MemoryProfile::Bounded
+        || options.variable_depth
+        || !reader.shares_reads()
+        || collect::pins_finest_level(options)
+    {
+        let predicted = predict(&ahead.take().expect("just scanned"), false)?;
+        budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        floors = Some(predicted);
+    }
 
     // #498: a sharded build's export owns a slice of the tile space, not all
     // of it. Restricting the SCAN — the per-zoom tile-count map every
@@ -2352,7 +2376,7 @@ fn export_pmtiles_validated(
     // grant below, like every other plan decision; the cap itself waits for
     // the coarse levels' measured members.
     let encoding = encoding_members(scans.iter().flat_map(|s| s.tile_counts.values().copied()));
-    let ungranted = *budget;
+    let mut ungranted = *budget;
     // The not-yet-flushed buffer of whichever member store runs: the coarse
     // levels' shared one, or one multi-wave level's at a time (#740).
     // A fixed 128 MiB under every profile (want = floor): the budget makes
@@ -2384,7 +2408,6 @@ fn export_pmtiles_validated(
     let gzip_cache = Arc::new(TileGzipCache::new(
         usize::try_from(gzip_grant.bytes()).unwrap_or(usize::MAX),
     ));
-    let mut store = None;
     // #571: the per-level wave loop — the analogous phase to convert's
     // pass-2 output sink, and where a single dense level's clip/encode
     // buffers can peak between the (rare) checkpoint boundaries.
@@ -2449,7 +2472,7 @@ fn export_pmtiles_validated(
         level_read,
         member,
         pins: pins.as_ref(),
-        floors: Some(&floors),
+        floors: None,
         #[cfg(test)]
         work: &work,
     };
@@ -2466,6 +2489,13 @@ fn export_pmtiles_validated(
         .collect();
     // The coarse levels of a file in input order share one read. Not with
     // variable depth, which plans its finer levels as it goes.
+    let mut coarse_fill = None;
+    // The predictor's state is still held beside the fill.
+    let mut fill_band = template.band;
+    if let Some(ahead) = &ahead {
+        let held = ahead.resident_bytes();
+        fill_band.budget.reserve_up_to(MemoryPhase::Scan, held);
+    }
     if let Some(member) =
         member.filter(|_| level_read.is_some() && reader.shares_reads() && !options.variable_depth)
     {
@@ -2476,16 +2506,50 @@ fn export_pmtiles_validated(
         let read = reader.decoded_bytes((&boxes, plane)).map_err(read_error)?;
         let (limit, backing) = coarse_backing(options.profile, store_ram, one_reader, read);
         let coarse = coarse_levels(&plans, member, limit);
-        if coarse > 0 {
-            store = Some(fill_coarse_levels(
-                &levels[..coarse],
-                &plans[..coarse],
-                backing,
-                &progress.profile.timers,
-                diagnostics,
-            )?);
-        }
+        coarse_fill = (coarse > 0).then_some((coarse, backing));
     }
+    let mut beside = None;
+    let store = rayon::in_place_scope(|scope| {
+        if let Some(ahead) = ahead.take() {
+            let filling = coarse_fill.is_some();
+            let beside = &mut beside;
+            scope.spawn(move |_| *beside = Some(predict(&ahead, filling)));
+        }
+        let Some((coarse, backing)) = coarse_fill else {
+            return Ok(None);
+        };
+        let levels: Vec<_> = (levels[..coarse].iter())
+            .map(|level| ExportLevelCtx {
+                band: fill_band,
+                ..*level
+            })
+            .collect();
+        fill_coarse_levels(
+            &levels,
+            &plans[..coarse],
+            backing,
+            &progress.profile.timers,
+            diagnostics,
+        )
+        .map(Some)
+    });
+    if let Some(predicted) = beside.transpose()? {
+        for budget in [&mut *budget, &mut ungranted] {
+            budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
+        }
+        floors = Some(predicted);
+    }
+    let mut store = store?;
+    let template = ExportLevelCtx {
+        floors: floors.as_ref(),
+        ..template
+    };
+    let levels: Vec<ExportLevelCtx<'_>> = (levels.iter())
+        .map(|level| ExportLevelCtx {
+            floors: floors.as_ref(),
+            ..*level
+        })
+        .collect();
     // `concurrent_levels: false` (cap 0) is the serial test oracle.
     let group_cap = if knobs.concurrent_levels {
         let member = member.filter(|_| auto_wave);
@@ -2798,7 +2862,7 @@ fn sampled_member_bytes(
         let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
         mean = bytes
             .checked_div(batch.num_rows())
-            .map(|b| (b + std::mem::size_of::<PackedMember>()) as u64);
+            .map(|b| (b + MEMBER_PRICE) as u64);
         Ok(ReadFlow::Stop)
     })?;
     Ok(mean)

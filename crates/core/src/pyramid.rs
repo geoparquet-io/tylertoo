@@ -2740,6 +2740,7 @@ fn tile_source_band(
             &export,
             shared_zooms,
             diagnostics,
+            None,
         ) {
             Ok(done) => break done,
             // The export refuses the name before it reads a row (#953).

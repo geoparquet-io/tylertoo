@@ -38,12 +38,14 @@
 //! choosing one arbitrarily as a raw positive-fill union would.
 
 use super::{edge_box, ring_area2, ring_box, segments_cross_or_overlap, segments_meet, TileRing};
-use crate::box_pairs::{any_box_pair, par_strip_box_pairs, strip_box_pairs, PAR_BOXES};
+use crate::box_pairs::{any_meeting_pair, first_swept_pair, par_meeting_pairs, PAR_BOXES};
+use crate::ioverlay_clip::SERIAL_SOLVER;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{ContourDirection, IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::core::solver::Solver;
+use i_overlay::core::solver::{Solver, Strategy};
 use i_overlay::i_float::int::point::IntPoint;
+use i_overlay::i_shape::int::shape::IntShapes;
 use std::collections::HashMap;
 
 use crate::diagnostics::Diagnostic;
@@ -116,7 +118,7 @@ fn finalize_parts(parts: Vec<Vec<TileRing>>) -> Finalized {
         return Finalized::Valid(parts);
     };
     let (repaired, passed) = repair_and_check(&parts);
-    let still_invalid = !passed && check_polygons(&repaired).is_err();
+    let still_invalid = !passed && polygons_invalid(&repaired);
     crate::tile_trace::note(crate::tile_trace::Count::Repaired);
     Finalized::Repaired(Repair {
         parts: repaired,
@@ -147,17 +149,116 @@ fn repair_and_check<P: AsRef<[TileRing]>>(parts: &[P]) -> (Vec<Vec<TileRing>>, b
     // extraction. Rounding those nodes can introduce fresh grid defects;
     // resolve those through the same kernel on the final grid when needed.
     let snapped = overlay_polygons(parts, 2);
-    if check_polygons(&snapped).is_ok() {
-        (snapped, true)
-    } else {
+    if polygons_invalid(&snapped) {
         (overlay_polygons(&snapped, 1), false)
+    } else {
+        (snapped, true)
     }
 }
 
+/// Input edges from which an overlay is worth a pool: `i_overlay` splits in
+/// parallel above 32,000 segments and sorts in parallel above 65,536.
+const GIANT_EDGES: usize = 1 << 16;
+
+/// Threads for one giant overlay: its serial part makes more add little.
+const GIANT_THREADS: usize = 16;
+
+/// Threads the giant overlays of this process have between them. They are
+/// beside the workers, whose callers sleep meanwhile: with [`GiantPool::claim`]'s
+/// limit, a run has at most twice its workers busy.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#922: a process-wide thread bound; no diagnostic globals"
+)]
+static GIANT_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A share of [`GIANT_BUSY`], returned on drop.
+struct GiantThreads(usize);
+
+impl Drop for GiantThreads {
+    fn drop(&mut self) {
+        GIANT_BUSY.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A pool for one giant overlay.
+struct GiantPool {
+    pool: rayon::ThreadPool,
+    _threads: GiantThreads,
+}
+
+impl GiantPool {
+    /// Up to [`GIANT_THREADS`], unless other giants already have as many
+    /// threads as the shared pool: then every core has work, and serial is as
+    /// good.
+    fn claim() -> Option<Self> {
+        let workers = rayon::current_num_threads();
+        let threads = GiantThreads(workers.min(GIANT_THREADS));
+        // On refusal the drop takes the count back.
+        let busy = GIANT_BUSY.fetch_add(threads.0, std::sync::atomic::Ordering::Relaxed);
+        if threads.0 == 1 || busy + threads.0 > workers {
+            return None;
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.0);
+        Some(Self {
+            pool: pool.build().ok()?,
+            _threads: threads,
+        })
+    }
+
+    /// Run `work` on the pool, entered from a plain thread: the caller, a
+    /// worker of the shared pool, then blocks without stealing. `None` where
+    /// there is no thread to spare.
+    fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> Option<T> {
+        std::thread::scope(|s| {
+            let thread = std::thread::Builder::new();
+            let entered = thread.spawn_scoped(s, || self.pool.install(work));
+            let joined = entered.ok()?.join();
+            Some(joined.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })
+    }
+}
+
+/// The overlay's `Positive` union. A `giant` one uses `i_overlay`'s parallel
+/// solver, which finds the same intersections in the same columns and sorts
+/// to the same order, so the shapes are the same.
+fn union_shapes(mut overlay: Overlay<i32>, giant: bool) -> IntShapes<i32> {
+    if let Some(pool) = giant.then(GiantPool::claim).flatten() {
+        #[cfg(test)]
+        tests::GIANT_POOLS.with(|n| n.set(n.get() + 1));
+        let serial = std::mem::replace(&mut overlay.solver, Solver::AUTO);
+        let union = || overlay.overlay(OverlayRule::Subject, FillRule::Positive);
+        if let Some(shapes) = pool.run(union) {
+            return shapes;
+        }
+        overlay.solver = serial;
+    }
+    overlay.overlay(OverlayRule::Subject, FillRule::Positive)
+}
+
 fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<TileRing>> {
+    overlay_polygons_from(parts, scale, FRAG_EDGES, GIANT_EDGES)
+}
+
+/// Input edges from which `i_overlay` splits by fragments, as it does by
+/// itself above 32,000 segments. Every strategy finds the same intersections;
+/// this one is the fastest from about here (#922).
+const FRAG_EDGES: usize = 1 << 11;
+
+/// [`overlay_polygons`], by fragments from `frag_edges` input edges and in
+/// parallel from `giant_edges`.
+fn overlay_polygons_from<P: AsRef<[TileRing]>>(
+    parts: &[P],
+    scale: i32,
+    frag_edges: usize,
+    giant_edges: usize,
+) -> Vec<Vec<TileRing>> {
     let edges: usize = parts.iter().flat_map(|p| p.as_ref()).map(|r| r.len()).sum();
-    let mut overlay: Overlay<i32> =
-        Overlay::new_custom(edges, IntOverlayOptions::ogc(), Solver::default());
+    let mut solver = SERIAL_SOLVER;
+    if edges >= frag_edges {
+        solver.strategy = Strategy::Frag;
+    }
+    let mut overlay: Overlay<i32> = Overlay::new_custom(edges, IntOverlayOptions::ogc(), solver);
     let mut contour: Vec<IntPoint<i32>> = Vec::new();
     for rings in parts.iter().map(AsRef::as_ref) {
         for (i, ring) in rings.iter().enumerate() {
@@ -190,7 +291,7 @@ fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<Ti
                 } else {
                     ContourDirection::Clockwise
                 };
-                let shapes = Overlay::from_subj_custom(&contour, options, Solver::default())
+                let shapes = Overlay::from_subj_custom(&contour, options, SERIAL_SOLVER)
                     .overlay(OverlayRule::Subject, FillRule::NonZero);
                 overlay.add_source(&shapes, ShapeType::Subject);
             } else {
@@ -216,7 +317,7 @@ fn overlay_polygons<P: AsRef<[TileRing]>>(parts: &[P], scale: i32) -> Vec<Vec<Ti
     };
     let mut shells: Vec<Vec<TileRing>> = Vec::new();
     let mut holes: Vec<TileRing> = Vec::new();
-    for shape in overlay.overlay(OverlayRule::Subject, FillRule::Positive) {
+    for shape in union_shapes(overlay, edges >= giant_edges) {
         let mut contours = shape.into_iter();
         if let Some(shell) = contours.next().and_then(close) {
             shells.push(vec![shell]);
@@ -286,7 +387,7 @@ fn first_containers<'a>(
             })
             .collect();
         // Share one edge scan across the candidates. The exact locator also
-        // retries boundary vertices and midpoints when necessary.
+        // retries boundary vertices when necessary.
         let near: Vec<&TileRing> = candidates.iter().map(|&k| rings[k]).collect();
         for (k, location) in candidates.into_iter().zip(locate_rings(&near, container)) {
             if location == Loc::Inside {
@@ -494,7 +595,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
     let mut touches: Vec<Touch> = Vec::new();
     let mut defect = None;
     if boxes.len() < PAR_CHECK_EDGES {
-        strip_box_pairs(&boxes, |i, j| {
+        any_meeting_pair(&boxes, |i, j| {
             match visit(i, j) {
                 Ok(touch) => touches.extend(touch),
                 Err(d) => defect = Some(d),
@@ -503,7 +604,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
         });
     } else {
         let found = std::sync::OnceLock::new();
-        touches = par_strip_box_pairs(&boxes, |i, j| {
+        touches = par_meeting_pairs(&boxes, |i, j| {
             if found.get().is_some() {
                 return None;
             }
@@ -515,10 +616,7 @@ fn check<P: AsRef<[TileRing]>>(parts: &[P], mode: Mode) -> Result<(), Defect> {
         defect = found.into_inner();
     }
     if defect.is_some() && mode == Mode::First {
-        any_box_pair(&boxes, |i, j| {
-            defect = visit(i, j).err();
-            defect.is_some()
-        });
+        defect = first_swept_pair(&boxes, |i, j| visit(i, j).err());
     }
     if let Some(d) = defect {
         return Err(d);
@@ -634,7 +732,7 @@ fn check_lone_ring(ring: &TileRing) -> Result<(), Defect> {
         (0..n).any(|i| (i + 2..n).any(|j| boxes_meet(boxes[i], boxes[j]) && meet(i, j)))
     } else {
         let boxes: Vec<_> = ring.windows(2).map(|w| edge_box(w[0], w[1])).collect();
-        strip_box_pairs(&boxes, meet)
+        any_meeting_pair(&boxes, meet)
     };
     if touches {
         Err(Defect::RingSelfTouch)
@@ -738,7 +836,7 @@ fn holes_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
         }
         if holes.len() > 1 {
             let boxes: Vec<_> = holes.iter().map(|h| ring_box(h)).collect();
-            let nested = strip_box_pairs(&boxes, |i, j| {
+            let nested = any_meeting_pair(&boxes, |i, j| {
                 (box_within(boxes[i], boxes[j]) && locate_ring(holes[i], holes[j]) == Loc::Inside)
                     || (box_within(boxes[j], boxes[i])
                         && locate_ring(holes[j], holes[i]) == Loc::Inside)
@@ -767,7 +865,7 @@ fn shells_nested<P: AsRef<[TileRing]>>(parts: &[P]) -> Result<(), Defect> {
     // walk of every ring is about a step a pair.
     let most: usize = parts.iter().flat_map(|p| p.iter()).map(Vec::len).sum();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    let nested = strip_box_pairs(&boxes, |i, j| {
+    let nested = any_meeting_pair(&boxes, |i, j| {
         for (inner, outer) in [(i, j), (j, i)] {
             if box_within(boxes[inner], boxes[outer]) {
                 pairs.push((outer as u32, inner as u32));
@@ -810,9 +908,8 @@ fn boxes_meet(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 
 /// Where `ring` lies relative to `other`, for two rings that do not cross:
 /// the location of its first vertex that is not on `other`, else of its
-/// first edge midpoint that is not. `Boundary` only when every vertex and
-/// every midpoint lies on `other`, which rings that do not overlap cannot
-/// do.
+/// first [`candidate_point`] on an edge. `Boundary` only when the rings
+/// overlap.
 fn locate_ring(ring: &TileRing, other: &TileRing) -> Loc {
     (0..2 * (ring.len() - 1))
         .map(|k| locate2(candidate_point(ring, k), other))
@@ -821,16 +918,27 @@ fn locate_ring(ring: &TileRing, other: &TileRing) -> Loc {
 }
 
 /// The `k`-th point [`locate_ring`] tries on a closed ring, in doubled
-/// coordinates: its vertices in order, then its edge midpoints.
+/// coordinates: its vertices in order, then a point on each edge between its
+/// start and the next grid point on it. Another ring can have a vertex on any
+/// grid point of the edge, its midpoint too (#922), but never between two.
 fn candidate_point(ring: &TileRing, k: usize) -> (i64, i64) {
     let n = ring.len() - 1;
     if k < n {
         (2 * i64::from(ring[k].0), 2 * i64::from(ring[k].1))
     } else {
         let (a, b) = (ring[k - n], ring[k - n + 1]);
+        let (dx, dy) = (
+            i64::from(b.0) - i64::from(a.0),
+            i64::from(b.1) - i64::from(a.1),
+        );
+        let (mut steps, mut rest) = (dx.abs(), dy.abs());
+        while rest != 0 {
+            (steps, rest) = (rest, steps % rest);
+        }
+        let steps = steps.max(1);
         (
-            i64::from(a.0) + i64::from(b.0),
-            i64::from(a.1) + i64::from(b.1),
+            2 * i64::from(a.0) + dx / steps,
+            2 * i64::from(a.1) + dy / steps,
         )
     }
 }
@@ -840,11 +948,11 @@ fn candidate_point(ring: &TileRing, k: usize) -> (i64, i64) {
 /// thousands of holes checks them against its exterior in about the time of
 /// one. Each ring is tried at its first vertex; the rare ring whose
 /// candidate lies on `other` is retried at its next candidate point
-/// (vertices, then edge midpoints), as [`locate_ring`] does.
+/// (vertices, then points on its edges), as [`locate_ring`] does.
 fn locate_rings(rings: &[&TileRing], other: &TileRing) -> Vec<Loc> {
     let mut out = vec![Loc::Boundary; rings.len()];
     // Per ring, the index of its next candidate point: 0..n are vertices,
-    // n..2n edge midpoints.
+    // n..2n points on its edges.
     let mut next = vec![0usize; rings.len()];
     let mut todo: Vec<usize> = (0..rings.len()).collect();
     while !todo.is_empty() {
@@ -967,6 +1075,7 @@ fn edge_step(p: (i64, i64), a: (i32, i32), b: (i32, i32)) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_pairs::{any_box_pair, swept_pairs};
     use geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 
     #[test]
@@ -1110,12 +1219,18 @@ mod tests {
     #[test]
     fn check_work_follows_meeting_pairs_not_shared_columns() {
         let parts = square_grid(20, 1000);
+        // Scattered, neighbours in the list are not neighbours on the tile.
+        let scattered: Vec<_> = (0..parts.len())
+            .map(|k| parts[k * 7919 % parts.len()].clone())
+            .collect();
         let edges: u64 = 4 * 20 * 1000;
-        let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
-        assert!(
-            compared < 16 * edges,
-            "{compared} box comparisons for {edges} edges"
-        );
+        for parts in [parts, scattered] {
+            let compared = compared_in(|| assert_eq!(check_polygons(&parts), Ok(())));
+            assert!(
+                compared < 16 * edges,
+                "{compared} box comparisons for {edges} edges"
+            );
+        }
     }
 
     /// #908: `parts_interact` asks only whether a defect exists, which the
@@ -1155,6 +1270,21 @@ mod tests {
         );
     }
 
+    fn assert_no_worse_than_the_x_sweep(parts: &[Vec<TileRing>]) {
+        let boxes: Vec<_> = parts
+            .iter()
+            .flat_map(|p| p[0].windows(2).map(|w| edge_box(w[0], w[1])))
+            .collect();
+        let x_sweep = compared_in(|| _ = any_box_pair(&boxes, |_, _| false));
+        let sweep = compared_in(|| _ = swept_pairs(&boxes, |_, _| false));
+        // The tree compares a run of boxes at once, so it may compare more.
+        let search = compared_in(|| _ = any_meeting_pair(&boxes, |_, _| false));
+        assert!(
+            sweep <= 2 * x_sweep && search <= 4 * x_sweep,
+            "{sweep} and {search} comparisons, the x sweep makes {x_sweep}"
+        );
+    }
+
     /// roborev 337: edges spanning many strips met each other in every strip
     /// they shared. Long, mutually overlapping edges must cost no more than
     /// the x-only sweep did.
@@ -1170,20 +1300,7 @@ mod tests {
                 ])]
             })
             .collect();
-        let boxes: Vec<_> = parts
-            .iter()
-            .flat_map(|p| p[0].windows(2).map(|w| edge_box(w[0], w[1])))
-            .collect();
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        any_box_pair(&boxes, |_, _| false);
-        let swept = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        check_polygons(&parts).ok();
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
-        assert!(
-            compared <= 2 * swept,
-            "{compared} comparisons, the x sweep makes {swept}"
-        );
+        assert_no_worse_than_the_x_sweep(&parts);
     }
 
     /// roborev 352: a few long edges among many short ones kept the average
@@ -1201,24 +1318,11 @@ mod tests {
             })
             .collect();
         parts.extend((0..960).map(|k| vec![square(2048 + 2 * k, 100, 2049 + 2 * k, 101)]));
-        let boxes: Vec<_> = parts
-            .iter()
-            .flat_map(|p| p[0].windows(2).map(|w| edge_box(w[0], w[1])))
-            .collect();
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        any_box_pair(&boxes, |_, _| false);
-        let swept = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
-        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-        check_polygons(&parts).ok();
-        let compared = crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get());
-        assert!(
-            compared <= 2 * swept,
-            "{compared} comparisons, the x sweep makes {swept}"
-        );
+        assert_no_worse_than_the_x_sweep(&parts);
     }
 
     #[test]
-    fn strips_visit_the_sweeps_pairs_in_the_same_orientation() {
+    fn the_pair_search_visits_the_sweeps_pairs() {
         let mut seed = 0x772_u64;
         let mut next = move |m: i32| {
             seed = seed
@@ -1239,24 +1343,24 @@ mod tests {
                     (x, y, x + w, y + h)
                 })
                 .collect();
-            let (mut all, mut strips) = (Vec::new(), Vec::new());
+            let (mut all, mut found) = (Vec::new(), Vec::new());
             any_box_pair(&boxes, |i, j| {
-                all.push((i, j));
+                all.push((i.min(j), i.max(j)));
                 false
             });
-            strip_box_pairs(&boxes, |i, j| {
-                strips.push((i, j));
+            any_meeting_pair(&boxes, |i, j| {
+                found.push((i.min(j), i.max(j)));
                 false
             });
             all.sort_unstable();
-            strips.sort_unstable();
+            found.sort_unstable();
             assert!(n < 600 || all.len() > n as usize, "{} pairs", all.len());
-            assert_eq!(strips, all, "n={n}");
+            assert_eq!(found, all, "n={n}");
         }
     }
 
     /// With several defects, the check still reports the first one the
-    /// x-ordered sweep meets, whatever order the strips find them in.
+    /// x-ordered sweep meets, whatever order the search finds them in.
     #[test]
     fn a_large_feature_reports_the_first_defect_in_sweep_order() {
         // Overlapping parts far left, a self-touching ring far right.
@@ -1403,6 +1507,29 @@ mod tests {
     /// NZ tile 11/2018/1250 merges into one part with thousands of holes and
     /// an island in many of them: each island must not walk the whole shell
     /// and every hole.
+    /// #922, Moldova: the lake's shore meets every vertex of the island and
+    /// the middle of every edge.
+    #[test]
+    fn an_island_its_lake_touches_all_around_is_valid() {
+        let island = ring(&[(993, 1693), (995, 1691), (995, 1693)]);
+        let lake = ring(&[
+            (993, 1692),
+            (993, 1694),
+            (994, 1693),
+            (994, 1694),
+            (995, 1693),
+            (996, 1693),
+            (996, 1692),
+            (995, 1692),
+            (996, 1691),
+            (994, 1691),
+            (994, 1692),
+        ]);
+        let land = ring(&[(980, 1680), (1010, 1680), (1010, 1710), (980, 1710)]);
+        assert_eq!(first_containers(&[&island], [&lake].into_iter()), [Some(0)]);
+        assert_eq!(check_polygons(&[vec![land, lake], vec![island]]), Ok(()));
+    }
+
     #[test]
     fn nesting_work_follows_the_edges_not_islands_times_edges() {
         const N: i32 = 40;
@@ -2165,5 +2292,209 @@ mod tests {
         assert_eq!(check_polygons(&fixed), Ok(()));
         let area: i64 = fixed.iter().flatten().map(|r| ring_area2(r).abs()).sum();
         assert_eq!(area, 200 - 60, "the square less the diamond, in two halves");
+    }
+
+    thread_local! {
+        /// Giant overlays this thread gave a pool.
+        pub(super) static GIANT_POOLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Held by the tests that count on [`GIANT_BUSY`].
+    static GIANTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Parcels on a jittered lattice share edges; `tear` moves some of
+    /// their corners, so neighbours cross, overlap or gape.
+    fn torn_parcels(
+        next: &mut impl FnMut(i32) -> i32,
+        n: i32,
+        cell: i32,
+        tear: i32,
+    ) -> Vec<Vec<TileRing>> {
+        let corner: Vec<(i32, i32)> = (0..(n + 1) * (n + 1))
+            .map(|i| {
+                let (x, y) = (i % (n + 1) * cell, i / (n + 1) * cell);
+                (x + next(cell / 2), y + next(cell / 2))
+            })
+            .collect();
+        let mut parts: Vec<Vec<TileRing>> = Vec::new();
+        for i in 0..n * n {
+            let at = |dx, dy| corner[((i / n + dy) * (n + 1) + i % n + dx) as usize];
+            let mut pts = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+            if next(100) < tear {
+                pts[next(4) as usize].0 += next(2 * cell) - cell;
+            }
+            if next(5) > 1 {
+                parts.push(vec![ring(&pts)]);
+            }
+        }
+        // Fans of thin triangles: many edges end at one vertex.
+        for _ in 0..next(40) {
+            let hub = corner[next(n * n) as usize];
+            for _ in 0..next(60) {
+                let far = |r: i32| (hub.0 + r - 100, hub.1 - 60);
+                let r = next(200);
+                parts.push(vec![ring(&[hub, far(r), far(r + 1 + next(6))])]);
+            }
+        }
+        parts
+    }
+
+    /// The split strategy changes no ring and no order.
+    #[test]
+    fn a_fragmented_union_is_the_listed_one() {
+        let mut seed = 0x922_u64;
+        let mut next = move |n: i32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i32 % n
+        };
+        for case in 0..15 {
+            let (n, cell) = (2 + next(12), 4 + next(60));
+            let tear = [0, 3, 40][case % 3];
+            let parts = torn_parcels(&mut next, n, cell, tear);
+            for scale in [2, 1] {
+                let auto = overlay_polygons_from(&parts, scale, usize::MAX, usize::MAX);
+                let frag = overlay_polygons_from(&parts, scale, 0, usize::MAX);
+                assert!(auto == frag, "case {case}, scale {scale}");
+            }
+        }
+    }
+
+    /// #922: a giant union's parallel solver returns the serial one's rings,
+    /// in the same order. The outlines are over the 65,536 edges that
+    /// `i_overlay` sorts in parallel (it splits in parallel from 32,000).
+    /// A lone worker, and one that finds every thread claimed, stay serial.
+    #[test]
+    fn a_giant_union_is_the_serial_one() {
+        let _giants = GIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let on = |workers: usize, parts: &[Vec<TileRing>], scale, held: bool| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers);
+            pool.build().unwrap().install(|| {
+                let _held = held.then(|| GiantPool::claim().expect("no other giant runs"));
+                GIANT_POOLS.with(|n| n.set(0));
+                let union = overlay_polygons_from(parts, scale, usize::MAX, 0);
+                (union, GIANT_POOLS.with(std::cell::Cell::get))
+            })
+        };
+        let mut seed = 0x922_u64;
+        let mut next = move |n: i32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i32 % n
+        };
+        for (cell, tear) in [(8, 3), (20, 40)] {
+            let n = 290 + next(60);
+            let parts = torn_parcels(&mut next, n, cell, tear);
+            for scale in [2, 1] {
+                let serial = overlay_polygons_from(&parts, scale, usize::MAX, usize::MAX);
+                let drawn: usize = serial.iter().flatten().map(Vec::len).sum();
+                assert!(scale == 1 || drawn > 1 << 16, "only {drawn} vertices");
+                let mut runs = vec![(4, false, 1)];
+                if (cell, scale) == (8, 1) {
+                    runs.extend([(4, true, 0), (1, false, 0)]);
+                }
+                for (workers, held, pools) in runs {
+                    let (union, used) = on(workers, &parts, scale, held);
+                    assert_eq!(used, pools, "{workers} workers, claimed: {held}");
+                    assert!(union == serial, "cell {cell}, scale {scale}");
+                }
+            }
+        }
+    }
+
+    /// #922: what a giant union writes does not depend on the threads it gets,
+    /// so not on what else runs: grids that overlap, borders with T-junctions,
+    /// and piles of equal features, which merge to few edges.
+    #[test]
+    fn a_giant_union_writes_the_same_bytes_on_any_threads() {
+        let _giants = GIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let on = |workers: usize, parts: &[Vec<TileRing>]| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers);
+            pool.build().unwrap().install(|| {
+                GIANT_POOLS.with(|n| n.set(0));
+                let bytes = crate::mvt::encode_finalized(&repair_polygons(parts));
+                (bytes, GIANT_POOLS.with(std::cell::Cell::get) > 0)
+            })
+        };
+        for case in 0..6 {
+            let mut seed = 0x922_u64 + case;
+            let mut next = move |n: i32| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as i32 % n
+            };
+            let mut parts = Vec::new();
+            match case {
+                // Grids over each other, their lines often the same.
+                0 => {
+                    for _ in 0..4 {
+                        let (cell, x0, y0) = (4 + next(9), next(9), next(9));
+                        for i in 0..80 * 80 {
+                            let (x, y) = (x0 + i % 80 * cell, y0 + i / 80 * cell);
+                            if next(4) > 0 {
+                                parts.push(vec![square(x, y, x + cell, y + cell)]);
+                            }
+                        }
+                    }
+                }
+                // Bricks: each row's corners lie on the edges of the next.
+                1 => {
+                    for i in 0..150 * 150 {
+                        let (w, h) = (6 + 2 * next(2), 4);
+                        let (x, y) = (i % 150 * 8 + i / 150 % 2 * 4, i / 150 * h);
+                        if next(6) > 0 {
+                            parts.push(vec![square(x, y, x + w, y + h)]);
+                        }
+                    }
+                }
+                2 => parts = torn_parcels(&mut next, 190, 6, 40),
+                // Crossing slivers and triangles.
+                3 => {
+                    for _ in 0..24_000 {
+                        let (x, y) = (next(2000), next(2000));
+                        let mut at = |r| (x + next(r) - r / 2, y + next(r) - r / 2);
+                        let tri = [at(60), at(20), at(60)];
+                        let r = ring(&tri);
+                        if ring_area2(&r) != 0 {
+                            parts.push(vec![r]);
+                        }
+                    }
+                }
+                // The same few features many times: few, and very few edges.
+                k => {
+                    let few = torn_parcels(&mut next, if k == 4 { 60 } else { 8 }, 12, 40);
+                    while parts.iter().flatten().map(Vec::len).sum::<usize>() < GIANT_EDGES {
+                        parts.extend(few.iter().cloned());
+                    }
+                }
+            }
+            let edges: usize = parts.iter().flatten().map(Vec::len).sum();
+            assert!(edges >= GIANT_EDGES, "case {case}: only {edges} edges");
+            let (serial, pooled) = on(1, &parts);
+            assert!(!pooled);
+            let (bytes, pooled) = on(64, &parts);
+            assert!(pooled, "case {case}: no pool");
+            assert!(bytes == serial, "case {case}: the bytes differ");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_giant_overlay_reaches_the_caller() {
+        let _giants = GIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let caught = pool.install(|| {
+            let giant = GiantPool::claim().expect("no other giant runs");
+            let run = || giant.run(|| panic!("in the overlay"));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        });
+        let panic = caught.map(|_: Option<()>| ()).unwrap_err();
+        assert_eq!(panic.downcast_ref(), Some(&"in the overlay"));
+        assert_eq!(GIANT_BUSY.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

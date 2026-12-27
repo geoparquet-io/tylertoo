@@ -31,8 +31,11 @@
 //! one. Handing the receiver to the consumer makes the callee frame own it, so
 //! the unwind drops it before the join is reached.
 
-use crossbeam_channel::{bounded, Receiver, Sender};
-use rayon::prelude::*;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, never, select_biased, Receiver, RecvError, Sender};
 
 use super::read::ReadFlow;
 
@@ -151,66 +154,132 @@ pub(super) fn split_in_flight(in_flight: usize) -> (usize, usize) {
 }
 
 /// What [`for_each_window`] did, for the `TYLERTOO_PROFILE_JSON` dump: how
-/// many items it took, in how many windows, and the widest window it ran. A
-/// run whose `max_window` stays at 1 was reader-bound, not compute-bound.
+/// many items it emitted, the items in flight summed over those emissions,
+/// and the most it held at once. A run whose `max_window` stays at 1 was
+/// reader-bound, not compute-bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WindowStats {
     pub(super) items: u64,
-    pub(super) windows: u64,
+    pub(super) held: u64,
     pub(super) max_window: u64,
 }
 
-/// Drain `rx` a window of up to `window` items at a time, run `process` over
-/// each window concurrently on the rayon pool, and hand every `(item, result)`
-/// to `emit` in **receive order** (#494).
+/// Drain `rx`, running `process` over up to `window` items at a time on the
+/// rayon pool, and hand every `(item, result)` to `emit` in **receive order**
+/// (#494).
 ///
-/// This is how the pass-2 consumers get parallelism *across* batches as well
-/// as within them. Processing one batch at a time made every batch a barrier:
-/// its serial geometry decode, its slowest feature and its slowest level all
-/// had to finish before the next batch started, which on a wide machine left
-/// most of the pool idle. A window holds several batches' worth of work, so
-/// those serial stretches overlap each other and the barrier tail is amortized
-/// over `window` batches instead of one.
+/// A `rolling` window (#922) lets an item enter as soon as the oldest leaves,
+/// so a slow item delays its successors' emission but not their work. Else
+/// the next items enter once all have left: less work overlaps the writer's.
 ///
-/// Output is unaffected: each item is processed independently of the others
-/// (as it was), and `emit` sees the results in exactly the order the items
-/// were received, so a downstream sink or writer receives the identical
-/// sequence whatever the window size or composition.
-///
-/// - The window **never waits to fill**. It blocks for its first item, then
-///   tops up with `try_recv` only from what is already queued, so a reader
-///   that is slower than the compute shrinks the windows toward 1 (today's
-///   behaviour) instead of idling the pool while it waits for a full one.
-/// - The barrier form (collect a window, `par_iter` it, emit) is deliberate.
-///   It is plain fork-join, so it cannot deadlock on a one-thread pool or when
-///   the caller is itself a pool worker, and nothing blocks inside rayon.
-/// - **Errors keep serial precedence**: the first `Err` in receive order is
-///   returned, even if a later item in the same window failed sooner in wall
-///   time. Items after it in its window were computed and are discarded;
-///   nothing at or after it reaches `emit`. A panic in `process` propagates
-///   out of `par_iter` to the caller, as one in the serial loop would.
+/// - An item counts against `window` from receipt until `emit` returns, so no
+///   more than `window` items and results are held.
+/// - It never waits to fill: it takes what the reader has queued.
+/// - The only sends inside pool tasks go to a channel with room for the one
+///   result, and on a pool worker every wait here runs pool work, so it
+///   finishes on a one-thread pool from inside or outside it.
+/// - **Errors keep serial precedence**: the first `Err` or panic in receive
+///   order is the one reported, and nothing at or after it reaches `emit`.
+///   Items already entered finish first.
 /// - `emit` returning [`ReadFlow::Stop`] (its downstream hung up) ends the
 ///   drain cleanly after that item.
 pub(super) fn for_each_window<T, R, E>(
     rx: &Receiver<T>,
-    window: usize,
+    (window, rolling): (usize, bool),
     process: impl Fn(&T) -> Result<R, E> + Sync,
-    emit: impl FnMut(T, R) -> Result<ReadFlow, E>,
+    mut emit: impl FnMut(T, R) -> Result<ReadFlow, E>,
 ) -> Result<WindowStats, E>
 where
-    T: Send + Sync,
+    T: Send,
     R: Send,
     E: Send,
 {
-    for_each_window_with(
-        rx,
-        window,
-        |items| {
-            let results = process_window(&items, &process);
-            (items, results)
-        },
-        emit,
-    )
+    let window = window.max(1);
+    let process = &process;
+    let mut stats = WindowStats::default();
+    // FIFO: on a pool worker the oldest item is also the first one run.
+    rayon::in_place_scope_fifo(|scope| {
+        let mut running = VecDeque::with_capacity(window);
+        let closed = never();
+        let (mut open, mut admits) = (true, true);
+        loop {
+            let input = if open && admits && running.len() < window {
+                rx
+            } else {
+                &closed
+            };
+            match next_event(input, running.front()) {
+                Event::Input(Ok(item)) => {
+                    let (tx, done) = bounded(1);
+                    scope.spawn_fifo(move |_| {
+                        let result = catch_unwind(AssertUnwindSafe(|| process(&item)));
+                        let _ = tx.send((item, result));
+                    });
+                    running.push_back(done);
+                    stats.max_window = stats.max_window.max(running.len() as u64);
+                }
+                Event::Input(Err(RecvError)) => open = false,
+                Event::Done(done) => {
+                    let (item, result) = done.expect("window task disconnected");
+                    stats.items += 1;
+                    stats.held += running.len() as u64;
+                    let result = result.unwrap_or_else(|panic| resume_unwind(panic))?;
+                    if matches!(emit(item, result)?, ReadFlow::Stop) {
+                        return Ok(stats);
+                    }
+                    running.pop_front();
+                    admits = rolling || running.is_empty();
+                }
+            }
+            if !open && running.is_empty() {
+                return Ok(stats);
+            }
+        }
+    })
+}
+
+enum Event<T, D> {
+    Input(Result<T, RecvError>),
+    Done(Result<D, RecvError>),
+}
+
+/// The next item from `input` or the `oldest` task's result, input first.
+fn next_event<T, D>(input: &Receiver<T>, oldest: Option<&Receiver<D>>) -> Event<T, D> {
+    let none = never();
+    let oldest = oldest.unwrap_or(&none);
+    wait_in_pool(|nap| {
+        select_biased! {
+            recv(input) -> item => Some(Event::Input(item)),
+            recv(oldest) -> done => Some(Event::Done(done)),
+            default(nap) => None,
+        }
+    })
+}
+
+/// Call `poll` with how long it may wait until it has something.
+///
+/// A pool worker, which is where a library caller inside `pool.install` runs
+/// this, executes queued pool work meanwhile: what it waits for may be queued
+/// behind it, and with one thread nothing else would run that
+/// (`tests/rayon_pool_reentry.rs`). It naps only when the pool has none.
+pub(super) fn wait_in_pool<T>(mut poll: impl FnMut(Duration) -> Option<T>) -> T {
+    let on_worker = rayon::current_thread_index().is_some();
+    let mut nap = if on_worker {
+        Duration::ZERO
+    } else {
+        Duration::MAX
+    };
+    loop {
+        if let Some(ready) = poll(nap) {
+            return ready;
+        }
+        if on_worker {
+            nap = match rayon::yield_now() {
+                Some(rayon::Yield::Executed) => Duration::ZERO,
+                _ => Duration::from_millis(1),
+            };
+        }
+    }
 }
 
 /// Dispatch one task to the caller's captured pool, waiting on the helper
@@ -231,50 +300,6 @@ pub(super) fn run_on_pool<'scope, R: Send + 'scope>(
         Ok(result) => result,
         Err(payload) => std::panic::resume_unwind(payload),
     }
-}
-
-pub(super) fn process_window<T: Sync, R: Send, E: Send>(
-    items: &[T],
-    process: &(impl Fn(&T) -> Result<R, E> + Sync),
-) -> Vec<Result<R, E>> {
-    // A one-item window skips the parallel iterator; processing may still
-    // parallelize inside itself, so it must use the same pool either way.
-    if items.len() == 1 {
-        vec![process(&items[0])]
-    } else {
-        items.par_iter().map(process).collect()
-    }
-}
-
-fn for_each_window_with<T, R, E>(
-    rx: &Receiver<T>,
-    window: usize,
-    mut process: impl FnMut(Vec<T>) -> (Vec<T>, Vec<Result<R, E>>),
-    mut emit: impl FnMut(T, R) -> Result<ReadFlow, E>,
-) -> Result<WindowStats, E> {
-    let window = window.max(1);
-    let mut stats = WindowStats::default();
-    let mut items: Vec<T> = Vec::with_capacity(window);
-    while let Ok(first) = rx.recv() {
-        items.push(first);
-        while items.len() < window {
-            match rx.try_recv() {
-                Ok(item) => items.push(item),
-                Err(_) => break, // empty (don't wait) or disconnected
-            }
-        }
-        stats.items += items.len() as u64;
-        stats.windows += 1;
-        stats.max_window = stats.max_window.max(items.len() as u64);
-        let (processed, results) = process(std::mem::take(&mut items));
-        items = processed;
-        for (item, result) in items.drain(..).zip(results) {
-            if matches!(emit(item, result?)?, ReadFlow::Stop) {
-                return Ok(stats);
-            }
-        }
-    }
-    Ok(stats)
 }
 
 #[cfg(test)]
@@ -324,8 +349,8 @@ mod tests {
         }
     }
     use super::*;
+    use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// Guard against the failure mode under test being an *indefinite hang*:
     /// run `f` on a helper thread and fail the test if it does not finish.
@@ -515,7 +540,7 @@ mod tests {
         let mut got = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            3,
+            (3, true),
             |&i| Ok(i * 10),
             |i, r| {
                 got.push((i, r));
@@ -525,7 +550,7 @@ mod tests {
         .unwrap();
         assert_eq!(got, (0..20).map(|i| (i, i * 10)).collect::<Vec<_>>());
         assert_eq!(stats.items, 20);
-        assert_eq!(stats.windows, 7, "20 items in windows of 3 is 6 full + 1");
+        assert_eq!(stats.held, 18 * 3 + 2 + 1, "full until the last two");
         assert_eq!(stats.max_window, 3);
     }
 
@@ -545,7 +570,7 @@ mod tests {
             pool.install(|| {
                 for_each_window::<usize, (), ()>(
                     &rx,
-                    4,
+                    (4, true),
                     |_| {
                         let now = live.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
@@ -574,7 +599,7 @@ mod tests {
         let mut emitted = Vec::new();
         let out = for_each_window::<usize, usize, String>(
             &rx,
-            4,
+            (4, true),
             |&i| match i {
                 5 => Err("five".to_string()),
                 6 => Err("six".to_string()),
@@ -595,7 +620,7 @@ mod tests {
         let rx = prefilled(10);
         let out = for_each_window::<usize, usize, &'static str>(
             &rx,
-            4,
+            (4, true),
             |&i| Ok(i),
             |i, _| {
                 if i == 2 {
@@ -616,7 +641,7 @@ mod tests {
         let mut emitted = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            4,
+            (4, true),
             |&i| Ok(i),
             |i, _| {
                 emitted.push(i);
@@ -629,11 +654,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(emitted, vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(stats.windows, 2, "the window holding the stop is the last");
-        assert!(
-            !rx.is_empty(),
-            "items after the stopping window stay unpulled"
-        );
+        assert_eq!(stats.items, 6);
+        assert_eq!(rx.len(), 1, "item 5 is emitted with 6, 7 and 8 entered");
+    }
+
+    /// Without rolling, no item enters between the first emission and the last.
+    #[test]
+    fn a_window_that_does_not_roll_empties_first() {
+        let rx = prefilled(6);
+        let mut left = Vec::new();
+        for_each_window::<usize, usize, ()>(
+            &rx,
+            (3, false),
+            |&i| Ok(i),
+            |_, _| {
+                left.push(rx.len());
+                Ok(ReadFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(left, [3, 3, 3, 0, 0, 0]);
     }
 
     /// A window of 1 is the serial one-at-a-time loop.
@@ -643,7 +683,7 @@ mod tests {
         let mut got = Vec::new();
         let stats = for_each_window::<usize, usize, ()>(
             &rx,
-            1,
+            (1, true),
             |&i| Ok(i),
             |i, _| {
                 got.push(i);
@@ -652,7 +692,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, vec![0, 1, 2, 3, 4]);
-        assert_eq!((stats.items, stats.windows, stats.max_window), (5, 5, 1));
+        assert_eq!((stats.items, stats.held, stats.max_window), (5, 5, 1));
     }
 
     /// The top-up never waits: with one item available and the producer
@@ -666,7 +706,7 @@ mod tests {
             let mut got = Vec::new();
             for_each_window::<usize, usize, ()>(
                 &rx,
-                8,
+                (8, true),
                 |&i| Ok(i),
                 |i, _| {
                     got.push(i);
@@ -686,10 +726,111 @@ mod tests {
     #[test]
     fn window_over_an_empty_stream() {
         let rx = prefilled(0);
-        let stats =
-            for_each_window::<usize, (), ()>(&rx, 4, |_| Ok(()), |_, ()| Ok(ReadFlow::Continue))
-                .unwrap();
-        assert_eq!((stats.items, stats.windows, stats.max_window), (0, 0, 0));
+        let stats = for_each_window::<usize, (), ()>(
+            &rx,
+            (4, true),
+            |_| Ok(()),
+            |_, ()| Ok(ReadFlow::Continue),
+        )
+        .unwrap();
+        assert_eq!(stats, WindowStats::default());
+    }
+
+    /// The window rolls: item 0 finishes only once an item past a fixed
+    /// window's end has started, and the count held never passes the window.
+    #[test]
+    fn window_admits_a_new_item_as_the_oldest_leaves() {
+        let most = within("window_admits_a_new_item_as_the_oldest_leaves", || {
+            let (seen_tx, seen) = bounded::<()>(1);
+            let (held, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let rx = prefilled(40);
+            for_each_window::<usize, (), ()>(
+                &rx,
+                (2, true),
+                |&i| {
+                    most.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    match i {
+                        // With fixed windows {0, 1}, {2, 3}, 2 never starts.
+                        1 => seen.recv().unwrap(),
+                        2 => seen_tx.send(()).unwrap(),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+                |_, ()| {
+                    held.fetch_sub(1, Ordering::SeqCst);
+                    Ok(ReadFlow::Continue)
+                },
+            )
+            .unwrap();
+            most.load(Ordering::SeqCst)
+        });
+        assert_eq!(most, 2);
+    }
+
+    /// The pool's only worker is the consumer: nested parallel work, a
+    /// producer that needs the pool, and every way to end early all finish.
+    #[test]
+    fn window_finishes_on_the_only_worker() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Clean,
+            Error,
+            Panic,
+            Stop,
+        }
+        for end in [End::Clean, End::Error, End::Panic, End::Stop] {
+            let emitted = within(&format!("{end:?}"), move || {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap();
+                let mut emitted = 0;
+                let run = || {
+                    scoped_pipe(
+                        2,
+                        |tx: &Sender<usize>| -> Result<(), &str> {
+                            for i in 0..50 {
+                                if tx.send(pool.install(|| i)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        },
+                        |rx| {
+                            for_each_window(
+                                &rx,
+                                (4, true),
+                                |&i| {
+                                    let sum: usize = (0..64).into_par_iter().sum();
+                                    match end {
+                                        End::Error if i == 9 => Err("nine"),
+                                        End::Panic if i == 9 => panic!("nine"),
+                                        _ => Ok(sum),
+                                    }
+                                },
+                                |i, _| {
+                                    emitted += 1;
+                                    Ok(if end == End::Stop && i == 8 {
+                                        ReadFlow::Stop
+                                    } else {
+                                        ReadFlow::Continue
+                                    })
+                                },
+                            )
+                            .map(|_| ())
+                        },
+                    )
+                };
+                let out = catch_unwind(AssertUnwindSafe(|| pool.install(run)));
+                assert_eq!(out.is_err(), end == End::Panic);
+                if let Ok(out) = out {
+                    assert_eq!(out.is_err(), end == End::Error);
+                }
+                emitted
+            });
+            assert_eq!(emitted, if end == End::Clean { 50 } else { 9 });
+        }
     }
 
     /// A panic inside `process` (hostile geometry in a clip path) propagates
@@ -700,7 +841,7 @@ mod tests {
         let rx = prefilled(4);
         let _ = for_each_window::<usize, (), ()>(
             &rx,
-            4,
+            (4, true),
             |&i| {
                 assert!(i != 2, "process exploded");
                 Ok(())

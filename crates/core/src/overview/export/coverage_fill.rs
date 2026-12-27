@@ -464,8 +464,13 @@ fn union_clip(shapes: &[Shape]) -> Vec<Shape> {
 
     let e = FILL_EXTENT;
     let tile: Shape = vec![vec![[0.0, 0.0], [e, 0.0], [e, e], [0.0, e]]];
-    FloatOverlay::with_subj_and_clip_custom(shapes, &[tile], Default::default(), Default::default())
-        .overlay(OverlayRule::Intersect, FillRule::Positive)
+    FloatOverlay::with_subj_and_clip_custom(
+        shapes,
+        &[tile],
+        Default::default(),
+        crate::ioverlay_clip::SERIAL_SOLVER,
+    )
+    .overlay(OverlayRule::Intersect, FillRule::Positive)
 }
 
 /// Union shapes whose bounding boxes meet and clip them to the tile; a lone

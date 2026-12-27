@@ -17,6 +17,8 @@ pub(crate) struct StreamingLayerBuilder<'a> {
     features: Vec<u8>,
     keys: Vec<u8>,
     values: Vec<u8>,
+    /// Bytes of `features` that are outlines.
+    outlines: usize,
     count: usize,
     unencodable: usize,
     quantized: usize,
@@ -67,6 +69,7 @@ impl<'a> StreamingLayerBuilder<'a> {
             features: Vec::new(),
             keys: Vec::new(),
             values: Vec::new(),
+            outlines: 0,
             count: 0,
             unencodable: 0,
             quantized: 0,
@@ -111,7 +114,9 @@ impl<'a> StreamingLayerBuilder<'a> {
                     }
                     packed_field(2, &tags, &mut self.varints, &mut self.feature);
                     int32::encode(3, &(kind as i32), &mut self.feature);
+                    let at = self.feature.len();
                     packed_field(4, &commands, &mut self.varints, &mut self.feature);
+                    self.outlines += self.feature.len() - at;
                     bytes_field(2, &self.feature, &mut self.features);
                     self.count += 1;
                 }
@@ -127,6 +132,9 @@ impl<'a> StreamingLayerBuilder<'a> {
         self.features.len() + self.keys.len() + self.values.len()
     }
 
+    pub(crate) fn outline_bytes(&self) -> usize {
+        self.outlines
+    }
     pub(crate) fn feature_count(&self) -> usize {
         self.count
     }
