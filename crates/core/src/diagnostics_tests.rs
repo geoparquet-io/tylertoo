@@ -642,6 +642,22 @@ fn wide_feature_id_names_the_promote_id_route_and_is_a_user_warning() {
     }
 }
 
+/// #794: the finest zoom carries every property, whatever a rule asked for.
+#[test]
+fn a_rule_past_the_top_is_a_user_warning() {
+    let event = Diagnostic::PropertyMinZoomPastTop {
+        count: 1,
+        name: "name".into(),
+        zoom: 16,
+        top: 14,
+    };
+    assert!(event.is_user_warning());
+    let message = event.to_string();
+    for part in ["--property-min-zoom", "\"name\"", "z16", "z14"] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
 /// #953: sinks that share a log write a line they have in common once; the
 /// other user warnings, and every event of each report, stay.
 #[test]

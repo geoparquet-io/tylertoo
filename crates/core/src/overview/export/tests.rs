@@ -5635,7 +5635,7 @@ fn row_props_share_interned_names() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let cols = AttrColumns::new(&schema, 2, &published, None);
+    let cols = AttrColumns::new(&schema, 2, &published, None, 0);
     let mut attrs = cols.extract(&batch).unwrap();
     let rows: Vec<SharedProps> = (0..3).map(|r| attrs.props(r)).collect();
 
@@ -5742,7 +5742,7 @@ fn row_read_twice_panics_in_debug() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let mut attrs = AttrColumns::new(&schema, 1, &published, None)
+    let mut attrs = AttrColumns::new(&schema, 1, &published, None, 0)
         .extract(&batch)
         .unwrap();
     attrs.props(0);
@@ -12572,7 +12572,7 @@ fn a_chunk_collected_off_the_pool_is_counted() {
     )
     .unwrap();
     let published = PublishedNames::identity();
-    let attrs = AttrColumns::new(&schema, 1, &published, None);
+    let attrs = AttrColumns::new(&schema, 1, &published, None, 0);
     let work = Mutex::new(ExportWorkTally::default());
     let input = ChunkInput {
         work: &work,
@@ -12717,7 +12717,7 @@ fn string_property_writes_wide_integers_as_exact_text() {
             &PropertySelection::default(),
         )
         .unwrap();
-    let mut attrs = AttrColumns::new(&schema, 3, &published, None)
+    let mut attrs = AttrColumns::new(&schema, 3, &published, None, 0)
         .extract(&batch)
         .unwrap();
     let pairs = |p: &SharedProps| -> Vec<(String, PropertyValue)> {
@@ -12870,7 +12870,7 @@ fn wide_integer_columns_are_recorded_where_javascript_rounds_them() {
             &PropertySelection::default(),
         )
         .unwrap();
-    AttrColumns::new(&schema, 12, &published, None)
+    AttrColumns::new(&schema, 12, &published, None, 0)
         .extract(&batch)
         .unwrap();
     assert_eq!(

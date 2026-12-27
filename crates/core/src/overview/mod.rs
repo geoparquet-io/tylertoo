@@ -41,6 +41,8 @@ mod memory;
 mod memory_limit;
 pub use memory_limit::memory_limit_in_force;
 #[cfg(test)]
+mod min_zoom_tests;
+#[cfg(test)]
 mod once_shard_tests;
 mod pass2;
 #[cfg(test)]

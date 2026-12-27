@@ -1381,7 +1381,7 @@ fn finish_group(
         .zip(&geom_idxs)
         .map(|(b, &gi)| {
             let published = ctx.published.at_level(ctx.level_idx);
-            AttrColumns::new(&b.schema(), gi, published, ctx.feature_id)
+            AttrColumns::new(&b.schema(), gi, published, ctx.feature_id, ctx.level_idx)
         })
         .collect();
     let t = crate::tile_trace::mark();

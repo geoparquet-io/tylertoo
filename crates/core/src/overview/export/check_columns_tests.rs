@@ -227,6 +227,14 @@ proptest! {
                 ExportOptions { feature_id: Some(name.clone()), ..base() },
                 base().with_string_properties(vec![name.clone()]),
                 ExportOptions {
+                    property_min_zooms: vec![PropertyMinZoom {
+                        name: name.clone(),
+                        zoom: 2,
+                        min_px: None,
+                    }],
+                    ..base()
+                },
+                ExportOptions {
                     feature_order: FeatureOrder::Column { name: name.clone(), descending: false },
                     ..base()
                 },

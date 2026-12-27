@@ -175,7 +175,7 @@ pub use overview::{
     ladder::{EntryZoomKind, EntryZoomSpec},
     level::{Crs, MemoryProfile, RankingProvenance},
     mask::MaskSource,
-    properties::{PropertySelection, PropertySelectionError},
+    properties::{PropertyMinZoom, PropertySelection, PropertySelectionError},
     reader::ReaderError,
     simplify::{CollapseMode, Representation, SimplifyOptions},
     writer::{OverviewCodec, RowGroupSizePolicy, WriterError},

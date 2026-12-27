@@ -582,6 +582,7 @@ impl TilesOptions {
             ("--feature-order", e.feature_order != defaults.feature_order),
             ("--feature-id", e.feature_id.is_some()),
             ("--string-property", !e.string_properties.is_empty()),
+            ("--property-min-zoom", !e.property_min_zooms.is_empty()),
             ("--keep-overview", self.keep_overview.is_some()),
             ("--tile-range", e.tile_range.is_some()),
         ]
@@ -1163,6 +1164,16 @@ fn check_kept_columns(
     if let Some(name) = export.string_properties.iter().find(|name| excluded(name)) {
         return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
+    if let Some(rule) = (export.property_min_zooms.iter()).find(|rule| excluded(&rule.name)) {
+        return Err(ConfigError::invalid_spec(
+            "--property-min-zoom / property_min_zooms",
+            format!(
+                "property {:?} is excluded but --property-min-zoom delays it; keep it in the \
+                 selection or drop the rule",
+                rule.name
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1238,6 +1249,7 @@ pub(super) fn with_first_names<'a>(
     };
     for name in (export.feature_id.iter_mut())
         .chain(&mut export.string_properties)
+        .chain(export.property_min_zooms.iter_mut().map(|r| &mut r.name))
         .chain(order)
         .chain(&mut options.layer_column)
     {
@@ -1283,9 +1295,11 @@ fn drop_cell_only_columns(
             export.feature_order = FeatureOrder::Input;
         }
     }
-    export.string_properties.retain(|name| {
+    let left = |name: &String| {
         !cells.holds(name) || features(&naming(FeatureOrder::Input, vec![name.clone()]))
-    });
+    };
+    export.string_properties.retain(left);
+    export.property_min_zooms.retain(|rule| left(&rule.name));
 }
 
 /// The options of the feature zooms beside [`TilesOptions::cell_bands`], with
@@ -1725,6 +1739,17 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     })))
 }
 
+/// The finest zoom of an archive with cell bands, whose zooms are each an
+/// export of their own.
+fn top_zoom(options: &TilesOptions) -> Option<u8> {
+    let features = match options.convert.levels {
+        LevelPlan::ZoomRange { max_zoom, .. } => Some(max_zoom),
+        LevelPlan::Gsds(_) => None,
+    };
+    let cells = options.cell_bands.iter().map(|b| b.max_zoom);
+    cells.chain(features).max()
+}
+
 /// A run with [`TilesOptions::cell_bands`] (#332): one read of the input
 /// for the cells, then the feature zooms' ordinary run on the same source,
 /// then one merge into `output`. Each cell zoom is a table of cells tiled
@@ -1746,7 +1771,9 @@ fn convert_with_cells(
     // cell read projects its own columns, so it finishes before the
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
-    let options = &*with_first_names(&source, options)?;
+    let mut options = with_first_names(&source, options)?.into_owned();
+    options.export.top_zoom = top_zoom(&options);
+    let options = &options;
     super::cells::check_rollup_columns(options.cell_rollup())?;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
     let features = feature_zooms(&source, options)?;
@@ -2066,6 +2093,16 @@ fn check_cell_only_columns(
     if let Some(name) = export.string_properties.iter().find(left) {
         return Err(TilesError::ExportColumns(
             ExportError::UnknownStringProperty {
+                name: name.clone(),
+                available: available(),
+            },
+        ));
+    }
+    let kept = |name: &String| (features.property_min_zooms.iter()).any(|r| r.name == *name);
+    let mut rules = export.property_min_zooms.iter().map(|rule| &rule.name);
+    if let Some(name) = rules.find(|name| !kept(name) && lacks(name)) {
+        return Err(TilesError::ExportColumns(
+            ExportError::UnknownPropertyMinZoom {
                 name: name.clone(),
                 available: available(),
             },

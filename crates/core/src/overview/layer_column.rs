@@ -253,6 +253,9 @@ pub(super) fn check_knobs(
     for name in &export.string_properties {
         knobs.push((name.clone(), "--string-property".to_string()));
     }
+    for rule in &export.property_min_zooms {
+        knobs.push((rule.name.clone(), "--property-min-zoom".to_string()));
+    }
     match knobs.into_iter().find(|(name, _)| name == column) {
         Some((name, knob)) => Err(super::config::ConfigError::LayerColumnReadByKnob { name, knob }),
         None => Ok(()),

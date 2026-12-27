@@ -2545,11 +2545,30 @@ fn band_exports(
     held: &mut BTreeSet<String>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<ExportOptions>, PyramidError> {
-    let mut exports = vec![opts.export.clone(); bands.len()];
+    let export = ExportOptions {
+        top_zoom: bands.iter().map(|b| b.max_zoom).max(),
+        ..opts.export.clone()
+    };
+    let mut exports = vec![export; bands.len()];
     let names = &opts.export.string_properties;
-    if opts.export.feature_id.is_none() && names.is_empty() && opts.export.properties.is_identity()
+    let rules = &opts.export.property_min_zooms;
+    if opts.export.feature_id.is_none()
+        && names.is_empty()
+        && rules.is_empty()
+        && opts.export.properties.is_identity()
     {
         return Ok(exports);
+    }
+    let in_cells =
+        |name: &str| bands.iter().any(|b| b.cells.is_some()) && opts.cell_rollup().holds(name);
+    let features = (bands.iter().zip(kinds))
+        .any(|(band, kind)| band.cells.is_none() && *kind == BandSource::Source);
+    if let Some(rule) = (rules.iter()).find(|rule| !features && !in_cells(&rule.name)) {
+        return Err(PyramidError::Bands(format!(
+            "--property-min-zoom {:?}: no band tiled from GeoParquet has this property, and \
+             pre-tiled bands are copied as they are",
+            rule.name
+        )));
     }
     let mut absent: Vec<(&str, &Band, PyramidError)> = Vec::new();
     for ((band, kind), export) in bands.iter().zip(kinds).zip(&mut exports) {
@@ -2579,7 +2598,22 @@ fn band_exports(
             error,
         };
         export.string_properties.clear();
-        check(export)?.map_err(failed)?;
+        loop {
+            match check(export)? {
+                Ok(()) => break,
+                // As `tiles` has it, a rule may be the cells' alone.
+                Err(ExportError::UnknownPropertyMinZoom { name, .. }) if in_cells(&name) => {
+                    export.property_min_zooms.retain(|rule| rule.name != name);
+                }
+                Err(error @ ExportError::UnknownPropertyMinZoom { .. }) => {
+                    return Err(PyramidError::BandMismatch(format!(
+                        "band {}: {error}; every GeoParquet band needs the property",
+                        band_label(band)
+                    )));
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
         let mut kept = Vec::new();
         for name in names {
             export.string_properties = vec![name.clone()];

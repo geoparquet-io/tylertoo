@@ -111,9 +111,97 @@ pub enum PropertySelectionError {
     RequiredByKnob { name: String, knob: String },
 }
 
-/// A name list, written as `null` when empty (Python's default `None`).
-pub(crate) fn serialize_names<S: serde::Serializer>(
-    names: &[String],
+/// A property left out of the tiles below a zoom, except on large features
+/// (#794): `NAME:ZOOM[:SIZEpx]`, read from the right, as a name may hold
+/// colons.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PropertyMinZoom {
+    pub(crate) name: String,
+    /// Every feature carries the property from here on.
+    pub(crate) zoom: u8,
+    /// Below `zoom`, features at least this large keep it, in pixels of a
+    /// tile 256 wide.
+    pub(crate) min_px: Option<f64>,
+}
+
+impl PropertyMinZoom {
+    /// What to say when `name` ends as a rule without its `px` would.
+    pub(crate) fn px_hint(name: &str) -> &'static str {
+        match name.rsplit_once(':') {
+            Some((_, last)) if last.trim().parse::<f64>().is_ok() => {
+                "; a size needs its unit, as in name:14:32px"
+            }
+            _ => "",
+        }
+    }
+}
+
+impl std::str::FromStr for PropertyMinZoom {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = |why: String| format!("invalid --property-min-zoom '{s}': {why}");
+        let (rest, size) = match s.rsplit_once(':') {
+            Some((rest, last)) if last.trim_end().ends_with("px") => (rest, Some(last)),
+            _ => (s, None),
+        };
+        let min_px = size
+            .map(|size| {
+                let px = size
+                    .trim()
+                    .strip_suffix("px")
+                    .and_then(|px| px.parse().ok());
+                px.filter(|px: &f64| px.is_finite() && *px > 0.0)
+                    .ok_or_else(|| bad(format!("{size:?} is no size above 0px")))
+            })
+            .transpose()?;
+        let (name, zoom) = rest
+            .rsplit_once(':')
+            .map(|(name, zoom)| (name.trim(), zoom.trim()))
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| bad("expected NAME:ZOOM or NAME:ZOOM:SIZEpx".to_string()))?;
+        let max = crate::tile::MAX_ZOOM;
+        let zoom = (zoom.parse().ok().filter(|z| *z <= max)).ok_or_else(|| {
+            let hint = if min_px.is_none() {
+                Self::px_hint(name)
+            } else {
+                ""
+            };
+            bad(format!("{zoom:?} is no zoom from 0 to {max}{hint}"))
+        })?;
+        Ok(Self {
+            name: name.to_string(),
+            zoom,
+            min_px,
+        })
+    }
+}
+
+impl std::fmt::Display for PropertyMinZoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.name, self.zoom)?;
+        self.min_px.map_or(Ok(()), |px| write!(f, ":{px}px"))
+    }
+}
+
+impl TryFrom<String> for PropertyMinZoom {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<PropertyMinZoom> for String {
+    fn from(rule: PropertyMinZoom) -> Self {
+        rule.to_string()
+    }
+}
+
+/// A list, written as `null` when empty (Python's default `None`).
+pub(crate) fn serialize_names<S: serde::Serializer, T: serde::Serialize>(
+    names: &[T],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     use serde::Serialize;
@@ -124,12 +212,12 @@ pub(crate) fn serialize_names<S: serde::Serializer>(
     }
 }
 
-/// A name list, with `null` (Python's `None`) read as empty.
-pub(crate) fn deserialize_names<'de, D: serde::Deserializer<'de>>(
+/// A list, with `null` (Python's `None`) read as empty.
+pub(crate) fn deserialize_names<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     deserializer: D,
-) -> Result<Vec<String>, D::Error> {
+) -> Result<Vec<T>, D::Error> {
     use serde::Deserialize;
-    Option::<Vec<String>>::deserialize(deserializer).map(Option::unwrap_or_default)
+    Option::<Vec<T>>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 impl PropertySelection {
@@ -308,6 +396,39 @@ mod tests {
             .map(|(c, k)| (c.to_string(), k.to_string()))
             .collect();
         sel.resolve(&schema(), 2, &required, &mut |_| {})
+    }
+
+    #[test]
+    fn a_min_zoom_rule_is_read_from_the_right() {
+        let rule = |s: &str| s.parse::<PropertyMinZoom>();
+        for (s, name, zoom, min_px) in [
+            ("name:14", "name", 14, None),
+            ("name:14:32px", "name", 14, Some(32.0)),
+            ("name:0:0.5px", "name", 0, Some(0.5)),
+            ("ns:name:30", "ns:name", 30, None),
+            ("kind:1:14:32px", "kind:1", 14, Some(32.0)),
+        ] {
+            let name = name.to_string();
+            assert_eq!(rule(s), Ok(PropertyMinZoom { name, zoom, min_px }));
+            assert_eq!(rule(s).unwrap().to_string(), s);
+        }
+        for (s, part) in [
+            ("name", "NAME:ZOOM"),
+            (":14", "NAME:ZOOM"),
+            ("14:32px", "NAME:ZOOM"),
+            ("name:", "no zoom"),
+            ("name:31", "from 0 to 30"),
+            ("name:14:0px", "above 0px"),
+            ("name:14:-1px", "above 0px"),
+            ("name:14:NaNpx", "above 0px"),
+            ("name:14:infpx", "above 0px"),
+            ("name:14:32pxpx", "above 0px"),
+            ("name:14:32", "name:14:32px"),
+        ] {
+            let said = rule(s).unwrap_err();
+            assert!(said.contains(part) && said.contains(s), "{said}");
+        }
+        assert!(!rule("name:31").unwrap_err().contains("unit"));
     }
 
     #[test]

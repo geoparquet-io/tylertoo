@@ -139,6 +139,10 @@ pub(crate) fn cell_table_export(
             .filter(|name| holds(name))
             .cloned()
             .collect(),
+        property_min_zooms: (export.property_min_zooms.iter())
+            .filter(|rule| holds(&rule.name))
+            .cloned()
+            .collect(),
         ..export.clone()
     }
 }
