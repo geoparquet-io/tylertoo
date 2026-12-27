@@ -928,7 +928,7 @@ const MISSING_SORT_RANK: f64 = f64::NEG_INFINITY;
 /// that table: 40 B/feature live for the whole admission fold, 2.1 GiB on a
 /// 55M-row job and ~59 GiB at the 1.58B-row global scale, on top of the
 /// pass-1 feature-table floor the #543 preflight warns about (64 B/row when
-/// #565 measured this; 33–42 B/row since #543 item 2 made it column-major).
+/// #565 measured this; 25–42 B/row since #543 item 2 made it column-major).
 ///
 /// Four words, down from five: the `Option<f64>` sort rank became an `f64` with
 /// an `-inf` sentinel ([`MISSING_SORT_RANK`]).

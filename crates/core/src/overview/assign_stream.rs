@@ -1,6 +1,6 @@
 //! Streaming level assignment (#928).
 //!
-//! The table assignment holds the pass-1 [`FeatureTable`] (33–42 B/row) for the
+//! The table assignment holds the pass-1 [`FeatureTable`] (25–42 B/row) for the
 //! whole input and runs the cell-winner passes over it afterwards. For a run
 //! where every row's level is local — polygons that never contest a cell, and
 //! lines that contest cells only against each other — the same answer can be

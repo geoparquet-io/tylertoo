@@ -244,30 +244,28 @@ grid (see [The geometry plane](#the-geometry-plane)).
    (bbox, kind, ranking key). Level assignment + density budget run over
    those records to produce per-level **winner tables** (~1 byte/feature).
 
-   The assignment is parallel *within* the phase, not only across levels
-   (#534). Running each level's cell-winner grid on its own thread (#264) is
-   the obvious decomposition, but it evaporates at dataset scale: the #306
-   grid RAM budget packs the levels into waves, and a wave of one level has
-   nothing to overlap — which is how a 55.5M-row convert came to spend 107s
-   single-threaded here, more than the whole scan. So a level's grid is
-   **shard-partitioned**: threads classify disjoint feature ranges and bucket
-   each placement by the shard owning its cell, then reduce the shards in
-   parallel, one map per task. No locks, no merge tail, and one entry per
-   occupied cell either way, so the #306 grid estimate still describes the
-   grids. The one new term is the pending placements between shard reduces,
-   which the estimate does not count; it is bounded instead, per wave rather
-   than per level (≈ 2 MiB per pool thread across the whole wave, floor 1 MiB
-   per level, exact-size buffers), because the planner packs many tiny coarse
-   levels into one wave. The wave's winner fold splits by position range, and
-   the density budget's candidate scan and super-cell partition go wide while
+   The levels are assigned **one after another, each across the whole pool**
+   (#930). Threads classify disjoint feature ranges, bucket each placement by
+   the shard owning its cell, then reduce the shards in parallel, one map per
+   task (#534). No locks and no merge tail. A cell holds only its winner's row
+   number: the cell key and the priority are read back from the feature table.
+   So one level's grid is alive at a time, at about 8 bytes per occupied cell
+   plus the table's slack, and the pending placements between shard reduces are
+   about 2 MiB per pool thread. Until #930 a cell held 96 modelled bytes and a
+   memory allowance packed several levels' grids into a wave (#306). Overlapping
+   levels was no faster once each level used the whole pool, so the planner, its
+   estimates and its allowance are gone.
+   The density budget's candidate scan and super-cell partition go wide while
    its admission fold (which threads a running kept count coarse→fine) stays
-   serial. All of it is scheduling: the sharded reduce preserves position
+   serial. It moves turned-away features to the next level in the one
+   level byte per feature, and holds no other per-feature state. All of it is scheduling: the sharded reduce preserves position
    order per cell, so every cell resolves its contests exactly as the serial
    build does, and the budget's sorts are by a strict total order. The unit
    test `oracle_fixture_reproduces_main` holds a 150k-feature adversarial
    fixture — above the sharded-build and parallel-sort cutoffs — to golden
-   digests produced by the pre-#534 serial code, at 1/2/7/16 threads and
-   unbounded vs. 1-byte grid budgets; `thread_count_determinism.rs` checks the
+   digests produced by the pre-#534 serial code, at 1/2/7/16 threads, and
+   `engine_matches_brute_force` compares small random jobs with a direct
+   reading of the rules; `thread_count_determinism.rs` checks the
    end-to-end artifact across thread counts, though its fixtures are below the
    sharded-build size.
    When coalescing is on, pass 1 also runs the **chain stage** once per level
@@ -296,18 +294,18 @@ grid (see [The geometry plane](#the-geometry-plane)).
    is logged; output is byte-identical. `min_levels`, optional kinds, carriers,
    and working maps replace the whole-input table.
    `Pass1Price` uses `streamed_bytes_per_row` × 1.5 for preflight; the table
-   path retains 42 B/row × 3.3. Remaining scope is tracked in #930.
+   path's is under "Coarse-job memory floor" below.
 
    The **pass-1 feature table is column-major** (#543 item 2). On the table
    path, it is the coarse job's irreducible floor — one row per input row,
    live from the scan
    through the whole assignment — and at 1.58B rows the old
    array-of-`AssignFeature` version was 64 B/row ≈ 94 GiB, which is what
-   OOM-killed a 192 GiB coarse job. Three things took it to 42 B/row (41 with
-   a sort key but no entry-zoom ladder, 33 with neither — an auto-detected
-   ranking counts as a sort key — since those two columns are allocated only on
-   first use), and none of them changes an
-   assignment. (1) Assignment never reads a bbox: it reads the bbox *center*
+   OOM-killed a 192 GiB coarse job. It is 25 B/row now, plus 8 with a sort key
+   (an auto-detected ranking counts), 1 with an entry-zoom ladder, and 8 for
+   the row numbers once a row is skipped (#930: until then a row's number is
+   its position). Those columns are allocated only on first use. None of this
+   changes an assignment. (1) Assignment never reads a bbox: it reads the bbox *center*
    (grid placement) and the *squared diagonal* (visibility gate, priority
    component 2). Both are now derived once at scan time — the same two
    expressions on the same `f64` inputs, so bit-identical — and the raw
@@ -322,20 +320,14 @@ grid (see [The geometry plane](#the-geometry-plane)).
    `f32` centers have a ~2 m ulp at Web Mercator magnitudes, which is coarser
    than the finest levels' cells, and `f32` diagonals or sort keys manufacture
    ties in a strict total order — both would move winners, which is a
-   different assignment, not a rounding difference. `PASS1_RECOMMENDED_FACTOR`
-   was re-derived from 2.5 to 3.3 in the same change: only the table got
-   cheaper, by at least 22 B/row (up to 31 for a job with neither optional
-   column; which the incident job had is not recorded). Taking the smallest
-   saving — the most conservative choice — the *absolute* whole-job
-   recommendation falls from 160 to 138 B/row, and the multiple against the
-   smaller floor must rise to keep meaning the same thing.
+   different assignment, not a rounding difference.
 
    The density budget holds **no priority table** (#565). It used to build a
    `Vec<Priority>` parallel to the feature slice and keep it live across the
    whole coarse→fine admission fold: 40 B/feature, the largest single
    allocation in the phase, 2.1 GiB on that 55.5M-row job and ~59 GiB at the
-   1.58B-row global scale — all of it on top of the 42 B/row pass-1 feature
-   table (#543's `PASS1_BYTES_PER_ROW`), which is still live throughout.
+   1.58B-row global scale — all of it on top of the pass-1 feature
+   table, which is still live throughout.
    Every component of a priority (direction-applied sort rank, squared bbox
    diagonal, hash of the row index, the index) is a pure function of three of
    the feature row's values, so both sides are derived per comparison instead.
@@ -1130,10 +1122,11 @@ assignment either way.
 `[rss] pass1 scan: 96836 MiB` right after the scan (≈64.3 B/row) and was
 OOM-killed later, in the winner-grid wave
 build, on a 192 GiB box; it ran on 360 GiB. The feature table was 64 B/row
-then. It is 33–42 B/row since #543 item 2, and #565 removed the density
-budget's 40 B/feature priority table. The preflight prices the table path at
-42 B/row × 3.3, derived from that run; no run at that scale has checked it
-since.
+then, and a budget priority table (40 B/feature, gone since #565) and several
+levels' grids came on top. The table is 25–42 B/row now, and the assignment
+adds up to about 40 B/row beside it (#930). The preflight prices the table
+path at 42 B/row × 2.5 and refuses a run only for the 25 B/row it cannot do
+without. No run at that scale has checked it.
 
 The acceptance test is `crates/core/tests/shard_merge_parity.rs`: coarse + N
 shards + one merge vs. a monolithic run, asserting pairwise-disjoint ids,

@@ -91,8 +91,8 @@ fn bench_assign(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(6));
     group.sample_size(20);
 
-    // Coarse->fine, 10 levels: enough to exercise the #306 wave scheduling
-    // without the multi-minute fixture generation a dataset-scale run needs.
+    // Coarse->fine, 10 levels: a dataset-scale run would need multi-minute
+    // fixture generation.
     let gsds: Vec<f64> = (1u32..=10).map(gsd).collect();
     let config = AssignConfig::default();
     let density = DensityBudgetConfig::default();
