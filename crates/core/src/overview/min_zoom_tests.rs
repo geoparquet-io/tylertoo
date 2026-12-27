@@ -207,8 +207,9 @@ fn mlt_carries_what_mvt_does() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     // Tiles apart: one of small features with no `code`, one with a large one.
-    let sides = [(10.0, 2.5), (10.01, 2.5), (20.0, 2.5), (20.0, 20.0)];
-    let geoms = sides.map(|(x, half)| Some(square(x, 0.05, half * PX).into()));
+    // The large one is in the middle of a z14 tile, so in one tile a zoom.
+    let sides = [(10.0, 2.5), (10.01, 2.5), (20.0, 2.5), (20.0061, 20.0)];
+    let geoms = sides.map(|(x, half)| Some(square(x, 0.05493, half * PX).into()));
     let codes = Int64Array::from(vec![None, None, Some(1 << 40), Some(7)]);
     super::testutil::write_input_columns(
         &at("in"),
