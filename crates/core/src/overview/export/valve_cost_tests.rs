@@ -544,10 +544,137 @@ fn an_oversized_tile_keeps_the_length_of_its_lines() {
                 "{polygons} in 3 at {limit}: {kept} {:?}",
                 mvt.valve
             );
+            if polygons == 0 && limit >= 30_000 {
+                assert_eq!(mvt.valve.reduced_extent, None);
+            }
             if polygons == 0 && limit == 10_000 {
                 assert_eq!((mvt.features, mvt.valve.dropped), (1, 0));
                 assert!(mvt.valve.over_limit_merged, "{:?}", mvt.valve);
             }
+        }
+    }
+}
+
+/// Long lines that cross, whose tags are little of the tile: only as many are
+/// joined as have to be, on the grid they had (#922).
+#[test]
+fn crossing_lines_join_no_further_than_the_limit_asks() {
+    let unit = WORLD / 4096.0;
+    let mut members = dense_members(400);
+    for (i, m) in members.iter_mut().enumerate() {
+        let (x, y) = (i * i * 37 % 3_600, i * i * 91 % 3_600);
+        let at = |k: usize| {
+            geo::coord! {
+                x: ((x + k * 10) as f64 - 2000.0) * unit,
+                y: ((y + k * k * (i % 13 + 1) % 400) as f64 - 2000.0) * unit,
+            }
+        };
+        m.geom = geo::LineString::new((0..40).map(at).collect()).into();
+        m.bbox = GapBox::of(&m.geom);
+    }
+    let tile = |limit| {
+        encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: limit,
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            },
+            &[],
+            &mut FillTally::default(),
+            &crate::diagnostics::Diagnostics::default(),
+        )
+    };
+    let all = tile(None);
+    // Of the tile, what the tags of 100 features take.
+    let limit = all.data.len() - (all.data.len() - tile(Some(1)).data.len()) / 4;
+    let mvt = tile(Some(limit));
+    assert!(mvt.features > 100, "{} {:?}", mvt.features, mvt.valve);
+    assert_eq!(mvt.valve.reduced_extent, None);
+    assert!((line_length(&mvt) / line_length(&all) - 1.0).abs() < 1e-9);
+}
+
+/// `rows` squares apart from one another and a point for each, a tile that
+/// merging cannot make fit.
+fn squares_and_points(rows: usize) -> Vec<Member> {
+    let unit = WORLD / 4096.0;
+    let mut members = dense_members(2 * rows);
+    for (i, m) in members.iter_mut().enumerate() {
+        let (x, y) = ((i / 2 % 60) as f64 * 64.0, (i / 120) as f64 * 64.0);
+        let at = |d: f64| geo::coord! { x: (x + d - 2000.0) * unit, y: (y + d - 2000.0) * unit };
+        (m.geom, m.bbox) = if i % 2 == 0 {
+            let square = geo::Rect::new(at(4.0), at(36.0)).to_polygon().into();
+            let bbox = GapBox::of(&square);
+            (square, bbox)
+        } else {
+            (geo::Point(at(50.0)).into(), GapBox::NONE)
+        };
+    }
+    members
+}
+
+/// A tile that was drawn on a coarser grid and then fits by dropping features
+/// says so, and gets no fill: that is drawn for the full grid.
+#[test]
+fn a_coarser_tile_that_drops_features_reports_its_grid() {
+    let members = squares_and_points(1_500);
+    let mut seen = 0;
+    let fill = [super::tests::fill_square(1, 10, 10, 20)];
+    for limit in (4_000..40_000).step_by(2_000) {
+        let mut filled = FillTally::default();
+        let mvt = encode_tile(
+            &test_gzip_cache(),
+            &members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions {
+                tile_size_limit: Some(limit),
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            },
+            &fill,
+            &mut filled,
+            &crate::diagnostics::Diagnostics::default(),
+        );
+        let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
+        if tile.layers[0].extent() < 4096 {
+            seen += usize::from(mvt.valve.dropped > 0 && mvt.valve.dropped_merged == 0);
+            assert!(
+                mvt.valve.reduced_extent.is_some(),
+                "{limit}: {:?}",
+                mvt.valve
+            );
+        }
+    }
+    assert!(seen > 0, "no tile dropped features on a coarser grid");
+}
+
+/// `--extent` has no upper bound: the valve merges on such a grid as well.
+#[test]
+fn an_oversized_tile_of_a_huge_extent_fits() {
+    let members = squares_and_points(1_500);
+    for extent in [1 << 27, 1 << 30, 1 << 31, u32::MAX] {
+        for merge in [0, 5] {
+            let opts = ExportOptions {
+                extent,
+                tile_size_limit: Some(60_000),
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            };
+            let mut encoding = TileEncoding::single(&opts);
+            encoding.floor.merge = merge;
+            let mvt = encode_tile_layers(
+                &test_gzip_cache(),
+                &members,
+                &tile_box(TileCoord::new(0, 0, 0)),
+                &encoding,
+                &[],
+                &mut FillTally::default(),
+                &crate::diagnostics::Diagnostics::default(),
+            );
+            assert!(mvt.data.len() <= 60_000, "{extent}: {:?}", mvt.valve);
+            assert_eq!(mvt.valve.dropped, 0, "{extent}: {:?}", mvt.valve);
         }
     }
 }

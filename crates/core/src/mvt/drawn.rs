@@ -413,13 +413,12 @@ impl Outlines {
 
     /// None are kept on a finer grid than this: 3 bits a point would take
     /// gigabytes at 65,536, where a gap of one unit is far below a pixel.
-    const MOST_EXTENT: i32 = 8192;
+    const MOST_EXTENT: u32 = 8192;
 
     /// Those of `features`, on the grid of `extent`.
     pub(crate) fn of(features: &Packed, extent: u32) -> Self {
-        let extent = extent as i32;
         let (low, side) = match extent {
-            ..=Self::MOST_EXTENT => (-extent / 8, extent + extent / 4),
+            ..=Self::MOST_EXTENT => (-(extent as i32 / 8), (extent + extent / 4) as i32),
             _ => (0, 0),
         };
         let none = vec![0; (side as usize).pow(2).div_ceil(64)];

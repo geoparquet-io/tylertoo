@@ -470,6 +470,72 @@ fn grid_of_merge(grid: u32, size: f64, full_grid: bool) -> (u32, f64) {
     }
 }
 
+/// How many more passes a stalling tile may need, at the rate its last pass
+/// shrank it, before [`merge_lines`] joins everything (#758).
+const MAX_PROJECTED_PASSES: f64 = 4.0;
+
+/// Whether a pass from the fit `prev_fit` to `fit` was too small for the tile
+/// to fit within [`MAX_PROJECTED_PASSES`] more.
+fn stalled(prev_fit: f64, fit: f64) -> bool {
+    let rate = fit / prev_fit;
+    rate <= 1.0 || libm::log(1.0 / fit) / libm::log(rate) > MAX_PROJECTED_PASSES
+}
+
+/// Join the lines of a tile without polygons until it fits or all are joined.
+/// That erases nothing but tags, so the threshold rises by the share of the
+/// features that fits, as tippecanoe's `mingap_fraction` does: with a 20%
+/// margin, and never keeping more than 80%.
+///
+/// DIVERGENCE FROM TIPPECANOE: a tile that stalls twice in a row joins
+/// everything at once (#758).
+fn merge_lines<'a>(
+    mut pass: ValvePass<'a>,
+    partners: &coalesce_valve::Partners,
+    mut run: impl FnMut(u64) -> ValvePass<'a>,
+) -> ValvePass<'a> {
+    let gaps = partners.sorted_gaps();
+    let joined = |mingap| gaps.partition_point(|&gap| gap < mingap);
+    let mut keep = 1.0 - joined(pass.level.mingap) as f64 / gaps.len().max(1) as f64;
+    let mut stalls = 0;
+    while pass.size > 1.0 {
+        let (fit, mingap) = (1.0 / pass.size, pass.level.mingap);
+        keep = match stalls {
+            0 | 1 => (keep * fit * 0.8).min(0.8),
+            _ => 0.0,
+        };
+        let quantile = (gaps.len().saturating_sub(1) as f64 * (1.0 - keep)) as usize;
+        let Some(&gap) = gaps.get(quantile.max(joined(mingap))) else {
+            break;
+        };
+        // The tile is freed before the next is built.
+        drop(pass);
+        pass = run(gap + 1);
+        stalls = match stalled(fit, 1.0 / pass.size) {
+            true => stalls + 1,
+            false => 0,
+        };
+    }
+    pass
+}
+
+/// #768: the level `--valve-scope smooth` starts a tile at.
+fn floor_level(
+    ordered: &[&Member],
+    opts: &TileEncoding<'_>,
+    polygons: impl Fn() -> bool,
+    collect: impl Fn(usize) -> coalesce_valve::Level,
+) -> coalesce_valve::Level {
+    match opts.floor.merge {
+        0 => coalesce_valve::Level::default(),
+        mingap if !polygons() => coalesce_valve::Level { keep: None, mingap },
+        floor => {
+            let saves = coalesce_valve::Partners::floor(ordered, floor);
+            let all = opts.floor.own && saves > ordered.len() / 4 * 3;
+            collect(if all { 0 } else { ordered.len() - saves })
+        }
+    }
+}
+
 fn borders_for_coarser(full_grid: bool) -> f64 {
     if full_grid {
         BORDERS_FOR_HALF
@@ -681,11 +747,16 @@ pub(super) fn merge_to_fit(
         }),
     };
     // Most tiles fit at once, with nothing to merge and no partner to find.
-    let partners = std::cell::LazyCell::new(|| coalesce_valve::Partners::of(&ordered));
+    let polygons =
+        std::cell::LazyCell::new(|| ordered.iter().any(|m| coalesce_valve::is_polygon(m)));
+    let partners = std::cell::LazyCell::new(|| match *polygons {
+        true => coalesce_valve::Partners::of(&ordered),
+        false => coalesce_valve::Partners::in_order(&ordered),
+    });
     let count = std::cell::Cell::new(0u32);
     let limits = [opts.tile_size_limit, opts.compressed_tile_size_limit];
     let limit = limits.into_iter().flatten().filter(|&l| l > 0).min();
-    let few = |extent: u32| match extent * 2 < opts.extent {
+    let few = |extent: u32| match extent < opts.extent.div_ceil(2) {
         // Dropping features is next: all that can go into one does.
         true => 0,
         false => coalesce_valve::few(limit.unwrap_or(0), ordered.len()),
@@ -728,22 +799,19 @@ pub(super) fn merge_to_fit(
             size: 1.0 / fit,
         }
     };
-    let n = ordered.len();
     // Collecting erases nothing, so all of that comes before any dissolving.
     let collect = |keep: usize| coalesce_valve::Level {
         keep: Some(keep),
         mingap: 0,
     };
-    // #768: `--valve-scope smooth` starts the ladder at the tile's floor.
-    let floor = match opts.floor.merge {
-        0 => coalesce_valve::Level::default(),
-        floor => {
-            let saves = coalesce_valve::Partners::floor(&ordered, floor);
-            let all = opts.floor.own && saves > n / 4 * 3;
-            collect(if all { 0 } else { n - saves })
-        }
-    };
+    let floor = floor_level(&ordered, opts, || *polygons, collect);
     let mut pass = run("merge", opts.extent, floor, None);
+    if pass.size > 1.0 && !*polygons {
+        pass = merge_lines(pass, &partners, |mingap| {
+            let level = coalesce_valve::Level { keep: None, mingap };
+            run("merge", opts.extent, level, None)
+        });
+    }
     let mut power = VERTEX_POWER;
     // Features and size of the pass before this one, if all it did was to
     // collect: the two tell what a feature costs.
@@ -751,7 +819,7 @@ pub(super) fn merge_to_fit(
     // Real tiles take 4. A threshold that creeps up ends here, and features
     // are dropped instead.
     let most_passes = 8 + (opts.extent / MIN_VALVE_EXTENT).max(1).ilog2();
-    while pass.size > 1.0 && count.get() < most_passes && !partners.is_empty() {
+    while pass.size > 1.0 && *polygons && count.get() < most_passes && !partners.is_empty() {
         let (size, last, grid) = (pass.size, pass.level, pass.extent);
         let left = pass.merged.len() as f64;
         let fit = match before {
@@ -921,6 +989,7 @@ pub(super) fn merge_to_fit(
         over_limit: usize::from(fit < 1.0),
         merged: absorbed,
         mingap: level.mingap,
+        reduced_extent: (extent < opts.extent).then_some(extent),
         ..ValveTally::default()
     };
     if fit < 1.0 {

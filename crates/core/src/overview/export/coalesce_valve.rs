@@ -185,6 +185,10 @@ fn merge_kind(g: &Geometry<f64>) -> Option<MergeKind> {
     }
 }
 
+pub(super) fn is_polygon(member: &Member) -> bool {
+    merge_kind(&member.geom) == Some(MergeKind::Polygon)
+}
+
 /// Which of two members may be the other's partner: at random, but the same in
 /// every tile, shard and run. [`Member::rank`] alone follows the input's rows,
 /// and where those run in lines the groups would have a direction again.
@@ -239,6 +243,25 @@ impl Partners {
         p
     }
 
+    /// Of one tile's members in `seq` order, each the one before it of its
+    /// layer and kind, as tippecanoe has it. For lines: many cross, and the
+    /// nearest of those are all at the same gap of 0.
+    pub(super) fn in_order(ordered: &[&Member]) -> Self {
+        let mut p = Self {
+            gaps: tile_gaps(ordered),
+            to: vec![0; ordered.len()],
+        };
+        let mut last: HashMap<(u16, MergeKind), u32> = HashMap::new();
+        for ((m, gap), i) in ordered.iter().zip(&mut p.gaps).zip(0..) {
+            let before = merge_kind(&m.geom).and_then(|kind| last.insert((m.layer, kind), i));
+            match before {
+                Some(before) => p.to[i as usize] = before,
+                None => *gap = GAP_NONE,
+            }
+        }
+        p
+    }
+
     /// Take, for each member of `walk`, a better partner among those before it.
     fn search(&mut self, ordered: &[&Member], walk: impl Iterator<Item = u32>) {
         // Per layer and kind, the members passed that no later one outranks,
@@ -277,7 +300,7 @@ impl Partners {
     /// threshold leaves so few.
     pub(super) fn for_vertices(&self, vertices: &[((i32, i32), u32)], fraction: f64) -> (u64, f64) {
         if vertices.is_empty() {
-            // Lines only: joining them erases nothing, so all of them may.
+            // No polygon was drawn: joining the lines erases nothing.
             return (GAP_NONE, 0.0);
         }
         let mut erased: Vec<(u64, usize)> = Vec::new();
@@ -334,6 +357,14 @@ impl Partners {
         }
     }
 
+    /// Those of the members that have a partner, ascending.
+    pub(super) fn sorted_gaps(&self) -> Vec<u64> {
+        let gaps = self.gaps.iter().copied();
+        let mut gaps: Vec<u64> = gaps.filter(|&gap| gap != GAP_NONE).collect();
+        gaps.sort_unstable();
+        gaps
+    }
+
     /// Whether no two of the members can merge.
     pub(super) fn is_empty(&self) -> bool {
         self.gaps.iter().all(|&gap| gap == GAP_NONE)
@@ -376,7 +407,7 @@ impl Merged<'_> {
     }
 
     pub(super) fn is_polygon(&self) -> bool {
-        merge_kind(&self.target.geom) == Some(MergeKind::Polygon)
+        is_polygon(self.target)
     }
 
     /// Encode its geometry for a tile. The parts are never concatenated: on
@@ -1230,6 +1261,25 @@ mod tests {
             let (at, of_borders) = partners.for_vertices(&[((0, 0), 0)], fraction);
             assert_eq!((at, of_borders), (GAP_NONE, f64::INFINITY));
         }
+    }
+
+    #[test]
+    fn in_order_a_member_joins_the_last_of_its_layer_and_kind() {
+        let line = |x: f64| line_string![(x: x, y: 0.0), (x: x + 1.0, y: 0.0)].into();
+        let point = Geometry::Point(point!(x: 2.0, y: 0.0));
+        let ms = [
+            member(0, line(0.0), 0, 0).0,
+            member(1, point, 0, 0).0,
+            member(2, line(4.0), 0, 0).0,
+            member(3, line(9.0), 0, 0).0,
+            member(4, line(9.0), 0, 1).0,
+        ];
+        let ordered: Vec<&Member> = ms.iter().collect();
+        let partners = Partners::in_order(&ordered);
+        assert_eq!(partners.sorted_gaps().len(), 2);
+        let all = coalesce_members(&ordered, Some(&partners), GAP_NONE);
+        let groups: Vec<_> = all.into_iter().map(|m| m.members).collect();
+        assert_eq!(groups, [vec![0, 2, 3], vec![1], vec![4]]);
     }
 
     /// The same tile comes out the same: which of the surplus is undone does
