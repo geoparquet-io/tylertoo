@@ -2371,6 +2371,83 @@ mod tests {
         }
     }
 
+    /// #922: what a giant union writes does not depend on the threads it gets,
+    /// so not on what else runs: grids that overlap, borders with T-junctions,
+    /// and piles of equal features, which merge to few edges.
+    #[test]
+    fn a_giant_union_writes_the_same_bytes_on_any_threads() {
+        let _giants = GIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let on = |workers: usize, parts: &[Vec<TileRing>]| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers);
+            pool.build().unwrap().install(|| {
+                GIANT_POOLS.with(|n| n.set(0));
+                let bytes = crate::mvt::encode_finalized(&repair_polygons(parts));
+                (bytes, GIANT_POOLS.with(std::cell::Cell::get) > 0)
+            })
+        };
+        for case in 0..6 {
+            let mut seed = 0x922_u64 + case;
+            let mut next = move |n: i32| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as i32 % n
+            };
+            let mut parts = Vec::new();
+            match case {
+                // Grids over each other, their lines often the same.
+                0 => {
+                    for _ in 0..4 {
+                        let (cell, x0, y0) = (4 + next(9), next(9), next(9));
+                        for i in 0..80 * 80 {
+                            let (x, y) = (x0 + i % 80 * cell, y0 + i / 80 * cell);
+                            if next(4) > 0 {
+                                parts.push(vec![square(x, y, x + cell, y + cell)]);
+                            }
+                        }
+                    }
+                }
+                // Bricks: each row's corners lie on the edges of the next.
+                1 => {
+                    for i in 0..150 * 150 {
+                        let (w, h) = (6 + 2 * next(2), 4);
+                        let (x, y) = (i % 150 * 8 + i / 150 % 2 * 4, i / 150 * h);
+                        if next(6) > 0 {
+                            parts.push(vec![square(x, y, x + w, y + h)]);
+                        }
+                    }
+                }
+                2 => parts = torn_parcels(&mut next, 190, 6, 40),
+                // Crossing slivers and triangles.
+                3 => {
+                    for _ in 0..24_000 {
+                        let (x, y) = (next(2000), next(2000));
+                        let mut at = |r| (x + next(r) - r / 2, y + next(r) - r / 2);
+                        let tri = [at(60), at(20), at(60)];
+                        let r = ring(&tri);
+                        if ring_area2(&r) != 0 {
+                            parts.push(vec![r]);
+                        }
+                    }
+                }
+                // The same few features many times: few, and very few edges.
+                k => {
+                    let few = torn_parcels(&mut next, if k == 4 { 60 } else { 8 }, 12, 40);
+                    while parts.iter().flatten().map(Vec::len).sum::<usize>() < GIANT_EDGES {
+                        parts.extend(few.iter().cloned());
+                    }
+                }
+            }
+            let edges: usize = parts.iter().flatten().map(Vec::len).sum();
+            assert!(edges >= GIANT_EDGES, "case {case}: only {edges} edges");
+            let (serial, pooled) = on(1, &parts);
+            assert!(!pooled);
+            let (bytes, pooled) = on(64, &parts);
+            assert!(pooled, "case {case}: no pool");
+            assert!(bytes == serial, "case {case}: the bytes differ");
+        }
+    }
+
     #[test]
     fn a_panic_in_a_giant_overlay_reaches_the_caller() {
         let _giants = GIANTS.lock().unwrap_or_else(|e| e.into_inner());
