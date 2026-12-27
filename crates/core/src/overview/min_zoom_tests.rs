@@ -609,3 +609,38 @@ fn a_rule_that_cannot_apply_is_refused() {
         "{refused:?}"
     );
 }
+
+proptest! {
+    /// The size is measured before `max_zoom_simplify_factor` simplifies a
+    /// band's last zoom, which draws the feature at most 0.71 pixels times
+    /// the factor smaller, and never larger.
+    #[test]
+    fn simplifying_a_bands_last_zoom_hardly_changes_a_size(
+        points in proptest::collection::vec((0.0..4.0f64, 0.0..4.0f64), 4..40),
+        ring in any::<bool>(),
+        factor in 0.05..8.0f64,
+    ) {
+        // In pixels, of which a GSD is a quarter.
+        let tol = factor * 0.25;
+        // Each side of a square bulges by just under the tolerance.
+        let worst = [(0., 0.), (400., -0.99), (800., 0.), (800.99, 400.), (800., 800.),
+            (400., 800.99), (0., 800.), (-0.99, 400.), (0., 10.)]
+            .map(|(x, y): (f64, f64)| (x * tol, y * tol));
+        let size = |geom: &Geometry<f64>| {
+            let rect = geo::BoundingRect::bounding_rect(geom).unwrap();
+            rect.width().hypot(rect.height())
+        };
+        let shape = |points: Vec<(f64, f64)>| -> Geometry<f64> {
+            if ring { geo::Polygon::new(points.into(), vec![]).into() } else { LineString::from(points).into() }
+        };
+        let run = crate::diagnostics::Diagnostics::default();
+        let less = |geom: Geometry<f64>| {
+            let drawn = super::simplify::simplify_vertices_only(&geom, tol, None, &run).unwrap();
+            (size(&geom) - size(&drawn)) / factor
+        };
+        let lost = less(shape(points));
+        prop_assert!((-1e-9..0.708).contains(&lost), "{lost}");
+        let lost = less(LineString::from(worst.to_vec()).into());
+        prop_assert!((0.69..0.708).contains(&lost), "{lost}");
+    }
+}

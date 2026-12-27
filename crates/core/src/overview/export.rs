@@ -734,8 +734,11 @@ pub struct ExportOptions {
     /// enough (#794). A feature's size is the diagonal of the box of its
     /// shape at that zoom, before it is cut into tiles, so every tile it
     /// reaches agrees. A `MultiPoint` is as large as its spread, a point has
-    /// no size, and a feature split at ±180° is as wide as the world. No feature is removed or reshaped, but smaller tiles can
-    /// keep more of them under a size limit.
+    /// no size, and a feature split at ±180° is as wide as the world. It
+    /// is measured before `max_zoom_simplify_factor`, which draws a feature
+    /// on a band's last zoom at most 0.71 pixels times the factor smaller.
+    /// No feature is removed or reshaped, but smaller tiles can keep more of
+    /// them under a size limit.
     ///
     /// The archive's finest zoom, and a tile that `variable_depth` stops
     /// early, carry every property, since maps draw them at deeper zooms too.
