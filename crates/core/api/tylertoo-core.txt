@@ -697,6 +697,11 @@ pub tylertoo_core::Diagnostic::PolygonRepaired::kind: tylertoo_core::PolygonRepa
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PolygonsAsPoints
 pub tylertoo_core::Diagnostic::PolygonsAsPoints::count: usize
 pub tylertoo_core::Diagnostic::PolygonsAsPoints::zooms: alloc::collections::btree::set::BTreeSet<u8>
+#[non_exhaustive] pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::count: usize
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::name: alloc::string::String
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::top: u8
+pub tylertoo_core::Diagnostic::PropertyMinZoomPastTop::zoom: u8
 #[non_exhaustive] pub tylertoo_core::Diagnostic::PropertySkipped
 pub tylertoo_core::Diagnostic::PropertySkipped::count: usize
 pub tylertoo_core::Diagnostic::PropertySkipped::data_type: alloc::string::String
@@ -945,6 +950,9 @@ pub tylertoo_core::ExportError::TileExceedsMemory::zoom: u8
 #[non_exhaustive] pub tylertoo_core::ExportError::UnknownProperty
 pub tylertoo_core::ExportError::UnknownProperty::available: alloc::string::String
 pub tylertoo_core::ExportError::UnknownProperty::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ExportError::UnknownPropertyMinZoom
+pub tylertoo_core::ExportError::UnknownPropertyMinZoom::available: alloc::string::String
+pub tylertoo_core::ExportError::UnknownPropertyMinZoom::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ExportError::UnknownStringProperty
 pub tylertoo_core::ExportError::UnknownStringProperty::available: alloc::string::String
 pub tylertoo_core::ExportError::UnknownStringProperty::name: alloc::string::String
@@ -2663,6 +2671,7 @@ pub tylertoo_core::ExportOptions::mlt_profile: tylertoo_core::MltProfile
 pub tylertoo_core::ExportOptions::partition_wave: usize
 pub tylertoo_core::ExportOptions::profile: tylertoo_core::MemoryProfile
 pub tylertoo_core::ExportOptions::properties: tylertoo_core::PropertySelection
+pub tylertoo_core::ExportOptions::property_min_zooms: alloc::vec::Vec<tylertoo_core::PropertyMinZoom>
 pub tylertoo_core::ExportOptions::shared_nodes: bool
 pub tylertoo_core::ExportOptions::simple_clip_fastpath: bool
 pub tylertoo_core::ExportOptions::size_valve: tylertoo_core::SizeValve
@@ -2694,6 +2703,7 @@ pub fn tylertoo_core::ExportOptions::with_mlt_profile(self, tylertoo_core::MltPr
 pub fn tylertoo_core::ExportOptions::with_partition_wave(self, usize) -> Self
 pub fn tylertoo_core::ExportOptions::with_profile(self, tylertoo_core::MemoryProfile) -> Self
 pub fn tylertoo_core::ExportOptions::with_properties(self, tylertoo_core::PropertySelection) -> Self
+pub fn tylertoo_core::ExportOptions::with_property_min_zooms(self, alloc::vec::Vec<tylertoo_core::PropertyMinZoom>) -> Self
 pub fn tylertoo_core::ExportOptions::with_shared_nodes(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_simple_clip_fastpath(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_size_valve(self, tylertoo_core::SizeValve) -> Self
@@ -3034,6 +3044,35 @@ impl core::marker::Unpin for tylertoo_core::PlanReport
 impl core::marker::UnsafeUnpin for tylertoo_core::PlanReport
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::PlanReport
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PlanReport
+pub struct tylertoo_core::PropertyMinZoom
+impl core::clone::Clone for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::clone(&self) -> tylertoo_core::PropertyMinZoom
+impl core::cmp::PartialEq for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::eq(&self, &tylertoo_core::PropertyMinZoom) -> bool
+impl core::convert::From<tylertoo_core::PropertyMinZoom> for alloc::string::String
+pub fn alloc::string::String::from(tylertoo_core::PropertyMinZoom) -> Self
+impl core::convert::TryFrom<alloc::string::String> for tylertoo_core::PropertyMinZoom
+pub type tylertoo_core::PropertyMinZoom::Error = alloc::string::String
+pub fn tylertoo_core::PropertyMinZoom::try_from(alloc::string::String) -> core::result::Result<Self, alloc::string::String>
+impl core::fmt::Debug for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for tylertoo_core::PropertyMinZoom
+impl core::str::traits::FromStr for tylertoo_core::PropertyMinZoom
+pub type tylertoo_core::PropertyMinZoom::Err = alloc::string::String
+pub fn tylertoo_core::PropertyMinZoom::from_str(&str) -> core::result::Result<Self, alloc::string::String>
+impl serde_core::ser::Serialize for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::PropertyMinZoom
+pub fn tylertoo_core::PropertyMinZoom::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for tylertoo_core::PropertyMinZoom
+impl core::marker::Send for tylertoo_core::PropertyMinZoom
+impl core::marker::Sync for tylertoo_core::PropertyMinZoom
+impl core::marker::Unpin for tylertoo_core::PropertyMinZoom
+impl core::marker::UnsafeUnpin for tylertoo_core::PropertyMinZoom
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::PropertyMinZoom
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PropertyMinZoom
 #[non_exhaustive] pub struct tylertoo_core::PropertySelection
 pub tylertoo_core::PropertySelection::exclude: alloc::vec::Vec<alloc::string::String>
 pub tylertoo_core::PropertySelection::exclude_all: bool
