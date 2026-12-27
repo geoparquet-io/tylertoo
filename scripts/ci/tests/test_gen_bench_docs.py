@@ -484,20 +484,19 @@ tylertoo tiles input brazil.pmtiles
     if actual is not None:
         (d / 'tutorial-map.json').write_text(json.dumps(
             {'provenance': results['e2e-corpus']['provenance'], 'archive': {'tiles': actual}}))
+    # The published map is a release's build; the tutorial shows the current
+    # code's output, so they may differ between releases (#970).
+    assert g.run(root=tmp_path, results_dir=d, check=True, files=['docs/benchmarks.md']) == []
+    message = '\n'.join(line for line in capsys.readouterr().out.splitlines() if 'tutorial-map' in line)
     if actual == 42:
-        with pytest.raises(SystemExit) as exc:
-            g.run(root=tmp_path, results_dir=d, check=True, files=['docs/benchmarks.md'])
-        message = str(exc.value)
+        assert message.startswith('::warning::')
         assert '42' in message and '857,315' in message
         assert 're-run benchmarks/release.sh tutorial-map docs' in message
-        assert 'update the tutorial' in message
         # Stage names in the advice must exist.
         stages = re.search(r'^STAGES=\((.*?)\)', (REPO / 'benchmarks/release.sh').read_text(), re.M)[1].split()
         assert all(s in stages for s in ['tutorial-map', 'docs'])
     else:
-        assert g.run(root=tmp_path, results_dir=d, check=True, files=['docs/benchmarks.md']) == []
-        if actual is None:
-            assert '::warning::' in capsys.readouterr().out
+        assert ('::warning::' in message) == (actual is None)
 
 
 def test_tutorial_parser_does_not_borrow_another_steps_output(tmp_path, results):
