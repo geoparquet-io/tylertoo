@@ -5288,6 +5288,24 @@ fn zoom_mapping_uses_explicit_zoom() {
     assert_eq!(zoom_for_level(&meta, 1).unwrap(), 7);
 }
 
+/// A file cut at a zoom ceiling has no finest level to pin, for an export or
+/// a joined one.
+#[test]
+fn a_cut_file_has_no_finest_level_pins() {
+    let options = ExportOptions {
+        shared_nodes: true,
+        max_zoom_simplify_factor: Some(1.0),
+        ..Default::default()
+    };
+    let mut meta = meta_of(&[(gsd(4), Some(4))]);
+    assert!(collect::pins_finest_level(&meta, &options));
+    meta.generalization = Some(Generalization {
+        zoom_ceiling: Some(4),
+        ..clustering_generalization()
+    });
+    assert!(!collect::pins_finest_level(&meta, &options));
+}
+
 #[test]
 fn zoom_mapping_derives_from_gsd_when_absent() {
     // No zoom on the levels: derive by rounding zoom_for_gsd(gsd).
