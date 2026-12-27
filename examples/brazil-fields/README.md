@@ -13,13 +13,14 @@ empty directory. Source Cooperative lets you read this dataset without
 credentials.
 
 tylertoo streams the input from the bucket. The first build transfers about
-11.6 GB. Allow disk space for staged input, a temporary file of about
-16 GiB, and the 3.6 GB output archive. If you need to use a different disk
-for temporary files, set `TMPDIR` or pass `--spill-dir PATH` to
-`tylertoo tiles`.
+11.6 GB. Allow about 21 GB of disk space for its temporary files: a copy of
+the input, a 5.1 GB overview file, and a 3.6 GB archive of the field tiles.
+tylertoo deletes them when it finishes and leaves the 3.6 GB output archive.
+If you need to use a different disk for temporary files, set `TMPDIR` or pass
+`--spill-dir PATH` to `tylertoo tiles`.
 
-Together, the two builds took about 20 minutes on a 64-core machine with a
-40 GB memory cap.
+Together, the two builds took about 30 minutes on a GitHub Actions runner
+with 4 cores and 16 GB of memory.
 
 ## 1. Build tiles from the bucket
 
@@ -48,31 +49,31 @@ tylertoo stats brazil.pmtiles
 ```
 ```text
 ✓ Converted admin:country_code=BR → brazil.pmtiles
-850,534 tiles across z0..z14 in 325.01s
+850,292 tiles across z0..z14 in 428.67s
 ...
 attribute filter: reading 875/879 input row groups
 ...
-(15.87 GiB, removed after export
+(4.79 GiB, removed after export
 ...
-10 tile(s) at z8 written at reduced extent; smallest extent 1024
-5 tile(s) at z9 written at reduced extent; smallest extent 1024
+18 tile(s) at z8 drawn on a coarser grid; coarsest 1024 units a side
+8 tile(s) at z9 drawn on a coarser grid; coarsest 1024 units a side
 ...
 z    tiles        total     mean      p50      p99      max
 0        1        1,601    1,601    1,601    1,601    1,601
 1        2        5,783    2,891    1,500    4,283    4,283
 2        2       12,697    6,348    2,017   10,680   10,680
-3        4       35,349    8,837    3,134   23,493   23,493
-4        7      108,730   15,532    5,112   55,036   55,036
-5       15      339,090   22,606    6,332   79,747   79,747
-6       40    1,069,360   26,734   12,233   73,115   73,115
-7      120    3,283,232   27,360   18,626   66,841   67,450
-8      405   85,746,553  211,719  145,365  510,548  511,855
-9    1,379  195,354,086  141,663   88,906  502,716  510,445
-10    4,704  311,258,227   66,168   41,435  368,077  505,438
-11   16,427  499,368,807   30,399   19,381  167,436  351,576
-12   56,869  701,818,763   12,340    8,101   64,651  139,971
-13  187,112  782,326,001    4,181    2,912   20,341   40,589
-14  583,447  986,072,532    1,690    1,282    6,818   12,790
+3        4       35,351    8,837    3,134   23,495   23,495
+4        7      108,447   15,492    5,112   54,914   54,914
+5       15      338,607   22,573    6,332   79,705   79,705
+6       40    1,068,028   26,700   12,230   73,118   73,118
+7      120    3,277,903   27,315   18,623   66,710   67,366
+8      405   85,542,081  211,215  146,502  500,699  508,116
+9    1,379  196,032,536  142,155   89,588  494,528  511,881
+10    4,703  312,735,694   66,497   41,745  368,651  505,469
+11   16,427  508,047,770   30,927   19,722  169,015  353,890
+12   56,864  695,785,004   12,235    8,013   64,380  139,284
+13  187,071  781,229,281    4,176    2,910   20,332   40,490
+14  583,252  984,827,759    1,688    1,281    6,813   12,789
 ```
 
 The filter keeps about 4.2 million fields. Because both years share row
@@ -134,28 +135,27 @@ Cut 4 shard(s) at pivot z10 for s3://ftw/global-data/predictions/vectors/alpha/r
   shard 3   tiles 858065..=1398100  (540036 pivot tile(s), ~13838304 row(s), 24.9%)
 ...
 ✓ Converted admin:country_code=BR → coarse.pmtiles
-  1,975 tiles across z0..z9 in 152.04s
+  1,975 tiles across z0..z9 in 242.35s
 ...
 ✓ Converted admin:country_code=BR → shard-0.pmtiles
-  334,183 tiles across z10..z14 in 182.38s
+  334,017 tiles across z10..z14 in 290.89s
 ...
 ✓ Converted admin:country_code=BR → shard-1.pmtiles
-  271,770 tiles across z10..z14 in 183.86s
+  271,734 tiles across z10..z14 in 272.56s
 ...
 ✓ Converted admin:country_code=BR → shard-2.pmtiles
-  109,790 tiles across z10..z14 in 94.32s
+  109,786 tiles across z10..z14 in 143.73s
 ...
 ✓ Converted admin:country_code=BR → shard-3.pmtiles
-  132,816 tiles across z10..z14 in 106.66s
+  132,780 tiles across z10..z14 in 158.94s
 ...
-✓ 850,534 tiles (850,109 unique) from 5 archive(s), z0..z14 in 7.53s
+✓ 850,292 tiles (849,866 unique) from 5 archive(s), z0..z14 in 17.13s
 ...
-10    4,704  311,258,773   66,168   41,435  368,077  505,456
+10    4,703  312,735,694   66,497   41,745  368,651  505,469
 ...
 ```
 
-`sharded.pmtiles` has as many tiles as `brazil.pmtiles`, but a few tiles at
-zoom level 10 differ between the two builds.
+`sharded.pmtiles` has the same tile counts and sizes as `brazil.pmtiles`.
 
 <!-- --8<-- [end:build] -->
 <!-- --8<-- [start:run] -->
