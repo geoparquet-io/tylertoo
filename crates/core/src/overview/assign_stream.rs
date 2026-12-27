@@ -31,7 +31,7 @@ use super::assign::{
     place_feature, AssignConfig, CellKey, FeatureKind, FeatureRow, FeatureTable, Placement,
     Priority, SortDirection,
 };
-use super::convert::{ConvertError, ConvertOptions, Pass1Price};
+use super::convert::{ConvertError, ConvertOptions, ASSIGN_BYTES_PER_ROW, PASS1_BYTES_PER_ROW};
 use super::memory::{MemoryBudget, MemoryPhase};
 use super::simplify::Representation;
 use crate::diagnostics::Diagnostic;
@@ -264,9 +264,11 @@ impl AssignPath {
              streamed {worst} B/row"
         );
         let map_bytes = cells.saturating_add(if gate.bounded_profile { patches } else { 0 });
+        // Against what the table path holds, without headroom on either side:
+        // `worst` is an upper bound already (73 B/row on NZ parcels, which
+        // hold 5).
         if map_bytes.saturating_mul(MAP_ENTRY_BYTES) > SMALL_MAPS
-            && Pass1Price::streamed(worst, row_tables).whole_job_per_row()
-                > Pass1Price::TABLE.whole_job_per_row()
+            && worst > PASS1_BYTES_PER_ROW + ASSIGN_BYTES_PER_ROW
         {
             return Self::Table(
                 "the footer bounds overlap too much for the eviction to bound the working maps",
@@ -1672,6 +1674,12 @@ mod tests {
         ));
         assert!(matches!(
             decide(POLYS, big(spans(100, sorted)), true),
+            AssignPath::Streamed { .. }
+        ));
+        // About 75 B/row predicted, as on NZ parcels, which hold 5.
+        let partly = |g| if g < 70 { overlapping(g) } else { sorted(g) };
+        assert!(matches!(
+            decide(POLYS, big(spans(100, partly)), true),
             AssignPath::Streamed { .. }
         ));
     }

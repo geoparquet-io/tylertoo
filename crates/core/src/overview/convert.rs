@@ -5621,16 +5621,19 @@ pub(super) fn warn_full_file_remote(
 /// explains the remedies.
 pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 
+/// The most level assignment holds beside the table, per row (#930): one level
+/// byte, then one level's winner grid (up to 21) or the density budget's tags
+/// (up to 40). The `assign_scaling` benchmark measured 32 at 8M points and 18
+/// at 100M.
+pub(super) const ASSIGN_BYTES_PER_ROW: u64 = 40;
+
 /// The realistic whole-job need as a multiple of the pass-1 feature-table
 /// floor (`rows ×` [`PASS1_BYTES_PER_ROW`]): the table plus the transient
 /// per-row scan vectors, the level assignment and pass 2's buffered output.
 /// Crossing it warns; it never fails a run.
 ///
-/// The level assignment holds up to about 40 B/row beside the table: one
-/// level byte, then one level's winner grid or the density budget's tags
-/// (#930). `2.5 × 42` = 105 B/row covers the table at its worst case, that,
-/// and a quarter on top. The `assign_scaling` benchmark measured 32 B/row beside
-/// the table at 8M points and 18 at 100M.
+/// `2.5 × 42` = 105 B/row covers the table at its worst case,
+/// [`ASSIGN_BYTES_PER_ROW`], and a quarter on top.
 ///
 /// The factor was 3.3 while the assignment held every level's grid, 138 B/row
 /// taken from the one billion-row run there is (#543: 1.58B rows died at
@@ -5686,11 +5689,6 @@ impl Pass1Price {
 
     fn floor(self, rows: u64) -> u64 {
         rows.saturating_mul(self.bytes_per_row)
-    }
-
-    /// The whole job's modelled bytes per row: the floor × the multiple.
-    pub(super) fn whole_job_per_row(self) -> f64 {
-        self.bytes_per_row as f64 * self.factor
     }
 
     /// The realistic whole-job need: the floor × the multiple.
