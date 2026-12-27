@@ -509,7 +509,11 @@ impl FeatureTable {
             return;
         }
         if self.index.is_empty() {
-            self.index.reserve_exact(self.kind.capacity().max(before));
+            // Best effort, as `try_reserve_rows` is: without it the column
+            // grows as rows arrive.
+            let _ = self
+                .index
+                .try_reserve_exact(self.kind.capacity().max(before));
             self.index.extend(0..before);
         }
         self.index.extend(indices);
