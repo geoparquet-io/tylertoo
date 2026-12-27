@@ -34,6 +34,7 @@ use super::convert::{
     ConvertOptions, ConvertReport, LevelPlan, PlanReport,
 };
 use super::export::{write_empty_archive, ExportError, ExportOptions, ExportReport, FeatureOrder};
+use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
@@ -582,6 +583,7 @@ impl TilesOptions {
             ("--feature-order", e.feature_order != defaults.feature_order),
             ("--feature-id", e.feature_id.is_some()),
             ("--string-property", !e.string_properties.is_empty()),
+            ("--property-min-zoom", !e.property_min_zooms.is_empty()),
             ("--keep-overview", self.keep_overview.is_some()),
             ("--tile-range", e.tile_range.is_some()),
         ]
@@ -1163,6 +1165,16 @@ fn check_kept_columns(
     if let Some(name) = export.string_properties.iter().find(|name| excluded(name)) {
         return Err(ConfigError::StringPropertyExcluded { name: name.clone() });
     }
+    if let Some(rule) = (export.property_min_zooms.iter()).find(|rule| excluded(&rule.name)) {
+        return Err(ConfigError::invalid_spec(
+            "--property-min-zoom / property_min_zooms",
+            format!(
+                "property {:?} is excluded but --property-min-zoom delays it; keep it in the \
+                 selection or drop the rule",
+                rule.name
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1238,6 +1250,7 @@ pub(super) fn with_first_names<'a>(
     };
     for name in (export.feature_id.iter_mut())
         .chain(&mut export.string_properties)
+        .chain(export.property_min_zooms.iter_mut().map(|r| &mut r.name))
         .chain(order)
         .chain(&mut options.layer_column)
     {
@@ -1283,9 +1296,11 @@ fn drop_cell_only_columns(
             export.feature_order = FeatureOrder::Input;
         }
     }
-    export.string_properties.retain(|name| {
+    let left = |name: &String| {
         !cells.holds(name) || features(&naming(FeatureOrder::Input, vec![name.clone()]))
-    });
+    };
+    export.string_properties.retain(left);
+    export.property_min_zooms.retain(|rule| left(&rule.name));
 }
 
 /// The options of the feature zooms beside [`TilesOptions::cell_bands`], with
@@ -1293,13 +1308,16 @@ fn drop_cell_only_columns(
 fn feature_zooms(
     source: &ConvertSource,
     options: &TilesOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<TilesOptions, TilesError> {
+    super::cells::check_rollup_columns(options.cell_rollup())?;
     let mut features = options.features().into_owned();
     let (convert, export) = (&features.convert, &mut features.export);
     drop_cell_only_columns(export, options.cell_rollup(), |export| {
         check_export_columns(source, convert, export).is_ok()
     });
     check_export_columns(source, convert, export)?;
+    warn_rules(options, &export.property_min_zooms, diagnostics);
     Ok(features)
 }
 
@@ -1746,12 +1764,16 @@ fn convert_with_cells(
     // cell read projects its own columns, so it finishes before the
     // feature run locks the source's columns.
     let source = open().map_err(TilesError::Convert)?;
-    let options = &*with_first_names(&source, options)?;
-    super::cells::check_rollup_columns(options.cell_rollup())?;
+    let mut options = with_first_names(&source, options)?.into_owned();
+    if let LevelPlan::ZoomRange { max_zoom, .. } = options.convert.levels {
+        let cells = options.cell_bands.iter().map(|b| b.max_zoom);
+        options.export.top_zoom = cells.chain([max_zoom]).max();
+    }
+    let options = &options;
     // Ahead of the data shard's own path, so every job of a fleet agrees.
-    let features = feature_zooms(&source, options)?;
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let run = &diagnostics;
+    let features = feature_zooms(&source, options, run)?;
     if options
         .shard
         .as_ref()
@@ -2061,17 +2083,21 @@ fn check_cell_only_columns(
             }));
         }
     }
-    let kept = &features.string_properties;
-    let left = |name: &&String| !kept.contains(name) && lacks(name);
-    if let Some(name) = export.string_properties.iter().find(left) {
-        return Err(TilesError::ExportColumns(
-            ExportError::UnknownStringProperty {
-                name: name.clone(),
-                available: available(),
-            },
-        ));
-    }
-    Ok(())
+    let texts = &features.string_properties;
+    let text = (export.string_properties.iter()).find(|name| !texts.contains(name) && lacks(name));
+    let rules = &features.property_min_zooms;
+    let rule = (export.property_min_zooms.iter()).find(|r| !rules.contains(r) && lacks(&r.name));
+    Err(TilesError::ExportColumns(match (text, rule) {
+        (Some(name), _) => ExportError::UnknownStringProperty {
+            name: name.clone(),
+            available: available(),
+        },
+        (None, Some(rule)) => ExportError::UnknownPropertyMinZoom {
+            name: rule.name.clone(),
+            available: available(),
+        },
+        (None, None) => return Ok(()),
+    }))
 }
 
 /// The run that tiles one zoom's cell table: the parent's export and temp
@@ -2111,6 +2137,35 @@ fn cell_read_options(run: &ConvertOptions, selected: &ConvertOptions) -> Convert
         remote_staging: selected.remote_staging,
         ..ConvertOptions::default()
     }
+}
+
+/// Warn about each `--property-min-zoom` that the feature zooms, which apply
+/// `features`, or the cell zooms end before.
+fn warn_rules(
+    options: &TilesOptions,
+    features: &[PropertyMinZoom],
+    diagnostics: &crate::diagnostics::Diagnostics,
+) {
+    let LevelPlan::ZoomRange { min_zoom, max_zoom } = options.convert.levels else {
+        return;
+    };
+    let mut cells = options.export.property_min_zooms.clone();
+    cells.retain(|rule| options.cell_rollup().holds(&rule.name));
+    let mut bands = vec![RuledBand {
+        of: ("", false),
+        end: max_zoom,
+        label: format!("{min_zoom}-{max_zoom} (the feature zooms)"),
+        rules: features,
+        whole: None,
+    }];
+    bands.extend(options.cell_bands.iter().map(|band| RuledBand {
+        of: ("", true),
+        end: band.max_zoom,
+        label: band.to_string(),
+        rules: &cells,
+        whole: None,
+    }));
+    warn_rules_cut_short(&bands, diagnostics);
 }
 
 /// Warn about each zoom range between two bands that no band covers

@@ -388,6 +388,8 @@ pub(super) fn resolve_export_columns(
     let (mut published, mut feature_id) =
         resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
     published.exact_negatives = options.tile_format == TileFormat::Mlt;
+    let ruled = published.min_zoom_columns(schema, geom_idx, options)?;
+    published.set_min_zooms(reader.meta(), level_zooms, options, &ruled);
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);
     if let Some(fid) = &mut feature_id {
         validate_feature_id_column((reader, band), fid, level_zooms)?;
@@ -449,6 +451,7 @@ pub(crate) fn check_columns(
         absent_order == AbsentOrder::Refuse && options.feature_order != FeatureOrder::Input;
     if options.feature_id.is_none()
         && options.string_properties.is_empty()
+        && options.property_min_zooms.is_empty()
         && options.properties.is_identity()
         && !orders
     {
@@ -480,6 +483,7 @@ pub(crate) fn check_columns(
         )?;
         let (published, _) =
             resolve_moved_columns(selected, (schema, geom_idx), clustering.as_ref(), &options)?;
+        published.min_zoom_columns(schema, geom_idx, &options)?;
         match &options.feature_order {
             FeatureOrder::Column { name, .. }
                 if orders && order_column_is_absent(schema, &published, &options.feature_order) =>
@@ -562,6 +566,7 @@ fn without_category_counts(options: &ExportOptions, converts: &[&ConvertOptions]
     let mut options = options.clone();
     options.feature_id = options.feature_id.filter(|name| !count(name));
     options.string_properties.retain(|name| !count(name));
+    options.property_min_zooms.retain(|rule| !count(&rule.name));
     if let Some(include) = &mut options.properties.include {
         include.retain(|name| !count(name));
     }

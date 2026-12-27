@@ -122,7 +122,7 @@ use super::{
         MemoryLimitSource,
     },
     pipe::scoped_pipe,
-    properties::PropertySelection,
+    properties::{PropertyMinZoom, PropertySelection},
     read::{footer_price, read_in_order_capped, resolved_readers, ReadFlow, ReadPass, ReadTuning},
     reader::ReaderError,
     stream::{
@@ -730,6 +730,30 @@ pub struct ExportOptions {
     #[cfg_attr(feature = "cli", arg(long = "string-property", action = clap::ArgAction::Append, value_name = "NAME"))]
     #[cfg_attr(feature = "cli", arg(help = "Write this property as text in the tiles (repeatable), so JavaScript clients read a 64-bit id such as a quadbin exactly instead of rounding it past 2^53", long_help = None))]
     pub string_properties: Vec<String>,
+    /// Properties left out below a zoom, except on features drawn large
+    /// enough (#794). A feature's size is the diagonal of the box of its
+    /// shape at that zoom, before it is cut into tiles, so every tile it
+    /// reaches agrees. A `MultiPoint` is as large as its spread, a point has
+    /// no size, and a feature split at ±180° is as wide as the world. It
+    /// is measured before `max_zoom_simplify_factor`, which draws a feature
+    /// on a band's last zoom at most 0.71 pixels times the factor smaller.
+    /// No feature is removed or reshaped, but smaller tiles can keep more of
+    /// them under a size limit.
+    ///
+    /// The archive's finest zoom, and a tile that `variable_depth` stops
+    /// early, carry every property, since maps draw them at deeper zooms too.
+    #[serde(
+        serialize_with = "super::properties::serialize_names",
+        deserialize_with = "super::properties::deserialize_names"
+    )]
+    #[cfg_attr(feature = "cli", arg(long = "property-min-zoom", action = clap::ArgAction::Append, value_name = "NAME:ZOOM[:SIZEpx]"))]
+    #[cfg_attr(feature = "cli", arg(help = "Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` names large buildings, and every building from zoom 14. SIZE is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property", long_help = None))]
+    pub property_min_zooms: Vec<PropertyMinZoom>,
+    /// The archive's finest zoom, where that is not this file's: a pyramid
+    /// band's or a cell zoom's export writes only a part of the archive.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) top_zoom: Option<u8>,
     /// Directory for the export's member spill file (#427) -- the on-disk
     /// backing the pass-2 member store (#235, #740) falls back to when
     /// the buffered members would not fit the memory budget. Same name and
@@ -835,12 +859,15 @@ with_setters!(ExportOptions {
     with_zoom_ceiling => zoom_ceiling: Option<u8>,
     with_feature_id => feature_id: Option<String>,
     with_string_properties => string_properties: Vec<String>,
+    with_property_min_zooms => property_min_zooms: Vec<PropertyMinZoom>,
     with_spill_dir => spill_dir: Option<PathBuf>,
     with_profile => profile: MemoryProfile,
     with_workers => workers: Option<usize>,
     with_memory_limit => memory_limit: Option<usize>,
     with_metadata => metadata: TilesetMetadata,
     with_variable_depth => variable_depth: bool,
+} internal {
+    top_zoom,
 });
 
 impl Default for ExportOptions {
@@ -869,6 +896,8 @@ impl Default for ExportOptions {
             zoom_ceiling: None,
             feature_id: None,
             string_properties: Vec::new(),
+            property_min_zooms: Vec::new(),
+            top_zoom: None,
             spill_dir: None,
             profile: MemoryProfile::Auto,
             workers: None,
@@ -943,6 +972,23 @@ impl ExportOptions {
                     reason,
                 });
             }
+        }
+        for (i, rule) in self.property_min_zooms.iter().enumerate() {
+            let name = &rule.name;
+            let why = if self.property_min_zooms[..i].iter().any(|r| r.name == *name) {
+                "has two rules; give it one"
+            } else if self.feature_id.as_ref() == Some(name) {
+                "is the --feature-id column, which is no property"
+            } else if matches!(&self.feature_order, FeatureOrder::Column { name: n, .. } if n == name)
+            {
+                "is the --feature-order column, which every feature needs; drop one of the two"
+            } else {
+                continue;
+            };
+            return Err(ConfigError::invalid_spec(
+                "--property-min-zoom / property_min_zooms",
+                format!("--property-min-zoom / property_min_zooms: {name:?} {why}"),
+            ));
         }
         for (option, zoom) in [
             ("--min-zoom / min_zoom", self.min_zoom),
@@ -1461,6 +1507,15 @@ pub enum ExportError {
     #[non_exhaustive]
     UnknownStringProperty { name: String, available: String },
 
+    /// `--property-min-zoom` names no property the export publishes (#794).
+    #[error(
+        "--property-min-zoom {name:?} is not a property this export writes \
+         (exported: {available}){}",
+        PropertyMinZoom::px_hint(name)
+    )]
+    #[non_exhaustive]
+    UnknownPropertyMinZoom { name: String, available: String },
+
     /// `tiles --feature-order` names no property the tiles carry (#949).
     /// `export-pmtiles` and `pyramid` keep the input order and warn.
     #[error(
@@ -1623,6 +1678,7 @@ impl crate::error::Classify for ExportError {
             }
             ExportError::UnknownProperty { .. }
             | ExportError::UnknownStringProperty { .. }
+            | ExportError::UnknownPropertyMinZoom { .. }
             | ExportError::FeatureOrderColumn { .. }
             | ExportError::FeatureIdColumn { .. }
             | ExportError::InvalidFeatureId { .. }
@@ -2240,6 +2296,19 @@ fn export_pmtiles_validated(
             });
         }
     }
+    let finest = level_zooms.last().copied();
+    if let Some(top) =
+        columns::top_zoom(&meta, &level_zooms, options).filter(|t| finest == Some(*t))
+    {
+        for rule in options.property_min_zooms.iter().filter(|r| r.zoom > top) {
+            diagnostics.once(crate::diagnostics::Diagnostic::PropertyMinZoomPastTop {
+                count: 1,
+                name: rule.name.clone(),
+                zoom: rule.zoom,
+                top,
+            });
+        }
+    }
     writer.set_fields(field_metadata(
         reader.schema(),
         Some(reader.geometry_index()),
@@ -2286,7 +2355,7 @@ fn export_pmtiles_validated(
     if options.profile == MemoryProfile::Bounded
         || options.variable_depth
         || !reader.shares_reads()
-        || collect::pins_finest_level(options)
+        || collect::pins_finest_level(&meta, options)
     {
         let predicted = predict(&ahead.take().expect("just scanned"), false)?;
         budget.reserve_up_to(MemoryPhase::Scan, predicted.resident_bytes());
@@ -2858,7 +2927,8 @@ fn sampled_member_bytes(
     let mut mean = None;
     reader.read_rows(level, std::slice::from_ref(group), None, |batch, _| {
         let geometry = reader.geometry_index();
-        let rows = AttrColumns::new(&batch.schema(), geometry, published, None).extract(batch)?;
+        let rows =
+            AttrColumns::new(&batch.schema(), geometry, published, None, level).extract(batch)?;
         let bytes: usize = rows.rows.iter().map(|r| r.len()).sum();
         mean = bytes
             .checked_div(batch.num_rows())

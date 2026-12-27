@@ -260,6 +260,10 @@ pub(super) struct PublishedNames {
     /// Decided once per export from the schema, so a column has the same
     /// type in every tile, level, input partition and shard.
     pub(super) stringified: HashSet<String>,
+    /// Per level, the schema field names a `--property-min-zoom` rule
+    /// withholds there (#794), and the size in cells of the grid that keeps
+    /// one.
+    pub(super) min_sizes: Option<(Grid, Vec<HashMap<String, f64>>)>,
     /// Published names of the 64-bit integer properties seen holding a
     /// value past 2^53 (#942), shared by every view and batch of one export,
     /// so the report names each once. Sorted, so the report is too.
@@ -292,6 +296,7 @@ impl PublishedNames {
             properties: None,
             canonical: None,
             stringified: HashSet::new(),
+            min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
         }
@@ -364,6 +369,7 @@ impl PublishedNames {
             properties: Some(reader.properties().collect()),
             canonical: None,
             stringified: HashSet::new(),
+            min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
         };
@@ -532,33 +538,88 @@ impl PublishedNames {
         names: &[String],
         selection: &PropertySelection,
     ) -> Result<Self, ExportError> {
-        if names.is_empty() {
-            return Ok(self);
-        }
-        let exported = property_columns(schema, geom_idx, &self);
-        for name in names {
-            let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) else {
+        let columns = self.named_columns(
+            (schema, geom_idx),
+            names.iter(),
+            (selection, "--string-property"),
+            |name, available| ExportError::UnknownStringProperty { name, available },
+        )?;
+        self.stringified.extend(columns);
+        Ok(self)
+    }
+
+    /// The schema field names of the properties the option `knob` names.
+    fn named_columns<'n>(
+        &self,
+        (schema, geom_idx): (&Schema, usize),
+        names: impl Iterator<Item = &'n String>,
+        (selection, knob): (&PropertySelection, &str),
+        unknown: impl Fn(String, String) -> ExportError,
+    ) -> Result<Vec<String>, ExportError> {
+        let exported = property_columns(schema, geom_idx, self);
+        names
+            .map(|name| {
+                if let Some((idx, _)) = exported.iter().find(|(_, n)| n == name) {
+                    return Ok(schema.field(*idx).name().clone());
+                }
                 let withheld = |f: &Arc<arrow_schema::Field>| {
                     self.is_suppressed(f.name()) && self.publish(f.name()) == name
                 };
                 if !selection.keeps(name) && schema.fields().iter().any(withheld) {
                     return Err(ExportError::PropertyRequiredByKnob {
                         name: name.clone(),
-                        knob: "--string-property".to_string(),
+                        knob: knob.to_string(),
                     });
                 }
-                return Err(ExportError::UnknownStringProperty {
-                    name: name.clone(),
-                    available: exported
-                        .iter()
-                        .map(|(_, n)| format!("{n:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                });
-            };
-            self.stringified.insert(schema.field(*idx).name().clone());
+                let available: Vec<_> = exported.iter().map(|(_, n)| format!("{n:?}")).collect();
+                Err(unknown(name.clone(), available.join(", ")))
+            })
+            .collect()
+    }
+
+    /// The schema field name each `--property-min-zoom` rule applies to.
+    pub(super) fn min_zoom_columns(
+        &self,
+        schema: &Schema,
+        geom_idx: usize,
+        options: &ExportOptions,
+    ) -> Result<Vec<String>, ExportError> {
+        self.named_columns(
+            (schema, geom_idx),
+            options.property_min_zooms.iter().map(|rule| &rule.name),
+            (&options.properties, "--property-min-zoom"),
+            |name, available| ExportError::UnknownPropertyMinZoom { name, available },
+        )
+    }
+
+    /// Apply the `--property-min-zoom` rules (#794) at every level coarser
+    /// than both the rule's zoom and the archive's finest.
+    pub(super) fn set_min_zooms(
+        &mut self,
+        meta: &LevelsMeta,
+        level_zooms: &[u8],
+        options: &ExportOptions,
+        columns: &[String],
+    ) {
+        if columns.is_empty() {
+            return;
         }
-        Ok(self)
+        let grid = meta.grid();
+        let top = top_zoom(meta, level_zooms, options);
+        let rules = || options.property_min_zooms.iter().zip(columns);
+        let sizes = (level_zooms.iter())
+            .map(|&z| {
+                let pixel = (1u64 << (grid.exponent() - z)) as f64 / NOMINAL_TILE_PIXELS;
+                rules()
+                    .filter(|(rule, _)| z < rule.zoom && top.is_none_or(|top| z < top))
+                    .map(|(rule, column)| {
+                        let least = rule.min_px.map_or(f64::INFINITY, |px| px * pixel);
+                        (column.clone(), least)
+                    })
+                    .collect()
+            })
+            .collect();
+        self.min_sizes = Some((grid, sizes));
     }
 
     /// Whether a schema column is written as text (#942).
@@ -597,6 +658,17 @@ impl PublishedNames {
             .get(schema_name)
             .map_or(schema_name, String::as_str)
     }
+}
+
+/// The archive's finest zoom, which carries every property (#794). `None` for
+/// a file cut at a zoom ceiling, whose levels are all coarser than it.
+pub(super) fn top_zoom(
+    meta: &LevelsMeta,
+    level_zooms: &[u8],
+    options: &ExportOptions,
+) -> Option<u8> {
+    let last = level_zooms.last().copied();
+    options.top_zoom.or(last.filter(|_| meta.has_canonical()))
 }
 
 /// Log, once per export, the names restored and what `selection` (#386) did to
@@ -732,6 +804,11 @@ pub(super) struct AttrColumns<'a> {
     pub(super) input_row: Option<usize>,
     /// Per entry of `props`: how the column is written (#942).
     text: Vec<TextMode>,
+    /// Where a `--property-min-zoom` rule applies (#794): the grid of the
+    /// geometry column, and per entry of `props` the size in cells that
+    /// keeps it.
+    min_sizes: Option<(Grid, Vec<Option<f64>>)>,
+    geom_idx: usize,
     wide_columns: Arc<std::sync::Mutex<BTreeSet<String>>>,
     exact_negatives: bool,
 }
@@ -755,6 +832,9 @@ impl<'a> AttrColumns<'a> {
         geom_idx: usize,
         published: &PublishedNames,
         feature_id: Option<&'a ResolvedFeatureId>,
+        // The overview's level, not the zoom drawn: a variable-depth tile
+        // that stops early stands for the finest level's tiles.
+        level_idx: usize,
     ) -> Self {
         let props: Vec<_> = property_columns(schema, geom_idx, published)
             .into_iter()
@@ -782,6 +862,10 @@ impl<'a> AttrColumns<'a> {
                 }
             })
             .collect();
+        let min_sizes = published.min_sizes.as_ref().map(|(grid, levels)| {
+            let least = |(idx, _): &(usize, _)| levels[level_idx].get(schema.field(*idx).name());
+            (*grid, props.iter().map(|p| least(p).copied()).collect())
+        });
         let names: PropertyNames = props
             .iter()
             .map(|(_, n)| n.clone())
@@ -793,6 +877,8 @@ impl<'a> AttrColumns<'a> {
             feature_id,
             input_row: input_row_column(schema),
             text,
+            min_sizes,
+            geom_idx,
             wide_columns: published.wide_columns.clone(),
             exact_negatives: published.exact_negatives,
         }
@@ -825,6 +911,32 @@ impl<'a> AttrColumns<'a> {
         }
     }
 
+    /// Per entry of `props`, the rows a rule withholds it from: those whose
+    /// size, the diagonal of their box, is below the least the rule keeps.
+    fn withheld(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<Vec<Option<arrow_array::BooleanArray>>, ExportError> {
+        let Some((grid, least)) = &self.min_sizes else {
+            return Ok(vec![None; self.props.len()]);
+        };
+        let sizes = if least.iter().flatten().any(|least| least.is_finite()) {
+            let packed = batch.column(self.geom_idx).as_binary::<i32>();
+            (0..packed.len())
+                .map(|i| {
+                    let cells = grid.span(packed.value(i)).map_err(file::damaged)?;
+                    Ok(cells.map_or(0.0, |[x0, y0, x1, y1]| {
+                        libm::hypot((x1 - x0) as f64, (y1 - y0) as f64)
+                    }))
+                })
+                .collect::<Result<Vec<_>, ExportError>>()?
+        } else {
+            vec![0.0; batch.num_rows()]
+        };
+        let small = |least: f64| sizes.iter().map(|size| Some(*size < least)).collect();
+        Ok(least.iter().map(|least| least.map(small)).collect())
+    }
+
     /// Extract every column of one batch once, for per-row materialization.
     ///
     /// PERF (#803): the batch gets its own copy of the schema table. Cloning
@@ -836,9 +948,15 @@ impl<'a> AttrColumns<'a> {
         Ok(BatchAttributes {
             names: self.names.iter().cloned().collect::<Vec<_>>().into(),
             rows: {
-                let cols = (0..self.props.len())
-                    .map(|k| self.column(batch, k))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let cols = (self.withheld(batch)?.iter().enumerate())
+                    .map(|(k, withheld)| {
+                        let column = self.column(batch, k)?;
+                        Ok(match withheld {
+                            Some(rows) => arrow_select::nullif::nullif(&column, rows)?,
+                            None => column,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ExportError>>()?;
                 packed_props::arrow::extract(cols.iter().map(AsRef::as_ref), batch.num_rows())?
             },
             ids: self.feature_id.map(|fid| {

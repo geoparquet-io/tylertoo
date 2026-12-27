@@ -38,6 +38,13 @@ Args:
         as 64-bit ids (quadbin, S2 cells) that JavaScript clients
         would round past 2^53 as numbers. Each name must be a property
         the export writes.
+    property_min_zooms: Properties to leave out of the tiles below a
+        zoom, as `"NAME:ZOOM[:SIZEpx]"`. With a size, features at least
+        that large keep the property: `["name:14:32px"]` names large
+        buildings, and every building from zoom 14. The size is the
+        bounding-box diagonal at each zoom, in pixels of a tile 256 wide;
+        MapLibre draws a tile at twice that. The finest zoom always
+        carries every property.
     spill_dir: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory)
         used when memory runs short.
     profile: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory):

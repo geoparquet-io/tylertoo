@@ -11203,6 +11203,40 @@ mod tests {
         );
     }
 
+    /// A coarse job's last zoom is not the finest: `max_zoom_simplify_factor`,
+    /// a quarter GSD for lines by default, leaves it alone.
+    #[test]
+    fn a_capped_exports_last_zoom_is_not_simplified_as_the_finest() {
+        use crate::overview::export::{export_pmtiles, ExportOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let wiggle = (0..200).map(|k| {
+            let k = f64::from(k);
+            (-80.0 + (k * 1.7).sin() * 0.03, -40.0 + k * 0.4)
+        });
+        let line = Geometry::LineString(wiggle.collect::<Vec<_>>().into());
+        write_input(&at("in"), &[line], false, None);
+        let mut options = ConvertOptions {
+            levels: LevelPlan::ZoomRange {
+                min_zoom: 2,
+                max_zoom: 6,
+            },
+            ..Default::default()
+        };
+        options.simplify.factor = Some(0.0);
+        let export = ExportOptions {
+            zoom_ceiling: Some(3),
+            ..Default::default()
+        };
+        let mut run = |name: &str, zoom_ceiling| {
+            options.zoom_ceiling = zoom_ceiling;
+            convert_to_overviews(at("in"), at("overview"), &options).unwrap();
+            export_pmtiles(at("overview"), at(name), &export).unwrap();
+            std::fs::read(at(name)).unwrap()
+        };
+        assert!(run("full", None) == run("capped", Some(3)));
+    }
+
     /// #541 review (S2-1): a partial overview refuses to be exported as more
     /// than it is.
     #[test]

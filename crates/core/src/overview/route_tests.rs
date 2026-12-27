@@ -32,6 +32,8 @@ struct Asked {
     extent: u32,
     buffer: u32,
     order: &'static str,
+    /// Of `kind`, which no order here may need.
+    rule: Option<(u8, u32)>,
     /// The most rows of a row group of the overview.
     group_rows: usize,
     /// Of `cluster`, `coalesce_lines`, `cascade`, `tile_scope`, `drop`, `fill`,
@@ -61,16 +63,18 @@ fn asked() -> impl Strategy<Value = Asked> {
         collapse,
         proptest::option::of(prop_oneof![100usize..400, 400usize..3000]),
         (8u32..14, 0u32..100, order, 1usize..30),
+        proptest::option::of((0u8..8, 1u32..200)),
         prop::sample::subsequence(flags, 0..=8),
     )
         .prop_map(
-            |((min, more), collapse, limit, (extent, buffer, order, group_rows), on)| Asked {
+            |((min, more), collapse, limit, (extent, buffer, order, group_rows), rule, on)| Asked {
                 zooms: (min, min + more),
                 collapse,
                 limit,
                 extent: 1 << extent,
                 buffer,
                 order,
+                rule: rule.filter(|_| order != "kind"),
                 group_rows,
                 on,
             },
@@ -108,6 +112,9 @@ impl Asked {
                 extent: self.extent,
                 tile_buffer: self.buffer,
                 feature_order: self.order.parse().unwrap(),
+                property_min_zooms: (self.rule.iter())
+                    .map(|(zoom, px)| format!("kind:{zoom}:{px}px").parse().unwrap())
+                    .collect(),
                 ..Default::default()
             },
             layer_name: Some("l".into()),
@@ -370,7 +377,7 @@ proptest! {
     fn an_option_means_the_same_on_an_overview_as_on_its_source(
         input in input(5..30),
         picks in proptest::collection::vec(
-            (0usize..6, any::<prop::sample::Index>(), prop_oneof![2 => Just(0), 1 => 1..3u8]),
+            (0usize..7, any::<prop::sample::Index>(), prop_oneof![2 => Just(0), 1 => 1..3u8]),
             1..3,
         ),
     ) {
@@ -406,6 +413,7 @@ proptest! {
                 2 => convert.properties.exclude.push(name),
                 3 => convert.properties.include.get_or_insert_default().push(name),
                 4 => export.string_properties.push(name),
+                5 => export.property_min_zooms.push(format!("{name}:1").parse().unwrap()),
                 _ => export.feature_order = format!("{name}:desc").parse().unwrap(),
             }
         }

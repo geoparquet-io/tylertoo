@@ -73,6 +73,11 @@ Args:
         with a warning; pre-tiled PMTiles bands keep existing types and
         warn if the property is not text. A cell band writes as text the
         columns its cells hold, such as `point_count`.
+    property_min_zooms: See `export_pmtiles()`. The finest zoom is the
+        pyramid's. If the last band with a property ends before both it
+        and the zoom you give, only features large enough carry the
+        property, and `pyramid()` warns. Pre-tiled bands keep all their
+        properties.
     include_properties: Keep only these properties in the tiles of
         GeoParquet bands. `[]` keeps none.
     exclude_properties: Drop these properties from the tiles of

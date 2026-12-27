@@ -149,6 +149,34 @@ pub enum Diagnostic {
     /// as a double and round (#942). `name` is the published name `--string-property` takes.
     #[non_exhaustive]
     WideIntegerProperty { count: usize, name: String },
+    /// A `--property-min-zoom` rule's zoom is past the archive's finest zoom,
+    /// `top`, which carries the property on every feature (#794).
+    #[non_exhaustive]
+    PropertyMinZoomPastTop {
+        count: usize,
+        name: String,
+        zoom: u8,
+        top: u8,
+    },
+    /// `band`, the last to have the property of a `--property-min-zoom`
+    /// rule, ends at zoom `end`, before both the rule's zoom and the
+    /// archive's finest, so only features large enough have the property (#794).
+    #[non_exhaustive]
+    PropertyMinZoomPastBand {
+        count: usize,
+        name: String,
+        zoom: u8,
+        end: u8,
+        band: String,
+    },
+    /// A `--property-min-zoom` rule does not reach the pre-tiled `band`,
+    /// which has the property and starts below the rule's zoom (#794).
+    #[non_exhaustive]
+    PropertyMinZoomNotApplied {
+        count: usize,
+        name: String,
+        band: String,
+    },
     /// A `--feature-id` value is past 2^53, which JavaScript clients read as
     /// a double and round (#953). `name` is the column.
     #[non_exhaustive]
@@ -368,6 +396,9 @@ macro_rules! event_count {
             | Self::PropertySkipped { count, .. }
             | Self::WideIntegerProperty { count, .. }
             | Self::WideFeatureId { count, .. }
+            | Self::PropertyMinZoomPastTop { count, .. }
+            | Self::PropertyMinZoomPastBand { count, .. }
+            | Self::PropertyMinZoomNotApplied { count, .. }
             | Self::StringPropertyNotApplied { count, .. }
             | Self::FeatureOrderColumnAbsent { count, .. }
             | Self::CrsMetadata { count, .. }
@@ -416,6 +447,9 @@ impl Diagnostic {
                 | Self::ValveFloorsShed { .. }
                 | Self::WideIntegerProperty { .. }
                 | Self::WideFeatureId { .. }
+                | Self::PropertyMinZoomPastTop { .. }
+                | Self::PropertyMinZoomPastBand { .. }
+                | Self::PropertyMinZoomNotApplied { .. }
                 | Self::StringPropertyNotApplied { .. }
                 | Self::FeatureOrderColumnAbsent { .. }
                 | Self::AssignMemoryUnderestimated { .. }
@@ -593,6 +627,9 @@ impl fmt::Display for Diagnostic {
             Self::PropertySkipped {name,data_type,..} => write!(f, "property {name:?} ({data_type}) skipped: no MVT encoding"),
             Self::WideIntegerProperty {name,..} => write!(f, "property {name:?} holds integers past 2^53 or below -2^52; JavaScript clients such as MapLibre GL JS read tile numbers as doubles and round them, so an id becomes a different id. Pass --string-property {name} to write it as exact text (#942)"),
             Self::WideFeatureId {name,..} => write!(f, "--feature-id {name:?} holds ids past 2^53; JavaScript clients such as MapLibre GL JS read feature ids as doubles and round them, so setFeatureState can target a different feature. Instead of --feature-id, pass --string-property {name} and set promoteId to {name:?} on the MapLibre source (#953)"),
+            Self::PropertyMinZoomPastBand {name,zoom,end,band,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but band {band} ends at z{end}: only features as large as the rule's SIZE, if it has one, carry {name:?}"),
+            Self::PropertyMinZoomNotApplied {name,band,..} => write!(f, "--property-min-zoom does not reach the pre-tiled band {band}, which keeps {name:?}: tile that band again from its GeoParquet to apply it"),
+            Self::PropertyMinZoomPastTop {name,zoom,top,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but the tiles end at z{top}, which maps also draw at deeper zooms: z{top} carries it on every feature"),
             Self::StringPropertyNotApplied {name,band,kept:None,..} => write!(f, "band {band} has no property {name:?}, so --string-property {name} does not apply to it"),
             Self::StringPropertyNotApplied {name,band,kept:Some(ty),..} => write!(f, "--string-property {name} does not reach the pre-tiled band {band}, which keeps {name:?} as {ty}: tile that band again from its GeoParquet to write it as text"),
             Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),
