@@ -310,24 +310,19 @@ pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 ///    `NO_ENTRY_LEVEL`. This is the same trade #565 made inside `Priority`.
 /// 3. **Columns, not structs.** Array-of-structs pays alignment padding per
 ///    row (the fields above sum to 42 B but `size_of` would round to 48);
-///    columns pay none. Columns also let the two *optional* fields cost
-///    nothing at all when the job does not use them: `sort_key` is allocated
-///    only once a finite key is actually set, and `entry_level` only once a
-///    ladder value is. A convert with neither — no `--sort-key`/`--class-rank`,
-///    no ranking auto-detected from the schema (Overture road classes, places
-///    `confidence`), and no `--entry-zoom` — carries 9 B/row less.
+///    columns pay none. Columns also let the *optional* fields cost nothing
+///    at all when the job does not use them: `index` is allocated only once a
+///    row is skipped (#930), `sort_key` only once a finite key is set
+///    (`--sort-key`/`--class-rank`, or a ranking auto-detected from the
+///    schema: Overture road classes, places `confidence`), and `entry_level`
+///    only once a ladder value is (`--entry-zoom`).
 ///
 /// | layout | bytes/row |
 /// |---|---|
 /// | `Vec<AssignFeature>` (before #543) | 64 |
-/// | this table, sort key **and** ladder present | 42 |
-/// | this table, sort key only (explicit or auto-detected) | 41 |
-/// | this table, neither | 33 |
-///
-/// At 1.58 B rows that is 94.2 GiB → 61.8 GiB worst case, 60.3 GiB with a
-/// sort key only and 48.5 GiB with neither.
-/// `convert::PASS1_BYTES_PER_ROW` pins the worst case, because a
-/// preflight must not under-estimate.
+/// | this table, every column | 42 |
+/// | this table, sort key only (explicit or auto-detected) | 33 |
+/// | this table, no optional column | 25 |
 ///
 /// # What was deliberately NOT narrowed
 ///
@@ -347,10 +342,9 @@ pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 /// Every column is either empty or exactly [`FeatureTable::len`] long.
 #[derive(Debug, Default, Clone)]
 pub struct FeatureTable {
-    /// Caller-owned identifier, echoed by [`FeatureTable::indices`].
-    /// **Not** the row's position in this table: the streaming engine skips
-    /// rows (null/unusable geometry, `--bbox`/`--filter`), so this is the
-    /// input ROW index and the two diverge.
+    /// Caller-owned identifier: the input ROW index. **Empty** = every row's
+    /// position in this table, which holds until the streaming engine skips a
+    /// row (null/unusable geometry, `--bbox`/`--filter`).
     index: Vec<usize>,
     center_x: Vec<f64>,
     center_y: Vec<f64>,
@@ -385,20 +379,19 @@ fn set_optional_column<T: Copy>(
 }
 
 impl FeatureTable {
-    /// Bytes per row the always-present columns cost: `index` (8) +
-    /// `center_x` + `center_y` + `diag_sq` (8 each) + `kind` (1) = **33**.
+    /// Bytes per row the always-present columns cost: `center_x` +
+    /// `center_y` + `diag_sq` (8 each) + `kind` (1) = **25**.
     /// Derived from the element widths rather than written down, so it cannot
     /// drift from the columns above.
-    pub const BASE_BYTES_PER_ROW: u64 = (std::mem::size_of::<usize>()
-        + 3 * std::mem::size_of::<f64>()
-        + std::mem::size_of::<u8>()) as u64;
+    pub const BASE_BYTES_PER_ROW: u64 =
+        (3 * std::mem::size_of::<f64>() + std::mem::size_of::<u8>()) as u64;
 
-    /// Bytes per row with both optional columns materialized:
-    /// [`Self::BASE_BYTES_PER_ROW`] + `sort_key` (8) + `entry_level` (1) =
-    /// **42**. This is the figure `convert::PASS1_BYTES_PER_ROW`
+    /// Bytes per row with every optional column materialized:
+    /// [`Self::BASE_BYTES_PER_ROW`] + `index` (8) + `sort_key` (8) +
+    /// `entry_level` (1) = **42**. This is the figure `convert::PASS1_BYTES_PER_ROW`
     /// pins, because a preflight must not under-estimate.
-    pub const MAX_BYTES_PER_ROW: u64 =
-        Self::BASE_BYTES_PER_ROW + (std::mem::size_of::<f64>() + std::mem::size_of::<u8>()) as u64;
+    pub const MAX_BYTES_PER_ROW: u64 = Self::BASE_BYTES_PER_ROW
+        + (std::mem::size_of::<(usize, f64)>() + std::mem::size_of::<u8>()) as u64;
 
     pub fn new() -> Self {
         Self::default()
@@ -409,7 +402,7 @@ impl FeatureTable {
     /// written.
     pub fn with_capacity(rows: usize) -> Self {
         Self {
-            index: Vec::with_capacity(rows),
+            index: Vec::new(),
             center_x: Vec::with_capacity(rows),
             center_y: Vec::with_capacity(rows),
             diag_sq: Vec::with_capacity(rows),
@@ -440,15 +433,13 @@ impl FeatureTable {
     ) -> Result<(), std::collections::TryReserveError> {
         let before = self.column_capacities();
         let reserved = (|| {
-            self.index.try_reserve_exact(rows)?;
             self.center_x.try_reserve_exact(rows)?;
             self.center_y.try_reserve_exact(rows)?;
             self.diag_sq.try_reserve_exact(rows)?;
             self.kind.try_reserve_exact(rows)
         })();
         if reserved.is_err() {
-            let [index, center_x, center_y, diag_sq, kind] = before;
-            self.index.shrink_to(index);
+            let [center_x, center_y, diag_sq, kind] = before;
             self.center_x.shrink_to(center_x);
             self.center_y.shrink_to(center_y);
             self.diag_sq.shrink_to(diag_sq);
@@ -458,9 +449,8 @@ impl FeatureTable {
     }
 
     /// Capacities of the always-present columns, in declaration order.
-    fn column_capacities(&self) -> [usize; 5] {
+    fn column_capacities(&self) -> [usize; 4] {
         [
-            self.index.capacity(),
             self.center_x.capacity(),
             self.center_y.capacity(),
             self.diag_sq.capacity(),
@@ -470,23 +460,23 @@ impl FeatureTable {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.kind.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.kind.is_empty()
     }
 
     /// Append one feature, reducing its bbox to center + squared diagonal.
     pub fn push(&mut self, feat: &AssignFeature) {
         let (cx, cy) = feat.center();
-        self.index.push(feat.index);
+        self.push_indices(std::iter::once(feat.index));
         self.center_x.push(cx);
         self.center_y.push(cy);
         self.diag_sq.push(feat.diag_sq());
         self.kind.push(feat.kind.discriminant());
-        // Both optional columns stay unallocated until a row actually has a
+        // The optional columns stay unallocated until a row actually has a
         // value; the column is then backfilled for the rows already pushed.
         // A non-finite key is normalized to NaN on the way in, so "missing"
         // has ONE representation in the column whichever door it came through
@@ -494,7 +484,7 @@ impl FeatureTable {
         let key = feat.sort_key.filter(|k| k.is_finite());
         if self.sort_key.is_empty() {
             if let Some(k) = key {
-                self.sort_key = vec![f64::NAN; self.index.len() - 1];
+                self.sort_key = vec![f64::NAN; self.len() - 1];
                 self.sort_key.push(k);
             }
         } else {
@@ -502,7 +492,7 @@ impl FeatureTable {
         }
         if self.entry_level.is_empty() {
             if let Some(e) = feat.entry_level {
-                self.entry_level = vec![NO_ENTRY_LEVEL; self.index.len() - 1];
+                self.entry_level = vec![NO_ENTRY_LEVEL; self.len() - 1];
                 self.entry_level.push(clamp_entry_level(e));
             }
         } else {
@@ -511,11 +501,25 @@ impl FeatureTable {
         }
     }
 
+    /// Name the rows about to be appended, materializing the `index` column
+    /// at the first one that is not its position.
+    fn push_indices(&mut self, indices: impl Iterator<Item = usize> + Clone) {
+        let before = self.len();
+        if self.index.is_empty() && indices.clone().enumerate().all(|(i, x)| x == before + i) {
+            return;
+        }
+        if self.index.is_empty() {
+            self.index.reserve_exact(self.kind.capacity().max(before));
+            self.index.extend(0..before);
+        }
+        self.index.extend(indices);
+    }
+
     /// Materialize row `i`.
     #[inline]
     pub(super) fn row(&self, i: usize) -> FeatureRow {
         FeatureRow {
-            index: self.index[i],
+            index: self.index(i),
             center: (self.center_x[i], self.center_y[i]),
             diag_sq: self.diag_sq[i],
             sort_key: self.sort_key.get(i).copied().unwrap_or(f64::NAN),
@@ -541,7 +545,7 @@ impl FeatureTable {
         Priority::from_parts(
             self.sort_key.get(i).copied().unwrap_or(f64::NAN),
             self.diag_sq[i],
-            self.index[i],
+            self.index(i),
             dir,
         )
     }
@@ -567,11 +571,16 @@ impl FeatureTable {
         }
     }
 
-    /// Caller-owned identifiers, in table order (see the `index` field note:
-    /// NOT positions).
+    /// Row `i`'s caller-owned identifier (see the `index` field note: NOT
+    /// always its position).
     #[inline]
-    pub fn indices(&self) -> &[usize] {
-        &self.index
+    pub fn index(&self, i: usize) -> usize {
+        self.index.get(i).copied().unwrap_or(i)
+    }
+
+    /// [`Self::index`] of every row, in table order.
+    pub fn indices(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        (0..self.len()).map(|i| self.index(i))
     }
 
     /// Set (or clear) row `i`'s sort key, materializing the column on the
@@ -580,7 +589,7 @@ impl FeatureTable {
     pub fn set_sort_key(&mut self, i: usize, key: Option<f64>) {
         set_optional_column(
             &mut self.sort_key,
-            self.index.len(),
+            self.kind.len(),
             i,
             key.filter(|k| k.is_finite()),
             f64::NAN,
@@ -592,7 +601,7 @@ impl FeatureTable {
     pub fn set_entry_level(&mut self, i: usize, entry: Option<u8>) {
         set_optional_column(
             &mut self.entry_level,
-            self.index.len(),
+            self.kind.len(),
             i,
             entry.map(clamp_entry_level),
             NO_ENTRY_LEVEL,
@@ -610,8 +619,7 @@ impl FeatureTable {
     /// indices to global ones.
     pub fn append_rebased(&mut self, other: &FeatureTable, index_base: usize) {
         let before = self.len();
-        self.index
-            .extend(other.index.iter().map(|i| i + index_base));
+        self.push_indices(other.indices().map(|i| i + index_base));
         self.center_x.extend_from_slice(&other.center_x);
         self.center_y.extend_from_slice(&other.center_y);
         self.diag_sq.extend_from_slice(&other.diag_sq);
@@ -622,7 +630,7 @@ impl FeatureTable {
             }
             self.sort_key.extend_from_slice(&other.sort_key);
         } else if !self.sort_key.is_empty() {
-            self.sort_key.resize(self.index.len(), f64::NAN);
+            self.sort_key.resize(self.len(), f64::NAN);
         }
         if !other.entry_level.is_empty() {
             if self.entry_level.is_empty() {
@@ -630,7 +638,7 @@ impl FeatureTable {
             }
             self.entry_level.extend_from_slice(&other.entry_level);
         } else if !self.entry_level.is_empty() {
-            self.entry_level.resize(self.index.len(), NO_ENTRY_LEVEL);
+            self.entry_level.resize(self.len(), NO_ENTRY_LEVEL);
         }
     }
 
@@ -674,17 +682,11 @@ impl FeatureTable {
     /// What this table actually costs per row: [`Self::BASE_BYTES_PER_ROW`]
     /// plus whichever optional columns it materialized.
     pub fn bytes_per_row(&self) -> u64 {
+        let optional = |present: bool, width: usize| if present { width as u64 } else { 0 };
         Self::BASE_BYTES_PER_ROW
-            + if self.sort_key.is_empty() {
-                0
-            } else {
-                std::mem::size_of::<f64>() as u64
-            }
-            + if self.entry_level.is_empty() {
-                0
-            } else {
-                std::mem::size_of::<u8>() as u64
-            }
+            + optional(!self.index.is_empty(), std::mem::size_of::<usize>())
+            + optional(!self.sort_key.is_empty(), std::mem::size_of::<f64>())
+            + optional(!self.entry_level.is_empty(), std::mem::size_of::<u8>())
     }
 }
 
@@ -2413,16 +2415,17 @@ mod tests {
             let f = poly(i, 0.0, 0.0, 10.0, 10.0);
             lean.push(&f);
             rich.push(&AssignFeature {
+                index: i + 1,
                 sort_key: Some(i as f64),
                 entry_level: Some(2),
                 ..f
             });
         }
-        assert_eq!(lean.heap_bytes() / N as u64, 33, "no sort key, no ladder");
-        assert_eq!(lean.bytes_per_row(), 33);
-        assert_eq!(rich.heap_bytes() / N as u64, 42, "both optional columns");
+        assert_eq!(lean.heap_bytes() / N as u64, 25, "no optional column");
+        assert_eq!(lean.bytes_per_row(), 25);
+        assert_eq!(rich.heap_bytes() / N as u64, 42, "every optional column");
         assert_eq!(rich.bytes_per_row(), FeatureTable::MAX_BYTES_PER_ROW);
-        assert_eq!(FeatureTable::BASE_BYTES_PER_ROW, 33);
+        assert_eq!(FeatureTable::BASE_BYTES_PER_ROW, 25);
         assert_eq!(FeatureTable::MAX_BYTES_PER_ROW, 42);
         // Against what the AoS table cost. Kept as an explicit assertion so a
         // future change that quietly reinflates the row shows up here.
@@ -2614,7 +2617,7 @@ mod tests {
             assert_eq!(t.sort_key(pos), None, "row {pos} backfilled as missing");
         }
         t.set_entry_level(0, Some(1));
-        assert_eq!(t.bytes_per_row(), FeatureTable::MAX_BYTES_PER_ROW);
+        assert_eq!(t.bytes_per_row(), FeatureTable::BASE_BYTES_PER_ROW + 9);
         assert_eq!(t.entry_level(0), Some(1));
         assert_eq!(t.entry_level(1), None);
         // Clearing a value does not un-allocate the column, but it does read
@@ -2629,6 +2632,11 @@ mod tests {
         assert_eq!(t.len(), 5);
         assert_eq!(t.sort_key(4), Some(2.0));
         assert_eq!(t.entry_level(4), None);
+        // A skipped row names every row from then on.
+        assert_eq!(t.index(4), 4);
+        t.push(&point(6, 6.0, 0.0));
+        assert_eq!(t.bytes_per_row(), FeatureTable::MAX_BYTES_PER_ROW);
+        assert!(t.indices().eq([0, 1, 2, 3, 4, 6]));
     }
 
     /// The streaming scan merges chunk-local tables into the pass table,
@@ -2646,9 +2654,12 @@ mod tests {
             },
             point(1, 3.0, 0.0),
         ]);
+        let mut whole = pass.clone();
+        whole.append_rebased(&chunk, 2);
+        assert!(whole.indices().eq(0..4) && whole.index.is_empty());
         pass.append_rebased(&chunk, 10);
         assert_eq!(pass.len(), 4);
-        assert_eq!(pass.indices(), &[0, 1, 10, 11]);
+        assert!(pass.indices().eq([0, 1, 10, 11]));
         assert_eq!(pass.sort_key(2), Some(5.0));
         assert_eq!(pass.entry_level(2), Some(2));
         for pos in [0usize, 1, 3] {
@@ -2661,7 +2672,7 @@ mod tests {
         let plain = table(&[point(0, 4.0, 0.0)]);
         pass.append_rebased(&plain, 20);
         assert_eq!(pass.len(), 5);
-        assert_eq!(pass.indices()[4], 20);
+        assert_eq!(pass.index(4), 20);
         assert_eq!(pass.sort_key(4), None);
         assert_eq!(pass.entry_level(4), None);
         assert_eq!(pass.bytes_per_row(), FeatureTable::MAX_BYTES_PER_ROW);

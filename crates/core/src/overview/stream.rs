@@ -1869,7 +1869,7 @@ fn resolve_winner_tables(
     // #827: each feature's category slot, ranked over the features.
     let (category_slots, cluster_categories) = categories
         .map(|c| {
-            let ids: Vec<u32> = features.indices().iter().map(|&i| c.rows[i]).collect();
+            let ids: Vec<u32> = features.indices().map(|i| c.rows[i]).collect();
             super::cluster::category_slots(
                 &ids,
                 &c.values.into_values(),
@@ -1881,7 +1881,7 @@ fn resolve_winner_tables(
     let cluster_tables: Option<ClusterTables> = if options.cluster {
         let acc_feat: Vec<Vec<Option<f64>>> = acc_values
             .iter()
-            .map(|vals| features.indices().iter().map(|&i| vals[i]).collect())
+            .map(|vals| features.indices().map(|i| vals[i]).collect())
             .collect();
         Some(super::convert::build_verified_cluster_tables(
             features,
@@ -1912,7 +1912,7 @@ fn resolve_winner_tables(
     let kinds: Option<Vec<FeatureKind>> = (options.coalesce_lines || options.save_plan.is_some())
         .then(|| {
             let mut k = vec![FeatureKind::Point; num_rows];
-            for (pos, &row) in features.indices().iter().enumerate() {
+            for (pos, row) in features.indices().enumerate() {
                 k[row] = features.kind(pos);
             }
             k
@@ -1927,7 +1927,7 @@ fn resolve_winner_tables(
     // which matches no level (the level plan is capped at
     // [`super::convert::MAX_LEVELS`] levels, so `finest < u8::MAX`).
     let mut min_levels = vec![UNASSIGNED_LEVEL; num_rows];
-    for (&row, &ml) in features.indices().iter().zip(&feat_min_levels) {
+    for (row, &ml) in features.indices().zip(&feat_min_levels) {
         min_levels[row] = ml;
     }
     // The budget only defers cell winners, so every pre-budget carrier is
@@ -5073,7 +5073,7 @@ fn apply_entry_levels(
         return Ok(None);
     };
     for pos in 0..features.len() {
-        let row = features.indices()[pos];
+        let row = features.index(pos);
         features.set_entry_level(pos, entry.levels.get(row).copied().flatten());
     }
     Ok(entry.provenance)
@@ -6130,7 +6130,7 @@ fn run_pass1_with_chunk_rows(
         // positionally.
         debug_assert_eq!(keys.len(), num_rows);
         for pos in 0..features.len() {
-            let row = features.indices()[pos];
+            let row = features.index(pos);
             features.set_sort_key(pos, keys[row]);
         }
     }
@@ -6900,7 +6900,7 @@ pub(super) mod tests {
                 "both rows in the retained row group are scanned"
             );
             assert_eq!(scan.features.len(), 1);
-            assert_eq!(scan.features.indices(), &[0]);
+            assert!(scan.features.indices().eq([0]));
         }
     }
 

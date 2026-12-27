@@ -8995,7 +8995,8 @@ mod tests {
     fn pass1_bytes_per_row_matches_the_feature_table() {
         const ROWS: usize = 4_096;
         const CHUNK: usize = 1_000; // deliberately not a divisor of ROWS
-        let fill = |sort_key: bool, entry_level: bool| {
+                                    // `skipped` rows precede the first kept one.
+        let fill = |skipped: usize, sort_key: bool, entry_level: bool| {
             let mut table = FeatureTable::new();
             table.try_reserve_exact(ROWS).expect("reserve");
             let mut base = 0;
@@ -9011,7 +9012,7 @@ mod tests {
                         entry_level: None,
                     });
                 }
-                table.append_rebased(&chunk, base);
+                table.append_rebased(&chunk, skipped + base);
                 base += n;
             }
             for pos in 0..ROWS {
@@ -9025,22 +9026,22 @@ mod tests {
             assert_eq!(table.len(), ROWS);
             table.allocated_bytes() as f64 / ROWS as f64
         };
-        let worst = fill(true, true);
+        let worst = fill(1, true, true);
         assert_eq!(
             worst, PASS1_BYTES_PER_ROW as f64,
-            "a table with both optional columns must allocate PASS1_BYTES_PER_ROW"
+            "a table with every optional column must allocate PASS1_BYTES_PER_ROW"
         );
         assert_eq!(PASS1_BYTES_PER_ROW, 42, "the documented #543 figure");
         assert_eq!(
-            fill(true, false),
-            41.0,
+            fill(0, true, false),
+            33.0,
             "a sort key (explicit or auto-detected), no ladder"
         );
-        assert_eq!(fill(false, false), 33.0, "no sort key, no ladder");
+        assert_eq!(fill(0, false, false), 25.0, "no optional column");
         // The preflight must never under-estimate: no fill can cost more.
         for (k, e) in [(false, false), (true, false), (false, true), (true, true)] {
             assert!(
-                fill(k, e) <= PASS1_BYTES_PER_ROW as f64,
+                fill(1, k, e) <= PASS1_BYTES_PER_ROW as f64,
                 "sort_key={k} entry_level={e}"
             );
         }

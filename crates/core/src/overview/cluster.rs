@@ -524,7 +524,7 @@ pub fn build_cluster_tables_summing(
         let mut acc: HashMap<usize, (i64, Vec<AggState>, CategoryCounts)> = HashMap::new();
         for (i, &pos) in point_pos.iter().enumerate() {
             let w = rep[i];
-            let entry = acc.entry(features.indices()[w]).or_insert_with(|| {
+            let entry = acc.entry(features.index(w)).or_insert_with(|| {
                 (
                     0,
                     vec![AggState::new(); ops.len()],
@@ -620,7 +620,7 @@ pub fn verify_sum_invariant(
             if features.kind(pos) != FeatureKind::Point || ml as usize > level {
                 continue;
             }
-            let f_index = features.indices()[pos];
+            let f_index = features.index(pos);
             point_rows += 1;
             match table.get(&f_index) {
                 Some(e) => {
