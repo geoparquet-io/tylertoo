@@ -39,8 +39,8 @@ use crate::overview::convert::{
     convert_to_overviews_for_archive, ConvertError, ConvertOptions, LevelPlan,
 };
 use crate::overview::export::{
-    drop_order::DropOrder, point_rank, ExportError, ExportOptions, JoinedTile, JoinedTileFitter,
-    JointSource,
+    drop_order::DropOrder, point_rank, ExportError, ExportOptions, FeatureOrder, JoinedTile,
+    JoinedTileFitter, JointSource,
 };
 use crate::overview::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
@@ -2424,10 +2424,22 @@ fn build_pyramid_validated(
                     diagnostics,
                 )
                 .map_err(|error| PyramidError::band_convert(band.layer.clone(), error))?;
-                let verbatim = resources.verbatim();
+                let verbatim = resources.for_cell_table();
+                let mut names = BTreeSet::new();
                 let exports = (tables.iter())
-                    .map(|table| cell_table_export(table, &band.layer, export, &mut held))
+                    .map(|table| cell_table_export(table, &band.layer, export, &mut names))
                     .collect::<Result<Vec<_>, _>>()?;
+                if let FeatureOrder::Column { name, .. } = &export.feature_order {
+                    if !names.contains(name) {
+                        diagnostics.once(Diagnostic::FeatureOrderColumnAbsent {
+                            count: 1,
+                            name: name.clone(),
+                            layer: band.layer.clone(),
+                            available: names.iter().cloned().collect(),
+                        });
+                    }
+                }
+                held.append(&mut names);
                 cells_lack(band, export, &exports, &held, later, diagnostics)?;
                 let mut zooms = Vec::with_capacity(tables.len());
                 for ((&span, table), export) in spans.iter().zip(&tables).zip(&exports) {
@@ -7139,6 +7151,49 @@ mod tests {
             },
             ..Default::default()
         });
+    }
+
+    /// #945: a cell band's warnings are about the user's input and options,
+    /// never the table it writes: the id order of that table is no fault of
+    /// theirs, and a `--feature-order` column it lacks is.
+    #[test]
+    fn a_cell_band_warns_of_the_input_not_of_its_table() {
+        use crate::diagnostics::Diagnostic;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("points.parquet");
+        // Sparse: grid ids run down a column, whose cells lie far apart.
+        let geoms: Vec<_> = (0..2003)
+            .map(|i| geo::Point::new(f64::from(i) * 0.01, f64::from(i * 787 % 2003) * 0.01))
+            .map(|p| Some(geo::Geometry::Point(p)))
+            .collect();
+        crate::overview::testutil::write_input_columns(&input, &geoms, false, vec![]);
+        for (name, absent) in [("nope", 1), ("point_count", 0)] {
+            let opts = PyramidOptions {
+                export: ExportOptions {
+                    feature_order: crate::overview::export::FeatureOrder::Column {
+                        name: name.into(),
+                        descending: true,
+                    },
+                    ..Default::default()
+                },
+                work_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            };
+            let band = Band::parse(&format!("9-10:grid:{}:c", input.display())).unwrap();
+            let output = dir.path().join(format!("{name}.pmtiles"));
+            let found = build_pyramid(&[band], &output, &opts).unwrap().diagnostics;
+            let count = |is: fn(&Diagnostic) -> bool| found.iter().filter(|d| is(d)).count();
+            assert_eq!(
+                count(|d| matches!(d, Diagnostic::UnsortedInput { .. })),
+                0,
+                "{found:?}"
+            );
+            assert_eq!(
+                count(|d| matches!(d, Diagnostic::FeatureOrderColumnAbsent { count: 1, .. })),
+                absent,
+                "{found:?}"
+            );
+        }
     }
 
     /// #949: a column the second band lacks is refused before the first band

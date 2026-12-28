@@ -527,6 +527,10 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip))]
     pub(crate) max_zoom_unset: bool,
+    /// The input is a cell table this run wrote, which no one can sort.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) cell_table: bool,
     /// The zoom thinning counts from when it is coarser than the plan's
     /// `max_zoom`: the assignment, the density budget and coalescing treat it
     /// as their finest level. From it down, every level keeps every feature as
@@ -1118,6 +1122,7 @@ with_setters!(ConvertOptions {
     overview_codec,
     shard_buffer_margin_only,
     max_zoom_unset,
+    cell_table,
     thinning_base_zoom,
 });
 
@@ -1521,6 +1526,14 @@ impl ConvertOptions {
         self
     }
 
+    /// These options for tiling a cell table as it is.
+    pub(crate) fn for_cell_table(self) -> Self {
+        Self {
+            cell_table: true,
+            ..self.verbatim()
+        }
+    }
+
     /// [`Self::coalesce_max_level_rows`], or its default for the profile.
     pub(super) fn coalesce_ceiling(&self) -> usize {
         self.coalesce_max_level_rows.unwrap_or(match self.profile {
@@ -1879,6 +1892,7 @@ impl Default for ConvertOptions {
             },
             auto_max_zoom: false,
             max_zoom_unset: false,
+            cell_table: false,
             thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,

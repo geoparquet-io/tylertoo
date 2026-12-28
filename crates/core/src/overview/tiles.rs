@@ -2195,7 +2195,7 @@ fn cell_table_options(
             },
             ..read.clone()
         }
-        .verbatim(),
+        .for_cell_table(),
         export: super::cells::cell_table_export(&parent.export, table).verbatim(),
         layer_name: Some(layer.to_string()),
         temp_compression: parent.temp_compression,
