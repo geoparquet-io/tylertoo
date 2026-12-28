@@ -604,8 +604,6 @@ pub(super) struct ExportLevelCtx<'a> {
     pub(super) gzip_cache: &'a Arc<TileGzipCache>,
     /// Start of the whole export, for the elapsed-time progress lines.
     pub(super) start: Instant,
-    /// The #750 coverage fill, when asked for.
-    pub(super) fills: Option<&'a coverage_fill::FillMap>,
     /// #803: the level's stopped tiles, in key order, written among its own.
     pub(super) terminals: &'a [EncodedTile],
     /// How a level of several waves reads its band when no export-wide
@@ -638,7 +636,6 @@ impl<'a> ExportLevelCtx<'a> {
             published: self.published,
             feature_id: self.feature_id,
             timers,
-            fills: self.fills,
             tiles: self
                 .options
                 .variable_depth
@@ -750,69 +747,6 @@ pub(super) fn export_level(
     ))
 }
 
-/// The #750 coverage fill for this export, when [`ExportOptions::coverage_fill`]
-/// asks for it: built from the finest of `levels` for every coarser zoom,
-/// before any level is written. Not for a data shard (a tile range), which
-/// owns zooms at and past the pivot, where the fill matters least; a coarse
-/// job (a zoom ceiling) builds it from the file's finest level, which it
-/// reads but does not emit (#771 option 1).
-pub(super) fn build_fills_if_asked(
-    levels: &[ExportLevelCtx<'_>],
-    budget: &mut MemoryBudget,
-    timers: &ExportTimers,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Option<coverage_fill::FillMap>, ExportError> {
-    let (Some(first), Some(last)) = (levels.first(), levels.last()) else {
-        return Ok(None);
-    };
-    let options = first.options;
-    if !options.coverage_fill {
-        return Ok(None);
-    }
-    if options.tile_range.is_some() {
-        log::warn!(target: LOG_TARGET,
-            "[export] --coverage-fill is ignored with --tile-range: a data shard does not \
-             build the fill; the coarse job (--zoom-ceiling) does"
-        );
-        return Ok(None);
-    }
-    if options.extent != coverage_fill::FILL_EXTENT as u32 {
-        log::warn!(target: LOG_TARGET,
-            "[export] --coverage-fill is ignored at extent {}: the fill is sized for \
-             the default extent of 4096",
-            options.extent
-        );
-        return Ok(None);
-    }
-    // #788: the builder's workspace, from the export-wide ledger, returned
-    // once the map is built; the map itself is held per zoom from then on.
-    let price = Price::new(1, PriceBasis::Measured);
-    let want = coverage_fill::WORKSPACE_WANT_BYTES;
-    // A tile larger than the grant is not a failure while the host has room.
-    let limit = budget
-        .affordable(options.profile, MemoryPhase::Fill, price)
-        .min(want);
-    let grant = budget.fit(
-        options.profile,
-        MemoryPhase::Fill,
-        price,
-        want,
-        coverage_fill::WORKSPACE_FLOOR_BYTES,
-    );
-    let t_fill = crate::tile_trace::mark();
-    let built = coverage_fill::build_fill_map(
-        last,
-        first.plan.zoom,
-        grant.bytes(),
-        limit as u64,
-        timers,
-        diagnostics,
-    );
-    crate::tile_trace::span("fill", t_fill, || serde_json::json!({ "kind": "coverage" }));
-    budget.release(grant);
-    built.map(Some)
-}
-
 /// The memory the levels draw on: the export-wide member store (#235), when
 /// one was filled, and the run's budget, which grants a multi-wave level's
 /// own store (#740).
@@ -835,23 +769,9 @@ pub(super) fn export_level_groups(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<ZoomReport>, ExportError> {
     let LevelMemory { mut store, budget } = mem;
-    let mut fills = build_fills_if_asked(levels, budget, &progress.profile.timers, diagnostics)?;
     let mut zooms = Vec::with_capacity(levels.len());
     for group in groups {
-        // #788: each level owns its zoom's fill, taken out of the map as
-        // its group starts and dropped when the group is written.
-        let group_fills: Vec<Option<coverage_fill::FillMap>> = levels[group.clone()]
-            .iter()
-            .map(|l| fills.as_mut().and_then(|f| f.take_zoom(l.plan.zoom)))
-            .collect();
-        let group_levels: Vec<ExportLevelCtx<'_>> = levels[group.clone()]
-            .iter()
-            .zip(&group_fills)
-            .map(|(l, fill)| ExportLevelCtx {
-                fills: fill.as_ref(),
-                ..*l
-            })
-            .collect();
+        let group_levels = &levels[group.clone()];
         let t_group = crate::tile_trace::mark();
         zooms.extend(export_level_group(
             writer,
@@ -859,7 +779,7 @@ pub(super) fn export_level_groups(
                 store: store.as_deref_mut(),
                 budget: &mut *budget,
             },
-            (&group_levels, gate),
+            (group_levels, gate),
             ckpt,
             progress.fail_level,
             progress,
@@ -1121,7 +1041,6 @@ pub(super) fn export_level_group(
                                 buckets,
                                 level.plan.zoom,
                                 &TileEncoding::single(level.options).with_floors(level.floors),
-                                level.fills,
                                 (timers, diagnostics),
                                 |part, members, tiles| {
                                     let part = tiles.map(|tiles| {
@@ -1987,8 +1906,6 @@ pub(super) struct LevelTally {
     pub(super) valve: ValveTally,
     /// Every tile's `valve.passes`, summed (#750).
     pub(super) valve_passes: u64,
-    /// Every tile's coverage fill, summed (#750).
-    pub(super) fill: FillTally,
     /// #810: the level's spilled member bytes, for its profile entry.
     pub(super) spill_bytes: u64,
     /// #803: the level's stopped tiles written so far.
@@ -2068,9 +1985,6 @@ pub(super) fn write_tile(
     tally.valve.dropped_merged_sources += t.valve.dropped_merged_sources;
     tally.valve.passes = tally.valve.passes.max(t.valve.passes);
     tally.valve_passes += u64::from(t.valve.passes);
-    tally.fill.polygons += t.fill.polygons;
-    tally.fill.vertices += t.fill.vertices;
-    tally.fill.shed += t.fill.shed;
     if t.feature_count == 0 {
         tally.undrawn.push(tile_key(t.x, t.y, zoom));
     } else {
@@ -2184,9 +2098,6 @@ pub(super) fn finish_level(
         valve_dropped_features: tally.valve.dropped,
         max_valve_passes: tally.valve.passes,
         valve_passes: tally.valve_passes,
-        fill_polygons: tally.fill.polygons,
-        fill_vertices: tally.fill.vertices,
-        fill_shed: tally.fill.shed,
         stopped_tiles: tally.terminals,
         over_limit_largest: tally.over_limit_largest.clone(),
         over_limit_merged: tally.over_limit_merged,

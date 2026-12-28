@@ -131,16 +131,20 @@ pub(super) fn deserialize<T: Serialize + DeserializeOwned>(
     })
 }
 
-/// Refuse a conversion keyword that an earlier release took, by name.
+/// Refuse a keyword that an earlier release took, by name.
 ///
 /// # Errors
 /// `values` holds one.
 pub fn refuse_removed(values: &Map<String, Value>) -> Result<(), ConfigError> {
-    match ["mode", "cogp_compat"]
-        .into_iter()
-        .find(|name| values.contains_key(*name))
+    match [
+        ("mode", super::ONE_LAYOUT),
+        ("cogp_compat", super::ONE_LAYOUT),
+        ("coverage_fill", super::NO_COVERAGE_FILL),
+    ]
+    .into_iter()
+    .find(|(name, _)| values.contains_key(*name))
     {
-        Some(option) => Err(ConfigError::OptionRemoved { option }),
+        Some((option, reason)) => Err(ConfigError::OptionRemoved { option, reason }),
         None => Ok(()),
     }
 }

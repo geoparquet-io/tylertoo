@@ -1,9 +1,5 @@
 use super::*;
 
-/// Encodes [`with_fill`] may take to fit a #750 fill into a tile's slack
-/// before it writes the tile without one.
-pub(super) const MAX_FILL_PASSES: u32 = 4;
-
 use crate::tile_trace::{pass as trace_pass, Stage};
 
 /// #876: close a traced valve pass on the tile it encoded.
@@ -33,121 +29,6 @@ fn fit_pass(
     let fit = tile_fit(&mut mvt, opts).unwrap_or(f64::INFINITY);
     end_pass(pass, groups, merged, &mvt);
     (mvt, fit)
-}
-
-/// The tile the size valve fitted (`fitted`) with as much of its #750 fill
-/// as fits in the room left, re-encoding the same features with a subset of
-/// the fill through `encode` (the merge valve's cached encode, so a heavily
-/// merged tile is not encoded the slow way again): all of it if the tile still
-/// fits, else the largest fill features whose bytes fit the slack, else
-/// none. A tile the valve could not fit gets no fill. Each extra encode
-/// counts as a valve pass. A reduced grid or a dropped merge also sheds
-/// fill: its old commands must not redraw a dropped merge's source.
-pub(super) fn with_fill(
-    mut fitted: TileMvt,
-    opts: &ExportOptions,
-    fill: &[FillFeature],
-    tally: &mut FillTally,
-    mut encode: impl FnMut(&[&FillFeature]) -> TileMvt,
-) -> TileMvt {
-    // Observe successful gzip-buffer replacement, rather than assuming a
-    // fit check compressed. This guard can pass when the fit owner reuses
-    // cached bytes, without changing the observer to predict that fix.
-    #[cfg(test)]
-    fn note_gzip(before: Option<*const u8>, mvt: &TileMvt) {
-        let after = mvt.gzip.as_ref().map(|g| g.as_ptr());
-        if after.is_some() && after != before {
-            coverage_fill::cost_probe::update(|c| {
-                c.fill_gzip_calls += 1;
-                c.cached_gzip_rechecks += usize::from(before.is_some());
-            });
-        }
-    }
-    if fill.is_empty() {
-        return fitted;
-    }
-    #[cfg(test)]
-    let base_gzip_before = fitted.gzip.as_ref().map(|g| g.as_ptr());
-
-    // Drawn and shed, from the fill features themselves.
-    let total: usize = fill.iter().map(|f| f.polygons).sum();
-    let no_fill = |tally: &mut FillTally, fitted: TileMvt| {
-        tally.shed += total;
-        tally.polygons = 0;
-        tally.vertices = 0;
-        fitted
-    };
-    if fitted.valve.reduced_extent.is_some()
-        || fitted.valve.dropped_merged > 0
-        || tile_fit(&mut fitted, opts).unwrap_or(f64::INFINITY) < 1.0
-    {
-        #[cfg(test)]
-        note_gzip(base_gzip_before, &fitted);
-        return no_fill(tally, fitted);
-    }
-    #[cfg(test)]
-    note_gzip(base_gzip_before, &fitted);
-    // Largest first; drawn in their own order.
-    let mut by_area: Vec<usize> = (0..fill.len()).collect();
-    by_area.sort_by(|&a, &b| fill[b].area.total_cmp(&fill[a].area).then(a.cmp(&b)));
-    let mut keep = fill.len();
-    let mut tried = 0;
-    for pass in 1..=MAX_FILL_PASSES {
-        tried = pass;
-        let mut kept: Vec<usize> = by_area[..keep].to_vec();
-        kept.sort_unstable();
-        let subset: Vec<&FillFeature> = kept.iter().map(|&i| &fill[i]).collect();
-        let traced = trace_pass("fill", fitted.valve.passes + pass, keep as u64);
-        let mut mvt = build_stage(|| encode(&subset));
-
-        #[cfg(test)]
-        coverage_fill::cost_probe::update(|c| {
-            c.fill_passes += 1;
-        });
-        #[cfg(test)]
-        let gzip_before = mvt.gzip.as_ref().map(|g| g.as_ptr());
-        let fit = tile_fit(&mut mvt, opts).unwrap_or(f64::INFINITY);
-        end_pass(traced, subset.len(), 0, &mvt);
-        #[cfg(test)]
-        note_gzip(gzip_before, &mvt);
-        if fit >= 1.0 {
-            let (polygons, vertices) = subset
-                .iter()
-                .fold((0, 0), |(p, v), f| (p + f.polygons, v + f.vertices));
-            tally.shed += total - polygons;
-            tally.polygons = polygons;
-            tally.vertices = vertices;
-            return TileMvt {
-                oversized: fitted.oversized,
-                valve: ValveTally {
-                    passes: fitted.valve.passes + pass,
-                    ..fitted.valve
-                },
-                ..mvt
-            };
-        }
-        // Shed the fill's share of the overrun, with a margin: the kept
-        // fill's bytes, less what the whole tile is over by.
-        let fill_bytes = mvt.data.len().saturating_sub(fitted.data.len()).max(1) as f64;
-        let over = mvt.data.len() as f64 * (1.0 - fit);
-        let share = ((fill_bytes - over) / fill_bytes * 0.9).max(0.0);
-        let budget = subset.iter().map(|f| f.cmds.len()).sum::<usize>() as f64 * share;
-        let mut used = 0usize;
-        let next = by_area[..keep]
-            .iter()
-            .take_while(|&&i| {
-                used += fill[i].cmds.len();
-                used as f64 <= budget
-            })
-            .count();
-        keep = next.min(keep - 1);
-        if keep == 0 {
-            break;
-        }
-    }
-    // None of the fill fit: the tile goes without, but its encodes count.
-    fitted.valve.passes += tried;
-    no_fill(tally, fitted)
 }
 
 /// #768: whether the export scan predicts valve floors: under
@@ -252,15 +133,13 @@ pub(super) fn drop_to_fit(
     members: &[Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if opts.floor.drop == 0 || !is_point_like(members) {
-        return drop_members_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics);
+        return drop_members_to_fit(gzip_cache, members, tb, opts, diagnostics);
     }
     let kept = kept_at_floor(members, opts.floor.drop);
-    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, fill, fill_tally, diagnostics);
+    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, diagnostics);
     let shed = members.len() - kept.len();
     mvt.valve.dropped += shed;
     mvt.oversized |= shed > 0 && opts.floor.own;
@@ -307,18 +186,16 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
     members: &[M],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
     let traced = trace_pass("drop", 1, members.len() as u64);
     let (full, fit) = fit_pass(traced, opts, (members.len(), 0), || {
-        build_tile_layers(gzip_cache, layers, members, tb, opts, &[], diagnostics)
+        build_tile_layers(gzip_cache, layers, members, tb, opts, diagnostics)
     });
     if fit >= 1.0 || members.len() <= 1 {
         // One encode, as the merge valve counts a tile that fits at once.
-        let fitted = TileMvt {
+        return TileMvt {
             valve: ValveTally {
                 passes: 1,
                 over_limit: usize::from(fit < 1.0),
@@ -326,9 +203,6 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
             },
             ..full
         };
-        return with_fill(fitted, opts, fill, fill_tally, |f| {
-            build_tile_layers(gzip_cache, layers, members, tb, opts, f, diagnostics)
-        });
     }
     // Later passes need only the original size for the warning.
     let full_bytes = full.data.len();
@@ -356,7 +230,7 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
         let traced = trace_pass("drop", passes, keep as u64);
         let kept = keep_first(members, &order, keep);
         let (shed, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-            build_tile_layers(gzip_cache, layers, &kept, tb, opts, &[], diagnostics)
+            build_tile_layers(gzip_cache, layers, &kept, tb, opts, diagnostics)
         });
         let last = keep <= 1 || passes == MAX_DROP_PASSES;
         if fit < 1.0 {
@@ -378,7 +252,7 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
             ""
         },
     );
-    let fitted = TileMvt {
+    TileMvt {
         oversized: true,
         valve: ValveTally {
             dropped: members.len() - keep,
@@ -388,11 +262,7 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
             ..ValveTally::default()
         },
         ..shed
-    };
-    let kept = keep_first(members, &order, keep);
-    with_fill(fitted, opts, fill, fill_tally, |f| {
-        build_tile_layers(gzip_cache, layers, &kept, tb, opts, f, diagnostics)
-    })
+    }
 }
 
 /// `opts` for a tile that [`Drawn`] drew on the grid of `extent`. A reduced
@@ -657,8 +527,6 @@ pub(super) fn merge_to_fit(
     members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     let layers = opts.layers;
@@ -685,10 +553,9 @@ pub(super) fn merge_to_fit(
     };
     let build = |feats: &[&coalesce_valve::Merged<'_>],
                  opts: &ExportOptions,
-                 drawn: Option<&Drawn>,
-                 fill: &[&FillFeature]| match drawn {
-        None => build_tile_layers(gzip_cache, layers, feats, tb, opts, fill, diagnostics),
-        Some(drawn) => build_tile_layers_with(gzip_cache, layers, feats, opts, fill, |m| {
+                 drawn: Option<&Drawn>| match drawn {
+        None => build_tile_layers(gzip_cache, layers, feats, tb, opts, diagnostics),
+        Some(drawn) => build_tile_layers_with(gzip_cache, layers, feats, opts, |m| {
             drawn.of(m, opts.extent)
         }),
     };
@@ -768,7 +635,7 @@ pub(super) fn merge_to_fit(
         let merges = ordered.len() - merged.len();
         let from = drawn.as_ref().or(units.as_ref());
         let (mvt, fit) = fit_pass(traced, opts, (feats.len(), merges), || {
-            build(&feats, opts, from, &[])
+            build(&feats, opts, from)
         });
 
         ValvePass {
@@ -859,13 +726,12 @@ pub(super) fn merge_to_fit(
         ValvePass {
             extent,
             merged,
-            drawn,
             mvt,
             ..
         } => {
             let absorbed = ordered.len() - merged.len();
             let passes = count.get();
-            let fitted = TileMvt {
+            let mut fitted = TileMvt {
                 // #768: a floored first pass that merged acted as the valve
                 // when the tile was predicted over on its own; a fit tile
                 // its neighbours' floor merged is not oversized.
@@ -879,13 +745,9 @@ pub(super) fn merge_to_fit(
                 },
                 ..mvt
             };
-            let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
-            draw_order(&mut feats);
-            let from = drawn.as_ref().or(units.as_ref());
-            let mut fitted = with_fill(fitted, opts, fill, fill_tally, |f| {
-                build(&feats, opts, from, f)
-            });
             if absorbed > 0 && opts.feature_id.is_some() {
+                let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
+                draw_order(&mut feats);
                 account_merged_sources(&merged, &feats, &ordered, &mut fitted);
             }
             return fitted;
@@ -937,7 +799,7 @@ pub(super) fn merge_to_fit(
             // features. Release them before building their replacement.
             drop(out);
             (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-                build(&kept, &reduced, drawn.as_ref(), &[])
+                build(&kept, &reduced, drawn.as_ref())
             });
             if fit >= 1.0 || keep == 0 {
                 break;
@@ -952,7 +814,7 @@ pub(super) fn merge_to_fit(
             let traced = trace_pass("drop", passes, kept.len() as u64);
             drop(out);
             (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-                build(&kept, &reduced, drawn.as_ref(), &[])
+                build(&kept, &reduced, drawn.as_ref())
             });
         }
         dropped = single.len() - (kept.len() - whole.len());
@@ -990,14 +852,11 @@ pub(super) fn merge_to_fit(
         },
     );
     tally.undrawn = undrawn(&out);
-    let fitted = TileMvt {
+    let mut fitted = TileMvt {
         oversized: true,
         valve: tally,
         ..out
     };
-    let mut fitted = with_fill(fitted, opts, fill, fill_tally, |f| {
-        build(&kept, &reduced, drawn.as_ref(), f)
-    });
     if opts.feature_id.is_some() {
         account_merged_sources(&merged, &kept, &ordered, &mut fitted);
     }
@@ -1024,12 +883,10 @@ pub(super) fn reduce_merged_to_fit(
     reduced.extent = extent;
     let encode = |kept: &[&coalesce_valve::Merged<'_>], grid: &_, drawn: Option<&Drawn>| match drawn
     {
-        None => build_tile_layers(gzip_cache, layers, kept, tb, grid, &[], diagnostics),
+        None => build_tile_layers(gzip_cache, layers, kept, tb, grid, diagnostics),
         Some(drawn) => {
             let opts = &*at_extent(opts, drawn.extent);
-            build_tile_layers_with(gzip_cache, layers, kept, opts, &[], |m| {
-                drawn.of(m, opts.extent)
-            })
+            build_tile_layers_with(gzip_cache, layers, kept, opts, |m| drawn.of(m, opts.extent))
         }
     };
     // The order they draw in.
@@ -1095,8 +952,8 @@ pub(super) fn reduce_merged_to_fit(
     out
 }
 
-/// The merge valve's per-source loss owner, after the final encode (including
-/// fill). The encoder tracks targets; propagate their encode losses to absorbed
+/// The merge valve's per-source loss owner, after the final encode. The
+/// encoder tracks targets; propagate their encode losses to absorbed
 /// sources, otherwise classify kept merges as merged and dropped features'
 /// sources as valve-dropped, whether or not the backstop ran.
 pub(super) fn account_merged_sources(
@@ -1231,17 +1088,10 @@ mod diagnostic_row_alignment {
         let groups = vec![vec![0, 1], vec![2], vec![3]];
         let merged = coalesce_valve::Merged::all(&ordered, groups);
         // Exactly enough room for the merged lines and one unmerged point.
-        let singles_limit = build_mvt(
-            &cache,
-            &merged[..2],
-            &tb,
-            &opts,
-            &[],
-            &Diagnostics::default(),
-        )
-        .data
-        .len();
-        let merged_limit = build_mvt(&cache, &merged, &tb, &opts, &[], &Diagnostics::default())
+        let singles_limit = build_mvt(&cache, &merged[..2], &tb, &opts, &Diagnostics::default())
+            .data
+            .len();
+        let merged_limit = build_mvt(&cache, &merged, &tb, &opts, &Diagnostics::default())
             .data
             .len();
         for (limit, dropped, backstop) in [
@@ -1251,15 +1101,7 @@ mod diagnostic_row_alignment {
         ] {
             opts.tile_size_limit = Some(limit);
             let diagnostics = Diagnostics::default();
-            let mvt = encode_tile(
-                &cache,
-                &members,
-                &tb,
-                &opts,
-                &[],
-                &mut FillTally::default(),
-                &diagnostics,
-            );
+            let mvt = encode_tile(&cache, &members, &tb, &opts, &diagnostics);
             assert_eq!(mvt.valve.reduced_extent.is_some(), backstop);
             assert_eq!(mvt.valve.merged, 1);
             assert_eq!(mvt.valve.dropped, dropped);
@@ -1367,8 +1209,6 @@ mod diagnostic_row_alignment {
                 &members,
                 &tile_box(TileCoord::new(0, 0, 0)),
                 &opts,
-                &[],
-                &mut FillTally::default(),
                 &Diagnostics::default(),
             );
             assert_eq!(
@@ -1385,7 +1225,6 @@ mod diagnostic_row_alignment {
                 members,
                 0,
                 &opts,
-                None,
                 &ExportTimers::default(),
                 &diagnostics,
             )
@@ -1455,7 +1294,6 @@ mod diagnostic_row_alignment {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            None,
             &ExportTimers::default(),
             &diagnostics,
         )
@@ -1470,71 +1308,5 @@ mod diagnostic_row_alignment {
             losses.iter().next().unwrap().unwrap().cause,
             crate::diagnostics::SourceLossCause::Quantized
         );
-    }
-
-    /// A tile whose own features all quantize away is not written, so a
-    /// #750 fill drawn for it must not count its host as emitted: an
-    /// emission cancels the host's recorded loss. `features` excludes the fill, while
-    /// `source_ids` includes it, which is what the `features > 0` guard in
-    /// `encode_members` separates.
-    #[test]
-    fn mutation_regression_fill_of_an_empty_tile_does_not_emit_its_host() {
-        use crate::diagnostics::{Diagnostics, SourceLossCause};
-
-        let triangle = Geometry::Polygon(geo::Polygon::new(
-            geo::LineString::from(vec![
-                (0.0, 0.0),
-                (0.000001, 0.0),
-                (0.000001, 0.000001),
-                (0.0, 0.0),
-            ]),
-            vec![],
-        ));
-        let members = vec![Member {
-            key: 0,
-            seq: 0,
-            rank: point_rank(0),
-            geom: triangle,
-            props: SharedProps::new(vec![]),
-            id: Some(7),
-            bbox: GapBox::NONE,
-            layer: 0,
-        }];
-        let fills = coverage_fill::tests::test_fill_map([(
-            0,
-            0,
-            vec![vec![vec![
-                (0, 0),
-                (1000, 0),
-                (1000, 1000),
-                (0, 1000),
-                (0, 0),
-            ]]],
-        )]);
-        let opts = ExportOptions {
-            feature_id: Some("id".into()),
-            tile_size_limit: None,
-            compressed_tile_size_limit: None,
-            ..Default::default()
-        };
-        let diagnostics = Diagnostics::default();
-        // The host was already lost upstream; an emission would cancel that.
-        diagnostics
-            .source_member_loss(0, 7, 0, SourceLossCause::ClipDropped)
-            .unwrap();
-        let tiles = encode_members(
-            &test_gzip_cache(),
-            members,
-            0,
-            &opts,
-            Some(&fills),
-            &ExportTimers::default(),
-            &diagnostics,
-        )
-        .unwrap();
-        assert!(tiles.iter().all(|t| t.feature_count == 0), "no own feature");
-        let losses = diagnostics.source_losses().unwrap();
-        let causes: Vec<_> = losses.iter().map(|l| l.unwrap().cause).collect();
-        assert_eq!(causes, vec![SourceLossCause::ClipDropped]);
     }
 }

@@ -105,7 +105,6 @@ pub(super) fn encode_level_tiles(
         members,
         zoom,
         opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )

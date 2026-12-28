@@ -45,23 +45,17 @@ def test_full_profile_adds_nz_and_tippecanoe(cfg):
     assert {w["name"] for w in plan["windows"]} >= {"auckland-city", "upper-north-island"}
 
 
-def test_smoke_profile_compares_the_fill_on_two_inputs(cfg):
+def test_smoke_profile_runs_the_defaults_on_two_inputs(cfg):
     plan = run.profile_plan(cfg, "smoke")
     assert plan["datasets"] == ["madagascar", "moldova"]
-    assert plan["internal"] == ["default", "fill"]
-    assert cfg["settings"]["fill"]["export"] == ["--coverage-fill"]
+    assert plan["internal"] == ["default"]
     # Work counters and timing only: nothing to score.
     assert plan["windows"] == plan["coverage"] == plan["metrics"] == []
 
 
-def test_fill_runs_in_small_and_full(cfg):
-    for profile in ("small", "full"):
-        assert "fill" in run.profile_plan(cfg, profile)["settings"]
-
-
 def test_export_flags_must_be_a_list(cfg):
     bad = copy.deepcopy(cfg)
-    bad["settings"]["fill"]["export"] = "--coverage-fill"
+    bad["settings"]["default"]["export"] = "--extent 1024"
     with pytest.raises(run.ConfigError):
         run.validate_config(bad)
 
@@ -176,7 +170,7 @@ def test_cell_key_changes_with_flags_and_repeats():
     k = run.cell_key(**base)
     assert k == run.cell_key(**base)
     assert k != run.cell_key(**{**base, "convert": ["--simplify-factor", "0.25"]})
-    assert k != run.cell_key(**{**base, "export": ["--coverage-fill"]})
+    assert k != run.cell_key(**{**base, "export": ["--extent", "1024"]})
     assert k != run.cell_key(**{**base, "repeats": 1})
     assert k != run.cell_key(**{**base, "binary_sha": "c" * 64})
 
@@ -308,27 +302,26 @@ def test_markdown_has_performance_and_coverage_rows():
     assert "noise floor" in md.lower()
 
 
-def _zooms(passes, fill_vertices):
-    return [{"zoom": z, "tile_count": 2, "valve_passes": passes, "fill_polygons": 10,
-             "fill_vertices": fill_vertices, "fill_shed": 1} for z in (0, 1)]
+def _zooms(passes):
+    return [{"zoom": z, "tile_count": 2, "valve_passes": passes} for z in (0, 1)]
 
 
 def test_markdown_has_a_work_table_from_the_report_counters():
     rep = _report()
     assert "## Work" not in run.render_markdown(rep)  # reports without counters
-    rep["cells"]["moldova/default"]["zooms"] = _zooms(3, 500)
+    rep["cells"]["moldova/default"]["zooms"] = _zooms(3)
     md = run.render_markdown(rep)
     assert "## Work" in md
-    assert "| FTW Moldova | Defaults | 4 | 6 | 20 | 1,000 | 2 |" in md
+    assert "| FTW Moldova | Defaults | 4 | 6 |" in md
 
 
 def test_markdown_work_shows_any_change_from_the_baseline():
     cur, base = _report(), _report()
-    cur["cells"]["moldova/default"]["zooms"] = _zooms(4, 500)
-    base["cells"]["moldova/default"]["zooms"] = _zooms(3, 500)
+    cur["cells"]["moldova/default"]["zooms"] = _zooms(4)
+    base["cells"]["moldova/default"]["zooms"] = _zooms(3)
     md = run.render_markdown(cur, base)
     # Counts are exact: every change shows, with no noise floor.
-    assert "| FTW Moldova | Defaults | 4 | 8 (+2) | 20 | 1,000 | 2 |" in md
+    assert "| FTW Moldova | Defaults | 4 | 8 (+2) |" in md
 
 
 def test_markdown_against_a_baseline_flags_only_beyond_the_floor():
@@ -360,8 +353,8 @@ def test_export_argv_matches_the_stages_path():
 
 def test_export_argv_appends_a_settings_export_flags():
     argv = run_matrix.export_argv("/bin/tt", Path("ov.parquet"), Path("o.pmtiles"), "500K", "0",
-                                  "merge", None, ["--coverage-fill"])
-    assert argv[-1] == "--coverage-fill"
+                                  "merge", None, ["--extent", "1024"])
+    assert argv[-2:] == ["--extent", "1024"]
     assert "--report" not in argv
 
 

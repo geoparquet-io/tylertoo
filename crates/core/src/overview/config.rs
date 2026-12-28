@@ -40,6 +40,13 @@ use super::simplify::CollapseMode;
 /// The default `--ladder-step`: one zoom between `--magnitude-ladder` rungs.
 pub const DEFAULT_LADDER_STEP: u8 = 1;
 
+/// Why the options that chose the level-banded overview file went.
+const ONE_LAYOUT: &str = "an overview now stores each feature once and still serves every \
+                          level in full, so there is no other layout or footer to ask for";
+/// Why `--coverage-fill` went.
+const NO_COVERAGE_FILL: &str =
+    "it drew shapes a second time, which made them darker, and slowed the export";
+
 /// What an output file is, for [`ConfigError::OutputIsDirectory`]'s message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -202,15 +209,14 @@ pub enum ConfigError {
     /// Both `--magnitude-ladder` and `--entry-zoom` (#364).
     #[error("--magnitude-ladder and --entry-zoom are mutually exclusive; supply at most one")]
     EntryZoomConflict,
-    /// An option that went with the level-banded overview file (#840).
-    #[error(
-        "{option} was removed: an overview now stores each feature once and still serves \
-         every level in full, so there is no other layout or footer to ask for. Drop the option"
-    )]
+    /// An option an earlier release took.
+    #[error("{option} was removed: {reason}. Drop the option")]
     #[non_exhaustive]
     OptionRemoved {
         /// The option, as the caller spells it.
         option: &'static str,
+        /// Why it went.
+        reason: &'static str,
     },
     /// A hand-written export tile range alongside a shard job (#498). A data
     /// shard's own range prunes the convert's reads too, so the hand-written

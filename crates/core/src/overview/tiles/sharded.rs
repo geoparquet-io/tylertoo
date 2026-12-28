@@ -561,14 +561,6 @@ pub fn prepare(
     prepared.check_jobs()?;
     prepared.check_columns(&source)?;
     drop(source);
-    if prepared.build.options.export.coverage_fill {
-        prepared
-            .diagnostics
-            .once(Diagnostic::CoverageFillBelowPivot {
-                count: 1,
-                pivot: sharded.pivot_zoom,
-            });
-    }
     prepared.write()?;
     Ok(prepared)
 }

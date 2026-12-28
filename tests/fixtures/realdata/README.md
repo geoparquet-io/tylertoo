@@ -11,7 +11,7 @@ Production data samples for testing tylertoo tiling performance.
 | `fieldmaps-madagascar-adm4-hilbert.parquet` | 17,465 | 18MB | FieldMaps | Tutorial and README input: the file above, Hilbert-sorted by gpio |
 | `fieldmaps-boundaries.parquet` | 3 | 2.2MB | FieldMaps | Large polygon tests |
 | `road-detections.parquet` | ~1,000 | 90KB | Road detection ML | LineString tests |
-| `ftw-moldova-z10.parquet` | 10,931 | 1.9MB | [Fields of The World](https://source.coop/ftw/global-data) | Coverage-fill work ratchets (#750) |
+| `ftw-moldova-z10.parquet` | 10,931 | 1.9MB | [Fields of The World](https://source.coop/ftw/global-data) | Dense small polygons |
 
 ## Attribution
 

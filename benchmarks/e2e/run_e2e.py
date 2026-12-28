@@ -568,10 +568,9 @@ def machine_info() -> dict:
 # one row per {fixture, settings, zoom, invariant, issue}.
 #
 # The settings are the ones users run that the structural guard
-# (ci_guard.py, defaults) never does: #749 needs
-# --polygon-visibility 0, #758 --simplify-factor 0, #750/#762 the coverage
-# fill. `--tier pr` runs defaults plus each dataset's most bug-prone setting;
-# `--tier full` the whole matrix (push to main, nightly).
+# (ci_guard.py, defaults) never does: #749 needs --polygon-visibility 0,
+# #758 --simplify-factor 0. `--tier pr` runs defaults plus some datasets' most
+# bug-prone setting; `--tier full` the whole matrix (push to main, nightly).
 # --------------------------------------------------------------------------
 INVARIANT_ID_COLUMN = "g3_fid"
 EXEMPTIONS = HERE / "invariant_exemptions.toml"
@@ -586,8 +585,7 @@ VERIFY_ARCHIVE = REPO / "scripts" / "verify_archive.py"
 # These runs use its default GSD base 1024 / extent 4096 size assumption.
 # With the gate on, small polygons leave at assignment
 # and the #384 accumulator draws carrier squares at a density-budget rate,
-# which need not halve over three zooms; and the coverage fill draws
-# square child-tile cells by design.
+# which need not halve over three zooms.
 _DEFAULT_CAPS: list[str] = []
 _NO_CAPS = ["--max-tile-size", "0", "--max-compressed-tile-size", "0"]
 INVARIANT_SETTINGS = {
@@ -596,7 +594,6 @@ INVARIANT_SETTINGS = {
     "verbatim": (["--verbatim"], _NO_CAPS, False),
     "pv0": (["--polygon-visibility", "0"], _DEFAULT_CAPS, True),
     "sf0": (["--simplify-factor", "0"], _DEFAULT_CAPS, False),
-    "fill": (["--coverage-fill"], _DEFAULT_CAPS, False),
 }
 # These fixture/settings pairs cannot form the verifier's 32-feature
 # placeholder cohort. Keep the expectation explicit: an expected decay
@@ -622,8 +619,8 @@ INVARIANT_ONLY_DATASETS = {
 INVARIANT_PR_TIER = {
     "open-buildings": ["defaults", "pv0"],  # #749: squares must decay
     "road-detections": ["defaults", "sf0"],  # lines only; #758 ran sf0
-    "madagascar-adm4": ["defaults", "fill"],  # #750 coverage fill
-    "ftw-moldova-z10": ["defaults", "fill"],  # #748 validity, #750/#762 fill
+    "madagascar-adm4": ["defaults"],
+    "ftw-moldova-z10": ["defaults"],  # #748 validity
     "fieldmaps-boundaries": ["defaults", "verbatim"],  # uncapped huge rings
     "nonfinite-vertex": ["defaults"],  # #707 silent drop
 }

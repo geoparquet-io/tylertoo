@@ -247,7 +247,7 @@ pub(crate) fn lnglat_bbox(
 }
 
 /// Every tile key one feature with `bbox` is a member of at `zoom`, once each.
-/// Counts must match what `feature_tile_members` will emit, so both go
+/// Counts must match what `feature_tile_pieces` will emit, so both go
 /// through `wrap_shifts` and `member_ranges`.
 #[inline]
 pub(super) fn for_each_member_key(
@@ -1298,7 +1298,7 @@ fn valve_sample_bytes(
             let tb = tile_box(TileCoord::new(x, y, zooms[t.level]));
             sample.sort_unstable_by_key(|m| m.seq);
             sort_tile_for_encode(&mut sample, &opts.feature_order);
-            let mut mvt = build_tile_layers(&cache, &[], &sample, &tb, opts, &[], &diagnostics);
+            let mut mvt = build_tile_layers(&cache, &[], &sample, &tb, opts, &diagnostics);
             let n = sample.len() as f64;
             let raw = mvt.data.len() as f64;
             let gz = mvt.data.gzipped(&cache)?.len() as f64;

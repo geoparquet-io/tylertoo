@@ -117,13 +117,6 @@ valve = "merge"
 max_tile_size = 512000
 max_compressed_tile_size = 0
 
-# #750: the defaults plus the export-side coverage fill.
-[settings.fill]
-label = "--coverage-fill"
-convert = []
-valve = "merge"
-export = ["--coverage-fill"]
-
 [settings.tippecanoe]
 label = "tippecanoe"
 external = true
@@ -247,24 +240,23 @@ named = ["12/4035/2500", "12/4036/2499", "12/4036/2500"]
 # in the profile; tippecanoe runs for the datasets [tippecanoe.datasets] lists
 # when the profile names it among its settings. `disk_gb` is checked before a run.
 
-# A change's cost on the two small inputs, with and without the coverage
-# fill. Nothing is scored; each export's report carries the work counters
-# (valve passes, fill vertices per zoom).
+# A change's cost on the two small inputs. Nothing is scored; each export's
+# report carries the work counters.
 [profiles.smoke]
 datasets = ["madagascar", "moldova"]
-settings = ["default", "fill"]
+settings = ["default"]
 score = false
 repeats = 3
 disk_gb = 1
 
 [profiles.small]
 datasets = ["madagascar", "moldova"]
-settings = ["before-745", "raw500k", "default", "sf0.25", "sf0", "fill"]
+settings = ["before-745", "raw500k", "default", "sf0.25", "sf0"]
 repeats = 3
 disk_gb = 5
 
 [profiles.full]
 datasets = ["madagascar", "moldova", "nz"]
-settings = ["before-745", "raw500k", "default", "sf0.25", "sf0", "fill", "tippecanoe"]
+settings = ["before-745", "raw500k", "default", "sf0.25", "sf0", "tippecanoe"]
 repeats = 3
 disk_gb = 30

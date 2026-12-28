@@ -5,7 +5,6 @@
 
 mod config_spec;
 mod coverage_defaults;
-mod coverage_fill;
 mod debug_antarctica;
 mod decode_errors;
 mod decode_roundtrip;

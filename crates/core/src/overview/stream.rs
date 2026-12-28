@@ -4227,7 +4227,7 @@ pub(super) struct ExportTimers {
     /// triggered while routing is subtracted out and charged to
     /// `spill_write` instead.
     pub(super) decode: atomic::AtomicU64,
-    /// [`super::export::feature_tile_members`] (the recursive quadtree clip
+    /// [`super::export::feature_tile_pieces`] (the recursive quadtree clip
     /// cascade), timed once per range of rows a worker takes.
     pub(super) clip: atomic::AtomicU64,
     /// Per-tile MVT encode (including the oversized-tile valve) + content
@@ -4261,22 +4261,6 @@ pub(super) struct ExportTimers {
     /// The level scan's per-batch tile sizing (`size_bboxes`, #730): a wall
     /// window on the consumer thread, like `scan_decode`.
     pub(super) scan_size: atomic::AtomicU64,
-    /// #750 coverage fill, seed: decoding, clipping, projecting and
-    /// simplifying the finest level, a wall window per batch on the
-    /// consumer thread (its decode is not charged to `decode`).
-    pub(super) fill_seed: atomic::AtomicU64,
-    /// #750 coverage fill, pyramid: Douglas–Peucker with area credit,
-    /// summed per tile across threads.
-    pub(super) fill_simplify: atomic::AtomicU64,
-    /// #750 coverage fill, pyramid: `union_touching` (both passes), summed
-    /// per tile.
-    pub(super) fill_union: atomic::AtomicU64,
-    /// #750 coverage fill, pyramid: the placeholder-square accumulator,
-    /// summed per tile.
-    pub(super) fill_squares: atomic::AtomicU64,
-    /// #750 coverage fill, encode: a tile's host assignment, budget and
-    /// fill-feature encoding, summed per tile (part of `encode`'s window).
-    pub(super) fill_encode: atomic::AtomicU64,
     /// #810: time spent waiting to lock a concurrent level group's
     /// `GroupCommit` (#647), summed over the collecting thread and every
     /// encode task. Waiting, not work: not a stage.
@@ -4297,18 +4281,12 @@ pub(super) struct ExportStageSecs {
     pub(super) scan_read: f64,
     pub(super) scan_decode: f64,
     pub(super) scan_size: f64,
-    pub(super) fill_seed: f64,
-    pub(super) fill_simplify: f64,
-    pub(super) fill_union: f64,
-    pub(super) fill_squares: f64,
-    pub(super) fill_encode: f64,
     pub(super) group_commit_wait: f64,
 }
 
 impl ExportStageSecs {
     /// #810: the stages' core-seconds, the share of the export's CPU they
-    /// explain. `fill_encode` is inside `encode`'s window and
-    /// `group_commit_wait` is waiting, so neither adds.
+    /// explain. `group_commit_wait` is waiting, so it does not add.
     pub(super) fn core_secs(&self) -> f64 {
         self.band_read
             + self.decode
@@ -4321,10 +4299,6 @@ impl ExportStageSecs {
             + self.scan_read
             + self.scan_decode
             + self.scan_size
-            + self.fill_seed
-            + self.fill_simplify
-            + self.fill_union
-            + self.fill_squares
     }
 }
 
@@ -4365,11 +4339,6 @@ impl ExportTimers {
             scan_read: nanos_secs(&self.scan_read),
             scan_decode: nanos_secs(&self.scan_decode),
             scan_size: nanos_secs(&self.scan_size),
-            fill_seed: nanos_secs(&self.fill_seed),
-            fill_simplify: nanos_secs(&self.fill_simplify),
-            fill_union: nanos_secs(&self.fill_union),
-            fill_squares: nanos_secs(&self.fill_squares),
-            fill_encode: nanos_secs(&self.fill_encode),
             group_commit_wait: nanos_secs(&self.group_commit_wait),
         }
     }
@@ -4530,11 +4499,6 @@ pub(super) fn write_export_profile_json(
                 "scan_read": stage.scan_read,
                 "scan_decode": stage.scan_decode,
                 "scan_size": stage.scan_size,
-                "fill_seed": stage.fill_seed,
-                "fill_simplify": stage.fill_simplify,
-                "fill_union": stage.fill_union,
-                "fill_squares": stage.fill_squares,
-                "fill_encode": stage.fill_encode,
             },
             // #810: the serial path. `spool_write` and `finalize` run on
             // one thread; `group_commit_wait` is threads waiting on the
@@ -8151,8 +8115,8 @@ pub(super) mod tests {
 
     /// #810: each stage sum counts every disjoint stage exactly once. Each
     /// stage gets its own power of two, so a stage counted twice, or one
-    /// left out, changes the sum. `fill_encode` (inside `encode`'s window)
-    /// and `group_commit_wait` (waiting, not work) must not count at all.
+    /// left out, changes the sum. `group_commit_wait` (waiting, not work) must
+    /// not count at all.
     #[test]
     fn stage_core_secs_count_each_stage_once() {
         let p = |i: i32| 2f64.powi(i);
@@ -8185,14 +8149,9 @@ pub(super) mod tests {
             scan_read: p(8),
             scan_decode: p(9),
             scan_size: p(10),
-            fill_seed: p(11),
-            fill_simplify: p(12),
-            fill_union: p(13),
-            fill_squares: p(14),
-            fill_encode: p(15),
-            group_commit_wait: p(16),
+            group_commit_wait: p(11),
         };
-        assert_eq!(export.core_secs(), p(15) - 1.0);
+        assert_eq!(export.core_secs(), p(11) - 1.0);
     }
 
     /// #810: a long run's timeline stays bounded: past the cap, every other

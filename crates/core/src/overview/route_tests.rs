@@ -36,7 +36,7 @@ struct Asked {
     rule: Option<(u8, u32)>,
     /// The most rows of a row group of the overview.
     group_rows: usize,
-    /// Of `cluster`, `coalesce_lines`, `cascade`, `tile_scope`, `drop`, `fill`,
+    /// Of `cluster`, `coalesce_lines`, `cascade`, `tile_scope`, `drop`,
     /// `by_id` and `filter`, those asked for.
     on: Vec<&'static str>,
 }
@@ -48,7 +48,6 @@ fn asked() -> impl Strategy<Value = Asked> {
         "cascade",
         "tile_scope",
         "drop",
-        "fill",
         "by_id",
         "filter",
     ];
@@ -64,7 +63,7 @@ fn asked() -> impl Strategy<Value = Asked> {
         proptest::option::of(prop_oneof![100usize..400, 400usize..3000]),
         (8u32..14, 0u32..100, order, 1usize..30),
         proptest::option::of((0u8..8, 1u32..200)),
-        prop::sample::subsequence(flags, 0..=8),
+        prop::sample::subsequence(flags, 0..=7),
     )
         .prop_map(
             |((min, more), collapse, limit, (extent, buffer, order, group_rows), rule, on)| Asked {
@@ -107,7 +106,6 @@ impl Asked {
                     true => SizeValve::Drop,
                     false => SizeValve::Merge,
                 },
-                coverage_fill: on("fill"),
                 feature_id: on("by_id").then(|| "id".into()),
                 extent: self.extent,
                 tile_buffer: self.buffer,
@@ -270,7 +268,7 @@ proptest! {
             (z >= zoom).then(|| base(zoom) + ((id - base(z)) >> (2 * (z - zoom))))
         };
         let held: BTreeSet<u64> = all.keys().filter_map(|&id| above(id)).collect();
-        if zoom == 0 || held.is_empty() || options.export.coverage_fill {
+        if zoom == 0 || held.is_empty() {
             return Ok(());
         }
         for ends in ends {

@@ -1774,7 +1774,7 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     preflight_report(args.report.as_deref(), &[&args.output])?;
 
     // #779: the option rules, before any band is tiled.
-    let opts = pyramid_options(&args);
+    let opts = pyramid_options(&args)?;
     opts.validate()?;
 
     // Spec parsing, band-set validation and the band-input existence check
@@ -3312,7 +3312,10 @@ mod tests {
 
         assert_eq!(parse_pyramid(&[]).export.feature_order, FeatureOrder::Input);
         assert_eq!(
-            pyramid_options(&parse_pyramid(&[])).export.feature_order,
+            pyramid_options(&parse_pyramid(&[]))
+                .unwrap()
+                .export
+                .feature_order,
             FeatureOrder::Input
         );
 
@@ -3322,7 +3325,7 @@ mod tests {
                 .feature_order,
             column("level", true)
         );
-        let opts = pyramid_options(&parse_pyramid(&["--feature-order", "level:desc"]));
+        let opts = pyramid_options(&parse_pyramid(&["--feature-order", "level:desc"])).unwrap();
         assert_eq!(opts.export.feature_order, column("level", true));
         // The rest of the export options are untouched by the new knob, and
         // a band keeps every feature: neither cap is on (#761).
@@ -3330,6 +3333,7 @@ mod tests {
         assert_eq!(opts.export.compressed_tile_size_limit, None);
         assert_eq!(
             pyramid_options(&parse_pyramid(&["--feature-order", "level"]))
+                .unwrap()
                 .export
                 .feature_order,
             column("level", false)
@@ -3723,9 +3727,10 @@ mod tests {
         let export = export_options(&parse_export(&["--max-tile-size", "0"])).unwrap();
         assert_eq!(export.tile_size_limit, None);
 
-        let pyramid = pyramid_options(&parse_pyramid(&[])).export;
+        let pyramid = pyramid_options(&parse_pyramid(&[])).unwrap().export;
         assert_eq!(caps(&pyramid), (None, None));
-        let pyramid = pyramid_options(&parse_pyramid(&["--max-compressed-tile-size", "300K"]));
+        let pyramid =
+            pyramid_options(&parse_pyramid(&["--max-compressed-tile-size", "300K"])).unwrap();
         assert_eq!(pyramid.export.compressed_tile_size_limit, Some(300 * 1024));
 
         assert!(parse_size_cap("banana").is_err());

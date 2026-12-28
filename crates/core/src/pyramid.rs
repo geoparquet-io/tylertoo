@@ -3642,9 +3642,7 @@ fn screen_joined_tiles(
             // valve's result, with the existing warning if it still exceeds a cap.
             if refs.iter().any(|(bi, _)| {
                 sources[*bi].iter().any(|s| {
-                    s.min_zoom <= coord.z
-                        && coord.z <= s.max_zoom
-                        && (s.options.coverage_fill || s.options.variable_depth)
+                    s.min_zoom <= coord.z && coord.z <= s.max_zoom && s.options.variable_depth
                 })
             }) {
                 continue;
@@ -3718,8 +3716,7 @@ impl<'a> JoinedTileRetry<'a> {
         let pending = screen_joined_tiles(bands, archives, joint, profile)?;
         let fitter = if let Some((_, sources)) = joint.filter(|_| !pending.is_empty()) {
             let inputs = sources.iter().flatten().filter(|s| {
-                !s.options.coverage_fill
-                    && !s.options.variable_depth
+                !s.options.variable_depth
                     && pending.keys().any(|&z| s.min_zoom <= z && z <= s.max_zoom)
             });
             Some(JoinedTileFitter::open(inputs).map_err(joined_export_error)?)
@@ -6952,77 +6949,74 @@ mod tests {
             compressed_tile_size_limit: None,
             ..Default::default()
         };
-        for coverage_fill in [false, true] {
-            let sources = [
-                vec![JointSource {
-                    members: Default::default(),
-                    path: dir.path().join("must-not-open.parquet"),
-                    options: ExportOptions {
-                        coverage_fill,
-                        variable_depth: !coverage_fill,
-                        ..export.clone()
-                    },
-                    min_zoom: 0,
-                    max_zoom: 0,
-                }],
-                vec![JointSource {
-                    members: Default::default(),
-                    path: dir.path().join("also-must-not-open.parquet"),
-                    options: export.clone(),
-                    min_zoom: 0,
-                    max_zoom: 0,
-                }],
-            ];
-            let archives = bands
-                .iter()
-                .map(|b| {
-                    BandArchive::open(
-                        &b.input,
-                        &b.layer,
-                        &crate::diagnostics::Diagnostics::silent(),
-                    )
-                    .unwrap()
-                })
-                .collect::<Vec<_>>();
-            let retry = JoinedTileRetry::new(
-                &bands,
-                &archives,
-                Some((&export, &sources)),
-                MemoryProfile::Bounded,
-                &crate::diagnostics::Diagnostics::default(),
-            )
-            .unwrap();
-            assert!(retry.pending.is_empty());
-            assert!(retry.fitter.is_none());
-            let output = dir.path().join(format!("skip-{coverage_fill}.pmtiles"));
-            let report = merge_bands_with_sources(
-                &bands,
-                &output,
-                &BandMergeOptions::default(),
-                &export,
-                &sources,
-                &[0],
-            )
-            .unwrap();
-            assert_eq!(
-                decoded_tiles(&output),
-                expected,
-                "keep the source valve's bytes"
-            );
-            assert!(report.diagnostics.iter().any(|d| matches!(
-                d,
-                crate::diagnostics::Diagnostic::TilesOverLimit {
-                    count: 1,
-                    merged_tiles: 0,
-                    ..
-                }
-            )));
-            assert!(!report.diagnostics.iter().any(|d| matches!(
-                d,
-                crate::diagnostics::Diagnostic::ValveDropped { .. }
-                    | crate::diagnostics::Diagnostic::Merged { .. }
-            )));
-        }
+        let sources = [
+            vec![JointSource {
+                members: Default::default(),
+                path: dir.path().join("must-not-open.parquet"),
+                options: ExportOptions {
+                    variable_depth: true,
+                    ..export.clone()
+                },
+                min_zoom: 0,
+                max_zoom: 0,
+            }],
+            vec![JointSource {
+                members: Default::default(),
+                path: dir.path().join("also-must-not-open.parquet"),
+                options: export.clone(),
+                min_zoom: 0,
+                max_zoom: 0,
+            }],
+        ];
+        let archives = bands
+            .iter()
+            .map(|b| {
+                BandArchive::open(
+                    &b.input,
+                    &b.layer,
+                    &crate::diagnostics::Diagnostics::silent(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let retry = JoinedTileRetry::new(
+            &bands,
+            &archives,
+            Some((&export, &sources)),
+            MemoryProfile::Bounded,
+            &crate::diagnostics::Diagnostics::default(),
+        )
+        .unwrap();
+        assert!(retry.pending.is_empty());
+        assert!(retry.fitter.is_none());
+        let output = dir.path().join("skip.pmtiles");
+        let report = merge_bands_with_sources(
+            &bands,
+            &output,
+            &BandMergeOptions::default(),
+            &export,
+            &sources,
+            &[0],
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_tiles(&output),
+            expected,
+            "keep the source valve's bytes"
+        );
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            crate::diagnostics::Diagnostic::TilesOverLimit {
+                count: 1,
+                merged_tiles: 0,
+                ..
+            }
+        )));
+        assert!(!report.diagnostics.iter().any(|d| matches!(
+            d,
+            crate::diagnostics::Diagnostic::ValveDropped { .. }
+                | crate::diagnostics::Diagnostic::Merged { .. }
+        )));
     }
 
     #[test]

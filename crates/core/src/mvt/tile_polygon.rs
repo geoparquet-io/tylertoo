@@ -3,11 +3,11 @@
 //!
 //! Every polygonal MVT feature is encoded by [`super::encode_tile_polygons`],
 //! and that function hands its parts to [`finalize_polygons`] first, whatever
-//! produced them: a plain encode, the merge valve's cached unions (#758), the
-//! coverage fill (#750), a placeholder square or a `--verbatim` polygon. The
-//! part unions in front of it ([`super::resolve_part_overlaps`], #383) are a
-//! fast path for multipolygons whose parts overlap; whatever reaches this
-//! module is checked here regardless.
+//! produced them: a plain encode, the merge valve's cached unions (#758), a
+//! placeholder square or a `--verbatim` polygon. The part unions in front of it
+//! ([`super::resolve_part_overlaps`], #383) are a fast path for multipolygons
+//! whose parts overlap; whatever reaches this module is checked here
+//! regardless.
 //!
 //! [`finalize_polygons`] checks the feature as one OGC MultiPolygon with
 //! exact integer tests ([`check_polygons`]), the same rules GEOS's
@@ -328,7 +328,7 @@ fn overlay_polygons_from<P: AsRef<[TileRing]>>(
 /// Attach each hole to the smallest exterior that contains it.
 ///
 /// `i_overlay`'s OGC extraction traces every ring right but can attach a
-/// hole to the wrong exterior (9.1: a coverage-fill union on ftw-moldova,
+/// hole to the wrong exterior (9.1:
 /// `repair_binds_each_hole_to_the_exterior_that_contains_it`), so the
 /// repair does the grouping itself. The overlay's rings do not cross, so
 /// one point of a hole settles which exteriors contain it; a hole no
@@ -1932,9 +1932,8 @@ mod tests {
         assert_eq!(check_polygons(&[vec![shell, hole]]), Ok(()));
     }
 
-    /// A coverage-fill feature of ftw-moldova `--coverage-fill` (six parts,
-    /// 509 vertices) whose union `i_overlay` 9.1's OGC extraction returned
-    /// with a hole attached to the wrong exterior: every ring right, the
+    /// A feature (six parts, 509 vertices) whose union `i_overlay` 9.1's OGC
+    /// extraction returned with a hole attached to the wrong exterior: every ring right, the
     /// grouping wrong ("Hole lies outside shell"). The repair binds holes
     /// itself.
     #[test]

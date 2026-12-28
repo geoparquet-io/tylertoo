@@ -160,7 +160,6 @@ fn an_archive_does_not_depend_on_the_overviews_layout() {
             &base,
             export(&|o| o.profile = MemoryProfile::Bounded),
         ),
-        ("fill", &base, export(&|o| o.coverage_fill = true)),
         ("depth", &base, export(&|o| o.variable_depth = true)),
         ("range", &base, export(&|o| o.tile_range = range("5..20"))),
         ("part", &base, export(&|o| o.tile_range = range("5..12"))),

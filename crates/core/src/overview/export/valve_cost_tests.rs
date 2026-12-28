@@ -53,8 +53,6 @@ fn valve_encode_ledger(fixture: &str, mut members: Vec<Member>, expected: (u64, 
             &mut members,
             &tile_box(TileCoord::new(0, 0, 0)),
             &TileEncoding::single(&opts),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         );
         let measured = (
@@ -227,7 +225,10 @@ fn valve_price_keeps_preflight_threshold_and_prices_the_wave() {
 
 fn byte_fingerprints(mvt: &TileMvt) -> (u64, Option<u64>) {
     use xxhash_rust::xxh3::xxh3_64;
-    (xxh3_64(&mvt.data), mvt.gzip.as_ref().map(|g| xxh3_64(g)))
+    (
+        xxh3_64(&mvt.data),
+        mvt.data.gzip.as_ref().map(|g| xxh3_64(g)),
+    )
 }
 
 /// Fixed-seed, jittered parcels in one z0 tile. Coordinates are chosen in tile
@@ -325,15 +326,13 @@ fn check_work(rows: usize) {
             &members,
             &tile_box(TileCoord::new(0, 0, 0)),
             &opts,
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     });
     eprintln!(
         "valve_work rows={rows} passes={} merged={} dropped={} features={} raw={} gzip={:?} elapsed={:?}\n{counts:#?}",
         mvt.valve.passes, mvt.valve.merged, mvt.valve.dropped, mvt.features,
-        mvt.data.len(), mvt.gzip.as_ref().map(|g| g.len()), start.elapsed(),
+        mvt.data.len(), mvt.data.gzip.as_ref().map(|g| g.len()), start.elapsed(),
     );
     eprintln!(
         "valve_work rows={rows} byte fingerprints: {:?}",
@@ -391,15 +390,13 @@ fn valve_work_overlapping_parts_is_bounded() {
                 compressed_tile_size_limit: Some(rows / 2),
                 ..Default::default()
             },
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     });
     eprintln!(
         "valve_work overlapping rows={rows} passes={} merged={} dropped={} raw={} gzip={:?} elapsed={:?}\n{c:#?}",
         mvt.valve.passes, mvt.valve.merged, mvt.valve.dropped,
-        mvt.data.len(), mvt.gzip.as_ref().map(|g| g.len()), start.elapsed(),
+        mvt.data.len(), mvt.data.gzip.as_ref().map(|g| g.len()), start.elapsed(),
     );
     eprintln!(
         "valve_work overlapping rows={rows} byte fingerprints: {:?}",
@@ -509,8 +506,6 @@ fn an_oversized_tile_keeps_the_length_of_its_lines() {
                     compressed_tile_size_limit: None,
                     ..Default::default()
                 },
-                &[],
-                &mut FillTally::default(),
                 &crate::diagnostics::Diagnostics::default(),
             )
         };
@@ -566,8 +561,6 @@ fn crossing_lines_join_no_further_than_the_limit_asks() {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -600,14 +593,12 @@ fn squares_and_points(rows: usize) -> Vec<Member> {
 }
 
 /// A tile that was drawn on a coarser grid and then fits by dropping features
-/// says so, and gets no fill: that is drawn for the full grid.
+/// says so.
 #[test]
 fn a_coarser_tile_that_drops_features_reports_its_grid() {
     let members = squares_and_points(1_500);
     let mut seen = 0;
-    let fill = [super::tests::fill_square(1, 10, 10, 20)];
     for limit in (4_000..40_000).step_by(2_000) {
-        let mut filled = FillTally::default();
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
@@ -617,8 +608,6 @@ fn a_coarser_tile_that_drops_features_reports_its_grid() {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            &fill,
-            &mut filled,
             &crate::diagnostics::Diagnostics::default(),
         );
         let tile = <crate::vector_tile::Tile as prost::Message>::decode(&mvt.data[..]).unwrap();
@@ -653,8 +642,6 @@ fn an_oversized_tile_of_a_huge_extent_fits() {
                 &mut members.clone(),
                 &tile_box(TileCoord::new(0, 0, 0)),
                 &encoding,
-                &[],
-                &mut FillTally::default(),
                 &crate::diagnostics::Diagnostics::default(),
             );
             assert!(mvt.data.len() <= 60_000, "{extent}: {:?}", mvt.valve);
@@ -678,13 +665,11 @@ fn a_tile_over_its_limit_uses_most_of_it() {
                 compressed_tile_size_limit: Some(limit),
                 ..Default::default()
             },
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         );
         let v = &mvt.valve;
         assert_eq!(v.over_limit, 0, "{limit}: {v:?}");
-        let used = mvt.gzip.as_ref().unwrap().len();
+        let used = mvt.data.gzip.as_ref().unwrap().len();
         assert!(used > limit * 3 / 4, "{limit}: {used} {v:?}");
     }
 }
@@ -725,15 +710,7 @@ fn features_alone_draw_in_the_order_asked_for() {
             let bounds = tile_box(TileCoord::new(0, 0, 0));
             let diagnostics = crate::diagnostics::Diagnostics::default();
             let cache = test_gzip_cache();
-            let mvt = encode_tile(
-                &cache,
-                &members,
-                &bounds,
-                &opts,
-                &[],
-                &mut FillTally::default(),
-                &diagnostics,
-            );
+            let mvt = encode_tile(&cache, &members, &bounds, &opts, &diagnostics);
             assert!(mvt.valve.passes >= 2);
             assert_eq!(mvt.valve.dropped > 0, drop_only, "{:?}", mvt.valve);
             // The features that joined nothing, in the order of a stable sort

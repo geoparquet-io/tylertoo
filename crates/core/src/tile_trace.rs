@@ -970,7 +970,7 @@ struct PassOpen {
 }
 
 /// Open pass `index` of kind `kind` (`merge`, `drop`, `halve`,
-/// `drop_merged`, `fill`) at `threshold` (the merge gap, the features
+/// `drop_merged`) at `threshold` (the merge gap, the features
 /// kept, or the extent) on this thread's tile.
 #[inline]
 pub(crate) fn pass(kind: &'static str, index: u32, threshold: u64) -> PassSpan {

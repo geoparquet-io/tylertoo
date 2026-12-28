@@ -8,7 +8,7 @@
 #   fixture    a run_e2e.py dataset id (open-buildings, road-detections,
 #              madagascar-adm4, ftw-moldova-z10, fieldmaps-boundaries)
 #   settings   a run_e2e.py INVARIANT_SETTINGS name (defaults, verbatim,
-#              pv0, sf0, fill)
+#              pv0, sf0)
 #   zoom       an integer zoom, or "*" for every zoom of the invariant;
 #              archive-wide invariants (feature_accounting, decay,
 #              property_accounting) always take "*". For monotone the zoom

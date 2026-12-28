@@ -28,9 +28,9 @@ use super::{
     export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
     plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key,
     BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
-    ExportProgress, ExportTimers, FilePlane, FillTally, GroupGate, LevelCtx, LevelMemory,
-    LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId, Run,
-    StreamingPmtilesWriter, TileMvt, TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
+    PartitionBudget, PublishedNames, ResolvedFeatureId, Run, StreamingPmtilesWriter, TileMvt,
+    TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
 use crate::tile::{TileBounds, TileCoord};
@@ -49,8 +49,6 @@ pub(crate) fn check_options(options: &ExportOptions) -> Result<(), ConfigError> 
             "--extent {} (the base extent must be {DEFAULT_EXTENT})",
             options.extent
         ))
-    } else if options.coverage_fill {
-        Some("--coverage-fill".to_string())
     } else if options.tile_range.is_some() {
         Some("--tile-range (a sharded build)".to_string())
     } else if options.zoom_ceiling.is_some() {
@@ -885,7 +883,6 @@ impl ProbeLevel<'_> {
             published: p.published,
             feature_id: p.feature_id,
             timers: p.timers,
-            fills: None,
             tiles: Some(&self.candidates),
             pins: p.pins,
             // shortcut: the stop probe fits each tile alone, without the
@@ -957,9 +954,7 @@ fn probe_wave(
         let key = tile[0].key;
         let (x, y) = key_to_xy(key, zoom);
         level.stopped.insert(key);
-        level
-            .terminals
-            .push(encoded_tile(x, y, mvt, FillTally::default())?);
+        level.terminals.push(encoded_tile(x, y, mvt)?);
     }
     Ok(())
 }
@@ -1014,7 +1009,6 @@ fn probe_tile(
         gzip_cache,
         tile,
         opts,
-        &[],
         |m| crate::mvt::EncodedFeatureGeometry::encode(&m.geom, &tb, opts.extent, &staged),
         raw_cap,
     ) else {
@@ -1342,13 +1336,6 @@ mod tests {
             ),
             (
                 ExportOptions {
-                    coverage_fill: true,
-                    ..vd()
-                },
-                "--coverage-fill",
-            ),
-            (
-                ExportOptions {
                     tile_range: Some(crate::shard::TileRange::parse("1..4").unwrap()),
                     ..vd()
                 },
@@ -1479,7 +1466,6 @@ mod tests {
                 |t| t.convert.density.kinds.polygons = true,
                 "--drop-polygons",
             ),
-            (|t| t.export.coverage_fill = true, "--coverage-fill"),
         ];
         for (set, needle) in cases {
             let mut t = base();

@@ -94,13 +94,11 @@ pub(super) enum MemoryPhase {
     ExportCollect,
     /// Export's concurrent tile encodes (track E1).
     ExportEncode,
-    /// Coverage fill (track F).
-    Fill,
 }
 
 impl MemoryPhase {
     /// Number of phases: the length of the per-phase ledger.
-    const COUNT: usize = 10;
+    const COUNT: usize = 9;
     const ALL: [Self; Self::COUNT] = [
         Self::Scan,
         Self::Assign,
@@ -111,7 +109,6 @@ impl MemoryPhase {
         Self::Write,
         Self::ExportCollect,
         Self::ExportEncode,
-        Self::Fill,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -125,7 +122,6 @@ impl MemoryPhase {
             Self::Write => "writer",
             Self::ExportCollect => "export collect",
             Self::ExportEncode => "export encode",
-            Self::Fill => "coverage fill",
         }
     }
 
@@ -137,7 +133,7 @@ impl MemoryPhase {
     /// depth (read-ahead channel plus compute window) is capped at 4
     /// ([`MemoryBudget::pass2_in_flight`]). The
     /// writer encoded at most [`ENCODE_FLOOR`] row groups, which is the
-    /// encode floor. Export and fill held no store under `bounded`: their
+    /// encode floor. Export held no store under `bounded`: its
     /// floor is main's shape. Remote staging held at most main's staging
     /// byte budget in flight ([`StageAdmission::mem_budget`], 256 MiB or
     /// the env override): `stage_units` is how many units that holds.
@@ -145,7 +141,7 @@ impl MemoryPhase {
     /// [`StageAdmission::mem_budget`]: crate::input::StageAdmission::mem_budget
     fn bounded_cap(self, want: usize, floor: usize, stage_units: usize) -> usize {
         match self {
-            Self::Encode | Self::ExportCollect | Self::ExportEncode | Self::Fill => floor,
+            Self::Encode | Self::ExportCollect | Self::ExportEncode => floor,
             Self::Stage => stage_units.min(want),
             Self::Scan | Self::Assign | Self::Read | Self::Compute | Self::Write => want,
         }
@@ -158,7 +154,7 @@ impl MemoryPhase {
             Self::Compute => COMPUTE_SHARE,
             Self::Encode => ENCODE_SHARE,
             Self::ExportCollect | Self::ExportEncode => EXPORT_SHARE,
-            Self::Scan | Self::Assign | Self::Stage | Self::Write | Self::Fill => 1.0,
+            Self::Scan | Self::Assign | Self::Stage | Self::Write => 1.0,
         }
     }
 }
@@ -297,15 +293,14 @@ impl MemoryBudget {
         let per_row = match phase {
             MemoryPhase::Scan | MemoryPhase::Assign => FeatureTable::MAX_BYTES_PER_ROW,
             // The phases that price themselves (staging, encodes, spill,
-            // export, fill) have no per-row model of their own; a decoded
+            // export) have no per-row model of their own; a decoded
             // row is the closest one.
             MemoryPhase::Read
             | MemoryPhase::Compute
             | MemoryPhase::Stage
             | MemoryPhase::Encode
             | MemoryPhase::ExportCollect
-            | MemoryPhase::ExportEncode
-            | MemoryPhase::Fill => 4096u64.saturating_add(
+            | MemoryPhase::ExportEncode => 4096u64.saturating_add(
                 geometry
                     .filter(|b| *b > 0)
                     .map_or(1024, |b| b.saturating_mul(2)),
@@ -987,7 +982,7 @@ mod tests {
     /// #788: one rule for every phase. `auto` never grants more than the
     /// phase's share of the allowance unless its floor needs it; `bounded`
     /// the same, never above main's cap for the phase (the floor for the
-    /// encodes, export and fill); `speed` what it wants. Each charges the
+    /// encodes and export); `speed` what it wants. Each charges the
     /// budget.
     #[test]
     fn every_profile_grants_by_one_rule() {
@@ -1001,7 +996,6 @@ mod tests {
             MemoryPhase::Write,
             MemoryPhase::ExportCollect,
             MemoryPhase::ExportEncode,
-            MemoryPhase::Fill,
         ];
         assert_eq!(phases.len(), MemoryPhase::COUNT);
         let price = Price::model(1_000);
@@ -1029,7 +1023,6 @@ mod tests {
                         MemoryPhase::Encode
                             | MemoryPhase::ExportCollect
                             | MemoryPhase::ExportEncode
-                            | MemoryPhase::Fill
                     ) {
                         assert_eq!(bounded.units, floor, "{phase:?}: main's shape is its floor");
                     }

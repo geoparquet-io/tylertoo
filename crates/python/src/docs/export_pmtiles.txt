@@ -135,10 +135,6 @@ Args:
         shared-border pins at the finest zoom. Acts only when you set
         `max_zoom_simplify_factor` above 0 or use `preset="tippecanoe"`,
         which sets it to {const:DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR}. Defaults to `False`.
-    coverage_fill: Experimental: under each tile's features, draw
-        the area its child tiles cover, so a polygon coverage shows
-        no holes at coarse zooms. Holds the finest level's geometry
-        in memory. See [tile size](https://geoparquet-io.github.io/tylertoo/reference/tuning/#tile-size).
     variable_depth: End each branch of the tile pyramid at the
         coarsest zoom whose tile holds all of that area's finest-level
         features within both size caps, like tippecanoe's
