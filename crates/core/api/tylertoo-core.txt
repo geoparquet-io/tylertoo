@@ -346,6 +346,7 @@ pub tylertoo_core::ConfigError::PivotPastMaxZoom::pivot: u8
 pub tylertoo_core::ConfigError::PlanOnlyDataShard
 pub tylertoo_core::ConfigError::PlanOnlyWithoutSavePlan
 pub tylertoo_core::ConfigError::SavePlanWithPlan
+pub tylertoo_core::ConfigError::ShardPinsMaxZoom
 #[non_exhaustive] pub tylertoo_core::ConfigError::ShardPivotMismatch
 pub tylertoo_core::ConfigError::ShardPivotMismatch::pivot: u8
 pub tylertoo_core::ConfigError::ShardPivotMismatch::range_pivot: u8

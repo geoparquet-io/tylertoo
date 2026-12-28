@@ -431,13 +431,6 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
             "no job sees the whole pyramid",
         ),
         (
-            "--no-simplification-of-shared-nodes with --max-zoom-simplify-factor",
-            options.export.shared_nodes
-                && (options.export.max_zoom_simplify_factor).is_some_and(|f| f > 0.0),
-            "a shard does not read every neighbour of a polygon that reaches past it, so \
-             their shared border could come out different at the maximum zoom",
-        ),
-        (
             "--gsd",
             matches!(options.convert.levels, LevelPlan::Gsds(_)),
             "the shards split a range of zooms",

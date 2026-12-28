@@ -623,6 +623,10 @@ impl TilesOptions {
         // data shard), where convert's own check would only say `--shard`
         // and `--save-plan` exclude each other.
         if let Some(job) = &self.shard {
+            let factor = self.export.max_zoom_simplify_factor;
+            if self.export.shared_nodes && factor.is_some_and(|f| f > 0.0) {
+                return Err(ConfigError::ShardPinsMaxZoom.into());
+            }
             if let Some(range) = job.range.filter(|r| r.pivot_zoom() != job.pivot_zoom) {
                 return Err(ConfigError::ShardPivotMismatch {
                     pivot: job.pivot_zoom,

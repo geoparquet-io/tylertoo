@@ -392,6 +392,15 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
+    /// One job of a sharded build that would pin the shared borders of the
+    /// maximum zoom, from the rows it reads alone (#548).
+    #[error(
+        "a sharded build cannot keep shared borders at the maximum zoom: a shard does not read \
+         every neighbour of a polygon that reaches past it, so their border could come out \
+         different. Drop --no-simplification-of-shared-nodes, or pass \
+         --max-zoom-simplify-factor 0"
+    )]
+    ShardPinsMaxZoom,
     /// An option `--shards` cannot be combined with (#548).
     #[error("--shards cannot be combined with {option}: {reason}")]
     #[non_exhaustive]

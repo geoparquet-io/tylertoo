@@ -2273,14 +2273,23 @@ pub(crate) fn list_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, InputError>
 }
 
 /// Expand a glob pattern to `.parquet` files: matched files filtered by
-/// extension, sorted lexicographically, deduplicated.
+/// extension, sorted lexicographically, deduplicated. Temporary files of
+/// tylertoo's are no input: another job of a sharded build may be writing
+/// them under the same tree (#548).
 pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, InputError> {
     let paths = glob::glob(pattern).map_err(|e| InputError::GlobPattern {
         pattern: pattern.to_string(),
         message: e.to_string(),
     })?;
+    let temporary = |path: &Path| {
+        let named = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(".tylertoo-");
+        path.iter().any(named) && !pattern.contains(".tylertoo-")
+    };
     let mut files = Vec::new();
     for entry in paths {
+        if temporary(entry.as_ref().map_or_else(|e| e.path(), PathBuf::as_path)) {
+            continue;
+        }
         // glob 0.3.3 dropped `impl From<GlobError> for io::Error` and 0.3.4
         // restored it, deprecating `into_error`. The floor in Cargo.toml is
         // 0.3.4 so that `into` is the one form that compiles warning-free.
@@ -2504,6 +2513,21 @@ mod tests {
             }
             other => panic!("expected NoParquetInputs, got {other:?}"),
         }
+    }
+
+    /// #548: a running shard, or one that was killed, is no input of another.
+    #[test]
+    fn a_glob_passes_over_temporary_files() {
+        let dir = tmpdir();
+        write_standard(&dir.path().join("in.parquet"), vec![1], false);
+        let work =
+            (dir.path()).join("out.pmtiles.build/.tylertoo-work-shard-0000-0123456789abcdef");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(".tylertoo-overview-x.parquet"), "half").unwrap();
+        std::fs::write(dir.path().join(".tylertoo-overview-y.parquet"), "half").unwrap();
+        let glob = |of: &Path| expand_glob(&format!("{}/**/*.parquet", of.display())).unwrap();
+        assert_eq!(glob(dir.path()), [dir.path().join("in.parquet")]);
+        assert_eq!(glob(&work).len(), 1, "one the pattern names is read");
     }
 
     #[test]

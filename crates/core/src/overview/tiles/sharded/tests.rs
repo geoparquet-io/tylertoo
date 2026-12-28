@@ -337,7 +337,7 @@ fn options_no_job_can_honour_are_refused_before_the_directory() {
         ("--plan", |o| o.convert.plan = Some("p".into())),
         ("--keep-overview", |o| o.keep_overview = Some("k".into())),
         ("--generate-variable", |o| o.export.variable_depth = true),
-        ("--no-simplification-of-shared-nodes with", |o| {
+        ("--no-simplification-of-shared-nodes", |o| {
             o.export.shared_nodes = true;
             o.export.max_zoom_simplify_factor = Some(0.25);
         }),

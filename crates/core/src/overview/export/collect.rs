@@ -1096,12 +1096,6 @@ pub(super) fn finest_level_pins(
             })
         },
     )?;
-    // #548: the whole build may have the memory, and would keep them.
-    if !fits && crate::overview::memory_limit::memory_is_a_share() {
-        return Err(ExportError::Io(std::io::Error::other(
-            "the shared-border pins need more than this shard's part of the memory",
-        )));
-    }
     let pins = fits
         .then(|| JunctionNodes::from_occurrences(occ))
         .filter(|p| !p.keys().is_empty());
