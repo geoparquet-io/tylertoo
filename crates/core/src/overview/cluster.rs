@@ -35,8 +35,7 @@
 //! level, leaving the cell with no present row ("orphan cell"). Orphan cells
 //! are resolved deterministically: the cell's features attach to the present
 //! point feature nearest (Euclidean) to the orphan cell's center, over every
-//! present point of the level, found by one scan over the present cells
-//! (ties broken by `Priority`, then input position). This keeps
+//! present point of the level, found through an R-tree (ties broken by `Priority`, then input position). This keeps
 //! the invariant *Σ `point_count` over a level's point rows = total source
 //! point count* whenever the level has at least one point row.
 //!
@@ -1431,8 +1430,7 @@ mod tests {
 
     /// #610: resolving an orphan `d` cells from the nearest present cell
     /// must not cost O(d^2). At d = 8000 the old ring search did ~2.6e8
-    /// hash lookups (75 s in a debug build); the scan is O(present cells),
-    /// here one.
+    /// hash lookups (75 s in a debug build); the R-tree does one lookup.
     #[test]
     fn far_orphan_resolves_without_quadratic_ring_search() {
         let cfg = AssignConfig {

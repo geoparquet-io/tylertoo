@@ -2373,12 +2373,10 @@ fn preflight_with_memory_limit(
             (selected_row_groups.as_ref(), selected_rows),
         )?;
         let price = match &assign {
-            AssignPath::Table(_)
-                if !options.accumulate.is_empty() || options.cluster_categories.is_some() =>
-            {
-                super::convert::Pass1Price::CLUSTERED
+            AssignPath::Table(_) => {
+                let categories = 2 * u32::from(options.cluster_categories.is_some());
+                super::convert::Pass1Price::clustered(options.accumulate.len() as u32 + categories)
             }
-            AssignPath::Table(_) => super::convert::Pass1Price::TABLE,
             AssignPath::Streamed {
                 bytes_per_row,
                 row_table_bytes,
@@ -6801,7 +6799,7 @@ pub(super) mod tests {
         assert_eq!(run(&summing, limit).unwrap(), Warned);
         assert_eq!(run(&summing, 2 * limit).unwrap(), Fits);
         let refusal = run(&summing, 1).unwrap_err().to_string();
-        assert!(refusal.contains("; × 4 ="), "{refusal}");
+        assert!(refusal.contains("; × 3.5 ="), "{refusal}");
     }
 
     // `Option` because every call site feeds an `Option<MemoryLimit>` parameter.

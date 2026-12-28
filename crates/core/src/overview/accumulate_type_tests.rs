@@ -211,6 +211,22 @@ fn a_sum_past_64_bits_is_refused() {
     assert_eq!(extreme("unsigned"), [Some(i128::from(u64::MAX))]);
 }
 
+/// Values are read by row and summed by feature: a row without a geometry
+/// leaves the two apart (#980).
+#[test]
+fn a_skipped_row_does_not_shift_the_sums() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let at = |d: f64| Some(Geometry::Point(Point::new(10.0 + d, 50.0 + d)));
+    let points = [at(0.0), None, at(1e-4), at(2e-4)];
+    let values = column(&DataType::Int64, &[1, 10, 100, 1000].map(Some));
+    let field = Field::new("n", DataType::Int64, true);
+    super::testutil::write_input_columns(&path("in"), &points, true, vec![(field, values)]);
+    let sum = options(&[("n", AccumulateOp::Sum)]);
+    convert_to_overviews(path("in"), path("out"), &sum).unwrap();
+    assert_eq!(published(&path("out"), "n")[0].1, [Some(1101)]);
+}
+
 /// A plan may hold a sum that no check has seen, from a build before #974.
 #[test]
 fn a_plan_with_a_sum_past_64_bits_is_refused() {

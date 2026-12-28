@@ -2495,7 +2495,7 @@ pub enum ConvertError {
     #[error("cluster invariant violated (spec §12.1): {0}")]
     ClusterInvariant(String),
     /// The level assignment's row state exceeds a hard cgroup limit.
-    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *clustered, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *cluster_sums, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
     Pass1MemoryExceeded {
         /// Exact footer row count.
@@ -2506,8 +2506,9 @@ pub enum ConvertError {
         bytes_per_row: u64,
         /// Whether that path is the streamed one, not the feature table.
         streamed: bool,
-        /// Whether what `--cluster` sums up raised the table path's price.
-        clustered: bool,
+        /// What the sums of clusters add to the table path's multiple: one for
+        /// each `--accumulate-attribute`, two for `--cluster-categories`.
+        cluster_sums: u32,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
         /// This run's line-coalescing ceiling, when enabled.
@@ -5700,6 +5701,8 @@ pub(super) struct Pass1Price {
     /// refuses a run; the rest is an estimate, which only warns.
     pub(super) required_per_row: u64,
     pub(super) factor: f64,
+    /// What [`clustered`](Self::clustered) added to `factor`.
+    cluster_sums: u32,
     pub(super) holds: &'static str,
 }
 
@@ -5709,17 +5712,23 @@ impl Pass1Price {
         bytes_per_row: PASS1_BYTES_PER_ROW,
         required_per_row: FeatureTable::BASE_BYTES_PER_ROW,
         factor: PASS1_RECOMMENDED_FACTOR,
+        cluster_sums: 0,
         holds: "the first-pass feature table at its largest",
     };
 
-    /// The table path with `--cluster` and what it sums up: two attributes and
-    /// the category counts took 40M points to 6,276 MiB, 164 B/row (#980).
-    /// 4 × 42 = 168. Counting the points alone costs no more than
-    /// [`TABLE`](Self::TABLE): 2,427 MiB there, and 2,368 without clusters.
-    pub(super) const CLUSTERED: Self = Self {
-        factor: 4.0,
-        ..Self::TABLE
-    };
+    /// The table path when clusters sum attributes or count categories: the
+    /// multiple grows by one, 42 B/row, for each attribute and by two for
+    /// the categories. Measured on 20M points in clumps (#980): 242 B/row with
+    /// two attributes, categories and a saved plan, priced at 273, and 358
+    /// with eight attributes, priced at 441. Points at shared places can cost
+    /// more: 697 in the first of these runs with every location doubled.
+    pub(super) fn clustered(sums: u32) -> Self {
+        Self {
+            factor: PASS1_RECOMMENDED_FACTOR + f64::from(sums),
+            cluster_sums: sums,
+            ..Self::TABLE
+        }
+    }
 
     /// The streamed path (#928) at its per-row floor
     /// (`assign_stream::streamed_bytes_per_row`). The table path's multiple
@@ -5733,18 +5742,17 @@ impl Pass1Price {
             bytes_per_row,
             required_per_row,
             factor: 1.5,
+            cluster_sums: 0,
             holds: "the streamed level assignment's row tables and working maps",
         }
     }
 
     /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
-    fn of(streamed: bool, clustered: bool, bytes_per_row: u64) -> Self {
+    fn of(streamed: bool, cluster_sums: u32, bytes_per_row: u64) -> Self {
         if streamed {
             Self::streamed(bytes_per_row, bytes_per_row)
-        } else if clustered {
-            Self::CLUSTERED
         } else {
-            Self::TABLE
+            Self::clustered(cluster_sums)
         }
     }
 
@@ -6071,7 +6079,7 @@ pub(super) fn preflight_pass1_memory(
                     estimated_bytes,
                     bytes_per_row: price.bytes_per_row,
                     streamed: price.holds != Pass1Price::TABLE.holds,
-                    clustered: price == Pass1Price::CLUSTERED,
+                    cluster_sums: price.cluster_sums,
                     limit_bytes,
                     coalesce_max_level_rows,
                 })
