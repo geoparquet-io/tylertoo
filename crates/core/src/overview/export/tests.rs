@@ -10,6 +10,8 @@ use geoarrow_array::GeoArrowArray;
 use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
 
+mod valve_properties;
+
 // The tests write their geometry and boxes in lon/lat: these shadow the
 // export's functions and place it on the plane first.
 
