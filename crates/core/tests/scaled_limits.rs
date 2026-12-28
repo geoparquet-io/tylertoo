@@ -7,10 +7,6 @@
 //!   `untrusted::byte_array_limit`: every path that sizes a batch reads the
 //!   scaled value from it, and the owner's reader fails a batch past it the
 //!   way arrow fails past the real one (`untrusted::check_byte_array_ceiling`).
-//!   The fix for #563 reached two of four reader paths (#606, #607 `validate`) because
-//!   only a >2 GiB file could show the other two. This replaces the
-//!   `#[ignore]`d test that wrote such a file (`input_set.rs`,
-//!   `open_stream_reads_a_real_oversized_row_group`).
 //! - the pass-1 memory floor (#543), the pass-2 sink budgets (#294) and the
 //!   export's partition-wave budget (#303): `TYLERTOO_AUTO_MEM_LIMIT_BYTES`,
 //!   the existing override, set to 1 MiB, so `auto` takes the bounded/spill

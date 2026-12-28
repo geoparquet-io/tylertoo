@@ -856,7 +856,7 @@ mod tests {
         assert!(mvt_layers(&[3 << 3, 0]).is_err(), "a varint layer field");
     }
 
-    /// Without `layers`, the JSON report is the pre-#825 shape exactly.
+    /// Without `layers`, the JSON report has no layer keys.
     #[test]
     fn json_without_layers_has_no_per_layer_key() {
         let report = StatsReport::default();

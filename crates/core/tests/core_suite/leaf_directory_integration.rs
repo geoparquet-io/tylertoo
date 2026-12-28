@@ -36,10 +36,8 @@ fn read_pmtiles_header(path: &Path) -> (usize, u64, u64) {
 /// `pmtiles` on `PATH`.
 ///
 /// Without the CLI a working copy skips the step, with a note. On CI (`CI`
-/// set, as GitHub Actions always does) a missing CLI FAILS: this check used
-/// to return `true` whenever the binary was absent, and no CI job installed
-/// it, so it verified nothing on every run (#779). The Test and Slow Tests
-/// jobs install the pinned go-pmtiles.
+/// set, as GitHub Actions always does) a missing CLI FAILS, so the check cannot
+/// pass by verifying nothing (#779).
 fn verify_with_pmtiles_cli(path: &Path) -> bool {
     let bin = std::env::var_os("PMTILES_BIN").unwrap_or_else(|| "pmtiles".into());
     let result = Command::new(&bin)
@@ -74,14 +72,8 @@ fn verify_with_pmtiles_cli(path: &Path) -> bool {
 /// A real-data conversion must leave a root directory small enough for the
 /// initial 16 KB range request, or `pmtiles-js` cannot open the archive.
 ///
-/// Runs the convert -> export chain **in process**. It used to shell out to
-/// `cargo run --release`, which was never exercised (#369: the fixture path
-/// resolved under `crates/core/`, so the test always skipped). Once it began
-/// running, that nested release build timed tarpaulin out — and it could
-/// never have contributed coverage anyway, since tarpaulin does not
-/// instrument a subprocess. In-process is faster, measurable, and tests the
-/// same invariant: the CLI was only ever a way to reach this chain, as the
-/// sibling property test below already assumes.
+/// Runs the convert -> export chain **in process**, so coverage sees it and no
+/// nested build runs (#369).
 #[test]
 fn test_real_data_conversion_keeps_the_root_directory_small() {
     use tylertoo_core::internal::overview::convert::{

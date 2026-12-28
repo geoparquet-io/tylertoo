@@ -1,11 +1,6 @@
 //! Pinned line-clipping outputs (#435).
 //!
-//! Line clipping used to go through `geo::BooleanOps::clip` — the copy of
-//! `i_overlay` 4.5.2 that `geo` 0.33 vendors — while polygon clipping already
-//! ran on our direct `i_overlay` 9 (`ioverlay_clip.rs`). #435 moves the line
-//! path onto the same engine. These tests pin the outputs the `geo` path
-//! produced, so the move is verifiably behaviour-preserving: every expected
-//! value below was captured from `main` before the switch, through the public
+//! These tests pin the outputs of the line clipper, through the public
 //! `clip::clip_geometry` entry point that export uses.
 //!
 //! Two layers:
@@ -17,17 +12,7 @@
 //!    tiles, buffered like export), pinned by feature/part/vertex counts and
 //!    an xxh3 over every output coordinate's bits.
 //!
-//! If a change to the line clipper moves any of these, the PR must say why
-//! (see `context/ARCHITECTURE.md`, "One boolean-ops engine").
-//!
-//! Re-pin history:
-//! - #435 (the switch itself): every hand-built case stayed coordinate-
-//!   identical. The two sweep digests moved — same kept/part/vertex counts,
-//!   but ~half the vertices differ by exactly one unit of `i_overlay`'s
-//!   float→integer grid (2^-34..2^-36 degrees, max 2.3e-10), four to five
-//!   orders of magnitude under an MVT unit at z14. The digests below are the
-//!   i_overlay-9 values; the pre-switch ones were
-//!   z12 `0xbb55_0c07_303c_8bbe` and z14 `0xd28a_ce50_39c3_0db2`.
+//! If a change to the line clipper moves any of these, the PR must say why.
 //!
 //! Run with:
 //!   `cargo nt --test core_suite line_clip_pinned:: --no-capture`

@@ -258,9 +258,8 @@ fn vertices_only_keeps_an_island_and_its_hole_alike() {
     assert_eq!(&donut.interiors()[0], island.exterior());
 }
 
-/// Without pins the sliver hole above is thinned as before #802: a hole
-/// keeps its source ring only when its thinned diagonal is under `tol`, so
-/// default max-zoom output (`--preset tippecanoe`) stays main's.
+/// Without pins the sliver hole above is thinned: a hole keeps its source ring
+/// only when its thinned diagonal is under `tol`.
 #[test]
 fn vertices_only_without_pins_keeps_the_hole_diagonal_gate() {
     let diagnostics = crate::diagnostics::Diagnostics::default();

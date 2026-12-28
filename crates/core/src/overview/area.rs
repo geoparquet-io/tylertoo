@@ -95,7 +95,6 @@ fn near_area<G: GeometryTrait<T = f64>>(
     // the rounding of `mercator_y`, a few units in the last place of 2e7 m and
     // of the latitude, and what the polynomial leaves out. Moving every vertex
     // by it moves the area by it times the rings' length at most.
-    // Measured against 40 digits: 2.4 nm at 45 degrees, 6.6 at 80.
     let vertex = 1e-8 + 1e-9 * s;
     let moved = vertex * (near.length + near.vertices * vertex);
     // Both sums' own rounding.

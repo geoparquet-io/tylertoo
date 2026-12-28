@@ -1,14 +1,10 @@
 //! Read a PMTiles v3 archive without loading it: header + directories only,
 //! tile bodies fetched by offset on demand.
 //!
-//! The pyramid merge used to `std::fs::read` every band archive whole. That
-//! is fine for a hand-built band and hopeless for a shard of a sharded build
-//! (#498), where one input is tens of gigabytes — the merge would need the
-//! whole shard set resident just to copy blobs between two files. An archive's
-//! *directories*, though, stay small whatever the archive weighs: a dense
-//! z0-z14 pyramid indexes ~3.6e8 tiles in a few megabytes of delta-encoded
-//! varints, and #417's ceilings bound even a hostile one. So the index is read
-//! eagerly and everything else is a positioned read.
+//! A shard of a sharded build (#498) can be tens of gigabytes, but an archive's
+//! *directories* stay small whatever the archive weighs, and #417's ceilings
+//! bound even a hostile one. So the index is read eagerly and everything else
+//! is a positioned read.
 //!
 //! [`ArchiveIndex`] is that reader. It owns the `File`, the parsed
 //! [`Header`], the fully expanded directory entries (root, with leaf
@@ -18,9 +14,8 @@
 //! read when a caller asks for them, so a merge can index several archives at
 //! once and still touch each tile body exactly once.
 //!
-//! Every resource ceiling and error message the pyramid reader grew under
-//! \#417 lives here now, so both readers — and any future one — inherit them
-//! rather than re-deriving them.
+//! Every resource ceiling and error message of the archive readers (#417) lives
+//! here, so each reader inherits them rather than re-deriving them.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -347,13 +342,10 @@ pub struct ArchiveIndex {
 /// compression: the one place an archive's metadata bytes are read, shared
 /// by [`ArchiveIndex::open`] and [`ArchiveIndex::read_metadata_only`].
 fn read_metadata_raw(src: &FileBytes, header: &Header, path: &Path) -> Result<Vec<u8>> {
-    // Capped before the allocation, like `ArchiveIndex::open`'s directory
-    // reads (#417/#510): `json_metadata_length` is archive-supplied and bounded
-    // only by the file, so a header claiming 256 MiB of metadata used to
-    // make `open` allocate that much — per input, and a merge opens every
-    // shard at once — and then SUCCEED, holding it raw for the index's
-    // lifetime. `metadata_json` decompresses it under the same ceiling, so
-    // a larger compressed block cannot be legitimate metadata.
+    // Capped before the allocation, like `ArchiveIndex::open`'s directory reads
+    // (#417/#510): `json_metadata_length` is archive-supplied and bounded only
+    // by the file. `metadata_json` decompresses it under the same ceiling, so a
+    // larger compressed block cannot be legitimate metadata.
     if header.json_metadata_length > MAX_INTERNAL_BYTES {
         return Err(ArchiveError::MetadataTooLarge {
             path: path.to_path_buf(),
@@ -659,20 +651,12 @@ impl ArchiveIndex {
     /// tiles the directory addresses -- `None` when the archive holds no
     /// tiles at all.
     ///
-    /// This is the archive's *actual* content, as opposed to
-    /// `header().min_zoom..=header().max_zoom`. Between #380/#390 and
-    /// #529/#522, `header()`'s own zoom range could also be a *declaration*
-    /// widened over an empty zoom (`set_declared_min_zoom`/
-    /// `set_declared_max_zoom`) so a client saw the range it was told to
-    /// expect even where nothing was written -- but `go-pmtiles verify`
-    /// rejects a header wider than the archive's actual tiles, so tylertoo's
-    /// own writer no longer produces one; a declaration now only reaches
-    /// `vector_layers[].minzoom`/`maxzoom`. An externally produced archive
-    /// can still carry a genuinely mismatched header, though, so the pyramid
-    /// band contract (#514) keys off this method rather than `header()`: a
-    /// widened header can no longer make an empty band look like a
-    /// legitimate subrange, and an honest, narrow header can no longer make a
-    /// band that fully covers the archive's real tiles look like an error.
+    /// This is the archive's *actual* content. tylertoo's own writer keeps the
+    /// header honest and puts a wider declared range only in
+    /// `vector_layers[].minzoom`/`maxzoom`, because `go-pmtiles verify` rejects
+    /// a header wider than the archive's actual tiles. An externally produced
+    /// archive can still carry a mismatched header, so the pyramid band
+    /// contract (#514) keys off this method rather than `header()`.
     ///
     /// Free of any run-length-expansion cost beyond [`Self::tile_id_range`]:
     /// tile ids are Hilbert-curve blocks per zoom, monotonic in zoom, so the
@@ -884,10 +868,9 @@ impl RunIter<'_> {
 /// order. A repeat inside one source is passed through, adjacent to its twin,
 /// for the caller's duplicate check to refuse.
 ///
-/// Holds one look-ahead tile per source and nothing else (#403): the pyramid's
-/// shared-zoom merge used to index every tile id of every band before writing
-/// one, which is O(tiles) where this is O(sources). Sources are first pulled
-/// on the first [`Iterator::next`].
+/// Holds one look-ahead tile per source and nothing else (#403), so it is
+/// O(sources), not O(tiles). Sources are first pulled on the first
+/// [`Iterator::next`].
 ///
 /// An `Err` from a source is handed out with that source's index, after every
 /// tile already popped, and ends the merge.
@@ -1297,10 +1280,8 @@ mod tests {
         assert!(out[2].1.as_ref().unwrap_err().contains("past end of range"));
     }
 
-    /// #403's memory claim, as a checked fact rather than a comment: the
-    /// merge holds one look-ahead per source, never a source's whole stream.
-    /// The pyramid's shared-zoom merge used to index every tile id of every
-    /// band before writing one.
+    /// #403's memory claim, as a checked fact rather than a comment: the merge
+    /// holds one look-ahead per source, never a source's whole stream.
     #[test]
     fn merged_tiles_pull_at_most_one_tile_ahead_per_source() {
         use std::cell::Cell;

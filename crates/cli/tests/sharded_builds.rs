@@ -649,10 +649,9 @@ fn export_zoom_ceiling_emits_only_the_coarse_half() {
 /// A shard prunes its input to the row groups within nine pivot tiles
 /// (2,304 px, #768) of its range; a buffer wider than that could pull geometry into one
 /// of its tiles from a row group it never read, and the tile would come out
-/// missing geometry the monolithic run has (#498). Since #433 every export is
-/// capped at one tile width (256 px), which sits inside that margin, so the
-/// one cap covers both: a sharded export past it gets the same refusal as an
-/// unsharded one, and the refusal names the cap that actually applies.
+/// missing geometry the monolithic run has (#498). Every export is capped at
+/// one tile width (256 px), which sits inside that margin, so a sharded export
+/// past it gets the same refusal as an unsharded one.
 #[test]
 fn a_tile_buffer_wider_than_the_cap_is_refused_sharded_or_not() {
     let dir = tempfile::tempdir().expect("tempdir");

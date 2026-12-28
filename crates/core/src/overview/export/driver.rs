@@ -906,9 +906,9 @@ pub(super) fn injected_fault(
 /// level in order, as the serial loop does: the coarse levels' shared store's wave,
 /// a multi-wave level's one-level store (#740, filled as the level starts),
 /// or one [`collect_wave`] read. Each collected wave then encodes in its own
-/// Rayon task while the next one is collected, so a z3 tile no longer waits
-/// for the z2 tiles to finish, and a wave's valve tail no longer idles the
-/// pool until the next wave is read (#817).
+/// Rayon task while the next one is collected, so a z3 tile does not wait for
+/// the z2 tiles to finish, and a wave's valve tail does not idle the pool until
+/// the next wave is read (#817).
 ///
 /// [`InFlight`] bounds the members collected and not yet encoded, and under
 /// `auto` and `speed` the encoded tiles still waiting to be written. Under
@@ -2216,16 +2216,6 @@ pub(super) fn finish_level(
 /// `clustered: true` (#506) — the derived header flag from #501 comes out
 /// true because the bytes really are laid out that way, not because it is
 /// asserted.
-///
-/// DIVERGENCE FROM the pre-#506 key: this used to be the row-major pack
-/// `(x << 32) | y`, chosen only to preserve a specific historical byte
-/// layout. Switching to the tile id changes that layout (tile data now lands
-/// in Hilbert order, which is spatially compact rather than column-striped)
-/// but is otherwise a drop-in replacement — every consumer only ever compared
-/// keys or looked one up, never split it into `x`/`y` bit-fields, except
-/// [`plan_partitions`] and [`encode_members`]/[`tile_mvt`] (test-only), which
-/// now decode a key back to `(x, y)` via
-/// [`crate::pmtiles_writer::tile_id_to_zxy`] instead of unpacking bits.
 #[inline]
 pub(super) fn tile_key(x: u32, y: u32, zoom: u8) -> u64 {
     crate::pmtiles_writer::tile_id(zoom, x, y)

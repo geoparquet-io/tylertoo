@@ -9,9 +9,8 @@
     git diff --name-only B H | bench_list.py codspeed
                                       the CodSpeed benches those paths can move
     bench_list.py noisy               --noisy globs for criterion_gate.py, one per line
-    bench_list.py docs                rewrite the DEVELOPMENT.md bench table
     bench_list.py check               exit 1 unless the list, crates/core/Cargo.toml,
-                                      the exemptions and the table agree
+                                      and the exemptions agree
 
 Bench lists print space-separated, in benches.toml order.
 """
@@ -27,8 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCHES = "crates/core/benches/benches.toml"
 EXEMPTIONS = "ci/exemptions.toml"
 CARGO = "crates/core/Cargo.toml"
-DOC = "DEVELOPMENT.md"
-REGION = re.compile(r"(<!-- generated:bench-list -->\n).*?(<!-- /generated -->)", re.S)
 
 
 def load(root: Path = ROOT) -> tuple[dict, dict]:
@@ -63,24 +60,6 @@ def select(benches: dict, ex: dict, changed: list[str]) -> list[str]:
     ]
 
 
-def table(benches: dict, ex: dict) -> str:
-    rows = [
-        "| Bench | Kind | Weekly gate | CodSpeed | Covers |",
-        "|---|---|---|---|---|",
-    ]
-    for name, b in benches["bench"].items():
-        on = [
-            "yes" if name not in ex.get(s, {}) else "no" for s in ("weekly", "codspeed")
-        ]
-        rows.append(f"| `{name}` | `{b['kind']}` | {on[0]} | {on[1]} | {b['covers']} |")
-    return "\n".join(rows) + "\n"
-
-
-def render_doc(root: Path, benches: dict, ex: dict) -> tuple[str, str]:
-    text = (root / DOC).read_text()
-    return text, REGION.sub(lambda m: m[1] + table(benches, ex) + m[2], text)
-
-
 def problems(root: Path = ROOT) -> list[str]:
     benches, ex = load(root)
     listed = set(benches["bench"])
@@ -109,12 +88,7 @@ def problems(root: Path = ROOT) -> list[str]:
                 f"{name} is syscall-dominated but runs on CodSpeed: add [codspeed.{name}] to {EXEMPTIONS}"
             )
         if not b.get("covers"):
-            errs.append(f"{name}: no `covers` text for {DOC}")
-    text, want = render_doc(root, benches, ex)
-    if not REGION.search(text):
-        errs.append(f"{DOC} has no <!-- generated:bench-list --> region")
-    elif text != want:
-        errs.append(f"{DOC} bench table is stale: run scripts/bench_list.py docs")
+            errs.append(f"{name}: no `covers` text in {BENCHES}")
     return errs
 
 
@@ -129,9 +103,6 @@ def main(argv: list[str]) -> int:
         print(" ".join(select(benches, ex, sys.stdin.read().split())))
     elif cmd == "noisy":
         print("\n".join(ex.get("noisy", {})))
-    elif cmd == "docs":
-        _, want = render_doc(ROOT, benches, ex)
-        (ROOT / DOC).write_text(want)
     elif cmd == "check":
         errs = problems()
         for e in errs:

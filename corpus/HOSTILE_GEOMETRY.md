@@ -1,7 +1,6 @@
 # Hostile-geometry clipping evaluation — i_overlay vs wagyu-rs (#205)
 
-The scorecard behind the clipping-engine decision in
-`context/ARCHITECTURE.md` ("Decision Record: Clipping engine (#205)").
+The scorecard behind the clipping engines in `crates/core/src/clip.rs`.
 Snapshot of `target/hostile_geometry_eval/SCORECARD.md` from the
 `full_scorecard` run on 2026-09-27 (release build, wagyu columns folded in
 from `corpus/hostile_wagyu`), plus the criterion bench. Re-run instructions

@@ -73,7 +73,7 @@ struct Cli {
     // DIVERGENCE FROM TIPPECANOE: its `-q` also silences warnings ("Work
     // quietly instead of reporting progress or warning messages"). Ours
     // keeps them: several report data loss that a quiet run should still
-    // show. See context/ARCHITECTURE.md.
+    // show.
     /// Print only warnings and errors. The output of `stats` and `validate`
     /// still prints.
     #[arg(short, long, global = true)]
@@ -2901,8 +2901,7 @@ mod tests {
         assert!(resolve_shard_job(Some("0/2"), Some(&path), 2).is_err());
     }
 
-    /// Every subcommand clap knows is left alone by the bare-form rewrite,
-    /// and the names it used to hard-code still are.
+    /// Every subcommand clap knows is left alone by the bare-form rewrite.
     #[test]
     fn bare_form_rewrite_leaves_every_subcommand_alone() {
         let mut names: Vec<String> = Cli::command()
@@ -3028,7 +3027,7 @@ mod tests {
         )
         .is_ok());
 
-        // A single remote object keeps the historical download-first pointer.
+        // A single remote object gets the download-first pointer.
         let err =
             require_single_local_file(std::path::Path::new("s3://bucket/file.parquet"), "validate")
                 .unwrap_err()
@@ -3639,7 +3638,7 @@ mod tests {
             tylertoo_core::internal::overview::export::PARTITION_WAVE_AUTO
         );
         assert_eq!(parse_partition_wave("AUTO").unwrap(), 0);
-        // Explicit positive integers pass through (6 keeps the old behavior).
+        // Explicit positive integers pass through.
         assert_eq!(parse_partition_wave("6").unwrap(), 6);
         assert_eq!(parse_partition_wave("32").unwrap(), 32);
         // Explicit 0 is rejected (use `auto`); non-numeric is rejected.
@@ -3824,9 +3823,7 @@ mod tests {
     }
 
     /// #364: a ladder implies collapse-to-point, and that is applied in CORE so
-    /// every caller gets it — the CLI is not the only entry point, and the
-    /// Python bindings previously lost the entire coarsest level to the drop
-    /// default. `--collapse-square` still wins.
+    /// every caller gets it. `--collapse-square` still wins.
     #[test]
     fn a_ladder_implies_collapse_to_point_for_every_caller() {
         use tylertoo_core::internal::overview::simplify::CollapseMode;
@@ -3998,7 +3995,7 @@ mod tests {
             .validate()
             .unwrap();
         // Rules that hold for the flags themselves fire while building.
-        // A NaN class rank (b8fa58a): refused by core's parser.
+        // A NaN class rank: refused by core's parser.
         let err = parse_tiles(&["--class-rank", "k:a=nan"])
             .tuning
             .build_convert_options(levels(), None)
@@ -4291,9 +4288,8 @@ mod tests {
         assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 
-    /// #510 review, S3-6: an output path in a directory that does not exist
-    /// used to surface only after the merge had read every input. Core's
-    /// output preflight probes it up front, like `--work-dir`.
+    /// #510 review, S3-6: an output path in a directory that does not exist is
+    /// refused up front by core's output preflight, like `--work-dir`.
     #[test]
     fn output_preflight_rejects_a_missing_directory_and_keeps_existing_files() {
         let dir = tempfile::tempdir().unwrap();

@@ -510,7 +510,7 @@ pub(crate) fn geo_statistics_bounds(
 /// Tier 1 applies the same rule from inside
 /// [`extract_row_group_bounds_from_metadata`], which resolves the column
 /// itself and asks [`parse_covering_metadata`] for THAT column's covering
-/// (#519 — it used to accept any column's, `primary_column` or not).
+/// (#519).
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn extract_row_group_bounds_tiered(
     metadata: &ParquetMetaData,
@@ -1979,10 +1979,8 @@ mod tests {
     /// #519: the centroids sit at (100..110, 60..70); the shapes they
     /// summarize span the whole world for all pruning knows, because
     /// `geom_shape` declares no covering. A bbox over the shapes must KEEP
-    /// the row group. Tier 1 used to take the `centroid` covering (first
-    /// column with one, `primary_column` absent) and prune the row group
-    /// away — the reader would have found the features, pruning never let it
-    /// look.
+    /// the row group. Taking the `centroid` covering instead (the first column
+    /// with one) would prune features the reader should have found.
     #[test]
     fn tier1_ignores_another_columns_covering() {
         let metadata = metadata_with_centroid_covering((100.0, 60.0, 110.0, 70.0));

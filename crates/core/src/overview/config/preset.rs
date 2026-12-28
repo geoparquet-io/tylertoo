@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn an_unknown_preset_names_the_known_ones() {
-        let err = keywords::tiles(map(json!({"preset": "planetiler"}))).unwrap_err();
+        let err = keywords::tiles(map(json!({"preset": "unknown"}))).unwrap_err();
         assert!(err.to_string().contains("tippecanoe"), "{err}");
     }
 }

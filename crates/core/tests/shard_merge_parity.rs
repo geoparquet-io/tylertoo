@@ -680,8 +680,8 @@ fn assert_floors_change_tiles_past_the_pivot(
 /// NOTE what is deliberately NOT asserted: the two FILES are not equal byte
 /// for byte. The merged one is assembled from N archives, so its directory
 /// layout, its dedup accounting and its tile ORDER within a zoom differ, and
-/// (today) it carries no tilestats. Tile bodies are identical; the container
-/// is not. See `docs/reference/tuning.md` (Memory and speed).
+/// (today) it carries no tilestats. Tile bodies are identical; the container is
+/// not.
 fn assert_archive_metadata_matches(mono: &Path, merged: &Path, shards: usize) {
     let (want_h, got_h) = (
         ArchiveIndex::open(mono)
@@ -1217,11 +1217,7 @@ fn sharded_build_matches_monolithic_when_shards_prune_row_groups() {
 /// means `coalesce_lines` ON, the way an operator actually runs it.
 ///
 /// A polygon dataset produces no chains, so the plan's coalesce section is
-/// present and EMPTY. The re-addressing used to assert that section absent,
-/// which held in release (assertions compiled out) and panicked in every
-/// debug build of the ordinary workflow. Byte parity under defaults is what
-/// proves the fixed predicate is the right one rather than merely a quieter
-/// one.
+/// present and EMPTY, and the re-addressing must accept that.
 #[test]
 fn sharded_build_matches_monolithic_under_default_options() {
     assert_sharded_build_matches_monolithic(&grid(), grid_build(3, Flavor::Defaults));

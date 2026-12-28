@@ -712,8 +712,7 @@ fn tippecanoe_style_root(entries: &[tylertoo_core::internal::pmtiles_writer::Dir
 
 /// Decode an archive whose root directory points at leaf directories using
 /// the spec's contiguous-offset encoding — the layout tippecanoe and
-/// go-pmtiles produce, and the one that failed with "incomplete deflate
-/// stream" before #377. The archive is synthesized here: our writer supplies
+/// go-pmtiles produce (#377). The archive is synthesized here: our writer supplies
 /// the leaves and tile data, and the root is rewritten by hand.
 #[test]
 fn decode_reads_foreign_root_with_contiguous_leaf_offsets() {

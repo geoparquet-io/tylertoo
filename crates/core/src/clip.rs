@@ -6,7 +6,7 @@
 //! # Tippecanoe Alignment
 //!
 //! This module matches tippecanoe's clipping behavior:
-//! - **Buffer**: Default 8 pixels (configurable via `--buffer` in tippecanoe)
+//! - **Buffer**: Configurable, like `--buffer` in tippecanoe
 //!   Buffer is measured in "screen pixels" where 1 pixel = 1/256th of tile width
 //! - **Clipping method**: Features are clipped to tile boundary + buffer zone
 //! - **Duplication**: Features may appear in multiple tiles if they span boundaries
@@ -40,8 +40,7 @@ use crate::ioverlay_clip;
 use crate::sutherland_hodgman;
 use crate::tile::TileBounds;
 
-/// Default buffer in pixels (matches tippecanoe's common usage)
-/// Tippecanoe default is 5, but CLAUDE.md specifies 8 for this project
+/// Default buffer in pixels.
 pub const DEFAULT_BUFFER_PIXELS: u32 = 8;
 
 /// Default tile extent in pixels
@@ -129,9 +128,8 @@ fn has_self_intersecting_edges(coords: &[Coord<f64>]) -> bool {
         return false;
     }
 
-    // Degenerate (zero-length) edges are skipped, as the old pairwise scan
-    // skipped them. The robust `line_intersection` check keeps the pair set
-    // the geo sweep used to test (#241), so the verdict is unchanged.
+    // Degenerate (zero-length) edges are skipped. The robust
+    // `line_intersection` check keeps the verdict of a pairwise scan (#241).
     let degenerate =
         |l: &Line<f64>| (l.start.x - l.end.x).abs() < 1e-10 && (l.start.y - l.end.y).abs() < 1e-10;
     any_edge_pair(coords, |a, b| {
@@ -295,9 +293,8 @@ pub fn clip_geometry(
     buffer: f64,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Option<Geometry<f64>> {
-    // Backward-compatible entry point: validate simplicity per clip (the
-    // pre-#237 behavior). Hot export paths should call `clip_geometry_simple`
-    // with a per-feature `assume_simple` flag instead.
+    // Validate simplicity per clip. Hot export paths should call
+    // `clip_geometry_simple` with a per-feature `assume_simple` flag instead.
     clip_geometry_simple(geom, bounds, buffer, false, false, diagnostics)
 }
 
@@ -319,9 +316,9 @@ pub fn clip_geometry(
 /// clip runs an edge along the tile boundary keeps the (cheap) S-H result
 /// instead of routing to `i_overlay`. For simple rings that S-H "bridge" is a
 /// self-touching ring that is area- and fill-equivalent to `i_overlay`'s split
-/// under nonzero winding (measured — see `fastpath_u_render_equivalent`), so this
-/// removes the ~94% fine-zoom `i_overlay` fallback without changing rendered
-/// output. On non-simple inputs the gate always runs, preserving the #94 fix.
+/// under nonzero winding (see `fastpath_u_render_equivalent`), so this skips
+/// most fine-zoom `i_overlay` fallbacks without changing rendered output. On
+/// non-simple inputs the gate always runs (#94).
 pub fn clip_geometry_simple(
     geom: &Geometry<f64>,
     bounds: &TileBounds,
@@ -610,8 +607,8 @@ fn clip_polygon(
     // `has_boundary_connecting_edges` gate, but ONLY when `assume_simple` — for a
     // ring proven simple, S-H's boundary-following "bridge" is a self-touching
     // ring that is area- and fill-identical to the i_overlay result under nonzero
-    // winding (measured: `fastpath_u_render_equivalent`), so the fallback is pure
-    // wasted work. On non-simple inputs the gate always runs, preserving #94.
+    // winding (see `fastpath_u_render_equivalent`), so the fallback is wasted
+    // work. On non-simple inputs the gate always runs (#94).
     let skip_boundary = assume_simple && skip_boundary_fallback;
     match &sh_result {
         Some(Geometry::Polygon(p)) => {
@@ -1218,10 +1215,9 @@ mod tests {
 
     #[test]
     fn large_simple_ring_not_self_intersecting() {
-        // A large convex ring (regular polygon approximating a circle), far
-        // above the old cap, must be reported simple. This guards the sweepline
-        // against false positives at scale and confirms it stays fast where the
-        // old O(n²) scan would have stalled (issue #241).
+        // A large convex ring (regular polygon approximating a circle) must be
+        // reported simple. This guards the sweepline against false positives at
+        // scale and confirms it stays fast there (#241).
         let n = 20_000usize;
         let mut ring: Vec<Coord<f64>> = (0..n)
             .map(|i| {
@@ -1832,7 +1828,7 @@ mod tests {
     // through lng 0 — NOT two slivers at the antimeridian. These tests PIN
     // what export-time clipping does with such a geometry: every tile in the
     // world row intersects it ("smearing"). Documenting current behavior,
-    // not desired behavior. See `context/ANTIMERIDIAN.md`.
+    // not desired behavior.
 
     /// A polygon with vertices at lng ±179.9 — intended by the data author as
     /// a 0.2°-wide feature crossing the antimeridian, but stored (verbatim)

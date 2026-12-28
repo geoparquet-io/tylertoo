@@ -665,7 +665,7 @@ pub struct ConvertSyntax {
     pub collapse_square: bool,
     /// Drop polygons too small for a level instead of replacing them with
     /// placeholder squares: smaller files, but a polygon coverage shows holes
-    /// at coarse zooms (the default before #745).
+    /// at coarse zooms.
     #[cfg_attr(feature = "cli", arg(long, help_heading = "Generalization"))]
     pub no_collapse: bool,
     /// Polygon representation by zoom band: comma-separated

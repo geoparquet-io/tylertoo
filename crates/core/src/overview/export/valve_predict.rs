@@ -471,9 +471,7 @@ impl ValveFloors {
 /// The most Chebyshev rings a tile's need reaches (#768). A floor fades by
 /// `1 / --valve-max-step` a ring and stops where it no longer constrains a
 /// tile ([`no_op_floor`]); at the default step of 2 a drop floor is back to
-/// keep-all within 8 rings for any tile keeping 1/256 of its points or
-/// more, the reach the prototype measured (step p95 about ln 2 at every
-/// zoom on France and planet points).
+/// keep-all within 8 rings for any tile keeping 1/256 of its points or more.
 ///
 /// A shard holds every row within `shard::SHARD_READ_MARGIN_TILES` pivot
 /// tiles of its range, which must cover this many rings plus a tile buffer

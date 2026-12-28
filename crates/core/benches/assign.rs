@@ -5,8 +5,8 @@
 //! `assign_scaling.rs` (#534/#564) profiles at dataset scale with a manual
 //! wall-clock harness. This bench is the small, CI-budget-friendly sibling:
 //! one fixed-size synthetic feature set, run under criterion's own
-//! statistics so it slots into the critcmp/`--baseline` regression workflow
-//! (see DEVELOPMENT.md). It is not a substitute for `assign_scaling`'s
+//! statistics so it slots into the critcmp/`--baseline` regression workflow.
+//! It is not a substitute for `assign_scaling`'s
 //! thread-count curve — that harness stays a manual `cargo bench --bench
 //! assign_scaling` run, not a criterion target.
 //!
