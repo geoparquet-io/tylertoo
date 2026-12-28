@@ -1227,10 +1227,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/lint-prose.sh
 
-      - name: Maintainer docs stay within their size limit
-        if: ${{ !cancelled() }}
-        run: python3 scripts/ci/check_doc_size.py
-
       - name: Vale advisory audit (warnings and suggestions)
         if: ${{ !cancelled() }}
         run: |

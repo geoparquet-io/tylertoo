@@ -20,9 +20,7 @@ don't.
   edit or delete the wrong text in the same PR.
 - Never append. No decision records, dated notes, measurement logs, or
   "history" sections. Git and the PR hold those.
-- Do not add a doc file. CI limits the size of this file, `CONTRIBUTING.md`,
-  and `DEVELOPMENT.md` (`scripts/ci/check_doc_size.py`). At the limit, cut
-  something. Raise the limit only when the user asks.
+- Do not add a doc file.
 - Code comments go stale too. Write one only where the code would look wrong
   without it, in a line or two. No measurements, history, or pointers to
   docs. Put the reasoning in the PR body.

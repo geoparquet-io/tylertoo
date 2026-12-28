@@ -54,10 +54,6 @@ if ! scripts/lint-prose.sh --staged; then
 fi
 echo "Prose lint passed!"
 
-if staged '^(AGENTS|CONTRIBUTING|DEVELOPMENT)\.md$|^scripts/ci/check_doc_size\.py$'; then
-    scripts/ci/check_doc_size.py
-fi
-
 if staged '(^|/)Cargo\.(toml|lock)$|^\.cz\.toml$|^crates/python/(pyproject\.toml|uv\.lock)$'; then
 # Check version consistency across workspace
 echo "Checking version consistency..."

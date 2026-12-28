@@ -25,7 +25,7 @@ fixture skip locally and fail in CI. Run the submodule command again when its
 pointer moves.
 
 The pre-commit hook checks only what you staged: Rust formatting and clippy,
-prose, doc size, versions, and lockfiles. It also copies `README.md` and
+prose, versions, and lockfiles. It also copies `README.md` and
 `NOTICE` into the crates.
 
 ## How it works
@@ -144,7 +144,6 @@ Python jobs. macOS runs nightly; to run everything on a branch, use
 | Doctests | `cargo test --all-features --doc` |
 | Gate scripts | The `gate-scripts` job in `ci.yml` |
 | Workflows | `uvx zizmor==1.26.1 --min-severity low .github/workflows .github/actions` |
-| Doc size | `scripts/ci/check_doc_size.py` |
 
 Configuration sits beside each tool: `clippy.toml`, `deny.toml`,
 `.jscpd.json`, and `codecov.yml`. `ci/exemptions.toml` lists every exemption
@@ -301,7 +300,7 @@ stay.
 | `AGENTS.md` | Rules for agents that the other three don't cover |
 | `docs/` | The site, for people who use tylertoo |
 
-Edit these in place, and don't add another. CI limits their size.
+Edit these in place, and don't add another.
 
 A test runs whatever a page shows. Tutorials are scripts in `examples/*/`, and
 their READMEs show each script and its output verbatim. The CLI and Python
