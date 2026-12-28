@@ -641,6 +641,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::{mvt::TileProjector, tile::TileBounds};
 
     #[test]
     fn a_ring_of_one_vertex_keeps_it() {
@@ -773,19 +774,35 @@ mod tests {
         }
 
         /// Snap, then round to tile units: the same unit as rounding once, at
-        /// every zoom of the pyramid the grid was cut for.
+        /// every zoom of the pyramid the grid was cut for, and in each tile
+        /// that may hold the position in its buffer.
         #[test]
         fn a_snap_never_changes_the_tile_unit(
             zoom in 0..=30u8, up in 0..=30u8, bits in 9..=12u32, c in position(),
+            quarters in prop::option::of((-9..=9i32, -9..=9i32)),
         ) {
             let grid = Grid::for_tiles(zoom, 1 << bits);
-            let z = zoom.saturating_sub(up);
-            let units = 2f64.powi(i32::from(z) + bits as i32) / WORLD;
-            let unit = |c: Coord<f64>| {
-                // Half-up on the south-growing axis, as on x.
-                ((c.x * units + 0.5).floor(), (-c.y * units + 0.5).floor())
+            let width = WORLD / 2f64.powi(i32::from(zoom.saturating_sub(up)));
+            let unit = width / f64::from(1u32 << bits);
+            // The tile corner by `c`, and maybe a position on quarter units by it.
+            let near = |v: f64| (v / width).round() * width;
+            let corner = coord! { x: near(c.x), y: near(c.y) };
+            let c = quarters.map_or(c, |(x, y)| {
+                corner + coord! { x: f64::from(x), y: f64::from(y) } * (unit / 4.0)
+            });
+            let units = |west: f64, south: f64, c: Coord<f64>| {
+                let tile = TileBounds::new(west, south, west + width, south + width);
+                TileProjector::new(&tile, 1 << bits).round(c.x, c.y)
             };
-            prop_assert_eq!(unit(grid.snap(c)), unit(c));
+            let (east, south) = units(corner.x, corner.y - width, c);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let west = corner.x - f64::from(dx) * width;
+                let bottom = corner.y - f64::from(1 - dy) * width;
+                let got = units(west, bottom, c);
+                prop_assert_eq!(units(west, bottom, grid.snap(c)), got);
+                // The tiles that share the corner draw the position in one place.
+                prop_assert_eq!(got, (east + (dx << bits), south + (dy << bits)));
+            }
         }
 
         /// Data that reached the export as metres lands where the same data
