@@ -8,6 +8,7 @@ use prost::Message;
 
 use super::*;
 use crate::archive_index::ArchiveIndex;
+use crate::diagnostics::Diagnostic;
 use crate::merge::{merge_shards, MergeOptions};
 use crate::overview::export::{ExportOptions, SizeValve, ValveScope};
 use crate::overview::once_shard_tests::tiles;
@@ -256,6 +257,10 @@ fn write_uneven(path: &Path) {
     write_input_with_column(path, &geoms, "crop", Arc::new(crops), Some(20));
 }
 
+fn empties(event: &Diagnostic) -> bool {
+    matches!(event, Diagnostic::EmptyLevels { .. })
+}
+
 /// Layers that a job draws nothing of, or that no job does.
 #[test]
 fn layers_absent_from_some_jobs() {
@@ -267,6 +272,7 @@ fn layers_absent_from_some_jobs() {
         panic!("{coarse:?}");
     };
     assert_eq!(coarse.empty_layers, ["bare", "specks"]);
+    assert!(coarse.diagnostics.iter().any(empties), "{coarse:?}");
     let absent: Vec<Vec<String>> = fleet
         .merge("plan")
         .into_iter()
@@ -306,6 +312,7 @@ fn a_job_without_any_layer_is_empty() {
     };
     assert_eq!((coarse.min_zoom, coarse.max_zoom), (0, PIVOT - 1));
     assert_eq!(coarse.input_rows, 40);
+    assert!(coarse.diagnostics.iter().any(empties), "{coarse:?}");
     let empty = |o: &&TilesOutcome| matches!(o, TilesOutcome::EmptyShard(_));
     assert!(fleet.merge("plan").iter().filter(empty).count() > 0);
     // `merge` takes nothing from an archive without tiles, its zooms included.

@@ -442,11 +442,8 @@ fn the_reports_add_up() {
         ];
         job(here.to_vec())
     };
-    let jobs = [
-        job(vec![fact.clone(), advice.clone(), empty(9)]),
-        shard(3),
-        shard(4),
-    ];
+    let coarse = vec![fact.clone(), advice.clone(), empty(9), empty(9)];
+    let jobs = [job(coarse), shard(3), shard(4)];
     let all = added_up(&jobs);
     assert_eq!(all.len(), 5, "{all:?}");
     for event in [fact, shed(7), advice, skipped, empty(9)] {

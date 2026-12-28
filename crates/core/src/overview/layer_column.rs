@@ -1091,6 +1091,8 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
         })
     };
     let mut unplanned = Vec::new();
+    // What the layers without a report of their own have to say.
+    let mut unreported = Vec::new();
     for (i, layer) in layers.staged.iter().enumerate() {
         if !layer.planned {
             tiled.empty_layers.push(layer.name.clone());
@@ -1115,6 +1117,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
             Ok(TilesOutcome::EmptyShard(empty) | TilesOutcome::EmptyCoarse(empty)) => {
                 tiled.empty_layers.push(layer.name.clone());
                 tiled.input_rows += empty.input_rows;
+                unreported.extend(empty.diagnostics);
                 continue;
             }
             Err(TilesError::Convert(e)) if super::tiles::convert_produced_nothing(&e) => {
@@ -1139,6 +1142,8 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
                 log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
             }
             tiled.empty_layers.push(layer.name.clone());
+            unreported.extend(report.convert.diagnostics);
+            unreported.extend(report.export.diagnostics);
             continue;
         }
         tiled.joint_sources.push(if retain_overviews {
@@ -1172,6 +1177,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
             report: *report,
         });
     }
+    layers.diagnostics.append(&mut unreported);
     for i in unplanned {
         layers.staged[i].planned = false;
     }
