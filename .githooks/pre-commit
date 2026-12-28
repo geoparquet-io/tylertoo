@@ -1,10 +1,14 @@
 #!/bin/sh
 # Pre-commit hook for tylertoo
-# Runs cargo fmt, clippy, prose lint on staged docs, version consistency check,
-# and syncs READMEs before allowing commit
+# Runs each check only when a file it covers is staged, and syncs README.md
+# and NOTICE into the crates.
 
 set -e
 
+STAGED=$(git diff --cached --name-only)
+staged() { printf '%s\n' "$STAGED" | grep -qE "$1"; }
+
+if staged '\.rs$|(^|/)Cargo\.(toml|lock)$|^(clippy|rustfmt)\.toml$|^\.cargo/'; then
 echo "Running cargo fmt check..."
 if ! cargo fmt --all -- --check 2>/dev/null; then
     echo ""
@@ -35,6 +39,7 @@ if [ "$CLIPPY_STATUS" -ne 0 ]; then
 fi
 printf '%s\n' "$CLIPPY_OUT" | tail -20
 echo "Clippy check passed!"
+fi
 
 # Lint the prose of staged, in-scope docs with Vale and proselint. The script
 # holds the file list (shared with the CI `Docs Prose` job) and returns at
@@ -43,12 +48,17 @@ echo "Running prose lint on staged docs..."
 if ! scripts/lint-prose.sh --staged; then
     echo ""
     echo "ERROR: Prose lint failed. Fix the findings above; see"
-    echo "       DEVELOPMENT.md (CI gates → Docs prose) for the rules."
+    echo "       DEVELOPMENT.md (Docs) for the rules."
     echo ""
     exit 1
 fi
 echo "Prose lint passed!"
 
+if ! scripts/ci/check_doc_size.py; then
+    exit 1
+fi
+
+if staged '(^|/)Cargo\.(toml|lock)$|^\.cz\.toml$|^crates/python/(pyproject\.toml|uv\.lock)$'; then
 # Check version consistency across workspace
 echo "Checking version consistency..."
 WORKSPACE_VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
@@ -139,6 +149,7 @@ else
         exit 1
     fi
     echo "uv.lock version check passed (uv absent, version-only check)."
+fi
 fi
 
 # Sync READMEs to subcrates

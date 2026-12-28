@@ -8,7 +8,7 @@ Closes #
 
 <!--
 For changes to shared concepts, describe the owner in core and the callers
-that consume it. Duplication and lint checks are listed in ci/README.md.
+that consume it.
 -->
 
 - Concept:
@@ -17,16 +17,17 @@ that consume it. Duplication and lint checks are listed in ci/README.md.
 
 ## Checklist
 
-Local CI gates (see [ci/README.md](https://github.com/geoparquet-io/tylertoo/blob/main/ci/README.md) for every gate and the command that runs it):
+[DEVELOPMENT.md](https://github.com/geoparquet-io/tylertoo/blob/main/DEVELOPMENT.md#ci-checks) lists every check and its command.
 
+- [ ] **Docs:** nothing this PR changes makes a doc wrong, or this PR edits or
+      deletes the wrong text (never appends)
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings`
-- [ ] Targeted tests for the change pass (see DEVELOPMENT.md — never the full
-      `cargo test` suite locally)
+- [ ] Targeted tests for the change pass (`cargo nt`, never `cargo test`)
 - [ ] Generated docs regenerated if CLI help/output changed:
       `cargo run -p tylertoo --features gen-docs -- gen-reference-docs > docs/reference/cli.md`
       and `cargo run -p tylertoo --features gen-docs -- gen-reference-docs tippecanoe > crates/cli/docs/tippecanoe-tables.md`
 - [ ] Version files untouched (or bumped only via `uv run cz bump` from the
-      repo root, per CONTRIBUTING.md), if applicable
+      repo root), if applicable
 - [ ] Rust/Python duplication checks pass (`npx --yes jscpd@4.0.5` and
-      similarity-rs; see DEVELOPMENT.md)
+      similarity-rs)
