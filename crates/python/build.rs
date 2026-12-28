@@ -79,12 +79,14 @@ fn main() {
         "validate",
         "stats",
         "serve",
+        "shard_job",
     ] {
         let mut defaults = command_defaults(name);
         let positional = match name {
             "validate" => "file",
             "stats" | "serve" => "archive",
             "pyramid" => "bands, output",
+            "shard_job" => "dir, job",
             _ => "input, output",
         };
         let mut signature = format!("({positional}");
@@ -111,6 +113,8 @@ fn main() {
             "archive, **kwargs"
         } else if name == "pyramid" {
             "bands, output, **kwargs"
+        } else if name == "shard_job" {
+            "dir, job, **kwargs"
         } else {
             "input, output, **kwargs"
         };

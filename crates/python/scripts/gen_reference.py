@@ -37,6 +37,7 @@ FUNCTION_ORDER = [
     "stats",
     "serve",
     "convert",
+    "shard_job",
 ]
 
 # Start groups at named arguments, retaining docstring order.
@@ -73,6 +74,10 @@ TYPE_ORDER = [
     "ConvertReport",
     "LayeredConvertReport",
     "LayerReport",
+    "ShardedConvertReport",
+    "ShardJobReport",
+    "ShardMergeReport",
+    "PreparedShards",
 ]
 
 # Exception classes, after the report types.

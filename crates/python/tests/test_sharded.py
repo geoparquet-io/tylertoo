@@ -41,11 +41,34 @@ def test_shards_build_the_same_tiles(tmp_path: Path) -> None:
     ]
 
 
+def test_jobs_run_one_by_one(tmp_path: Path) -> None:
+    whole, sharded = tmp_path / "whole.pmtiles", tmp_path / "sharded.pmtiles"
+    tylertoo.convert(str(GRID), str(whole), max_zoom=5)
+    build = tylertoo.convert(
+        str(GRID), str(sharded), max_zoom=5, shards=2, pivot=3, shard_prepare=True
+    )
+    assert set(build) == set(tylertoo.PreparedShards.__annotations__)
+    assert build["jobs"] == ["coarse", "shard-0000", "shard-0001", "merge"]
+    with pytest.raises((tylertoo.ConfigError, RuntimeError), match="coarse"):
+        tylertoo.shard_job(build["dir"], "merge")
+    with pytest.raises(tylertoo.ConfigError, match="middle"):
+        tylertoo.shard_job(build["dir"], "middle")
+    with pytest.raises(tylertoo.ConfigError, match="worker"):
+        tylertoo.shard_job(build["dir"], "coarse", worker=1)  # type: ignore[call-arg]
+    reports = [
+        tylertoo.shard_job(build["dir"], job, workers=2) for job in build["jobs"]
+    ]
+    assert set(reports[0]) == set(tylertoo.ShardJobReport.__annotations__)
+    assert set(reports[-1]) == set(tylertoo.ShardMergeReport.__annotations__)
+    assert _features(whole) == _features(sharded)
+
+
 @pytest.mark.parametrize(
     ("options", "named"),
     [
         ({"pivot": 3}, "pivot"),
         ({"shard_dir": "x"}, "shard_dir"),
+        ({"shard_prepare": True}, "shard_prepare"),
         ({"shards": 0}, "shard"),
         ({"shards": 2, "pivot": 3, "keep_overview": "o.parquet"}, "--keep-overview"),
     ],

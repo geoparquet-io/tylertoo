@@ -332,7 +332,7 @@ pub struct TilesOptions {
         feature = "cli",
         arg(long, value_name = "COLUMN", conflicts_with = "layer_name")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. `--save-plan` and `--plan` then name a directory with a copy of each layer's rows", long_help = None))]
     pub layer_column: Option<String>,
     /// Keep the overview at this path instead of a removed temp file (#314).
     /// A kept overview also holds each feature's source geometry. Its parent

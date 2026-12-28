@@ -136,7 +136,7 @@ def test_missing_layer_column_is_a_value_error(tmp_path: Path) -> None:
 
 
 def test_every_convert_overload_takes_every_parameter() -> None:
-    """The overloads differ only in the types of `layer_column` and `shards`.
+    """The overloads differ only in the types of `different`.
 
     A parameter added to one alone makes a valid call match neither.
     """
@@ -147,18 +147,18 @@ def test_every_convert_overload_takes_every_parameter() -> None:
         if isinstance(node, ast.FunctionDef) and node.name == "convert"
     ]
 
+    different = ("layer_column", "shards", "shard_prepare")
+
     def signature(fn: ast.FunctionDef) -> list[tuple[str, str]]:
         params = fn.args.args + fn.args.kwonlyargs
         return [
             (
                 p.arg,
-                ""
-                if p.arg in ("layer_column", "shards")
-                else ast.unparse(p.annotation or p),
+                "" if p.arg in different else ast.unparse(p.annotation or p),
             )
             for p in params
         ]
 
-    assert len(overloads) == 3
+    assert len(overloads) == 4
     first, *others = map(signature, overloads)
-    assert others == [first, first]
+    assert others == [first] * 3

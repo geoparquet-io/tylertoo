@@ -23,7 +23,7 @@ use super::{
     TilesOutcome, TilesShard,
 };
 use crate::archive_index::ArchiveIndex;
-use crate::diagnostics::{Diagnostic, USER_WARNING_LOG_TARGET};
+use crate::diagnostics::{Diagnostic, Diagnostics, USER_WARNING_LOG_TARGET};
 use crate::merge::{merge_shards, MergeOptions, MergeReport};
 use crate::overview::cells::CellBand;
 use crate::overview::plan_state::{Fingerprint, SelectionRule};
@@ -32,6 +32,7 @@ use crate::shard::{ShardPlan, ShardRole};
 const BUILD: &str = "build.json";
 const SHARDS: &str = "shards.json";
 const PLAN: &str = "plan";
+const LOCK: &str = ".tylertoo-lock";
 const FORMAT_VERSION: u32 = 1;
 /// The pivot where none is given.
 pub const DEFAULT_PIVOT: u8 = 6;
@@ -134,6 +135,8 @@ impl std::str::FromStr for Job {
             "coarse" => Ok(Self::Coarse),
             "merge" => Ok(Self::Merge),
             _ => s
+                .strip_prefix("shard-")
+                .unwrap_or(s)
                 .parse()
                 .map(Self::Shard)
                 .map_err(|_| ConfigError::InvalidSpec {
@@ -176,8 +179,27 @@ pub struct ShardedReport {
     pub jobs: Vec<JobReport>,
     /// The merge, whose counts are the output's.
     pub merge: MergeReport,
+    /// The jobs' diagnostics, added up.
+    pub diagnostics: Vec<Diagnostic>,
     /// Wall seconds of this run.
     pub duration_secs: f64,
+}
+
+/// The diagnostics of `jobs` as one run's: the shards repeat what the coarse
+/// job's plan says, and any advice.
+fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
+    let all = Diagnostics::silent();
+    for event in jobs.iter().flat_map(|job| &job.diagnostics) {
+        match event {
+            Diagnostic::SavedPlan { .. } => {}
+            Diagnostic::MemoryBudget { .. } | Diagnostic::Advisory { .. } => {
+                all.once(event.clone());
+            }
+            _ if event.is_user_warning() => all.once(event.clone()),
+            _ => all.record(event.clone()),
+        }
+    }
+    all.snapshot()
 }
 
 /// `build.json`.
@@ -186,8 +208,8 @@ pub struct ShardedReport {
 struct Build {
     format_version: u32,
     input: PathBuf,
-    /// `input` lists the inputs.
-    manifest: bool,
+    /// `input` lists the inputs, relative to this directory.
+    manifest: Option<PathBuf>,
     output: PathBuf,
     /// What the jobs run. The finest zoom is settled.
     options: TilesOptions,
@@ -204,6 +226,8 @@ pub struct Prepared {
     dir: PathBuf,
     build: Build,
     cut: ShardPlan,
+    /// Held by the run that prepared the build, so that it is the only one.
+    lock: Option<std::fs::File>,
 }
 
 fn refused(dir: &Path, what: impl std::fmt::Display) -> TilesError {
@@ -228,6 +252,8 @@ fn is_ours(name: &str) -> bool {
     let shard = job.strip_prefix("shard-");
     [BUILD, SHARDS, PLAN].contains(&name)
         || name.starts_with(".tylertoo-")
+        // The merge's, if it was stopped.
+        || name.starts_with("tylertoo-spool-")
         || (job == "coarse" || shard.is_some_and(|i| i.bytes().all(|b| b.is_ascii_digit())))
             && ["pmtiles", "pmtiles.partial", "json", "log"]
                 .iter()
@@ -236,7 +262,7 @@ fn is_ours(name: &str) -> bool {
 
 impl Build {
     fn input(&self) -> TilesInput {
-        if self.manifest {
+        if self.manifest.is_some() {
             TilesInput::Manifest(self.input.clone())
         } else {
             TilesInput::Path(self.input.clone())
@@ -385,6 +411,7 @@ pub fn prepare(
     if options.layer_column.is_none() && options.layer_name.is_none() {
         options.layer_name = Some(input.derive_layer_name());
     }
+    let manifest = matches!(input, TilesInput::Manifest(_)).then(|| absolute(Path::new(".")));
     let input = match input {
         TilesInput::Path(p) => TilesInput::Path(absolute(p)),
         TilesInput::Manifest(p) => TilesInput::Manifest(absolute(p)),
@@ -421,7 +448,7 @@ pub fn prepare(
     run.shard_plan_digest = Some(cut.cut_digest_hex());
     let build = Build {
         format_version: FORMAT_VERSION,
-        manifest: matches!(input, TilesInput::Manifest(_)),
+        manifest,
         input: match input {
             TilesInput::Path(p) | TilesInput::Manifest(p) => p,
         },
@@ -433,7 +460,12 @@ pub fn prepare(
         options,
     };
     drop(source);
-    let prepared = Prepared { dir, build, cut };
+    let mut prepared = Prepared {
+        dir,
+        build,
+        cut,
+        lock: None,
+    };
     prepared.check_jobs()?;
     if prepared.build.options.export.coverage_fill {
         log::warn!(
@@ -533,7 +565,7 @@ impl Prepared {
         Ok(())
     }
 
-    fn write(&self) -> Result<(), TilesError> {
+    fn write(&mut self) -> Result<(), TilesError> {
         let dir = &self.dir;
         let io = |e: std::io::Error| refused(dir, e);
         match std::fs::create_dir(dir) {
@@ -560,15 +592,16 @@ impl Prepared {
                     ),
                 ));
             }
-        } else if let Some(entry) = std::fs::read_dir(dir).map_err(io)?.next() {
-            return Err(refused(
-                dir,
-                format!(
-                    "it is not a build directory, and it holds {:?}",
-                    entry.map_err(io)?.file_name()
-                ),
-            ));
+        } else {
+            for entry in std::fs::read_dir(dir).map_err(io)? {
+                let name = entry.map_err(io)?.file_name();
+                if !name.to_string_lossy().starts_with(".tylertoo-") {
+                    let what = format!("it is not a build directory, and it holds {name:?}");
+                    return Err(refused(dir, what));
+                }
+            }
         }
+        self.lock = Some(lock(dir)?);
         let text = serde_json::to_string_pretty(&self.build)
             .map_err(|e| refused(dir, format!("cannot write {BUILD}: {e}")))?;
         publish(dir, BUILD, &text)?;
@@ -586,7 +619,18 @@ impl Prepared {
         let dir = absolute(dir);
         let build = Build::load(&dir)?;
         let cut = ShardPlan::load(&dir.join(SHARDS)).map_err(TilesError::Shard)?;
-        Ok(Self { dir, build, cut })
+        Ok(Self {
+            dir,
+            build,
+            cut,
+            lock: None,
+        })
+    }
+
+    /// The names of the jobs, in an order that builds the output.
+    pub fn job_names(&self) -> Vec<String> {
+        let jobs = self.jobs().chain([Job::Merge]);
+        jobs.map(|job| job.to_string()).collect()
     }
 
     /// The memory profile and limit of the build's options.
@@ -610,10 +654,27 @@ impl Prepared {
         let convert = &mut self.build.options.convert;
         convert.workers = resources.workers.or(convert.workers);
         convert.memory_limit = resources.memory_limit.or(convert.memory_limit);
-        match job {
-            Job::Merge => Ok(JobOutcome::Merged(self.merge()?, self.build.output)),
-            job => Ok(JobOutcome::Tiled(self.tile(job, &mut ())?)),
+        let enter = |dir: &Path| {
+            let from = std::env::current_dir();
+            std::env::set_current_dir(dir).map_err(|e| {
+                refused(
+                    dir,
+                    format!("cannot enter it, and the manifest's paths start there: {e}"),
+                )
+            })?;
+            Ok::<_, TilesError>(from)
+        };
+        let from = self.build.manifest.as_deref().map(enter).transpose()?;
+        let outcome = match job {
+            Job::Merge => self
+                .merge()
+                .map(|merged| JobOutcome::Merged(merged, self.build.output)),
+            job => self.tile(job, &mut ()).map(JobOutcome::Tiled),
+        };
+        if let Some(Ok(from)) = from {
+            let _ = std::env::set_current_dir(from);
         }
+        outcome
     }
 
     /// Run the coarse job or a data shard, unless its archive is there.
@@ -754,7 +815,6 @@ pub fn build(
     observer: &mut dyn TilesObserver,
 ) -> Result<ShardedReport, TilesError> {
     let start = Instant::now();
-    let _lock = lock(&prepared.dir)?;
     let coarse = prepared.tile(Job::Coarse, observer)?;
     observer.job_finished(&coarse);
     let warned = coarse.diagnostics.iter().map(ToString::to_string).collect();
@@ -762,6 +822,7 @@ pub fn build(
     let mut jobs = vec![coarse];
     jobs.extend((0..prepared.cut.shards()).map(|i| prepared.report(Job::Shard(i))));
     Ok(ShardedReport {
+        diagnostics: added_up(&jobs),
         jobs,
         merge: prepared.merge()?,
         duration_secs: start.elapsed().as_secs_f64(),
@@ -770,7 +831,12 @@ pub fn build(
 
 /// Hold the build for this process, where the filesystem has locks.
 fn lock(dir: &Path) -> Result<std::fs::File, TilesError> {
-    let file = std::fs::File::open(dir.join(SHARDS)).map_err(|e| refused(dir, e))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))
+        .map_err(|e| refused(dir, e))?;
     match file.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => Err(refused(dir, "another run is building it")),
         _ => Ok(file),

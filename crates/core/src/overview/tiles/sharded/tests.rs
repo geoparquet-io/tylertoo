@@ -157,6 +157,7 @@ fn a_rerun_builds_only_the_shards_that_failed() {
 
     // One that exits well without an archive has failed too.
     let e = build(&prepared, &script("exit 0"), &mut ()).unwrap_err();
+    drop(prepared);
     assert!(
         matches!(&e, TilesError::Sharded(ShardedError::Shards { failed, .. })
         if failed.len() == SHARDS)
@@ -279,7 +280,7 @@ fn a_damaged_build_is_refused() {
     };
     let version = of("\"format_version\": 1", "\"format_version\": 2");
     assert!(version.contains("another version"), "{version}");
-    assert!(of("\"manifest\"", "\"manifesto\"").contains("damaged"));
+    assert!(of("\"output\"", "\"outputs\"").contains("damaged"));
     assert!(of("{", "[").contains("damaged"));
     let made = format!("\"tylertoo_version\": \"{}\"", env!("CARGO_PKG_VERSION"));
     let other = of(&made, "\"tylertoo_version\": \"0.0.1\"");
@@ -342,6 +343,7 @@ fn a_build_removes_only_its_own_files() {
         "shard-0012.pmtiles.partial",
         "shard-0000.log",
         ".tylertoo-build-x",
+        "tylertoo-spool-x.tmp",
     ];
     let not = [
         "shard-x.log",
@@ -359,7 +361,70 @@ fn a_build_removes_only_its_own_files() {
 fn one_run_at_a_time() {
     let run = Run::new();
     let prepared = run.prepare().unwrap();
-    let _held = lock(prepared.dir()).unwrap();
-    let e = directory_refusal(build(&prepared, &script("exit 0"), &mut ()));
+    let e = directory_refusal(run.prepare());
     assert!(e.contains("another run"), "{e}");
+    drop(prepared);
+    run.prepare().unwrap();
+}
+
+/// `build.json` gives every number back as it was.
+#[test]
+fn a_build_holds_any_bbox() {
+    let mut run = Run::new();
+    for i in 1..200 {
+        let x = -180.0 * f64::from(i) / 211.0;
+        run.options.convert.bbox = Some([x, x / 3.0, -x / 7.0, -x / 9.0]);
+        run.prepare().unwrap();
+        std::fs::remove_dir_all(run.at("out.build")).unwrap();
+    }
+}
+
+/// The build directory lies in the input's by default.
+#[test]
+fn the_input_can_be_the_directory_of_the_output() {
+    let mut run = Run::new();
+    run.options.layer_column = Some("crop".into());
+    let sharded = ShardedOptions {
+        shards: 1,
+        pivot_zoom: 6,
+        dir: None,
+    };
+    let input = TilesInput::Path(run.dir.path().into());
+    let prepare = || prepare(&input, &run.at("out"), &run.options, &sharded);
+    prepare().unwrap();
+    for job in [Job::Coarse, Job::Shard(0)] {
+        run.job(job).unwrap();
+        prepare().unwrap();
+    }
+    run.job(Job::Merge).unwrap();
+}
+
+/// What the whole run has to say, not what each job has.
+#[test]
+fn the_reports_add_up() {
+    let job = |diagnostics| JobReport {
+        job: String::new(),
+        tiles: 0,
+        duration_secs: 0.0,
+        diagnostics,
+    };
+    let fact = Diagnostic::NonFiniteGeometry { count: 2 };
+    let shed = |count| Diagnostic::ValveDropped { count };
+    let advice = Diagnostic::Advisory {
+        count: 1,
+        message: "sort it".into(),
+    };
+    let shard = |count| {
+        let plan = Diagnostic::SavedPlan {
+            count: 1,
+            diagnostics: vec![fact.clone()],
+        };
+        job(vec![plan, shed(count), advice.clone()])
+    };
+    let jobs = [job(vec![fact.clone(), advice.clone()]), shard(3), shard(4)];
+    let all = added_up(&jobs);
+    assert_eq!(all.len(), 3, "{all:?}");
+    for event in [fact, shed(7), advice.clone()] {
+        assert!(all.contains(&event), "{event:?} in {all:?}");
+    }
 }

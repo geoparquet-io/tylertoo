@@ -340,11 +340,11 @@ fn plan_only_writes_the_same_directory() {
             .collect::<Vec<_>>()
     };
     let expected = [
-        "layer-000.parquet",
-        "layer-001.parquet",
+        "layer-000.rows",
         "layer-001.plan",
-        "layer-002.parquet",
+        "layer-001.rows",
         "layer-002.plan",
+        "layer-002.rows",
         "layers.json",
     ];
     assert_eq!(listed(&coarse), expected);

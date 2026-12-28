@@ -34,6 +34,7 @@ from ._tylertoo import (
     overview,
     pyramid,
     serve,
+    shard_job,
     stats,
     validate,
 )
@@ -49,10 +50,14 @@ __all__ = [
     "LevelReport",
     "OutOfRangeExemplar",
     "OverviewReport",
+    "PreparedShards",
     "PublicationMetadata",
     "PyramidBandReport",
     "PyramidReport",
     "RemoteFetch",
+    "ShardJobReport",
+    "ShardMergeReport",
+    "ShardedConvertReport",
     "SkippedLevel",
     "SkippedPropertyColumn",
     "SourceLoss",
@@ -67,6 +72,7 @@ __all__ = [
     "overview",
     "pyramid",
     "serve",
+    "shard_job",
     "stats",
     "validate",
 ]
@@ -463,7 +469,15 @@ ShardJobReport = TypedDict(  # noqa: UP013 - keys describe serialized report dat
         "diagnostics": "list[Diagnostic]",
     },
 )
-ShardJobReport.__doc__ = """One job of a `convert(shards=...)` run."""
+ShardJobReport.__doc__ = """One job of a `convert(shards=...)` run.
+
+Attributes:
+    job: `"coarse"`, or `"shard-"` followed by the shard's index.
+    tiles: Tiles in the job's archive.
+    duration_secs: Wall-clock seconds in the run that built this job.
+    diagnostics: The job's warnings and counters.
+
+A job finished by an earlier run reports what it did then."""
 
 
 ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
@@ -483,7 +497,37 @@ ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report d
         "duration_secs": "float",
     },
 )
-ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run."""
+ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run.
+
+Attributes:
+    inputs: Number of archives merged.
+    tiles_total: Tiles in the output, counting each tile location.
+    per_zoom_tile_counts: Tile counts keyed by zoom as a string.
+    min_zoom: Coarsest zoom declared by inputs that hold tiles.
+    max_zoom: Finest zoom declared by inputs that hold tiles.
+    unique_tiles: Distinct tile bodies written.
+    bytes_written: Bytes of tile data in the output.
+    inputs_without_bounds: Inputs with no usable bounds, excluded
+        from the output's bounds.
+    metadata: Publication metadata written to the output.
+    metadata_conflicts: Name or description fields that inputs
+        disagree on, left out of the output.
+    inputs_without_metadata: Inputs with absent or invalid JSON
+        metadata, which pass on no credit.
+    duration_secs: Wall-clock seconds for the merge."""
+
+
+class PreparedShards(TypedDict):
+    """The build directory that `convert(shard_prepare=True)` wrote.
+
+    Attributes:
+        dir: The build directory, as a path.
+        jobs: Jobs to pass to `shard_job()`: the coarse job, the data
+            shards, then the merge.
+    """
+
+    dir: str
+    jobs: list[str]
 
 
 ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
@@ -491,10 +535,18 @@ ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized repo
     {
         "jobs": "list[ShardJobReport]",
         "merge": "ShardMergeReport",
+        "diagnostics": "list[Diagnostic]",
         "duration_secs": "float",
     },
 )
-ShardedConvertReport.__doc__ = """The report of a `convert(shards=...)` run."""
+ShardedConvertReport.__doc__ = """The report of a `convert(shards=...)` run.
+
+Attributes:
+    jobs: Coarse job first, then data shards in index order.
+        Jobs finished by an earlier run report what they did then.
+    merge: Merge report, with the output's tile counts.
+    diagnostics: Combined job warnings and counters.
+    duration_secs: Wall-clock seconds for this call."""
 
 
 PyramidBandReport = TypedDict(  # noqa: UP013 - keys describe serialized report data

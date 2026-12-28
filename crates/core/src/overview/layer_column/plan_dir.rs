@@ -27,7 +27,7 @@ struct Index {
     format_version: u32,
     /// The original input and the options, the routing column's among them.
     fingerprint: Fingerprint,
-    /// In name order: layer `i` is `layer-<i>.parquet` and `layer-<i>.plan`.
+    /// In name order: layer `i` is `layer-<i>.rows` (Parquet) and `layer-<i>.plan`.
     layers: Vec<Entry>,
     filtered_rows: u64,
 }
@@ -99,7 +99,7 @@ fn is_ours(name: &str) -> bool {
         let (i, extension) = rest.split_once('.').unwrap_or((rest, ""));
         i.len() == 3
             && i.bytes().all(|b| b.is_ascii_digit())
-            && matches!(extension, "parquet" | "plan")
+            && matches!(extension, "rows" | "plan")
     };
     name == INDEX
         || name.starts_with(TEMP_PREFIX)
@@ -152,7 +152,7 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<(), TilesErr
 /// Move the finished split to its names in `dir`.
 pub(super) fn keep(dir: &Path, staged: &mut [Staged]) -> Result<(), TilesError> {
     for (i, layer) in staged.iter_mut().enumerate() {
-        let to = file(dir, i, "parquet");
+        let to = file(dir, i, "rows");
         std::fs::rename(&layer.path, &to).map_err(|e| LayerColumnError::Stage {
             layer: layer.name.clone(),
             dir: dir.to_path_buf(),
@@ -250,7 +250,7 @@ pub(super) fn load(dir: &Path, current: &Fingerprint) -> Result<(Vec<Staged>, u6
         .enumerate()
         .map(|(i, l)| Staged {
             name: l.name,
-            path: file(dir, i, "parquet"),
+            path: file(dir, i, "rows"),
             rows: l.rows,
             planned: l.planned,
             temp: None,

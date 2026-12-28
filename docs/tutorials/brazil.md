@@ -1,5 +1,10 @@
 --8<-- "examples/brazil-fields/README.md:build"
 
+For a shorter way to prepare the sharded build in step 2, use
+`tylertoo tiles IN OUT --shards N --pivot ZOOM --shard-prepare` to write
+its build directory and print the Slurm commands. Put the build directory,
+input, and output on storage every job can reach.
+
 ## Inspect the result
 
 The map uses `brazil.pmtiles` from step 1. The cell colors show how many

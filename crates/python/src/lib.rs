@@ -410,12 +410,22 @@ fn convert(
     // it converts (#444, #788).
     options.validate().map_err(tiles_error_to_py)?;
 
-    if let Some(shards) = shards {
+    if let Some((shards, prepare_only)) = shards {
         // Each shard is a process of its own.
         let python: std::ffi::OsString =
             py.import("sys")?.getattr("executable")?.extract()?;
         let program = [python, "-m".into(), "tylertoo".into()];
         let input = TilesInput::Path(input_path);
+        if prepare_only {
+            let prepared = detached(py, || {
+                sharded::prepare(&input, &output_path, &options, &shards)
+            })?
+            .map_err(tiles_error_to_py)?;
+            let dict = PyDict::new(py);
+            dict.set_item("dir", prepared.dir())?;
+            dict.set_item("jobs", prepared.job_names())?;
+            return Ok(dict.into());
+        }
         let report = detached(py, || {
             let prepared = sharded::prepare(&input, &output_path, &options, &shards)?;
             sharded::build(&prepared, &program, &mut ())
@@ -620,6 +630,36 @@ fn decode(
 }
 }
 
+signature_shard_job! {
+fn shard_job(
+    py: Python<'_>,
+    dir: PathBuf,
+    job: &str,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let mut values = keywords(kwargs)?;
+    check_keywords("shard_job", &values)?;
+    let mut size = |key| -> PyResult<Option<usize>> {
+        values.remove(key).map_or(Ok(None), serde_json::from_value).map_err(|e| config_err(format!("{key}: {e}")))
+    };
+    let resources = sharded::JobResources {
+        workers: size("workers")?,
+        memory_limit: size("memory_limit")?,
+        supervised: false,
+    };
+    let job: sharded::Job = job.parse().map_err(config_err)?;
+    let build = sharded::Prepared::open(&dir).map_err(tiles_error_to_py)?;
+    let (profile, limit) = build.memory();
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(profile, resources.memory_limit.or(limit));
+    enter(py);
+    let outcome = detached(py, || build.run_job(job, resources))?.map_err(tiles_error_to_py)?;
+    match outcome {
+        sharded::JobOutcome::Tiled(report) => report_dict(py, &report),
+        sharded::JobOutcome::Merged(report, _) => report_dict(py, &report),
+    }
+}
+}
+
 signature_stats! {
 fn stats(
     py: Python<'_>,
@@ -779,6 +819,7 @@ fn _tylertoo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(pyramid, m)?)?;
     m.add_function(wrap_pyfunction!(stats, m)?)?;
+    m.add_function(wrap_pyfunction!(shard_job, m)?)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(_defaults, m)?)?;
     m.add_function(wrap_pyfunction!(_run_cli, m)?)?;

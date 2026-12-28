@@ -109,7 +109,8 @@ enum Command {
     /// finest zoom. See
     /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     ShardPlan(ShardPlanArgs),
-    /// Run one job of a build that `tiles --shards` prepared.
+    /// Run one job prepared by `tiles --shards --shard-prepare`.
+    /// Run `coarse` first, then data shards in any order, then `merge`.
     ShardJob(ShardJobArgs),
     /// Serve PMTiles archives over HTTP with a map viewer.
     #[command(long_about = format!(r#"Serve PMTiles archives over HTTP with a map viewer.
@@ -342,19 +343,19 @@ pub struct ShardPlanArgs {
 /// Arguments for `tylertoo shard-job`.
 #[derive(Parser, Debug)]
 struct ShardJobArgs {
-    /// The build directory.
+    /// Build directory on storage every job can reach.
     #[arg(value_name = "DIR")]
     dir: PathBuf,
 
-    /// The job: `coarse`, a data shard's index, or `merge`.
+    /// Job to run: `coarse`, a data shard's index from 0, or `merge`.
     #[arg(value_name = "JOB")]
     job: sharded::Job,
 
-    /// Worker threads.
+    /// Worker threads for this job, replacing the build setting.
     #[arg(long, value_name = "N")]
     workers: Option<usize>,
 
-    /// Memory this job may use.
+    /// Memory limit for this job, replacing the build setting.
     #[arg(long, value_name = "SIZE", value_parser = config::cli::parse_size_bytes)]
     memory_limit: Option<usize>,
 
@@ -1437,9 +1438,7 @@ fn run_sharded(
         return Ok(());
     }
 
-    /// Each job as it finishes, and what it has to say that none before did.
-    #[derive(Default)]
-    struct Printer(std::collections::BTreeSet<String>);
+    struct Printer;
     impl tiles::TilesObserver for Printer {
         fn job_finished(&mut self, job: &sharded::JobReport) {
             say!(
@@ -1448,11 +1447,10 @@ fn run_sharded(
                 format_number(job.tiles as u64),
                 job.duration_secs
             );
-            print_diagnostics((job.diagnostics.iter()).filter(|d| self.0.insert(d.to_string())));
         }
     }
     let program = [std::env::current_exe()?.into_os_string()];
-    let report = sharded::build(&prepared, &program, &mut Printer::default())?;
+    let report = sharded::build(&prepared, &program, &mut Printer)?;
     say!(
         "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",
         output.file_name().unwrap_or_default().to_string_lossy(),
@@ -1461,6 +1459,7 @@ fn run_sharded(
         report.merge.max_zoom,
         report.duration_secs
     );
+    print_diagnostics(&report.diagnostics);
     if let Some(path) = &args.report {
         write_report(path, &report)?;
     }
@@ -2254,6 +2253,10 @@ mod tests {
         "files-from",
         "shard",
         "shard-plan",
+        "shards",
+        "pivot",
+        "shard-dir",
+        "shard-prepare",
         "plan-only",
         "tile-range",
         "zoom-ceiling",

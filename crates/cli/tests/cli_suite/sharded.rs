@@ -74,6 +74,27 @@ fn one_command_builds_the_unsharded_archive() {
     assert!(!success && said.contains("--force"), "{said}");
 }
 
+/// Its relative paths hold wherever the jobs run.
+#[test]
+fn a_prepared_manifest_build_runs_from_anywhere() {
+    let dir = input();
+    std::fs::write(dir.path().join("list"), "in.parquet\n").unwrap();
+    let prepare =
+        "tiles --files-from list out.pmtiles --layer-name in --max-zoom 5 --shards 2 --pivot 3";
+    ok(dir.path(), &format!("{prepare} --shard-prepare"));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let build = dir.path().join("out.pmtiles.build");
+    for job in ["coarse", "0", "1", "merge"] {
+        ok(
+            elsewhere.path(),
+            &format!("shard-job {} {job}", build.display()),
+        );
+    }
+    ok(dir.path(), "tiles in.parquet whole.pmtiles --max-zoom 5");
+    let at = |name: &str| tiles_of(&dir.path().join(name));
+    assert!(at("whole.pmtiles") == at("out.pmtiles"));
+}
+
 /// The printed commands, run by an `sbatch` that runs what it is given.
 #[cfg(unix)]
 #[test]

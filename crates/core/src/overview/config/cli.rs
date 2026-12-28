@@ -731,7 +731,7 @@ pub struct TilesArgs {
 
     /// Build one shard: `I/N` for data shard I of N, or
     /// `coarse` for the zooms below the pivot. Requires `--shard-plan`, and
-    /// data shards also need `--plan`. See
+    /// data shards also need `--plan`. Use `--shards` to run the whole build. See
     /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     #[arg(
         long,
@@ -742,6 +742,7 @@ pub struct TilesArgs {
     pub shard: Option<String>,
 
     /// The shard plan from `tylertoo shard-plan` that every job shares.
+    /// Use `--shards` to prepare and run the whole build.
     /// Give every job the same inputs and settings. If a saved convert plan
     /// no longer matches the inputs or selection settings, rebuild it with
     /// `--plan-only` and `--save-plan` before restarting the data jobs.
@@ -763,7 +764,12 @@ pub struct TilesArgs {
     #[arg(long, help_heading = "Sharded builds")]
     pub plan_only: bool,
 
-    /// Build the archive as N data shards, a coarse job and a merge.
+    /// Build the same tiles as a coarse job, N data shards, then a merge.
+    /// Use it to resume after failure: rerun the same command to keep finished
+    /// jobs and run the rest. An ordinary run is faster on one machine.
+    /// Up to four shards run as separate processes, dividing cores and memory.
+    /// For a cluster, add `--shard-prepare`. Coverage fill stops below the pivot.
+    /// List signed input URLs in a `--files-from` manifest.
     #[arg(
         long,
         value_name = "N",
@@ -772,7 +778,8 @@ pub struct TilesArgs {
     )]
     pub shards: Option<usize>,
 
-    /// Pivot zoom of `--shards`.
+    /// First zoom of the data shards; the coarse job builds lower zooms and
+    /// the convert plan. Must be above `--min-zoom` and at most the finest zoom.
     #[arg(
         long,
         value_name = "ZOOM",
@@ -782,7 +789,9 @@ pub struct TilesArgs {
     )]
     pub pivot: u8,
 
-    /// Build directory of `--shards`.
+    /// Keep build jobs in DIR to resume after failure (otherwise OUTPUT.build).
+    /// Removed after writing the output. Refuses a directory for different
+    /// input, options, or tylertoo version.
     #[arg(
         long,
         value_name = "DIR",
@@ -791,7 +800,8 @@ pub struct TilesArgs {
     )]
     pub shard_dir: Option<PathBuf>,
 
-    /// Write the build directory, print the commands of its jobs, and stop.
+    /// Prepare a cluster build, print its Slurm commands, and stop.
+    /// Put the build directory, input, and output on storage every job can reach.
     #[arg(long, requires = "shards", help_heading = "Sharded builds")]
     pub shard_prepare: bool,
 

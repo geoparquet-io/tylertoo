@@ -190,6 +190,7 @@ pub use overview::export::{
 pub use overview::check::{validate_file, CheckError, CheckResult, ValidationReport};
 // Tiles: the one-shot GeoParquet -> PMTiles facade, and its sharded builds.
 pub use overview::layer_column::{LayerColumnError, LayerPlanReport, LayerReport, LayeredReport};
+pub use overview::tiles::sharded::{ShardFailure, ShardedError};
 pub use overview::tiles::{
     convert_to_pmtiles, write_plan, EmptyArchive, IntermediateOverview, ShardBinding, TilesError,
     TilesInput, TilesOptions, TilesOutcome, TilesReport, TilesShard,

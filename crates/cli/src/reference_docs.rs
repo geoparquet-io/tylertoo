@@ -230,6 +230,7 @@ const PYTHON_FUNCTIONS: &[(&str, &str)] = &[
     ("export-pmtiles", "export_pmtiles"),
     ("pyramid", "pyramid"),
     ("decode", "decode"),
+    ("shard-job", "shard_job"),
     ("stats", "stats"),
     ("serve", "serve"),
 ];
