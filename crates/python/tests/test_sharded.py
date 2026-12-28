@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +105,16 @@ def test_a_python_that_cannot_run_shards(
         tylertoo.convert(
             str(GRID), str(tmp_path / "out"), max_zoom=5, shards=2, pivot=3
         )
+
+
+def test_the_installed_command_runs_shards(tmp_path: Path) -> None:
+    out = tmp_path / "out.pmtiles"
+    options = ["--max-zoom", "5", "--shards", "2", "--pivot", "3"]
+    command = [sys.executable, "-m", "tylertoo", "tiles", str(GRID), str(out), *options]
+    subprocess.run(command, check=True)
+    whole = tmp_path / "whole.pmtiles"
+    tylertoo.convert(str(GRID), str(whole), max_zoom=5)
+    assert _features(whole) == _features(out)
 
 
 def test_a_module_in_the_current_directory_is_not_run(

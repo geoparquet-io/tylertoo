@@ -83,9 +83,9 @@
       "total_vertices": 6450489
     },
     "export": {
-      "archive_bytes": 122128679,
-      "decoded_features_total": 584082,
-      "total_tile_features": 584082,
+      "archive_bytes": 122139205,
+      "decoded_features_total": 584437,
+      "total_tile_features": 584437,
       "total_tiles": 152988,
       "zooms": [
         {
@@ -113,15 +113,15 @@
           "zoom": 3
         },
         {
-          "decoded_features": 17107,
+          "decoded_features": 17083,
           "tile_count": 4,
-          "tile_feature_count": 17107,
+          "tile_feature_count": 17083,
           "zoom": 4
         },
         {
-          "decoded_features": 16203,
+          "decoded_features": 16582,
           "tile_count": 4,
-          "tile_feature_count": 16203,
+          "tile_feature_count": 16582,
           "zoom": 5
         },
         {

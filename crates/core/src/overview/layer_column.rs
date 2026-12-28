@@ -769,6 +769,9 @@ impl Layers {
             .map(|dir| plan_dir::fingerprint(source, &whole, column, &dir).map(|run| (dir, run)))
             .transpose()?;
 
+        if let Some((plan, _)) = &plan {
+            plan.check_output(output)?;
+        }
         let dir = super::tiles::intermediate_dir(options, output);
         let (staged, filtered_rows) = match &mut plan {
             Some((plan_dir::PlanDir::Load(from), run)) => plan_dir::load(from, run)?,
@@ -957,6 +960,13 @@ pub(super) fn write_plans(
     let mut report =
         PlanReport::of_layers(plans).ok_or(TilesError::Convert(ConvertError::NoData))?;
     layers.finish_plan()?;
+    for of_layer in &mut report.layers {
+        let staged = layers.staged.iter().find(|l| l.name == of_layer.layer);
+        of_layer.plan.path = staged
+            .expect("each plan has its layer")
+            .path
+            .with_extension("plan");
+    }
     report.path = dir;
     report.duration_secs = start.elapsed().as_secs_f64();
     Ok(report)

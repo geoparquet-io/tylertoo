@@ -1443,6 +1443,27 @@ pub fn convert_to_pmtiles_observed(
     options: &TilesOptions,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
+    let outcome = convert_to_pmtiles_unsummed(input, output, options, observer)?;
+    let (layers, own) = match &outcome {
+        TilesOutcome::Converted(report) => (&[][..], &report.export.diagnostics),
+        TilesOutcome::EmptyShard(info) | TilesOutcome::EmptyCoarse(info) => {
+            (&[][..], &info.diagnostics)
+        }
+        TilesOutcome::Layered(report) => (&report.layers[..], &report.diagnostics),
+    };
+    let layers = layers.iter().flat_map(|l| &l.report.export.diagnostics);
+    crate::diagnostics::Diagnostics::log_reduced(layers.chain(own));
+    Ok(outcome)
+}
+
+/// [`convert_to_pmtiles_observed`] for one job of a build, whose merge says
+/// what the size limit cost all of them.
+fn convert_to_pmtiles_unsummed(
+    input: &TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+    observer: &mut dyn TilesObserver,
+) -> Result<TilesOutcome, TilesError> {
     let options = &*options.settled();
     let config = options.validate()?;
     let policy = options.convert.row_group_size_policy;
@@ -1453,13 +1474,13 @@ pub fn convert_to_pmtiles_observed(
         );
     }
     if options.layer_column.is_some() {
-        return super::layer_column::convert_by_layer(input, output, options);
+        super::layer_column::convert_by_layer(input, output, options)
+    } else if !options.cell_bands.is_empty() {
+        convert_with_cells(input, || input.source(), output, options, observer)
+    } else {
+        let run = crate::diagnostics::Diagnostics::default();
+        convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
     }
-    if !options.cell_bands.is_empty() {
-        return convert_with_cells(input, || input.source(), output, options, observer);
-    }
-    let run = crate::diagnostics::Diagnostics::default();
-    convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]

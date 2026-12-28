@@ -411,13 +411,7 @@ fn convert(
     options.validate().map_err(tiles_error_to_py)?;
 
     if let Some((shards, prepare_only)) = shards {
-        // Each shard is a process of its own.
-        let python: Option<std::ffi::OsString> =
-            py.import("sys")?.getattr("executable")?.extract()?;
-        // `-P`: a `tylertoo.py` in the current directory is not this package.
-        let program = [
-            python.unwrap_or_default(), "-P".into(), "-m".into(), "tylertoo".into(),
-        ];
+        let program = shard_program(py)?;
         let input = TilesInput::Path(input_path);
         if prepare_only {
             let prepared = detached(py, || {
@@ -791,15 +785,31 @@ fn _defaults(py: Python<'_>) -> PyResult<Py<PyDict>> {
 /// for `python -m tylertoo` (#819). The binary's own code: its stderr
 /// logger, `--quiet`, and exit codes, a panic included (101).
 #[pyfunction]
-fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> u8 {
-    let code = py.detach(|| tylertoo_cli::run(argv));
+fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> PyResult<u8> {
+    let program = shard_program(py)?;
+    let code = py.detach(|| {
+        tylertoo_cli::PROGRAM.get_or_init(|| program);
+        tylertoo_cli::run(argv)
+    });
     // After a binding installed the bridge, the CLI's user warnings land in
     // the buffer (and `RUST_LOG` is not read); print them, as `--quiet`
     // keeps warnings too.
     for message in take_user_warnings() {
         eprintln!("{message}");
     }
-    code
+    Ok(code)
+}
+
+/// What runs `tylertoo` for a data shard, which is a process of its own.
+fn shard_program(py: Python<'_>) -> PyResult<Vec<std::ffi::OsString>> {
+    let python: Option<std::ffi::OsString> = py.import("sys")?.getattr("executable")?.extract()?;
+    // `-P`: a `tylertoo.py` in the current directory is not this package.
+    Ok(vec![
+        python.unwrap_or_default(),
+        "-P".into(),
+        "-m".into(),
+        "tylertoo".into(),
+    ])
 }
 
 /// The compiled extension, imported as `tylertoo._tylertoo`.

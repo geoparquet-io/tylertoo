@@ -113,6 +113,10 @@ pub(super) fn set_memory_share() {
     MEMORY_SHARE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(super) fn memory_is_a_share() -> bool {
+    MEMORY_SHARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Test seam: the `memory_limit` option's bytes, 0 while unset.
 #[cfg(test)]
 pub(super) fn memory_limit_option() -> u64 {
@@ -301,7 +305,7 @@ fn probe_uncached_memory_limit(with_memory_high: bool) -> Option<MemoryLimit> {
     if let Some(bytes) = auto_mem_limit_override() {
         return Some(MemoryLimit {
             bytes,
-            source: if MEMORY_SHARE.load(std::sync::atomic::Ordering::Relaxed) {
+            source: if memory_is_a_share() {
                 MemoryLimitSource::Share
             } else {
                 MemoryLimitSource::Override

@@ -2,7 +2,6 @@
 //! input, in order. Each row is folded to every level it draws at, packed on
 //! the grid, and handed once to [`LevelsWriter`].
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +13,7 @@ use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
 use geo::{Coord, Geometry};
 
-use super::cluster::ClusterEntry;
+use super::cluster::ClusterTable;
 use super::coalesce::COALESCED_COUNT_COLUMN;
 use super::convert::{
     apply_cluster_columns, coalesced_count_column, count_vertices, take_chain_geometry,
@@ -48,7 +47,7 @@ pub(super) struct RowLevel<'a> {
     /// when each level simplifies the canonical geometry by itself.
     pub(super) chain: &'a [CascadeStep],
     /// `None` at the canonical level, and without clustering.
-    pub(super) clusters: Option<&'a HashMap<usize, ClusterEntry>>,
+    pub(super) clusters: Option<&'a ClusterTable>,
 }
 
 /// The columns clustering changes per level.
@@ -469,7 +468,8 @@ impl RowPass<'_> {
         if let Some(tally) = tally {
             tally.finish();
         }
-        self.diagnostics.log_polygons_as_points();
+        self.diagnostics
+            .log_total(|event| matches!(event, Diagnostic::PolygonsAsPoints { .. }));
         Ok(vertices)
     }
 }

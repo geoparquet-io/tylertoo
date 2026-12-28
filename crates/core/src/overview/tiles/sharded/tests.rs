@@ -124,6 +124,24 @@ fn the_jobs_build_the_unsharded_archive_with_the_coverage_fill() {
     let mut run = Run::new();
     run.options.export.coverage_fill = true;
     run.assert_parity();
+    let said = run.prepare().unwrap().diagnostics.snapshot();
+    let expected = Diagnostic::CoverageFillBelowPivot { count: 1, pivot: 6 };
+    assert_eq!(said, [expected]);
+}
+
+#[test]
+fn an_impossible_cut_is_refused_before_the_input_is_read() {
+    let run = Run::new();
+    let missing = TilesInput::Path(run.at("missing.parquet"));
+    for (shards, pivot_zoom) in [(0, 6), (2, 0), (5, 1)] {
+        let cut = ShardedOptions {
+            shards,
+            pivot_zoom,
+            dir: None,
+        };
+        let e = prepare(&missing, &run.at("out"), &run.options, &cut).unwrap_err();
+        assert!(matches!(e, TilesError::Shard(_)), "{e}");
+    }
 }
 
 #[test]
@@ -159,6 +177,15 @@ fn a_rerun_builds_only_the_shards_that_failed() {
     assert_eq!((failed.len(), *shards), (SHARDS, SHARDS));
     assert!(e.to_string().contains("shard 1: boom 1 (log: "), "{e}");
     assert!(failed[1].log.exists());
+
+    // Each runs once more, alone, in case its part of the memory was too small.
+    let counting = script("echo $* >> $1/../calls; exit 3");
+    build(run.prepare().unwrap(), &counting, &mut ()).unwrap_err();
+    let calls = std::fs::read_to_string(run.at("calls")).unwrap();
+    let parts = |call: &&str| call.contains("--memory-limit");
+    assert_eq!(calls.lines().count(), 2 * SHARDS, "{calls}");
+    assert_eq!(calls.lines().filter(parts).count(), SHARDS, "{calls}");
+    assert!(!calls.lines().skip(SHARDS).any(|call| parts(&call)));
 
     // One that exits well without an archive has failed too.
     let e = build(run.prepare().unwrap(), &script("exit 0"), &mut ()).unwrap_err();

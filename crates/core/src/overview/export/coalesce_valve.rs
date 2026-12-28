@@ -1,62 +1,47 @@
-//! The merge step of the tile size valve (#745): when a tile is over its size
-//! limit, merge lines and polygons instead of dropping them, so a polygon
-//! coverage keeps drawing its whole area.
+//! The merge step of the tile size valve (#745, #939): when a tile is over its
+//! size limit, join lines and polygons instead of dropping them, so a coverage
+//! keeps drawing its whole area, in colours close to its own.
 //!
-//! A feature takes some 40 bytes of tags in a tile, and a vertex one or two,
-//! so there are two steps (#922):
+//! A joined feature has the place in the draw order, the id and all the
+//! attributes of one of its members, so which features join decides which
+//! colours are wrong. What a feature costs to join is how much of the tile
+//! changes, times how far its values are from those it takes ([`Weight::cost`]).
+//! The features that cost least go first, wherever they are in the tile:
 //!
-//! 1. **Collect** ([`collect_apart`]): features near each other that do not
-//!    touch become one, up to [`COLLECTED`] of them. This saves their tags and
-//!    changes nothing in the picture. A click lights all of one, so they come
-//!    from no wider a place than the size of the tile asks for ([`REACH`]).
-//! 2. **Dissolve** ([`coalesce_members`]), only if the outlines alone are too
-//!    much: this is tippecanoe's `--coalesce-densest-as-needed` (`tile.cpp`,
-//!    `write_tile` and `find_feature_to_accumulate_onto`). Each line and
-//!    polygon has one **partner** ([`Partners`]): the nearest member of its
-//!    kind and layer that ranks before it ([`mixed_rank`]). Its **gap** is the
-//!    squared world distance from the partner, small where the tile is dense.
-//!    A feature whose gap is below the threshold `mingap` is unioned with its
-//!    partner, and so with every feature the partner is unioned with. Partners
-//!    do not depend on the threshold, so groups only grow with it. What is
-//!    left is collected again.
+//! 1. **Join**: polygons that do not touch, and any lines, become one feature.
+//!    This saves their tags and erases no border.
+//! 2. **Dissolve**, if joining does not make enough room: polygons are unioned
+//!    with neighbours, on a coarser grid if the outlines alone are too much.
 //!
-//! The threshold comes from the vertices that features share, which a union
-//! erases ([`Partners::for_vertices`]).
+//! So large features, features unlike all near them, and those that lie over or
+//! under one of another value stay on their own for as long as there is room.
 //!
-//! The first member of a feature in the input is kept: its id, attributes and
-//! place in the draw order win.
-//!
-//! DIVERGENCE FROM TIPPECANOE:
-//! - The gap is measured to the corners of the feature's bbox, not to every
-//!   vertex. Squared distance is convex, so the bbox gap is never smaller
-//!   than tippecanoe's and the bias is the same everywhere; it also lets the
-//!   export scan, which reads only bboxes, compute it.
-//! - Tippecanoe merges a feature into the one before it in the input, and
-//!   measures the gap from there. The groups are then runs of the input, so
-//!   they have the shape its order has: strips about 3 times as wide as tall
-//!   on a file sorted over a box that crosses the date line, which showed as
-//!   horizontal grain (#922). A partner is chosen by place alone. The input is
-//!   not reordered, nor is the order features draw in.
+//! DIVERGENCE FROM TIPPECANOE (`tile.cpp`, `--coalesce-densest-as-needed`):
+//! - Tippecanoe joins a feature to the one before it in the input if their gap
+//!   is small, whatever their values, and keeps the first one's attributes. Of
+//!   the area in tiles over the limit, a quarter to a half took the colour of
+//!   another feature that way (#939).
 //! - Tippecanoe unions all it merges. Features that do not touch need none:
-//!   they share their tags and keep their outlines.
+//!   they share their tags and keep their outlines (#922).
 //! - The members are the tile's own. Tippecanoe measures from the previous
 //!   feature of the whole layer (`serial.cpp`), which a shard may not have
 //!   read (#854). So a tile's groups do not depend on row groups, partitions
 //!   or shards.
-//! - The threshold is one above the gap chosen, so that gap itself merges.
-//!   Tippecanoe uses the gap itself; on a regular grid, where every gap is
-//!   equal, that never merges anything, because the test is `gap < mingap`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
+use foldhash::HashMap;
 use geo::{CoordsIter, Geometry};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{Envelope, RTree, AABB};
 
 use super::{Member, SharedProps, TileBounds};
-use crate::mvt::EncodedFeatureGeometry;
+use crate::mvt::{EncodedFeatureGeometry, Packed, PropertyRef};
 
 /// The gap of a member with no predecessor in its tile, or with no bbox.
-/// Never below any threshold, so such a member is never merged.
+/// Never below any threshold.
 pub(super) const GAP_NONE: u64 = u64::MAX;
 
 /// The gap from the point `from` to a bbox, both in world units: the largest
@@ -127,13 +112,12 @@ impl GapBox {
         })
     }
 
-    /// Its centre's place along the world's Hilbert curve, moved by `shift`
-    /// of the 2^29 cells a world is wide there.
-    fn curve_key(self, shift: i64) -> u64 {
+    /// Its centre's place along the world's Hilbert curve.
+    fn curve_key(self) -> u64 {
         let [x0, y0, x1, y1] = self.0.map(i64::from);
         let cell = |a: i64, b: i64| {
             let from_edge = i64::midpoint(a, b) + (1 << 31);
-            ((from_edge >> 1) + shift).min((1 << 31) - 1) as u32
+            (from_edge >> 1).min((1 << 31) - 1) as u32
         };
         crate::pmtiles_writer::xy_to_hilbert(31, cell(x0, x1), cell(y0, y1))
     }
@@ -145,7 +129,7 @@ impl GapBox {
 }
 
 /// Each member's gap to the member before it, of any kind, in its layer: the
-/// gaps the export scan predicts a tile's floor from ([`Partners::floor`]).
+/// gaps the export scan predicts a tile's floor from ([`joined_by_floor`]).
 /// `ordered` is one tile's members in `seq` (input) order.
 pub(super) fn tile_gaps(ordered: &[&Member]) -> Vec<u64> {
     let mut prev: Option<(u16, (f64, f64))> = None;
@@ -190,215 +174,788 @@ pub(super) fn is_polygon(member: &Member) -> bool {
     merge_kind(&member.geom) == Some(MergeKind::Polygon)
 }
 
-/// Which of two members may be the other's partner: at random, but the same in
-/// every tile, shard and run. [`Member::rank`] alone follows the input's rows,
-/// and where those run in lines the groups would have a direction again.
-fn mixed_rank(m: &Member) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(&m.rank.to_le_bytes())
+/// Whether it may join others.
+pub(super) fn can_join(m: &Member) -> bool {
+    class(m).is_some()
 }
 
-/// How far a tile is merged.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Level {
-    /// Features are collected ([`collect_apart`]) until so many are left. 0
-    /// when that is all it can.
-    pub(super) keep: Option<usize>,
-    /// Features with a gap below this first merge with their partner.
-    pub(super) mingap: u64,
+/// What `m` joins with: the lines or the polygons of its layer. `None` if it
+/// stays on its own.
+fn class(m: &Member) -> Option<(u16, MergeKind)> {
+    let kind = merge_kind(&m.geom).filter(|_| m.bbox != GapBox::NONE)?;
+    Some((m.layer, kind))
 }
 
-/// The feature each member of a tile merges with, and its gap to it.
-pub(super) struct Partners {
-    /// [`GAP_NONE`] for a member that has no partner.
-    gaps: Vec<u64>,
-    /// The same groups at each threshold, with no member far from the one that
-    /// stands for it: the smaller group joined to the larger, least gap first.
-    /// [`GAP_NONE`] for a member that never joins another.
-    joined: Vec<(u64, u32)>,
+/// How many features `floor`, a threshold the export scan predicted from the
+/// gaps in input order, leaves fewer of.
+pub(super) fn joined_by_floor(ordered: &[&Member], floor: u64) -> usize {
+    let gaps = tile_gaps(ordered);
+    ordered
+        .iter()
+        .zip(gaps)
+        .filter(|(m, gap)| *gap < floor && class(m).is_some())
+        .count()
 }
 
-impl Partners {
-    /// Of members each with the gap to their partner in `to`. Those lead on to
-    /// one another for as long as a tile has members (#922: lines always do),
-    /// so no walk may follow them.
-    fn new(gaps: Vec<u64>, to: &[u32]) -> Self {
-        let mut p = Self {
-            joined: vec![(GAP_NONE, 0); gaps.len()],
-            gaps,
+/// How many of a tile's features join no other.
+pub(super) fn alone(ordered: &[&Member]) -> usize {
+    ordered.iter().filter(|m| class(m).is_none()).count()
+}
+
+/// The fewest features a tile can be joined to: one of each layer's lines and
+/// polygons, or `few` beside features that join nothing.
+pub(super) fn least(ordered: &[&Member], few: usize) -> usize {
+    let classes: BTreeSet<_> = ordered.iter().filter_map(|m| class(m)).collect();
+    match alone(ordered) {
+        0 => classes.len(),
+        alone => alone + few.min((ordered.len() - alone) / 4).max(classes.len()),
+    }
+}
+
+/// How far two different texts are apart, a feature with a value and one
+/// without it, and two numbers with an eighth of the tile's between them.
+const APART: u16 = 256;
+
+/// As [`APART`], of a column that hardly repeats a text: it names features
+/// more than kinds of them, and leaves the other columns more room.
+const NAMES_APART: u16 = 64;
+
+/// A column of more texts than this hardly repeats one.
+const MOST_KINDS: usize = 200;
+
+/// Columns compared at once.
+const LANES: usize = 8;
+
+/// A column's values as keys whose difference, up to a cap, is how far the
+/// values are apart. 0 is a feature without one.
+enum Scale<'a> {
+    /// By their ranks in a sorted sample.
+    Numbers(Vec<f64>),
+    /// By their ranks too, as dates have an order.
+    Names(Vec<&'a str>),
+    /// Any two are as far apart.
+    Kinds(Vec<&'a str>),
+}
+
+impl Scale<'_> {
+    fn key(&self, value: PropertyRef<'_>) -> u16 {
+        let rank = |below: usize, all: usize| APART + (below * 8 * usize::from(APART) / all) as u16;
+        let key = match self {
+            Self::Numbers(all) => number_of(value)
+                .map(|n| rank(all.partition_point(|v| v.total_cmp(&n).is_lt()), all.len())),
+            Self::Names(all) => {
+                text_of(value).map(|text| rank(all.partition_point(|v| *v < text), all.len()))
+            }
+            Self::Kinds(all) => text_of(value).map(|text| {
+                let at = all.binary_search(&text).unwrap_or(all.len());
+                (at + 1) as u16 * APART
+            }),
         };
-        let mut size = vec![1u32; to.len()];
-        let mut order: Vec<u32> = (0..to.len() as u32)
-            .filter(|&i| p.gaps[i as usize] != GAP_NONE)
-            .collect();
-        order.sort_unstable_by_key(|&i| (p.gaps[i as usize], i));
-        for i in order {
-            let (i, gap) = (i as usize, p.gaps[i as usize]);
-            let (a, b) = (p.root(i, GAP_NONE), p.root(to[i] as usize, GAP_NONE));
-            let (small, large) = if size[a] < size[b] { (a, b) } else { (b, a) };
-            p.joined[small] = (gap, large as u32);
-            size[large] += size[small];
-        }
-        p
+        key.unwrap_or(0)
     }
+}
 
-    /// Of one tile's members in `seq` order.
-    ///
-    /// The nearest better-ranked member is searched for on both sides along
-    /// two Hilbert curves, one shifted by a third of the world. Neighbours
-    /// that an edge of one curve's cells parts lie together on the other
-    /// (Chan's shifted quadtrees), so no such edge shows in the tile.
-    pub(super) fn of(ordered: &[&Member]) -> Self {
-        #[cfg(test)]
-        crate::valve_counter::note(|c| c.gap_rows += ordered.len());
-        let mut found = (vec![GAP_NONE; ordered.len()], vec![0; ordered.len()]);
-        let mut curve: Vec<(u64, u32)> = Vec::with_capacity(ordered.len());
-        for shift in [0, (1 << 29) / 3] {
-            curve.clear();
-            let mergeable = ordered
-                .iter()
-                .zip(0..)
-                .filter(|(m, _)| m.bbox != GapBox::NONE && merge_kind(&m.geom).is_some());
-            curve.extend(mergeable.map(|(m, i)| (m.bbox.curve_key(shift), i)));
-            curve.sort_unstable();
-            Self::search(&mut found, ordered, curve.iter().map(|&(_, i)| i));
-            Self::search(&mut found, ordered, curve.iter().rev().map(|&(_, i)| i));
-        }
-        Self::new(found.0, &found.1)
+fn text_of(value: PropertyRef<'_>) -> Option<&str> {
+    match value {
+        PropertyRef::String(s) => Some(s),
+        PropertyRef::Bool(b) => Some(if b { "true" } else { "false" }),
+        _ => None,
     }
+}
 
-    /// Of one tile's members in `seq` order, each the one before it of its
-    /// layer and kind, as tippecanoe has it. For lines: many cross, and the
-    /// nearest of those are all at the same gap of 0.
-    pub(super) fn in_order(ordered: &[&Member]) -> Self {
-        let (mut gaps, mut to) = (tile_gaps(ordered), vec![0; ordered.len()]);
-        let mut last: HashMap<(u16, MergeKind), u32> = HashMap::new();
-        for ((m, gap), i) in ordered.iter().zip(&mut gaps).zip(0..) {
-            let before = merge_kind(&m.geom).and_then(|kind| last.insert((m.layer, kind), i));
-            match before {
-                Some(before) => to[i as usize] = before,
-                None => *gap = GAP_NONE,
+fn number_of(value: PropertyRef<'_>) -> Option<f64> {
+    match value {
+        PropertyRef::Float(v) => Some(v.into()),
+        PropertyRef::Double(v) => Some(v),
+        PropertyRef::Int(v) => Some(v as f64),
+        PropertyRef::UInt(v) => Some(v as f64),
+        PropertyRef::String(_) | PropertyRef::Bool(_) => None,
+    }
+}
+
+/// The keys of each member, row by row, and the cap of each column. Columns
+/// of one value in all are left out, and rows filled up to whole [`LANES`].
+/// Only features of one layer are compared, so layers share columns.
+fn value_keys(ordered: &[&Member]) -> (Vec<u16>, Vec<u16>) {
+    const SAMPLE: usize = 1024;
+    // How many each layer has, how many came by, and how many were sampled.
+    let mut layers: BTreeMap<u16, [usize; 3]> = BTreeMap::new();
+    for m in ordered {
+        layers.entry(m.layer).or_default()[0] += 1;
+    }
+    let mut columns: BTreeMap<_, (Vec<f64>, Vec<&str>)> = BTreeMap::new();
+    for m in ordered {
+        let [all, at, sampled] = layers.entry(m.layer).or_default();
+        *at += 1;
+        if (*at - 1) % all.div_ceil(SAMPLE) > 0 {
+            continue;
+        }
+        *sampled += 1;
+        for (name, value) in m.props.iter() {
+            let (numbers, texts) = columns.entry((m.layer, name)).or_default();
+            numbers.extend(number_of(value));
+            texts.extend(text_of(value));
+        }
+    }
+    // Which layer took a column last, and its cap.
+    let mut taken: Vec<(u16, u16)> = Vec::new();
+    let mut scales: HashMap<(u16, &str), (usize, Scale<'_>)> = HashMap::default();
+    for ((layer, name), (mut numbers, mut texts)) in columns {
+        let count = texts.len();
+        texts.sort_unstable();
+        texts.dedup();
+        numbers.sort_unstable_by(f64::total_cmp);
+        let one = numbers.first().map(|v| v.to_bits()) == numbers.last().map(|v| v.to_bits());
+        let all = numbers.len().max(count) == layers[&layer][2];
+        let (scale, cap) = match texts.len() {
+            0 if one && all => continue,
+            0 => (Scale::Numbers(numbers), APART),
+            1 if all => continue,
+            kinds if kinds > MOST_KINDS || (kinds > 1 && 2 * kinds > count) => {
+                (Scale::Names(texts), NAMES_APART)
             }
-        }
-        Self::new(gaps, &to)
+            _ => (Scale::Kinds(texts), APART),
+        };
+        let free = taken.iter().position(|&(by, c)| by != layer && c == cap);
+        let column = free.unwrap_or(taken.len());
+        taken.resize(taken.len().max(column + 1), (layer, cap));
+        taken[column].0 = layer;
+        scales.insert((layer, name), (column, scale));
     }
-
-    /// Take, for each member of `walk`, a better partner among those before it.
-    fn search(
-        (gaps, to): &mut (Vec<u64>, Vec<u32>),
-        ordered: &[&Member],
-        walk: impl Iterator<Item = u32>,
-    ) {
-        // Per layer and kind, the members passed that no later one outranks,
-        // the best first: each is the last passed of those above its rank.
-        let mut passed: HashMap<(u16, MergeKind), Vec<u32>> = HashMap::new();
-        let member = |i: u32| ordered[i as usize];
-        let rank = |i: u32| (mixed_rank(member(i)), i);
-        for i in walk {
-            let m = member(i);
-            let (Some(kind), Some(b)) = (merge_kind(&m.geom), m.bbox.bounds()) else {
-                continue;
-            };
-            let before = passed.entry((m.layer, kind)).or_default();
-            while before.last().is_some_and(|&p| rank(p) > rank(i)) {
-                before.pop();
-            }
-            if let Some(&p) = before.last() {
-                let gap = member(p)
-                    .bbox
-                    .bounds()
-                    .map_or(GAP_NONE, |from| gap_to_box(box_centre(&from), &b));
-                let (best, to) = (&mut gaps[i as usize], &mut to[i as usize]);
-                // Not by row: of neighbours equally near, as in a grid, those
-                // the input runs along would win.
-                if gap < *best || gap == *best && rank(p) < rank(*to) {
-                    (*best, *to) = (gap, p);
+    let mut caps: Vec<u16> = taken.into_iter().map(|(_, cap)| cap).collect();
+    caps.resize(caps.len().next_multiple_of(LANES), 0);
+    let some: Vec<_> = ordered.chunks(1024).collect();
+    let keys = crate::owner_map::owner_map(&some, |some| {
+        let mut keys = vec![0; some.len() * caps.len()];
+        for (i, m) in some.iter().enumerate() {
+            for (name, value) in m.props.iter() {
+                if let Some((column, scale)) = scales.get(&(m.layer, name)) {
+                    keys[i * caps.len() + column] = scale.key(value);
                 }
             }
-            before.push(i);
         }
+        keys
+    });
+    (keys.concat(), caps)
+}
+
+/// How much of a tile a feature shows in, is under its own values or others
+/// in, and shows over others.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    shows: u64,
+    under_own: u64,
+    under: u64,
+    over: u64,
+}
+
+impl Weight {
+    /// What it costs to draw it as a part of one `far` from it, which is drawn
+    /// `later` or earlier.
+    fn cost(self, far: u32, later: bool) -> u64 {
+        // It covers what it was under, or uncovers what it was over: some
+        // other values, two columns' worth.
+        let (own, moved) = if later {
+            (self.under_own, self.under)
+        } else {
+            (0, self.over)
+        };
+        let far = u64::from(far);
+        self.shows * (far + 1) + own * far + moved * 2 * u64::from(APART)
+    }
+}
+
+impl std::ops::AddAssign for Weight {
+    fn add_assign(&mut self, other: Self) {
+        self.shows += other.shows;
+        self.under_own += other.under_own;
+        self.under += other.under;
+        self.over += other.over;
+    }
+}
+
+/// What tells which features of a tile are alike: their values, and where they
+/// lie. Taken once a tile, from its features as drawn.
+pub(super) struct Alike {
+    keys: Vec<u16>,
+    /// How far apart the values of each column can be.
+    caps: Vec<u16>,
+    /// The layer and kind of a line or polygon: only those of one join.
+    class: Vec<Option<(u16, MergeKind)>>,
+    boxes: Vec<[i32; 4]>,
+    /// Which draw nothing.
+    blank: Vec<bool>,
+    weight: Vec<Weight>,
+    /// What went into what, for the features of a join and whether they were
+    /// dissolved: a next pass goes on from there.
+    made: BTreeMap<(u16, MergeKind, bool), Made>,
+}
+
+/// Features that went into others, in this order.
+#[derive(Default)]
+struct Made {
+    /// The most one cost up to here, the feature, and what it went into.
+    steps: Vec<(u64, u32, u32)>,
+    /// Which features touch, for a dissolve.
+    edges: Vec<(u32, u32)>,
+}
+
+/// A join on its way: what each feature went into, and with that, how much
+/// each shows.
+struct State {
+    into: Vec<u32>,
+    weight: Vec<Weight>,
+}
+
+impl State {
+    fn step(&mut self, a: u32, b: u32) {
+        self.into[a as usize] = b;
+        let more = self.weight[a as usize];
+        self.weight[b as usize] += more;
     }
 
-    /// The threshold at which merging leaves `fraction` of the vertices that
-    /// features have, from a sample `vertices` of them by their place, and
-    /// the share it erases of all that merging can. [`GAP_NONE`] if no
-    /// threshold leaves so few.
-    pub(super) fn for_vertices(&self, vertices: &[((i32, i32), u32)], fraction: f64) -> (u64, f64) {
-        if vertices.is_empty() {
-            // No polygon was drawn: joining the lines erases nothing.
-            return (GAP_NONE, 0.0);
-        }
-        let mut erased: Vec<(u64, usize)> = Vec::new();
-        for place in vertices.chunk_by(|a, b| a.0 == b.0) {
-            let first = place[0].1 as usize;
-            let joins = place[1..]
-                .iter()
-                .map(|v| self.joins_at(first, v.1 as usize));
-            if let Some(at) = joins.max().filter(|&at| at != 0 && at != GAP_NONE) {
-                erased.push((at, place.len()));
-            }
-        }
-        erased.sort_unstable();
-        let goal = vertices.len() as f64 * (1.0 - fraction);
-        let all: usize = erased.iter().map(|&(_, n)| n).sum();
-        if all == 0 {
-            return (GAP_NONE, f64::INFINITY);
-        }
-        let mut sum = 0;
-        let at = erased.iter().find(|&&(_, n)| {
-            sum += n;
-            sum as f64 >= goal
-        });
-        (at.map_or(GAP_NONE, |&(at, _)| at), goal / all as f64)
+    fn is_left(&self, i: u32) -> bool {
+        self.into[i as usize] == i
     }
 
-    /// How many features `floor` saves over the gaps in input order, which
-    /// the export scan predicted it from.
-    pub(super) fn floor(ordered: &[&Member], floor: u64) -> usize {
-        let input = mergeable_gaps(ordered, &tile_gaps(ordered));
-        input.iter().filter(|&&gap| gap < floor).count()
-    }
-
-    /// The threshold from which `a` and `b` are in one group.
-    pub(super) fn joins_at(&self, mut a: usize, mut b: usize) -> u64 {
-        let mut at = 0;
-        while a != b {
-            // Gaps only grow along a way, so the lesser never passes the
-            // member where the two meet.
-            let from = if self.joined[a].0 <= self.joined[b].0 {
-                &mut a
-            } else {
-                &mut b
-            };
-            let (gap, to) = self.joined[*from];
-            if gap == GAP_NONE {
-                return GAP_NONE;
-            }
-            (at, *from) = (gap + 1, to as usize);
-        }
-        at
-    }
-
-    /// Those of the members that have a partner, ascending.
-    pub(super) fn sorted_gaps(&self) -> Vec<u64> {
-        let gaps = self.gaps.iter().copied();
-        let mut gaps: Vec<u64> = gaps.filter(|&gap| gap != GAP_NONE).collect();
-        gaps.sort_unstable();
-        gaps
-    }
-
-    /// Whether no two of the members can merge.
-    pub(super) fn is_empty(&self) -> bool {
-        self.gaps.iter().all(|&gap| gap == GAP_NONE)
-    }
-
-    /// The member that stands for `i`'s group, joined by gaps below `mingap`.
-    fn root(&self, mut i: usize, mingap: u64) -> usize {
-        while self.joined[i].0 < mingap {
-            #[cfg(test)]
-            crate::valve_counter::note(|c| c.root_steps += 1);
-            i = self.joined[i].1 as usize;
+    /// The feature that has the place of `i`.
+    fn last(&self, mut i: u32) -> u32 {
+        while !self.is_left(i) {
+            i = self.into[i as usize];
         }
         i
+    }
+}
+
+/// How far a tile is joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Level {
+    /// So many features are left, or a few more.
+    pub(super) keep: usize,
+    /// Neighbours are unioned, rather than like features joined.
+    pub(super) dissolve: bool,
+}
+
+/// Runs of cells held at once, some 16 MB at most: a quarter as many are made.
+const MOST_RUNS: usize = 1 << 22;
+
+impl Alike {
+    /// Of a tile's members in `seq` order, drawn as `units` on the grid of
+    /// `extent`.
+    pub(super) fn of(ordered: &[&Member], units: &Packed, extent: u32) -> Self {
+        let (keys, caps) = value_keys(ordered);
+        let class: Vec<_> = ordered.iter().map(|m| class(m)).collect();
+        let boxes = units.boxes();
+        let blank = boxes.iter().map(Option::is_none).collect();
+        let boxes = boxes.into_iter().map(Option::unwrap_or_default).collect();
+        let mut alike = Self {
+            keys,
+            caps,
+            class,
+            boxes,
+            blank,
+            weight: Vec::new(),
+            made: BTreeMap::new(),
+        };
+        alike.weight = alike.weights(units, extent);
+        alike
+    }
+
+    /// Of each feature, in units of its grid: inside the tile alone, as the
+    /// next one shows what is in the buffer.
+    fn weights(&self, units: &Packed, extent: u32) -> Vec<Weight> {
+        /// A tile of more layers of polygons than this is not painted, which
+        /// takes one thread. What lies over what is then not known.
+        const MOST_DEEP: i64 = 256;
+        // A grid finer than 2^16 is measured on one of that, or sums overflow.
+        let finer = extent.ilog2().saturating_sub(16);
+        let grid = i64::from(extent >> finer);
+        let size = |i: usize| {
+            let [x0, y0, x1, y1] = self.boxes[i].map(|v| (i64::from(v) >> finer).clamp(0, grid));
+            (x1 - x0, y1 - y0)
+        };
+        let polygons = |i: &usize| matches!(self.class[*i], Some((_, MergeKind::Polygon)));
+        let mut polygons: Vec<usize> = (0..self.class.len()).filter(polygons).collect();
+        // Each layer is painted on its own: what a map shows of one does not
+        // hang on what lies over it in another.
+        polygons.sort_by_key(|&i| self.class[i]);
+        let area: i64 = polygons.iter().map(|&i| size(i).0 * size(i).1).sum();
+        let deep = area / grid.pow(2) > MOST_DEEP;
+
+        let mut painted: Vec<Option<Weight>> = vec![None; self.class.len()];
+        // The feature last drawn in each cell of the tile, and if it covers
+        // other values there.
+        let mut top = vec![(u32::MAX, false); EncodedFeatureGeometry::CELLS];
+        // A feature has fewer runs in a row of cells than bytes.
+        let most_runs = |i: usize| (size(i).1 * 256 / grid + 1) as usize * units.size(i);
+        let mut left = if deep { &[][..] } else { &polygons[..] };
+        while !left.is_empty() {
+            let mut runs = 0;
+            let n = left.iter().take_while(|&&i| {
+                let room = runs < MOST_RUNS;
+                runs += most_runs(i);
+                room
+            });
+            let (some, after) = left.split_at(n.count());
+            left = after;
+            let runs = crate::owner_map::owner_map(some, |&i| units.get(i).cells(extent));
+            for (&i, cell) in some.iter().zip(runs).flat_map(|(i, runs)| {
+                let cells = runs.into_iter().flatten();
+                cells.map(move |cell| (i, cell))
+            }) {
+                let (under, covers) = top[cell];
+                let j = under as usize;
+                if i == j {
+                    continue;
+                }
+                let mut other = false;
+                let of_layer = |j: &usize| self.class.get(*j) == Some(&self.class[i]);
+                let hidden = Some(j).filter(of_layer).and_then(|j| painted[j].as_mut());
+                if let Some(hidden) = hidden {
+                    other = self.values(under) != self.values(i as u32);
+                    hidden.shows -= 1;
+                    hidden.over -= u64::from(covers);
+                    hidden.under += u64::from(other);
+                    hidden.under_own += u64::from(!other);
+                }
+                let weight = painted[i].get_or_insert_default();
+                weight.shows += 1;
+                weight.over += u64::from(other);
+                top[cell] = (i as u32, other);
+            }
+        }
+
+        // What is in the middle of no cell, or has too long an outline to
+        // tell, is as large as its box. On a grid coarser than the cells one
+        // counts as a unit.
+        let cell = (grid as u64 / 256).max(1).pow(2);
+        let weigh = |(i, painted): (usize, Option<Weight>)| {
+            let (width, height) = size(i);
+            let most = match self.class[i] {
+                Some((_, MergeKind::Line)) => width + height,
+                _ => width * height,
+            } as u64;
+            painted.map_or(
+                Weight {
+                    shows: most / 2,
+                    ..Weight::default()
+                },
+                |cells| Weight {
+                    shows: (cells.shows * cell).min(most),
+                    under_own: cells.under_own * cell,
+                    under: cells.under * cell,
+                    over: cells.over * cell,
+                },
+            )
+        };
+        let mut weights: Vec<_> = painted.into_iter().enumerate().map(weigh).collect();
+        // It takes over the larger `painted`.
+        weights.shrink_to_fit();
+        weights
+    }
+
+    fn values(&self, i: u32) -> &[u16] {
+        &self.keys[i as usize * self.caps.len()..][..self.caps.len()]
+    }
+
+    /// How far two sets of values are apart.
+    fn far(&self, a: &[u16], b: &[u16]) -> u32 {
+        // Arrays and no checked sums, for the loop to be one of vectors.
+        let of = |values| <[u16]>::as_chunks::<LANES>(values).0.iter();
+        let mut sums = [0_u16; LANES];
+        for ((a, b), cap) in of(a).zip(of(b)).zip(of(&self.caps)) {
+            for lane in 0..LANES {
+                let apart = a[lane].abs_diff(b[lane]).min(cap[lane]);
+                sums[lane] = sums[lane].saturating_add(apart);
+            }
+        }
+        sums.into_iter().map(u32::from).sum()
+    }
+
+    /// Whether the boxes of two features do.
+    fn meet(&self, a: usize, b: usize) -> bool {
+        let ([ax, ay, au, av], [bx, by, bu, bv]) = (self.boxes[a], self.boxes[b]);
+        ax <= bu && bx <= au && ay <= bv && by <= av
+    }
+
+    /// Twice the centre of a feature.
+    fn centre(&self, i: u32) -> [i64; 2] {
+        let [x0, y0, x1, y1] = self.boxes[i as usize].map(i64::from);
+        [x0 + x1, y0 + y1]
+    }
+
+    /// The tile's features in groups to join, as `level` asks, first the one
+    /// whose place and values each has. What `touching` makes, one for each
+    /// part of the tile, tells if two of them whose boxes meet share a point on
+    /// the grid they are drawn on.
+    pub(super) fn groups<T: FnMut(usize, usize) -> bool>(
+        &mut self,
+        level: Level,
+        touching: impl Fn() -> T + Sync,
+    ) -> Vec<Vec<usize>> {
+        let mut classes: BTreeMap<(u16, MergeKind), Vec<u32>> = BTreeMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (class, i) in self.class.iter().zip(0..) {
+            match class {
+                Some(class) => classes.entry(*class).or_default().push(i),
+                None => groups.push(vec![i as usize]),
+            }
+        }
+        let all: usize = classes.values().map(Vec::len).sum();
+        let keep = level.keep.saturating_sub(groups.len());
+        for ((layer, kind), some) in classes {
+            let left = (keep * some.len() / all).max(1);
+            if left >= some.len() {
+                groups.extend(some.into_iter().map(|i| vec![i as usize]));
+                continue;
+            }
+            let of = (layer, kind, level.dissolve);
+            let mut made = self.made.remove(&of).unwrap_or_default();
+            groups.extend(match kind {
+                MergeKind::Polygon if level.dissolve => {
+                    self.unite(&some, left, &mut made, &touching)
+                }
+                MergeKind::Polygon => self.join(&some, left, &mut made, Some(&touching)),
+                MergeKind::Line => self.join(&some, left, &mut made, None::<&fn() -> T>),
+            });
+            self.made.insert(of, made);
+        }
+        for group in &mut groups {
+            if let Some(draws) = group.iter().position(|&i| !self.blank[i]) {
+                if self.blank[group[0]] {
+                    group.swap(0, draws);
+                }
+            }
+        }
+        groups.sort_unstable_by_key(|group| group[0]);
+        groups
+    }
+
+    /// `some` as `left` groups, or a few more. If `touching`, none holds two
+    /// that touch.
+    fn join<T: FnMut(usize, usize) -> bool>(
+        &self,
+        some: &[u32],
+        left: usize,
+        made: &mut Made,
+        touching: Option<&(impl Fn() -> T + Sync)>,
+    ) -> Vec<Vec<usize>> {
+        /// How many groups a feature can go to, and how many it tries.
+        const GROUPS_A_PART: usize = 32;
+        const TRIES: usize = 16;
+        let (state, dearest) = self.thin(some, left, &mut made.steps);
+        let (mut shown, rest): (Vec<_>, Vec<_>) = some.iter().partition(|&&i| state.is_left(i));
+        let parts = shown.len().div_ceil(GROUPS_A_PART);
+        let mut parts: Vec<_> = self
+            .cut(&mut shown, parts)
+            .into_iter()
+            .map(|shown| (shown, Vec::new()))
+            .collect();
+        let mut place = vec![(0, 0); self.class.len()];
+        for (part, (shown, _)) in parts.iter().enumerate() {
+            for (at, &i) in shown.iter().enumerate() {
+                place[i as usize] = (part, at);
+            }
+        }
+        for i in rest {
+            let (part, at) = place[state.last(i) as usize];
+            parts[part].1.push((i, at));
+        }
+        let groups = crate::owner_map::owner_map(&parts, |(shown, rest)| {
+            let mut touch = touching.map(|touching| touching());
+            let mut groups: Vec<_> = shown.iter().map(|&i| vec![i as usize]).collect();
+            for &(i, first) in rest {
+                let weight = self.weight[i as usize];
+                let cost = |to: u32| {
+                    let far = self.far(self.values(i), self.values(to));
+                    weight.cost(far, to > i)
+                };
+                let mut free = |at: &usize| {
+                    let touch = &mut touch;
+                    !groups[*at].iter().any(|&j| {
+                        touch
+                            .as_mut()
+                            .is_some_and(|touch| self.meet(j, i as usize) && touch(j, i as usize))
+                    })
+                };
+                let first = Some(first).filter(|&at| cost(shown[at]) <= dearest);
+                let at = first.filter(&mut free).or_else(|| {
+                    let near = shown.iter().zip(0..).map(|(&to, at)| (cost(to), at));
+                    let mut near: Vec<_> = near.filter(|near| near.0 <= dearest).collect();
+                    near.sort_unstable();
+                    near.into_iter().map(|near| near.1).take(TRIES).find(free)
+                });
+                match at {
+                    Some(at) => groups[at].push(i as usize),
+                    None => groups.push(vec![i as usize]),
+                }
+            }
+            groups
+        });
+        groups.concat()
+    }
+
+    /// `some` after the first `steps`, up to `left` of them.
+    fn state(&self, some: usize, left: usize, steps: &[(u64, u32, u32)]) -> (State, u64) {
+        let mut state = State {
+            into: (0..self.class.len() as u32).collect(),
+            weight: self.weight.clone(),
+        };
+        let steps = &steps[..steps.len().min(some - left)];
+        steps.iter().for_each(|&(_, a, b)| state.step(a, b));
+        (state, steps.last().map_or(0, |step| step.0))
+    }
+
+    /// Lets all but `left` of `some` go into others, and gives the most one of
+    /// them costs: the ones whose loss changes least of what the tile shows go
+    /// first.
+    fn thin(&self, some: &[u32], left: usize, steps: &mut Vec<(u64, u32, u32)>) -> (State, u64) {
+        /// Features compared with each other.
+        const PART: usize = 64;
+        let (mut state, mut dearest) = self.state(some.len(), left, steps);
+        steps.reserve_exact((some.len() - left).saturating_sub(steps.len()));
+        let mut some = some.to_vec();
+        some.retain(|&i| state.is_left(i));
+        while some.len() > left {
+            let parts = some.len().div_ceil(PART);
+            let parts = self.cut(&mut some, parts);
+            // Twice its share, as some have more that cost little.
+            let most = 2 * (some.len() - left) / parts.len() + 1;
+            let gone = crate::owner_map::owner_map(&parts, |part| {
+                self.thin_part(part, most, &state.weight)
+            });
+            let mut gone = gone.concat();
+            gone.sort_unstable();
+            gone.truncate(some.len() - left);
+            for (cost, _, a, b) in gone {
+                dearest = cost.max(dearest);
+                steps.push((dearest, a, b));
+                state.step(a, b);
+            }
+            some.retain(|&i| state.is_left(i));
+        }
+        // Not needed again, and as large as a tile.
+        state.weight = Vec::new();
+        (state, dearest)
+    }
+
+    /// Which of `part` go first, up to `most` of them: the cost of the
+    /// dearest so far, how many went before, the feature, and what it goes
+    /// into.
+    fn thin_part(
+        &self,
+        part: &[u32],
+        most: usize,
+        weight: &[Weight],
+    ) -> Vec<(u64, usize, u32, u32)> {
+        const LEFT: usize = 16;
+        let mut weight: Vec<_> = part.iter().map(|&i| weight[i as usize]).collect();
+        let centres: Vec<_> = part.iter().map(|&i| self.centre(i)).collect();
+        // Column by column, to compare one with all others at once.
+        let columns: Vec<(u16, Vec<u16>)> = (self.caps.iter().enumerate())
+            .filter(|(_, cap)| **cap > 0)
+            .map(|(c, cap)| (*cap, part.iter().map(|&i| self.values(i)[c]).collect()))
+            .collect();
+        let mut far = vec![0_u16; part.len()];
+        // What it costs to join `a` to the best of `there`, how far that lies,
+        // which it is, and how far apart their values are.
+        let mut nearest_of = |a: usize, there: &[usize], weight: Weight| {
+            far.fill(0);
+            for (cap, column) in &columns {
+                let own = column[a];
+                for (far, value) in far.iter_mut().zip(column) {
+                    *far = far.saturating_add(value.abs_diff(own).min(*cap));
+                }
+            }
+            let ([x, y], mut best) = (centres[a], (u64::MAX, 0, 0, 0));
+            // The cost goes up evenly with how far the values are.
+            let costs = [false, true].map(|later| {
+                let none = weight.cost(0, later);
+                (none, weight.cost(1, later) - none)
+            });
+            for &b in there {
+                let (none, each) = costs[usize::from(b > a)];
+                let cost = none + each * u64::from(far[b]);
+                if cost <= best.0 && b != a {
+                    let [u, v] = centres[b];
+                    best = best.min((cost, x.abs_diff(u) + y.abs_diff(v), b, far[b].into()));
+                }
+            }
+            best
+        };
+        let mut there: Vec<usize> = (0..part.len()).collect();
+        let mut nearest: Vec<_> = there
+            .iter()
+            .map(|&a| nearest_of(a, &there, weight[a]))
+            .collect();
+        let costs = nearest.iter().zip(0..).map(|(n, a)| Reverse((n.0, a)));
+        let mut next: BinaryHeap<_> = costs.collect();
+        let mut gone = Vec::with_capacity(part.len());
+        let mut dearest = 0;
+        while gone.len() < most && there.len() > (part.len() / LEFT).max(1) {
+            let Some(Reverse((was, a))) = next.pop() else {
+                break;
+            };
+            let (cost, _, b, _) = nearest[a];
+            if there.binary_search(&b).is_err() {
+                nearest[a] = nearest_of(a, &there, weight[a]);
+            } else if was == cost {
+                there.retain(|&i| i != a);
+                let more = weight[a];
+                weight[b] += more;
+                let (_, _, to, far) = nearest[b];
+                nearest[b].0 = weight[b].cost(far, to > b);
+                dearest = cost.max(dearest);
+                gone.push((dearest, gone.len(), part[a], part[b]));
+                continue;
+            }
+            next.push(Reverse((nearest[a].0, a)));
+        }
+        gone
+    }
+
+    /// `some` as `left` groups of neighbours: again and again, the features
+    /// whose loss changes least go into one they touch.
+    fn unite<T: FnMut(usize, usize) -> bool>(
+        &self,
+        some: &[u32],
+        left: usize,
+        made: &mut Made,
+        touching: &(impl Fn() -> T + Sync),
+    ) -> Vec<Vec<usize>> {
+        if made.edges.is_empty() {
+            made.edges = self.neighbours(some, touching);
+        }
+        let (mut state, _) = self.state(some.len(), left, &made.steps);
+        let mut count = some.iter().filter(|&&i| state.is_left(i)).count();
+        made.steps.reserve_exact(count.saturating_sub(left));
+        let mut edges = Vec::new();
+        if count > left {
+            edges.clone_from(&made.edges);
+        }
+        while count > left {
+            for (a, b) in &mut edges {
+                let of = (state.last(*a), state.last(*b));
+                (*a, *b) = (of.0.min(of.1), of.0.max(of.1));
+            }
+            edges.retain(|(a, b)| a != b);
+            edges.sort_unstable();
+            edges.dedup();
+            let some: Vec<_> = edges.chunks(4096).collect();
+            let costs = crate::owner_map::owner_map(&some, |some| {
+                let costs = some.iter().map(|&(a, b)| {
+                    let far = self.far(self.values(a), self.values(b));
+                    let cost = |a: u32, b| (state.weight[a as usize].cost(far, b > a), a, b);
+                    [cost(a, b), cost(b, a)]
+                });
+                costs.collect::<Vec<_>>()
+            });
+            let mut best = vec![(u64::MAX, 0, 0); self.class.len()];
+            for cost in costs.into_iter().flatten().flatten() {
+                let best = &mut best[cost.1 as usize];
+                *best = cost.min(*best);
+            }
+            best.retain(|best| best.0 < u64::MAX);
+            best.sort_unstable();
+            // Only the last rounds have to choose well.
+            let most = if count > 4 * left {
+                best.len()
+            } else {
+                best.len() / 2
+            };
+            let most = most.clamp(1, count - left);
+            let mut grew = vec![false; self.class.len()];
+            for (cost, a, b) in best.into_iter().take(most) {
+                if !grew[a as usize] && state.is_left(b) {
+                    grew[b as usize] = true;
+                    state.step(a, b);
+                    made.steps.push((cost, a, b));
+                    count -= 1;
+                }
+            }
+        }
+        let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &i in some {
+            let shown = state.last(i);
+            let group = groups.entry(shown).or_insert_with(|| vec![shown as usize]);
+            if shown != i {
+                group.push(i as usize);
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    /// Which of `some` touch, and each with the next along the Hilbert curve,
+    /// for one that touches nothing.
+    fn neighbours<T: FnMut(usize, usize) -> bool>(
+        &self,
+        some: &[u32],
+        touching: &(impl Fn() -> T + Sync),
+    ) -> Vec<(u32, u32)> {
+        /// How many of those near it a feature is a neighbour of. Only one
+        /// in a stack has more of its size or larger.
+        const MOST_NEAR: usize = 32;
+        let envelope = |i: u32| {
+            let [x0, y0, x1, y1] = self.boxes[i as usize].map(i64::from);
+            AABB::from_corners([x0, y0], [x1, y1])
+        };
+        let boxes = some.iter().map(|&i| {
+            let around = envelope(i);
+            GeomWithData::new(
+                Rectangle::from_corners(around.lower(), around.upper()),
+                (around.area(), i),
+            )
+        });
+        let tree = RTree::bulk_load(boxes.collect());
+        // Near ones together, whose outlines a thread then has at hand.
+        let mut line = some.to_vec();
+        line.sort_by_cached_key(|&i| {
+            let at = |v: i64| (v + (1 << 20)).clamp(0, (1 << 22) - 1) as u32;
+            let [x, y] = self.centre(i).map(at);
+            (crate::pmtiles_writer::xy_to_hilbert(22, x, y), i)
+        });
+        let parts: Vec<_> = line.chunks(256).collect();
+        let edges = crate::owner_map::owner_map(&parts, |part| {
+            let mut touch = touching();
+            let mut edges = Vec::new();
+            for &a in *part {
+                let around = envelope(a);
+                let near = tree.locate_in_envelope_intersecting(&around);
+                // Each pair once, from the smaller, as a large one has many.
+                let near = near.take(MOST_NEAR).map(|b| b.data);
+                let larger = near.filter(|&b| b > (around.area(), a));
+                edges.extend(
+                    larger
+                        .map(|(_, b)| (a, b))
+                        .filter(|&(a, b)| touch(a as usize, b as usize)),
+                );
+            }
+            edges
+        });
+        let mut edges = edges.concat();
+        edges.extend(line.windows(2).map(|w| (w[0], w[1])));
+        edges
+    }
+
+    /// `some` halved into `parts` by place, each in order.
+    fn cut(&self, some: &mut [u32], parts: usize) -> Vec<Vec<u32>> {
+        if parts <= 1 || some.len() <= 1 {
+            some.sort_unstable();
+            return vec![some.to_vec()];
+        }
+        let spread = |axis: usize| {
+            let places = || some.iter().map(|&i| self.centre(i)[axis]);
+            places().max().unwrap_or(0) - places().min().unwrap_or(0)
+        };
+        let axis = usize::from(spread(1) > spread(0));
+        let middle = some.len() / 2;
+        some.select_nth_unstable_by_key(middle, |&i| (self.centre(i)[axis], i));
+        let before = (parts * middle + some.len() / 2) / some.len();
+        let before = before.clamp(1, parts - 1);
+        let (a, b) = some.split_at_mut(middle);
+        let mut all = self.cut(a, before);
+        all.append(&mut self.cut(b, parts - before));
+        all
     }
 }
 
@@ -412,22 +969,43 @@ pub(super) struct Merged<'a> {
     /// How many members were merged into this one.
     pub(super) absorbed: usize,
     /// The members its geometry is made of, as indices into the `ordered` slice
-    /// given to [`coalesce_members`]: the kept member, then each merged one
-    /// in the order its parts are appended (#758).
+    /// it is made from: the kept member, then each merged one in the order its
+    /// parts are appended (#758).
     pub(super) members: Vec<usize>,
 }
 
-impl Merged<'_> {
+impl<'a> Merged<'a> {
+    /// The features of `ordered`, a tile's members in `seq` order, joined as
+    /// `groups` say. The first of each is kept.
+    pub(super) fn all(ordered: &'a [&'a Member], groups: Vec<Vec<usize>>) -> Vec<Self> {
+        #[cfg(test)]
+        crate::valve_counter::note(|c| c.coalesce_calls += 1);
+        let merged = groups.into_iter().map(|members| Self {
+            target: ordered[members[0]],
+            source: None,
+            ordered,
+            absorbed: members.len() - 1,
+            members,
+        });
+        merged.collect()
+    }
+
+    /// If it can be joined to others.
+    pub(super) fn joins(&self) -> bool {
+        class(self.target).is_some()
+    }
+
+    /// Each on its own.
+    pub(super) fn none(ordered: &'a [&'a Member]) -> Vec<Self> {
+        Self::all(ordered, (0..ordered.len()).map(|i| vec![i]).collect())
+    }
+
     /// Its members along the Hilbert curve, so that a union of some at a time
     /// takes neighbours.
     pub(super) fn near_first(&self) -> Vec<usize> {
         let mut members = self.members.clone();
-        members.sort_by_cached_key(|&i| self.ordered[i].bbox.curve_key(0));
+        members.sort_by_cached_key(|&i| self.ordered[i].bbox.curve_key());
         members
-    }
-
-    pub(super) fn is_line(&self) -> bool {
-        merge_kind(&self.target.geom) == Some(MergeKind::Line)
     }
 
     pub(super) fn is_polygon(&self) -> bool {
@@ -453,6 +1031,22 @@ impl Merged<'_> {
         }
         let parts = self.members.iter().map(geom);
         EncodedFeatureGeometry::encode_merged(parts, tb, extent, diagnostics)
+    }
+
+    /// The width and height of its members, together. By their boxes: a pass
+    /// may have released their geometries.
+    pub(super) fn size(&self) -> f64 {
+        let boxes = self.members.iter().map(|&i| self.ordered[i].bbox.0);
+        let all = boxes.fold(GapBox::NONE.0, |a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        });
+        let b = GapBox(all).bounds();
+        b.map_or(0.0, |b| b.lng_max - b.lng_min + b.lat_max - b.lat_min)
     }
 
     /// Same count as the concatenated geometry, without deep copies just
@@ -535,202 +1129,6 @@ impl Source {
     }
 }
 
-/// Merge every line and polygon whose gap is below `mingap` with its partner.
-///
-/// `ordered` must be in `seq` order. The first member of a group is kept, and
-/// the result is in the order of kept members. Without `partners` nothing
-/// merges.
-pub(super) fn coalesce_members<'a>(
-    ordered: &'a [&'a Member],
-    partners: Option<&Partners>,
-    mingap: u64,
-) -> Vec<Merged<'a>> {
-    #[cfg(test)]
-    crate::valve_counter::note(|c| c.coalesce_calls += 1);
-    let mut merged: Vec<Merged<'a>> = Vec::new();
-    // By the member that stands for a group: its place in `merged`.
-    let mut group = vec![u32::MAX; ordered.len()];
-    for (i, member) in ordered.iter().enumerate() {
-        let root = partners.map_or(i, |p| p.root(i, mingap));
-        if let Some(target) = merged.get_mut(group[root] as usize) {
-            target.absorbed += 1;
-            target.members.push(i);
-        } else {
-            group[root] = merged.len() as u32;
-            merged.push(Merged {
-                target: member,
-                source: None,
-                ordered,
-                absorbed: 0,
-                members: vec![i],
-            });
-        }
-    }
-    merged
-}
-
-/// How many features go into one ([`collect_apart`]): tags take some 40 of a
-/// feature's 50 bytes, so 32 to one leaves them a tenth of the tile.
-pub(super) const COLLECTED: usize = 32;
-
-/// How many features [`collect_apart`] fills at once.
-const OPEN: usize = 16;
-
-/// The widest place a collected feature may lie in, in pixels of a tile 512
-/// wide: a click lights all of it. Few features may lie further apart than
-/// that, so it is at least [`REACH_MEMBERS`].
-const REACH: f64 = 96.0;
-
-/// [`REACH`] in mean distances between a tile's members.
-const REACH_MEMBERS: f64 = 5.0;
-
-/// To how many features a tile of so many members is collected where that does
-/// not make it fit. Their tags then take a quarter of its `limit`, and less
-/// where it has more than 24,000 members: those lie 3 pixels apart, too close
-/// to click one, so borders count for more.
-pub(super) fn few(limit: usize, members: usize) -> usize {
-    let dense = (members as f64 / 24e3).max(1.0);
-    (limit as f64 / (110.0 * dense * dense).min(400.0)) as usize
-}
-
-/// Collect features that lie apart, up to [`COLLECTED`] in one. It saves
-/// their tags and erases no border, for no two of one feature touch.
-///
-/// `boxes` are those of `features` on the grid of `extent`, and `touch` tells
-/// of two whose boxes meet if they do. Those of a layer and kind are collected
-/// within the least distance that leaves no more than `keep`, or if none does,
-/// than `few`. Also returns the fewest it could have left.
-pub(super) fn collect_apart<'a>(
-    features: Vec<Merged<'a>>,
-    boxes: &[Option<[i32; 4]>],
-    mut touch: impl FnMut(usize, usize) -> bool,
-    extent: u32,
-    (keep, few): (usize, usize),
-) -> (Vec<Merged<'a>>, usize) {
-    let mut curve: Vec<(u64, u32)> = Vec::new();
-    for ((m, b), i) in features.iter().zip(boxes).zip(0..) {
-        if let (Some([x0, y0, x1, y1]), true) = (*b, m.target.bbox != GapBox::NONE) {
-            // Twice the centre, from past the largest buffer.
-            let cell = |a: i32, b: i32| (a + b + (1 << 17)).max(0) as u32;
-            let key = crate::pmtiles_writer::xy_to_hilbert(31, cell(x0, x1), cell(y0, y1));
-            curve.push((key, i));
-        }
-    }
-    curve.sort_unstable();
-    let mut within = |reach: i32| {
-        groups_within(&features, boxes, &curve, reach, |a, b| {
-            touch(a as usize, b as usize)
-        })
-    };
-    let members: usize = features.iter().map(|m| m.members.len()).sum();
-    let apart = REACH_MEMBERS / (members as f64).sqrt();
-    let most = f64::from(extent) * apart.max(REACH / 512.0);
-    let alone = features.len() - curve.len();
-    let (mut short, mut enough) = (0, most as i32);
-    let mut groups = within(enough);
-    let least = alone + groups.len();
-    let aim = if least <= keep { keep } else { few.max(least) };
-    while alone + groups.len() < aim && enough - short > (extent / 128).max(1) as i32 {
-        let reach = (short + enough) / 2;
-        let nearer = within(reach);
-        if alone + nearer.len() <= aim {
-            (groups, enough) = (nearer, reach);
-        } else {
-            short = reach;
-        }
-    }
-    // A step of the reach may take more than it has to.
-    let mut spare = keep.saturating_sub(alone + groups.len());
-    groups.retain(|group| {
-        let undo = group.len() - 1 <= spare;
-        spare -= if undo { group.len() - 1 } else { 0 };
-        !undo
-    });
-    let mut features: Vec<Option<Merged<'a>>> = features.into_iter().map(Some).collect();
-    let mut out: Vec<Merged<'a>> = Vec::with_capacity(groups.len());
-    for mut group in groups {
-        let first = (0..group.len()).min_by_key(|&at| {
-            features[group[at] as usize]
-                .as_ref()
-                .map_or(usize::MAX, |m| m.members[0])
-        });
-        group.swap(0, first.unwrap_or(0));
-        let mut members = group.iter().filter_map(|&i| features[i as usize].take());
-        let Some(mut kept) = members.next() else {
-            continue;
-        };
-        for m in members {
-            kept.members.extend(m.members);
-        }
-        kept.absorbed = kept.members.len() - 1;
-        out.push(kept);
-    }
-    out.extend(features.into_iter().flatten());
-    out.sort_unstable_by_key(|m| m.members[0]);
-    (out, least)
-}
-
-/// The features on `curve` in groups of up to [`COLLECTED`] that do not touch,
-/// each in a box at most `reach` across.
-fn groups_within(
-    features: &[Merged<'_>],
-    boxes: &[Option<[i32; 4]>],
-    curve: &[(u64, u32)],
-    reach: i32,
-    mut touch: impl FnMut(u32, u32) -> bool,
-) -> Vec<Vec<u32>> {
-    type Box = [i32; 4];
-    type Open = Vec<(Box, Vec<u32>)>;
-    let meet = |a: &Box, b: &Box| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
-    let around = |a: &Box, b: &Box| {
-        let [x0, y0] = [a[0].min(b[0]), a[1].min(b[1])];
-        [x0, y0, a[2].max(b[2]), a[3].max(b[3])]
-    };
-    let across = |b: &Box| i64::from(b[2] - b[0]).pow(2) + i64::from(b[3] - b[1]).pow(2);
-    let reach = i64::from(reach).pow(2);
-    let mut open: BTreeMap<(u16, MergeKind), Open> = BTreeMap::new();
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    for &(_, i) in curve {
-        let m = &features[i as usize];
-        let (Some(kind), Some(at)) = (merge_kind(&m.target.geom), &boxes[i as usize]) else {
-            groups.push(vec![i]);
-            continue;
-        };
-        let mut touches = |&j: &u32| boxes[j as usize].is_some_and(|b| meet(at, &b)) && touch(j, i);
-        let open = open.entry((m.target.layer, kind)).or_default();
-        let mut free = |(all, g): &(Box, Vec<u32>)| {
-            across(&around(all, at)) <= reach
-                && (kind == MergeKind::Line || !g.iter().any(&mut touches))
-        };
-        if let Some(n) = open.iter().position(&mut free) {
-            let (all, group) = &mut open[n];
-            *all = around(all, at);
-            group.push(i);
-            if group.len() == COLLECTED {
-                groups.push(open.remove(n).1);
-            }
-        } else {
-            if open.len() == OPEN {
-                groups.push(open.remove(0).1);
-            }
-            open.push((*at, vec![i]));
-        }
-    }
-    groups.extend(open.into_values().flatten().map(|(_, group)| group));
-    groups
-}
-
-/// The gaps the threshold is chosen from: those of the members that can
-/// merge (lines and polygons with a predecessor).
-pub(super) fn mergeable_gaps(ordered: &[&Member], gaps: &[u64]) -> Vec<u64> {
-    ordered
-        .iter()
-        .zip(gaps)
-        .filter(|(m, &gap)| gap != GAP_NONE && merge_kind(&m.geom).is_some())
-        .map(|(_, &gap)| gap)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -749,8 +1147,8 @@ mod tests {
         }
     }
 
-    fn member(seq: u64, geom: Geometry<f64>, gap: u64, layer: u16) -> (Member, u64) {
-        let m = Member {
+    fn member(seq: u64, geom: Geometry<f64>, layer: u16) -> Member {
+        Member {
             key: 0,
             seq,
             rank: super::super::point_rank(seq),
@@ -759,102 +1157,7 @@ mod tests {
             props: SharedProps::new(vec![(Arc::from("n"), crate::mvt::PropertyValue::UInt(seq))]),
             id: Some(seq * 10),
             layer,
-        };
-        (m, gap)
-    }
-
-    /// Partners at chosen gaps: each member's is the one of its kind and
-    /// layer before it.
-    fn runs(ordered: &[&Member], gaps: &[u64]) -> Partners {
-        let like = |i: usize, j: usize| {
-            ordered[i].layer == ordered[j].layer
-                && merge_kind(&ordered[i].geom) == merge_kind(&ordered[j].geom)
-        };
-        let before = |i: usize| (0..i).rev().find(|&j| like(i, j));
-        let gaps = (0..ordered.len()).map(|i| match (merge_kind(&ordered[i].geom), before(i)) {
-            (Some(_), Some(_)) => gaps[i],
-            _ => GAP_NONE,
-        });
-        let to: Vec<u32> = (0..ordered.len())
-            .map(|i| before(i).unwrap_or(0) as u32)
-            .collect();
-        Partners::new(gaps.collect(), &to)
-    }
-
-    /// Features in strips, as in a file sorted over a box far wider than its
-    /// data (#922): merged groups are as tall as they are wide, and no line of
-    /// the curves' cells shows between them.
-    #[test]
-    fn members_in_strips_merge_into_compact_groups() {
-        const N: usize = 96;
-        let cells = || (0..N * N).map(|i| (i % N, i / N));
-        // The curve of a box eight times as wide as tall: its runs are strips.
-        let mut strips: Vec<_> = cells().collect();
-        strips.sort_by_key(|&(x, y)| {
-            crate::pmtiles_writer::xy_to_hilbert(10, x as u32, 8 * y as u32)
-        });
-        assert_compact(N, &strips);
-        assert_compact(N, &cells().collect::<Vec<_>>());
-    }
-
-    /// The squares `cells` of an `n` by `n` grid, merged once.
-    fn assert_compact(n: usize, cells: &[(usize, usize)]) {
-        let at = |i: usize| (i * 100_000) as f64;
-        let ms: Vec<Member> = (0..)
-            .zip(cells)
-            .map(|(seq, &(x, y))| {
-                let (min, max) = ((at(x), at(y)), (at(x + 1), at(y + 1)));
-                member(seq, Rect::new(min, max).into(), 0, 0).0
-            })
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let partners = Partners::of(&ordered);
-        let mut gaps: Vec<u64> = partners.gaps.clone();
-        gaps.retain(|&gap| gap != GAP_NONE);
-        gaps.sort_unstable();
-        let mingap = gaps[gaps.len() * 3 / 4] + 1;
-        let merged = coalesce_members(&ordered, Some(&partners), mingap);
-        assert!(merged.len() < ordered.len() / 3, "{} left", merged.len());
-        let (mut wide, mut tall, mut groups) = (0, 0, 0);
-        // How many groups cross each column's edge.
-        let mut across = vec![0; n];
-        for m in merged.iter().filter(|m| m.absorbed > 0) {
-            let span = |axis: &dyn Fn((usize, usize)) -> usize| {
-                let on = || m.members.iter().map(|&i| axis(cells[i]));
-                (on().min().unwrap(), on().max().unwrap())
-            };
-            let ((x0, x1), (y0, y1)) = (span(&|c| c.0), span(&|c| c.1));
-            wide += x1 - x0 + 1;
-            tall += y1 - y0 + 1;
-            groups += 1;
-            across[x0 + 1..=x1].iter_mut().for_each(|c| *c += 1);
         }
-        let shape = wide as f64 / tall as f64;
-        assert!((0.9..1.1).contains(&shape), "{shape} times as wide as tall");
-        assert!(wide < 6 * groups, "{} wide", wide / groups);
-        let mean = across.iter().sum::<usize>() / n;
-        let least = across[4..n - 4].iter().min().unwrap();
-        assert!(
-            *least > mean / 3,
-            "{least} cross an edge, {mean} on average"
-        );
-    }
-
-    /// A tile whose polygons all overlap can still merge to one feature.
-    #[test]
-    fn a_pile_can_merge_to_one_feature() {
-        let stacked: Vec<Member> = (0..5)
-            .map(|i| {
-                let x = i as f64 * 10.0;
-                member(i, Rect::new((x, 0.0), (x + 100.0, 100.0)).into(), 0, 0).0
-            })
-            .collect();
-        let ordered: Vec<&Member> = stacked.iter().collect();
-        let partners = Partners::of(&ordered);
-        assert_eq!(
-            coalesce_members(&ordered, Some(&partners), GAP_NONE).len(),
-            1
-        );
     }
 
     fn square(x: f64) -> Geometry<f64> {
@@ -916,14 +1219,6 @@ mod tests {
         }
     }
 
-    fn polygon_count(g: &Geometry<f64>) -> usize {
-        match g {
-            Geometry::Polygon(_) => 1,
-            Geometry::MultiPolygon(mp) => mp.0.len(),
-            _ => 0,
-        }
-    }
-
     /// A merged feature encodes to what its concatenated geometry does:
     /// polygons that overlap, touch, have a hole or vanish on the grid, and
     /// lines of one part, of many, and too short to draw.
@@ -978,12 +1273,9 @@ mod tests {
             ),
             (vec![empty(), empty()], false),
         ] {
-            let (ms, gaps): (Vec<Member>, Vec<u64>) = (0..)
-                .zip(geoms)
-                .map(|(i, g)| member(i, g, if i == 0 { GAP_NONE } else { 1 }, 0))
-                .unzip();
+            let ms: Vec<Member> = (0..).zip(geoms).map(|(i, g)| member(i, g, 0)).collect();
             let ordered: Vec<&Member> = ms.iter().collect();
-            let merged = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 2);
+            let merged = Merged::all(&ordered, vec![(0..ordered.len()).collect()]);
             assert_eq!(merged.len(), 1);
             let silent = &crate::diagnostics::Diagnostics::silent();
             let whole = concat_geometry(&merged[0]);
@@ -998,13 +1290,8 @@ mod tests {
     fn mutation_regression_merged_coords_count() {
         // An unabsorbed Rect has four coordinates; once concatenated it is
         // represented by a closed five-coordinate polygon ring.
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(
-                0,
-                Geometry::Rect(geo::Rect::new((0., 0.), (1., 1.))),
-                GAP_NONE,
-                0,
-            ),
+        let ms = [
+            member(0, Geometry::Rect(geo::Rect::new((0., 0.), (1., 1.))), 0),
             member(
                 1,
                 Geometry::Triangle(geo::Triangle::new(
@@ -1012,15 +1299,12 @@ mod tests {
                     coord! { x: 3., y: 0. },
                     coord! { x: 2., y: 1. },
                 )),
-                1,
                 0,
             ),
-            member(2, square(4.), 1, 0),
-        ]
-        .into_iter()
-        .unzip();
+            member(2, square(4.), 0),
+        ];
         let ordered: Vec<_> = ms.iter().collect();
-        let separate = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 0);
+        let separate = Merged::none(&ordered);
         assert_eq!(
             separate
                 .iter()
@@ -1028,7 +1312,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [4, 3, 5]
         );
-        let merged = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 2);
+        let merged = Merged::all(&ordered, vec![(0..ordered.len()).collect()]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].absorbed, 2);
         assert_eq!(merged[0].coords_count(), 14);
@@ -1043,13 +1327,10 @@ mod tests {
             feature.coords_count()
         }
 
-        let (ms, gaps): (Vec<Member>, Vec<u64>) =
-            [member(0, line(0.), GAP_NONE, 0), member(1, line(2.), 1, 0)]
-                .into_iter()
-                .unzip();
+        let ms = [member(0, line(0.), 0), member(1, line(2.), 0)];
         let ordered: Vec<_> = ms.iter().collect();
-        for (threshold, expected) in [(0, 2), (2, 4)] {
-            let merged = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), threshold);
+        for (group, expected) in [(vec![0], 2), (vec![0, 1], 4)] {
+            let merged = Merged::all(&ordered, vec![group]);
             assert_eq!(TileFeature::coords_count(&merged[0]), expected);
             assert_eq!(count(&merged[0]), expected);
         }
@@ -1079,7 +1360,7 @@ mod tests {
             .iter()
             .map(|&(x, layer)| {
                 let rect = Rect::new(coord! { x: x, y: 0.0 }, coord! { x: x + 400.0, y: 400.0 });
-                member(0, rect.into(), 0, layer).0
+                member(0, rect.into(), layer)
             })
             .collect();
         tile_gaps(&ms.iter().collect::<Vec<_>>())
@@ -1115,357 +1396,410 @@ mod tests {
 
     #[test]
     fn a_member_without_a_box_has_no_gap_and_is_no_predecessor() {
-        let (mut a, _) = member(0, square(0.0), 0, 0);
-        let (b, _) = member(1, square(8.0), 0, 0);
+        let mut a = member(0, square(0.0), 0);
+        let b = member(1, square(8.0), 0);
         a.bbox = GapBox::NONE;
         assert_eq!(tile_gaps(&[&b, &a, &b])[1], GAP_NONE);
         assert_eq!(tile_gaps(&[&b, &a, &b])[2], tile_gaps(&[&b, &b])[1]);
     }
 
-    #[test]
-    fn dense_polygons_merge_into_the_previous_kept_polygon() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(0, square(0.0), GAP_NONE, 0),
-            member(1, square(1.0), 5, 0),
-            member(2, square(2.0), 50, 0),
-            member(3, square(3.0), 5, 0),
-        ]
-        .into_iter()
-        .unzip();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let out = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 10);
-        let seqs: Vec<u64> = out.iter().map(|m| m.target.seq).collect();
-        assert_eq!(
-            seqs,
-            [0, 2],
-            "gaps below 10 merge into the kept polygon before them"
-        );
-        assert_eq!(out[0].absorbed, 1);
-        assert_eq!(polygon_count(&concat_geometry(&out[0])), 2);
-        assert_eq!(out[1].absorbed, 1);
-        // The kept member's id and attributes win.
-        assert_eq!(out[0].target.id, Some(0));
-        assert_eq!(
-            out[0].props().iter().next().unwrap().1.to_owned(),
-            crate::mvt::PropertyValue::UInt(0)
-        );
+    use crate::mvt::PropertyValue;
+
+    /// The members of a tile, drawn, and how its valve groups them.
+    struct Tile {
+        ms: Vec<Member>,
+        units: Packed,
     }
 
-    #[test]
-    fn zero_threshold_merges_nothing() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(0, square(0.0), GAP_NONE, 0),
-            member(1, square(1.0), 0, 0),
-        ]
-        .into_iter()
-        .unzip();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let out = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 0);
-        assert_eq!(out.len(), 2);
-        assert!(out.iter().all(|m| m.absorbed == 0));
-    }
-
-    #[test]
-    fn points_and_collections_never_merge() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(0, Geometry::Point(point!(x: 0.0, y: 0.0)), GAP_NONE, 0),
-            member(1, Geometry::Point(point!(x: 0.1, y: 0.0)), 1, 0),
-            member(
-                2,
-                Geometry::GeometryCollection(geo::GeometryCollection(vec![square(0.0)])),
-                1,
-                0,
-            ),
-        ]
-        .into_iter()
-        .unzip();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        assert_eq!(
-            coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), u64::MAX).len(),
-            3
-        );
-    }
-
-    #[test]
-    fn merges_stay_within_kind_and_layer() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(0, square(0.0), GAP_NONE, 0),
-            member(1, line(1.0), GAP_NONE, 0),
-            member(2, square(2.0), 1, 1), // layer 1 has no polygon yet: kept
-            member(3, square(3.0), 1, 0), // into seq 0, not the layer-1 polygon
-            member(4, line(4.0), 1, 0),   // into the line, not a polygon
-        ]
-        .into_iter()
-        .unzip();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let out = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 10);
-        let seqs: Vec<(u64, usize)> = out.iter().map(|m| (m.target.seq, m.absorbed)).collect();
-        assert_eq!(seqs, [(0, 1), (1, 1), (2, 0)]);
-        assert!(
-            matches!(concat_geometry(&out[1]), Geometry::MultiLineString(ml) if ml.0.len() == 2)
-        );
-        // Each feature names its members by their index in `ordered`, kept
-        // member first, in the order their parts are appended (#758).
-        let members: Vec<&[usize]> = out.iter().map(|m| m.members.as_slice()).collect();
-        assert_eq!(members, [&[0, 3][..], &[1, 4], &[2]]);
-    }
-
-    #[test]
-    fn coalesce_is_deterministic() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = (0..200)
-            .map(|i| member(i, square(i as f64), (i * 7919) % 97, (i % 3) as u16))
-            .unzip();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let a: Vec<(u64, usize)> = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 40)
-            .iter()
-            .map(|m| (m.target.seq, m.absorbed))
-            .collect();
-        let b: Vec<(u64, usize)> = coalesce_members(&ordered, Some(&runs(&ordered, &gaps)), 40)
-            .iter()
-            .map(|m| (m.target.seq, m.absorbed))
-            .collect();
-        assert_eq!(a, b);
-    }
-
-    /// Two members are in one group from the threshold `joins_at` gives.
-    #[test]
-    fn members_join_at_the_threshold_told() {
-        let place = |i: u64| f64::from((i * 7_919 % 10_007) as u32);
-        let ms: Vec<Member> = (0..60)
-            .map(|i| member(i, square(place(i)), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let partners = Partners::of(&ordered);
-        for a in 0..60 {
-            for b in 0..a {
-                let at = partners.joins_at(a, b);
-                assert_eq!(partners.root(a, at), partners.root(b, at), "{a} {b}");
-                assert_ne!(
-                    partners.root(a, at - 1),
-                    partners.root(b, at - 1),
-                    "{a} {b}"
-                );
-            }
-        }
-    }
-
-    /// #922: groups by the partners themselves, however long the way, are the
-    /// groups told; and no way told is long.
-    #[test]
-    fn groups_do_not_depend_on_how_far_partners_lead() {
-        const N: usize = 4_096;
-        let hash = |i: usize| xxhash_rust::xxh3::xxh3_64(&i.to_le_bytes());
-        let one_way: Vec<u32> = (0..N as u32).map(|i| i.saturating_sub(1)).collect();
-        let any: Vec<u32> = (0..N).map(|i| (hash(i) % i.max(1) as u64) as u32).collect();
-        for to in [one_way, any] {
-            // Few enough gaps that many are equal.
-            let gap = |i: usize| match i % 100 {
-                0 => GAP_NONE,
-                _ => hash(!i) % 50,
-            };
-            let gaps: Vec<u64> = (0..N).map(gap).collect();
-            let partners = Partners::new(gaps.clone(), &to);
-            for mingap in [0, 1, 7, 49, 50, GAP_NONE] {
-                let (ends, counts) = crate::valve_counter::measure(|| {
-                    (0..N).map(|i| partners.root(i, mingap)).collect::<Vec<_>>()
-                });
-                assert!(counts.root_steps <= N * 12, "{}", counts.root_steps);
-                let mut group: Vec<usize> = (0..N).collect();
-                let mut seen = HashMap::new();
-                for i in 0..N {
-                    if gaps[i] < mingap {
-                        group[i] = group[to[i] as usize];
-                    }
-                    assert_eq!(*seen.entry(ends[i]).or_insert(group[i]), group[i]);
-                }
-                let groups = (0..N).filter(|&i| group[i] == i).count();
-                assert_eq!(seen.len(), groups);
-                let near = |a: usize| (a, hash(a) as usize % N);
-                for (a, b) in (0..N).map(near) {
-                    assert_eq!(
-                        partners.joins_at(a, b) <= mingap,
-                        group[a] == group[b] || mingap == GAP_NONE
+    impl Tile {
+        /// Of features at places in tile units, each with its attributes.
+        fn new(
+            features: impl IntoIterator<Item = (Geometry<f64>, u16, Vec<(&'static str, PropertyValue)>)>,
+        ) -> Self {
+            let mut units = Packed::default();
+            let ms = features
+                .into_iter()
+                .zip(0..)
+                .map(|((geom, layer, props), i)| {
+                    let mut m = member(i, geom, layer);
+                    let tb = TileBounds::new(0., 0., 4096., 4096.);
+                    let silent = &crate::diagnostics::Diagnostics::silent();
+                    units.push(&EncodedFeatureGeometry::encode(&m.geom, &tb, 4096, silent));
+                    m.props = SharedProps::new(
+                        props.into_iter().map(|(k, v)| (Arc::from(k), v)).collect(),
                     );
+                    m
+                });
+            let ms = ms.collect();
+            Self { ms, units }
+        }
+
+        fn touch(&self) -> impl FnMut(usize, usize) -> bool + '_ {
+            let mut touching = crate::mvt::Touching::new(&self.units);
+            move |a, b| touching.touch(a, b)
+        }
+
+        fn groups(&self, keep: usize, dissolve: bool) -> Vec<Vec<usize>> {
+            let ordered: Vec<&Member> = self.ms.iter().collect();
+            let mut alike = Alike::of(&ordered, &self.units, 4096);
+            alike.groups(Level { keep, dissolve }, || self.touch())
+        }
+    }
+
+    fn cell(x: usize, y: usize, side: usize) -> Geometry<f64> {
+        let at = |x: usize, y: usize| coord! { x: (x * side) as f64, y: (y * side) as f64 };
+        Rect::new(at(x, y), at(x + 1, y + 1)).to_polygon().into()
+    }
+
+    /// A coverage of `n` by `n` cells, each of the kind `kind` names.
+    fn coverage(
+        n: usize,
+        kind: impl Fn(usize, usize) -> Vec<(&'static str, PropertyValue)>,
+    ) -> Tile {
+        let cells = (0..n * n).map(|i| (i % n, i / n));
+        Tile::new(cells.map(|(x, y)| (cell(x, y, 4096 / n), 0, kind(x, y))))
+    }
+
+    fn mixed(x: usize, y: usize) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(&(x * 1_000 + y).to_le_bytes())
+    }
+
+    /// Every feature is in one group, those of a group are of one layer and
+    /// kind, and no two polygons of one touch. What does not join is alone.
+    #[test]
+    fn every_feature_is_in_one_group_that_can_be_drawn() {
+        for keep in [0, 1, 100, 700, 5_000] {
+            let kinds = |x: usize, y: usize| {
+                let (geom, layer) = (cell(x, y, 100), (y % 2) as u16);
+                match mixed(x, y) % 8 {
+                    0 => (Geometry::Point(point!(x: 5.0, y: 5.0)), layer),
+                    1 | 2 => (line((x * 100) as f64), layer),
+                    3 => (Geometry::GeometryCollection(vec![geom].into()), layer),
+                    _ => (geom, layer),
                 }
-            }
-        }
-    }
-
-    /// No two boxes of a collected feature touch, each feature is in one, and
-    /// they are full where there are enough apart.
-    #[test]
-    fn collected_features_lie_apart() {
-        const N: usize = 64;
-        let ms: Vec<Member> = (0..(N * N) as u64)
-            .map(|i| member(i, square(i as f64), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        // A coverage: each cell touches the eight around it.
-        let boxes: Vec<_> = (0..N * N)
-            .map(|i| ((i % N) as i32 * 10, (i / N) as i32 * 10))
-            .map(|(x, y)| Some([x, y, x + 10, y + 10]))
-            .collect();
-        let (out, _) = collect_apart(
-            coalesce_members(&ordered, None, 0),
-            &boxes,
-            |_, _| true,
-            4096,
-            (0, 0),
-        );
-        assert!(out.len() < 2 * N * N / COLLECTED, "{} left", out.len());
-        let mut seen: Vec<usize> = Vec::new();
-        for m in &out {
-            assert_eq!(m.absorbed + 1, m.members.len());
-            assert!(m.members.len() <= COLLECTED);
-            assert_eq!(Some(&m.members[0]), m.members.iter().min());
-            for (at, &a) in m.members.iter().enumerate() {
-                for &b in &m.members[..at] {
-                    let apart = (a % N).abs_diff(b % N).max((a / N).abs_diff(b / N));
-                    assert!(apart > 1, "{a} and {b} touch");
-                }
-            }
-            seen.extend(&m.members);
-        }
-        seen.sort_unstable();
-        assert!(seen.into_iter().eq(0..N * N));
-        assert!(out.windows(2).all(|w| w[0].members[0] < w[1].members[0]));
-    }
-
-    /// A click lights all of a collected feature, so it stays in one place: it
-    /// does not take a few of each of many dense places far apart (#922).
-    #[test]
-    fn a_collected_feature_stays_in_one_place() {
-        const PLACES: usize = 400;
-        let ms: Vec<Member> = (0..(PLACES * 5) as u64)
-            .map(|i| member(i, square(i as f64), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let boxes: Vec<_> = (0..PLACES * 5)
-            .map(|i| (i / 5, (i % 5) as i32 * 20))
-            .map(|(p, y)| ((p % 20) as i32 * 1_000, (p / 20) as i32 * 1_000 + y))
-            .map(|(x, y)| Some([x, y, x + 10, y + 10]))
-            .collect();
-        let (out, _) = collect_apart(
-            coalesce_members(&ordered, None, 0),
-            &boxes,
-            |_, _| true,
-            4096,
-            (0, 0),
-        );
-        // A walk along the curve may leave a place and come back.
-        assert!(out.len() <= PLACES + PLACES / 50, "{}", out.len());
-        for m in &out {
-            assert!(m.members.iter().all(|i| i / 5 == m.members[0] / 5));
-        }
-    }
-
-    /// On a tiny grid too the search for the reach ends.
-    #[test]
-    fn collecting_ends_on_a_tiny_grid() {
-        let ms: Vec<Member> = (0..64)
-            .map(|i| member(i, square(i as f64), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let boxes: Vec<_> = (0..64).map(|i| Some([i, 0, i, 1])).collect();
-        for extent in [1, 16, 64, 127, 128] {
-            for keep in 0..64 {
-                let all = coalesce_members(&ordered, None, 0);
-                collect_apart(all, &boxes, |_, _| false, extent, (keep, 0));
-            }
-        }
-    }
-
-    /// Without a polygon there is no border to spare, and joining is all that
-    /// is left; polygons that share none have none to erase.
-    #[test]
-    fn a_tile_without_borders_is_told_from_one_without_polygons() {
-        let (m, _) = member(0, square(0.0), 0, 0);
-        let partners = Partners::of(&[&m]);
-        assert_eq!(partners.for_vertices(&[], 0.5), (GAP_NONE, 0.0));
-        for fraction in [0.5, 1.0] {
-            let (at, of_borders) = partners.for_vertices(&[((0, 0), 0)], fraction);
-            assert_eq!((at, of_borders), (GAP_NONE, f64::INFINITY));
-        }
-    }
-
-    #[test]
-    fn in_order_a_member_joins_the_last_of_its_layer_and_kind() {
-        let line = |x: f64| line_string![(x: x, y: 0.0), (x: x + 1.0, y: 0.0)].into();
-        let point = Geometry::Point(point!(x: 2.0, y: 0.0));
-        let ms = [
-            member(0, line(0.0), 0, 0).0,
-            member(1, point, 0, 0).0,
-            member(2, line(4.0), 0, 0).0,
-            member(3, line(9.0), 0, 0).0,
-            member(4, line(9.0), 0, 1).0,
-        ];
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let partners = Partners::in_order(&ordered);
-        assert_eq!(partners.sorted_gaps().len(), 2);
-        let all = coalesce_members(&ordered, Some(&partners), GAP_NONE);
-        let groups: Vec<_> = all.into_iter().map(|m| m.members).collect();
-        assert_eq!(groups, [vec![0, 2, 3], vec![1], vec![4]]);
-    }
-
-    /// The same tile comes out the same: which of the surplus is undone does
-    /// not hang on the order of a hash map (#922).
-    #[test]
-    fn layers_are_collected_alike_each_time() {
-        let ms: Vec<Member> = (0..64)
-            .map(|i| member(i, square(i as f64), 0, i as u16 % 8).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let boxes: Vec<_> = (0..64).map(|i| Some([i, 0, i + 1, 1])).collect();
-        let collect = || {
-            let all = coalesce_members(&ordered, None, 0);
-            let (out, _) = collect_apart(all, &boxes, |_, _| false, 4096, (30, 0));
-            out.into_iter().map(|m| m.members).collect::<Vec<_>>()
-        };
-        let first = collect();
-        assert!((0..20).all(|_| collect() == first));
-    }
-
-    /// Features are collected no further apart than it takes.
-    #[test]
-    fn collecting_reaches_no_further_than_it_has_to() {
-        let ms: Vec<Member> = (0..4_096)
-            .map(|i| member(i, square(i as f64), 0, 0).0)
-            .collect();
-        let ordered: Vec<&Member> = ms.iter().collect();
-        let boxes: Vec<_> = (0..4_096)
-            .map(|i| (i % 64 * 64, i / 64 * 64))
-            .map(|(x, y)| Some([x, y, x + 10, y + 10]))
-            .collect();
-        let widest = |keep, few| {
-            let all = coalesce_members(&ordered, None, 0);
-            let (out, _) = collect_apart(all, &boxes, |_, _| true, 4096, (keep, few));
-            assert!(out.len() <= keep.max(few).max(200), "{}", out.len());
-            let across = |m: &Merged<'_>| {
-                let of = |f: fn(usize) -> usize| {
-                    let at = m.members.iter().map(|&i| f(i));
-                    at.clone().max().unwrap() - at.min().unwrap()
-                };
-                of(|i| i % 64).max(of(|i| i / 64))
             };
-            out.iter().map(across).max().unwrap()
+            let tile = Tile::new((0..1_600).map(|i| {
+                let (geom, layer) = kinds(i % 40, i / 40);
+                let value = PropertyValue::UInt(mixed(i, 1) % 9);
+                (geom, layer, vec![("value", value)])
+            }));
+            let groups = tile.groups(keep, false);
+            let mut touch = tile.touch();
+            let class = |i: usize| (merge_kind(&tile.ms[i].geom), tile.ms[i].layer);
+            for group in &groups {
+                assert!(group.iter().all(|&i| class(i) == class(group[0])));
+                assert!(group.len() == 1 || class(group[0]).0.is_some());
+                if class(group[0]).0 == Some(MergeKind::Polygon) {
+                    for (n, &a) in group.iter().enumerate() {
+                        assert!(!group[..n].iter().any(|&b| touch(b, a)), "{keep}");
+                    }
+                }
+            }
+            assert!(groups.windows(2).all(|w| w[0][0] < w[1][0]));
+            let mut all = groups.concat();
+            all.sort_unstable();
+            assert!(all.into_iter().eq(0..1_600));
+            assert!(keep < 1_600 || groups.len() == 1_600);
+        }
+    }
+
+    /// Joined to a tenth, features keep their own kind, or a number near
+    /// theirs, whichever columns of ids lie beside it (#939).
+    #[test]
+    fn like_features_join() {
+        let tile = coverage(64, |x, y| {
+            vec![
+                ("id", PropertyValue::UInt((y * 64 + x) as u64)),
+                ("name", PropertyValue::String(format!("{x} {y}"))),
+                (
+                    "kind",
+                    PropertyValue::String(format!("{}", mixed(x, y) % 4)),
+                ),
+            ]
+        });
+        let kind = |i: usize| mixed(i % 64, i / 64) % 4;
+        let groups = tile.groups(400, false);
+        assert!(groups.len() < 800, "{}", groups.len());
+        let wrong = groups
+            .iter()
+            .flat_map(|g| g.iter().filter(|&&i| kind(i) != kind(g[0])));
+        assert!(wrong.count() < 64 * 64 / 50);
+        let price = |x: usize, y: usize| (mixed(x, y) % 100_000) as f64;
+        // Hardly two have the same price, in whole numbers or as text either.
+        let whole = |v: f64| PropertyValue::Int(v as i64);
+        let text = |v: f64| PropertyValue::String(format!("{v:05}"));
+        for value in [PropertyValue::Double as fn(f64) -> _, whole, text] {
+            let tile = coverage(64, |x, y| vec![("price", value(price(x, y)))]);
+            let groups = tile.groups(400, false);
+            let of = |i: usize| price(i % 64, i / 64);
+            let off = groups
+                .iter()
+                .flat_map(|g| g.iter().map(|&i| (of(i) - of(g[0])).abs()));
+            let mean = off.sum::<f64>() / 4096.0;
+            assert!(mean < 12_000.0, "{mean}");
+        }
+    }
+
+    /// Features that all touch each other are each looked at a few times.
+    #[test]
+    fn a_stack_of_features_is_grouped_in_few_steps() {
+        let tile = Tile::new((0..4_000).map(|i| {
+            (
+                cell(1, 1, 100),
+                0,
+                vec![("kind", PropertyValue::UInt(i % 7))],
+            )
+        }));
+        let ordered: Vec<&Member> = tile.ms.iter().collect();
+        let mut alike = Alike::of(&ordered, &tile.units, 4096);
+        for (dissolve, most) in [(false, 16), (true, 256)] {
+            #[expect(clippy::disallowed_types, reason = "#939: counts this test's calls")]
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let level = Level { keep: 10, dissolve };
+            let groups = alike.groups(level, || {
+                |_, _| {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+            });
+            assert_eq!(groups.len(), if dissolve { 10 } else { 4_000 });
+            let asked = asked.into_inner();
+            assert!(asked <= most * 4_000, "{asked}");
+        }
+    }
+
+    /// The groups of a tile do not hang on the order of its columns' values in
+    /// memory, nor on which member is asked about first.
+    #[test]
+    fn a_tile_is_grouped_alike_each_time() {
+        let kind = |x, y| vec![("kind", PropertyValue::UInt(mixed(x, y) % 7))];
+        let first = coverage(40, kind).groups(200, false);
+        assert!((0..5).all(|_| coverage(40, kind).groups(200, false) == first));
+    }
+
+    /// A joined feature has the place and values of the member that shows
+    /// most. One that covers others, or lies under them, is that member, or it
+    /// would trade places with them; over its own values it need not be.
+    #[test]
+    fn what_shows_most_and_what_overlaps_keeps_its_place() {
+        let text = |v: &str| vec![("kind", PropertyValue::String(v.to_owned()))];
+        let over = |value: &'static str| {
+            let land = (0..1_600).map(|i| (cell(i % 40, i / 40, 100), 0, text("land")));
+            // The last covers less than any of the land.
+            let rest = [(0., 2_000.), (2_050., 2_210.), (3_010., 3_090.)].map(|(from, to)| {
+                let rect = Rect::new((from, from), (to, to)).to_polygon();
+                (rect.into(), 0, text(value))
+            });
+            Tile::new(land.chain(rest)).groups(400, false)
         };
-        assert!(widest(2_000, 0) <= 2);
-        assert!(widest(0, 1_000) <= 4);
-        // It cannot leave 10, and does not try for them.
-        assert!(widest(10, 1_000) <= 4);
-        assert!(widest(0, 0) > 4);
+        let shown = |groups: &[Vec<usize>], i: usize| groups.iter().any(|g| g[0] == i);
+        let (water, land) = (over("water"), over("land"));
+        assert!((1_600..1_603).all(|i| shown(&water, i)));
+        assert!(shown(&land, 1_600) && !shown(&land, 1_602));
+        // It hides the first of the land.
+        assert!(!shown(&land, 0));
+    }
+
+    /// A feature that touches all it is like stays on its own: in one unlike
+    /// it, it would show as that.
+    #[test]
+    fn a_feature_joins_none_that_costs_more_than_those_already_gone() {
+        let kind = |i: usize| if i < 100 { "a" } else { "b" };
+        let tile = Tile::new((0..101).map(|i| {
+            let at = usize::from(i == 100) * 3;
+            let value = PropertyValue::String(kind(i).to_owned());
+            (cell(at, at, 500), 0, vec![("kind", value)])
+        }));
+        let groups = tile.groups(2, false);
+        assert!(groups.contains(&vec![100]), "{groups:?}");
+        assert_eq!(groups.len(), 101);
+    }
+
+    /// To draw a feature later uncovers it, and earlier what it covers: that is
+    /// wrong whatever their values are.
+    #[test]
+    fn what_trades_places_costs() {
+        let [under, over] = [(7, 0), (0, 7)].map(|(under, over)| Weight {
+            shows: 1,
+            under,
+            over,
+            ..Weight::default()
+        });
+        assert!(under.cost(0, true) > 1_000 && under.cost(0, false) == 1);
+        assert!(over.cost(0, false) > 1_000 && over.cost(0, true) == 1);
+    }
+
+    /// What lies in the buffer shows in the next tile, not in this one.
+    #[test]
+    fn only_what_shows_in_the_tile_weighs() {
+        let tile = Tile::new([-1.0, 1.0].map(|at| {
+            let rect = Rect::new((at * 40.0, 0.0), (at * 40.0 + 30.0, 30.0));
+            (rect.to_polygon().into(), 0, vec![])
+        }));
+        let ordered: Vec<&Member> = tile.ms.iter().collect();
+        let alike = Alike::of(&ordered, &tile.units, 4096);
+        assert_eq!(
+            alike.weight.iter().map(|w| w.shows > 0).collect::<Vec<_>>(),
+            [false, true]
+        );
+    }
+
+    /// Features that join nothing leave the others some room, a quarter of
+    /// them at the most (#939). Without any, all of a layer can be one.
+    #[test]
+    fn points_leave_polygons_room() {
+        let some = |points: u64, polygons: u64| -> Vec<Member> {
+            let point = |i| member(i, Geometry::Point(point!(x: 5.0, y: 5.0)), 0);
+            let polygon = |i| member(i, square(i as f64), 0);
+            (0..points)
+                .map(point)
+                .chain((0..polygons).map(polygon))
+                .collect()
+        };
+        let least = |points, polygons| {
+            let ms = some(points, polygons);
+            super::least(&ms.iter().collect::<Vec<_>>(), 500)
+        };
+        assert_eq!(least(0, 4_000), 1);
+        assert_eq!(least(3_000, 4_000), 3_500);
+        assert_eq!(least(3_000, 400), 3_100);
+    }
+
+    /// A flag that is set or missing tells as much as one of two values.
+    #[test]
+    fn a_missing_value_counts_as_another() {
+        let groups = |set: PropertyValue, other: Option<PropertyValue>| {
+            let tile = coverage(40, |x, y| {
+                let value = match mixed(x, y) % 10 {
+                    0 => Some(set.clone()),
+                    _ => other.clone(),
+                };
+                value.map(|v| ("flag", v)).into_iter().collect()
+            });
+            let ordered: Vec<&Member> = tile.ms.iter().collect();
+            let level = Level {
+                keep: 200,
+                dissolve: false,
+            };
+            Alike::of(&ordered, &tile.units, 4096).groups(level, || tile.touch())
+        };
+        let text = |t: &str| PropertyValue::String(t.to_owned());
+        let two = groups(text("yes"), Some(text("no")));
+        assert!(two == groups(text("yes"), None));
+        assert!(two == groups(PropertyValue::UInt(1), None));
+    }
+
+    /// Each layer is styled on its own: neither the type of another's column of
+    /// the same name nor what lies over it there changes how it joins.
+    #[test]
+    fn a_layer_joins_by_its_own_values() {
+        let kind = |i: usize| mixed(i % 40 / 4, i / 40 / 4) % 4;
+        let of = |other: Option<PropertyValue>, size: f64| {
+            let land = (0..1_600).map(|i| {
+                let value = PropertyValue::UInt(kind(i));
+                (cell(i % 40, i / 40, 100), 0, vec![("kind", value)])
+            });
+            let over = (0..1_600).map(|i| {
+                let at = [(i % 40) as f64, (i / 40) as f64].map(|v| v * 100.0);
+                let rect = Rect::new((at[0], at[1]), (at[0] + size, at[1] + size));
+                let value = other.clone().unwrap_or(PropertyValue::UInt(kind(i)));
+                (rect.to_polygon().into(), 1, vec![("kind", value)])
+            });
+            let groups = Tile::new(land.chain(over)).groups(400, false);
+            let land = groups.iter().filter(|g| g[0] < 1_600);
+            land.flat_map(|g| g.iter().filter(|&&i| kind(i) != kind(g[0])))
+                .count()
+        };
+        assert!(of(None, 10.0) < 32);
+        assert!(of(None, 100.0) < 32);
+        assert!(of(Some(PropertyValue::String("a".to_owned())), 10.0) < 32);
+    }
+
+    /// One that draws nothing gives its ID and values to none that does.
+    #[test]
+    fn what_draws_leads_what_does_not() {
+        let tile = Tile::new((0..1_600).map(|i| {
+            let geom = cell(i % 40, i / 40, if i % 3 == 0 { 0 } else { 100 });
+            (
+                geom,
+                0,
+                vec![("kind", PropertyValue::UInt(mixed(i, 1) % 5))],
+            )
+        }));
+        for dissolve in [false, true] {
+            for group in tile.groups(100, dissolve) {
+                assert!(group[0] % 3 != 0 || group.iter().all(|i| i % 3 == 0));
+            }
+        }
+    }
+
+    /// Nor does a coarse grid make them weigh nothing.
+    #[test]
+    fn a_polygon_weighs_on_any_grid() {
+        // From the top of the tile, where the grid begins.
+        let tile = Tile::new((0..64).map(|i| (cell(i % 8, 511 - i / 8, 8), 0, vec![])));
+        let ordered: Vec<&Member> = tile.ms.iter().collect();
+        for extent in [64, 128, 200, 256] {
+            let alike = Alike::of(&ordered, &tile.units, extent);
+            assert!(alike.weight.iter().all(|w| w.shows > 0), "{extent}");
+        }
+    }
+
+    /// A next pass over a tile takes over what the last one found, and joins as
+    /// it would have on its own.
+    #[test]
+    fn a_next_pass_goes_on_from_the_last() {
+        let kind = |x, y| vec![("kind", PropertyValue::UInt(mixed(x, y) % 7))];
+        let tile = coverage(40, kind);
+        let ordered: Vec<&Member> = tile.ms.iter().collect();
+        for dissolve in [false, true] {
+            let mut alike = Alike::of(&ordered, &tile.units, 4096);
+            let mut groups = |keep| alike.groups(Level { keep, dissolve }, || tile.touch());
+            let fewer = groups(200);
+            let more = groups(500);
+            assert!(more.len() >= 500 && more.len() > fewer.len());
+            assert!(dissolve || more == tile.groups(500, dissolve));
+            assert_eq!(groups(200), fewer);
+            assert!(groups(100).len() < fewer.len());
+        }
+    }
+
+    /// Polygons are unioned with neighbours, along the borders of what is
+    /// alike and not of a grid (#939).
+    #[test]
+    fn a_tile_dissolves_into_places_of_its_own_shape() {
+        // Bands of four rows, slanted.
+        let band = |i: usize| (i / 64 + i % 64 / 3) / 4 % 5;
+        let tile = coverage(64, |x, y| {
+            let kind = PropertyValue::String(band(y * 64 + x).to_string());
+            vec![("kind", kind)]
+        });
+        let groups = tile.groups(40, true);
+        assert_eq!(groups.len(), 40);
+        assert!(groups.iter().flatten().count() == 64 * 64);
+        let wrong = groups
+            .iter()
+            .flat_map(|g| g.iter().filter(|&&i| band(i) != band(g[0])));
+        assert_eq!(wrong.count(), 0);
     }
 
     #[test]
-    fn mergeable_gaps_skip_points_and_gap_none() {
-        let (ms, gaps): (Vec<Member>, Vec<u64>) = [
-            member(0, square(0.0), GAP_NONE, 0),
-            member(1, square(1.0), 3, 0),
-            member(2, Geometry::Point(point!(x: 0.0, y: 0.0)), 4, 0),
+    fn a_tile_that_draws_nothing_is_grouped() {
+        assert!(Tile::new([]).groups(1, false).is_empty());
+        let empty = || Geometry::Polygon(Polygon::new(LineString::new(vec![]), vec![]));
+        let tile = Tile::new((0..9).map(|_| (empty(), 0, vec![])));
+        assert_eq!(tile.groups(3, false).concat().len(), 9);
+    }
+
+    #[test]
+    fn a_floor_joins_no_points() {
+        let ms = [
+            square(0.0),
+            square(1.0),
+            Geometry::Point(point!(x: 0.0, y: 0.0)),
         ]
-        .into_iter()
-        .unzip();
+        .map(|geom| member(0, geom, 0));
         let ordered: Vec<&Member> = ms.iter().collect();
-        assert_eq!(mergeable_gaps(&ordered, &gaps), [3]);
+        assert_eq!(joined_by_floor(&ordered, GAP_NONE), 1);
     }
 }

@@ -1983,7 +1983,7 @@ pub(super) struct LevelTally {
     pub(super) write_secs: f64,
     pub(super) bytes_written: u64,
     /// The size valve's per-tile tallies, summed (#745): `merged` and
-    /// `dropped` add up; `passes` and `mingap` are the largest seen.
+    /// `dropped` add up; `passes` is the largest seen.
     pub(super) valve: ValveTally,
     /// Every tile's `valve.passes`, summed (#750).
     pub(super) valve_passes: u64,
@@ -1997,6 +1997,9 @@ pub(super) struct LevelTally {
     /// those tiles hold merged features (#873).
     pub(super) over_limit_largest: Vec<crate::stats::LargestTile>,
     pub(super) over_limit_merged: usize,
+    pub(super) reduced: Vec<(u64, (usize, usize))>,
+    /// The tiles that have members but draw none of them.
+    pub(super) undrawn: Vec<u64>,
 }
 
 /// Append one wave's encoded tiles to the writer in order, and add them to
@@ -2057,6 +2060,10 @@ pub(super) fn write_tile(
     tally.encode_quantized += t.encode_quantized;
     tally.valve.merged += t.valve.merged;
     tally.valve.dropped += t.valve.dropped;
+    let lost = t.valve.lost();
+    if lost != (0, 0) {
+        tally.reduced.push((tile_key(t.x, t.y, zoom), lost));
+    }
     tally.valve.dropped_merged += t.valve.dropped_merged;
     tally.valve.dropped_merged_sources += t.valve.dropped_merged_sources;
     tally.valve.passes = tally.valve.passes.max(t.valve.passes);
@@ -2064,8 +2071,9 @@ pub(super) fn write_tile(
     tally.fill.polygons += t.fill.polygons;
     tally.fill.vertices += t.fill.vertices;
     tally.fill.shed += t.fill.shed;
-    tally.valve.mingap = tally.valve.mingap.max(t.valve.mingap);
-    if t.feature_count > 0 {
+    if t.feature_count == 0 {
+        tally.undrawn.push(tile_key(t.x, t.y, zoom));
+    } else {
         if let Some(extent) = t.valve.reduced_extent {
             tally.valve.reduced_tiles += 1;
             tally.valve.reduced_extent =
@@ -2182,6 +2190,8 @@ pub(super) fn finish_level(
         stopped_tiles: tally.terminals,
         over_limit_largest: tally.over_limit_largest.clone(),
         over_limit_merged: tally.over_limit_merged,
+        reduced: tally.reduced.clone(),
+        undrawn: tally.undrawn.clone(),
         reduced_extent_tiles: tally.valve.reduced_tiles,
         min_reduced_extent: tally.valve.reduced_extent,
         dropped_merged_features: tally.valve.dropped_merged,

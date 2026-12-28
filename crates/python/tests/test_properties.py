@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 import test_cli
 from hypothesis import given, settings
@@ -257,3 +260,50 @@ def test_the_binding_builds_what_the_cli_does(
             return
         assert ours.read_bytes() == theirs.read_bytes()
         assert _untimed(report.read_text()) == _untimed(json.dumps(built))
+
+
+_POINT = st.tuples(
+    # Few places, so that points cluster, over a few far regions.
+    st.sampled_from([-120.0, 0.0, 10.0, 10.001]),
+    st.floats(min_value=0, max_value=0.01),
+    st.one_of(st.none(), st.floats(min_value=-1e6, max_value=1e6)),
+    st.sampled_from(["a", "b", "c", None]),
+)
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    rows=st.lists(_POINT, min_size=1, max_size=60),
+    op=st.sampled_from(["sum", "mean", "min", "max", None]),
+    categories=st.booleans(),
+    max_zoom=st.integers(1, 14),
+)
+def test_a_saved_plan_replays_the_clusters(
+    rows: list[Any], op: Any, categories: bool, max_zoom: int
+) -> None:
+    """A plan holds the cluster tables: its replay writes the same file (#980)."""
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+    }
+    table = pa.table(
+        {
+            "geometry": [struct.pack("<BIdd", 1, 1, x + d, d) for x, d, _, _ in rows],
+            "v": pa.array([r[2] for r in rows], pa.float64()),
+            "k": pa.array([r[3] for r in rows], pa.string()),
+        }
+    ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()})
+    options: dict[str, Any] = {"cluster": True, "max_zoom": max_zoom}
+    if op:
+        options["accumulate_attributes"] = {"v": op}
+    if categories:
+        options["cluster_categories"] = "k"
+    with tempfile.TemporaryDirectory() as tmp:
+        source, plan, once, replayed = (
+            str(Path(tmp) / n) for n in ("in.parquet", "plan", "once", "replayed")
+        )
+        pq.write_table(table, source)
+        tylertoo.overview(source, once, save_plan=plan, **options)
+        tylertoo.overview(source, replayed, plan=plan, **options)
+        assert Path(once).read_bytes() == Path(replayed).read_bytes()

@@ -180,7 +180,7 @@ pub struct AssignFeature {
     /// [`build_cluster_tables`](super::cluster::build_cluster_tables) must
     /// have unique indices, because cluster tables are keyed by `index` and
     /// [`verify_sum_invariant`](super::cluster::verify_sum_invariant) rejects
-    /// a level where two present point rows share one.
+    /// a level where a clustered row shares its index with another.
     pub index: usize,
     /// `[xmin, ymin, xmax, ymax]` in Web Mercator meters.
     pub bbox: [f64; 4],
@@ -1181,16 +1181,16 @@ impl GridShape {
 
 /// One level's rules over the feature table: everything a grid needs to turn
 /// the row number it holds back into a cell and a priority.
-struct LevelCells<'a> {
-    features: &'a FeatureTable,
-    config: &'a AssignConfig,
-    gsd_units: f64,
-    repr: Representation,
+pub(super) struct LevelCells<'a> {
+    pub(super) features: &'a FeatureTable,
+    pub(super) config: &'a AssignConfig,
+    pub(super) gsd_units: f64,
+    pub(super) repr: Representation,
 }
 
 impl LevelCells<'_> {
     /// The cell that row `pos`, a contestant, lies in.
-    fn key(&self, pos: usize) -> CellKey {
+    pub(super) fn key(&self, pos: usize) -> CellKey {
         let kind = self.features.kind(pos);
         let factor = self.config.thinning_factor(thinned_as(kind, self.repr));
         cell_key(kind, self.features.center(pos), self.gsd_units * factor)
@@ -1205,7 +1205,7 @@ impl LevelCells<'_> {
     /// `index`, reachable only through the public API) the EARLIER position
     /// keeps the cell. That rule is order-dependent, so a cell must see its
     /// contests in ascending position.
-    fn contest(&self, grid: &mut HashTable<usize>, pos: usize) {
+    pub(super) fn contest(&self, grid: &mut HashTable<usize>, pos: usize) {
         let key = self.key(pos);
         let slot = grid.entry(
             cell_hash(&key),
@@ -1224,6 +1224,13 @@ impl LevelCells<'_> {
                 cell.insert(pos);
             }
         }
+    }
+
+    /// The row that holds the cell of row `pos` in `grid`.
+    pub(super) fn holder(&self, grid: &HashTable<usize>, pos: usize) -> Option<usize> {
+        let key = self.key(pos);
+        grid.find(cell_hash(&key), |&held| self.key(held) == key)
+            .copied()
     }
 }
 

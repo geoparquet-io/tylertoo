@@ -443,6 +443,14 @@ where
     status
 }
 
+/// The command that runs this CLI again, where that is not the current
+/// executable: under Python, it is the interpreter.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#548: a process is started one way, and it is no warning state"
+)]
+pub static PROGRAM: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
 /// The memory profile and limit of a command that takes them.
 fn command_profile(command: &Command) -> Option<(MemoryProfile, Option<usize>)> {
     match command {
@@ -1415,7 +1423,7 @@ fn write_report(path: &Path, report: &impl serde::Serialize) -> Result<()> {
 fn print_diagnostics<'a>(
     events: impl IntoIterator<Item = &'a tylertoo_core::internal::diagnostics::Diagnostic>,
 ) {
-    for diagnostic in events {
+    for diagnostic in events.into_iter().filter(|d| !d.is_detail()) {
         say!("  {diagnostic}");
     }
 }
@@ -1450,7 +1458,10 @@ fn run_sharded(
             );
         }
     }
-    let program = [std::env::current_exe()?.into_os_string()];
+    let program = match PROGRAM.get() {
+        Some(program) => program.clone(),
+        None => vec![std::env::current_exe()?.into_os_string()],
+    };
     let report = sharded::build(prepared, &program, &mut Printer)?;
     say!(
         "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",

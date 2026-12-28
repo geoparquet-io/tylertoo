@@ -19,7 +19,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    check_export_columns, convert_to_pmtiles_observed, feature_zooms, intermediate_dir,
+    check_export_columns, convert_to_pmtiles_unsummed, feature_zooms, intermediate_dir,
     resolve_on_source, with_first_names, ConfigError, ConvertError, LevelPlan, Run, ShardBinding,
     TilesError, TilesInput, TilesObserver, TilesOptions, TilesOutcome, TilesShard,
 };
@@ -238,6 +238,7 @@ pub struct Prepared {
     cut: ShardPlan,
     /// Held by the run that prepared the build, so that it is the only one.
     lock: Option<std::fs::File>,
+    diagnostics: Diagnostics,
 }
 
 fn refused(dir: &Path, what: impl std::fmt::Display) -> TilesError {
@@ -472,6 +473,7 @@ pub fn prepare(
     sharded: &ShardedOptions,
 ) -> Result<Prepared, TilesError> {
     check_conflicts(options, input)?;
+    ShardPlan::check_cut(sharded.pivot_zoom, sharded.shards).map_err(TilesError::Shard)?;
     crate::atomic_output::check_writable(output)?;
     let mut options = options.settled().into_owned();
     options.validate()?;
@@ -546,16 +548,18 @@ pub fn prepare(
         build,
         cut,
         lock: None,
+        diagnostics: Diagnostics::default(),
     };
     prepared.check_jobs()?;
     prepared.check_columns(&source)?;
     drop(source);
     if prepared.build.options.export.coverage_fill {
-        log::warn!(
-            target: USER_WARNING_LOG_TARGET,
-            "--coverage-fill fills only the zooms below --pivot {} in a sharded build",
-            sharded.pivot_zoom
-        );
+        prepared
+            .diagnostics
+            .once(Diagnostic::CoverageFillBelowPivot {
+                count: 1,
+                pivot: sharded.pivot_zoom,
+            });
     }
     prepared.write()?;
     Ok(prepared)
@@ -740,6 +744,7 @@ impl Prepared {
         let build = Build::load(&dir)?;
         let cut = ShardPlan::load(&dir.join(SHARDS)).map_err(TilesError::Shard)?;
         Ok(Self {
+            diagnostics: Diagnostics::default(),
             dir,
             build,
             cut,
@@ -834,7 +839,7 @@ impl Prepared {
         let work = self.work_dir(job, &intermediate_dir(&options, &archive))?;
         options.convert.spill_dir = Some(work.clone());
         let outcome =
-            convert_to_pmtiles_observed(&self.build.input(), &archive, &options, observer);
+            convert_to_pmtiles_unsummed(&self.build.input(), &archive, &options, observer);
         let _ = std::fs::remove_dir_all(&work);
         // A shard's plan refuses other input, in words about options that
         // nobody gave.
@@ -857,6 +862,18 @@ impl Prepared {
                 (r.total_tiles, all)
             }
         };
+        // The whole build would have kept them, and thinned other features.
+        let shed = |d: &&Diagnostic| matches!(d, Diagnostic::ValveFloorsShed { .. });
+        if let Some(shed) = diagnostics
+            .iter()
+            .find(shed)
+            .filter(|_| crate::overview::memory_limit::memory_is_a_share())
+        {
+            return Err(refused(
+                &self.dir,
+                format!("{job} needs a larger part of the memory: {shed}"),
+            ));
+        }
         let report = JobReport {
             job: job.to_string(),
             tiles,
@@ -896,6 +913,8 @@ impl Prepared {
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;
+        let jobs: Vec<_> = self.jobs().filter_map(|job| self.report(job)).collect();
+        Diagnostics::log_reduced(jobs.iter().flat_map(|job| &job.diagnostics));
         // NFS keeps a removed file, and so its directory, while it is open.
         drop(held);
         self.lock = None;
@@ -959,8 +978,10 @@ pub fn build(
     run_shards(&prepared, program, warned, observer)?;
     let mut jobs = vec![coarse];
     jobs.extend((0..prepared.cut.shards()).filter_map(|i| prepared.report(Job::Shard(i))));
+    let mut diagnostics = prepared.diagnostics.snapshot();
+    diagnostics.extend(added_up(&jobs));
     Ok(ShardedReport {
-        diagnostics: added_up(&jobs),
+        diagnostics,
         jobs,
         merge: prepared.merge()?,
         duration_secs: start.elapsed().as_secs_f64(),
@@ -1002,7 +1023,7 @@ fn run_shards(
     mut warned: BTreeSet<String>,
     observer: &mut dyn TilesObserver,
 ) -> Result<(), TilesError> {
-    let mut waiting: Vec<usize> = (0..prepared.cut.shards())
+    let waiting: Vec<usize> = (0..prepared.cut.shards())
         .rev()
         .filter(|&i| !prepared.is_done(Job::Shard(i)))
         .collect();
@@ -1014,6 +1035,40 @@ fn run_shards(
         usize::try_from(m / MIN_SHARE_BYTES).unwrap_or(MAX_AT_ONCE)
     });
     let at_once = waiting.len().min(MAX_AT_ONCE).min(fit).max(1);
+    let mut failed = run_at_once(
+        prepared,
+        program,
+        waiting,
+        (at_once, memory),
+        &mut warned,
+        observer,
+    )?;
+    // A part of the memory may have been too little.
+    if at_once > 1 && !failed.is_empty() {
+        log::warn!(
+            "[tiles] running {} failed data shard(s) again, one at a time",
+            failed.len()
+        );
+        let again = failed.iter().map(|f| f.shard).rev().collect();
+        failed = run_at_once(prepared, program, again, (1, memory), &mut warned, observer)?;
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let shards = prepared.cut.shards();
+    Err(ShardedError::Shards { failed, shards }.into())
+}
+
+/// Run the shards `waiting`, last first, `at_once` in equal parts of
+/// `memory`, and return those that failed, in order.
+fn run_at_once(
+    prepared: &Prepared,
+    program: &[OsString],
+    mut waiting: Vec<usize>,
+    (at_once, memory): (usize, Option<u64>),
+    warned: &mut BTreeSet<String>,
+    observer: &mut dyn TilesObserver,
+) -> Result<Vec<ShardFailure>, TilesError> {
     let cores = crate::overview::convert::run_cores().unwrap_or(1);
     let workers = (cores / at_once).max(1).to_string();
     let mut job_args = vec!["--supervised".to_owned(), "--workers".to_owned(), workers];
@@ -1073,12 +1128,8 @@ fn run_shards(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if failed.is_empty() {
-        return Ok(());
-    }
     failed.sort_by_key(|f| f.shard);
-    let shards = prepared.cut.shards();
-    Err(ShardedError::Shards { failed, shards }.into())
+    Ok(failed)
 }
 
 fn log_path(prepared: &Prepared, index: usize) -> PathBuf {

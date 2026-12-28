@@ -287,9 +287,8 @@ fn the_features_a_tile_keeps_follow_its_attributes() {
     assert!((fit(0.0).0 - 0.48).abs() < 1e-9, "{:?}", fit(0.0));
     assert!((fit(0.4).0 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.4));
     assert!(fit(0.5).0 < 0.0 && fit(1.0).0 < 0.0);
-    // The other way round for the outlines.
-    assert!((fit(0.6).1 - 0.08 / 0.6).abs() < 1e-9, "{:?}", fit(0.6));
-    assert!(fit(0.5).1 < 0.0 && fit(0.0).1 < 0.0);
+    // What the outlines take, in limits.
+    assert!((fit(0.4).1 - 0.8).abs() < 1e-9 && fit(0.0).1 == 0.0);
 }
 
 /// #823: a tile whose MVT did not convert to MLT fails the export with a

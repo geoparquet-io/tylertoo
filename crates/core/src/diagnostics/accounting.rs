@@ -315,6 +315,22 @@ mod tests {
         assert_eq!(ids(&snapshot), before, "the sealed snapshot is unchanged");
     }
 
+    /// A sliver of it that one tile rounds away does not hide that another
+    /// tile draws it merged, whichever comes first (#925).
+    #[test]
+    fn a_source_merged_in_one_tile_is_reported_merged() {
+        let causes = [SourceLossCause::Quantized, SourceLossCause::Merged];
+        for (row, order) in (0..).zip([causes, [causes[1], causes[0]]]) {
+            let mut ledger = Accounting::default();
+            for cause in order {
+                ledger.record(row, None, Some(4), Some(cause)).unwrap();
+            }
+            let losses = ledger.losses().unwrap();
+            let loss = losses.iter().next().unwrap().unwrap();
+            assert_eq!(loss.cause, SourceLossCause::Merged);
+        }
+    }
+
     #[test]
     fn spilled_pages_preserve_sparse_rows_causes_ids_and_survival() {
         let mut ledger = Accounting::default();

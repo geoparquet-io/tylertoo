@@ -56,6 +56,31 @@ impl PlanDir {
         save.or_else(|| convert.plan.clone().map(Self::Load))
     }
 
+    /// Refuse an output that is one of the plan's own files.
+    pub(super) fn check_output(&self, output: &Path) -> Result<(), TilesError> {
+        let (flag, dir) = match self {
+            Self::Save(dir) | Self::Saving(dir, _) => ("save-plan", dir),
+            Self::Load(dir) => ("plan", dir),
+        };
+        let parent = output.parent().map(|p| match p.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => p,
+        });
+        let inside = match (
+            parent.map(std::fs::canonicalize),
+            std::fs::canonicalize(dir),
+        ) {
+            (Some(Ok(parent)), Ok(dir)) => parent == dir,
+            _ => false,
+        };
+        match output.file_name() {
+            Some(name) if inside && is_ours(&name.to_string_lossy()) => {
+                Err(refused(flag, dir, "the output is one of the plan's files"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `convert` with layer `i`'s own plan in place of the directory.
     pub(super) fn plan_layer(&self, i: usize, convert: &mut ConvertOptions) {
         match self {
@@ -210,8 +235,8 @@ pub(super) fn finish(
     let json = serde_json::to_string_pretty(&index).map_err(|e| io(e.into()))?;
     std::fs::write(work.join(INDEX), format!("{json}\n")).map_err(io)?;
     for old in old_entries(dir)? {
-        // By name: `work` is absolute, and `dir` may not be.
-        if work.file_name() == Some(&old.file_name()) {
+        // `work`, and this run's other temporary files if it keeps them here.
+        if old.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
             continue;
         }
         remove(&old).map_err(io)?;

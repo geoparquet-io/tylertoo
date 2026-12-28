@@ -46,8 +46,10 @@ properties that must hold across the whole archive, not just its framing:
                        source-unique MVT ids (--ids, i.e. the archive was
                        built with `--feature-id`). A loss no counter explains
                        is a silent drop (#707: the clip guard has no counter)
-  monotone             (d) distinct features at zoom z-1 <= at zoom z (needs
-                       --ids)
+  monotone             (d) distinct features carried at zoom z-1 <= at zoom z
+                       (needs --ids): those written, and those --report says
+                       the size valve merged, which are drawn under the id of
+                       another (#925)
   decay                (d) with --expect-decay and --ids: under thinning,
                        cohorts of square-shaped features decay
                        toward coarse zooms instead of surviving every level
@@ -796,17 +798,28 @@ def evaluate(
             out.append(Outcome("feature_accounting", None, ok, detail))
 
         # (d) monotone: distinct features never rise toward coarser zooms.
+        # A merged feature is drawn, but under another's id, so the ids alone
+        # drop wherever a zoom's tiles are fuller than its parent's (#925). One
+        # the valve dropped is not drawn, and counts as absent.
+        merged = defaultdict(set)
+        for loss in exp.get("source_losses", []):
+            if loss["cause"] == "merged":
+                merged[loss["zoom"]].add(loss.get("feature_id", loss["id"]))
         # A zoom inside the archive's range with no tile counts as 0.
         # Variable depth: a stopped tile holds every feature below it, so only
         # the continuing (normal-extent) tiles of z-1 are compared with z.
-        counts = {z: len(scans[z].ids) for z in zooms}
-        coarse_counts = counts if vd is None else {z: len(scans[z].normal_ids) for z in zooms}
+        counts = {z: len(scans[z].ids | merged[z]) for z in zooms}
+        coarse_counts = counts if vd is None else {
+            z: len(scans[z].normal_ids | merged[z]) for z in zooms
+        }
         for z in range(min(zooms) + 1, max(zooms) + 1):
             coarse, fine = coarse_counts.get(z - 1, 0), counts.get(z, 0)
             ok = coarse <= fine
             detail = f"z{z - 1} {coarse} <= z{z} {fine}" if ok else (
                 f"z{z - 1} holds {coarse} distinct features, more than z{z}'s {fine}"
             )
+            if merged[z - 1] or merged[z]:
+                detail += f" ({len(merged[z - 1])} and {len(merged[z])} of them merged)"
             out.append(Outcome("monotone", z - 1, ok, detail))
 
     # (d) decay of placeholder squares under thinning (#749)

@@ -319,6 +319,22 @@ fn a_job_without_any_layer_is_empty() {
     assert!(tiles(&fleet.at("whole")) == tiles(&fleet.at("merged")));
 }
 
+/// The plan directory can hold the run's temporary files too, which the merge
+/// reads after the plan is finished.
+#[test]
+fn the_plan_directory_can_be_the_spill_directory() {
+    let fleet = Fleet::new(write_uneven);
+    std::fs::create_dir(fleet.at("plan")).unwrap();
+    let mut options = fleet.job(None, "plan");
+    fleet.run("apart", &fleet.job(None, "other")).unwrap();
+    options.convert.spill_dir = Some(fleet.at("plan"));
+    fleet.run("coarse", &options).unwrap();
+    assert!(tiles(&fleet.at("coarse")) == tiles(&fleet.at("apart")));
+    let kept = std::fs::read_dir(fleet.at("plan")).unwrap().count();
+    let apart = std::fs::read_dir(fleet.at("other")).unwrap().count();
+    assert_eq!(kept, apart, "nothing temporary stays");
+}
+
 /// `--plan-only` writes the directory the coarse job writes.
 #[test]
 fn plan_only_writes_the_same_directory() {
@@ -330,6 +346,9 @@ fn plan_only_writes_the_same_directory() {
     let names: Vec<_> = report.layers.iter().map(|l| l.layer.as_str()).collect();
     assert_eq!(names, ["specks", "wide"]);
     assert_eq!(report.input_features, 65);
+    for layer in &report.layers {
+        assert!(layer.plan.path.is_file(), "{:?}", layer.plan.path);
+    }
     let files = |dir: &str| {
         let entries = std::fs::read_dir(fleet.at(dir)).unwrap();
         let mut files: Vec<_> = entries
@@ -468,4 +487,12 @@ fn a_bad_plan_directory_is_refused() {
     inside.convert.save_plan = Some(fleet.dir.path().to_path_buf());
     let e = refusal(fleet.run("coarse", &inside));
     assert!(e.contains("holds the input"), "{e}");
+    for options in [
+        fleet.job(None, "coarse.plan"),
+        fleet.job(Some(0), "coarse.plan"),
+    ] {
+        std::fs::create_dir_all(fleet.at("coarse.plan")).unwrap();
+        let e = refusal(fleet.run("coarse.plan/layers.json", &options));
+        assert!(e.contains("one of the plan's files"), "{e}");
+    }
 }

@@ -13,13 +13,6 @@ pub(crate) struct Counts {
     pub coalesce_calls: usize,
     /// Source geometries a tile gave back once a pass had drawn them.
     pub released: usize,
-    /// Steps from a member to the one that stands for its group.
-    pub root_steps: usize,
-    pub draw_sorts: usize,
-    pub draw_elements: usize,
-    pub gap_rows: usize,
-    /// Parallel work items the gap measure ran: one per row chunk, not per row.
-    pub gap_tasks: usize,
     /// `to_finite_geometry` copies made by a specialized arm.
     pub finite_fast: usize,
     /// `to_finite_geometry` conversions that took the upstream fallback.
@@ -32,13 +25,6 @@ thread_local! {
 
 pub(crate) fn note(f: impl FnOnce(&mut Counts)) {
     COUNTS.with(|c| f(&mut c.borrow_mut()));
-}
-
-pub(crate) fn draw_sort(elements: usize) {
-    note(|c| {
-        c.draw_sorts += 1;
-        c.draw_elements += elements;
-    });
 }
 
 pub(crate) fn ring() {
@@ -59,11 +45,6 @@ pub(crate) fn measure<T: Send>(f: impl FnOnce() -> T + Send) -> (T, Counts) {
         total.forked_part_checks += c.forked_part_checks;
         total.coalesce_calls += c.coalesce_calls;
         total.released += c.released;
-        total.root_steps += c.root_steps;
-        total.draw_sorts += c.draw_sorts;
-        total.draw_elements += c.draw_elements;
-        total.gap_rows += c.gap_rows;
-        total.gap_tasks += c.gap_tasks;
         total.finite_fast += c.finite_fast;
         total.finite_fallback += c.finite_fallback;
     }
@@ -76,9 +57,9 @@ fn valve_work_counter_includes_workers_and_isolates_measurements() {
     let (_, counts) = measure(|| {
         (0..100)
             .into_par_iter()
-            .for_each(|_| note(|c| c.gap_rows += 1));
+            .for_each(|_| note(|c| c.coalesce_calls += 1));
     });
-    assert_eq!(counts.gap_rows, 100);
+    assert_eq!(counts.coalesce_calls, 100);
     let (_, counts) = measure(|| ());
-    assert_eq!(counts.gap_rows, 0);
+    assert_eq!(counts.coalesce_calls, 0);
 }

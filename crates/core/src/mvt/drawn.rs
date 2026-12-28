@@ -10,6 +10,14 @@ use super::{
 };
 use crate::vector_tile::tile::GeomType;
 
+/// Whether the drawn polygons of `commands` are one valid MultiPolygon.
+#[cfg(test)]
+pub(crate) fn polygons_are_valid(commands: &[u32]) -> bool {
+    let mut parts = Vec::new();
+    decode_polygons(commands, &mut parts);
+    !super::tile_polygon::polygons_invalid(&parts)
+}
+
 /// The polygons of a command stream [`super::encode_finalized`] wrote.
 fn decode_polygons(commands: &[u32], out: &mut Vec<Vec<TileRing>>) {
     let first = out.len();
@@ -109,6 +117,12 @@ impl Packed {
         self.ends.len()
     }
 
+    /// How many of them show nothing.
+    pub(crate) fn blank(&self) -> usize {
+        let blank = |i: &usize| matches!(self.bytes(*i), [] | [0]);
+        (0..self.len()).filter(blank).count()
+    }
+
     pub(crate) fn push(&mut self, geometry: &EncodedFeatureGeometry) {
         use prost::encoding::encode_varint;
         match geometry {
@@ -134,9 +148,18 @@ impl Packed {
         self
     }
 
+    /// The bytes of all.
+    pub(crate) fn all(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn bytes(&self, i: usize) -> &[u8] {
         let start = i.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.bytes[start..self.ends[i]]
+    }
+
+    pub(crate) fn size(&self, i: usize) -> usize {
+        self.bytes(i).len()
     }
 
     pub(crate) fn get(&self, i: usize) -> EncodedFeatureGeometry {
@@ -161,6 +184,12 @@ impl Packed {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = EncodedFeatureGeometry> + Clone + '_ {
         (0..self.len()).map(|i| self.get(i))
+    }
+
+    /// Each one's [`EncodedFeatureGeometry::drawn_box`].
+    pub(crate) fn boxes(&self) -> Vec<Option<[i32; 4]>> {
+        let all: Vec<usize> = (0..self.len()).collect();
+        crate::owner_map::owner_map(&all, |&i| self.get(i).drawn_box())
     }
 }
 
@@ -187,6 +216,32 @@ fn walk(commands: &[u32], mut visit: impl FnMut((i32, i32))) -> (i32, i32) {
     cursor
 }
 
+/// The vertices of a command stream, those after each `MoveTo` on their own.
+pub(crate) fn parts(commands: &[u32]) -> Vec<Vec<(i32, i32)>> {
+    let (mut all, mut cursor, mut at) = (Vec::new(), (0_i32, 0_i32), 0);
+    while let Some(command) = commands.get(at) {
+        at += 1;
+        if command & 7 == CMD_CLOSE_PATH {
+            continue;
+        }
+        let steps = commands[at..].as_chunks::<2>().0;
+        for step in steps.iter().take((command >> 3) as usize) {
+            cursor.0 = cursor.0.wrapping_add(zigzag_decode(step[0]));
+            cursor.1 = cursor.1.wrapping_add(zigzag_decode(step[1]));
+            if command & 7 == CMD_MOVE_TO || all.is_empty() {
+                all.push(Vec::new());
+            }
+            all.last_mut().expect("pushed").push(cursor);
+            at += 2;
+        }
+    }
+    all
+}
+
+/// [`EncodedFeatureGeometry::cells`] holds no more crossings than this, 16 MB.
+/// Only an outline far finer than the cells has as many.
+const MOST_CROSSINGS: usize = 1 << 20;
+
 impl EncodedFeatureGeometry {
     /// The box of what it draws, in tile units: `[x0, y0, x1, y1]`.
     pub(crate) fn drawn_box(&self) -> Option<[i32; 4]> {
@@ -200,6 +255,55 @@ impl EncodedFeatureGeometry {
             });
         }
         (b[0] <= b[2]).then_some(b)
+    }
+
+    /// How many cells [`Self::cells`] tells apart.
+    pub(crate) const CELLS: usize = 256 * 256;
+
+    /// The cells whose centre the polygons it draws cover, in runs along the
+    /// rows: of 256 a side of the tile. No cells if the outlines cross more
+    /// rows than [`MOST_CROSSINGS`].
+    pub(crate) fn cells(&self, extent: u32) -> Vec<std::ops::Range<usize>> {
+        const SIDE: f64 = 256.0;
+        let Self::Parts(parts) = self else {
+            return Vec::new();
+        };
+        let mut polygons = Vec::new();
+        for (commands, _) in parts {
+            decode_polygons(commands, &mut polygons);
+        }
+        let at = |v: i32| f64::from(v) * SIDE / f64::from(extent) - 0.5;
+        // The cells with their centre in `[a, b)`.
+        let between = |a: f64, b: f64| {
+            let whole = |v: f64| v.ceil().clamp(0.0, SIDE) as usize;
+            whole(a)..whole(b)
+        };
+        let edges = || {
+            let edges = polygons.iter().flatten().flat_map(|ring| ring.windows(2));
+            edges.map(|edge| {
+                let [a, b] = [edge[0], edge[1]].map(|(x, y)| (at(x), at(y)));
+                let (a, b) = if a.1 < b.1 { (a, b) } else { (b, a) };
+                (a, b, between(a.1, b.1))
+            })
+        };
+        let count = edges().map(|(.., rows)| rows.len()).sum();
+        if count > MOST_CROSSINGS {
+            return Vec::new();
+        }
+        // Where the outlines cross the middle of each row of cells.
+        let mut crossings: Vec<(usize, f64)> = Vec::with_capacity(count);
+        for (a, b, rows) in edges() {
+            for row in rows {
+                let along = (row as f64 - a.1) / (b.1 - a.1);
+                crossings.push((row, a.0 + along * (b.0 - a.0)));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let runs = crossings.as_chunks::<2>().0.iter().map(|[a, b]| {
+            let columns = between(a.1, b.1);
+            a.0 * 256 + columns.start..a.0 * 256 + columns.end
+        });
+        runs.filter(|run| !run.is_empty()).collect()
     }
 
     /// The features `drawn`, all lines or all polygons, one after the other as
@@ -420,46 +524,6 @@ impl<'a> Touching<'a> {
         self.edges -= before.map_or(0, |(_, shape)| shape.edges.len());
         Some(shape)
     }
-}
-
-/// One vertex in this many is looked at to tell what merging would save.
-const SAMPLE: u64 = 8;
-
-/// A sample of the places where the rings of `features`, given with their
-/// names, have a vertex: each with the features that have one there. Merged,
-/// they have none. All places, if the sample misses them all.
-pub(crate) fn vertices_by_place(
-    features: impl Iterator<Item = (u32, EncodedFeatureGeometry)> + Clone,
-) -> Vec<((i32, i32), u32)> {
-    let sampled = sample_vertices(features.clone(), SAMPLE);
-    if sampled.is_empty() {
-        return sample_vertices(features, 1);
-    }
-    sampled
-}
-
-fn sample_vertices(
-    features: impl Iterator<Item = (u32, EncodedFeatureGeometry)>,
-    one_in: u64,
-) -> Vec<((i32, i32), u32)> {
-    let mut vertices = Vec::new();
-    let mut polygons = Vec::new();
-    for (name, feature) in features {
-        if let EncodedFeatureGeometry::Parts(parts) = feature {
-            for (commands, _) in parts {
-                decode_polygons(&commands, &mut polygons);
-            }
-        }
-        for ring in polygons.drain(..).flatten() {
-            let sampled = ring[1..].iter().filter(|&&(x, y)| {
-                let place = u64::from(x as u32) << 32 | u64::from(y as u32);
-                place.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40 & (one_in - 1) == 0
-            });
-            vertices.extend(sampled.map(|&at| (at, name)));
-        }
-    }
-    vertices.sort_unstable();
-    vertices
 }
 
 /// The coarsest grid that still has a line for every pixel of a retina screen.
@@ -731,6 +795,20 @@ mod tests {
         }
     }
 
+    /// A zigzag of tall edges crosses every row at each: past a limit its cells
+    /// are not looked for, or 100,000 edges would take 400 MB.
+    #[test]
+    fn the_cells_of_an_outline_take_bounded_memory() {
+        let cells = |edges: i32| {
+            let mut ring: TileRing = (0..edges).map(|i| (i, i % 2 * 4096)).collect();
+            ring.push(ring[0]);
+            let commands = super::super::encode_finalized(&[vec![ring]]);
+            EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]).cells(4096)
+        };
+        assert!(!cells(4_000).is_empty());
+        assert!(cells(4_200).is_empty() && cells(100_000).is_empty());
+    }
+
     /// Polygons touch if they share a point, not if only their boxes do.
     #[test]
     fn touching_is_told_from_boxes_that_meet() {
@@ -788,24 +866,6 @@ mod tests {
         // The long one is not decoded, and pushes none out.
         assert!(touching.touch(0, 2) && touching.touch(2, 1));
         assert!(touching.edges == edges && touching.last[2].is_none());
-    }
-
-    /// A sample that misses every vertex of a few small polygons would make
-    /// them pass for lines, which have no borders.
-    #[test]
-    fn a_polygon_always_has_vertices_to_look_at() {
-        for at in 0..50 {
-            let ring = vec![(at, 0), (at + 3, 0), (at + 3, 3), (at, 3), (at, 0)];
-            let commands = encode_tile_polygons(vec![vec![ring]], &Diagnostics::default());
-            let square = EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]);
-            let mut packed = Packed::default();
-            packed.push(&square);
-            packed.push(&square);
-            assert!(
-                vertices_by_place((0..).zip(packed.iter())).len() >= 2,
-                "{at}"
-            );
-        }
     }
 
     /// `--extent` has no upper bound, so what is kept for each point has.

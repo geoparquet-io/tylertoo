@@ -110,8 +110,30 @@ levels, adjust the individual controls rather than making everything verbatim.
 [`--max-compressed-tile-size`](cli.md#option-max-compressed-tile-size) caps delivery bytes. [`--max-tile-size`](cli.md#option-max-tile-size) is the
 raw-size backstop. With several layers, both apply to the joined tile.
 If a cap is exceeded, [`--size-valve`](cli.md#option-size-valve) chooses merging or feature dropping.
-Merging keeps the target's attributes, so it cannot preserve every source
-feature's identity. Dropping preserves each surviving feature's attributes.
+Both remeasure the tile after each step. A tile that can't be made to fit is written over the cap, with a warning.
+Point tiles always use dropping.
+
+| Choice | You keep | You give up |
+|---|---|---|
+| `merge` (default) | Nearly all coverage. Nearby lines and polygons with similar column values join; large and overlapping shapes stay separate as far as space allows. | Some exact values and identities: each group keeps the ID and columns of one member, usually its most visible. More columns, especially unrelated ones, make values less exact. Dense tiles dissolve polygon borders, use a coarser grid, or drop features if needed. |
+| `drop` | Each survivor's own shape, ID, and columns. Polygons and points thin evenly; smaller polygons go first in proportion to their size. Lines favor long connected roads across the tile and within each part. | Missing features leave gaps, so map counts and areas are too low. |
+
+Choose `merge` for coverage or `drop` for exact values on surviving features.
+The build prints a summary line with the number of features joined and left out, each counted
+once in every tile that has it.
+If the build reports tiles over the limit, try these changes in order:
+
+- Raise [`--max-compressed-tile-size`](cli.md#option-max-compressed-tile-size) or [`--max-tile-size`](cli.md#option-max-tile-size) to keep more detail, at the cost of larger downloads.
+- Use [`--exclude-property`](cli.md#option-exclude-property) or [`--include-property`](cli.md#option-include-property) to keep only the columns the map uses, or [`--property-min-zoom`](cli.md#option-property-min-zoom) to hide columns at low zooms. Tiles don't have the values you leave out.
+- Raise [`--max-zoom`](cli.md#option-max-zoom) to split dense places over more tiles at the finest zoom, at the cost of more tiles and a larger archive.
+- Simplify more, at the cost of shape detail: raise [`--simplify-factor`](cli.md#option-simplify-factor) for the zooms below the last, and [`--max-zoom-simplify-factor`](cli.md#option-max-zoom-simplify-factor) for the last one.
+- Lower [`--extent`](cli.md#option-extent) for coarser coordinates: fewer bytes, but less exact shapes.
+- Use [`--size-valve`](cli.md#option-size-valve) to choose what is lost: exact values and identities with `merge`, or whole features with `drop`.
+- Use [`--valve-scope tile`](cli.md#option-valve-scope) to reduce only tiles over the limit, at the cost of visible steps in density next to them.
+
+In the densest tiles, `merge` can show square edges and small gaps when the map is enlarged far past its last zoom;
+raise [`--max-zoom`](cli.md#option-max-zoom) if people zoom in further.
+On dense parcels, `drop` looks speckled. In a layer with both roads and points, it thins both.
 
 [`--valve-scope`](cli.md#option-valve-scope) controls how far reductions spread beyond a dense tile.
 With smooth scope, [`--valve-max-step`](cli.md#option-valve-max-step) controls the change between neighboring
@@ -204,6 +226,9 @@ Read the estimate in the preflight message. Reduce the selected input with a
 region or filter, use a larger machine, or reuse a compatible [`--plan`](cli.md#option-plan) to
 skip the first scan. A saved plan avoids the feature table, not export memory.
 Wide property schemas add to the working set; exclude properties you do not need.
+When many points share a location, a [`--cluster`](cli.md#option-cluster) build with
+`--accumulate-attribute` or `--cluster-categories` can need several times the estimate.
+To use less, sum fewer attributes or build fewer zooms.
 The default line guard skips joining when its memory check fails. If line
 chaining still uses too much memory, lower
 [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
