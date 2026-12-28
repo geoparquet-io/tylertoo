@@ -100,7 +100,7 @@ Args:
         `no_collapse=True` removes them outside `square` bands.
     cluster: Merge each cell's points and add a `point_count` for each zoom.
     accumulate_attributes: Aggregation method for each column in
-        a cluster.
+        a cluster. An integer `sum` is 64-bit, regardless of source width.
     cluster_categories: String column to count per cluster in `COL:value`
         columns, or `None` for off. Requires `cluster`. Keep up to {const:MAX_CLUSTER_CATEGORIES}
         values by frequency, breaking ties by ascending value; count the

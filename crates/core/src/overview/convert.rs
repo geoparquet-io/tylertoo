@@ -2411,6 +2411,18 @@ pub enum ConvertError {
         /// The actual Arrow data type found.
         data_type: String,
     },
+    /// A cluster's sum is past the 64-bit integers.
+    #[error(
+        "the sum of accumulate-attribute column {name:?} over a cluster is at or past the \
+         limit of {data_type}; cast the column to DOUBLE"
+    )]
+    #[non_exhaustive]
+    AccumulateSumOverflow {
+        /// The requested column name.
+        name: String,
+        /// The Arrow data type of the sum.
+        data_type: String,
+    },
     /// The input already contains a `point_count` column (clustering enabled).
     #[error(
         "input already contains a '{POINT_COUNT_COLUMN}' column; rename it before \
@@ -2800,6 +2812,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::ClassRankColumnNotString { .. }
             | ConvertError::AccumulateColumnMissing { .. }
             | ConvertError::AccumulateColumnNotNumeric { .. }
+            | ConvertError::AccumulateSumOverflow { .. }
             | ConvertError::ClusterCategoriesColumn { .. }
             | ConvertError::AutoZoomNoSignal { .. }
             | ConvertError::Properties(_) => ErrorKind::Input,
@@ -4390,7 +4403,7 @@ pub(super) fn build_verified_cluster_tables(
     level_gsds: &[f64],
     acc_values: &[Vec<Option<f64>>],
     categories: Option<&[u32]>,
-    options: &ConvertOptions,
+    (descriptor, options): (&crate::resolved_schema::ResolvedSchema, &ConvertOptions),
 ) -> Result<ClusterTables, ConvertError> {
     let ops: Vec<_> = options.accumulate.iter().map(|s| s.op).collect();
     let tables = build_cluster_tables_summing(
@@ -4407,7 +4420,42 @@ pub(super) fn build_verified_cluster_tables(
     // Strict §12.1 accounting: Σ point_count per level == source point count,
     // and no clustered level thins its points to zero.
     verify_sum_invariant(features, min_levels, &tables).map_err(ConvertError::ClusterInvariant)?;
+    refuse_sum_overflow(&tables, descriptor, options)?;
     Ok(tables)
+}
+
+/// Refuse a sum that its 64-bit column cannot hold (#974).
+pub(super) fn refuse_sum_overflow(
+    tables: &ClusterTables,
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+    options: &ConvertOptions,
+) -> Result<(), ConvertError> {
+    let specs = &options.accumulate;
+    for (s, spec) in specs.iter().enumerate() {
+        // Of several specs on a column, the last is written.
+        let replaced = specs[s + 1..]
+            .iter()
+            .any(|later| later.column == spec.column);
+        if replaced || spec.op != super::cluster::AccumulateOp::Sum {
+            continue;
+        }
+        let field = descriptor.schema().field_with_name(&spec.column)?;
+        let data_type = spec.op.output_type(field.data_type());
+        // 2^63 or 2^64, as `f64`. A sum that rounds to it may be past the type.
+        let limit = match data_type {
+            DataType::Int64 => i64::MAX as f64,
+            DataType::UInt64 => u64::MAX as f64,
+            _ => continue,
+        };
+        let mut sums = tables.iter().flat_map(HashMap::values);
+        if sums.any(|e| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
+            return Err(ConvertError::AccumulateSumOverflow {
+                name: descriptor.data_name(&spec.column),
+                data_type: data_type.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Set where `source` spills what it stages (#219, #272; no-op for local
@@ -6850,15 +6898,26 @@ fn is_numeric_type(dt: &DataType) -> bool {
 }
 
 /// The writer source schema with the trailing `point_count` INT64 NOT NULL
-/// column appended (clustering enabled).
+/// column appended (clustering enabled), and each accumulate column in the
+/// type of its aggregate ([`AccumulateOp::output_type`]).
+///
+/// [`AccumulateOp::output_type`]: super::cluster::AccumulateOp::output_type
 ///
 /// With `--cluster-categories` (#827), one nullable INT64 count column per
 /// category slot follows it, in slot order.
 pub(super) fn append_point_count_field(
     schema: &Schema,
+    options: &ConvertOptions,
     categories: Option<&ClusterCategories>,
 ) -> Schema {
     let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    // The last of several specs on a column is the one written.
+    for spec in &options.accumulate {
+        if let Some((i, source)) = schema.column_with_name(&spec.column) {
+            let data_type = spec.op.output_type(source.data_type());
+            fields[i] = Arc::new(source.clone().with_data_type(data_type));
+        }
+    }
     fields.push(Arc::new(Field::new(
         POINT_COUNT_COLUMN,
         DataType::Int64,
@@ -6878,17 +6937,18 @@ pub(super) fn append_point_count_field(
 /// accumulate columns for clustered rows (Q4).
 ///
 /// - `batch`: the rows of one read batch (base schema).
-/// - `out_schema`: base schema + trailing `point_count` field.
+/// - `out_schema`: base schema, its accumulate columns in the type of their
+///   aggregates, + trailing `point_count` field.
 /// - `global_indices`: per batch row, the source-row index used as the
 ///   cluster-table key.
 /// - `table`: the level's cluster table; `None` at the canonical level (all
-///   singletons — every column passes through verbatim, count = 1).
+///   singletons — every value passes through verbatim, count = 1).
 /// - `acc_cols`: schema indices of the accumulate columns (parallel to the
 ///   aggregates in each [`ClusterEntry`]).
 ///
 /// Singleton rows (absent from the table) keep every source value; only
 /// non-singleton winners have `point_count > 1` and rewritten aggregates.
-/// Aggregates are computed in `f64`; written back in the column's original
+/// Aggregates are computed in `f64`; written in the column's `out_schema`
 /// type (integer columns round to nearest — relevant for `mean`).
 ///
 /// `category_col` is the `--cluster-categories` source column (#827): the
@@ -6906,6 +6966,11 @@ pub(super) fn apply_cluster_columns(
 
     debug_assert_eq!(batch.num_rows(), global_indices.len());
     let mut columns: Vec<Arc<dyn Array>> = batch.columns().to_vec();
+
+    for &col_idx in acc_cols {
+        columns[col_idx] =
+            arrow_cast::cast(&columns[col_idx], out_schema.field(col_idx).data_type())?;
+    }
 
     // Overwrite accumulate columns for clustered rows.
     if let Some(table) = table {
@@ -7199,7 +7264,7 @@ pub(super) fn level_schemas(
 ) -> (Schema, Schema, Schema) {
     let source_schema = build_source_schema(descriptor, geom_out_field);
     let cluster_schema = if options.cluster {
-        append_point_count_field(&source_schema, categories)
+        append_point_count_field(&source_schema, options, categories)
     } else {
         source_schema.clone()
     };

@@ -1,0 +1,308 @@
+//! The type and range of an `--accumulate-attribute` column (#974).
+
+use std::path::Path;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int64Type, UInt64Type};
+use arrow_array::{Array, ArrayRef, Int64Array, UInt64Array};
+use arrow_cast::cast;
+use arrow_schema::{DataType, Field};
+use geo::{Geometry, Point};
+use proptest::prelude::*;
+
+use super::cluster::{AccumulateOp, AccumulateSpec};
+use super::convert::{
+    convert_to_overviews, write_convert_plan, ConvertError, ConvertOptions, LevelPlan,
+};
+use super::levels_support::Levels;
+use super::plan_state::ConvertPlan;
+use crate::error::{Classify, ErrorKind};
+
+/// Points close enough to be one cluster at every zoom of [`options`] but the
+/// finest, which draws each.
+fn write(path: &Path, columns: Vec<(&str, ArrayRef)>) {
+    let points: Vec<_> = (0..columns[0].1.len())
+        .map(|i| {
+            let d = i as f64 * 1e-4;
+            Some(Geometry::Point(Point::new(10.0 + d, 50.0 + d)))
+        })
+        .collect();
+    let columns = columns
+        .into_iter()
+        .map(|(name, a)| (Field::new(name, a.data_type().clone(), true), a))
+        .collect();
+    super::testutil::write_input_columns(path, &points, true, columns);
+}
+
+fn options(specs: &[(&str, AccumulateOp)]) -> ConvertOptions {
+    ConvertOptions {
+        levels: LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 5,
+        },
+        cluster: true,
+        accumulate: specs
+            .iter()
+            .map(|&(column, op)| AccumulateSpec::new(column, op))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// `values` as a column of type `kind`.
+fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
+    let wide: ArrayRef = std::sync::Arc::new(Int64Array::from(values.to_vec()));
+    let narrow = cast(&wide, kind).unwrap();
+    assert_eq!(
+        narrow.null_count(),
+        wide.null_count(),
+        "a value left {kind}"
+    );
+    narrow
+}
+
+/// `name` at each level, coarse to fine: its type and values.
+fn published(path: &Path, name: &str) -> Vec<(DataType, Vec<Option<i128>>)> {
+    let levels = Levels::open(path).unwrap();
+    (0..levels.num_levels())
+        .map(|level| {
+            let (mut kind, mut values) = (DataType::Null, Vec::new());
+            for batch in levels.read_level(level, None).unwrap() {
+                let batch = batch.unwrap();
+                let a = batch.column_by_name(name).unwrap();
+                kind = a.data_type().clone();
+                values.extend(if kind == DataType::UInt64 {
+                    let a = a.as_primitive::<UInt64Type>();
+                    a.iter().map(|v| v.map(i128::from)).collect::<Vec<_>>()
+                } else {
+                    let a = cast(a, &DataType::Int64).unwrap();
+                    let a = a.as_primitive::<Int64Type>();
+                    a.iter().map(|v| v.map(i128::from)).collect()
+                });
+            }
+            (kind, values)
+        })
+        .collect()
+}
+
+fn summed(kind: &DataType) -> DataType {
+    if kind.is_unsigned_integer() {
+        DataType::UInt64
+    } else {
+        DataType::Int64
+    }
+}
+
+/// The table of #974: four rows, each column summing past its own type.
+#[test]
+fn a_sum_past_the_column_type_is_written_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let cases = [
+        ("n8", DataType::Int8, 100_i64),
+        ("m8", DataType::Int8, -100),
+        ("u8", DataType::UInt8, 200),
+        ("n16", DataType::Int16, 20_000),
+        ("u16", DataType::UInt16, 60_000),
+        ("n32", DataType::Int32, 1_000_000_000),
+        ("u32", DataType::UInt32, 4_000_000_000),
+        ("n64", DataType::Int64, 1_000_000_000),
+        ("u64", DataType::UInt64, 1_000_000_000),
+    ];
+    write(
+        &path("in"),
+        cases
+            .iter()
+            .map(|(name, kind, v)| (*name, column(kind, &[Some(*v); 4])))
+            .collect(),
+    );
+    let specs: Vec<_> = cases.iter().map(|c| (c.0, AccumulateOp::Sum)).collect();
+    convert_to_overviews(path("in"), path("out"), &options(&specs)).unwrap();
+    for (name, kind, v) in &cases {
+        let levels = published(&path("out"), name);
+        let (finest, coarse) = levels.split_last().unwrap();
+        for (found, values) in coarse {
+            assert_eq!(*found, summed(kind), "{name}");
+            assert_eq!(values, &[Some(i128::from(*v) * 4)], "{name}");
+        }
+        assert_eq!(finest.0, summed(kind), "{name}");
+        assert_eq!(finest.1, [Some(i128::from(*v)); 4], "{name}");
+    }
+
+    // The source column is as it was.
+    let file = std::fs::File::open(path("out")).unwrap();
+    let file = tylertoo_io::open_parquet(file).unwrap();
+    for (name, kind, _) in cases {
+        let field = file.schema().field_with_name(name).unwrap();
+        assert_eq!(*field.data_type(), kind, "{name}");
+    }
+}
+
+/// Of several specs on a column the last is written, so it sets the type.
+#[test]
+fn the_last_spec_on_a_column_sets_its_type() {
+    use AccumulateOp::{Mean, Sum};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let values = column(&DataType::Int8, &[Some(100); 4]);
+    write(&path("in"), vec![("n", values)]);
+    for (specs, kind, value) in [
+        ([("n", Sum), ("n", Mean)], DataType::Int8, 100),
+        ([("n", Mean), ("n", Sum)], DataType::Int64, 400),
+    ] {
+        convert_to_overviews(path("in"), path("out"), &options(&specs)).unwrap();
+        let levels = published(&path("out"), "n");
+        assert_eq!(levels[0], (kind.clone(), vec![Some(value)]));
+        assert!(levels.iter().all(|(found, _)| *found == kind));
+    }
+}
+
+/// 64 bits are the most a sum has: past them, by as little as one, the run is
+/// refused, before it saves a plan or writes a level.
+#[test]
+fn a_sum_past_64_bits_is_refused() {
+    use AccumulateOp::{Max, Mean, Min, Sum};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let signed = |v: [i64; 3]| -> ArrayRef { std::sync::Arc::new(Int64Array::from(v.to_vec())) };
+    let unsigned: ArrayRef = std::sync::Arc::new(UInt64Array::from(vec![u64::MAX, 1, 0]));
+    write(
+        &path("in"),
+        vec![
+            ("high", signed([i64::MAX, 1, 0])),
+            ("low", signed([i64::MIN, -1, 0])),
+            ("unsigned", unsigned),
+            // Renamed in the file; the error names the input's column.
+            ("level", signed([i64::MAX; 3])),
+        ],
+    );
+    for name in ["high", "low", "unsigned", "level"] {
+        let refused = |err: ConvertError| {
+            assert_eq!(err.kind(), ErrorKind::Input, "{err}");
+            assert!(
+                matches!(&err, ConvertError::AccumulateSumOverflow { name: n, .. } if n == name),
+                "{err:?}"
+            );
+        };
+        let sum = options(&[(name, Sum)]);
+        refused(convert_to_overviews(path("in"), path("out"), &sum).unwrap_err());
+        let save = ConvertOptions {
+            save_plan: Some(path("plan")),
+            ..sum
+        };
+        refused(write_convert_plan(path("in"), &save).unwrap_err());
+        assert!(!path("plan").exists(), "{name}");
+
+        // These stay in the type, and the last of two on a column is written.
+        for specs in [
+            vec![(name, Max)],
+            vec![(name, Min)],
+            vec![(name, Mean)],
+            vec![(name, Sum), (name, Mean)],
+        ] {
+            convert_to_overviews(path("in"), path("out"), &options(&specs)).unwrap();
+        }
+    }
+    let extreme = |name: &str| published(&path("out"), name)[0].1.clone();
+    let all = options(&[("high", Max), ("low", Min), ("unsigned", Max)]);
+    convert_to_overviews(path("in"), path("out"), &all).unwrap();
+    assert_eq!(extreme("high"), [Some(i128::from(i64::MAX))]);
+    assert_eq!(extreme("low"), [Some(i128::from(i64::MIN))]);
+    assert_eq!(extreme("unsigned"), [Some(i128::from(u64::MAX))]);
+}
+
+/// A plan may hold a sum that no check has seen, from a build before #974.
+#[test]
+fn a_plan_with_a_sum_past_64_bits_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let values = column(&DataType::Int64, &[Some(1); 3]);
+    write(&path("in"), vec![("n", values)]);
+    let sum = options(&[("n", AccumulateOp::Sum)]);
+    let save = ConvertOptions {
+        save_plan: Some(path("plan")),
+        ..sum.clone()
+    };
+    write_convert_plan(path("in"), &save).unwrap();
+    let mut plan = ConvertPlan::load(&path("plan")).unwrap();
+    for entry in (plan.cluster_tables.iter_mut().flatten()).flat_map(|t| t.values_mut()) {
+        entry.aggregates[0] = Some(i64::MAX as f64);
+    }
+    plan.save(&path("plan")).unwrap();
+    let replay = ConvertOptions {
+        plan: Some(path("plan")),
+        ..sum
+    };
+    let err = convert_to_overviews(path("in"), path("out"), &replay).unwrap_err();
+    assert!(
+        matches!(&err, ConvertError::AccumulateSumOverflow { name, .. } if name == "n"),
+        "{err:?}"
+    );
+}
+
+/// An integer type, and nullable values over all of it: of 64 bits, those
+/// whose sum an `f64` holds exactly.
+fn integers() -> impl Strategy<Value = (DataType, Vec<Option<i64>>)> {
+    let wide = 1_i64 << 47;
+    prop_oneof![
+        Just((DataType::Int8, i8::MIN.into(), i8::MAX.into())),
+        Just((DataType::UInt8, 0, u8::MAX.into())),
+        Just((DataType::Int16, i16::MIN.into(), i16::MAX.into())),
+        Just((DataType::UInt16, 0, u16::MAX.into())),
+        Just((DataType::Int32, i32::MIN.into(), i32::MAX.into())),
+        Just((DataType::UInt32, 0, u32::MAX.into())),
+        Just((DataType::Int64, -wide, wide)),
+        Just((DataType::UInt64, 0, wide)),
+    ]
+    .prop_flat_map(|(kind, low, high): (DataType, i64, i64)| {
+        let value = prop_oneof![
+            1 => Just(None),
+            4 => (low..=high).prop_map(Some),
+            2 => Just(Some(high)),
+        ];
+        (Just(kind), prop::collection::vec(value, 2..40))
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Any integer column: each level's value is the exact aggregate of the
+    /// source values, in one type at every level.
+    #[test]
+    fn integer_aggregates_are_exact_at_every_level((kind, values) in integers()) {
+        use AccumulateOp::{Max, Mean, Min, Sum};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let source: Vec<Option<i128>> = values.iter().map(|v| v.map(i128::from)).collect();
+        let some: Vec<i128> = source.iter().flatten().copied().collect();
+        let total: i128 = some.iter().sum();
+        let aggregate = |op| (!some.is_empty()).then(|| match op {
+            Sum => total,
+            Max => *some.iter().max().unwrap(),
+            Min => *some.iter().min().unwrap(),
+            Mean => (total as f64 / some.len() as f64).round() as i128,
+        });
+        let ops = [("sum", Sum), ("max", Max), ("min", Min), ("mean", Mean)];
+        let columns = ops.map(|(name, _)| (name, column(&kind, &values)));
+        write(&path("in"), columns.to_vec());
+        convert_to_overviews(path("in"), path("out"), &options(&ops)).unwrap();
+
+        let counts = published(&path("out"), "point_count");
+        prop_assert_eq!(&counts[0].1, &[Some(values.len() as i128)], "one cluster");
+        for (name, op) in ops {
+            let expected = if op == Sum { summed(&kind) } else { kind.clone() };
+            let levels = published(&path("out"), name);
+            let (finest, coarse) = levels.split_last().unwrap();
+            for (found, drawn) in coarse {
+                prop_assert_eq!(found, &expected, "{}", name);
+                prop_assert_eq!(drawn, &[aggregate(op)], "{}", name);
+            }
+            prop_assert_eq!(&finest.0, &expected, "{}", name);
+            let (mut drawn, mut source) = (finest.1.clone(), source.clone());
+            drawn.sort();
+            source.sort();
+            prop_assert_eq!(drawn, source, "{}", name);
+        }
+    }
+}

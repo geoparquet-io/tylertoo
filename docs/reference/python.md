@@ -138,7 +138,7 @@ The file keeps the values of the source columns. A source column named `level`, 
 #### Clustering
 
 * `cluster`: Merge each cell's points and add a `point_count` for each zoom.
-* `accumulate_attributes`: Aggregation method for each column in a cluster.
+* `accumulate_attributes`: Aggregation method for each column in a cluster. An integer `sum` is 64-bit, regardless of source width.
 * `cluster_categories`: String column to count per cluster in `COL:value` columns, or `None` for off. Requires `cluster`. Keep up to 100 values by frequency, breaking ties by ascending value; count the rest, nulls, and literal `other` in `COL:other` when needed. Null count cells mean zero. A point outside any cluster counts 1 for its own value; each row's counts sum to `point_count`.
 
 #### Line coalescing

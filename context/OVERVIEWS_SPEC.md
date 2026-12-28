@@ -951,7 +951,9 @@ attribute `levels_<column>` then holds, at each level, the `sum` | `max` |
 - Null member values do not contribute; a cluster with no non-null
   member keeps the winner's null.
 - At the finest level, the value is the source value.
-- The aggregate has the type of the source column; producers SHOULD
+- The `sum` of a signed integer column MUST be `INT64`, and of an unsigned
+  one `UINT64`, regardless of source width. A writer MUST NOT clamp a sum.
+- Every other aggregate has the type of the source column; producers SHOULD
   prefer floating-point columns for `mean`.
 - The source column itself keeps the source values (§2.4).
 
@@ -1129,6 +1131,7 @@ requirements of this spec.
   gains `grid_bits`, `levels[].index`, and `levels[].features`, and has no
   `mode`, `canonical_level`, or `levels[].row_group_end`. Point counts,
   coalesced counts, and accumulated attributes are stored per level (§12, §13).
+  Integer sums are `INT64` or `UINT64` (§12.3).
   Readers refuse older versions.
 - **v0.2.0 (2026-07-03)**: added point clustering and line coalescing.
 - **v0.1.0 (2026-07-02)**: initial draft.

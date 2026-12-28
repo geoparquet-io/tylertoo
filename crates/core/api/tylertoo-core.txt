@@ -383,6 +383,9 @@ pub tylertoo_core::ConvertError::AccumulateColumnMissing::name: alloc::string::S
 #[non_exhaustive] pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric
 pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric::data_type: alloc::string::String
 pub tylertoo_core::ConvertError::AccumulateColumnNotNumeric::name: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ConvertError::AccumulateSumOverflow
+pub tylertoo_core::ConvertError::AccumulateSumOverflow::data_type: alloc::string::String
+pub tylertoo_core::ConvertError::AccumulateSumOverflow::name: alloc::string::String
 pub tylertoo_core::ConvertError::AccumulateWithoutCluster
 #[non_exhaustive] pub tylertoo_core::ConvertError::AllFeaturesOutOfRange
 pub tylertoo_core::ConvertError::AllFeaturesOutOfRange::crs: tylertoo_core::Crs

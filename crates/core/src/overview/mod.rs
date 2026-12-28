@@ -12,6 +12,8 @@
 //! files against the spec (§6.2).
 
 pub mod accumulate;
+#[cfg(test)]
+mod accumulate_type_tests;
 mod area;
 pub mod assign;
 mod assign_stream;

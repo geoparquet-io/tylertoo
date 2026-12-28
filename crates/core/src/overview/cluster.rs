@@ -55,6 +55,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(doc)]
 use super::assign::AssignFeature;
 use super::assign::{AssignConfig, FeatureKind, FeatureTable, SortDirection};
+use arrow_schema::DataType;
 use rstar::primitives::GeomWithData;
 use rstar::RTree;
 
@@ -96,6 +97,16 @@ impl AccumulateOp {
             Self::Max => "max",
             Self::Min => "min",
             Self::Mean => "mean",
+        }
+    }
+
+    /// The type of a `source` column's aggregate: a sum of integers has 64
+    /// bits, as it can pass a narrower type (#974).
+    pub(super) fn output_type(self, source: &DataType) -> DataType {
+        match self {
+            Self::Sum if source.is_signed_integer() => DataType::Int64,
+            Self::Sum if source.is_unsigned_integer() => DataType::UInt64,
+            _ => source.clone(),
         }
     }
 }
