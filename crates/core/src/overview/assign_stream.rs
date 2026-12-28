@@ -953,7 +953,7 @@ impl StreamAssigner {
         self.live_patches -= closed;
         for (gi, won) in won.into_iter().enumerate() {
             self.live_cells -= won.len();
-            // `fold_wave_winners`: the coarsest level a row wins.
+            // The coarsest level a row wins.
             let level = (gi / GRID_SHARDS) as u8;
             for index in won {
                 let slot = &mut self.min_levels[index];
@@ -1254,7 +1254,7 @@ impl StreamAssigner {
             memory.patch_maps += acc.patch_map_bytes().1;
         }
         min_levels.resize(num_rows, super::stream::UNASSIGNED_LEVEL);
-        // `fold_wave_winners`: a row takes the coarsest level it wins.
+        // A row takes the coarsest level it wins.
         for (gi, grid) in grids.into_iter().enumerate() {
             let level = (gi / GRID_SHARDS) as u8;
             for inc in grid.into_values() {

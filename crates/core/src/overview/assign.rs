@@ -995,7 +995,7 @@ impl Priority {
         // `assign_levels` is public and takes the bbox verbatim, and a NaN here
         // would make `beats` answer false in BOTH directions. The winner grid
         // does not care (its contests run in position order, serial or
-        // sharded — see [`level_winner_positions`]), but the density budget's
+        // sharded — see [`for_each_winner`]), but the density budget's
         // UNSTABLE sorts do: they need a consistent comparator. Filing NaN below
         // every real diagonal (which is always `>= 0`) keeps `beats` a strict
         // total order for every possible input.
