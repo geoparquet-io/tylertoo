@@ -8853,7 +8853,7 @@ fn packed_pieces_on_a_tile_border_encode_the_same() {
     for kind in 0..3 {
         assert_packing_free(&[(kind, 0.345_678, 0.1, 0.019, 0)], 6000);
     }
-    // #986: cut on a half tile unit in the buffer north of a tile.
+    // Cut on a half tile unit in the buffer north of a tile.
     let side = 0.008_362_585_952_308_535;
     assert_packing_free(
         &[(

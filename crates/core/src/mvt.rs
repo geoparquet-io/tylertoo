@@ -176,9 +176,8 @@ pub const TILE_COORD_CLAMP: i32 = 1 << 24;
 /// Round one projected tile-unit coordinate to `i32`, a half up, clamped to
 /// ±[`TILE_COORD_CLAMP`].
 ///
-/// `f64::round` takes a half away from zero, so a position on a half unit in
-/// a tile's north or west buffer would land one unit from where the tile
-/// beside it draws it, and from where its grid cell's centre rounds (#986).
+/// `f64::round` takes a half away from zero, so tiles would disagree on a half
+/// unit in the north or west buffer.
 ///
 /// Non-finite input is handled explicitly rather than left to the `as`
 /// cast's saturation rules: `+inf` (and any finite value past the clamp)

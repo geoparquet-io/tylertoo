@@ -2491,7 +2491,7 @@ mod tests {
     }
 
     /// `parts` repaired in the tile above and in the one below it, whose units
-    /// count from 4096 further: the same polygons (#986).
+    /// count from 4096 further: the same polygons.
     fn assert_repair_is_tile_free(parts: &[Vec<TileRing>]) {
         let moved = |parts: &[Vec<TileRing>], d: i32| -> Vec<Vec<TileRing>> {
             let ring = |r: &TileRing| r.iter().map(|&(x, y)| (x + d, y + d)).collect();

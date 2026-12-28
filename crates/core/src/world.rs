@@ -775,7 +775,7 @@ mod tests {
 
         /// Snap, then round to tile units: the same unit as rounding once, at
         /// every zoom of the pyramid the grid was cut for, and in each tile
-        /// that may hold the position in its buffer (#986).
+        /// that may hold the position in its buffer.
         #[test]
         fn a_snap_never_changes_the_tile_unit(
             zoom in 0..=30u8, up in 0..=30u8, bits in 9..=12u32, c in position(),
