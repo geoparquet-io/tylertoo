@@ -360,6 +360,15 @@ class TestTablesOfCells:
                 weight_column="n",
             )
 
+    def test_rows_without_an_id_add_up_over_the_bands(self, tmp_path: Path) -> None:
+        bands = []
+        for name, zooms, nulls in (("a", "0-1", 1), ("b", "2-3", 2)):
+            ids = pa.array([h3_cell(40, [0, 1]), *[None] * nulls], pa.uint64())
+            pq.write_table(pa.table({"cell": ids}), tmp_path / f"{name}.parquet")
+            bands.append(f"{zooms}:h3:{tmp_path}/{name}.parquet")
+        with pytest.warns(UserWarning, match="skipping 3 of 5 input rows"):
+            tylertoo.pyramid(bands, str(tmp_path / "o.pmtiles"), cell_column="cell")
+
     def test_the_columns_need_a_cell_band(self, tmp_path: Path) -> None:
         for option in ("cell_column", "weight_column"):
             options: Any = {option: "n"}

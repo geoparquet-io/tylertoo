@@ -1017,7 +1017,9 @@ impl Diagnostics {
                         ..
                     } => log::debug!("{event}"),
                     // The first says too little: `log_total` logs these.
-                    Diagnostic::PolygonsAsPoints { .. } | Diagnostic::FeaturesReduced { .. } => {}
+                    Diagnostic::PolygonsAsPoints { .. }
+                    | Diagnostic::FeaturesReduced { .. }
+                    | Diagnostic::CellIdMissing { .. } => {}
                     _ if event.is_detail() => log::info!("{event}"),
                     _ if event.is_user_warning() => {
                         if self.first_to_warn(&event) {

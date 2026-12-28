@@ -2504,6 +2504,7 @@ fn build_pyramid_validated(
     )?;
     drop(scratch);
     diagnostics.extend(report.diagnostics);
+    diagnostics.log_total(|event| matches!(event, crate::Diagnostic::CellIdMissing { .. }));
     report.diagnostics = diagnostics.snapshot();
     Ok(report)
 }

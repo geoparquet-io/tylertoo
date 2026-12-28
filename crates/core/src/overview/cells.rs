@@ -1414,10 +1414,11 @@ fn aggregate(
     if skipped > 0 {
         use crate::diagnostics::Diagnostic;
         let (count, total) = (skipped, rows);
-        diagnostics.once(match rollup.cell_column {
-            Some(_) => Diagnostic::CellIdMissing { count, total },
-            None => Diagnostic::UnusableGeometry { count, total },
-        });
+        match rollup.cell_column {
+            // Each band has its own input: add them up.
+            Some(_) => diagnostics.record(Diagnostic::CellIdMissing { count, total }),
+            None => diagnostics.once(Diagnostic::UnusableGeometry { count, total }),
+        }
     }
     let labels = if columns.category.is_some() {
         let labels = relabel_categories(&mut cells, &interner.into_values());
@@ -1473,7 +1474,9 @@ fn relabel_categories(cells: &mut Cells, values: &[String]) -> Vec<String> {
     for acc in cells.0.iter().flat_map(HashMap::values) {
         for &(id, n) in acc.cats.as_slice() {
             if id != null {
-                freq[id as usize] += n as u64;
+                // The weights fit an `i64` once, not once per resolution.
+                let freq = &mut freq[id as usize];
+                *freq = freq.saturating_add(n as u64);
             }
         }
     }
@@ -2333,6 +2336,96 @@ mod tests {
             run(&[Some(0), None], &[Some(2.0), Some(6.0)]),
             (0, vec![Some(8.0), None, Some(2.0), Some(6.0)]),
         );
+    }
+
+    /// #945: category counts and their ranking follow the weights, and a row
+    /// that stands for no feature counts nowhere.
+    #[test]
+    fn weights_apply_to_category_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, table) = (
+            dir.path().join("cells.parquet"),
+            dir.path().join("t.parquet"),
+        );
+        let id = format!("{:x}", CellSystem::H3.cell(2.35, 48.86, 5).unwrap());
+        let of = |kinds: &[Option<&str>], weights: &[Option<i64>]| {
+            write_table_of(
+                &src,
+                vec![
+                    ("h3_cell", strings(&vec![Some(id.as_str()); kinds.len()])),
+                    ("count", ints(weights)),
+                    ("kind", strings(kinds)),
+                ],
+            );
+            let rollup = CellRollup {
+                categories: Some("kind"),
+                ..BY_ID
+            };
+            write_cell_tables(
+                &ConvertSource::resolve_path(&src).unwrap(),
+                None,
+                CellSystem::H3,
+                (0, 0),
+                rollup,
+                &[&table],
+                &ConvertOptions::default(),
+                &Default::default(),
+            )
+            .unwrap();
+            let plan = crate::input_set::ReadPlan {
+                batch_size: 8,
+                projection: None,
+                row_groups: None,
+            };
+            let source = ConvertSource::resolve_path(&table).unwrap();
+            let batch = source.open_stream(&plan).unwrap().next().unwrap().unwrap();
+            let schema = batch.schema();
+            (schema.fields().iter().zip(batch.columns()))
+                .filter(|(field, _)| field.name().starts_with("kind:"))
+                .map(|(field, c)| {
+                    let count = c.as_primitive::<Int64Type>().value(0);
+                    (field.name().clone(), count)
+                })
+                .collect::<Vec<_>>()
+        };
+        let kinds = [Some("a"), Some("a"), Some("b"), Some("c"), Some("d")];
+        assert_eq!(
+            of(&kinds, &[Some(1), Some(2), Some(40), Some(0), None]),
+            [("kind:b".to_string(), 40), ("kind:a".to_string(), 3)]
+        );
+    }
+
+    /// #945: features count once at each resolution an H3 band draws, so the
+    /// ranking adds up more than the largest total weight.
+    #[test]
+    fn the_largest_weight_ranks_at_several_resolutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pts.parquet");
+        let geoms = [Some(Geometry::Point(geo::Point::new(1.0, 1.0)))];
+        crate::overview::testutil::write_input_columns(
+            &src,
+            &geoms,
+            false,
+            vec![
+                (
+                    Field::new("kind", DataType::Utf8, true),
+                    strings(&[Some("a")]),
+                ),
+                (
+                    Field::new("count", DataType::Int64, true),
+                    ints(&[Some(i64::MAX)]),
+                ),
+            ],
+        );
+        let rollup = CellRollup {
+            categories: Some("kind"),
+            weight_column: Some("count"),
+            ..Default::default()
+        };
+        let (rows, _) = roll(&src, CellSystem::H3, (0, 6), rollup).unwrap();
+        for rows in rows {
+            assert_eq!(rows.values().next().unwrap().0, i64::MAX);
+        }
     }
 
     /// #945: raw features take a weight too, and keep the default id name.
