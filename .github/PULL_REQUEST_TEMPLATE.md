@@ -23,6 +23,8 @@ that consume it.
       deletes the wrong text (never appends)
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings`
+- [ ] A bug fix has a regression test that fails without it, and changed
+      behavior has property tests where a rule must hold for every input
 - [ ] Targeted tests for the change pass (`cargo nt`, never `cargo test`)
 - [ ] Generated docs regenerated if CLI help/output changed:
       `cargo run -p tylertoo --features gen-docs -- gen-reference-docs > docs/reference/cli.md`

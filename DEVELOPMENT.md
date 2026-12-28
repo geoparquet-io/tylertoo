@@ -87,6 +87,10 @@ Add `--no-capture` to see output, and `--ignore-default-filter` to run a slow
 test by name. Avoid `cargo test`: it ignores the tiers and builds another
 feature set.
 
+Write property tests with [proptest](https://docs.rs/proptest) in Rust and
+[Hypothesis](https://hypothesis.readthedocs.io) in Python. When one finds a
+failure, add the shrunk input as a regression test.
+
 Put integration tests in `crates/core/tests/core_suite/` or
 `crates/cli/tests/cli_suite/`, with a `mod` line in the suite's `main.rs`. A
 test that changes process-global state needs its own file in `tests/`. When a

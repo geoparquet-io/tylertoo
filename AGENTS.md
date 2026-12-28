@@ -106,6 +106,13 @@ untraced paths unknown.
 
 - **Write the failing test first**, then the code, then refactor. Skip tests
   only for documentation-only or formatting-only changes.
+- **Unit tests alone are not enough.** A bug fix needs a regression test that
+  reproduces the reported failure and fails without the fix. New or changed
+  behavior needs a property test when a rule must hold for every input, such
+  as "output does not depend on the batch size".
+- **No tautological tests.** Don't repeat the implementation in the assertion,
+  or copy the expected value from the code's own output. Take it from the
+  spec, tippecanoe, an independent calculation, or a case worked by hand.
 - **Test with `cargo nt`, never `cargo test`.** Run targeted tests while you
   work and the `quick` tier before you commit. `cargo check` does not replace
   tests.
