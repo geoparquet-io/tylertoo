@@ -1218,8 +1218,8 @@ fn valve_sample_bytes(
                     let schema = taken.schema();
                     let gi = batch_geometry_index(taken, published.geometry.as_deref())?;
                     let geoms = decode_batch_geometries(taken, gi, plane, &timers)?;
-                    let mut attrs =
-                        AttrColumns::new(&schema, gi, published, feature_id).extract(taken)?;
+                    let mut attrs = AttrColumns::new(&schema, gi, published, feature_id, level)
+                        .extract(taken)?;
                     // Built once per row: two tiles can sample the same row.
                     let props: Vec<SharedProps> = (0..rows.len()).map(|k| attrs.props(k)).collect();
                     let at = |r: &u64| rows.binary_search(r).ok();

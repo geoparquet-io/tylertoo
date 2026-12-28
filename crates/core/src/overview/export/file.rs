@@ -446,6 +446,6 @@ pub(super) fn packed_points(column: &dyn arrow_array::Array) -> Vec<bool> {
         .collect()
 }
 
-fn damaged(e: crate::world::GridError) -> ExportError {
+pub(super) fn damaged(e: crate::world::GridError) -> ExportError {
     crate::GeoParquetReadError::decode("packed geometry", e).into()
 }

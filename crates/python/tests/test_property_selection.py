@@ -194,3 +194,33 @@ class TestStringProperties:
                 exclude_properties=["id"],
                 string_properties=["id"],
             )
+
+
+class TestPropertyMinZooms:
+    """`property_min_zooms` leaves a property out below a zoom (#794)."""
+
+    def test_every_tiling_function_takes_the_rules(self, tmp_path: Path) -> None:
+        source, ovr = str(OVERTURE_NAMES), str(tmp_path / "overview.parquet")
+        tylertoo.overview(source, ovr, max_zoom=3)
+        out = str(tmp_path / "out.pmtiles")
+
+        def convert(**kwargs: Any) -> None:
+            tylertoo.convert(source, out, max_zoom=3, **kwargs)
+
+        def pyramid(**kwargs: Any) -> None:
+            tylertoo.pyramid([f"0-3:{source}"], out, **kwargs)
+
+        def export(**kwargs: Any) -> None:
+            tylertoo.export_pmtiles(ovr, out, **kwargs)
+
+        for build in (convert, pyramid, export):
+            build(property_min_zooms=None)
+            plain = Path(out).read_bytes()
+            build(property_min_zooms=["id:3:900px"])
+            assert len(Path(out).read_bytes()) < len(plain)
+            with pytest.warns(UserWarning, match="--property-min-zoom"):
+                build(property_min_zooms=["id:9"])
+            with pytest.raises(ValueError, match="nope"):
+                build(property_min_zooms=["nope:2"])
+            with pytest.raises(ValueError, match="name:14:32px"):
+                build(property_min_zooms=["id:14:32"])

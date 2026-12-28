@@ -8755,17 +8755,6 @@ pub(super) mod tests {
     // Fault-injected writer: the pass-2 producer→writer channel.
     // ------------------------------------------------------------------------
 
-    fn point_geoms(n: usize) -> Vec<Option<Geometry<f64>>> {
-        (0..n)
-            .map(|i| {
-                Some(Geometry::Point(Point::new(
-                    (i % 179) as f64 * 0.5 - 40.0,
-                    (i % 83) as f64 * 0.5 - 20.0,
-                )))
-            })
-            .collect()
-    }
-
     /// Codex review of #852 F3: a row that does not decode, behind rows that
     /// did, fails the conversion, and no file with the rows before it is left.
     #[test]
@@ -8808,7 +8797,13 @@ pub(super) mod tests {
         }
         let run = move |product: bool| {
             let tin = tempfile::NamedTempFile::new().unwrap();
-            write_input(tin.path(), &point_geoms(3000), true, None);
+            let points: Vec<_> = (0..3000)
+                .map(|i| {
+                    let (x, y) = ((i % 179) as f64 * 0.5, (i % 83) as f64 * 0.5);
+                    Some(Geometry::Point(Point::new(x - 40.0, y - 20.0)))
+                })
+                .collect();
+            write_input(tin.path(), &points, true, None);
             let options = ConvertOptions {
                 levels: LevelPlan::ZoomRange {
                     min_zoom: 2,

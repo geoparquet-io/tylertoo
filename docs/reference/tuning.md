@@ -289,6 +289,10 @@ Keep columns required by filtering, ranking, ordering, or identifiers.
 At conversion time, excluded properties can avoid decoding work; at export
 time, the overview still contains them.
 
+[`--property-min-zoom`](cli.md#option-property-min-zoom) leaves a property out of the coarser tiles only:
+`--property-min-zoom name:14:32px` names large buildings, and every building
+from zoom 14.
+
 [`--string-property`](cli.md#option-string-property) writes a property as text in every tile. Use it for
 integer ids past 2^53, such as quadbin or S2 cells: JavaScript clients read
 tile numbers as doubles and round them. MVT and MLT exports warn about each

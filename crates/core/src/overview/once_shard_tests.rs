@@ -106,6 +106,7 @@ proptest! {
         ],
         limit in proptest::option::of(100usize..3000),
         max_row_group_size in 1usize..40,
+        rule in proptest::option::of((0u8..10, 1u32..200)),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
@@ -128,6 +129,10 @@ proptest! {
                 export: ExportOptions {
                     tile_size_limit: limit,
                     valve_scope: if tile_scope { ValveScope::Tile } else { ValveScope::Smooth },
+                    property_min_zooms: rule
+                        .map(|(zoom, px)| format!("height:{zoom}:{px}px").parse().unwrap())
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
                 layer_name: Some("l".into()),

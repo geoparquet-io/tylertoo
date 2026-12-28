@@ -3034,6 +3034,10 @@ mod tests {
             (&["--feature-order", "pop:desc"][..], "--feature-order"),
             (&["--feature-id", "id"][..], "--feature-id"),
             (&["--string-property", "id"][..], "--string-property"),
+            (
+                &["--property-min-zoom", "name:2"][..],
+                "--property-min-zoom",
+            ),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
             (&["--tile-range", "21..40"][..], "--tile-range"),

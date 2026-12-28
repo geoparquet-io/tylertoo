@@ -84,6 +84,7 @@ Args:
     partition_wave: See `export_pmtiles()`.
     feature_id: See `export_pmtiles()`.
     string_properties: See `export_pmtiles()`.
+    property_min_zooms: See `export_pmtiles()`.
     keep_overview: Keep the overview file at this path instead of
         removing it: each feature once, with its source geometry and its
         geometry at every zoom. Its directory must exist.
