@@ -94,8 +94,7 @@ The guard gates merges only while it stays in the nextest slow set and
 ### Match tippecanoe
 
 [tippecanoe](https://github.com/felt/tippecanoe) is the reference for every
-algorithm, and [planetiler](https://github.com/onthegomap/planetiler) is
-second. When you deviate, say so in the PR body with the tippecanoe source
+algorithm. When you deviate, say so in the PR body with the tippecanoe source
 line and the reason, and say whether the goal is visual, functional, or byte
 parity. If users can see the difference, update the
 [tippecanoe guide](docs/guides/tippecanoe.md). Before you undo a deviation,

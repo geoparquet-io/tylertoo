@@ -47,13 +47,10 @@
 //! path); its shared-node machinery protects junction vertices during
 //! simplification rather than building strokes. Our endpoint chaining
 //! through degree-2 nodes (plus angle-limited junction continuation)
-//! matches planetiler's `mergeLineStrings` behavior (the standard
-//! cartographic stroke-building operation), while keeping tippecanoe's
+//! is the standard cartographic stroke-building operation, while keeping tippecanoe's
 //! *philosophy*: never merge across attribute (class) boundaries,
 //! deterministic output. By default, we join only exactly equal endpoints;
-//! an optional GSD-based snap pass can join nearby endpoints, where
-//! planetiler uses exact matches after tile-grid quantization (an
-//! equivalent idea in tile space).
+//! an optional GSD-based snap pass can join nearby endpoints.
 //!
 //! # Determinism
 //!

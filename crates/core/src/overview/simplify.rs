@@ -676,9 +676,7 @@ impl CascadeStep {
 /// `tile-join`. Overview levels are tile-free (a level is a parquet row
 /// band), so a per-tile point is not representable here — we emit one
 /// deterministic per-feature centroid, and the zoom band replaces the
-/// two-archive merge. Planetiler exposes centroid / point-on-surface /
-/// innermost-point per layer; centroid is its cheapest default and matches
-/// our existing collapse flavor.
+/// two-archive merge.
 fn polygonal_representative_point(geom: &Geometry<f64>) -> Option<Simplified> {
     match geom {
         Geometry::Polygon(poly) => Some(collapse_polygon(poly, CollapseMode::Point, 0.0)),

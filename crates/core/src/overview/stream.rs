@@ -469,9 +469,7 @@ pub(super) fn sample_rss_peak(peak_mib: &mut Option<f64>) -> Option<f64> {
 }
 
 /// How often the background RSS sampler (#571) polls process RSS while
-/// profiling is on. An internal constant, not a tunable — this is our own
-/// diagnostics cadence, not tiling behavior with a tippecanoe/planetiler
-/// reference to match.
+/// profiling is on.
 const RSS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Continuous background RSS sampler (#571).

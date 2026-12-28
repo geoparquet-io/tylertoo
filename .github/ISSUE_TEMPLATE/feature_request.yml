@@ -31,7 +31,7 @@ body:
     attributes:
       label: tippecanoe equivalent (if any)
       description: >
-        Does tippecanoe (or planetiler) have a flag or behavior that
+        Does tippecanoe have a flag or behavior that
         does this? e.g. `-zg`, `--drop-densest-as-needed`.
       placeholder: e.g. tippecanoe -zg
     validations:
