@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crate::overview::convert::{crs_coordinate_range, reprojection_advice, OutOfRangeExemplar};
+use crate::overview::export::SizeValve;
 use crate::overview::level::Crs;
 use crate::tile::WEBMERC_HALF_M;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,14 @@ pub enum Diagnostic {
     FullResolutionFallback { count: usize },
     #[non_exhaustive]
     ValidationSkipped { count: usize },
+    /// Features that `valve` joined to others (`merged`) or left out to hold
+    /// the tile size limit, counted once in each tile (#939).
+    #[non_exhaustive]
+    FeaturesReduced {
+        count: usize,
+        valve: SizeValve,
+        merged: usize,
+    },
     #[non_exhaustive]
     Merged { count: usize },
     #[non_exhaustive]
@@ -388,6 +397,7 @@ macro_rules! event_count {
             | Self::InvalidAfterSimplify { count }
             | Self::FullResolutionFallback { count }
             | Self::ValidationSkipped { count }
+            | Self::FeaturesReduced { count, .. }
             | Self::Merged { count }
             | Self::ValveDropped { count }
             | Self::MergedDropped { count, .. }
@@ -434,6 +444,18 @@ impl Diagnostic {
     pub fn count(&self) -> usize {
         *event_count!(self)
     }
+    /// Whether a frontend need not print it: [`Self::FeaturesReduced`], which
+    /// a run logs as a warning, and what that says in short.
+    pub fn is_detail(&self) -> bool {
+        matches!(
+            self,
+            Self::FeaturesReduced { .. }
+                | Self::Merged { .. }
+                | Self::ValveDropped { .. }
+                | Self::MergedDropped { .. }
+                | Self::ExtentReduced { .. }
+        )
+    }
     /// Whether a frontend that hands its caller a report, not a log
     /// (Python), raises this as a warning instead: advice a run owes its
     /// caller, whether it then succeeds or fails (#768). Logged under
@@ -463,7 +485,8 @@ impl Diagnostic {
         // identity (including CRS). Only the counts and totals merge here.
         let count = self.count().saturating_add(event.count());
         match (&mut *self, event) {
-            (Self::MergedDropped { sources: a, .. }, Self::MergedDropped { sources: b, .. }) => {
+            (Self::FeaturesReduced { merged: a, .. }, Self::FeaturesReduced { merged: b, .. })
+            | (Self::MergedDropped { sources: a, .. }, Self::MergedDropped { sources: b, .. }) => {
                 *a = a.saturating_add(*b);
             }
             (
@@ -563,6 +586,7 @@ impl Diagnostic {
                     c.max_abs = 0.0;
                 }
                 Diagnostic::UnusableGeometry { total, .. } => *total = 0,
+                Diagnostic::FeaturesReduced { merged, .. } => *merged = 0,
                 Diagnostic::MergedDropped { sources, .. } => *sources = 0,
                 Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
                 Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
@@ -609,6 +633,23 @@ impl fmt::Display for Diagnostic {
             Self::InvalidAfterSimplify {..} => write!(f, "{n} invalid RDP candidate(s) required repair or epsilon retries"),
             Self::FullResolutionFallback {..} => write!(f, "{n} polygon(s) kept at full resolution after invalid RDP candidates"),
             Self::ValidationSkipped {..} => write!(f, "{n} oversized RDP candidate(s) skipped exact validity checking and were assumed valid (#242)"),
+            Self::FeaturesReduced {valve,merged,..} => {
+                f.write_str("To hold the tile size limit, ")?;
+                let left_out = n - merged;
+                if *merged > 0 {
+                    write!(f, "{merged} feature(s) were joined to like ones and lost their own values")?;
+                }
+                if left_out > 0 {
+                    let and = if *merged > 0 { ", and " } else { "" };
+                    write!(f, "{and}{left_out} feature(s) were left out")?;
+                }
+                write!(f, " (each counted once in every tile that has it). To keep more, raise --max-compressed-tile-size or --max-tile-size, drop columns, or leave columns out of low zooms with --property-min-zoom.")?;
+                match valve {
+                    SizeValve::Merge if *merged > 0 => write!(f, " --size-valve drop leaves features out instead of joining them."),
+                    SizeValve::Merge => Ok(()),
+                    SizeValve::Drop => write!(f, " --size-valve merge joins lines and polygons instead of leaving them out."),
+                }
+            }
             Self::Merged {..} => write!(f, "{n} tile feature(s) merged by the size valve"),
             Self::ValveDropped {..} => write!(f, "{n} tile feature(s) dropped by the size valve"),
             Self::MergedDropped {sources,..} => write!(f, "{n} merged feature(s) carrying {sources} source feature(s) dropped by the size valve"),
@@ -695,7 +736,8 @@ pub struct SourceLoss {
     pub cause: SourceLossCause,
 }
 
-/// The stage responsible for an absent source feature.
+/// The stage responsible for an absent source feature. Of the causes its tiles
+/// give, the first here is reported: one merged in any tile is drawn there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -705,9 +747,9 @@ pub enum SourceLossCause {
     Filtered,
     OutsideBbox,
     OutsideMask,
+    Merged,
     EncodeDropped,
     Quantized,
-    Merged,
     ValveDropped,
     ClipDropped,
 }
@@ -898,15 +940,24 @@ impl Diagnostics {
     pub fn once(&self, event: Diagnostic) {
         self.insert(event, true);
     }
-    /// Log [`Diagnostic::PolygonsAsPoints`] once every level has counted.
-    pub(crate) fn log_polygons_as_points(&self) {
+    /// Log an event that [`Self::record`] keeps quiet until all of the run is
+    /// counted.
+    pub(crate) fn log_total(&self, is: fn(&Diagnostic) -> bool) {
         if self.emit_logs {
             for event in self.snapshot() {
-                if matches!(event, Diagnostic::PolygonsAsPoints { .. }) {
+                if is(&event) {
                     log::warn!("{event}");
                 }
             }
         }
+    }
+    /// Warn once how many features a finished run lost to the size limit, over
+    /// all its layers and bands.
+    pub(crate) fn log_reduced<'a>(events: impl IntoIterator<Item = &'a Diagnostic>) {
+        let run = Self::default();
+        let reduced = |event: &&Diagnostic| matches!(event, Diagnostic::FeaturesReduced { .. });
+        run.extend(events.into_iter().filter(reduced).cloned());
+        run.log_total(|_| true);
     }
     fn insert(&self, event: Diagnostic, once: bool) {
         if event.count() == 0 {
@@ -936,8 +987,9 @@ impl Diagnostics {
                             | CoveringWarning::Reprojected,
                         ..
                     } => log::debug!("{event}"),
-                    // The first batch cannot name every zoom: pass 2 logs it.
-                    Diagnostic::PolygonsAsPoints { .. } => {}
+                    // The first says too little: `log_total` logs these.
+                    Diagnostic::PolygonsAsPoints { .. } | Diagnostic::FeaturesReduced { .. } => {}
+                    _ if event.is_detail() => log::info!("{event}"),
                     _ if event.is_user_warning() => {
                         if self.first_to_warn(&event) {
                             log::warn!(target: USER_WARNING_LOG_TARGET, "{event}");

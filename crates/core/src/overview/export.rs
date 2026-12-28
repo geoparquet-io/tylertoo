@@ -157,6 +157,7 @@ mod collect;
 mod columns;
 mod coverage_fill;
 mod driver;
+pub(crate) mod drop_order;
 mod encode;
 mod file;
 mod plan;
@@ -179,8 +180,7 @@ use self::{
 pub(crate) use self::{
     columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
     encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
-    valve::draws_one_point, valve::select_kept_by_size, valve::valve_predicts,
-    valve::MAX_DROP_PASSES,
+    valve::point_rank, valve::valve_predicts, valve::MAX_DROP_PASSES,
 };
 pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
@@ -283,36 +283,25 @@ pub const DEFAULT_TILE_SIZE_LIMIT: usize = 2048 * 1024;
 pub const DEFAULT_COMPRESSED_TILE_SIZE_LIMIT: usize = 500 * 1024;
 
 /// How the export brings a tile that is over its size limit back under it
-/// (#745).
+/// (#745, #939).
 ///
-/// [`SizeValve::Merge`] follows tippecanoe's `--coalesce-densest-as-needed`:
-/// the densest lines and polygons are merged into the feature kept just
-/// before them. Merging keeps the coverage's area, and the tile is measured
-/// again. If still over after all merges, the fallback can lose precision
-/// and features. Merged features are never split into their sources. In a
-/// tile of lines or polygons, only a lone feature still over the cap at the
-/// extent floor is written over it, with a warning. As in tippecanoe, a
-/// merged feature
-/// keeps the attributes of the feature it was merged into; the absorbed
-/// features' attributes are not carried. Points are never merged; a tile of
-/// points always takes [`SizeValve::Drop`], which keeps its best-ranked
-/// points. See `overview::export::coalesce_valve`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Either way a tile is measured again until it fits. Points are never joined:
+/// a tile of points always takes [`SizeValve::Drop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum SizeValve {
-    /// Merge the densest lines and polygons, re-measure, and repeat until
-    /// the tile fits (the default). If merging exhausts its gaps, drop singles,
-    /// halve the extent to 512, then drop whole features if needed. In a
-    /// tile of lines or polygons, only a lone feature still over the cap at
-    /// that floor is written over it, with a warning. Merged features are
-    /// never split into their sources.
+    /// The map stays complete (the default). Lines and polygons near each
+    /// other with like values become one feature, which has the id and the
+    /// attributes of one, usually the one that shows most. If that is not enough, like
+    /// polygons lose the borders between them, on a coarser grid if need be.
+    /// Features are dropped only from a tile that still does not fit. Only a
+    /// lone feature over the limit is written as it is, with a warning.
     #[default]
     Merge,
-    /// Drop features until the tile fits: the largest sized geometries
-    /// survive, or the best-ranked points, spread evenly. Every feature that remains
-    /// keeps exactly its own geometry and attributes; dropped ones leave
-    /// holes. The valve before #745 (which dropped once, without
-    /// re-measuring).
+    /// Every feature shown has its own shape, id and attributes, and the rest
+    /// are left out. Polygons are thinned evenly, small ones first; lines stay
+    /// where they make long roads; points are thinned evenly.
     Drop,
 }
 
@@ -466,7 +455,7 @@ pub struct ExportOptions {
         value_name = "merge|drop",
         default_value_t = ExportOptions::default().size_valve
     ))]
-    #[cfg_attr(feature = "cli", arg(help = format!("How to reduce a tile over its cap: `merge` merges dense lines and polygons, drops singles, halves the extent down to {floor}, then drops whole features if needed. Merges keep the target's attributes and are never split into their sources. In a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. `drop` removes features and keeps each survivor's attributes. Point tiles use dropping in both modes", floor = valve::MIN_VALVE_EXTENT), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Over the size cap, `merge` (default) joins nearby lines and polygons with similar values, keeping the ID and columns of one, usually the most visible; if needed, it dissolves polygon borders, coarsens the grid, then drops features. `drop` leaves features out and keeps each survivor's own shape, ID, and columns. Both remeasure the tile after each step; a tile that cannot be made to fit is written over the cap, with a warning. Point tiles always use dropping", long_help = None))]
     pub size_valve: SizeValve,
     /// How far the size valve's threshold reaches past the tile it fits
     /// (#768). Default [`ValveScope::Smooth`].
@@ -1160,6 +1149,10 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
+    /// Features each tile lost to the valve: its id, those joined, and those
+    /// left out. For a merge of layers, which may replace the tile (#939).
+    #[serde(skip)]
+    reduced: Vec<(u64, (usize, usize))>,
     /// #873 tiles at this zoom that the merge valve drew on a coarser grid
     /// (halved down to 512) to fit their cap. A tile may state a larger
     /// extent: such a grid is written on one twice as fine (#922).
@@ -1764,7 +1757,14 @@ pub fn export_pmtiles(
     output_path: impl AsRef<Path>,
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
-    export_pmtiles_with_partition_target(input_path, output_path, options, DEFAULT_PARTITION_TARGET)
+    let report = export_pmtiles_with_partition_target(
+        input_path,
+        output_path,
+        options,
+        DEFAULT_PARTITION_TARGET,
+    )?;
+    crate::diagnostics::Diagnostics::log_reduced(&report.diagnostics);
+    Ok(report)
 }
 
 /// A tile's `(merge, drop)` valve floors ([`predicted_valve_floors`]).
@@ -2734,11 +2734,17 @@ fn export_pmtiles_validated(
             zoom.over_limit_merged = 0;
         }
     }
+    let reduced = zooms
+        .iter_mut()
+        .filter(|zoom| shared_zooms.contains(&zoom.zoom))
+        .flat_map(|zoom| std::mem::take(&mut zoom.reduced))
+        .collect();
     Ok(Pass2Run {
         // Move the existing scan counts, retaining only zooms the join can
         // retry. No additional overview scan or count-map copy is needed.
         joint_members: JointMembers {
             member_bytes: fit_member_bytes,
+            reduced,
             tile_counts: scans
                 .into_iter()
                 .zip(&level_zooms)
@@ -2759,7 +2765,7 @@ fn export_pmtiles_validated(
             start,
         )
         .with_variable_depth(probed)
-        .with_diagnostics(diagnostics)?,
+        .with_diagnostics((options.size_valve, shared_zooms), diagnostics)?,
         #[cfg(test)]
         level_groups,
         #[cfg(test)]
@@ -2778,6 +2784,7 @@ fn export_pmtiles_validated(
 impl ExportReport {
     fn with_diagnostics(
         mut self,
+        (valve, shared): (SizeValve, &[u8]),
         sink: &crate::diagnostics::Diagnostics,
     ) -> Result<Self, ExportError> {
         use crate::diagnostics::Diagnostic;
@@ -2787,6 +2794,16 @@ impl ExportReport {
         sink.record(Diagnostic::EncodeQuantized {
             count: self.encode_quantized_features,
         });
+        // At a shared zoom the merge counts, once it knows the tile it writes.
+        for z in self.zooms.iter().filter(|z| !shared.contains(&z.zoom)) {
+            let merged = z.reduced.iter().map(|lost| lost.1 .0).sum();
+            let left_out: usize = z.reduced.iter().map(|lost| lost.1 .1).sum();
+            sink.record(Diagnostic::FeaturesReduced {
+                count: merged + left_out,
+                valve,
+                merged,
+            });
+        }
         sink.record(Diagnostic::Merged {
             count: self.merged_features,
         });

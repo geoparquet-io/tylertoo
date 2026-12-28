@@ -169,6 +169,30 @@ def test_accounting_uses_export_feature_id_instead_of_band_row():
     assert accounting.ok, accounting.detail
 
 
+@pytest.mark.parametrize("cause,ok", [("merged", True), ("valve_dropped", False), ("quantized", False)])
+def test_monotone_counts_merged_features_but_not_lost_ones(cause, ok):
+    """z5 draws 3 of 5 under others' ids (#925): z4's 4 are not more."""
+    outcomes = evaluate(
+        {4: ZoomScan(ids={0, 1, 2, 3}), 5: ZoomScan(ids={0, 1})},
+        {"vector_layers": [{"id": "test", "fields": {}}]}, "test",
+        {"export": {"source_losses": [{"id": i, "zoom": 5, "cause": cause} for i in (2, 3, 4)]}},
+        (500_000, 500_000), True, False, None,
+    )
+    monotone = next(o for o in outcomes if o.invariant == "monotone")
+    assert monotone.ok is ok, monotone.detail
+
+
+def test_monotone_counts_merged_features_at_the_coarser_zoom_too():
+    outcomes = evaluate(
+        {4: ZoomScan(ids={0}), 5: ZoomScan(ids={0, 1})},
+        {"vector_layers": [{"id": "test", "fields": {}}]}, "test",
+        {"export": {"source_losses": [{"id": i, "zoom": 4, "cause": "merged"} for i in (1, 2)]}},
+        (500_000, 500_000), True, False, None,
+    )
+    monotone = next(o for o in outcomes if o.invariant == "monotone")
+    assert not monotone.ok, monotone.detail
+
+
 # ---- variable-depth pyramids (#803) ----
 
 import gzip

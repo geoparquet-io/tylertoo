@@ -1368,7 +1368,7 @@ fn write_report(path: &Path, report: &impl serde::Serialize) -> Result<()> {
 fn print_diagnostics<'a>(
     events: impl IntoIterator<Item = &'a tylertoo_core::internal::diagnostics::Diagnostic>,
 ) {
-    for diagnostic in events {
+    for diagnostic in events.into_iter().filter(|d| !d.is_detail()) {
         say!("  {diagnostic}");
     }
 }

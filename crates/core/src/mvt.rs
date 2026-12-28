@@ -26,7 +26,9 @@ use crate::{
 };
 
 mod drawn;
-pub(crate) use drawn::{vertices_by_place, Outlines, Packed, Touching};
+#[cfg(test)]
+pub(crate) use drawn::polygons_are_valid;
+pub(crate) use drawn::{parts, Outlines, Packed, Touching};
 mod streaming_layer;
 mod tag_index;
 mod tile_polygon;
