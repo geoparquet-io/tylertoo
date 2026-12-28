@@ -219,6 +219,9 @@ pub enum Diagnostic {
     },
     #[non_exhaustive]
     UnusableGeometry { count: usize, total: usize },
+    /// Rows of a table of cells with no `--cell-column` id (#945).
+    #[non_exhaustive]
+    CellIdMissing { count: usize, total: usize },
     #[non_exhaustive]
     CrsAssumed {
         count: usize,
@@ -414,6 +417,7 @@ macro_rules! event_count {
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
             | Self::UnusableGeometry { count, .. }
+            | Self::CellIdMissing { count, .. }
             | Self::CrsAssumed { count, .. }
             | Self::EmptyLevels { count, .. }
             | Self::PolygonsAsPoints { count, .. }
@@ -523,7 +527,8 @@ impl Diagnostic {
                     _ => None,
                 };
             }
-            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. }) => {
+            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. })
+            | (Self::CellIdMissing { total: a, .. }, Self::CellIdMissing { total: b, .. }) => {
                 *a = a.saturating_add(*b)
             }
             (
@@ -582,43 +587,46 @@ impl Diagnostic {
     }
 
     fn same_kind(&self, other: &Self) -> bool {
-        // Counts and denominators aggregate; every other payload belongs to
-        // its own context. Comparing normalized events also covers future
-        // variants, rather than silently keeping their first payload.
-        fn context_key(event: &Diagnostic) -> Diagnostic {
-            let mut event = event.clone();
-            *event.count_mut() = 0;
-            match &mut event {
-                Diagnostic::OutOfRange {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Wrapped {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Unprojectable {
-                    context: Some(c), ..
-                } => {
-                    c.total = 0;
-                    c.max_abs = 0.0;
-                }
-                Diagnostic::UnusableGeometry { total, .. } => *total = 0,
-                Diagnostic::FeaturesReduced { merged, .. } => *merged = 0,
-                Diagnostic::MergedDropped { sources, .. } => *sources = 0,
-                Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
-                Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
-                Diagnostic::TilesOverLimit {
-                    largest,
-                    merged_tiles,
-                    ..
-                } => {
-                    largest.clear();
-                    *merged_tiles = 0;
-                }
-                _ => {}
+        self.context_key() == other.context_key()
+    }
+
+    /// The event without its counts and denominators, which aggregate; every
+    /// other payload belongs to its own context. Comparing normalized events
+    /// also covers future variants, rather than silently keeping their first
+    /// payload.
+    fn context_key(&self) -> Diagnostic {
+        let mut event = self.clone();
+        *event.count_mut() = 0;
+        match &mut event {
+            Diagnostic::OutOfRange {
+                context: Some(c), ..
             }
-            event
+            | Diagnostic::Wrapped {
+                context: Some(c), ..
+            }
+            | Diagnostic::Unprojectable {
+                context: Some(c), ..
+            } => {
+                c.total = 0;
+                c.max_abs = 0.0;
+            }
+            Diagnostic::CellIdMissing { total: n, .. }
+            | Diagnostic::UnusableGeometry { total: n, .. }
+            | Diagnostic::FeaturesReduced { merged: n, .. }
+            | Diagnostic::MergedDropped { sources: n, .. } => *n = 0,
+            Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
+            Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
+            Diagnostic::TilesOverLimit {
+                largest,
+                merged_tiles,
+                ..
+            } => {
+                largest.clear();
+                *merged_tiles = 0;
+            }
+            _ => {}
         }
-        context_key(self) == context_key(other)
+        event
     }
 }
 
@@ -693,6 +701,7 @@ impl fmt::Display for Diagnostic {
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),
+            Self::CellIdMissing {total,..} => write!(f, "skipping {n} of {total} input rows with a null cell id"),
             Self::CrsAssumed {input,root,..} => write!(f, "input {input}: no CRS declared in the GeoParquet metadata; assuming WGS84 lon/lat (EPSG:4326). If the coordinates are not lon/lat degrees the output will be misplaced — check the input with `gpio inspect {}`", gpio_inspect_arg(if root.is_empty() { input } else { root })),
             Self::EmptyLevels {levels,gsd_min,gsd_max,input_features,first_written_gsd,first_written_zoom,..} => {
                 let ids = levels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
@@ -952,6 +961,14 @@ impl Diagnostics {
     pub fn record(&self, event: Diagnostic) {
         self.insert(event, false);
     }
+    /// Aggregate an event that [`Self::record`] keeps quiet, and log it by
+    /// itself: each is about an input of its own.
+    pub(crate) fn record_each(&self, event: Diagnostic) {
+        if self.emit_logs {
+            log::warn!("{event}");
+        }
+        self.record(event);
+    }
     /// Record a warning once in this run, even for multipart input.
     pub fn once(&self, event: Diagnostic) {
         self.insert(event, true);
@@ -1003,8 +1020,11 @@ impl Diagnostics {
                             | CoveringWarning::Reprojected,
                         ..
                     } => log::debug!("{event}"),
-                    // The first says too little: `log_total` logs these.
-                    Diagnostic::PolygonsAsPoints { .. } | Diagnostic::FeaturesReduced { .. } => {}
+                    // The first says too little: `log_total` or `record_each`
+                    // logs these.
+                    Diagnostic::PolygonsAsPoints { .. }
+                    | Diagnostic::FeaturesReduced { .. }
+                    | Diagnostic::CellIdMissing { .. } => {}
                     _ if event.is_detail() => log::info!("{event}"),
                     _ if event.is_user_warning() => {
                         if self.first_to_warn(&event) {

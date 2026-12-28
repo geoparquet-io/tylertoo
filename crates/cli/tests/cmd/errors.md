@@ -80,7 +80,7 @@ A malformed `--band` spec is a usage error that names both spellings.
 ```console
 $ tylertoo pyramid out.pmtiles --band overture-names.parquet
 ? 2
-Error: band "overture-names.parquet": expected LO-HI:INPUT[:LAYER] or LO-HI=INPUT[=LAYER]
+Error: band "overture-names.parquet": expected LO-HI:[SYSTEM[@RES]:]INPUT[:LAYER] or LO-HI=[SYSTEM[@RES]=]INPUT[=LAYER]
 
 ```
 

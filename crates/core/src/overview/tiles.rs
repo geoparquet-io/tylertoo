@@ -743,6 +743,7 @@ impl TilesOptions {
         super::cells::CellRollup {
             accumulate: &self.convert.accumulate,
             categories: self.convert.cluster_categories.as_deref(),
+            ..Default::default()
         }
     }
 
@@ -2187,7 +2188,7 @@ fn cell_table_options(
             },
             ..read.clone()
         }
-        .verbatim(),
+        .for_cell_table(),
         export: super::cells::cell_table_export(&parent.export, table).verbatim(),
         layer_name: Some(layer.to_string()),
         temp_compression: parent.temp_compression,

@@ -314,7 +314,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 
 | Option | Python | Description |
 | --- | --- | --- |
-| `--band <LO-HI:[SYSTEM:]INPUT[:LAYER]>` | `bands` | One zoom band as `LO-HI:[SYSTEM:]INPUT[:LAYER]` or `LO-HI=[SYSTEM=]INPUT[=LAYER]` (repeatable; layer defaults to file stem). Omit SYSTEM to tile GeoParquet or reuse PMTiles; grid/h3/s2/a5 aggregate GeoParquet centroids into cells: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
+| `--band <LO-HI:[SYSTEM:]INPUT[:LAYER]>` | `bands` | One zoom band as `LO-HI:[SYSTEM:]INPUT[:LAYER]` or `LO-HI=[SYSTEM=]INPUT[=LAYER]` (repeatable; layer defaults to file stem). Omit SYSTEM to tile GeoParquet or reuse PMTiles; grid/h3/s2/a5 aggregate GeoParquet centroids into cells. Use `SYSTEM@RES` (for example, `0-5:h3@4:cells.parquet`) to draw resolution `RES` at every zoom, including for raw features; with `--cell-column`, `RES` cannot be finer than the input cells: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
 | `--name <TEXT>` | `name` | Human-readable name stored in the archive metadata. |
 | `--description <TEXT>` | `description` | Description stored in the archive metadata. |
 | `--attribution <TEXT>` | `attribution` | Attribution text or HTML stored in the archive metadata. |
@@ -341,8 +341,10 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 | `-f`, `--force` | CLI only | Overwrite the output if it exists. |
 | <a id="option-work-dir"></a>`--work-dir <DIR>` | `work_dir` | Directory for temporary per-band files, deleted after the build. Defaults to the system temp directory. |
 | <a id="option-allow-missing-zooms"></a>`--allow-missing-zooms` | `allow_missing_zooms` | Accept a pre-tiled band with fewer zooms than declared. Missing zooms render empty; use only for a sparse pyramid. |
-| <a id="option-accumulate-attribute"></a>`--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column in every cell band as COL:OP, where OP is sum, min, max, or mean (repeatable). Requires a cell band. |
+| <a id="option-accumulate-attribute"></a>`--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column in every cell band as COL:OP, where OP is sum, min, max, or mean (repeatable). Requires a cell band. With `--cell-column` and `h3` or `a5`, use `pct_area:pct_cell` to aggregate child-cell area percentages as `sum(value * child area) / parent area`. |
 | <a id="option-cluster-categories"></a>`--cluster-categories <COL>` | `cluster_categories` | Count a string column's values in every cell band as COL:label columns (up to 100 values plus 'other'). Requires a cell band; ranks categories as in tiles. |
+| <a id="option-cell-column"></a>`--cell-column <COL>` | `cell_column` | Read all cell-band inputs as cell tables with IDs in this column; geometry is not needed. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid 'res/x/y' strings. Null IDs are skipped with a warning. Tiles retain the column as string tokens; finer zooms draw input cells. |
+| <a id="option-weight-column"></a>`--weight-column <COL>` | `weight_column` | Use this integer column as row weights in all cell bands. Null means 0; negative values fail. Counts sum weights and retain the column's name in tiles. Weights affect mean and category counts, not sum, min, or max. Works without --cell-column. |
 
 ### Generalization
 

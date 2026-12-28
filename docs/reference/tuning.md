@@ -196,6 +196,10 @@ For `pyramid`, [`--generalize`](cli.md#option-generalize) applies generalization
 [`--allow-missing-zooms`](cli.md#option-allow-missing-zooms) accepts sparse pre-tiled bands, whose missing zooms
 render empty. Use [`--work-dir`](cli.md#option-work-dir) to place temporary band files on suitable disk.
 
+For cell-table inputs, use [`--cell-column`](cli.md#option-cell-column) to roll rows up by cell ID
+without geometry. If rows represent multiple features, use
+[`--weight-column`](cli.md#option-weight-column) to weight counts, means, and category counts.
+
 ## Memory and speed {#memory}
 
 Start with [`--profile auto`](cli.md#option-profile), which sizes buffers to the machine and spills

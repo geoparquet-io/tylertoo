@@ -2819,7 +2819,9 @@ fn run_pass1_and_assign(
         None => (None, i),
     })?;
     tallies.record(num_features, inputs.crs, diagnostics);
-    super::convert::warn_if_unsorted(inputs.source, tallies.row_order, diagnostics);
+    if !options.cell_table {
+        super::convert::warn_if_unsorted(inputs.source, tallies.row_order, diagnostics);
+    }
 
     // Stage markers (#242): on planet-scale inputs the work between pass 1 and
     // the writer takes long enough to look like a hang without them.
