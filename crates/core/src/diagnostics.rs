@@ -455,6 +455,22 @@ impl Diagnostic {
                 | Self::AssignMemoryUnderestimated { .. }
         )
     }
+    /// Whether this is about the run or its input as a whole, so that the
+    /// jobs of one build repeat it and do not add to it.
+    pub(crate) fn is_fact(&self) -> bool {
+        self.is_user_warning()
+            || matches!(
+                self,
+                Self::Advisory { .. }
+                    | Self::MemoryBudget { .. }
+                    | Self::RowGroupAutoscaled { .. }
+                    | Self::PropertySkipped { .. }
+                    | Self::CrsAssumed { .. }
+                    | Self::CrsMetadata { .. }
+                    | Self::CoveringRejected { .. }
+                    | Self::EmptyLevels { .. }
+            )
+    }
     fn count_mut(&mut self) -> &mut usize {
         event_count!(self)
     }

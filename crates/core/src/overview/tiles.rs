@@ -58,6 +58,14 @@ pub enum TilesInput {
     Path(PathBuf),
     /// A manifest file listing explicit paths/URLs, one per line.
     Manifest(PathBuf),
+    /// A manifest file whose relative paths start in `dir`.
+    #[doc(hidden)]
+    ManifestIn {
+        /// The manifest.
+        manifest: PathBuf,
+        /// Where its relative paths start.
+        dir: PathBuf,
+    },
 }
 
 impl TilesInput {
@@ -69,7 +77,9 @@ impl TilesInput {
     #[doc(hidden)]
     pub fn derive_layer_name(&self) -> String {
         let p = match self {
-            TilesInput::Path(p) | TilesInput::Manifest(p) => p,
+            TilesInput::Path(p)
+            | TilesInput::Manifest(p)
+            | TilesInput::ManifestIn { manifest: p, .. } => p,
         };
         crate::input_set::derive_layer_name(&p.to_string_lossy())
     }
@@ -86,6 +96,9 @@ impl TilesInput {
         match self {
             TilesInput::Path(p) => Ok(ConvertSource::resolve_path(p)?),
             TilesInput::Manifest(m) => Ok(ConvertSource::from_manifest(m)?),
+            TilesInput::ManifestIn { manifest, dir } => {
+                Ok(ConvertSource::from_manifest_in(manifest, dir)?)
+            }
         }
     }
 
@@ -108,7 +121,7 @@ impl TilesInput {
         options.validate()?;
         match self {
             TilesInput::Path(p) => convert_to_overviews(p, output, options),
-            TilesInput::Manifest(_) => {
+            TilesInput::Manifest(_) | TilesInput::ManifestIn { .. } => {
                 convert_to_overviews_sources(&self.source()?, output, options)
             }
         }

@@ -586,7 +586,7 @@ convert(
     feature_order: Literal['input'] | str = "input",
     spill_dir: str | os.PathLike[str] | None = None,
     *,
-    layer_column: str | str | None | None = None,
+    layer_column: str | None = None,
     bands: Sequence[str] | None = None,
     include_properties: Sequence[str] | None = None,
     exclude_properties: Sequence[str] | None = None,
@@ -663,7 +663,7 @@ convert(
     shards: int | None = None,
     pivot: int = 6,
     shard_dir: str | os.PathLike[str] | None = None,
-    shard_prepare: Literal[False] | Literal[True] = False,
+    shard_prepare: bool = False,
     save_plan: str | os.PathLike[str] | None = None,
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
@@ -821,7 +821,7 @@ Prepare the build with `convert(shards=N, shard_prepare=True)`. Run `"coarse"` f
 ### Raises
 
 * `ConfigError`: An unknown keyword or job, a bad value, or a directory that holds no build of this tylertoo version.
-* `RuntimeError`: The job failed, or an earlier job has not finished.
+* `RuntimeError`: The job failed, or one that must come first has not finished.
 
 ### Example
 

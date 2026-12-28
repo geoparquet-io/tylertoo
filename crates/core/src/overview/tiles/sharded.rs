@@ -80,8 +80,8 @@ pub enum ShardedError {
         /// Data shards of the build.
         shards: usize,
     },
-    /// The merge came before a job it needs.
-    #[error("the build is not ready to merge: {} is missing", missing.join(", "))]
+    /// A job came before another that it needs.
+    #[error("this job comes too early: {} is missing", missing.join(", "))]
     #[non_exhaustive]
     NotReady {
         /// The jobs without an archive.
@@ -192,10 +192,7 @@ fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
     for event in jobs.iter().flat_map(|job| &job.diagnostics) {
         match event {
             Diagnostic::SavedPlan { .. } => {}
-            Diagnostic::MemoryBudget { .. } | Diagnostic::Advisory { .. } => {
-                all.once(event.clone());
-            }
-            _ if event.is_user_warning() => all.once(event.clone()),
+            _ if event.is_fact() => all.once(event.clone()),
             _ => all.record(event.clone()),
         }
     }
@@ -208,7 +205,7 @@ fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
 struct Build {
     format_version: u32,
     input: PathBuf,
-    /// `input` lists the inputs, relative to this directory.
+    /// `input` lists the inputs, and its relative paths start here.
     manifest: Option<PathBuf>,
     output: PathBuf,
     /// What the jobs run. The finest zoom is settled.
@@ -262,10 +259,12 @@ fn is_ours(name: &str) -> bool {
 
 impl Build {
     fn input(&self) -> TilesInput {
-        if self.manifest.is_some() {
-            TilesInput::Manifest(self.input.clone())
-        } else {
-            TilesInput::Path(self.input.clone())
+        match &self.manifest {
+            Some(dir) => TilesInput::ManifestIn {
+                manifest: self.input.clone(),
+                dir: dir.clone(),
+            },
+            None => TilesInput::Path(self.input.clone()),
         }
     }
 
@@ -316,7 +315,9 @@ impl Build {
         convert.memory_limit = free.memory_limit;
         convert.spill_dir = free.spill_dir;
         let mut same = serde_json::to_value(&same).expect("it was read from JSON");
+        // The fingerprint names the inputs that a manifest comes to.
         same["fingerprint"].take();
+        same["manifest"] = self.manifest.is_some().into();
         same
     }
 }
@@ -411,10 +412,16 @@ pub fn prepare(
     if options.layer_column.is_none() && options.layer_name.is_none() {
         options.layer_name = Some(input.derive_layer_name());
     }
-    let manifest = matches!(input, TilesInput::Manifest(_)).then(|| absolute(Path::new(".")));
     let input = match input {
         TilesInput::Path(p) => TilesInput::Path(absolute(p)),
-        TilesInput::Manifest(p) => TilesInput::Manifest(absolute(p)),
+        TilesInput::Manifest(p) => TilesInput::ManifestIn {
+            manifest: absolute(p),
+            dir: absolute(Path::new(".")),
+        },
+        TilesInput::ManifestIn { manifest, dir } => TilesInput::ManifestIn {
+            manifest: absolute(manifest),
+            dir: absolute(dir),
+        },
     };
     for path in [&mut options.convert.spill_dir].into_iter().flatten() {
         *path = absolute(path);
@@ -444,14 +451,16 @@ pub fn prepare(
         cut.check_max_zoom(max_zoom, &dir.join(SHARDS))
             .map_err(TilesError::Shard)?;
     }
+    let (path, manifest) = match input {
+        TilesInput::Path(p) | TilesInput::Manifest(p) => (p, None),
+        TilesInput::ManifestIn { manifest, dir } => (manifest, Some(dir)),
+    };
     let mut run = settled;
     run.shard_plan_digest = Some(cut.cut_digest_hex());
     let build = Build {
         format_version: FORMAT_VERSION,
         manifest,
-        input: match input {
-            TilesInput::Path(p) | TilesInput::Manifest(p) => p,
-        },
+        input: path,
         output: absolute(output),
         thinning_base_zoom: options.convert.thinning_base_zoom,
         cell_bands: options.cell_bands.clone(),
@@ -644,7 +653,7 @@ impl Prepared {
     ///
     /// # Errors
     ///
-    /// The job's own, and [`ShardedError::NotReady`] for a merge that comes
+    /// The job's own, and [`ShardedError::NotReady`] for one that comes
     /// too early.
     pub fn run_job(mut self, job: Job, resources: JobResources) -> Result<JobOutcome, TilesError> {
         if resources.supervised {
@@ -654,27 +663,10 @@ impl Prepared {
         let convert = &mut self.build.options.convert;
         convert.workers = resources.workers.or(convert.workers);
         convert.memory_limit = resources.memory_limit.or(convert.memory_limit);
-        let enter = |dir: &Path| {
-            let from = std::env::current_dir();
-            std::env::set_current_dir(dir).map_err(|e| {
-                refused(
-                    dir,
-                    format!("cannot enter it, and the manifest's paths start there: {e}"),
-                )
-            })?;
-            Ok::<_, TilesError>(from)
-        };
-        let from = self.build.manifest.as_deref().map(enter).transpose()?;
-        let outcome = match job {
-            Job::Merge => self
-                .merge()
-                .map(|merged| JobOutcome::Merged(merged, self.build.output)),
-            job => self.tile(job, &mut ()).map(JobOutcome::Tiled),
-        };
-        if let Some(Ok(from)) = from {
-            let _ = std::env::set_current_dir(from);
+        match job {
+            Job::Merge => Ok(JobOutcome::Merged(self.merge()?, self.build.output)),
+            job => Ok(JobOutcome::Tiled(self.tile(job, &mut ())?)),
         }
-        outcome
     }
 
     /// Run the coarse job or a data shard, unless its archive is there.
@@ -683,8 +675,12 @@ impl Prepared {
             log::info!("[tiles] {job} is already built");
             return Ok(self.report(job));
         }
-        let start = Instant::now();
         let options = self.options(job)?;
+        if job != Job::Coarse && !self.is_done(Job::Coarse) {
+            let missing = vec![Job::Coarse.to_string()];
+            return Err(ShardedError::NotReady { missing }.into());
+        }
+        let start = Instant::now();
         let archive = self.archive(job);
         let outcome =
             convert_to_pmtiles_observed(&self.build.input(), &archive, &options, observer)?;

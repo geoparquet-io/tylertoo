@@ -1,6 +1,7 @@
 """`convert(shards=...)`, read back with independent readers (#548)."""
 
 import gzip
+import json
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +50,10 @@ def test_jobs_run_one_by_one(tmp_path: Path) -> None:
     )
     assert set(build) == set(tylertoo.PreparedShards.__annotations__)
     assert build["jobs"] == ["coarse", "shard-0000", "shard-0001", "merge"]
-    with pytest.raises((tylertoo.ConfigError, RuntimeError), match="coarse"):
-        tylertoo.shard_job(build["dir"], "merge")
+    assert json.loads(json.dumps(build)) == build
+    for early in ("merge", "0"):
+        with pytest.raises(RuntimeError, match="too early: coarse"):
+            tylertoo.shard_job(build["dir"], early)
     with pytest.raises(tylertoo.ConfigError, match="middle"):
         tylertoo.shard_job(build["dir"], "middle")
     with pytest.raises(tylertoo.ConfigError, match="worker"):

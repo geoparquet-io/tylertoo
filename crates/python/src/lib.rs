@@ -422,7 +422,7 @@ fn convert(
             })?
             .map_err(tiles_error_to_py)?;
             let dict = PyDict::new(py);
-            dict.set_item("dir", prepared.dir())?;
+            dict.set_item("dir", prepared.dir().as_os_str())?;
             dict.set_item("jobs", prepared.job_names())?;
             return Ok(dict.into());
         }

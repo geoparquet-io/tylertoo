@@ -694,6 +694,16 @@ impl ConvertSource {
     /// entries, or names a missing local file or an entry that cannot be
     /// opened, or if the entries are incompatible.
     pub fn from_manifest(manifest: &Path) -> Result<Self, InputError> {
+        Self::from_manifest_in(manifest, Path::new(""))
+    }
+
+    /// [`ConvertSource::from_manifest`], with the manifest's relative paths
+    /// taken from `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InputError`] in the cases [`ConvertSource::from_manifest`] does.
+    pub(crate) fn from_manifest_in(manifest: &Path, dir: &Path) -> Result<Self, InputError> {
         let text = std::fs::read_to_string(manifest).map_err(|e| InputError::ManifestRead {
             path: manifest.display().to_string(),
             source: e,
@@ -701,9 +711,14 @@ impl ConvertSource {
         let entries: Vec<(String, String)> = manifest_entries(&text)
             .into_iter()
             .map(|(line, entry)| {
+                let local = crate::input::url_scheme(entry).is_none();
                 (
                     format!("line {line} of manifest {}", manifest.display()),
-                    entry.to_string(),
+                    if local {
+                        dir.join(entry).to_string_lossy().into_owned()
+                    } else {
+                        entry.to_string()
+                    },
                 )
             })
             .collect();

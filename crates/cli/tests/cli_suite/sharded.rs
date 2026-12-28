@@ -74,25 +74,49 @@ fn one_command_builds_the_unsharded_archive() {
     assert!(!success && said.contains("--force"), "{said}");
 }
 
-/// Its relative paths hold wherever the jobs run.
+/// Its relative paths hold wherever the jobs run, and absolute ones need no
+/// directory at all.
 #[test]
 fn a_prepared_manifest_build_runs_from_anywhere() {
     let dir = input();
-    std::fs::write(dir.path().join("list"), "in.parquet\n").unwrap();
-    let prepare =
-        "tiles --files-from list out.pmtiles --layer-name in --max-zoom 5 --shards 2 --pivot 3";
-    ok(dir.path(), &format!("{prepare} --shard-prepare"));
-    let elsewhere = tempfile::tempdir().unwrap();
-    let build = dir.path().join("out.pmtiles.build");
-    for job in ["coarse", "0", "1", "merge"] {
-        ok(
-            elsewhere.path(),
-            &format!("shard-job {} {job}", build.display()),
-        );
-    }
     ok(dir.path(), "tiles in.parquet whole.pmtiles --max-zoom 5");
-    let at = |name: &str| tiles_of(&dir.path().join(name));
-    assert!(at("whole.pmtiles") == at("out.pmtiles"));
+    let at = |name: &str| dir.path().join(name);
+    let elsewhere = tempfile::tempdir().unwrap();
+    for (entry, output) in [
+        ("in.parquet".into(), "out"),
+        (at("in.parquet").display().to_string(), "abs"),
+    ] {
+        std::fs::write(at("list"), entry).unwrap();
+        let from = if output == "abs" {
+            tempfile::tempdir_in(dir.path()).unwrap()
+        } else {
+            tempfile::Builder::new().tempdir().unwrap()
+        };
+        let cwd = if output == "abs" {
+            from.path()
+        } else {
+            dir.path()
+        };
+        let prepare = format!(
+            "tiles --files-from {} {} --layer-name in --max-zoom 5 --shards 2 --pivot 3 \
+             --shard-prepare",
+            at("list").display(),
+            at(output).display()
+        );
+        ok(cwd, &prepare);
+        drop(from);
+        if output == "abs" {
+            ok(elsewhere.path(), &prepare);
+        }
+        for job in ["coarse", "0", "1", "merge"] {
+            let build = at(&format!("{output}.build"));
+            ok(
+                elsewhere.path(),
+                &format!("shard-job {} {job}", build.display()),
+            );
+        }
+        assert!(tiles_of(&at("whole.pmtiles")) == tiles_of(&at(output)));
+    }
 }
 
 /// The printed commands, run by an `sbatch` that runs what it is given.

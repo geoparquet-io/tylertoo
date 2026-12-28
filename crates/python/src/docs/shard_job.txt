@@ -21,7 +21,8 @@ Returns:
 Raises:
     ConfigError: An unknown keyword or job, a bad value, or a
         directory that holds no build of this tylertoo version.
-    RuntimeError: The job failed, or an earlier job has not finished.
+    RuntimeError: The job failed, or one that must come first
+        has not finished.
 
 Example:
     >>> build = convert("in.parquet", "out.pmtiles", shards=4, shard_prepare=True)
