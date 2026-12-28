@@ -171,12 +171,12 @@ Exporting madagascar-ov.parquet → madagascar.pmtiles
   zooms z1..z10
   z1  (level 0):       1 tiles,      1651 features, 1 collapsed at extent
 ...
-  z4  (level 3):       4 tiles,     17201 features, 1 oversized, 24 collapsed at extent
-  z5  (level 4):       4 tiles,     16308 features, 1 oversized, 9 collapsed at extent
+  z4  (level 3):       4 tiles,     17087 features, 1 oversized, 18 collapsed at extent
+  z5  (level 4):       4 tiles,     16670 features, 1 oversized, 8 collapsed at extent
 ...
   z10 (level 9):     524 tiles,     25791 features, 10 collapsed at extent
 
-✓ 751 tiles, 159188 features, 2 oversized tiles in 0.34s
+✓ 751 tiles, 159436 features, 2 oversized tiles in 0.34s
 ...
  z  tiles      total     mean      p50      p99      max
  1      1     74,550   74,550   74,550   74,550   74,550
@@ -185,7 +185,7 @@ Exporting madagascar-ov.parquet → madagascar.pmtiles
 
 Largest 10 tile(s):
 z   x   y    bytes
-6  40  35  434,900
+5  20  17  487,880
 ...
 ```
 
