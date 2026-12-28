@@ -113,6 +113,8 @@ untraced paths unknown.
 - **No tautological tests.** Don't repeat the implementation in the assertion,
   or copy the expected value from the code's own output. Take it from the
   spec, tippecanoe, an independent calculation, or a case worked by hand.
+  CLI snapshots and golden tiles do pin output, so review every changed line
+  and never count them as proof that the output is right.
 - **Test with `cargo nt`, never `cargo test`.** Run targeted tests while you
   work and the `quick` tier before you commit. `cargo check` does not replace
   tests.
