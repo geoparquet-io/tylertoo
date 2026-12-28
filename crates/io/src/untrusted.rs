@@ -3,14 +3,7 @@
 //! Every Parquet file tylertoo opens — a GeoParquet input (local or remote),
 //! an overview file handed to `export-pmtiles` or `validate`, the footer of
 //! its own output — and every Arrow IPC file it reads back (a `--plan`) is
-//! opened here and nowhere else. Before this module existed 15 production
-//! sites (and some 40 more in tests) opened Parquet directly, through
-//! `ParquetRecordBatchReaderBuilder`, `SerializedFileReader` or
-//! `ArrowReaderMetadata::load`, and each hardening fix
-//! reached only some of them: the arrow i32 offset cap landed in 2 of 4 read
-//! paths (#563 → #577, then #606, #607, #657, #659), and the checks added for
-//! crafted input ran after the decode while the panics happened inside it
-//! (#683, #684, #687, #690).
+//! opened here and nowhere else, so a hardening fix reaches every read path.
 //!
 //! What the owner guarantees, in one place:
 //!
@@ -2695,9 +2688,6 @@ fn decode_bytes(
 /// bytes of its file's largest row group (#955). Numbers and short strings
 /// repeated by run length hold no shared payload for [`repeated_bytes`] to
 /// see, and gigabytes of them fit in a file of 2 KB: a million times.
-/// Measured at 4.5M vertices: raster outlines 5-41x, and a circle snapped to
-/// a grid with 140 duplicate points a cell 160-1,750x (WKB to native
-/// coordinates, zstd 3 to 15).
 const MAX_ROW_EXPANSION: u64 = 10_000;
 
 /// Contiguous runs of `projection`'s leaves (every leaf when `None`), whole
@@ -3456,7 +3446,7 @@ mod tests {
         Bytes::from(good)
     }
 
-    /// roborev on b46c6609: a reader decodes one row group at a time, so a
+    /// A reader decodes one row group at a time, so a
     /// decode is no larger than its group. Ten-row groups of 240 bytes are
     /// that much a decode however many rows are asked for, too small to
     /// split; groups of 480 KiB split.
@@ -3653,7 +3643,7 @@ mod tests {
         assert_eq!(rows, 30);
     }
 
-    /// roborev on f44f9372: a decode too small to pay for its split threads
+    /// A decode too small to pay for its split threads
     /// is not split. A list-heavy row group decodes one row at a time
     /// ([`batch_plan`]), and splitting each row would spawn threads per row.
     #[test]
@@ -3709,10 +3699,9 @@ mod tests {
 
     impl ConcurrentChunkReader for Tripwire {}
 
-    /// roborev on f44f9372: a decoder panic in a column split other than
+    /// A decoder panic in a column split other than
     /// the first, on a spawned thread, is caught by that thread's own panic
-    /// boundary and keeps its recorded location; it used to reach the
-    /// previous hook and come back as a bare message.
+    /// boundary and keeps its recorded location.
     #[test]
     fn a_panic_in_a_secondary_split_keeps_its_location() {
         let bytes = splitting_groups();
@@ -3750,7 +3739,7 @@ mod tests {
         assert!(err.contains("cast tripwire (at "), "{err}");
     }
 
-    /// roborev on f44f9372: a footer declaring column chunks near
+    /// A footer declaring column chunks near
     /// `i64::MAX` bytes uncompressed must not overflow the column splits'
     /// byte weights, which run outside the panic boundary: the reader still
     /// builds and reads its rows.

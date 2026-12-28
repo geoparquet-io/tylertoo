@@ -288,10 +288,8 @@ pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 /// # Why this shape
 ///
 /// This table is resident from pass 1's scan through the whole assign phase,
-/// and it is the coarse job's irreducible memory floor: at 1.58 B rows the
-/// array-of-`AssignFeature` version measured 64 B/row ≈ 94 GiB, which is what
-/// OOM-killed a 192 GiB coarse job (#543). Three things shrink it, and none of
-/// them changes a single assignment:
+/// and it is the coarse job's irreducible memory floor (#543). Three things
+/// shrink it, and none of them changes a single assignment:
 ///
 /// 1. **Derived-once geometry.** Assignment never wants the bbox; it wants the
 ///    bbox *center* (grid placement) and the *squared diagonal* (visibility
@@ -319,7 +317,6 @@ pub(super) const NO_ENTRY_LEVEL: u8 = u8::MAX;
 ///
 /// | layout | bytes/row |
 /// |---|---|
-/// | `Vec<AssignFeature>` (before #543) | 64 |
 /// | this table, every column | 42 |
 /// | this table, sort key only (explicit or auto-detected) | 33 |
 /// | this table, no optional column | 25 |
@@ -734,17 +731,7 @@ impl From<Vec<AssignFeature>> for FeatureTable {
 /// Thinning / visibility / sort configuration.
 ///
 /// Defaults: point thinning 2, line and polygon thinning off; line visibility
-/// 12, polygon 2; sort descending. See corpus/SWEEPS.md, Decision 14, for
-/// the point and line defaults. Polygon
-/// visibility was retuned 4.0 → 2.0 in the 2026-07-15 coarse-zoom
-/// sweep (#259, corpus/SWEEPS.md Decision 6): write-time RDP already
-/// drops polygons whose simplified exterior falls below the level
-/// tolerance (an effective ~2×GSD area gate on real-world shapes), so
-/// the old 4×GSD eligibility gate was strictly stricter than what
-/// survives writing and starved coarse zooms for no benefit — 4→2
-/// gives 3–5× more coarse-level polygons on the Moldova corpus at
-/// +0.1% file size in that sweep. Collapsed polygons now contribute
-/// placeholder squares, so that sweep does not establish a lower useful gate.
+/// 12, polygon 2; sort descending.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[serde(default, deny_unknown_fields)]
@@ -804,10 +791,9 @@ with_setters!(AssignConfig {
 ///
 /// With clustering, absorbed points are *summarized* (`point_count` +
 /// accumulated attributes) rather than dropped, so a much coarser grid is
-/// pure win: one dot per ~16 display pixels approaches the supercluster
-/// look (radius 40 px) while the non-clustered default (2.0) preserves
-/// density for thin-only output. Chosen by maintainer review of the
-/// 2026-07-03 NYC pt={4,16,48} sweep (corpus/data/bench/q4/).
+/// pure win: one dot per ~16 display pixels approaches the supercluster look
+/// (radius 40 px) while the non-clustered default (2.0) preserves density for
+/// thin-only output.
 ///
 /// Callers that expose a user-facing `point_thinning` knob should apply
 /// this default only when the user did not set the knob explicitly.
@@ -816,15 +802,12 @@ pub const CLUSTER_POINT_THINNING_DEFAULT: f64 = 16.0;
 impl Default for AssignConfig {
     fn default() -> Self {
         Self {
-            // #964: see `corpus/SWEEPS.md`.
             point_thinning: 2.0,
             line_thinning: 0.0,
-            // #745: off. A thinning cell keeps one polygon per pixel-sized
-            // cell by bbox centre, so a polygon whose centre lands in a
-            // larger neighbour's cell (a parcel inside a ring-shaped one)
-            // lost every coarse level and left a hole. The visibility gate
-            // and placeholder squares already handle polygons too small to
-            // draw; on NZ Parcels this cost nothing (106 s against 110 s).
+            // #745: off. A thinning cell keeps one polygon by bbox centre, so a polygon
+            // whose centre lands in a larger neighbour's cell would lose every coarse
+            // level and leave a hole. The visibility gate and placeholder squares
+            // already handle polygons too small to draw.
             polygon_thinning: 0.0,
             line_visibility: 12.0,
             polygon_visibility: 2.0,
@@ -923,25 +906,15 @@ const MISSING_SORT_RANK: f64 = f64::NEG_INFINITY;
 /// **Cheap to derive and NOT worth storing per feature** (#565). Every field is
 /// a pure function of `(sort_key, diag_sq, index, SortDirection)` — a sign
 /// flip, a couple of compares and a hash mix — so callers that need a
-/// priority for a *comparison* derive it on the spot rather than materializing a
-/// table parallel to the feature slice. `apply_density_budget` used to build exactly
-/// that table: 40 B/feature live for the whole admission fold, 2.1 GiB on a
-/// 55M-row job and ~59 GiB at the 1.58B-row global scale, on top of the
-/// pass-1 feature-table floor the #543 preflight warns about (64 B/row when
-/// #565 measured this; 25–42 B/row since #543 item 2 made it column-major).
-///
-/// Four words, down from five: the `Option<f64>` sort rank became an `f64` with
-/// an `-inf` sentinel ([`MISSING_SORT_RANK`]).
+/// priority for a *comparison* derive it on the spot rather than materializing
+/// a table parallel to the feature slice.
 ///
 /// `hash` **stays a field** even though it is [`stable_hash`] of the next one,
-/// which means the struct stores a function of its own contents. Dropping it and
-/// mixing inside [`Priority::beats`] on a component-1-and-2 tie was tried and is
-/// measurably slower — 24 B/+22% against 32 B/+16% on the budget at one thread,
-/// `assign_scaling` at 8M rows, best of 9 interleaved rounds — because the mix
-/// does not depend on the two compares ahead of it and so issues alongside them,
-/// whereas making it conditional puts a three-multiply dependency chain behind
-/// two branches. Since nothing materializes a `Priority` per feature any more,
-/// the 8 bytes buy nothing to pay for that.
+/// which means the struct stores a function of its own contents. Mixing inside
+/// [`Priority::beats`] on a component-1-and-2 tie is slower: the mix does not
+/// depend on the two compares ahead of it and so issues alongside them, whereas
+/// making it conditional puts a three-multiply dependency chain behind two
+/// branches.
 ///
 /// So: derive per comparison, and keep the derivation branch-free.
 #[derive(Debug, Clone, Copy)]
@@ -1003,9 +976,9 @@ impl Priority {
         // `+inf` is NOT demoted: it is already totally ordered, and it is
         // reachable from the pipeline — a finite bbox with an extent beyond
         // ~1.3e154 (a DBL_MAX-style nodata sentinel) overflows `dx * dx`. Such a
-        // feature has the largest diagonal there is and must keep winning its
-        // cell exactly as it did before #534 (and in `coalesce`'s
-        // representative selection, which ranks by this same `Priority`).
+        // feature has the largest diagonal there is and must win its cell (and
+        // `coalesce`'s representative selection, which ranks by this same
+        // `Priority`).
         let diag_sq = if diag_sq.is_nan() { -1.0 } else { diag_sq };
         Priority {
             sort_rank,
@@ -1044,7 +1017,7 @@ impl Priority {
             return self.diag_sq > other.diag_sq;
         }
         // 3. larger stable hash wins. Eager, not computed here on a tie — see
-        //    the note on `Priority` for the measurement that settled that.
+        //    the note on `Priority` for why.
         if self.hash != other.hash {
             return self.hash > other.hash;
         }
@@ -1382,9 +1355,7 @@ pub fn assign_levels(
 /// admitted to the band is also a *member* of the finer polygon levels down
 /// to canonical. Write-time simplification still applies its 1×GSD
 /// visibility gate there, so sub-visible polygons drop from those finer
-/// levels' output (or collapse per the disposition); per the #259 sweep
-/// (corpus/SWEEPS.md Decision 6), polygons between the 1×GSD write gate and
-/// the 2×GSD assign gate are mostly killed by RDP anyway.
+/// levels' output (or collapse per the disposition).
 #[expect(
     clippy::disallowed_types,
     reason = "#930: the shards of one level's grid write disjoint rows of the levels"
@@ -1481,8 +1452,7 @@ pub fn assign_levels_banded(
 //
 // Cell-winner thinning (above) stops binding once the grid cell is smaller than
 // the typical feature spacing: at mid zooms *every* feature wins its own cell,
-// so counts plateau at ~the whole dataset (Portland roads: ours/tippecanoe ≈
-// 2–3x at z9–z11; see `corpus/SWEEPS.md`). Tippecanoe instead applies a
+// so counts plateau at ~the whole dataset. Tippecanoe instead applies a
 // rank-ordered drop-rate per zoom. This stage layers that on top of the
 // cell-winner assignment: it imposes a per-level feature **budget** that decays
 // geometrically toward coarse zooms and drops the lowest-priority survivors
@@ -1656,7 +1626,7 @@ impl DensityBudgetConfig {
 }
 
 impl BudgetKinds {
-    /// Every kind: the budget before #745.
+    /// Every kind.
     pub const ALL: Self = Self {
         points: true,
         lines: true,
@@ -1718,13 +1688,13 @@ impl Default for DensityBudgetConfig {
             enabled: true,
             // DIVERGENCE FROM TIPPECANOE: gentler than its `-r 2.5`, which
             // `--preset tippecanoe` restores, so that middle zooms still show
-            // where points are dense (#964, `corpus/SWEEPS.md`). Points only
+            // where points are dense (#964). Points only
             // by default (#745).
             drop_rate: 1.75,
             gamma: 1.0,
             // DIVERGENCE FROM TIPPECANOE: its `-r` applies however few points
             // a tile holds. This stops a layer from leaving its coarse tiles
-            // nearly empty (#947, `corpus/SWEEPS.md` Decision 15).
+            // nearly empty (#947).
             tile_target: 4000,
             kinds: BudgetKinds::default(),
         }
@@ -1862,21 +1832,11 @@ pub fn apply_density_budget(
 /// phase and the one that made the assignment's true peak roughly 2.2× the
 /// feature table on a 55M-row job.
 ///
-/// What the derivation costs in memory traffic depends on the table layout.
-/// When #565 made this trade the table was an array of 64-byte structs, so a
-/// row was one cache line and the derivation read no line a table probe would
-/// not have. The column-major [`FeatureTable`] (#543) spreads a row over
-/// separate columns, so each side of a comparison is one random read per
-/// column it touches. That is why this goes through
-/// [`FeatureTable::priority`], which reads the three columns a priority
-/// depends on (`sort_key`, `diag_sq`, `index`), and not through
-/// [`FeatureTable::row`], which would read six. Measured on `assign_scaling`
-/// (8M rows, 14 levels, 1 GiB grid budget, best of 3, two interleaved rounds
-/// against the array-of-structs build on one 4-core machine): through `row`
-/// the density budget was 35–44% slower at one thread and 24–26% slower at
-/// four; through `priority` it is 5–14% *faster* at one thread and 5–9% at
-/// four (9.9–10.5 s vs 11.1–11.5 s, and 3.4 s vs 3.6–3.7 s), the three
-/// columns being 24 B of reads where the struct was a 64 B line.
+/// The column-major [`FeatureTable`] spreads a row over separate columns, so
+/// each side of a comparison is one random read per column it touches. That is
+/// why this goes through [`FeatureTable::priority`], which reads the three
+/// columns a priority depends on (`sort_key`, `diag_sq`, `index`), and not
+/// through [`FeatureTable::row`], which would read six.
 ///
 /// The position fallback is what makes this a *consistent* comparator rather
 /// than one that answers `Greater` in both directions: two features can only tie
@@ -2235,9 +2195,8 @@ mod tests {
     /// (#543). Tests build small `Vec<AssignFeature>`/array fixtures; the
     /// pipeline fills a [`FeatureTable`] directly from the scan, so this
     /// conversion exists only here.
-    /// The default config with polygon thinning at its pre-#745 1×GSD, for
-    /// the tests of the cell-winner mechanics themselves (the default is
-    /// now off for polygons).
+    /// The default config with polygon thinning at 1×GSD, for the tests of the
+    /// cell-winner mechanics themselves (the default is off for polygons).
     fn thinning_cfg() -> AssignConfig {
         AssignConfig {
             polygon_thinning: 1.0,
@@ -2415,8 +2374,7 @@ mod tests {
     /// This is the number `convert::PASS1_BYTES_PER_ROW` preflights against and
     /// that the preflight message prints for coarse jobs (see
     /// <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>), so
-    /// it is pinned here as well as there. The pre-#543 array-of-structs table
-    /// was `size_of::<AssignFeature>()` = 64 B/row.
+    /// it is pinned here as well as there.
     #[test]
     fn feature_table_costs_the_documented_bytes_per_row() {
         const N: usize = 1_000;
@@ -2993,29 +2951,14 @@ mod tests {
         [2u32, 4, 6, 8, 10, 12].iter().map(|&z| gsd(z)).collect()
     }
 
-    /// Golden digests of [`oracle_fixture`] under the PRE-#534 serial code.
-    ///
-    /// Produced on `origin/main` @ 044360d (whose `assign.rs` is unchanged
-    /// since this branch's merge-base, b506d94..044360d), by pasting
-    /// `splitmix64` / `unit` / `oracle_fixture` / `min_level_digest` /
-    /// `oracle_gsds` verbatim into that commit's test module and printing
-    /// `min_level_digest` of its level assignment and of
-    /// `apply_density_budget` on top of it (default configs, EPSG:3857). Being independent of the
-    /// #534 code, they are what `oracle_fixture_reproduces_main` holds the
-    /// parallel build to. Regenerate the same way if the fixture or the
-    /// assignment semantics change on purpose.
-    ///
-    /// #850 changed the budget's semantics on purpose (super-cells in
-    /// Z-order, shares rounded as a running total, coarser survivors counted
-    /// against their cell's share), so the budget digest is
-    /// this test's own single-thread output from then on; every other pool
-    /// size must still reproduce it.
+    /// Golden digests of [`oracle_fixture`]: its cell winners, and the density
+    /// budget on top of them (default configs, EPSG:3857).
     const ORACLE_CELL_WINNER_DIGEST: u64 = 0xc233_4757_b303_6e6c;
     const ORACLE_BUDGET_DIGEST: u64 = 0x553c_a0b4_32be_07af;
 
     /// #534, the end-to-end oracle: the whole assignment phase (cell-winner
-    /// passes + the density-budget fold) must reproduce the pre-#534 serial
-    /// output at every pool size.
+    /// passes + the density-budget fold) must reproduce the golden digests at
+    /// every pool size.
     ///
     /// The fixture is sized ABOVE the production cutoffs — so the winner grid
     /// takes several chunks and the parallel sorts ([`PAR_SORT_MIN_LEN`])
@@ -3087,9 +3030,7 @@ mod tests {
     /// A finite-coordinate bbox whose extent overflows `dx * dx` (a `DBL_MAX`-
     /// style nodata sentinel — `scan_feature` lets it through, it only rejects
     /// non-finite coordinates) has a `+inf` squared diagonal. That is already
-    /// totally ordered, so it must rank ABOVE every finite diagonal, exactly as
-    /// it did before #534 — demoting it would change which feature wins its
-    /// cell (and which chain `coalesce` picks as representative).
+    /// totally ordered, so it must rank ABOVE every finite diagonal.
     #[test]
     fn overflowing_bbox_diagonal_ranks_above_every_finite_one() {
         let dir = SortDirection::Desc;
@@ -3227,7 +3168,7 @@ mod tests {
     #[test]
     fn per_kind_visibility_gates_are_independent() {
         // Same-size line vs polygon with explicitly different per-kind gates
-        // (line 2, polygon 4 — the pre-#259 polygon default): a geometry
+        // (line 2, polygon 4): a geometry
         // sized between the two gates is eligible as a line but not as a
         // polygon at a given level.
         let g4 = gsd(4);
@@ -3250,11 +3191,6 @@ mod tests {
 
     #[test]
     fn default_visibility_gates() {
-        // #259: the default polygon gate is 2.0 — the write-time RDP
-        // collapse already imposes an effective ~2×GSD survival bar, so a
-        // 4×GSD eligibility gate only starved coarse levels (see
-        // corpus/SWEEPS.md Decision 6). #964 set the line gate to 12;
-        // points are never gated.
         let cfg = AssignConfig::default();
         assert_eq!(cfg.polygon_visibility, 2.0);
         assert_eq!(cfg.line_visibility, 12.0);
@@ -3826,13 +3762,10 @@ mod tests {
 
     // ---- #565: Priority is derived, not stored ------------------------------
 
-    /// [`Priority`] is on the hot path of every density-budget sort and used to
-    /// be materialized once per feature for the whole phase. It is no longer
-    /// stored anywhere dataset-wide, but it is still copied around per
-    /// comparison, and the `Option<f64>` → [`MISSING_SORT_RANK`] change that
-    /// took it from 40 bytes to 32 is easy to undo by accident (re-adding an
-    /// `Option<_>` field, or widening one). Pin the layout so that costs a
-    /// failing test and a decision rather than nothing.
+    /// [`Priority`] is copied around per comparison on the hot path of every
+    /// density-budget sort, and is easy to grow by accident (an `Option<_>`
+    /// field, or a wider one). Pin the layout so that costs a failing test and
+    /// a decision rather than nothing.
     #[test]
     fn priority_stays_four_machine_words() {
         assert_eq!(
@@ -3895,15 +3828,14 @@ mod tests {
 
     /// #565: `-0.0` and `+0.0` sort keys must **tie** on component 1.
     ///
-    /// The `Option<f64>` form compared with `!=` / `>`, under which `-0.0 == 0.0`
-    /// — so two features whose keys differ only in the sign of zero fell through
-    /// to the bbox diagonal, and the diagonal (or the hash) decided which won
-    /// their cell. The `f64` sentinel form must keep exactly that. The trap is
+    /// Two features whose keys differ only in the sign of zero must fall
+    /// through to the bbox diagonal, and the diagonal (or the hash) decides
+    /// which wins their cell. The trap is
     /// that an IEEE *total* order — `f64::total_cmp`, or the bit pattern of an
     /// `f64` reinterpreted as an integer, either of which is a natural thing to
     /// reach for when packing this field smaller — puts `-0.0` strictly below
     /// `+0.0`. That is not a tie-break refinement: it makes the *smaller* bbox
-    /// win a cell the larger one used to win, which changes the output.
+    /// win the cell, which changes the output.
     ///
     /// Both directions matter, because `Asc` negates: keys of `0.0` and `-0.0`
     /// arrive as `-0.0` and `0.0`, i.e. the pair swaps sides and must still tie.
@@ -4255,8 +4187,7 @@ mod tests {
     // an *inflated* bbox spanning nearly the whole world (lng_min ≈ -179.9,
     // lng_max ≈ +179.9) rather than a wrapped one (lng_min > lng_max never
     // arises). These tests PIN the downstream consequences for level
-    // assignment — they document current behavior, not desired behavior. See
-    // `context/ANTIMERIDIAN.md`.
+    // assignment — they document current behavior, not desired behavior.
 
     #[test]
     fn antimeridian_inflated_bbox_assigned_to_coarsest_level() {

@@ -222,7 +222,7 @@ codegen-units = 16
 # `cargo build --profile profiling`, then samply/perf/cargo-flamegraph on
 # target/profiling/tylertoo. The release binary stays stripped; without this,
 # profiler stacks show addresses instead of function names. See
-# context/PROFILING.md, "Sampling profilers".
+# DEVELOPMENT.md, "Profiling".
 [profile.profiling]
 inherits = "release"
 debug = true

@@ -104,11 +104,9 @@ fn bench_simplify_cascade(c: &mut Criterion) {
     group.sample_size(20);
 
     let steps = cascade_steps();
-    // The existing ids time the fold with collapsed parts dropped, as before
-    // #745, so their history stays comparable. Since #745 the default turns
-    // collapsed parts into placeholder squares, which costs more on a
-    // boundary with many small islands (about +55% on fieldmaps_boundary);
-    // the `square/` ids track that default from here on.
+    // The unprefixed ids time the fold with collapsed parts dropped. The
+    // `square/` ids time the default, which turns them into placeholder
+    // squares.
     let opts = SimplifyOptions::default().with_collapse(CollapseMode::Drop);
     let square_opts = SimplifyOptions::default();
 

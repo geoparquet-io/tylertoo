@@ -27,9 +27,8 @@
 //! with the same fill rule (`FillRule::Positive`: outer rings count +1, holes
 //! -1, a point is filled when its count is above zero), but only for
 //! features the exact check rejects, so a valid polygon keeps its vertices
-//! exactly as quantized instead of being re-traced. The engine is
-//! `i_overlay`'s integer overlay rather than wagyu (`corpus/HOSTILE_GEOMETRY.md`
-//! has the engine comparison).
+//! exactly as quantized instead of being re-traced. The engine is `i_overlay`'s
+//! integer overlay rather than wagyu.
 //!
 //! DIVERGENCE FROM TIPPECANOE: a zero-shoelace ring has no net winding to
 //! normalize for positive fill. Resolve its nonzero fill first, then apply
@@ -303,10 +302,8 @@ fn overlay_polygons_from<P: AsRef<[TileRing]>>(
         let mut r: TileRing = c
             .into_iter()
             .map(|p| {
-                (
-                    (f64::from(p.x) / f64::from(scale)).round() as i32,
-                    (f64::from(p.y) / f64::from(scale)).round() as i32,
-                )
+                let unit = |v: i32| super::snap_tile_coord(f64::from(v) / f64::from(scale));
+                (unit(p.x), unit(p.y))
             })
             .collect();
         if r.len() < 3 {
@@ -1134,10 +1131,7 @@ mod tests {
                 let crossing = [(x, y), (x + 10, y + height), (x, y + height), (x + 10, y)];
                 // The crossing is halfway up the ring. Snap the two known
                 // lobes independently; a sub-grid lobe can collapse.
-                let center = (
-                    x + 5,
-                    (f64::from(y) + f64::from(height) / 2.0).round() as i32,
-                );
+                let center = (x + 5, y + (height + 1) / 2);
                 let lobes: Vec<_> = [
                     ring(&[(x, y), (x + 10, y), center]),
                     ring(&[(x, y + height), center, (x + 10, y + height)]),
@@ -1249,7 +1243,7 @@ mod tests {
         assert!(check_polygons(&parts).is_err());
     }
 
-    /// roborev 416: the same grid with every ring starting on a vertical
+    /// The same grid with every ring starting on a vertical
     /// edge. Zero-width boxes still share their x, so the strips must still
     /// be chosen when the sampled boxes are all vertical.
     #[test]
@@ -1285,9 +1279,8 @@ mod tests {
         );
     }
 
-    /// roborev 337: edges spanning many strips met each other in every strip
-    /// they shared. Long, mutually overlapping edges must cost no more than
-    /// the x-only sweep did.
+    /// Edges spanning many strips meet each other in every strip they share.
+    /// Long, mutually overlapping edges must cost no more than an x-only sweep.
     #[test]
     fn long_edges_spanning_every_strip_are_not_compared_per_strip() {
         let parts: Vec<Vec<TileRing>> = (0..1024)
@@ -1303,8 +1296,8 @@ mod tests {
         assert_no_worse_than_the_x_sweep(&parts);
     }
 
-    /// roborev 352: a few long edges among many short ones kept the average
-    /// low and were still compared in every strip they crossed.
+    /// A few long edges among many short ones keep the average low, and must
+    /// still not be compared in every strip they cross.
     #[test]
     fn long_edges_among_short_ones_are_not_compared_per_strip() {
         let mut parts: Vec<Vec<TileRing>> = (0..64)
@@ -1818,11 +1811,10 @@ mod tests {
         rings.iter().map(|r| ring(r)).collect()
     }
 
-    /// Madagascar adm4 feature 7844 at z4 4/10/8, as the default export
-    /// wrote it before #748 was fixed: two parts that share the vertices
-    /// (669, 3653) and (677, 3659) and overlap between them. No edge crosses
-    /// another and neither part's first vertex is inside the other, so the
-    /// old part test (`parts_interact`) let it through.
+    /// Madagascar adm4 feature 7844 at z4 4/10/8 (#748): two parts that share
+    /// the vertices (669, 3653) and (677, 3659) and overlap between them. No
+    /// edge crosses another and neither part's first vertex is inside the
+    /// other.
     fn madagascar_7844() -> Vec<Vec<TileRing>> {
         vec![
             decoded(&[&[(679, 3655), (677, 3659), (669, 3653), (677, 3648)]]),
@@ -2496,5 +2488,43 @@ mod tests {
         let panic = caught.map(|_: Option<()>| ()).unwrap_err();
         assert_eq!(panic.downcast_ref(), Some(&"in the overlay"));
         assert_eq!(GIANT_BUSY.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// `parts` repaired in the tile above and in the one below it, whose units
+    /// count from 4096 further: the same polygons.
+    fn assert_repair_is_tile_free(parts: &[Vec<TileRing>]) {
+        let moved = |parts: &[Vec<TileRing>], d: i32| -> Vec<Vec<TileRing>> {
+            let ring = |r: &TileRing| r.iter().map(|&(x, y)| (x + d, y + d)).collect();
+            let part = |p: &Vec<TileRing>| p.iter().map(ring).collect();
+            parts.iter().map(part).collect()
+        };
+        let want = repair_polygons(&moved(parts, 4096));
+        assert_eq!(moved(&repair_polygons(parts), 4096), want);
+    }
+
+    /// The bowtie crosses itself at (-66.5, -66.5).
+    #[test]
+    fn a_crossing_on_a_half_unit_is_one_vertex_in_both_tiles() {
+        let bowtie = vec![(-70, -70), (-63, -63), (-63, -70), (-70, -63), (-70, -70)];
+        assert_repair_is_tile_free(&[vec![bowtie]]);
+    }
+
+    #[test]
+    fn a_repair_is_the_same_in_every_tile() {
+        use proptest::prelude::*;
+        let parts = proptest::collection::vec(small_ring().prop_map(|r| vec![r]), 1..4);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&parts, |mut parts| {
+                // Into the buffer north west of the tile.
+                parts
+                    .iter_mut()
+                    .flatten()
+                    .flatten()
+                    .for_each(|p| *p = (p.0 - 70, p.1 - 70));
+                assert_repair_is_tile_free(&parts);
+                Ok(())
+            })
+            .unwrap();
     }
 }

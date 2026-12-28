@@ -8,25 +8,8 @@
 //! rayon global pool per process, so no cross-run pool contamination) and
 //! asserts the PMTiles archive is byte-identical across all three.
 //!
-//! The intermediate overview Parquet (`--keep-overview`) IS now byte-compared
-//! too (tightened once #508 landed). It used to be excluded: the GeoParquet
-//! footer's `geometry_types` field serialized a `HashSet<String>` (see
-//! `overview::writer`), whose raw JSON element order varied run to run
-//! independent of anything this ticket touches — confirmed empirically while
-//! building this test, the kept `--keep-overview` Parquet differed by a
-//! handful of bytes at `RAYON_NUM_THREADS=8` (the `geometry_types` array in a
-//! different order) even though the exported PMTiles archive was still
-//! byte-identical. #508 fixed that source at the writer
-//! (`geo_metadata_json_deterministic` sorts the array before it is ever
-//! serialized), so the overview file's raw bytes are now expected to be
-//! stable across thread counts too, and this test checks that directly
-//! rather than only inferring it from the exported PMTiles. `tiles_facade.rs`'s
-//! `tiles_keep_overview_retains_and_matches_two_step` test still only
-//! byte-compares the *PMTiles* output (a one-step-vs-two-step parity check,
-//! not a thread-count one) — that is an unrelated, narrower guarantee and is
-//! unaffected by this change. The PMTiles archive remains the primary
-//! byte-determinism promise in `ARCHITECTURE.md`, `docs/reference/tuning.md`,
-//! `cli.md`, and what #423 asks this test to cover; the
+//! The intermediate overview Parquet (`--keep-overview`) is byte-compared too.
+//! The PMTiles archive remains the primary byte-determinism promise; the
 //! overview-file comparison is additional coverage, not a replacement.
 
 use std::path::Path;
@@ -149,9 +132,8 @@ fn pmtiles_output_is_byte_identical_across_thread_counts_streaming() {
                      probably leaking into the output again",
                     bytes.len()
                 );
-                // #508: the intermediate overview's raw bytes must also be
-                // stable across thread counts now that the writer sorts
-                // `geometry_types` before serializing the footer.
+                // #508: the intermediate overview's raw bytes must also be stable across
+                // thread counts.
                 assert!(
                     base_overview_bytes == &overview_bytes,
                     "[{engine}] kept overview Parquet differs between \
@@ -256,8 +238,7 @@ fn parallel_pass1_output_is_byte_identical_across_thread_counts() {
 
 /// #494: byte-determinism across `--read-workers`.
 ///
-/// Both passes (pass 2 since #494, pass 1 since #717) can read the input with
-/// several threads at once, each owning a
+/// Both passes can read the input with several threads at once, each owning a
 /// disjoint run of row groups, and merge their batches back into read order.
 /// The merge re-chunks, because batch boundaries are not cosmetic: the
 /// overview writer issues one column-writer call per slice it is handed and
@@ -274,9 +255,8 @@ fn parallel_pass1_output_is_byte_identical_across_thread_counts() {
 /// group nor the segment: every worker seam then lands mid-batch, which is
 /// exactly the case the merge has to splice.
 ///
-/// The convert plan is compared too (#717): pass 1's measured geometry weight
-/// lands in it, and that measurement once summed the Arrow memory of the
-/// batches read, which depends on how many readers produced them.
+/// The convert plan is compared too (#717): pass 1's geometry weight lands in
+/// it, and must not depend on how many readers produced the batches.
 #[test]
 fn pmtiles_output_is_byte_identical_across_read_worker_counts() {
     let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
@@ -364,9 +344,8 @@ fn pmtiles_output_is_byte_identical_across_read_worker_counts() {
 ///
 /// Pass 2's consumers process a window of up to `in_flight / 2` batches at
 /// once and emit them in read order. `--in-flight-batches 1` is a window of
-/// one, which is the old one-batch-at-a-time consumer, so it is the reference
-/// for 5 (an uneven 3 + 2 split between channel and window) and 16 (8 batches
-/// at once). A read batch of 13 rows turns the 1000-row fixture into ~77
+/// one, so it is the reference for 5 (an uneven 3 + 2 split between channel and
+/// window) and 16 (8 batches at once). A read batch of 13 rows turns the 1000-row fixture into ~77
 /// batches, so the wide windows really fill.
 ///
 /// The `RAYON_NUM_THREADS=1` arm runs an 8-batch window on a one-thread pool.
@@ -494,15 +473,14 @@ fn multi_part_output_is_byte_identical_across_read_worker_counts() {
 /// winner grid at coarse levels, and `road-detections` is a line layer, which
 /// runs the line thinning grid and the coalesce tables.
 ///
-/// Each runs twice: at `--drop-rate 1.65` ([`DEFAULT_ARM`], the default until
-/// #882), and at `--drop-rate 6` ([`BOUND_ARM`]), which makes the budget bind
-/// harder and at more levels (#565). The first arm pins its rate: at the
-/// current default of 2.5 Madagascar's per-level counts equal the bound
-/// arm's, so the two arms would run the same budget state. Since #745 the defaults thin and budget points only,
-/// so both arms opt lines and polygons back in (`--drop-lines
-/// --drop-polygons --polygon-thinning 1`) to keep running the polygon winner
-/// grid and the budget on these fixtures. [`density_budget_binds_in_both_plan_arms`] checks that
-/// the budget really binds in both arms.
+/// Each runs twice: at `--drop-rate 1.65` ([`DEFAULT_ARM`]), and at
+/// `--drop-rate 6` ([`BOUND_ARM`]), which makes the budget bind harder and at
+/// more levels (#565). The first arm pins its rate: at the default,
+/// Madagascar's per-level counts equal the bound arm's. Both arms opt lines and
+/// polygons in (`--drop-lines --drop-polygons --polygon-thinning 1`) to run the
+/// polygon winner grid and the budget on these fixtures.
+/// [`density_budget_binds_in_both_plan_arms`] checks that the budget really
+/// binds in both arms.
 ///
 /// Each (fixture, arm) pair is its own test, so nextest runs the four side by
 /// side instead of one test running all 24 invocations back to back. Within a

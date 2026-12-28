@@ -108,11 +108,9 @@ pub fn command_decode(command: u32) -> (u32, u32) {
 /// - Exterior rings: clockwise in geo coords (positive area after Y-flip)
 /// - Interior rings: counter-clockwise in geo coords (negative after Y-flip)
 ///
-/// (An earlier version used `Direction::Default`, reasoning visually that
-/// "geographic CCW appears CW after the Y-flip" — true on screen, but the
-/// spec's definition is the algebraic sign on the stored coordinates, which
-/// the flip negates. That emitted spec-inverted windings; fixed as part of
-/// issue #112, whose decoder follows the spec sign.)
+/// (Reasoning visually that "geographic CCW appears CW after the Y-flip" gives
+/// the wrong answer: the spec's definition is the algebraic sign on the stored
+/// coordinates, which the flip negates.)
 ///
 /// # Arguments
 /// * `polygon` - The polygon to orient
@@ -175,8 +173,11 @@ pub fn orient_multi_polygon_for_mvt(multi: &MultiPolygon) -> MultiPolygon {
 /// affected: anything within the tile plus buffer rounds exactly as before.
 pub const TILE_COORD_CLAMP: i32 = 1 << 24;
 
-/// Round one projected tile-unit coordinate to `i32`, clamped to
+/// Round one projected tile-unit coordinate to `i32`, a half up, clamped to
 /// ±[`TILE_COORD_CLAMP`].
+///
+/// `f64::round` takes a half away from zero, so tiles would disagree on a half
+/// unit in the north or west buffer.
 ///
 /// Non-finite input is handled explicitly rather than left to the `as`
 /// cast's saturation rules: `+inf` (and any finite value past the clamp)
@@ -192,7 +193,9 @@ fn snap_tile_coord(v: f64) -> i32 {
     // correctly, so the cast below always sees a finite value within the
     // clamp — it never saturates.
     let c = f64::from(TILE_COORD_CLAMP);
-    v.round().clamp(-c, c) as i32
+    // Not `(v + 0.5).floor()`: that sum rounds the number below 0.5 up to 1.
+    let below = v.floor();
+    (below + f64::from(v - below >= 0.5)).clamp(-c, c) as i32
 }
 
 /// One tile's map from a position to tile units, with (0, 0) the tile's north
@@ -498,10 +501,6 @@ fn ring_box(ring: &TileRing) -> (i32, i32, i32, i32) {
 /// the other to inside it at a shared vertex, or one lies in the other's
 /// fill. Touching at a point is not an interaction, and an island inside a
 /// hole is a valid multipolygon, not an overlap.
-///
-/// Until #748 this tested the exteriors' edges and each exterior's first
-/// vertex only, which missed two parts that share two vertices and overlap
-/// between them (Madagascar adm4 feature 7844 at 4/10/8).
 #[cfg(test)]
 fn parts_interact(a: &[TileRing], b: &[TileRing]) -> bool {
     clean_parts_interact(a, b, part_clean(a) && part_clean(b))
@@ -884,7 +883,7 @@ pub fn encode_geometry(
 /// (`read_json.cpp`, `serialize_geojson_feature`). We group by kind instead
 /// so the collection contributes at most three features per tile and its
 /// `--feature-id` is shared by as few features as possible; the rendered
-/// content is the same. See `context/ARCHITECTURE.md` (#431).
+/// content is the same.
 pub fn flatten_geometry_collection(gc: &geo::GeometryCollection<f64>) -> Vec<Geometry> {
     let mut polygons: Vec<Polygon> = Vec::new();
     let mut lines: Vec<LineString> = Vec::new();
@@ -1049,11 +1048,8 @@ fn exact_f32(d: f64) -> Option<f32> {
 /// Deduplication key for a non-string [`PropertyValue`]: the variant it is
 /// written as plus the value's exact bits.
 ///
-/// PERF (#461/#535): the layer's value table used to be keyed on
-/// `format!("{value:?}")`, which allocated and formatted a `String` for every
-/// property of every feature of every tile — float properties went through
-/// `grisu` shortest-roundtrip formatting each time. This keys on the bits
-/// instead: no allocation, no formatting, same dedup.
+/// PERF (#461/#535): keyed on the bits rather than on `format!("{value:?}")`,
+/// so a lookup allocates and formats nothing.
 ///
 /// It reproduces the `Debug`-string equivalence exactly. Distinct variants can
 /// never collide (their `Debug` output carried the variant name, this carries
@@ -2416,10 +2412,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )
             };
-            let center = (
-                x + 5,
-                (f64::from(y) + f64::from(height) / 2.0).round() as i32,
-            );
+            let center = (x + 5, y + (height + 1) / 2);
             let lobes = MultiPolygon(
                 vec![
                     Polygon::new(line(&[(x, y), (x + 10, y), center, (x, y)]), vec![]),
@@ -2914,9 +2907,9 @@ mod tests {
     }
 
     /// The bit-keyed value dedup must give two values one index exactly
-    /// when they encode to the same `Value`, keyed here, as before #535, on
+    /// when they encode to the same `Value`, keyed here on
     /// its `Debug` string, for every value shape that could plausibly alias:
-    /// the two float widths carrying the same number (one entry, now that a
+    /// the two float widths carrying the same number (one entry, because a
     /// double the float holds exactly is written as that float), signed vs
     /// unsigned integers at the same magnitude, `0.0` against `-0.0`, several
     /// NaN payloads (which the `Debug` key deduplicates together, all
@@ -3645,14 +3638,17 @@ mod tests {
     }
 
     /// The snap itself: finite values clamp to ±[`TILE_COORD_CLAMP`], the
-    /// infinities to the matching bound, NaN to 0; in-range values are the
-    /// plain round.
+    /// infinities to the matching bound, NaN to 0; in-range values round to the
+    /// nearest, a half up.
     #[test]
     fn snap_tile_coord_bounds() {
         let c = TILE_COORD_CLAMP;
         assert_eq!(snap_tile_coord(0.0), 0);
         assert_eq!(snap_tile_coord(2.5), 3);
-        assert_eq!(snap_tile_coord(-2.5), -3);
+        assert_eq!(snap_tile_coord(-2.5), -2);
+        assert_eq!(snap_tile_coord(0.5_f64.next_down()), 0);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_down()), -1);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_up()), 0);
         assert_eq!(snap_tile_coord(4096.4), 4096);
         assert_eq!(snap_tile_coord(f64::from(c)), c);
         assert_eq!(snap_tile_coord(f64::from(c) + 0.4), c);
@@ -3939,9 +3935,9 @@ mod tests {
 
 #[cfg(test)]
 mod tile_space_validity_748 {
-    //! Real features that left the encoder invalid in tile coordinates
-    //! before #748: each is encoded through the production entry point,
-    //! decoded, and checked with `geo`'s validator and the GEOS rules of
+    //! Real features that are hard to keep valid in tile coordinates (#748):
+    //! each is encoded through the production entry point, decoded, and checked
+    //! with `geo`'s validator and the GEOS rules of
     //! [`tile_polygon::check_polygons`].
     use geo::Validation;
 

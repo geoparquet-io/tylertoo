@@ -1942,15 +1942,13 @@ mod tests {
 
     /// #428, row-level evaluation: a NaN in a float column is UNKNOWN, the
     /// same tri-state a null gets, because no comparison against it has an
-    /// answer. Pinned here because one of these is a deliberate BEHAVIOR
-    /// CHANGE: `!=` (and `NOT IN`) used to return TRUE for a NaN row —
-    /// `NaN != 5` is true under IEEE-754 — so such rows were kept. They are
-    /// now dropped, like null rows, which is the SQL reading of "unknown".
+    /// answer. So `!=` (and `NOT IN`) drops a NaN row, like a null row,
+    /// although `NaN != 5` is true under IEEE-754.
     ///
     /// The `IS NULL` pair is the awkward corner and is pinned on purpose: a
     /// NaN is a present value, so `IS NULL` does NOT match it and
     /// `IS NOT NULL` does. Together with the rule above, no predicate selects
-    /// NaN rows, documented in `docs/reference/tuning.md#expression-syntax`.
+    /// NaN rows.
     #[test]
     fn eval_nan_is_unknown_not_a_comparable_value() {
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -1982,7 +1980,7 @@ mod tests {
             eval("NOT (confidence > 0.8)"),
             vec![Some(false), None, Some(false), None]
         );
-        // The behavior change: `NaN != 5` is TRUE in IEEE-754 but UNKNOWN
+        // `NaN != 5` is TRUE in IEEE-754 but UNKNOWN
         // here, so the NaN row is dropped rather than kept.
         assert_eq!(
             eval("confidence != 5"),

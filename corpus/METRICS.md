@@ -16,7 +16,7 @@ on the file's grid, without simplification.
 
 Read from the overview file's footer and from the report that
 `tylertoo overview --report <path>` writes. The columns of `levels` hold
-packed geometry, which DuckDB reads as blobs (`OVERVIEWS_SPEC` §4.7).
+packed geometry, which DuckDB reads as blobs (`docs/spec/overviews.md` §4.7).
 
 `z` is a zoom. Find the footer entry and the report entry whose `zoom` is z,
 not the entry at position z. The column of that level is `levels.l<index>`,
@@ -52,7 +52,7 @@ Density histograms (for the human render gate):
 The tippecanoe PMTiles goldens (`data/goldens/tippecanoe/<id>.pmtiles`,
 flags in the sibling `.flags.txt`) are the baseline. For each zoom z
 in the tippecanoe range, compare against our overview level whose
-`gsd` maps to the same z (mapping per `OVERVIEWS_SPEC`,
+`gsd` maps to the same z (mapping per `docs/spec/overviews.md`,
 `gsd(z) = 40075016.69 / 1024 / 2^z`):
 
 | Metric | tippecanoe side | overview side |

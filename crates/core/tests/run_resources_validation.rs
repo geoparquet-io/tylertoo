@@ -7,7 +7,7 @@ use tylertoo_core::{ConvertOptions, ExportOptions, PyramidOptions, TilesOptions}
 
 /// A configuration whose export rules pass and whose convert rules fail
 /// (`read_batch_size` 0) is refused without building the pool its
-/// `workers` names: nested validation used to apply the export's first.
+/// `workers` names.
 #[test]
 fn a_rejected_configuration_builds_no_pool() {
     let bad_convert = ConvertOptions::default().with_read_batch_size(0);

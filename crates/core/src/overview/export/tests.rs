@@ -353,81 +353,9 @@ fn equivalence_fixture(path: &Path) {
     );
 }
 
-/// Byte-level anchor for the H3(b) export restructure: the whole archive
-/// (header + directory + metadata + tile data) must hash to the value
-/// produced by the pre-refactor per-zoom `BTreeMap` implementation. The
-/// reference hash was captured from that implementation (commit b8a1635)
-/// on this exact fixture before the partitioned-streaming rewrite.
-///
-/// REPIN (issue #112): the MVT winding fix (`orient_polygon_for_mvt` now
-/// emits spec-compliant positive-area exterior rings) intentionally
-/// changed polygon command bytes; the hash was re-captured from the
-/// fixed encoder. The anchor still guards the export restructure — the
-/// partition-invariance test alongside it is unchanged.
-///
-/// REPIN (rename gpq-tiles → tylertoo): the archive metadata embeds
-/// `"generator":"tylertoo"` (was `"gpq-tiles"`) — the only output-bound
-/// byte change from the rename, so the hash was re-captured on the same
-/// fixture. The export logic is unchanged.
-///
-/// REPIN (clustered header flag honesty): the header's `clustered` byte
-/// (offset 96) now reflects the directory's actual offset layout instead
-/// of a hardcoded `true` — this fixture's 13-tile export adds tiles
-/// zoom-by-zoom in row-major order, which is not tile-id order, so the
-/// byte flips `1` -> `0`. Verified this is the *only* byte that moved:
-/// flipping byte 96 of the new archive back to `1` reproduces the prior
-/// hash (`0dfdf8a0bb941a0c`) exactly. No tile data, directory entry, or
-/// metadata byte changed.
-///
-/// REPIN (#506, tile-id-ordered export): tiles are now added to the
-/// writer in ascending PMTiles tile-id (Hilbert) order per zoom instead
-/// of row-major `(x, y)` order, so the on-disk directory and tile-data
-/// layout changes even though the tile *set* does not — hence a new
-/// archive hash. Verified before re-blessing (both checks below already
-/// assert `total_tiles == 13` and every counted tile has features > 0,
-/// so this note only adds the two checks those don't cover):
-/// * `verify_clustered(path)` and `header.clustered` are both now
-///   `true` for this archive (they were both honestly `false` before
-///   #506, per the REPIN note above and `pmtiles_clustered.rs`).
-/// * Per-tile MVT **content** is unchanged: dumping
-///   `z/x/y -> hash(decompressed tile bytes)` for all 13 tiles on this
-///   exact fixture, on the pre-#506 tree and on this tree, produces the
-///   same 13 `(z, x, y)` keys with the same 13 content hashes in both
-///   dumps — the only difference between the two runs is
-///   `clustered: false -> true`. Only the ORDER tiles were written in
-///   (and therefore their byte offsets) changed, not what any tile
-///   contains.
-///
-/// REPIN (#459, tail-directory layout): export now writes the archive in
-/// the tail layout — `header | root | zero padding | tile data @16384 |
-/// metadata | leaves` — so that a checkpoint rewrites only the prefix and
-/// the tail instead of re-copying every tile byte. The *sections* moved;
-/// nothing inside them did. Verified before re-blessing by dumping both
-/// trees on this exact fixture (pre-change `ce11a1d5f51410d2`, this tree
-/// `16b372437283d228`):
-/// * All 13 `z/x/y -> hash(decompressed tile bytes)` pairs are identical,
-///   same 13 keys, same 13 hashes, same lengths.
-/// * The whole **tile-data section** hashes the same on both trees
-///   (`68c6b75f056eb29f`, 1303 bytes) — byte-for-byte, in the same order.
-/// * The root directory (`4e367810b90b24df`) and the compressed metadata
-///   (`4c71bb05cb6e3e99`) are unchanged too; directory entry offsets are
-///   relative to `tile_data_offset`, so moving the section does not
-///   rewrite them.
-/// * `clustered` and `verify_clustered()` are both still `true`.
-///
-/// The only differences: `tile_data_offset` 348 -> 16384, and the file
-/// grows by the 16,201 zero bytes of prefix padding (1651 -> 17852). That
-/// padding is the one slack go-pmtiles' `verify` accepts (verify.go
-/// L84-89) — `pmtiles verify` passes on the new archive.
-///
-/// REPIN (#870, world grid): the clip runs on the Web Mercator plane, so a
-/// segment's cut lies on the straight line a map draws between its ends, not
-/// on the lon/lat one. 10 of the 13 features are unchanged; three lines at
-/// z4 move their cut at the buffer's edge by one unit in y (4/6/7: 2240 ->
-/// 2239, 4/5/7: 2333 -> 2332, 4/4/7: 2385 -> 2384). No vertex of the data
-/// moved, and the tile set and byte count are the same.
-/// The header's bounds then grew by half a grid cell a side, to hold the
-/// unsnapped data; every byte after the header is as before.
+/// Byte-level anchor for the export: the whole archive (header + directory +
+/// metadata + tile data) must hash to the pinned value. Re-pin it only for an
+/// intended output change, and say why in the PR.
 #[test]
 fn export_archive_matches_pre_refactor_reference() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -442,23 +370,10 @@ fn export_archive_matches_pre_refactor_reference() {
         ..Default::default()
     };
     let report = export_pmtiles(tin.path(), tout.path(), &opts).unwrap();
-    // 12 before the tile-buffer fix. The buffer is now the tile pixels it
-    // always claimed to be (8 px = 128 MVT units, not 8), and membership
-    // comes from the buffer-expanded bbox, so one more tile carries seam
-    // overlap and every seam-adjacent tile's bytes change. Re-blessed
-    // deliberately -- this reference guards against UNINTENDED byte drift.
     assert_eq!(report.total_tiles, 13);
     let bytes = std::fs::read(tout.path()).unwrap();
     assert_eq!(
         format!("{:016x}", crate::dedup::TileHasher::hash(&bytes)),
-        // RE-BLESSED (#459): the archive's SECTIONS moved (tail layout),
-        // its contents did not -- the tile-data section, root directory
-        // and metadata all hash the same as before. See the REPIN note
-        // above this test for the full before/after evidence.
-        // #443: default features no longer carry tile-local ids.
-        // RE-BLESSED: gzip moved from zlib-rs to libdeflate (level 6).
-        // The compressed bytes changed; the tiles under them did not
-        // (the same tree with zlib-rs still hashes caf04e1922c86b7b).
         "acc594045c7350e7",
         "archive bytes diverged from the pre-refactor reference"
     );
@@ -529,14 +444,9 @@ fn export_archive_matches_pre_refactor_reference() {
 /// same file-side re-derivation the header's own `clustered` byte is
 /// checked against.
 ///
-/// Since #516 landed, `verify_clustered` *is* the strict walk — every
-/// first-seen offset must equal the running end of the data written so
-/// far, and a repeated offset must name a whole prior tile — so this
-/// test pins the tool's rule through the shared
-/// [`crate::pmtiles_writer::offsets_are_clustered`] predicate rather
-/// than re-implementing it. What remains to check separately is byte
-/// accounting: the predicate proves no entry lands in a gap, not that
-/// the section has no trailing bytes nothing references.
+/// `verify_clustered` proves no entry lands in a gap (#516). What remains to
+/// check separately is byte accounting: that the section has no trailing bytes
+/// nothing references.
 #[test]
 fn export_emits_tiles_in_ascending_tile_id() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -600,12 +510,8 @@ fn export_emits_tiles_in_ascending_tile_id() {
          it is not"
     );
 
-    // ...and the same rule go-pmtiles `verify` is written to express,
-    // pinned through the shared predicate rather than a third hand-rolled
-    // walk (#516 review). Before #516 this test re-implemented the strict
-    // walk because `verify_clustered` was laxer than the tool; #516 made
-    // the library-side helper strict, so the hand-rolled copy would only
-    // drift from the thing it is meant to pin.
+    // ...and the same rule go-pmtiles `verify` is written to express, through
+    // the shared predicate (#516).
     assert!(
         offsets_are_clustered(entries.iter().map(|e| (e.offset, u64::from(e.length)))),
         "out-of-order entry in clustered archive (first tile id {}, z/x/y {:?}): \
@@ -739,8 +645,7 @@ fn auto_partition_wave_memory_preflight() {
     );
     // 1 GiB avail → 512 MiB budget → 8 slots.
     assert_eq!(auto_partition_wave(64, MemoryProfile::Auto, &avail(GIB)), 8);
-    // Very tight RAM floors at MIN, never below (historical width; its
-    // worst-case transient is small and known-safe).
+    // Very tight RAM floors at MIN, never below.
     assert_eq!(
         auto_partition_wave(
             16,
@@ -1895,7 +1800,7 @@ fn small_levels_stay_one_concurrent_group() {
 
 /// #817: a multi-wave level joins the level group before it and its
 /// waves run through the group's pipeline, so the next wave is read
-/// while one encodes; under `bounded` too since #815.
+/// while one encodes.
 #[test]
 fn multi_wave_levels_overlap_their_waves() {
     let input = tempfile::NamedTempFile::new().unwrap();
@@ -2591,11 +2496,7 @@ fn antimeridian_partition_prunes_to_both_sides_only() {
 
 /// #740 (parallelism): the per-row collect work (geometry decode,
 /// property materialization, member routing) must not run serially on
-/// the wave's consumer thread, outside the Rayon pool. On `origin/main`
-/// all of it does: only the clip is parallel, and the profiled collect
-/// keeps about 8 of 64 cores busy (moldova z0-14, 8.5 busy cores while
-/// the consumer is in `collect_wave`, the consumer itself busy 70% of
-/// that wall).
+/// the wave's consumer thread, outside the Rayon pool.
 #[test]
 fn wave_collect_does_no_per_row_work_on_the_consumer_thread() {
     let (run, band_rows) = multi_wave_run();
@@ -4733,8 +4634,7 @@ fn member_bbox(g: &Geometry<f64>) -> TileBounds {
 
 /// #342 reproducer: a cell stored as `x: 178 … 181` overhangs +180. The
 /// 180°–181° part belongs on the west edge of the map, at -180°…-179°.
-/// tippecanoe writes it to z2 tile (0, 1); tylertoo used to clip it away at
-/// the world edge and write no west-edge tile at all.
+/// tippecanoe writes it to z2 tile (0, 1).
 #[test]
 fn overhanging_polygon_wraps_onto_the_west_edge_tile() {
     let opts = ExportOptions::default();
@@ -5316,10 +5216,8 @@ fn zoom_mapping_derives_from_gsd_when_absent() {
     assert_eq!(zoom_for_level(&meta, 1).unwrap(), 8);
 }
 
-/// #371, the `--gsd` door: `zoom_for_level` used to `clamp(0.0, 255.0)`,
-/// so an overview level with a fine enough GSD exported at z255 — past
-/// every shift and `pow` in the tile-id and buffer math — no matter what
-/// `--max-zoom` said. It now errors, naming the GSD and the implied zoom.
+/// #371, the `--gsd` door: an overview level whose GSD implies a zoom past the
+/// ceiling is an error naming the GSD and the implied zoom.
 #[test]
 fn zoom_for_level_rejects_a_gsd_implying_a_zoom_above_the_ceiling() {
     let meta = meta_of(&[
@@ -5354,8 +5252,7 @@ fn zoom_for_level_accepts_the_ceiling_exactly() {
 /// #371: the degenerate GSDs are told apart. `+inf` is infinitely coarse —
 /// it inverts to z = -inf, which is z0, the same floor any too-coarse level
 /// lands on. `0`, `-inf`, a negative GSD and `NaN` are not ground sample
-/// distances at all, and used to be reported (or, for `-inf`, not reported
-/// at all) as "implies zoom 9223372036854775807". A subnormal GSD is a real
+/// distances at all and are rejected as such. A subnormal GSD is a real
 /// one, just far too fine: that stays the ceiling error.
 #[test]
 fn zoom_for_level_sorts_out_the_non_finite_gsds() {
@@ -7489,8 +7386,7 @@ fn disjoint_rings(n: i64, sides: u32) -> Vec<Feature> {
 
 /// A shared dictionary dominates the tile. Proportional cuts alone
 /// approach the cap too slowly to finish within eight encodes.
-/// #873: a drop-valve tile just over its cap used to shed a sliver per
-/// pass and end over the cap after 8 passes; the 0.8 margin finishes it.
+/// #873: the 0.8 margin finishes a drop-valve tile just over its cap.
 #[test]
 fn drop_to_fit_margin_finishes_a_stalling_tile() {
     let mut feats = disjoint_rings(400, 4);
@@ -8957,6 +8853,18 @@ fn packed_pieces_on_a_tile_border_encode_the_same() {
     for kind in 0..3 {
         assert_packing_free(&[(kind, 0.345_678, 0.1, 0.019, 0)], 6000);
     }
+    // Cut on a half tile unit in the buffer north of a tile.
+    let side = 0.008_362_585_952_308_535;
+    assert_packing_free(
+        &[(
+            1,
+            0.357_460_722_294_018_1,
+            0.004_739_519_174_643_046,
+            side,
+            0,
+        )],
+        400,
+    );
 }
 
 /// The encoded tiles of `members` at z10, under a cap that merges.
@@ -9101,7 +9009,7 @@ fn merge_valve_drops_the_last_unmerged_feature_before_merged_coverage() {
 /// #873 review: when the eight proportional cuts leave unmerged features
 /// in a tile that holds merged ones, the rest go too before the extent
 /// drops or merged coverage is touched. 400 multipoints sharing a 20 KB tag
-/// used to outlast the cuts and outrank the merged squares by vertices.
+/// must not outlast the cuts or outrank the merged squares by vertices.
 #[test]
 fn merge_valve_drops_singles_left_after_the_cuts_before_merged_coverage() {
     let mut feats = disjoint_rings(2, 4);
@@ -12011,11 +11919,8 @@ fn export_rejects_a_level_whose_recorded_zoom_is_above_the_ceiling() {
 /// #506 follow-up (F1): the footer's own check only requires `gsd` to
 /// be strictly decreasing across levels, not that the derived ZOOM is
 /// distinct — two GSDs close enough to round to the same integer zoom
-/// both pass it. Pre-#506 this silently wrote that zoom's tiles twice,
-/// clobbering directory entries with no error (both levels shared the
-/// same row-major key); post-#506 it instead trips the writer's
-/// ascending-tile-id `debug_assert!`. Either way it must be a clean,
-/// named `ExportError`, caught before any scan runs.
+/// both pass it. It must be a clean, named `ExportError`, caught before any
+/// scan runs.
 #[test]
 fn export_rejects_levels_whose_derived_zooms_collide() {
     // Guard the fixture's own premise: both GSDs must round to z4 and

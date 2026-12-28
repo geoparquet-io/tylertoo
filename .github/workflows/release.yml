@@ -2,7 +2,7 @@
 # release with prebuilt CLI binaries and notes from CHANGELOG.md.
 #
 # Releases come from `main`. Bump on a release branch, merge the PR, then
-# start this workflow on `main` (see CONTRIBUTING.md, "Releasing"):
+# start this workflow on `main` (see .claude/skills/release/SKILL.md):
 #
 #   gh workflow run release.yml --ref main
 #

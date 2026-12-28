@@ -40,5 +40,4 @@ cat target/hostile_geometry_eval/SCORECARD.md
 orientation) and why there is no degrees-as-is `Wagyu<f64>` column (f64 input
 is snap-rounded to integers).
 
-The decision the scorecard led to is in `corpus/HOSTILE_GEOMETRY.md` and
-`context/ARCHITECTURE.md` ("Clipping engine (#205)").
+The decision the scorecard led to is in `corpus/HOSTILE_GEOMETRY.md`.

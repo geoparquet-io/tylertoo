@@ -101,7 +101,7 @@ fn documented_boundaries() {
         check(2, v).unwrap();
     }
     check(3, 1.0).unwrap();
-    // A negative simplify factor is refused (it used to behave like 0).
+    // A negative simplify factor is refused.
     check(2, -1.0).unwrap();
     check(2, -0.0).unwrap();
 }

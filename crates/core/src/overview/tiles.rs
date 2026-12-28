@@ -2916,7 +2916,7 @@ mod tests {
     }
 
     /// the row pruning, the fingerprinted cut digest and the coarse job's
-    /// ceiling — the three fields callers used to hand-sync.
+    /// ceiling.
     #[test]
     fn the_facade_applies_the_shards_convert_side_consequences() {
         // #771: a coarse job that draws the coverage fill keeps every level.
@@ -3990,7 +3990,7 @@ mod tests {
         );
     }
 
-    /// A convert failure keeps the CLI's historical message shape, with no
+    /// A convert failure keeps the CLI's message shape, with no
     /// duplicated source chain (the message IS the chain).
     #[test]
     fn convert_failure_message_shape() {
@@ -4127,10 +4127,9 @@ mod tests {
         assert!(shard_job(None, 9).check_max_zoom(&up_to(8)).is_ok());
     }
 
-    /// #779: every rule the CLI and the Python bindings used to hold their
-    /// own copy of is `TilesOptions::validate`'s, typed, and runs before any
-    /// input is read — the input below does not exist, and the facade
-    /// refuses each configuration without reaching it.
+    /// #779: every option rule is `TilesOptions::validate`'s, typed, and runs
+    /// before any input is read — the input below does not exist, and the
+    /// facade refuses each configuration without reaching it.
     #[test]
     fn validate_owns_every_frontend_rule_before_any_read() {
         use crate::overview::cluster::{AccumulateOp, AccumulateSpec};
@@ -4154,8 +4153,7 @@ mod tests {
 
         type Case = (TilesOptions, fn(&TilesError) -> bool);
         let cases: Vec<Case> = vec![
-            // #433 (1e37cbe): the export knobs that need no file, formerly
-            // re-checked through a throwaway ExportOptions in the CLI.
+            // #433: the export knobs that need no file.
             (
                 TilesOptions {
                     export: ExportOptions {
@@ -4166,8 +4164,7 @@ mod tests {
                 },
                 |e| matches!(e, TilesError::Config(ConfigError::InvalidExtent { .. })),
             ),
-            // #427 (492502f): the spill directory, formerly the CLI's
-            // `check_spill_dir`.
+            // #427: the spill directory.
             (
                 TilesOptions {
                     convert: ConvertOptions {
@@ -4185,8 +4182,7 @@ mod tests {
                     )
                 },
             ),
-            // #428 (b8fa58a): a NaN class rank, formerly refused only by
-            // the CLI's and Python's parsers.
+            // #428: a NaN class rank.
             (
                 TilesOptions {
                     convert: ConvertOptions {
@@ -4208,8 +4204,7 @@ mod tests {
                     )
                 },
             ),
-            // Q1: --class-rank with --sort-key, formerly a CLI bail and a
-            // Python check ("also enforced in core" — now only there).
+            // Q1: --class-rank with --sort-key.
             (
                 TilesOptions {
                     convert: ConvertOptions {
@@ -4223,8 +4218,7 @@ mod tests {
                 },
                 |e| matches!(e, TilesError::Convert(ConvertError::RankingConflict)),
             ),
-            // Q4: accumulate without cluster, formerly a CLI bail and a
-            // Python check; now refused before the input is opened.
+            // Q4: accumulate without cluster.
             (
                 TilesOptions {
                     convert: ConvertOptions {
@@ -4289,9 +4283,8 @@ mod tests {
                     )
                 },
             ),
-            // #498: a hand-written range beside a shard job, formerly a clap
-            // `conflicts_with` only, silently resolved in core. A data shard
-            // and the coarse job alike.
+            // #498: a hand-written range beside a shard job, a data shard and the
+            // coarse job alike.
             (
                 TilesOptions {
                     export: ExportOptions {
@@ -4330,8 +4323,8 @@ mod tests {
                     )
                 },
             ),
-            // #498/#709: a coarse job whose pivot sits at its minimum zoom
-            // owns nothing, formerly the CLI's `resolve_shard_job` only.
+            // #498/#709: a coarse job whose pivot sits at its minimum zoom owns
+            // nothing.
             (
                 TilesOptions {
                     shard: Some(shard_job(None, 0)),

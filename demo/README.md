@@ -11,7 +11,7 @@ tippecanoe does not read GeoParquet, let alone filter a remote collection
 while tiling it.
 
 - **Historical measurements and findings:** see the
-  [archived demo results](../context/archive/bench/demo-RESULTS.md). For current
+  [archived demo results](https://github.com/geoparquet-io/tylertoo/blob/340a1103/context/archive/bench/demo-RESULTS.md). For current
   measurements, see the [benchmarks page](https://geoparquet-io.github.io/tylertoo/benchmarks/).
 - The docs site no longer hosts an interactive viewer for this archive. Drop
   the public URL below onto [pmtiles.io](https://pmtiles.io/) to view it.
@@ -61,6 +61,5 @@ once (~1×, spilled locally) and never touched the other 948.
 
 The z0–7 point band bypasses the polygon visibility gate (a dot is always
 visible), so even z0 renders — the previous polygon-only pyramid's z0 was
-empty. Clipping and simplification differ from tippecanoe by design — see
-[`context/ARCHITECTURE.md`](../context/ARCHITECTURE.md). This demonstrates a
+empty. Clipping and simplification differ from tippecanoe by design. This demonstrates a
 *pipeline and its output*, not byte-identical tiling.

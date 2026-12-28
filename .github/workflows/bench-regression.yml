@@ -9,7 +9,7 @@
 #                      before HEAD on main, or the merge-base with origin/main
 #                      on another branch.
 #
-# See DEVELOPMENT.md, "Criterion regression gate", for thresholds and use.
+# See scripts/criterion_gate.py for thresholds and DEVELOPMENT.md for use.
 
 name: Bench regression
 

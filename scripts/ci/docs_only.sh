@@ -16,7 +16,7 @@
 
 set -euo pipefail
 
-docs_re='^(docs/|context/|\.vale/|corpus/.*\.md$|[^/]+\.md$|mkdocs\.yml$|proselint\.json$)'
+docs_re='^(docs/|\.vale/|corpus/.*\.md$|[^/]+\.md$|mkdocs\.yml$|proselint\.json$)'
 
 seen=0
 while IFS= read -r path; do

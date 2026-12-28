@@ -1500,9 +1500,8 @@ mod tests {
     }
 
     /// Of two outer candidates that both beat the nearest ring's best, the
-    /// nearer wins whatever its ring order. The pre-#610 ring search
-    /// compared ring-`r + 1` cells against the ring-`r` best only, so here it
-    /// picked the LAST beater, cell (2, 0), over the nearer cell (2, -1).
+    /// nearer wins whatever its ring order (#610): here cell (2, -1), over (2,
+    /// 0).
     #[test]
     fn nearest_present_picks_nearest_of_outer_ring_candidates() {
         let features = vec![
@@ -1748,8 +1747,8 @@ mod tests {
         assert!(checked > 10_000, "only {checked} orphans checked");
     }
 
-    /// The tables as they were built before #980: each point joins the
-    /// cluster of its cell's winner, and singletons go at the end.
+    /// The reference tables: each point joins the cluster of its cell's winner,
+    /// and singletons go at the end.
     fn reference_table(
         features: &FeatureTable,
         present: &dyn Fn(usize) -> bool,

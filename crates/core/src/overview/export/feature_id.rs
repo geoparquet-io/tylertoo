@@ -26,7 +26,7 @@
 //! parsed: a string id column (Overture's GERS ids, for example) has no
 //! lossless `u64` form, and a float column's integrality is a per-value
 //! accident. Cast such a column to an integer first (`gpio`, or DuckDB's
-//! `CAST(col AS UBIGINT)` / a hash) -- see `context/ARCHITECTURE.md`.
+//! `CAST(col AS UBIGINT)` / a hash).
 
 use std::fmt;
 

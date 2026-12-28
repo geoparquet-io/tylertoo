@@ -1574,7 +1574,7 @@ mod tests {
         Geometry::Point(Point::new(x, y))
     }
 
-    /// STOP-RULE.md's counterexample: the z6 tile holding `w` shows the same
+    /// The z6 tile holding `w` shows the same
     /// points as the canonical band, but at z8 `w` absorbs the laddered
     /// `q1`, `q2` (entry z10) that sit just outside the z6 tile's buffer, so
     /// stopping at z6 would serve the wrong cluster and the wrong sums.

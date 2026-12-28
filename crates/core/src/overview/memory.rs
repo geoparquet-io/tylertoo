@@ -42,9 +42,6 @@ const READ_SHARE: f64 = 0.10;
 
 /// What each extra column-split decode thread adds to resident memory
 /// (#876), on top of the read-ahead: allocator retention, not decoded data.
-/// Measured on Overture places (53 columns, 4 readers x 3 extra threads):
-/// pass 2's peak rose 192-300 MiB with the split, about 20 MiB per thread,
-/// and fell below main's with `MIMALLOC_PURGE_DELAY=0`.
 const READ_DECODE_THREAD_BYTES: u64 = 24 << 20;
 
 /// Most batches `bounded` keeps in flight through pass 2's read channel and
@@ -494,7 +491,7 @@ impl MemoryBudget {
     }
     /// Row groups the writer may encode at once (#296, #545), per
     /// [`fit`](Self::fit): the pool's threads wanted, [`ENCODE_FLOOR`]
-    /// (#545's measured floor, main's `bounded` cap) at the floor, priced at
+    /// (#545) at the floor, priced at
     /// one row group held as Arrow plus its encoded chunks. The grant stays
     /// charged for the run: the writer encodes until it finishes.
     pub(super) fn encode_concurrency(
@@ -666,8 +663,7 @@ mod tests {
     }
 
     /// #852: an output row is priced at the footers' decoded row when it is
-    /// known, not at its geometry alone (119 B/row on Overture segments,
-    /// where it measured 987 B/row and the footers said 988).
+    /// known, not at its geometry alone.
     #[test]
     fn a_footer_row_prices_an_output_row_over_the_geometry_model() {
         let row = |footer| MemoryBudget::with_available(None).output_row_bytes(Some(119), footer);
@@ -747,12 +743,7 @@ mod tests {
     /// #716: the pass-2 compute window is resident at the same time as the
     /// read-ahead, the drain's encodes and the sink, so choosing it has to
     /// charge the run's budget; every phase sized after it must see what is
-    /// left. On main each of those phases takes its own slice of the same
-    /// allowance and nothing sums them. Profiled pre-#851 (`.788/PROFILE-LOG.md`):
-    /// Moldova `--profile bounded`, window 8 against window 1: +230 MiB live
-    /// heap (dhat, 8 threads) and +421 MiB anonymous RSS (64 threads); NZ
-    /// parcels under a 2 GiB budget peaked at 1,472 MiB anonymous against a
-    /// 1,229 MiB allowance.
+    /// left.
     #[test]
     fn the_compute_window_is_reserved_from_the_run_budget() {
         let available = 16u64 << 30;
@@ -838,14 +829,7 @@ mod tests {
     }
 
     /// #545: under `auto` the writer's encode concurrency comes from the
-    /// budget, not a fixed figure. On main, `bounded` encoded at most 4 row
-    /// groups at once and `auto` the whole pool, whatever the budget.
-    /// Profiled (`.788/PROFILE-LOG.md`, 64 threads, glibc): the drain is 38%
-    /// of pass 2's wall on Moldova and 39% on NZ parcels at 4 encodes,
-    /// against 14% at the full pool on the same Moldova output, while the
-    /// drain thread itself holds 1.1% of the CPU samples: it waits on the
-    /// capped encodes. #545's own A/B kept 4 as the floor and asked for the
-    /// count to come from the memory probe. `bounded` keeps main's 4
+    /// budget, not a fixed figure. `bounded` keeps the floor of 4
     /// (`every_profile_grants_by_one_rule`).
     #[test]
     fn bounded_encode_concurrency_comes_from_the_budget() {
@@ -864,7 +848,7 @@ mod tests {
             resolve(MemoryBudget::with_available(Some(64 << 30)), 16, row_group),
             16
         );
-        // Tight memory: never below #545's measured floor of 4 ...
+        // Tight memory: never below the floor of 4 ...
         assert_eq!(
             resolve(MemoryBudget::with_available(Some(256 << 20)), 16, row_group),
             4

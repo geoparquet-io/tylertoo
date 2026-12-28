@@ -51,8 +51,7 @@
 # affected measurements below. Moldova and fieldmaps-boundaries remain
 # informational.
 #
-# The recurring divergences behind the bands, all in context/ARCHITECTURE.md
-# "Known Divergences from Tippecanoe":
+# The recurring divergences behind the bands:
 #
 #   (A) Sub-pixel geometry at coarse zooms. tippecanoe's tiny-polygon
 #       reduction emits placeholder squares for polygons below 2 tile

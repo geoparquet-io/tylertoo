@@ -1,10 +1,8 @@
 //! Input-source abstraction: local files or remote objects (issue #210).
 //!
-//! The overview converter historically opened its input with
-//! [`std::fs::File`]. This module generalizes that to an [`InputSource`]
-//! that can also point at an object in remote storage (`s3://`, `https://`,
-//! `http://`, `gs://`), served to the existing *synchronous* parquet reader
-//! plumbing through the [`tylertoo_io::ChunkReader`] trait:
+//! An input is an [`InputSource`]: a local file, or an object in remote storage
+//! (`s3://`, `https://`, `http://`, `gs://`) served to the *synchronous*
+//! parquet reader plumbing through the [`tylertoo_io::ChunkReader`] trait:
 //!
 //! - the parquet footer is fetched with range requests,
 //! - each column chunk of each *selected* row group is fetched as ONE byte
@@ -297,7 +295,7 @@ pub struct FetchStats {
 /// disk spill, and cached footer of the original.
 #[derive(Debug, Clone)]
 pub enum InputSource {
-    /// A local filesystem path (the historical behavior).
+    /// A local filesystem path.
     Local(PathBuf),
     /// A remote object read over range requests.
     #[cfg(feature = "remote")]
@@ -1799,17 +1797,12 @@ pub(crate) mod remote {
                 ranges.sort_by_key(|r| r.start);
                 ranges
             });
-            // Size the chunk-cache eviction budget to the largest row group's
-            // working set (#261). The arrow reader interleaves a row group's
-            // projected column chunks across batches, so if their combined size
-            // exceeds the cache the reader thrashes — a chunk is evicted and
-            // re-fetched on the next batch. A remote input whose geometry
-            // column chunk alone dwarfs the 256 MiB floor then re-fetches that
-            // chunk on every page read (measured 96× on fieldmaps-adm4, whose
-            // 3 row groups each carry a 1.3 GiB geometry chunk). Holding one
-            // row group's chunks resident bounds the fetch to ≈ 1× per pass;
-            // memory stays O(largest row group), which the whole-chunk fetch
-            // already materializes to serve a range.
+            // Size the chunk-cache eviction budget to the largest row group's working
+            // set (#261). The arrow reader interleaves a row group's projected column
+            // chunks across batches, so if their combined size exceeds the cache, a
+            // chunk is evicted and re-fetched on the next batch. Memory stays O(largest
+            // row group), which the whole-chunk fetch already materializes to serve a
+            // range.
             let max_row_group: u64 = metadata
                 .metadata()
                 .row_groups()
@@ -2635,8 +2628,7 @@ pub(crate) mod remote {
         /// bomb rather than a sweep point.
         pub(super) const COALESCE_MAX: u64 = 1024 * 1024 * 1024;
 
-        /// The resolved staging knobs. Defaults are the constants that were
-        /// hardcoded before #290's minimum landed.
+        /// The resolved staging knobs.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) struct StagingTunables {
             /// Ceiling on in-flight row-group spans ([`CONCURRENCY_VAR`]).
@@ -3067,13 +3059,10 @@ pub(crate) mod remote {
     /// Stage several remote parts' plans at once (pass 0, #727 §2).
     ///
     /// Every request of every part goes into ONE queue, in part then file
-    /// order, so concurrency spans parts: a prefix of many small parts no
-    /// longer pays one round trip per part in series. A request is admitted
+    /// order, so concurrency spans parts. A request is admitted
     /// while fewer than the concurrency ceiling are in flight and the bytes
     /// in flight stay within the memory budget, and always when nothing is
     /// in flight (so a request larger than the budget still runs, alone).
-    /// This replaces the per-part `budget / largest span` concurrency, under
-    /// which one large span throttled every other span of its part.
     /// `budget` (a memory-budget grant, #788, or
     /// [`super::unbudgeted_stage_admission`]) is the admission's byte budget.
     pub(crate) fn stage_parts(
@@ -3236,10 +3225,9 @@ pub(crate) mod remote {
     /// The in-memory [`ChunkCache`] holds only one row group's working set, so
     /// across the streaming pipeline's multiple passes (assign, coarse levels,
     /// finest streamed last) a chunk evicted from memory is otherwise
-    /// re-fetched over the network — paying remote bandwidth 2–3× for the bulk
-    /// of the file (measured 3.0× on fieldmaps-adm4). Spilling every fetched
-    /// chunk to a local temp file and draining re-reads from disk bounds remote
-    /// traffic to ≈1× the object, regardless of pass or level count.
+    /// re-fetched over the network. Spilling every fetched chunk to a local
+    /// temp file and draining re-reads from disk bounds remote traffic to ≈1×
+    /// the object, regardless of pass or level count.
     ///
     /// The temp file is anonymous ([`tempfile::tempfile`]): it is unlinked on
     /// creation, so it never appears in the filesystem and the OS reclaims its
@@ -3454,9 +3442,7 @@ pub(crate) mod remote {
     /// `cap` is the eviction budget. It starts at the [`CHUNK_CACHE_MAX_BYTES`]
     /// floor and is raised at open time to the largest row group's working set
     /// ([`RemoteSource::open_builder`]) so that a row group whose column chunks
-    /// exceed the floor is never evicted mid-read — the fix for issue #261,
-    /// where a >256 MiB geometry chunk was evicted on insert and re-fetched
-    /// on every page read (measured 96× re-fetch on a vertex-heavy input).
+    /// exceed the floor is never evicted mid-read (#261).
     #[derive(Debug)]
     struct ChunkCache {
         entries: std::collections::HashMap<u64, (Range<u64>, Bytes)>,
@@ -5355,8 +5341,7 @@ mod tests {
         assert!(msg.contains("s3://"), "message lists alternatives: {msg}");
     }
 
-    /// #452: a missing input used to surface as a bare "io error: No such
-    /// file or directory", with nothing saying which file.
+    /// #452: the error for a missing input says which file.
     #[test]
     fn opening_a_missing_file_names_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -5800,12 +5785,9 @@ mod tests {
             buf
         }
 
-        /// #261 regression: when a row group's working set exceeds the chunk
-        /// cache floor, a single in-order read must still move ≈ the object's
-        /// bytes, not re-fetch the wide column per page. With a tiny `cap_base`
-        /// the pre-fix cache evicted the wide chunk on insert and re-fetched it
-        /// on every page read (measured 96× on a vertex-heavy input); the
-        /// footer-sized cap keeps the row group's chunks resident.
+        /// #261 regression: when a row group's working set exceeds the chunk cache
+        /// floor, a single in-order read must still move ≈ the object's bytes, not
+        /// re-fetch the wide column per page.
         #[test]
         fn oversized_row_group_is_not_refetched_per_page() {
             let bytes = two_column_multipage_parquet(4096);
@@ -5831,14 +5813,8 @@ mod tests {
             );
         }
 
-        /// #219: across multiple passes over a remote input, each byte must
-        /// move over the network at most once. The streaming converter reads
-        /// the input several times (assign pass, coarse-level pass, finest
-        /// streamed last); the in-memory chunk cache holds only one row group's
-        /// working set, so without a local spill each pass re-fetches the bulk
-        /// of the file (measured 3.0× on fieldmaps-adm4). The disk spill drains
-        /// re-reads from local disk, bounding remote traffic to ≈1× the object
-        /// regardless of pass count. With a `cap_base` far below one row group
+        /// #219: across multiple passes over a remote input, each byte must move
+        /// over the network at most once. With a `cap_base` far below one row group
         /// the in-memory cache cannot bridge passes, so only the spill keeps the
         /// ratio down.
         #[test]

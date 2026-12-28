@@ -61,7 +61,7 @@ for src in "${INPUTS[@]}"; do
   fi
 
   echo ">> [$id] hilbert sort + bbox covering"
-  # GeoParquet 1.1 per OVERVIEWS_SPEC (2.0 variant later).
+  # GeoParquet 1.1 per docs/spec/overviews.md (2.0 variant later).
   gpio sort hilbert "$src" "$out" \
     --add-bbox \
     --geoparquet-version 1.1 \

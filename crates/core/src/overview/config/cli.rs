@@ -24,8 +24,8 @@ pub enum SizeParseError {
 
 /// Parse `<integer>[K|KB|M|MB|G|GB]` (case-insensitive) to bytes.
 ///
-/// The suffix multiplication is checked (#432): `99999999999999999G` used to
-/// wrap in release builds and be accepted as a small byte count.
+/// The suffix multiplication is checked (#432), so `99999999999999999G` is
+/// refused rather than wrapped to a small byte count.
 ///
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
@@ -63,8 +63,8 @@ pub fn size_ceiling_hint(err: SizeParseError) -> String {
 
 /// Parse a human-readable byte size (e.g., "500K", "1M", "2G") as usize.
 ///
-/// A plain integer with no suffix is interpreted as raw bytes, so callers that
-/// previously passed a byte count (e.g. `--tile-size-limit 500000`) keep working.
+/// A plain integer with no suffix is interpreted as raw bytes (e.g.
+/// `--tile-size-limit 500000`).
 ///
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.

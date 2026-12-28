@@ -53,7 +53,7 @@ use crate::overview::convert::BboxQuery;
 /// of local parquet partitions read as one logical dataset.
 #[derive(Debug)]
 pub enum ConvertSource {
-    /// A single parquet file or remote object (the historical input shape).
+    /// A single parquet file or remote object.
     Single(SingleSource),
     /// An ordered, validated set of local parquet partitions.
     Multi(MultiSource),
@@ -1060,10 +1060,8 @@ impl ConvertSource {
     ///
     /// `column` indexes the schema this source exposes, as a
     /// [`ReadPlan::projection`] does. Pass 1 reports this as the geometry
-    /// column's weight (#305). It used to sum the Arrow memory of every batch
-    /// it read, but that counts buffer capacity, and a zero-copy slice counts
-    /// its parent's whole buffer, so the total depended on how the rows were
-    /// read and spliced (#717). Footer bytes cannot.
+    /// column's weight (#305). It comes from the footer, so it does not depend
+    /// on how the rows were read (#717).
     ///
     /// # Errors
     ///
@@ -2311,7 +2309,7 @@ pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, InputError> {
 /// multi-partition generalization of "the input file's stem":
 ///
 /// - single file (local path or nonexistent-yet path) → file stem
-///   (historical behavior; also what a `--files-from` manifest path gives:
+///   (also what a `--files-from` manifest path gives:
 ///   the manifest file's stem);
 /// - existing local directory → the directory's last path segment,
 ///   verbatim (a dotted directory name is a name, not an extension);
@@ -3785,8 +3783,8 @@ b.parquet
 
     // --- layer-name derivation (v0.7 PR-C) ------------------------------------
 
-    /// Single files (local or nonexistent-yet paths) keep the historical
-    /// behavior: the file stem, `"layer"` when there is none.
+    /// Single files (local or nonexistent-yet paths) give the file stem,
+    /// `"layer"` when there is none.
     #[test]
     fn layer_name_single_file_is_stem() {
         assert_eq!(derive_layer_name("/data/buildings.parquet"), "buildings");
@@ -3851,7 +3849,7 @@ b.parquet
         assert_eq!(derive_layer_name("https://host/api/download/42"), "42");
     }
 
-    /// Degenerate inputs sanitize to the historical `"layer"` fallback.
+    /// Degenerate inputs give the `"layer"` fallback.
     #[test]
     fn layer_name_degenerate_falls_back() {
         assert_eq!(derive_layer_name(""), "layer");
@@ -3973,9 +3971,8 @@ b.parquet
     }
 }
 
-/// Remote staging counters (#788 track R: #400, #727, #544). Each test pins
-/// one count the single staging plan must hit; on `origin/main` (cb1bdfc) the
-/// first four fail and the last passes (it is the premise #544 rests on).
+/// Remote staging counters (#400, #727, #544). Each test pins one count the
+/// single staging plan must hit.
 #[cfg(all(test, feature = "remote"))]
 mod staging_counter_tests {
     use super::*;

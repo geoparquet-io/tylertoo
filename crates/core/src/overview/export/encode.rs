@@ -619,10 +619,8 @@ pub(super) fn fill_features(
 /// Tile-byte allowance for a tile's #750 fill: a quarter of its size limit,
 /// with a compressed limit read as about twice that many raw bytes. This is
 /// separate from the memory workspace granted under `MemoryPhase::Fill`.
-/// Unlimited without a limit. At half the limit the size valve ran up to
-/// ten passes per dense tile squeezing the tile's own features into the
-/// rest, each pass re-encoding the whole tile; at a quarter, coverage on FTW
-/// Moldova was the same and the export 27% faster.
+/// Unlimited without a limit. A larger share costs the size valve more passes
+/// per dense tile.
 pub(super) fn fill_tile_bytes(opts: &ExportOptions) -> usize {
     let raw = opts.tile_size_limit.filter(|&l| l > 0);
     let gz = opts

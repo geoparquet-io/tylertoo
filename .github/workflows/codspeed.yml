@@ -34,7 +34,7 @@
 # memory-bandwidth or thread-scaling changes that only show up in time.
 #
 # Auth: OIDC (`id-token: write`), no token secret; this needs the CodSpeed
-# GitHub app installed on the repo. See DEVELOPMENT.md, "CodSpeed".
+# GitHub app installed on the repo. See DEVELOPMENT.md, "Benchmarks".
 
 name: CodSpeed
 
