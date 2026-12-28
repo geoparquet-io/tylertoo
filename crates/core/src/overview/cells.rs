@@ -304,8 +304,10 @@ impl CellSystem {
         let res = match self {
             Self::Grid => return None,
             Self::S2 => {
-                let cell = s2::cellid::CellID(id);
-                cell.is_valid().then(|| cell.level() as u8)?
+                // `CellID::is_valid` overflows on 1 << 63. One of six faces,
+                // then two bits a level, ended by a 1.
+                let zeros = id.trailing_zeros() as u8;
+                (id >> 61 < 6 && zeros <= 60 && zeros % 2 == 0).then(|| 30 - zeros / 2)?
             }
             Self::H3 => self.id_resolution(id)?,
             // The world cell (-1) is no `u8`.
@@ -2692,6 +2694,18 @@ mod tests {
                 fails(strings(&[Some(id)]), one.clone(), system, "not a cell of");
             }
         }
+        fails(
+            strings(&[Some("8")]),
+            one.clone(),
+            CellSystem::S2,
+            "not a cell of s2",
+        );
+        fails(
+            ints(&[Some(i64::MIN)]),
+            one.clone(),
+            CellSystem::S2,
+            "not a cell of s2",
+        );
         let signed = format!("+{at5}");
         fails(
             strings(&[Some(&signed)]),
