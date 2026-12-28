@@ -155,7 +155,15 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::Te
     if !dir.exists() {
         std::fs::create_dir(dir).map_err(|e| bad(format!("cannot create the directory: {e}")))?;
     }
-    for old in old_entries(dir)? {
+    let old = entries(dir).map_err(|e| bad(e.to_string()))?;
+    let foreign = |entry: &&std::fs::DirEntry| !is_ours(&entry.file_name().to_string_lossy());
+    if let Some(entry) = old.iter().find(foreign) {
+        return Err(bad(format!(
+            "the directory holds {:?}, which no plan has; give it a directory of its own",
+            entry.file_name()
+        )));
+    }
+    for old in old {
         if old.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
             remove(&old).map_err(|e| bad(e.to_string()))?;
         }
@@ -165,22 +173,9 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::Te
     work.tempdir_in(dir).map_err(|e| bad(e.to_string()))
 }
 
-/// What earlier runs left in `dir`, the index first, or a refusal if it holds
-/// anything else.
-fn old_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, TilesError> {
-    let bad = |what: String| refused("save-plan", dir, what);
-    let io = |e: std::io::Error| bad(e.to_string());
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(io)? {
-        let entry = entry.map_err(io)?;
-        if !is_ours(&entry.file_name().to_string_lossy()) {
-            return Err(bad(format!(
-                "the directory holds {:?}, which no plan has; give it a directory of its own",
-                entry.file_name()
-            )));
-        }
-        found.push(entry);
-    }
+/// The entries of `dir`, the index first.
+fn entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     found.sort_by_key(|entry| entry.file_name() != INDEX);
     Ok(found)
 }
@@ -234,12 +229,12 @@ pub(super) fn finish(
     };
     let json = serde_json::to_string_pretty(&index).map_err(|e| io(e.into()))?;
     std::fs::write(work.join(INDEX), format!("{json}\n")).map_err(io)?;
-    for old in old_entries(dir)? {
-        // `work`, and this run's other temporary files if it keeps them here.
-        if old.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
-            continue;
+    for old in entries(dir).map_err(io)? {
+        // This run may keep its temporary files here too, `work` among them.
+        let name = old.file_name().to_string_lossy().into_owned();
+        if is_ours(&name) && !name.starts_with(TEMP_PREFIX) {
+            remove(&old).map_err(io)?;
         }
-        remove(&old).map_err(io)?;
     }
     for (i, layer) in staged.iter_mut().enumerate() {
         layer.path = file(dir, i, "rows");

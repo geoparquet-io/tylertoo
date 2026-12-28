@@ -323,7 +323,14 @@ fn a_job_without_any_layer_is_empty() {
 /// reads after the plan is finished.
 #[test]
 fn the_plan_directory_can_be_the_spill_directory() {
-    let fleet = Fleet::new(write_uneven);
+    // A null geometry far enough down that the layer's losses go to a file.
+    let fleet = Fleet::new(|path| {
+        let square = |i: u32| square(f64::from(i % 300) - 150.0, f64::from(i / 300), 0.4);
+        let mut geoms: Vec<_> = (0..1100).map(|i| Some(square(i).into())).collect();
+        geoms.push(None);
+        let crops = StringArray::from(vec!["wide"; geoms.len()]);
+        write_input_with_column(path, &geoms, "crop", Arc::new(crops), Some(200));
+    });
     std::fs::create_dir(fleet.at("plan")).unwrap();
     let mut options = fleet.job(None, "plan");
     fleet.run("apart", &fleet.job(None, "other")).unwrap();
