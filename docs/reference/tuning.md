@@ -135,8 +135,9 @@ before choosing a profile to reduce bytes.
 [`--cluster`](cli.md#option-cluster) combines points within a thinning cell and adds `point_count`.
 Use [`--accumulate-attribute`](cli.md#option-accumulate-attribute) for numeric aggregates and [`--cluster-categories`](cli.md#option-cluster-categories)
 for category counts. An integer `sum` is 64-bit, regardless of source width.
-Sums are added as doubles, so they can round past 2^53. At the 64-bit limit, the run
-stops and asks you to cast the column to DOUBLE.
+Sums are added as doubles, so adding values past 2^53 can round the result. If the
+rounded sum reaches the 64-bit limit, the run stops and asks you to cast the column to
+DOUBLE.
 The representative keeps its location and other
 attributes. Lines and polygons are not point clusters.
 
