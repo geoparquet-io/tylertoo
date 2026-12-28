@@ -36,7 +36,7 @@ Lines keep a simplify factor of 1 because dense contour lines get holes at 0.5.
 | Default | Why |
 | --- | --- |
 | [`--point-thinning`](cli.md#option-point-thinning) is 16 with [`--cluster`](cli.md#option-cluster) | Clusters need larger cells to hold more than a few points |
-| [`--polygon-visibility 2`](cli.md#option-polygon-visibility) | Simplification already collapses smaller polygons, so a higher gate only replaces more outlines with placeholder squares |
+| [`--polygon-visibility 2`](cli.md#option-polygon-visibility) | A higher gate replaces more outlines with placeholder squares, and a lower one keeps more outlines |
 | [`--drop-rate`](cli.md#option-drop-rate) thins points only | Removing a polygon leaves a hole, and removing a line breaks a network |
 | [`--max-tile-size`](cli.md#option-max-tile-size) is 2 MiB and [`--max-compressed-tile-size`](cli.md#option-max-compressed-tile-size) is 500 KiB | The compressed cap is tippecanoe's; the raw cap limits what a browser must decode |
 | [`--coverage-fill`](cli.md#option-coverage-fill) is off | It makes exports slower and larger, and can overdraw scattered fields |
