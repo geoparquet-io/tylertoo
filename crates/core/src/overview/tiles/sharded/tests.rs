@@ -233,6 +233,8 @@ fn a_build_of_other_input_or_options_is_refused() {
     run.options.convert.workers = Some(3);
     run.options.convert.profile = MemoryProfile::Bounded;
     run.options.convert.in_flight_batches = 1;
+    run.options.convert.read_batch_size = 7;
+    run.options.temp_compression = crate::OverviewCodec::Zstd;
     run.options.export.partition_wave = 1;
     let prepared = run.prepare().unwrap();
     assert_eq!(prepared.build.options().convert.workers, Some(3));
@@ -568,7 +570,8 @@ fn a_job_clears_what_its_last_run_left() {
     std::fs::write(left.join("overview"), "half").unwrap();
     std::fs::write(spill.join("mine"), "").unwrap();
     drop(prepared);
-    // A rerun knows the build's files as its own.
+    // A rerun knows the build's files as its own, one with other options too.
+    run.options.export.extent = 2048;
     run.prepare().unwrap();
     run.job(Job::Coarse).unwrap();
     let names: Vec<_> = std::fs::read_dir(&spill)

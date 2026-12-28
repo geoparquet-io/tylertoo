@@ -375,7 +375,9 @@ impl Build {
         convert.spill_dir = free.spill_dir;
         convert.in_flight_batches = free.in_flight_batches;
         convert.read_workers = free.read_workers;
+        convert.read_batch_size = free.read_batch_size;
         convert.remote_staging = free.remote_staging;
+        same.options.temp_compression = TilesOptions::default().temp_compression;
         same.options.export.partition_wave = crate::ExportOptions::default().partition_wave;
         let mut same = serde_json::to_value(&same).expect("it was read from JSON");
         same["id"].take();
@@ -698,6 +700,8 @@ impl Prepared {
         self.lock = Some(lock(dir, LOCK, "another run is building it")?);
         if dir.join(BUILD).exists() {
             let there = Build::load(dir)?;
+            // Also where this build replaces it, to clear its temporary files.
+            self.build.id = there.id;
             let differs = first_difference(&there.identity(), &self.build.identity())
                 .map(|field| format!("{field} is not what it was"))
                 .or_else(|| changed(&there.fingerprint, &self.build.fingerprint));
@@ -716,8 +720,6 @@ impl Prepared {
                 // It has built nothing: a corrected command takes its place.
                 let _held = self.hold(Job::Coarse)?;
                 remove_ours(dir, true).map_err(io)?;
-            } else {
-                self.build.id = there.id;
             }
         }
         let text = serde_json::to_string_pretty(&self.build)

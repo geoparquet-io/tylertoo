@@ -1122,7 +1122,10 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
     let mut unplanned = Vec::new();
     // What the layers without a report of their own have to say.
     let mut unreported = Vec::new();
-    for (i, layer) in layers.staged.iter().enumerate() {
+    // Each staged copy goes once its layer is tiled: together they are as
+    // large as the input.
+    let copies: Vec<_> = layers.staged.iter_mut().map(|l| l.temp.take()).collect();
+    for ((i, layer), _copy) in layers.staged.iter().enumerate().zip(copies) {
         if !layer.planned {
             tiled.empty_layers.push(layer.name.clone());
             continue;

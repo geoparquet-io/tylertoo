@@ -393,6 +393,17 @@ fn a_plan_of_another_run_is_refused() {
     refused(&|_| (), "mtime");
 }
 
+/// The join needs the room that the layers' copies of the input took.
+#[test]
+fn the_staged_copies_are_gone_before_the_join() {
+    let fleet = Fleet::new(write_uneven);
+    let source = fleet.input().source().unwrap();
+    let mut layers = Layers::of(&source, &fleet.options, &fleet.at("out")).unwrap();
+    assert!(layers.staged.iter().all(|layer| layer.path.exists()));
+    let _tiled = tile_layers(&mut layers, &fleet.options).unwrap();
+    assert!(!layers.staged.iter().any(|layer| layer.path.exists()));
+}
+
 /// A run that fails leaves the plan of an earlier one as it was.
 #[test]
 fn a_failed_run_keeps_the_earlier_plan() {
