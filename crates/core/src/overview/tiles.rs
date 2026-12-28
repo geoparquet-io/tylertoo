@@ -2060,8 +2060,11 @@ fn write_coarse_plan(
     job.apply_selection(&mut convert);
     let convert = resolve_on_source(source, Some(job), Cow::Owned(convert))?;
     if convert.save_plan.is_some() {
-        super::convert::write_convert_plan_recorded(source, &convert, diagnostics)
+        // The plan keeps what it finds, which the cells may have found too.
+        let own = crate::diagnostics::Diagnostics::default().logging_with(diagnostics);
+        super::convert::write_convert_plan_recorded(source, &convert, &own)
             .map_err(TilesError::Convert)?;
+        diagnostics.extend(own.snapshot());
     }
     Ok(())
 }

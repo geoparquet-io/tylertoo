@@ -130,17 +130,18 @@ fn the_jobs_report_what_the_plan_found() {
             .map(|i| Some(geo::Point::new(f64::from(i) * 8.0 - 160.0, 10.0).into()))
             .collect();
         geoms.push(Some(geo::Point::new(500.0, 10.0).into()));
-        let ids: Vec<_> = (0..41).collect();
+        geoms.push(Some(geo::Point::new(f64::NAN, 10.0).into()));
+        let ids: Vec<_> = (0..42).collect();
         let ids = std::sync::Arc::new(arrow_array::Int64Array::from(ids));
         write_input_with_column(&run.at("in.parquet"), &geoms, "n", ids, None);
         run.options.convert = zooms(coarsest, 7);
         run.options.cell_bands = vec![CellBand::new(0, coarsest - 1, CellSystem::Grid)];
-        let outside = |all: &[Diagnostic]| -> Vec<usize> {
-            let found = all.iter().filter_map(|d| match d {
-                Diagnostic::Wrapped { count, .. } => Some(*count),
-                _ => None,
-            });
-            found.collect()
+        let found = |all: &[Diagnostic]| -> BTreeSet<String> {
+            let memory = |d: &&Diagnostic| !matches!(d, Diagnostic::MemoryBudget { .. });
+            all.iter()
+                .filter(memory)
+                .map(|d| format!("{d:?}"))
+                .collect()
         };
         let whole = convert_to_pmtiles(&run.input(), &run.at("whole"), &run.options).unwrap();
         let TilesOutcome::Converted(whole) = whole else {
@@ -156,8 +157,21 @@ fn the_jobs_report_what_the_plan_found() {
             };
             reports.push(report);
         }
-        assert_eq!(outside(&said), [1]);
-        assert_eq!(outside(&added_up(&reports)), [1], "from z{coarsest}");
+        // Added up as the jobs are: the cells and the plan each count a row.
+        let whole = JobReport {
+            job: "whole".into(),
+            tiles: 0,
+            duration_secs: 0.0,
+            diagnostics: said,
+        };
+        let said = found(&added_up(&[whole]));
+        assert!(said.iter().any(|d| d.starts_with("Wrapped")), "{said:?}");
+        assert_eq!(found(&added_up(&reports)), said, "from z{coarsest}");
+        // The plan counts each row once, whatever the cells found.
+        let once = Diagnostic::NonFiniteGeometry { count: 1 };
+        assert!(reports[1..].iter().all(|r| r.diagnostics.iter().any(
+            |d| matches!(d, Diagnostic::SavedPlan { diagnostics, .. } if diagnostics.contains(&once))
+        )));
     }
 }
 
@@ -424,6 +438,7 @@ fn a_build_removes_only_its_own_files() {
         "coarse.json",
         "shard-0000.pmtiles",
         "shard-0012.pmtiles.partial",
+        "coarse.pmtiles.partial.prev",
         "shard-0000.log",
         ".tylertoo-build-x",
         ".tylertoo-lock",

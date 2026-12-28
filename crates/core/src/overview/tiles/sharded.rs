@@ -274,7 +274,15 @@ fn is_ours(name: &str) -> bool {
     }
     [BUILD, SHARDS, PLAN].contains(&name)
         || name.split_once('.').is_some_and(|(job, end)| {
-            is_job(job) && ["pmtiles", "pmtiles.partial", "json", "log"].contains(&end)
+            is_job(job)
+                && [
+                    "pmtiles",
+                    "pmtiles.partial",
+                    "pmtiles.partial.prev",
+                    "json",
+                    "log",
+                ]
+                .contains(&end)
         })
 }
 
