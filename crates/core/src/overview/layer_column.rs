@@ -915,6 +915,9 @@ pub(super) fn convert_by_layer(
 }
 
 #[cfg(test)]
+mod shard_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
