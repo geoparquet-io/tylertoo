@@ -1889,7 +1889,7 @@ fn resolve_winner_tables(
             &level_gsds,
             &acc_feat,
             category_slots.as_deref(),
-            options,
+            (ctx.descriptor, options),
         )?)
     } else {
         None
@@ -3309,7 +3309,7 @@ pub(crate) fn run_stages(
             },
         ),
         clustering: options.cluster.then(|| ClusterColumns {
-            schema: super::convert::append_point_count_field(&schema, categories.as_ref()),
+            schema: super::convert::append_point_count_field(&schema, options, categories.as_ref()),
             accumulated: &preflight.acc_cols,
             category: cluster_category_column(&schema, options),
         }),
