@@ -9,7 +9,8 @@ don't.
 | Read | Before you |
 |---|---|
 | [README.md](README.md) | Explain what tylertoo does |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Commit, open a PR, or file an issue |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Propose, commit, or open a PR |
+| [Issue templates](.github/ISSUE_TEMPLATE) | File an issue. `gh issue create` skips the forms, so read them and fill in every field |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Build, test, benchmark, profile, or edit docs |
 | [Format spec](docs/spec/overviews.md) | Change what an overview file holds |
 | [Release skill](.claude/skills/release/SKILL.md) | Touch any version field |

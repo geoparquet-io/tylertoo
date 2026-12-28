@@ -299,12 +299,17 @@ stay.
 | Doc | Holds |
 |---|---|
 | `README.md` | What tylertoo is. Written by hand; the hook copies it to the crates |
-| `CONTRIBUTING.md` | The process: commits, PRs, and issues |
+| `CONTRIBUTING.md` | How to propose changes, and the AI policy |
 | `DEVELOPMENT.md` | How to build, test, measure, and document |
 | `AGENTS.md` | Rules for agents that the other three don't cover |
 | `docs/` | The site, for people who use tylertoo |
 
 Edit these in place, and don't add another.
+
+CLI help and public docstrings are docs too. Open with a one-line summary, and
+describe what each parameter does for the user in at most two sentences. Leave
+out issue numbers, defaults, internals, and tuning history. Link a performance
+option to the [tuning reference](docs/reference/tuning.md).
 
 A test runs whatever a page shows. Tutorials are scripts in `examples/*/`, and
 their READMEs show each script and its output verbatim. The CLI and Python

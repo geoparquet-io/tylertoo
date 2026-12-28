@@ -10,11 +10,16 @@ body:
         tippecanoe equivalent (if one exists) really helps us evaluate
         the request.
 
+        Before you file, search open and closed issues, and comment there if
+        one covers this. Put small, related findings in one issue.
+
   - type: textarea
     id: problem
     attributes:
       label: Problem
-      description: What problem are you trying to solve? What's missing or painful today?
+      description: >
+        Who needs this, why, and what stops them today? A user story helps
+        more than a list of features.
     validations:
       required: true
 
