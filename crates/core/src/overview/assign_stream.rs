@@ -1,17 +1,17 @@
 //! Streaming level assignment (#928).
 //!
-//! The table assignment holds the pass-1 [`FeatureTable`] (33–42 B/row) for the
+//! The table assignment holds the pass-1 [`FeatureTable`] (25–42 B/row) for the
 //! whole input and runs the cell-winner passes over it afterwards. For a run
 //! where every row's level is local — polygons that never contest a cell, and
 //! lines that contest cells only against each other — the same answer can be
 //! computed while pass 1 reads, keeping only the per-row byte (`min_levels`),
 //! the per-cell incumbents of the line grids, and the accumulator's patches.
 //!
-//! Byte identity with [`super::assign::assign_levels_bounded`] rests on:
+//! Byte identity with [`super::assign::assign_levels_banded`] rests on:
 //! - the per-level placement is the same [`place_feature`];
 //! - a cell's contests run in ascending row order, as the table's do, and the
 //!   contest is the same strict [`Priority::beats`];
-//! - the fold takes the coarsest level a row wins, as `fold_wave_winners`;
+//! - the fold takes the coarsest level a row wins, as the table's does;
 //! - the accumulator is the same [`LevelAccumulator`], fed in row order.
 //!
 //! The path is chosen in the preflight ([`AssignPath::decide`]) and never
@@ -31,7 +31,7 @@ use super::assign::{
     place_feature, AssignConfig, CellKey, FeatureKind, FeatureRow, FeatureTable, Placement,
     Priority, SortDirection,
 };
-use super::convert::{ConvertError, ConvertOptions, Pass1Price};
+use super::convert::{ConvertError, ConvertOptions, ASSIGN_BYTES_PER_ROW, PASS1_BYTES_PER_ROW};
 use super::memory::{MemoryBudget, MemoryPhase};
 use super::simplify::Representation;
 use crate::diagnostics::Diagnostic;
@@ -264,9 +264,11 @@ impl AssignPath {
              streamed {worst} B/row"
         );
         let map_bytes = cells.saturating_add(if gate.bounded_profile { patches } else { 0 });
+        // Against what the table path holds, without headroom on either side:
+        // `worst` is an upper bound already (73 B/row on NZ parcels, which
+        // hold 5).
         if map_bytes.saturating_mul(MAP_ENTRY_BYTES) > SMALL_MAPS
-            && Pass1Price::streamed(worst, row_tables).whole_job_per_row()
-                > Pass1Price::TABLE.whole_job_per_row()
+            && worst > PASS1_BYTES_PER_ROW + ASSIGN_BYTES_PER_ROW
         {
             return Self::Table(
                 "the footer bounds overlap too much for the eviction to bound the working maps",
@@ -951,7 +953,7 @@ impl StreamAssigner {
         self.live_patches -= closed;
         for (gi, won) in won.into_iter().enumerate() {
             self.live_cells -= won.len();
-            // `fold_wave_winners`: the coarsest level a row wins.
+            // The coarsest level a row wins.
             let level = (gi / GRID_SHARDS) as u8;
             for index in won {
                 let slot = &mut self.min_levels[index];
@@ -1252,7 +1254,7 @@ impl StreamAssigner {
             memory.patch_maps += acc.patch_map_bytes().1;
         }
         min_levels.resize(num_rows, super::stream::UNASSIGNED_LEVEL);
-        // `fold_wave_winners`: a row takes the coarsest level it wins.
+        // A row takes the coarsest level it wins.
         for (gi, grid) in grids.into_iter().enumerate() {
             let level = (gi / GRID_SHARDS) as u8;
             for inc in grid.into_values() {
@@ -1672,6 +1674,12 @@ mod tests {
         ));
         assert!(matches!(
             decide(POLYS, big(spans(100, sorted)), true),
+            AssignPath::Streamed { .. }
+        ));
+        // About 75 B/row predicted, as on NZ parcels, which hold 5.
+        let partly = |g| if g < 70 { overlapping(g) } else { sorted(g) };
+        assert!(matches!(
+            decide(POLYS, big(spans(100, partly)), true),
             AssignPath::Streamed { .. }
         ));
     }

@@ -68,8 +68,10 @@ at least one batch. The writer needs up to 4 encodes, pool permitting.
 Export needs at least one partition, which contains whole tiles. These
 floors can exceed a small allowance. Pass-1 preflight uses `Pass1Price` for
 the selected path: `streamed_bytes_per_row` × 1.5 for streamed row tables and
-working maps, or 42 B/row × 3.3 for the table path. It warns when that estimate
-exceeds probed memory. It fails only when the path's floor exceeds a hard
+working maps, or 42 B/row × 2.5 for the table path (× 7 with `--cluster`,
+whose tables hold about 275 B/row). It warns when that estimate
+exceeds probed memory. It fails only when what the path cannot run without
+(25 B/row for the table) exceeds a hard
 cgroup limit and no
 per-feature filter can reduce the row count. `TYLERTOO_SKIP_MEMORY_PREFLIGHT=1`
 downgrades that failure to a warning. Passing preflight does not prove the
@@ -93,16 +95,16 @@ not the old 64-byte `AssignFeature` structs. For `N` retained features:
 
 | Column | Bytes per feature | When allocated |
 | --- | ---: | --- |
-| Input row index (`usize`) | 8 | Always |
 | Center x, center y, squared diagonal (`f64`) | 24 | Always |
 | Geometry kind (`u8`) | 1 | Always |
+| Input row number (`usize`) | 8 | Once a row is skipped (unusable geometry, `--bbox`, `--filter`) |
 | Sort key (`f64`) | 8 | Once any finite key exists, including auto-ranking |
 | Entry level (`u8`) | 1 | Once any entry ladder value exists |
-| **Table total** | **33–42** | 41 with a sort key alone; 34 with a ladder alone |
+| **Table total** | **25–42** | 33 with a sort key alone; 26 with a ladder alone |
 
-Thus 300 million features cost `300M × (33…42)` = 9.9–12.6 GB
-(9.22–11.73 GiB) for this table alone. At 1.58 billion features it is
-52.14–66.36 GB (48.56–61.80 GiB).
+Thus 300 million features cost `300M × (25…42)` = 7.5–12.6 GB
+(6.98–11.73 GiB) for this table alone. At 1.58 billion features it is
+39.50–66.36 GB (36.79–61.80 GiB).
 
 Other live allocations in
 [`stream.rs`](../crates/core/src/overview/stream.rs) and `assign.rs` matter:
@@ -120,32 +122,24 @@ Other live allocations in
   attribute (`Option<f64>`). Cluster categories add 4 B per input row plus
   interned values. Clustering also builds feature-indexed copies and
   per-level cluster tables. Their size depends on the chosen options.
-- Cell assignment holds a 1 B/feature minimum-level vector. Its winner
-  lists use 8 B per winning position. The grid scheduler prices each
-  occupied cell at 96 B and packs levels into waves. The grid allowance is
-  the profile allowance less `42N`; at least one level still runs. Pending
-  placements target about 2 MiB per pool thread across a wave, with a
-  1 MiB floor per level. Grid estimates are not exact heap sizes.
-- `FeatureAssignment` is 16 B: an 8-byte index, a 1-byte level, and
-  alignment padding. The density fold retains that input assignment plus
-  `cw_min`, `admitted`, and `admitted_at` (1 B/feature each). Its kind mask
-  adds another 1 B/feature unless the budget covers all kinds. If there are no
-  features of a budgeted kind, it clones the assignment and returns.
-- During a binding density cut, `C` candidates and `H` already admitted
-  features need `8C + 8H` bytes of positions. Tagged candidates add `32C`
-  (`(u128, usize)` with padding); held super-cells add `16H`. Chosen
-  positions add `8K`. Cell lists and water-filling workspace add terms in
-  the number of occupied super-cells, including up to 48 B/cell for events.
-  Output assignment construction can overlap two 16 B/feature assignment
-  vectors. No 40 B/feature priority array remains: comparisons derive keys.
+- Cell assignment holds one level byte per feature and one level's winner
+  grid at a time (#930). A cell is an 8-byte row number; with the hash
+  table's slack and control bytes that is about 10–21 B per occupied cell.
+  Pending placements add about 2 MiB per pool thread.
+- The density budget changes the same level bytes in place. At one level with
+  `C` candidates and `H` features kept already, it tags each candidate
+  with its super-cell (`24C`) and lists the kept features' super-cells
+  (`16H`). Finding the level's fullest tile takes `16(C + H)`, freed before
+  the tags. Positions (`8C` or `8H`) are alive beside each while it is built.
+  Water-filling adds up to 48 B per occupied super-cell.
 
 For a table-path run over 300 million polygons, area accumulation needs an
 extra column. Assume ranking and entry ladders are off, but polygon thinning
 requires the table path; the point budget has no points to thin.
-The feature table plus areas and two assignment vectors come to `300M × (33 + 4 + 16 + 16)` = 20.7 GB (19.28 GiB).
-This excludes grid peaks, batches, capacity slack, and retained allocator
+The feature table, the areas and the level bytes come to `300M × (25 + 4 + 1)` = 9.0 GB (8.38 GiB).
+This excludes the level's grid, batches, capacity slack, and retained allocator
 pages. It is a subtotal for that path, not a universal B/feature rate.
-For 1.58 billion rows the same subtotal is 109.02 GB (101.53 GiB), already
+For 1.58 billion rows the same subtotal is 47.4 GB (44.14 GiB), already
 beyond a 32 GB host. Changing `--profile` cannot spill those arrays.
 
 Before pass 2, the table path frees the feature table. The row-indexed minimum-level
@@ -490,7 +484,8 @@ a write failure only logs — it never fails the conversion (see
 footer row counts and the selected assignment path: `rows × bytes_per_row`
 against a fresh, source-attributed memory probe. `Pass1Price` uses
 `streamed_bytes_per_row` with a 1.5 recommendation multiplier, or the table
-path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 3.3. The dump records
+path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 2.5, or 7 with
+`--cluster`. The dump records
 `bytes_per_row`. A `warned` verdict on a job that then died is the single most useful line in
 this dump. `not_checked` means a
 `--plan` replay, which builds no feature table.

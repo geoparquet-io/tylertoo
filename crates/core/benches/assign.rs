@@ -1,7 +1,7 @@
 //! Level-assignment benchmark (#448).
 //!
 //! Criterion coverage of the cell-winner + density-budget phase
-//! ([`assign_levels_bounded`] / [`apply_density_budget`]), the hot path
+//! ([`assign_levels`] / [`apply_density_budget`]), the hot path
 //! `assign_scaling.rs` (#534/#564) profiles at dataset scale with a manual
 //! wall-clock harness. This bench is the small, CI-budget-friendly sibling:
 //! one fixed-size synthetic feature set, run under criterion's own
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use tylertoo_core::internal::overview::assign::{
-    apply_density_budget, assign_levels_bounded, AssignConfig, AssignFeature, DensityBudgetConfig,
+    apply_density_budget, assign_levels, AssignConfig, AssignFeature, DensityBudgetConfig,
     FeatureKind, FeatureTable,
 };
 use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
@@ -91,27 +91,20 @@ fn bench_assign(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(6));
     group.sample_size(20);
 
-    // Coarse->fine, 10 levels: enough to exercise the #306 wave scheduling
-    // without the multi-minute fixture generation a dataset-scale run needs.
+    // Coarse->fine, 10 levels: a dataset-scale run would need multi-minute
+    // fixture generation.
     let gsds: Vec<f64> = (1u32..=10).map(gsd).collect();
     let config = AssignConfig::default();
     let density = DensityBudgetConfig::default();
-    let grid_budget = 256 * 1024 * 1024; // 256 MiB, binds waves at this scale
 
     for n in [50_000usize, 200_000] {
         let feats = table(&fixture(n));
         group.throughput(Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &feats, |b, feats| {
             b.iter(|| {
-                let cw = assign_levels_bounded(
-                    black_box(feats),
-                    black_box(&gsds),
-                    black_box(&config),
-                    grid_budget,
-                    &[],
-                );
-                let out = apply_density_budget(&cw, feats, &gsds, &config, &density, GSD_TILE_BASE);
-                black_box(out.assignments.len())
+                let cw = assign_levels(black_box(feats), black_box(&gsds), black_box(&config));
+                let out = apply_density_budget(cw, feats, &gsds, &config, &density, GSD_TILE_BASE);
+                black_box(out.min_levels.len())
             });
         });
     }

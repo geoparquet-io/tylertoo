@@ -36,7 +36,7 @@ use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::accumulate::{level_accumulates, tiny_polygon_carriers, AccumulateLevel, CarrierRows};
 use super::assign::{
-    apply_density_budget, assign_levels_bounded, AssignFeature, FeatureKind, FeatureTable,
+    apply_density_budget, assign_levels_banded, AssignFeature, FeatureKind, FeatureTable,
     NO_ENTRY_LEVEL,
 };
 use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner};
@@ -1778,7 +1778,6 @@ fn resolve_winner_tables(
         line_tally,
         num_rows,
     } = inputs;
-    let memory = *ctx.budget;
     let options = ctx.config.options();
     let diagnostics = ctx.diagnostics;
     // --- Winner tables (assignment + Q2 density budget). ---------------------
@@ -1786,8 +1785,6 @@ fn resolve_winner_tables(
     let level_gsds: Vec<f64> = level_specs.iter().map(|(g, _)| *g).collect();
 
     let t_assign = Instant::now();
-    // #306: cap the transient winner-grid memory (the pass-1 peak #300's [rss]
-    // logs pinned) at the profile-derived RAM budget; `speed` stays unbounded.
     // Zoom-band representation selector (#317 / #279): per-level
     // representations, parallel to the plan.
     let level_reprs = super::convert::level_representations(&level_specs, &options.representation);
@@ -1795,19 +1792,8 @@ fn resolve_winner_tables(
     // feature left over lands.
     let base = options.thinning_level(&level_specs);
     let thinned_gsds = &level_gsds[..level_gsds.len().min(base + 1)];
-    let mut assignment = assign_levels_bounded(
-        features,
-        thinned_gsds,
-        &options.assign,
-        memory
-            .allowance(options.profile)
-            .saturating_sub(memory.estimate(
-                super::memory::MemoryPhase::Assign,
-                features.len() as u64,
-                None,
-            )),
-        &level_reprs,
-    );
+    let mut assignment =
+        assign_levels_banded(features, thinned_gsds, &options.assign, &level_reprs);
     let assign_secs = t_assign.elapsed().as_secs_f64();
     let t_budget = Instant::now();
     // #875: the accumulator reads the levels from before the budget, so a
@@ -1820,11 +1806,10 @@ fn resolve_winner_tables(
         && accumulate_levels(options, &level_specs, &level_reprs)
             .iter()
             .any(|l| l.enabled);
-    let cell_winner_levels: Option<Vec<u8>> =
-        snapshot.then(|| assignment.assignments.iter().map(|a| a.min_level).collect());
+    let cell_winner_levels: Option<Vec<u8>> = snapshot.then(|| assignment.min_levels.clone());
     if options.density.enabled {
         assignment = apply_density_budget(
-            &assignment,
+            assignment,
             features,
             thinned_gsds,
             &options.assign,
@@ -1853,8 +1838,7 @@ fn resolve_winner_tables(
 
     // The feature-parallel winner table (coarsest level per FEATURE, in
     // `features` order) feeds the cluster stage and the per-level counts.
-    let mut feat_min_levels: Vec<u8> = assignment.assignments.iter().map(|a| a.min_level).collect();
-    drop(assignment);
+    let mut feat_min_levels = assignment.min_levels;
     // An entry-zoom ladder is authoritative past the base level too.
     if base + 1 < level_gsds.len() {
         for (level, &entry) in feat_min_levels.iter_mut().zip(features.entry_levels()) {
@@ -1885,7 +1869,7 @@ fn resolve_winner_tables(
     // #827: each feature's category slot, ranked over the features.
     let (category_slots, cluster_categories) = categories
         .map(|c| {
-            let ids: Vec<u32> = features.indices().iter().map(|&i| c.rows[i]).collect();
+            let ids: Vec<u32> = features.indices().map(|i| c.rows[i]).collect();
             super::cluster::category_slots(
                 &ids,
                 &c.values.into_values(),
@@ -1897,7 +1881,7 @@ fn resolve_winner_tables(
     let cluster_tables: Option<ClusterTables> = if options.cluster {
         let acc_feat: Vec<Vec<Option<f64>>> = acc_values
             .iter()
-            .map(|vals| features.indices().iter().map(|&i| vals[i]).collect())
+            .map(|vals| features.indices().map(|i| vals[i]).collect())
             .collect();
         Some(super::convert::build_verified_cluster_tables(
             features,
@@ -1928,7 +1912,7 @@ fn resolve_winner_tables(
     let kinds: Option<Vec<FeatureKind>> = (options.coalesce_lines || options.save_plan.is_some())
         .then(|| {
             let mut k = vec![FeatureKind::Point; num_rows];
-            for (pos, &row) in features.indices().iter().enumerate() {
+            for (pos, row) in features.indices().enumerate() {
                 k[row] = features.kind(pos);
             }
             k
@@ -1943,7 +1927,7 @@ fn resolve_winner_tables(
     // which matches no level (the level plan is capped at
     // [`super::convert::MAX_LEVELS`] levels, so `finest < u8::MAX`).
     let mut min_levels = vec![UNASSIGNED_LEVEL; num_rows];
-    for (&row, &ml) in features.indices().iter().zip(&feat_min_levels) {
+    for (row, &ml) in features.indices().zip(&feat_min_levels) {
         min_levels[row] = ml;
     }
     // The budget only defers cell winners, so every pre-budget carrier is
@@ -2387,6 +2371,7 @@ fn preflight_with_memory_limit(
             (selected_row_groups.as_ref(), selected_rows),
         )?;
         let price = match &assign {
+            AssignPath::Table(_) if options.cluster => super::convert::Pass1Price::CLUSTERED,
             AssignPath::Table(_) => super::convert::Pass1Price::TABLE,
             AssignPath::Streamed {
                 bytes_per_row,
@@ -5089,7 +5074,7 @@ fn apply_entry_levels(
         return Ok(None);
     };
     for pos in 0..features.len() {
-        let row = features.indices()[pos];
+        let row = features.index(pos);
         features.set_entry_level(pos, entry.levels.get(row).copied().flatten());
     }
     Ok(entry.provenance)
@@ -6146,7 +6131,7 @@ fn run_pass1_with_chunk_rows(
         // positionally.
         debug_assert_eq!(keys.len(), num_rows);
         for pos in 0..features.len() {
-            let row = features.indices()[pos];
+            let row = features.index(pos);
             features.set_sort_key(pos, keys[row]);
         }
     }
@@ -6776,6 +6761,37 @@ pub(super) mod tests {
         .expect("a --bbox extract must never hard-error on an upper-bound row count");
     }
 
+    /// #930: the cluster tables cost several times the feature table, so a
+    /// `--cluster` run is priced higher than the same run without. The limit
+    /// is 2,200 MiB for 20M rows, scaled to the fixture's 10; that run was
+    /// OOM-killed.
+    #[test]
+    fn preflight_prices_clusters_above_the_plain_table() {
+        use super::super::convert::Pass1MemoryOutcome::{Fits, Warned};
+        let (_input, source, options) = preflight_fixture();
+        let clustered = ConvertOptions {
+            cluster: true,
+            ..options.clone()
+        };
+        let run = |options, bytes| {
+            preflight_with_memory_limit(
+                &source,
+                options,
+                hard_limit(bytes),
+                false,
+                &crate::diagnostics::Diagnostics::default(),
+                None,
+            )
+            .map(|pre| pre.pass1_memory.outcome)
+        };
+        let limit = (2_200 << 20) / 2_000_000;
+        assert_eq!(run(&options, limit).unwrap(), Fits);
+        assert_eq!(run(&clustered, limit).unwrap(), Warned);
+        assert_eq!(run(&clustered, 3 * limit).unwrap(), Fits);
+        let refusal = run(&clustered, 1).unwrap_err().to_string();
+        assert!(refusal.contains("; × 7 ="), "{refusal}");
+    }
+
     // `Option` because every call site feeds an `Option<MemoryLimit>` parameter.
     #[expect(
         clippy::unnecessary_wraps,
@@ -6916,7 +6932,7 @@ pub(super) mod tests {
                 "both rows in the retained row group are scanned"
             );
             assert_eq!(scan.features.len(), 1);
-            assert_eq!(scan.features.indices(), &[0]);
+            assert!(scan.features.indices().eq([0]));
         }
     }
 
@@ -9987,18 +10003,18 @@ pub(super) mod tests {
             let mut features = table(&feats);
             let gsds = [1000.0, 10.0];
             let reprs = [Representation::Geometry; 2];
-            let cw = assign_levels_bounded(&features, &gsds, &options.assign, u64::MAX, &reprs);
+            let cw = assign_levels_banded(&features, &gsds, &options.assign, &reprs);
             let budgeted = apply_density_budget(
-                &cw,
+                cw.clone(),
                 &features,
                 &gsds,
                 &options.assign,
                 &options.density,
                 GSD_TILE_BASE,
             );
-            assert_eq!(&cw.assignments[..610], &budgeted.assignments[..610]);
-            assert_ne!(&cw.assignments[610..], &budgeted.assignments[610..]);
-            let levels: Vec<u8> = budgeted.assignments.iter().map(|a| a.min_level).collect();
+            assert_eq!(&cw.min_levels[..610], &budgeted.min_levels[..610]);
+            assert_ne!(&cw.min_levels[610..], &budgeted.min_levels[610..]);
+            let levels = budgeted.min_levels;
             let expected = build_carriers(
                 &options,
                 &features,

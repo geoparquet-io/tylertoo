@@ -234,7 +234,7 @@ missing from the list, or when this table is stale.
 | Bench | Kind | Weekly gate | CodSpeed | Covers |
 |---|---|---|---|---|
 | `pass1_decode` | `cpu` | yes | yes | Arrow columnar decode: `from_arrow_array` and `extract_geometries_from_array` |
-| `assign` | `syscall` | yes | no | `assign_levels_bounded` and `apply_density_budget` at a fixed, CI-sized feature count |
+| `assign` | `syscall` | yes | no | `assign_levels` and `apply_density_budget` at a fixed, CI-sized feature count |
 | `simplify_cascade` | `cpu` | yes | yes | `simplify_cascade` over real polygons through a 10-level chain with a zoom-band `Point` tail |
 | `algorithmic` | `cpu` | yes | yes | Junction matching in `coalesce_level_lines`, adversarial RDP on sawtooth rings, and (with `PHASE1_INPUT`) unchanged-geometry costs (#788) |
 | `mvt_encode` | `cpu` | yes | yes | `encode_polygon`, its over-cap early exit (`antarctica_316k_over_cap`), and `LayerBuilder::add_feature`/`build` |

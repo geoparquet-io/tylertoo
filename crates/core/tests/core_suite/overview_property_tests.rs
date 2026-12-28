@@ -208,10 +208,11 @@ fn budget_ceiling(n: usize, num_levels: usize, level: usize, drop_rate: f64) -> 
     (raw.round() as usize).max(MIN_DENSITY_LEVEL_FEATURES)
 }
 
-fn min_level_map(a: &Assignment) -> HashMap<usize, u8> {
-    a.assignments
+fn min_level_map(feats: &[AssignFeature], a: &Assignment) -> HashMap<usize, u8> {
+    feats
         .iter()
-        .map(|f| (f.index, f.min_level))
+        .zip(&a.min_levels)
+        .map(|(f, &level)| (f.index, level))
         .collect()
 }
 
@@ -240,11 +241,8 @@ proptest! {
         let num_levels = gsds.len() as u8;
 
         prop_assert_eq!(out.num_levels, num_levels);
-        prop_assert_eq!(out.assignments.len(), feats.len());
-        for (f, a) in feats.iter().zip(&out.assignments) {
-            prop_assert_eq!(a.index, f.index, "index echo broken");
-            prop_assert!(a.min_level < num_levels, "min_level out of range");
-        }
+        prop_assert_eq!(out.min_levels.len(), feats.len());
+        prop_assert!(out.min_levels.iter().all(|&l| l < num_levels), "min_level out of range");
 
         // Exact partition across levels.
         let mut total = 0usize;
@@ -284,12 +282,12 @@ proptest! {
     ) {
         let a = assign_levels(&table(&feats), &gsds, &config);
         let b = assign_levels(&table(&feats), &gsds, &config);
-        prop_assert_eq!(a.assignments.clone(), b.assignments.clone(), "same input must reproduce byte-identically");
+        prop_assert_eq!(&a, &b, "same input must reproduce byte-identically");
 
         let c = assign_levels(&table(&shuffled), &gsds, &config);
         prop_assert_eq!(
-            min_level_map(&a),
-            min_level_map(&c),
+            min_level_map(&feats, &a),
+            min_level_map(&shuffled, &c),
             "assignment must not depend on input row order"
         );
     }
@@ -339,20 +337,19 @@ proptest! {
         budget in budget_config(),
     ) {
         let cw = assign_levels(&table(&feats), &gsds, &config);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
-        let out2 = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
-        prop_assert_eq!(out.assignments.clone(), out2.assignments.clone(), "budget must be deterministic");
+        let out = apply_density_budget(cw.clone(), &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
+        let out2 = apply_density_budget(cw.clone(), &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
+        prop_assert_eq!(&out, &out2, "budget must be deterministic");
 
-        prop_assert_eq!(out.assignments.len(), feats.len());
+        prop_assert_eq!(out.min_levels.len(), feats.len());
         prop_assert_eq!(out.num_levels, cw.num_levels);
         let num_levels = gsds.len();
-        for (a, b) in cw.assignments.iter().zip(&out.assignments) {
-            prop_assert_eq!(a.index, b.index, "index echo broken");
-            prop_assert!(b.min_level < num_levels as u8);
+        for (&a, &b) in cw.min_levels.iter().zip(&out.min_levels) {
+            prop_assert!(b < num_levels as u8);
             prop_assert!(
-                b.min_level >= a.min_level,
+                b >= a,
                 "budget must never promote a feature to a coarser level \
-                 (cw = {}, budgeted = {})", a.min_level, b.min_level
+                 (cw = {a}, budgeted = {b})"
             );
         }
 
@@ -363,9 +360,9 @@ proptest! {
         );
 
         // #745: a kind the budget leaves alone keeps its cell-winner level.
-        for (a, b) in cw.assignments.iter().zip(&out.assignments) {
-            if !budget.kinds.includes(feats[a.index].kind) {
-                prop_assert_eq!(a.min_level, b.min_level, "an unbudgeted kind was moved");
+        for (f, (a, b)) in feats.iter().zip(cw.min_levels.iter().zip(&out.min_levels)) {
+            if !budget.kinds.includes(f.kind) {
+                prop_assert_eq!(a, b, "an unbudgeted kind was moved");
             }
         }
         let budgeted = |i: usize| budget.kinds.includes(feats[i].kind);
@@ -386,7 +383,7 @@ proptest! {
             }
         } else {
             prop_assert_eq!(
-                cw.assignments.clone(), out.assignments,
+                cw, out,
                 "disabled/degenerate budget must be an identity"
             );
         }
@@ -412,8 +409,8 @@ proptest! {
             .with_drop_rate(drop_rate)
             .with_gamma(gamma)
             .with_kinds(kinds);
-        let loose = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate), GSD_TILE_BASE);
-        let strict = apply_density_budget(&cw, &table(&feats), &gsds, &config, &mk(rate * factor), GSD_TILE_BASE);
+        let loose = apply_density_budget(cw.clone(), &table(&feats), &gsds, &config, &mk(rate), GSD_TILE_BASE);
+        let strict = apply_density_budget(cw.clone(), &table(&feats), &gsds, &config, &mk(rate * factor), GSD_TILE_BASE);
         for level in 0..gsds.len() as u8 {
             prop_assert!(
                 strict.drawn_at_level(level).len() <= loose.drawn_at_level(level).len(),
@@ -450,7 +447,7 @@ proptest! {
             .with_tile_target(target);
         let cw = assign_levels(&table(&feats), &gsds, &config);
         let out = apply_density_budget(
-            &cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE,
+            cw.clone(), &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE,
         );
         for level in 0..gsds.len() as u8 {
             let per_tile = |a: &Assignment| {
@@ -513,8 +510,8 @@ proptest! {
         seed_values in prop::collection::vec(prop::option::of(-1e6..1e6f64), 0..(3 * 48)),
     ) {
         let cw = assign_levels(&table(&feats), &gsds, &config);
-        let out = apply_density_budget(&cw, &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
-        let min_levels: Vec<u8> = out.assignments.iter().map(|a| a.min_level).collect();
+        let out = apply_density_budget(cw.clone(), &table(&feats), &gsds, &config, &budget, GSD_TILE_BASE);
+        let min_levels = out.min_levels;
 
         // Per-spec value columns, parallel to features (cycled from the pool).
         let values: Vec<Vec<Option<f64>>> = (0..ops.len())

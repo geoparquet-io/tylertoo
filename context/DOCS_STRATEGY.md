@@ -667,7 +667,7 @@ another agent owns it, so these rows brief that agent.
 | Fact (source lines) | Destination |
 |---|---|
 | Brazil FTW bench table, `bench:brazil-ftw-2025/brazil-table` (scaling 7-14) | Dropped: `benchmarks.md` owns the numbers. Remove the `brazil-table` renderer and `brazil_table()` from `scripts/gen_bench_docs.py`, and `"brazil-ftw-2025"` from `scripts/ci/tests/test_gen_bench_docs.py:24`. Keep the JSON unless the benchmarks section drops it |
-| Coarse-job budget: rows x 42 B x 3.3, warn vs fail, `TYLERTOO_SKIP_MEMORY_PREFLIGHT`, off-Linux, `--plan` skips it (scaling 499-544) | **T, new `### Memory sizing` under "Performance profiles"**, anchor `#memory-sizing`, the new `MEMORY_SIZING_DOC` target. Fold in `OVERVIEW_TUNING.md:2108-2121` |
+| Coarse-job budget: rows x 42 B x 2.5, warn vs fail, `TYLERTOO_SKIP_MEMORY_PREFLIGHT`, off-Linux, `--plan` skips it (scaling 499-544) | **T, new `### Memory sizing` under "Performance profiles"**, anchor `#memory-sizing`, the new `MEMORY_SIZING_DOC` target. Fold in `OVERVIEW_TUNING.md:2108-2121` |
 | Wide schemas (`--plan-only`); line-coalescing extra (`--coalesce-max-level-rows` x 512 B, chain at 16-29x); size from `true_peak_mib`, not `MaxRSS` (scaling 546-580) | T `#memory-sizing`, 5 lines |
 | "Reading a job's MaxRSS" in full (scaling 582-682) | `context/PROFILING.md`, new `## Reading a job's MaxRSS`, moved as is. PROFILING already points to it 3 times |
 | tmpfs `/tmp` is charged to the cgroup, so use real disk for `--spill-dir`/`TMPDIR`, plus the slow-volume advice from #923 (scaling 125-127, 238-247); `--memory-limit` replaces the cgroup check, so export only warns about an oversized tile (137-141); one tile too big for memory, the error and its three remedies (284-307) | T `#memory-sizing`, 9 lines |

@@ -1,14 +1,9 @@
 //! #423: byte-determinism across thread counts.
 //!
-//! `overview::assign::level_winner_positions` used to drain its per-cell
-//! winner `HashMap` straight into the winner `Vec` via
-//! `grid.into_values()`. `HashMap` iteration order is a function of Rust's
-//! randomized per-process hasher state, not of the input or of
-//! `RAYON_NUM_THREADS` — so nothing here was ever literally "thread-count
-//! dependent", but it was the one place in the assignment pass where raw
-//! `HashMap` order reached a `Vec` at all, one refactor away from mattering
-//! (the consumer today folds winners through a commutative min, so the
-//! order was harmless). This test spawns the SAME conversion as separate
+//! Level assignment builds one winner grid per level
+//! (`overview::assign::for_each_winner`), sharded across the pool, and visits
+//! the winners in hash-table order. That order must not reach the output:
+//! each winner only sets its own row's level. This test spawns the SAME conversion as separate
 //! CLI processes with `RAYON_NUM_THREADS` pinned to 1, 2, and 8 (a fresh
 //! rayon global pool per process, so no cross-run pool contamination) and
 //! asserts the PMTiles archive is byte-identical across all three.

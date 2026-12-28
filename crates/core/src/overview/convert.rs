@@ -2483,7 +2483,7 @@ pub enum ConvertError {
     #[error("cluster invariant violated (spec §12.1): {0}")]
     ClusterInvariant(String),
     /// The level assignment's row state exceeds a hard cgroup limit.
-    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *clustered, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
     Pass1MemoryExceeded {
         /// Exact footer row count.
@@ -2494,6 +2494,8 @@ pub enum ConvertError {
         bytes_per_row: u64,
         /// Whether that path is the streamed one, not the feature table.
         streamed: bool,
+        /// Whether `--cluster` raised the table path's price.
+        clustered: bool,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
         /// This run's line-coalescing ceiling, when enabled.
@@ -5584,25 +5586,13 @@ pub(super) fn warn_full_file_remote(
 /// Equal to [`FeatureTable::MAX_BYTES_PER_ROW`], pinned by the
 /// `pass1_bytes_per_row_matches_the_feature_table` test below (which reads it
 /// back off the allocated capacity of a table filled the way the streaming
-/// engine fills one): `index` (8 bytes) + `center_x` + `center_y` + `diag_sq`
-/// (8 each) + `kind` (1) + `sort_key` (8) + `entry_level` (1). It is the
-/// **worst case** on purpose: the last two columns are allocated only when the
-/// job actually has a sort key (`--sort-key`/`--class-rank`, or a ranking
-/// auto-detected from the schema) or an entry-zoom ladder (`--entry-zoom`), so
-/// a convert with neither carries 33 B/row and one with only a sort key 41 —
-/// but a preflight that under-estimates is worse than useless, so this warns
-/// against the figure a job *could* reach.
-///
-/// #543 item 2 cut this from 64. The array-of-`AssignFeature` table it
-/// replaced stored the raw `[f64; 4]` bbox (assignment wants only its center
-/// and squared diagonal), paid 16 bytes for an `Option<f64>` sort key (`f64`
-/// has no spare bit pattern to steal a niche from, so the discriminant cost a
-/// full 8-byte-aligned word) and 2 for an `Option<u8>`, and then rounded the
-/// whole struct up to a 64-byte, 8-byte-aligned record. Columns pay no
-/// per-row padding, sentinels replace both discriminants, and the two derived
-/// geometry values are computed once at scan time instead of on every level's
-/// pass. Every assignment is bit-identical; see [`FeatureTable`] for the
-/// precision argument and for what was deliberately left at `f64`.
+/// engine fills one): `center_x` + `center_y` + `diag_sq` (8 bytes each) +
+/// `kind` (1) + `index` (8) + `sort_key` (8) + `entry_level` (1). It is the
+/// **worst case** on purpose: the last three columns are allocated only when
+/// a row is skipped, when the job has a sort key (`--sort-key`/`--class-rank`,
+/// or a ranking auto-detected from the schema) or an entry-zoom ladder
+/// (`--entry-zoom`), none of which the footers tell. A convert with none
+/// carries 25 B/row, which is what may refuse a run ([`Pass1Price::TABLE`]).
 ///
 /// This is a **lower bound** on the scan-time peak, not the whole of it:
 /// other per-row vectors coexist with the table during the scan — the
@@ -5613,9 +5603,8 @@ pub(super) fn warn_full_file_remote(
 /// coarse job logged `[rss] pass1 scan: 96836 MiB` right after the pass-1
 /// scan (the OOM kill came later, during the winner-grid wave build):
 /// `96,836 MiB × 1,048,576 B/MiB ÷ 1,580,000,000 rows ≈ 64.3 B/row`, i.e.
-/// the table dominated there, but the whole job needed well over 2× that —
-/// see [`PASS1_RECOMMENDED_FACTOR`]. That same table is 61.8 GiB at today's
-/// 42 B/row (48.5 GiB carrying neither optional column): 32–46 GiB less.
+/// the table dominated there. That same table is 61.8 GiB at today's
+/// 42 B/row (36.8 GiB with no optional column).
 ///
 /// **Line coalescing is not in this estimate** (nor in the ×
 /// [`PASS1_RECOMMENDED_FACTOR`] total): with coalescing on (the default), a
@@ -5634,39 +5623,24 @@ pub(super) fn warn_full_file_remote(
 /// explains the remedies.
 pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 
+/// The most level assignment holds beside the table, per row (#930): one level
+/// byte, then one level's winner grid (up to 21) or the density budget's tags
+/// (up to 40). The `assign_scaling` benchmark on points alone measured 22 at
+/// 100M: the level byte and 21 for the budget.
+pub(super) const ASSIGN_BYTES_PER_ROW: u64 = 40;
+
 /// The realistic whole-job need as a multiple of the pass-1 feature-table
 /// floor (`rows ×` [`PASS1_BYTES_PER_ROW`]): the table plus the transient
-/// per-row scan vectors, the level-assignment winner grids (#306) and pass
-/// 2's buffered output. Crossing it warns; it never fails a run.
+/// per-row scan vectors, the level assignment and pass 2's buffered output.
+/// Crossing it warns; it never fails a run.
 ///
-/// The calibration is an **absolute** figure, expressed as a multiple. The
-/// #543 incident is the only billion-row evidence there is: 1.58B rows OOM'd
-/// at 192 GiB and ran at 360 GiB, which brackets the whole job's need between
-/// ≈130 and ≈245 B/row. `2.5 × 64 B/row` = 160 B/row sat inside that bracket
-/// and is what the original factor encoded.
+/// `2.5 × 42` = 105 B/row covers the table at its worst case,
+/// [`ASSIGN_BYTES_PER_ROW`], and a quarter on top.
 ///
-/// **Re-derived by #543 item 2, because the denominator moved.** Shrinking the
-/// feature table takes at least 22 B/row out of the whole-job need (64 → 42;
-/// 31 for a job with neither optional column, 64 → 33) and leaves every other
-/// term of it untouched — the winner grids, the per-row scan vectors and pass
-/// 2's buffers do not care how the table is laid out. Which optional columns
-/// the incident job carried is not recorded, so the saving it would see is
-/// only known to be in that 22–31 B/row range. Taking the smallest saving
-/// gives the largest, i.e. most conservative, *absolute* recommendation:
-/// ≈138 B/row (160 − 22). The multiple must RISE to keep saying the same
-/// thing: `138 / 42 ≈ 3.3`. Leaving it at 2.5 would have quietly cut the
-/// recommendation from 160 to 105 B/row and stopped warning about the very
-/// job that motivated the ticket (1.58B rows under 192 GiB:
-/// `61.8 GiB × 2.5 = 155 GiB`, which "fits"). At 3.3 that job warns again —
-/// `61.8 × 3.3 = 204 GiB` > 192 — and the 360 GiB box that worked still
-/// passes quietly, which is the behaviour #543 asked for and the behaviour
-/// `pass1_memory_verdict_warns_for_the_field_incident` pins.
-///
-/// (#565's removal of the density budget's 40 B/feature `Vec<Priority>` is
-/// *not* folded in here for the same reason it was not folded in then: it
-/// makes the figure more conservative, not less, and moving a number that
-/// warns needs a fresh billion-row run, not arithmetic.)
-const PASS1_RECOMMENDED_FACTOR: f64 = 3.3;
+/// The factor was 3.3 while the assignment held every level's grid, 138 B/row
+/// taken from the one billion-row run there is (#543: 1.58B rows died at
+/// 192 GiB and ran at 360). No run of that size has checked the new figure.
+const PASS1_RECOMMENDED_FACTOR: f64 = 2.5;
 
 /// What the #543 preflight prices an input row at: the per-row floor the
 /// level assignment path keeps resident, the whole-job multiple over it, and
@@ -5685,9 +5659,16 @@ impl Pass1Price {
     /// The table path: the pass-1 feature table, × [`PASS1_RECOMMENDED_FACTOR`].
     pub(super) const TABLE: Self = Self {
         bytes_per_row: PASS1_BYTES_PER_ROW,
-        required_per_row: PASS1_BYTES_PER_ROW,
+        required_per_row: FeatureTable::BASE_BYTES_PER_ROW,
         factor: PASS1_RECOMMENDED_FACTOR,
-        holds: "the first-pass feature table",
+        holds: "the first-pass feature table at its largest",
+    };
+
+    /// The table path with `--cluster`: the cluster tables take the run to about
+    /// 275 B/row (1,580 MiB at 5M points, 10,733 MiB at 40M). 7 × 42 = 294.
+    pub(super) const CLUSTERED: Self = Self {
+        factor: 7.0,
+        ..Self::TABLE
     };
 
     /// The streamed path (#928) at its per-row floor
@@ -5707,9 +5688,11 @@ impl Pass1Price {
     }
 
     /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
-    fn of(streamed: bool, bytes_per_row: u64) -> Self {
+    fn of(streamed: bool, clustered: bool, bytes_per_row: u64) -> Self {
         if streamed {
             Self::streamed(bytes_per_row, bytes_per_row)
+        } else if clustered {
+            Self::CLUSTERED
         } else {
             Self::TABLE
         }
@@ -5717,11 +5700,6 @@ impl Pass1Price {
 
     fn floor(self, rows: u64) -> u64 {
         rows.saturating_mul(self.bytes_per_row)
-    }
-
-    /// The whole job's modelled bytes per row: the floor × the multiple.
-    pub(super) fn whole_job_per_row(self) -> f64 {
-        self.bytes_per_row as f64 * self.factor
     }
 
     /// The realistic whole-job need: the floor × the multiple.
@@ -5800,7 +5778,8 @@ pub(super) struct Pass1MemoryReport {
 /// non-Linux without the override) always fits: a preflight must never turn
 /// "unknown" into a wrong failure.
 ///
-/// - `Exceeds` (hard error): the floor alone is over a **hard** cgroup limit
+/// - `Exceeds` (hard error): [`Pass1Price::required_per_row`] alone is over a
+///   **hard** cgroup limit
 ///   and the row count is exact (no per-feature `--bbox`/`--filter`, which can
 ///   drop most of the footer-counted rows at scan time).
 /// - `Warn`: the realistic need (floor × [`PASS1_RECOMMENDED_FACTOR`]) is
@@ -5854,7 +5833,7 @@ fn pass1_memory_warn_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     let floor_over = if estimated_bytes > limit.bytes {
-        format!(" Memory for {} alone is over it.", price.holds)
+        format!(" By itself, memory for {} may be over it.", price.holds)
     } else {
         String::new()
     };
@@ -5925,7 +5904,7 @@ fn pass1_memory_floor_message(
     coalesce_max_level_rows: Option<usize>,
 ) -> String {
     format!(
-        "Memory preflight failed. The row count is exact. Memory for {} alone \
+        "Memory preflight failed. The row count is exact. By itself, memory for {} \
          exceeds the hard cgroup limit, so this run cannot fit. {}",
         price.holds,
         pass1_memory_calculation(
@@ -6041,7 +6020,8 @@ pub(super) fn preflight_pass1_memory(
                     rows,
                     estimated_bytes,
                     bytes_per_row: price.bytes_per_row,
-                    streamed: price != Pass1Price::TABLE,
+                    streamed: price.holds != Pass1Price::TABLE.holds,
+                    clustered: price == Pass1Price::CLUSTERED,
                     limit_bytes,
                     coalesce_max_level_rows,
                 })
@@ -8995,7 +8975,8 @@ mod tests {
     fn pass1_bytes_per_row_matches_the_feature_table() {
         const ROWS: usize = 4_096;
         const CHUNK: usize = 1_000; // deliberately not a divisor of ROWS
-        let fill = |sort_key: bool, entry_level: bool| {
+                                    // `skipped` rows precede the first kept one.
+        let fill = |skipped: usize, sort_key: bool, entry_level: bool| {
             let mut table = FeatureTable::new();
             table.try_reserve_exact(ROWS).expect("reserve");
             let mut base = 0;
@@ -9011,7 +8992,7 @@ mod tests {
                         entry_level: None,
                     });
                 }
-                table.append_rebased(&chunk, base);
+                table.append_rebased(&chunk, skipped + base);
                 base += n;
             }
             for pos in 0..ROWS {
@@ -9025,22 +9006,22 @@ mod tests {
             assert_eq!(table.len(), ROWS);
             table.allocated_bytes() as f64 / ROWS as f64
         };
-        let worst = fill(true, true);
+        let worst = fill(1, true, true);
         assert_eq!(
             worst, PASS1_BYTES_PER_ROW as f64,
-            "a table with both optional columns must allocate PASS1_BYTES_PER_ROW"
+            "a table with every optional column must allocate PASS1_BYTES_PER_ROW"
         );
         assert_eq!(PASS1_BYTES_PER_ROW, 42, "the documented #543 figure");
         assert_eq!(
-            fill(true, false),
-            41.0,
+            fill(0, true, false),
+            33.0,
             "a sort key (explicit or auto-detected), no ladder"
         );
-        assert_eq!(fill(false, false), 33.0, "no sort key, no ladder");
+        assert_eq!(fill(0, false, false), 25.0, "no optional column");
         // The preflight must never under-estimate: no fill can cost more.
         for (k, e) in [(false, false), (true, false), (false, true), (true, true)] {
             assert!(
-                fill(k, e) <= PASS1_BYTES_PER_ROW as f64,
+                fill(1, k, e) <= PASS1_BYTES_PER_ROW as f64,
                 "sort_key={k} entry_level={e}"
             );
         }
@@ -9120,7 +9101,7 @@ mod tests {
         ] {
             let estimate = price.floor(rows);
             let limit = MemoryLimit {
-                bytes: estimate / 2,
+                bytes: rows * price.required_per_row / 2,
                 source,
             };
             let verdict = pass1_memory_verdict(price, rows, Some(limit), filtered);
@@ -9204,7 +9185,7 @@ mod tests {
 
     /// #928: a planet buildings plan (2.54B polygon rows, bounded row groups,
     /// `--save-plan`, the accumulator on) on the streamed path fits a 32 GiB
-    /// host; the table path's 42 B/row floor does not.
+    /// host; the table path does not.
     #[test]
     fn streamed_planet_buildings_pass_the_preflight_at_32_gib() {
         use super::super::assign_stream::streamed_bytes_per_row;
@@ -9243,8 +9224,9 @@ mod tests {
     }
 
     /// #543: the verdict's boundaries — the realistic need
-    /// (floor × [`PASS1_RECOMMENDED_FACTOR`]) over the figure warns; the floor
-    /// strictly over a HARD limit errors; an unknown limit never fails.
+    /// (floor × [`PASS1_RECOMMENDED_FACTOR`]) over the figure warns; the least
+    /// the path can run in strictly over a HARD limit errors; an unknown limit
+    /// never fails.
     #[test]
     fn pass1_memory_verdict_thresholds() {
         let hard = |b| mem_limit(b, MemoryLimitSource::CgroupMax);
@@ -9264,20 +9246,22 @@ mod tests {
                 limit: hard(need - 1).unwrap(),
             }
         );
-        // Floor exactly at the hard limit: still only warns.
+        // The table without its optional columns is what may refuse a run.
+        let required = 10 * FeatureTable::BASE_BYTES_PER_ROW;
+        // Exactly at the hard limit: still only warns.
         assert_eq!(
-            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(required), false),
             Pass1MemoryVerdict::Warn {
                 estimated_bytes: floor,
-                limit: hard(floor).unwrap(),
+                limit: hard(required).unwrap(),
             }
         );
         // Strictly over the hard limit: errors.
         assert_eq!(
-            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(floor - 1), false),
+            pass1_memory_verdict(Pass1Price::TABLE, 10, hard(required - 1), false),
             Pass1MemoryVerdict::Exceeds {
                 estimated_bytes: floor,
-                limit_bytes: floor - 1,
+                limit_bytes: required - 1,
             }
         );
         assert_eq!(
@@ -9353,19 +9337,14 @@ mod tests {
         .is_ok());
     }
 
-    /// #543 review (S2-2): the motivating incident — 1.58B rows OOM'd under a
-    /// 192 GiB hard limit — must warn (its realistic need, a 61.8 GiB table
-    /// floor × [`PASS1_RECOMMENDED_FACTOR`] ≈ 204 GiB, is over 192 GiB)
-    /// without hard-erroring (the floor fits), and the 360 GiB box that
-    /// worked must pass quietly.
-    ///
-    /// This is the test that keeps #543 item 2 honest: shrinking the table
-    /// without re-deriving [`PASS1_RECOMMENDED_FACTOR`] would silence the
-    /// warning on the exact job the ticket exists for.
+    /// #543 review (S2-2): the motivating incident's 1.58B rows. They need
+    /// 154.5 GiB (a 61.8 GiB table × [`PASS1_RECOMMENDED_FACTOR`]) since #930,
+    /// so a 128 GiB box must warn without hard-erroring (the table fits), and
+    /// the 192 GiB one that ran out before must pass quietly.
     #[test]
-    fn pass1_memory_verdict_warns_for_the_field_incident() {
+    fn pass1_memory_verdict_for_the_field_incident() {
         let rows = 1_580_000_000u64;
-        let limit = mem_limit(192 << 30, MemoryLimitSource::CgroupMax);
+        let limit = mem_limit(128 << 30, MemoryLimitSource::CgroupMax);
         assert_eq!(
             pass1_memory_verdict(Pass1Price::TABLE, rows, limit, false),
             Pass1MemoryVerdict::Warn {
@@ -9387,7 +9366,7 @@ mod tests {
             pass1_memory_verdict(
                 Pass1Price::TABLE,
                 rows,
-                mem_limit(360 << 30, MemoryLimitSource::CgroupMax),
+                mem_limit(192 << 30, MemoryLimitSource::CgroupMax),
                 false
             ),
             Pass1MemoryVerdict::Fits
@@ -9422,7 +9401,7 @@ mod tests {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
         assert!(!msg.contains("upper bound"), "{msg}");
-        assert!(!msg.contains("alone is over it"), "{msg}");
+        assert!(!msg.contains("By itself, memory"), "{msg}");
 
         let filtered = pass1_memory_warn_message(
             Pass1Price::TABLE,
@@ -9438,7 +9417,7 @@ mod tests {
         for want in [
             "TYLERTOO_AUTO_MEM_LIMIT_BYTES override",
             "upper bound",
-            "alone is over it",
+            "By itself, memory",
         ] {
             assert!(filtered.contains(want), "missing {want:?}: {filtered}");
         }

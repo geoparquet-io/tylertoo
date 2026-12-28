@@ -298,8 +298,7 @@ impl MemoryBudget {
     )]
     pub(super) fn estimate(self, phase: MemoryPhase, rows: u64, geometry: Option<u64>) -> u64 {
         let per_row = match phase {
-            MemoryPhase::Scan => FeatureTable::MAX_BYTES_PER_ROW,
-            MemoryPhase::Assign => FeatureTable::MAX_BYTES_PER_ROW,
+            MemoryPhase::Scan | MemoryPhase::Assign => FeatureTable::MAX_BYTES_PER_ROW,
             // The phases that price themselves (staging, encodes, spill,
             // export, fill) have no per-row model of their own; a decoded
             // row is the closest one.

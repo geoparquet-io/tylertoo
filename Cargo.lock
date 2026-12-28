@@ -4892,6 +4892,7 @@ dependencies = [
  "geozero",
  "glob",
  "h3o",
+ "hashbrown 0.17.1",
  "humantime",
  "i_overlay 9.1.0",
  "libc",

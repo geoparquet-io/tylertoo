@@ -426,6 +426,7 @@ pub tylertoo_core::ConvertError::NothingAtOrBelowCeiling::ceiling: u8
 pub tylertoo_core::ConvertError::Output(tylertoo_core::OutputNotWritable)
 #[non_exhaustive] pub tylertoo_core::ConvertError::Pass1MemoryExceeded
 pub tylertoo_core::ConvertError::Pass1MemoryExceeded::bytes_per_row: u64
+pub tylertoo_core::ConvertError::Pass1MemoryExceeded::clustered: bool
 pub tylertoo_core::ConvertError::Pass1MemoryExceeded::coalesce_max_level_rows: core::option::Option<usize>
 pub tylertoo_core::ConvertError::Pass1MemoryExceeded::estimated_bytes: u64
 pub tylertoo_core::ConvertError::Pass1MemoryExceeded::limit_bytes: u64

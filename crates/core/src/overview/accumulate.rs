@@ -247,7 +247,7 @@ fn level_carriers(
         if features.entry_level(pos).is_some() {
             continue; // #364: the ladder decides where it first appears
         }
-        acc.add(features.indices()[pos], features.center(pos), area);
+        acc.add(features.index(pos), features.center(pos), area);
     }
     acc.finish()
 }
