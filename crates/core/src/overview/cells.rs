@@ -208,10 +208,12 @@ impl CellSystem {
     /// The finest resolution whose cells all draw at `zoom` in tiles of
     /// `extent` units. One past it, some are under a unit wide and collapse:
     /// measured in all four systems, five zooms finer at an extent of 4096.
-    /// No finer than `zoom` 0's own, whose cells an extent under 64 collapses.
     pub(crate) fn finest_drawn(self, zoom: u8, extent: u32) -> u8 {
         let finer = extent.max(1).ilog2() as i8 - 7;
-        self.resolution(zoom.saturating_add_signed(finer))
+        let zoom = zoom as i8 + finer;
+        // Below z0, a resolution per zoom.
+        let below = zoom.min(0).unsigned_abs();
+        self.resolution(zoom.max(0) as u8).saturating_sub(below)
     }
 
     /// The id of the cell at `res` holding `(lon, lat)` degrees, or `None`
@@ -258,6 +260,9 @@ impl CellSystem {
             Self::A5 => a5::cell_area(i32::from(res)),
             Self::Grid | Self::S2 => f64::NAN,
         };
+        if cell == ancestor {
+            return 1.0;
+        }
         area(cell) / area(ancestor)
     }
 
@@ -759,6 +764,7 @@ impl Cells {
     /// `from` in child id order (so a float sum adds up the same way every
     /// run). Consumes the children shard by shard.
     fn roll_up(self, system: CellSystem, from: u8, to: u8, specs: &[AccumulateSpec]) -> Self {
+        let pct_cell = specs.iter().any(|s| s.op == AccumulateOp::PctCell);
         let parts: Vec<Vec<CellMap>> = self
             .0
             .into_par_iter()
@@ -768,9 +774,12 @@ impl Cells {
                 children.sort_unstable_by_key(|c| c.0);
                 for (id, mut acc) in children {
                     let parent = system.parent(id, from, to);
-                    for (state, spec) in acc.aggs.iter_mut().zip(specs) {
-                        if spec.op == AccumulateOp::PctCell {
-                            state.scale(system.area_share((id, from), (parent, to)));
+                    if pct_cell {
+                        let share = system.area_share((id, from), (parent, to));
+                        for (state, spec) in acc.aggs.iter_mut().zip(specs) {
+                            if spec.op == AccumulateOp::PctCell {
+                                state.scale(share);
+                            }
                         }
                     }
                     out[shard_of(parent)]

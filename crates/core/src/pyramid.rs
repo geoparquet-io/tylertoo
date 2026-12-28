@@ -2728,7 +2728,8 @@ fn band_exports(
     let rollup = opts.cell_rollup();
     // A lone band's own read fails as early.
     if bands.len() > 1 && rollup.names_columns() {
-        for band in bands.iter().filter(|b| b.cells.is_some()) {
+        let mut seen = BTreeSet::new();
+        for band in (bands.iter()).filter(|b| b.cells.is_some() && seen.insert(&b.input)) {
             crate::input_set::ConvertSource::resolve_path(&band.input)
                 .map_err(Into::into)
                 .and_then(|source| crate::overview::cells::check_input(&source, rollup))
@@ -5478,6 +5479,8 @@ mod tests {
             ("0-5:grid@12:p", 256, Some("at most 7 for z0")),
             ("1-5:grid@12:p", 4096, None),
             ("5-8:grid@12:p", 32, Some("below z8")),
+            ("0-5:grid@6:p", 32, Some("below z2")),
+            ("0-5:grid@4:p", 32, None),
             ("5-8:grid@12:p", 32, Some("at most 9 for z5")),
         ] {
             let diagnostics = crate::diagnostics::Diagnostics::default();
