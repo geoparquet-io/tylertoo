@@ -577,6 +577,15 @@ pub(super) fn rebase_plan_for_shard(
     reps: &std::collections::BTreeSet<usize>,
     path: &Path,
 ) -> Result<Option<RowGroupSelection>, ConvertError> {
+    // A saved plan stores global scan facts. Without per-row provenance,
+    // projecting those counts onto a shard would invent local warnings.
+    // Preserve them under an explicit whole-plan scope instead.
+    if !plan.totals.diagnostics.is_empty() {
+        plan.totals.diagnostics = vec![crate::diagnostics::Diagnostic::SavedPlan {
+            count: 1,
+            diagnostics: std::mem::take(&mut plan.totals.diagnostics),
+        }];
+    }
     let rg_rows = source.part_row_group_row_counts()?;
     let named = || path.display().to_string();
     let mut read: Vec<Vec<usize>> = vec![Vec::new(); rg_rows.len()];
@@ -769,15 +778,6 @@ pub(super) fn rebase_plan_for_shard(
         if *c > 0 {
             *c = ((*c as f64 * ratio).round() as usize).max(1);
         }
-    }
-    // A saved plan stores global scan facts. Without per-row provenance,
-    // projecting those counts onto a shard would invent local warnings.
-    // Preserve them under an explicit whole-plan scope instead.
-    if shard_cursor != plan_cursor && !plan.totals.diagnostics.is_empty() {
-        plan.totals.diagnostics = vec![crate::diagnostics::Diagnostic::SavedPlan {
-            count: 1,
-            diagnostics: std::mem::take(&mut plan.totals.diagnostics),
-        }];
     }
     let kinds = plan.kinds.as_ref().ok_or_else(|| {
         plan_err(
@@ -2886,37 +2886,40 @@ mod tests {
     fn shard_diagnostics_keep_global_scope_and_local_kind_counts() {
         let dir = tempfile::tempdir().unwrap();
         let (source, _path) = one_part_source(&dir, &[2, 2]);
-        let mut plan = tiny_plan();
-        plan.fingerprint.inputs[0].row_groups = None;
-        plan.chains = None;
-        plan.min_levels = vec![0; 4];
-        plan.kinds = Some(vec![
-            FeatureKind::Point,
-            FeatureKind::Point,
-            FeatureKind::Polygon,
-            FeatureKind::Polygon,
-        ]);
-        plan.totals.n_rows = 4;
-        plan.totals.n_features = 4;
-        plan.totals.n_points = 2;
-        plan.totals.n_lines = 0;
-        plan.totals.n_polygons = 2;
-        plan.totals.diagnostics =
-            vec![crate::diagnostics::Diagnostic::NonFiniteGeometry { count: 1 }];
-        rebase_plan_for_shard(
-            &mut plan,
-            &source,
-            Some(&RowGroupSelection::from_parts(vec![vec![1]])),
-            &Default::default(),
-            Path::new("test.plan"),
-        )
-        .unwrap();
-        assert_eq!(plan.totals.point_ratio(), 0.0);
-        assert_eq!(plan.totals.n_polygons, 2);
-        assert!(plan.totals.diagnostics.iter().all(|event| !matches!(
-            event,
-            crate::diagnostics::Diagnostic::NonFiniteGeometry { .. }
-        )));
+        // One that reads all of the input has the same scope.
+        for (groups, points) in [(vec![1], 0), (vec![0, 1], 2)] {
+            let mut plan = tiny_plan();
+            plan.fingerprint.inputs[0].row_groups = None;
+            plan.chains = None;
+            plan.min_levels = vec![0; 4];
+            plan.kinds = Some(vec![
+                FeatureKind::Point,
+                FeatureKind::Point,
+                FeatureKind::Polygon,
+                FeatureKind::Polygon,
+            ]);
+            plan.totals.n_rows = 4;
+            plan.totals.n_features = 4;
+            plan.totals.n_points = 2;
+            plan.totals.n_lines = 0;
+            plan.totals.n_polygons = 2;
+            plan.totals.diagnostics =
+                vec![crate::diagnostics::Diagnostic::NonFiniteGeometry { count: 1 }];
+            rebase_plan_for_shard(
+                &mut plan,
+                &source,
+                Some(&RowGroupSelection::from_parts(vec![groups])),
+                &Default::default(),
+                Path::new("test.plan"),
+            )
+            .unwrap();
+            assert_eq!(plan.totals.n_points, points);
+            assert_eq!(plan.totals.n_polygons, 2);
+            assert!(plan.totals.diagnostics.iter().all(|event| !matches!(
+                event,
+                crate::diagnostics::Diagnostic::NonFiniteGeometry { .. }
+            )));
+        }
     }
 
     /// A single-part `ConvertSource` over a parquet file whose row groups hold

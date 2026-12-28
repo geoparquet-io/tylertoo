@@ -74,49 +74,52 @@ fn one_command_builds_the_unsharded_archive() {
     assert!(!success && said.contains("--force"), "{said}");
 }
 
-/// Its relative paths hold wherever the jobs run, and absolute ones need no
-/// directory at all.
-#[test]
-fn a_prepared_manifest_build_runs_from_anywhere() {
-    let dir = input();
-    ok(dir.path(), "tiles in.parquet whole.pmtiles --max-zoom 5");
-    let at = |name: &str| dir.path().join(name);
+/// Prepare a build of the manifest `entry` in `from`, and run its jobs elsewhere.
+fn run_manifest_build(dir: &Path, entry: &Path, from: tempfile::TempDir) {
+    std::fs::write(dir.join("list"), entry.display().to_string()).unwrap();
+    let (list, out) = (dir.join("list"), dir.join("out"));
+    let prepare = format!(
+        "tiles --files-from {} {} --layer-name in --max-zoom 5 --shards 2 --pivot 3 \
+         --shard-prepare",
+        list.display(),
+        out.display()
+    );
+    ok(from.path(), &prepare);
+    if entry.is_absolute() {
+        from.close().unwrap();
+    }
     let elsewhere = tempfile::tempdir().unwrap();
-    for (entry, output) in [
-        ("in.parquet".into(), "out"),
-        (at("in.parquet").display().to_string(), "abs"),
-    ] {
-        std::fs::write(at("list"), entry).unwrap();
-        let from = if output == "abs" {
-            tempfile::tempdir_in(dir.path()).unwrap()
-        } else {
-            tempfile::Builder::new().tempdir().unwrap()
-        };
-        let cwd = if output == "abs" {
-            from.path()
-        } else {
-            dir.path()
-        };
-        let prepare = format!(
-            "tiles --files-from {} {} --layer-name in --max-zoom 5 --shards 2 --pivot 3 \
-             --shard-prepare",
-            at("list").display(),
-            at(output).display()
+    for job in ["coarse", "0", "1", "merge"] {
+        ok(
+            elsewhere.path(),
+            &format!("shard-job {}.build {job}", out.display()),
         );
-        ok(cwd, &prepare);
-        drop(from);
-        if output == "abs" {
+        if job == "coarse" && entry.is_absolute() {
+            // The same build, whatever the directory.
             ok(elsewhere.path(), &prepare);
         }
-        for job in ["coarse", "0", "1", "merge"] {
-            let build = at(&format!("{output}.build"));
-            ok(
-                elsewhere.path(),
-                &format!("shard-job {} {job}", build.display()),
-            );
-        }
-        assert!(tiles_of(&at("whole.pmtiles")) == tiles_of(&at(output)));
     }
+    ok(dir, "tiles in.parquet whole.pmtiles --max-zoom 5");
+    assert!(tiles_of(&dir.join("whole.pmtiles")) == tiles_of(&out));
+}
+
+#[test]
+fn a_manifest_of_relative_paths_builds_from_anywhere() {
+    let from = input();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        from.path().join("in.parquet"),
+        dir.path().join("in.parquet"),
+    )
+    .unwrap();
+    run_manifest_build(dir.path(), Path::new("in.parquet"), from);
+}
+
+#[test]
+fn a_manifest_of_absolute_paths_needs_no_directory() {
+    let dir = input();
+    let from = tempfile::tempdir().unwrap();
+    run_manifest_build(dir.path(), &dir.path().join("in.parquet"), from);
 }
 
 /// The printed commands, run by an `sbatch` that runs what it is given.

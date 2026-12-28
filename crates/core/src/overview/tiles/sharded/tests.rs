@@ -419,17 +419,37 @@ fn the_reports_add_up() {
         name: "tags".into(),
         data_type: "Map".into(),
     };
+    let empty = |input_features| Diagnostic::EmptyLevels {
+        count: 1,
+        levels: vec![0],
+        gsd_max: 1.0,
+        gsd_min: 1.0,
+        input_features,
+        first_written_gsd: 0.5,
+        first_written_zoom: Some(1),
+    };
     let shard = |count| {
         let plan = Diagnostic::SavedPlan {
             count: 1,
             diagnostics: vec![fact.clone()],
         };
-        job(vec![plan, shed(count), advice.clone(), skipped.clone()])
+        let here = [
+            plan,
+            shed(count),
+            advice.clone(),
+            skipped.clone(),
+            empty(count),
+        ];
+        job(here.to_vec())
     };
-    let jobs = [job(vec![fact.clone(), advice.clone()]), shard(3), shard(4)];
+    let jobs = [
+        job(vec![fact.clone(), advice.clone(), empty(9)]),
+        shard(3),
+        shard(4),
+    ];
     let all = added_up(&jobs);
-    assert_eq!(all.len(), 4, "{all:?}");
-    for event in [fact, shed(7), advice, skipped] {
+    assert_eq!(all.len(), 5, "{all:?}");
+    for event in [fact, shed(7), advice, skipped, empty(9)] {
         assert!(all.contains(&event), "{event:?} in {all:?}");
     }
 }

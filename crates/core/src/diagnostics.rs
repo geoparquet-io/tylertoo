@@ -468,7 +468,6 @@ impl Diagnostic {
                     | Self::CrsAssumed { .. }
                     | Self::CrsMetadata { .. }
                     | Self::CoveringRejected { .. }
-                    | Self::EmptyLevels { .. }
             )
     }
     fn count_mut(&mut self) -> &mut usize {

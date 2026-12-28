@@ -189,11 +189,15 @@ pub struct ShardedReport {
 /// job's plan says, and any advice.
 fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
     let all = Diagnostics::silent();
-    for event in jobs.iter().flat_map(|job| &job.diagnostics) {
+    let events = |(i, job): (usize, &JobReport)| -> Vec<_> {
+        job.diagnostics.iter().map(|e| (i, e.clone())).collect()
+    };
+    for (i, event) in jobs.iter().enumerate().flat_map(events) {
         match event {
             Diagnostic::SavedPlan { .. } => {}
-            _ if event.is_fact() => all.once(event.clone()),
-            _ => all.record(event.clone()),
+            Diagnostic::EmptyLevels { .. } if i > 0 => {}
+            _ if event.is_fact() => all.once(event),
+            _ => all.record(event),
         }
     }
     all.snapshot()
