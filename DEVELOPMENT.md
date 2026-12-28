@@ -62,7 +62,9 @@ engines.
 
 **Sharded builds** (`shard.rs`, `merge.rs`): one coarse job reads the whole
 input and writes the plan and the coarse zooms. Each shard uses that plan to
-write its own range of tiles, and `merge` joins the archives.
+write its own range of tiles, and `merge` joins the archives. `tiles --shards`
+runs all of these jobs, and resumes a build that stopped
+(`overview/tiles/sharded.rs`).
 
 ## Tests
 
