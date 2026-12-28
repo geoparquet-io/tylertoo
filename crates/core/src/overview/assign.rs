@@ -734,8 +734,7 @@ impl From<Vec<AssignFeature>> for FeatureTable {
 /// Thinning / visibility / sort configuration.
 ///
 /// Defaults: point thinning 2, line and polygon thinning off; line visibility
-/// 12, polygon 2; sort descending. Write-time RDP already drops polygons
-/// below about 2×GSD, so a higher polygon gate only empties coarse zooms.
+/// 12, polygon 2; sort descending.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[serde(default, deny_unknown_fields)]
