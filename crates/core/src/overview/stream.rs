@@ -2371,6 +2371,7 @@ fn preflight_with_memory_limit(
             (selected_row_groups.as_ref(), selected_rows),
         )?;
         let price = match &assign {
+            AssignPath::Table(_) if options.cluster => super::convert::Pass1Price::CLUSTERED,
             AssignPath::Table(_) => super::convert::Pass1Price::TABLE,
             AssignPath::Streamed {
                 bytes_per_row,
@@ -6758,6 +6759,37 @@ pub(super) mod tests {
             None,
         )
         .expect("a --bbox extract must never hard-error on an upper-bound row count");
+    }
+
+    /// #930: the cluster tables cost several times the feature table, so a
+    /// `--cluster` run is priced higher than the same run without. The limit
+    /// is 2,200 MiB for 20M rows, scaled to the fixture's 10; that run was
+    /// OOM-killed.
+    #[test]
+    fn preflight_prices_clusters_above_the_plain_table() {
+        use super::super::convert::Pass1MemoryOutcome::{Fits, Warned};
+        let (_input, source, options) = preflight_fixture();
+        let clustered = ConvertOptions {
+            cluster: true,
+            ..options.clone()
+        };
+        let run = |options, bytes| {
+            preflight_with_memory_limit(
+                &source,
+                options,
+                hard_limit(bytes),
+                false,
+                &crate::diagnostics::Diagnostics::default(),
+                None,
+            )
+            .map(|pre| pre.pass1_memory.outcome)
+        };
+        let limit = (2_200 << 20) / 2_000_000;
+        assert_eq!(run(&options, limit).unwrap(), Fits);
+        assert_eq!(run(&clustered, limit).unwrap(), Warned);
+        assert_eq!(run(&clustered, 3 * limit).unwrap(), Fits);
+        let refusal = run(&clustered, 1).unwrap_err().to_string();
+        assert!(refusal.contains("; × 7 ="), "{refusal}");
     }
 
     // `Option` because every call site feeds an `Option<MemoryLimit>` parameter.

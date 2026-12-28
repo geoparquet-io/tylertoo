@@ -2483,7 +2483,7 @@ pub enum ConvertError {
     #[error("cluster invariant violated (spec §12.1): {0}")]
     ClusterInvariant(String),
     /// The level assignment's row state exceeds a hard cgroup limit.
-    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
+    #[error("{}", pass1_memory_floor_message(Pass1Price::of(*streamed, *clustered, *bytes_per_row), *rows, *estimated_bytes, *limit_bytes, *coalesce_max_level_rows))]
     #[non_exhaustive]
     Pass1MemoryExceeded {
         /// Exact footer row count.
@@ -2494,6 +2494,8 @@ pub enum ConvertError {
         bytes_per_row: u64,
         /// Whether that path is the streamed one, not the feature table.
         streamed: bool,
+        /// Whether `--cluster` raised the table path's price.
+        clustered: bool,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
         /// This run's line-coalescing ceiling, when enabled.
@@ -5623,8 +5625,8 @@ pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 
 /// The most level assignment holds beside the table, per row (#930): one level
 /// byte, then one level's winner grid (up to 21) or the density budget's tags
-/// (up to 40). The `assign_scaling` benchmark measured 32 at 8M points and 18
-/// at 100M.
+/// (up to 40). The `assign_scaling` benchmark on points alone measured 22 at
+/// 100M: the level byte and 21 for the budget.
 pub(super) const ASSIGN_BYTES_PER_ROW: u64 = 40;
 
 /// The realistic whole-job need as a multiple of the pass-1 feature-table
@@ -5662,6 +5664,13 @@ impl Pass1Price {
         holds: "the first-pass feature table at its largest",
     };
 
+    /// The table path with `--cluster`: the cluster tables take the run to about
+    /// 275 B/row (1,617 MiB at 5M points, 10,733 MiB at 40M). 7 × 42 = 294.
+    pub(super) const CLUSTERED: Self = Self {
+        factor: 7.0,
+        ..Self::TABLE
+    };
+
     /// The streamed path (#928) at its per-row floor
     /// (`assign_stream::streamed_bytes_per_row`). The table path's multiple
     /// covers the winner grids and the per-row scan vectors on top of the
@@ -5679,9 +5688,11 @@ impl Pass1Price {
     }
 
     /// The price a [`ConvertError::Pass1MemoryExceeded`] was refused at.
-    fn of(streamed: bool, bytes_per_row: u64) -> Self {
+    fn of(streamed: bool, clustered: bool, bytes_per_row: u64) -> Self {
         if streamed {
             Self::streamed(bytes_per_row, bytes_per_row)
+        } else if clustered {
+            Self::CLUSTERED
         } else {
             Self::TABLE
         }
@@ -6009,7 +6020,8 @@ pub(super) fn preflight_pass1_memory(
                     rows,
                     estimated_bytes,
                     bytes_per_row: price.bytes_per_row,
-                    streamed: price != Pass1Price::TABLE,
+                    streamed: price.holds != Pass1Price::TABLE.holds,
+                    clustered: price == Pass1Price::CLUSTERED,
                     limit_bytes,
                     coalesce_max_level_rows,
                 })

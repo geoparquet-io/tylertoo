@@ -68,7 +68,8 @@ at least one batch. The writer needs up to 4 encodes, pool permitting.
 Export needs at least one partition, which contains whole tiles. These
 floors can exceed a small allowance. Pass-1 preflight uses `Pass1Price` for
 the selected path: `streamed_bytes_per_row` × 1.5 for streamed row tables and
-working maps, or 42 B/row × 2.5 for the table path. It warns when that estimate
+working maps, or 42 B/row × 2.5 for the table path (× 7 with `--cluster`,
+whose tables hold about 275 B/row). It warns when that estimate
 exceeds probed memory. It fails only when what the path cannot run without
 (25 B/row for the table) exceeds a hard
 cgroup limit and no
@@ -483,7 +484,8 @@ a write failure only logs — it never fails the conversion (see
 footer row counts and the selected assignment path: `rows × bytes_per_row`
 against a fresh, source-attributed memory probe. `Pass1Price` uses
 `streamed_bytes_per_row` with a 1.5 recommendation multiplier, or the table
-path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 2.5. The dump records
+path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 2.5, or 7 with
+`--cluster`. The dump records
 `bytes_per_row`. A `warned` verdict on a job that then died is the single most useful line in
 this dump. `not_checked` means a
 `--plan` replay, which builds no feature table.
