@@ -437,6 +437,7 @@ has three uses:
 
 - Rounding the centre to a tile unit equals rounding the position itself,
   because the rounding boundaries of a power-of-two extent lie on cell edges.
+  A half unit rounds up in every tile, as the floor to a cell does (#986).
 - No centre ever ties.
 - The clip engine can move a centre by just under half a cell and still leave
   it in its cell.

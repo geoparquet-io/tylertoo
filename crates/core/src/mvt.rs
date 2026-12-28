@@ -175,8 +175,12 @@ pub fn orient_multi_polygon_for_mvt(multi: &MultiPolygon) -> MultiPolygon {
 /// affected: anything within the tile plus buffer rounds exactly as before.
 pub const TILE_COORD_CLAMP: i32 = 1 << 24;
 
-/// Round one projected tile-unit coordinate to `i32`, clamped to
+/// Round one projected tile-unit coordinate to `i32`, a half up, clamped to
 /// ±[`TILE_COORD_CLAMP`].
+///
+/// `f64::round` takes a half away from zero, so a position on a half unit in
+/// a tile's north or west buffer would land one unit from where the tile
+/// beside it draws it, and from where its grid cell's centre rounds (#986).
 ///
 /// Non-finite input is handled explicitly rather than left to the `as`
 /// cast's saturation rules: `+inf` (and any finite value past the clamp)
@@ -192,7 +196,9 @@ fn snap_tile_coord(v: f64) -> i32 {
     // correctly, so the cast below always sees a finite value within the
     // clamp — it never saturates.
     let c = f64::from(TILE_COORD_CLAMP);
-    v.round().clamp(-c, c) as i32
+    // Not `(v + 0.5).floor()`: that sum rounds the number below 0.5 up to 1.
+    let below = v.floor();
+    (below + f64::from(v - below >= 0.5)).clamp(-c, c) as i32
 }
 
 /// One tile's map from a position to tile units, with (0, 0) the tile's north
@@ -2416,10 +2422,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )
             };
-            let center = (
-                x + 5,
-                (f64::from(y) + f64::from(height) / 2.0).round() as i32,
-            );
+            let center = (x + 5, y + (height + 1) / 2);
             let lobes = MultiPolygon(
                 vec![
                     Polygon::new(line(&[(x, y), (x + 10, y), center, (x, y)]), vec![]),
@@ -3645,14 +3648,17 @@ mod tests {
     }
 
     /// The snap itself: finite values clamp to ±[`TILE_COORD_CLAMP`], the
-    /// infinities to the matching bound, NaN to 0; in-range values are the
-    /// plain round.
+    /// infinities to the matching bound, NaN to 0; in-range values round to the
+    /// nearest, a half up.
     #[test]
     fn snap_tile_coord_bounds() {
         let c = TILE_COORD_CLAMP;
         assert_eq!(snap_tile_coord(0.0), 0);
         assert_eq!(snap_tile_coord(2.5), 3);
-        assert_eq!(snap_tile_coord(-2.5), -3);
+        assert_eq!(snap_tile_coord(-2.5), -2);
+        assert_eq!(snap_tile_coord(0.5_f64.next_down()), 0);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_down()), -1);
+        assert_eq!(snap_tile_coord((-0.5_f64).next_up()), 0);
         assert_eq!(snap_tile_coord(4096.4), 4096);
         assert_eq!(snap_tile_coord(f64::from(c)), c);
         assert_eq!(snap_tile_coord(f64::from(c) + 0.4), c);

@@ -303,10 +303,8 @@ fn overlay_polygons_from<P: AsRef<[TileRing]>>(
         let mut r: TileRing = c
             .into_iter()
             .map(|p| {
-                (
-                    (f64::from(p.x) / f64::from(scale)).round() as i32,
-                    (f64::from(p.y) / f64::from(scale)).round() as i32,
-                )
+                let unit = |v: i32| super::snap_tile_coord(f64::from(v) / f64::from(scale));
+                (unit(p.x), unit(p.y))
             })
             .collect();
         if r.len() < 3 {
@@ -1134,10 +1132,7 @@ mod tests {
                 let crossing = [(x, y), (x + 10, y + height), (x, y + height), (x + 10, y)];
                 // The crossing is halfway up the ring. Snap the two known
                 // lobes independently; a sub-grid lobe can collapse.
-                let center = (
-                    x + 5,
-                    (f64::from(y) + f64::from(height) / 2.0).round() as i32,
-                );
+                let center = (x + 5, y + (height + 1) / 2);
                 let lobes: Vec<_> = [
                     ring(&[(x, y), (x + 10, y), center]),
                     ring(&[(x, y + height), center, (x + 10, y + height)]),
@@ -2496,5 +2491,43 @@ mod tests {
         let panic = caught.map(|_: Option<()>| ()).unwrap_err();
         assert_eq!(panic.downcast_ref(), Some(&"in the overlay"));
         assert_eq!(GIANT_BUSY.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// `parts` repaired in the tile above and in the one below it, whose units
+    /// count from 4096 further: the same polygons (#986).
+    fn assert_repair_is_tile_free(parts: &[Vec<TileRing>]) {
+        let moved = |parts: &[Vec<TileRing>], d: i32| -> Vec<Vec<TileRing>> {
+            let ring = |r: &TileRing| r.iter().map(|&(x, y)| (x + d, y + d)).collect();
+            let part = |p: &Vec<TileRing>| p.iter().map(ring).collect();
+            parts.iter().map(part).collect()
+        };
+        let want = repair_polygons(&moved(parts, 4096));
+        assert_eq!(moved(&repair_polygons(parts), 4096), want);
+    }
+
+    /// The bowtie crosses itself at (-66.5, -66.5).
+    #[test]
+    fn a_crossing_on_a_half_unit_is_one_vertex_in_both_tiles() {
+        let bowtie = vec![(-70, -70), (-63, -63), (-63, -70), (-70, -63), (-70, -70)];
+        assert_repair_is_tile_free(&[vec![bowtie]]);
+    }
+
+    #[test]
+    fn a_repair_is_the_same_in_every_tile() {
+        use proptest::prelude::*;
+        let parts = proptest::collection::vec(small_ring().prop_map(|r| vec![r]), 1..4);
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        runner
+            .run(&parts, |mut parts| {
+                // Into the buffer north west of the tile.
+                parts
+                    .iter_mut()
+                    .flatten()
+                    .flatten()
+                    .for_each(|p| *p = (p.0 - 70, p.1 - 70));
+                assert_repair_is_tile_free(&parts);
+                Ok(())
+            })
+            .unwrap();
     }
 }
