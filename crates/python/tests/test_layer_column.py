@@ -135,8 +135,8 @@ def test_missing_layer_column_is_a_value_error(tmp_path: Path) -> None:
         tylertoo.convert(str(source), str(tmp_path / "o.pmtiles"), layer_column="nope")
 
 
-def test_the_layered_overload_takes_every_convert_parameter() -> None:
-    """The two `convert` overloads differ only in `layer_column`'s type.
+def test_every_convert_overload_takes_every_parameter() -> None:
+    """The overloads differ only in the types of `layer_column` and `shards`.
 
     A parameter added to one alone makes a valid call match neither.
     """
@@ -150,9 +150,15 @@ def test_the_layered_overload_takes_every_convert_parameter() -> None:
     def signature(fn: ast.FunctionDef) -> list[tuple[str, str]]:
         params = fn.args.args + fn.args.kwonlyargs
         return [
-            (p.arg, "" if p.arg == "layer_column" else ast.unparse(p.annotation or p))
+            (
+                p.arg,
+                ""
+                if p.arg in ("layer_column", "shards")
+                else ast.unparse(p.annotation or p),
+            )
             for p in params
         ]
 
-    assert len(overloads) == 2
-    assert signature(overloads[0]) == signature(overloads[1])
+    assert len(overloads) == 3
+    first, *others = map(signature, overloads)
+    assert others == [first, first]

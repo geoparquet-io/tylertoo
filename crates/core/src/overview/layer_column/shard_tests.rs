@@ -22,7 +22,7 @@ const CAP: usize = 300;
 
 /// Polygons, and lines that meet end to end, over most of the world in tile
 /// order. Four layers take turns, so that every busy tile joins them.
-fn write_world(path: &Path) {
+pub(in crate::overview) fn write_world(path: &Path) {
     let mut rows = Vec::new();
     for col in 0..140_u32 {
         for row in 0..42_u32 {

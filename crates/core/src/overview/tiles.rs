@@ -22,6 +22,8 @@
 //! The chain is `overview` convert → `export-pmtiles` through a materialized
 //! intermediate overview file — this is NOT zero-disk.
 
+pub mod sharded;
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -827,10 +829,11 @@ impl TilesOptions {
     fn check_layered_convert(&self) -> Result<(), ConvertError> {
         let mut convert = self.convert.clone();
         let (save, load) = (convert.save_plan.take(), convert.plan.take());
+        let shard = convert.shard.take();
         if save.is_some() && load.is_some() {
             return Err(ConfigError::SavePlanWithPlan.into());
         }
-        if self.shard.as_ref().is_some_and(|job| job.range.is_some()) {
+        if shard.is_some() || self.shard.as_ref().is_some_and(|job| job.range.is_some()) {
             if save.is_some() {
                 return Err(super::convert::InvalidOption::ShardWithSavePlan.into());
             }
@@ -1016,6 +1019,9 @@ pub trait TilesObserver {
     /// export the file's location matters most.
     fn overview_written(&mut self, _intermediate: &IntermediateOverview, _convert: &ConvertReport) {
     }
+
+    /// The coarse job or a data shard of a [`sharded::build`] finished.
+    fn job_finished(&mut self, _job: &sharded::JobReport) {}
 }
 
 /// The no-op observer [`convert_to_pmtiles`] runs with.
@@ -1097,6 +1103,12 @@ pub enum TilesError {
         /// Its failure.
         source: Box<TilesError>,
     },
+    /// A sharded build (#548) did not finish.
+    #[error(transparent)]
+    Sharded(#[from] sharded::ShardedError),
+    /// Merging the archives of a sharded build failed.
+    #[error("merging the shards failed: {0}")]
+    MergeShards(Box<crate::Error>),
 }
 
 /// `prefix`, unless the error is a refused option, which names no step.
@@ -1118,6 +1130,8 @@ impl crate::error::Classify for TilesError {
             TilesError::LayerColumn(e) => e.kind(),
             TilesError::Layer { source, .. } | TilesError::CellBand { source, .. } => source.kind(),
             TilesError::Merge(e) => e.kind(),
+            TilesError::Sharded(e) => e.kind(),
+            TilesError::MergeShards(e) => e.kind(),
             _ => crate::error::fallback_kind(self),
         }
     }
@@ -2310,7 +2324,7 @@ pub(super) fn space_preflight(
         Some(&dir.join("overview.parquet")),
     )
     .ok()?;
-    if options.layer_column.is_some() {
+    if options.layer_column.is_some() && options.convert.plan.is_none() {
         footprint
             .add_staged_layers(
                 source,

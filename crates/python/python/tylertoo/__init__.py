@@ -454,6 +454,49 @@ Attributes:
     diagnostics: The merge's own diagnostics."""
 
 
+ShardJobReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardJobReport",
+    {
+        "job": "str",
+        "tiles": "int",
+        "duration_secs": "float",
+        "diagnostics": "list[Diagnostic]",
+    },
+)
+ShardJobReport.__doc__ = """One job of a `convert(shards=...)` run."""
+
+
+ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardMergeReport",
+    {
+        "inputs": "int",
+        "tiles_total": "int",
+        "per_zoom_tile_counts": "dict[str, int]",
+        "min_zoom": "int",
+        "max_zoom": "int",
+        "unique_tiles": "int",
+        "bytes_written": "int",
+        "inputs_without_bounds": "list[str]",
+        "metadata": "PublicationMetadata",
+        "metadata_conflicts": "list[str]",
+        "inputs_without_metadata": "list[str]",
+        "duration_secs": "float",
+    },
+)
+ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run."""
+
+
+ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardedConvertReport",
+    {
+        "jobs": "list[ShardJobReport]",
+        "merge": "ShardMergeReport",
+        "duration_secs": "float",
+    },
+)
+ShardedConvertReport.__doc__ = """The report of a `convert(shards=...)` run."""
+
+
 PyramidBandReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
     "PyramidBandReport",
     {

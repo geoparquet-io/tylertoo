@@ -339,6 +339,7 @@ fn facade_defaults<T: Serialize>(options: T) -> Map<String, Value> {
 /// # Panics
 /// Panics if a core option struct fails serialization as an object.
 pub fn command_defaults(command: &str) -> Map<String, Value> {
+    use crate::overview::tiles::sharded::DEFAULT_PIVOT;
     use crate::overview::tiles::TilesOptions;
     use crate::pyramid::PyramidOptions;
     let mut out = match command {
@@ -379,6 +380,10 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
             out.extend(facade_defaults(TilesOptions::default()));
             // #332: `--band`, as a list of specs.
             out.insert("bands".into(), Value::Null);
+            // #548: how the build runs, not what it builds ([`sharded`]).
+            out.insert("shards".into(), Value::Null);
+            out.insert("pivot".into(), DEFAULT_PIVOT.into());
+            out.insert("shard_dir".into(), Value::Null);
             out
         }
         "pyramid" => {
@@ -443,6 +448,32 @@ fn max_zoom_value(value: Value) -> Result<crate::overview::auto_zoom::MaxZoom, C
         .and_then(|n| u8::try_from(n).ok())
         .map(MaxZoom::Fixed)
         .ok_or_else(|| error("max_zoom", "must be an int between 0 and 255 or \"auto\"").into())
+}
+
+/// Take the keywords of a sharded `convert` (#548) out of its call.
+///
+/// # Errors
+/// Returns the core diagnostic for a bad value, or `pivot` or `shard_dir`
+/// without `shards`.
+pub fn sharded(
+    values: &mut Map<String, Value>,
+) -> Result<Option<crate::overview::tiles::sharded::ShardedOptions>, ConfigError> {
+    use crate::overview::tiles::sharded::{ShardedOptions, DEFAULT_PIVOT};
+    let shards: Option<usize> = take(values, "shards")?;
+    let pivot: Option<u8> = take(values, "pivot")?;
+    let dir: Option<std::path::PathBuf> = take(values, "shard_dir")?;
+    let Some(shards) = shards else {
+        return match (pivot, dir) {
+            (None, None) => Ok(None),
+            (Some(_), _) => Err(error("pivot", "needs shards")),
+            _ => Err(error("shard_dir", "needs shards")),
+        };
+    };
+    Ok(Some(ShardedOptions {
+        shards,
+        pivot_zoom: pivot.unwrap_or(DEFAULT_PIVOT),
+        dir,
+    }))
 }
 
 /// Build the complete tiles configuration from a flat keyword call.

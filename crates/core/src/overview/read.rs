@@ -2409,7 +2409,7 @@ mod read_tests {
         };
         let full = schema(children.clone());
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        let mut w = tylertoo_io::batch_writer(&mut file, full.clone()).unwrap();
+        let mut w = tylertoo_io::batch_writer(&mut file, full.clone(), false).unwrap();
         for g in 0..40i64 {
             let ids = Int64Array::from_iter_values(g * 10..g * 10 + 10);
             let blob = |n: usize| {

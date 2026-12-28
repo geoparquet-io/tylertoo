@@ -57,6 +57,7 @@ const BATCH_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
 
 /// Construct a default Parquet writer (used by decoded-tile export), whose
 /// row groups end at 128 MiB of encoded bytes or the default row count.
+/// Uncompressed, or LZ4 for a file that is kept for a while.
 ///
 /// # Errors
 ///
@@ -64,8 +65,14 @@ const BATCH_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
 pub fn batch_writer<W: Write + Send>(
     sink: W,
     schema: SchemaRef,
+    lz4: bool,
 ) -> Result<BatchWriter<W>, ParquetError> {
     let props = WriterProperties::builder()
+        .set_compression(if lz4 {
+            Compression::LZ4_RAW
+        } else {
+            Compression::UNCOMPRESSED
+        })
         .set_max_row_group_bytes(Some(BATCH_ROW_GROUP_BYTES))
         .build();
     ArrowWriter::try_new(sink, schema, Some(props)).map(BatchWriter)

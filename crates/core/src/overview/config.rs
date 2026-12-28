@@ -392,6 +392,27 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
+    /// An option `--shards` cannot be combined with (#548).
+    #[error("--shards cannot be combined with {option}: {reason}")]
+    #[non_exhaustive]
+    ShardsConflict {
+        /// The other option.
+        option: &'static str,
+        /// Why not.
+        reason: &'static str,
+    },
+    /// `--shards` leaves the coarse job no zoom.
+    #[error(
+        "--pivot {pivot} is not past the coarsest zoom, z{min_zoom}: the data shards own the \
+         zooms from the pivot, and the coarse job those below it"
+    )]
+    #[non_exhaustive]
+    PivotAtMinZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The coarsest zoom of the build.
+        min_zoom: u8,
+    },
     /// A knob reads or writes the `--layer-column` column, which no layer
     /// keeps (#821).
     #[error(

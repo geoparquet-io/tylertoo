@@ -503,7 +503,8 @@ fn split(
                     });
                 }
                 let staged =
-                    open_staged(dir, &staged_schema, &metadata).map_err(|e| stage_err(name, &e))?;
+                    open_staged(dir, &staged_schema, &metadata, convert.save_plan.is_some())
+                        .map_err(|e| stage_err(name, &e))?;
                 layers.insert(name.to_string(), staged);
             }
             let staged = layers.get_mut(name).expect("inserted above");
@@ -692,10 +693,11 @@ fn open_staged(
     dir: &Path,
     schema: &SchemaRef,
     metadata: &[tylertoo_io::KeyValue],
+    kept: bool,
 ) -> Result<StagedWriter, Box<dyn std::error::Error>> {
     let path = crate::atomic_output::reserve_path(".tylertoo-layer-", ".parquet", Some(dir))?;
     let (file, pending) = crate::atomic_output::create(&path)?;
-    let mut writer = tylertoo_io::batch_writer(file, Arc::clone(schema))?;
+    let mut writer = tylertoo_io::batch_writer(file, Arc::clone(schema), kept)?;
     for kv in metadata {
         writer.append_key_value_metadata(kv.clone());
     }
@@ -789,10 +791,8 @@ impl Layers {
         let (geo_version, diagnostics) =
             provenance(source).map_err(|e| TilesError::Convert(e.into()))?;
         let plan = plan_dir::PlanDir::of(&whole)
-            .map(|dir| Ok((plan_dir::fingerprint(source, &whole, column, &dir)?, dir)))
-            .transpose()
-            .map_err(|e: TilesError| e)?
-            .map(|(run, dir)| (dir, run));
+            .map(|dir| plan_dir::fingerprint(source, &whole, column, &dir).map(|run| (dir, run)))
+            .transpose()?;
 
         let dir = super::tiles::intermediate_dir(options, output);
         let (staged, filtered_rows) = match &plan {
@@ -1179,7 +1179,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
 }
 
 #[cfg(test)]
-mod shard_tests;
+pub(super) mod shard_tests;
 
 #[cfg(test)]
 mod tests {

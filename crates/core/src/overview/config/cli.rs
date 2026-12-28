@@ -763,6 +763,38 @@ pub struct TilesArgs {
     #[arg(long, help_heading = "Sharded builds")]
     pub plan_only: bool,
 
+    /// Build the archive as N data shards, a coarse job and a merge.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["shard", "shard_plan", "plan_only"],
+        help_heading = "Sharded builds"
+    )]
+    pub shards: Option<usize>,
+
+    /// Pivot zoom of `--shards`.
+    #[arg(
+        long,
+        value_name = "ZOOM",
+        requires = "shards",
+        default_value_t = crate::overview::tiles::sharded::DEFAULT_PIVOT,
+        help_heading = "Sharded builds"
+    )]
+    pub pivot: u8,
+
+    /// Build directory of `--shards`.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "shards",
+        help_heading = "Sharded builds"
+    )]
+    pub shard_dir: Option<PathBuf>,
+
+    /// Write the build directory, print the commands of its jobs, and stop.
+    #[arg(long, requires = "shards", help_heading = "Sharded builds")]
+    pub shard_prepare: bool,
+
     /// Print per-level and per-zoom breakdowns.
     #[arg(short, long)]
     pub verbose: bool,

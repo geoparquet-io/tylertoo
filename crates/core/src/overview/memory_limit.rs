@@ -101,6 +101,18 @@ pub(super) fn set_memory_limit_option(bytes: Option<usize>) {
     }
 }
 
+/// Whether the `memory_limit` option is a share ([`MemoryLimitSource::Share`]).
+#[expect(
+    clippy::disallowed_types,
+    reason = "#548: it says what the process-wide memory limit option is"
+)]
+static MEMORY_SHARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process runs one shard, and its `memory_limit` option is its share.
+pub(super) fn set_memory_share() {
+    MEMORY_SHARE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Test seam: the `memory_limit` option's bytes, 0 while unset.
 #[cfg(test)]
 pub(super) fn memory_limit_option() -> u64 {
@@ -220,6 +232,9 @@ pub(super) enum MemoryLimitSource {
     /// The `memory_limit` option or `TYLERTOO_AUTO_MEM_LIMIT_BYTES`: what
     /// the caller lets the run use, not a statement about the box.
     Override,
+    /// One shard's part of a machine that others run on beside it (#548):
+    /// past it, a neighbour is killed.
+    Share,
     /// `/proc/meminfo` `MemAvailable`: momentary, and excludes swap.
     MemAvailable,
     /// cgroup v2 `memory.max` / v1 `memory.limit_in_bytes`: the OOM-kill limit.
@@ -238,6 +253,7 @@ impl MemoryLimitSource {
     pub(super) fn describe(self) -> &'static str {
         match self {
             Self::Override => "--memory-limit / TYLERTOO_AUTO_MEM_LIMIT_BYTES override",
+            Self::Share => "this shard's share of the machine's memory",
             Self::MemAvailable => "available memory (MemAvailable)",
             Self::CgroupMax => "cgroup hard memory limit (memory.max)",
             Self::CgroupHigh => "cgroup memory.high throttle limit",
@@ -285,7 +301,11 @@ fn probe_uncached_memory_limit(with_memory_high: bool) -> Option<MemoryLimit> {
     if let Some(bytes) = auto_mem_limit_override() {
         return Some(MemoryLimit {
             bytes,
-            source: MemoryLimitSource::Override,
+            source: if MEMORY_SHARE.load(std::sync::atomic::Ordering::Relaxed) {
+                MemoryLimitSource::Share
+            } else {
+                MemoryLimitSource::Override
+            },
         });
     }
     let machine = read_proc_mem_available().map(|bytes| MemoryLimit {

@@ -41,8 +41,8 @@ use tylertoo_core::internal::overview::export::{
     export_pmtiles as export_pmtiles_core, ExportError, ExportOptions,
 };
 use tylertoo_core::internal::overview::tiles::{
-    convert_to_pmtiles, intermediate_space_preflight, SpaceRemedies, TilesError, TilesInput,
-    TilesOptions, TilesOutcome,
+    convert_to_pmtiles, intermediate_space_preflight, sharded, SpaceRemedies, TilesError,
+    TilesInput, TilesOptions, TilesOutcome,
 };
 use tylertoo_core::internal::pyramid::{build_pyramid, parse_bands, PyramidError};
 use tylertoo_core::internal::stats::compute_stats;
@@ -401,6 +401,7 @@ fn convert(
     }
 
     values.extend(keywords(Some(&positional))?);
+    let shards = config_keywords::sharded(&mut values).map_err(config_err)?;
     let options = tiles_config(values)?;
     let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.convert.profile, options.convert.memory_limit);
     enter(py);
@@ -408,6 +409,20 @@ fn convert(
     // facade runs it again, then resolves `max_zoom="auto"` over the source
     // it converts (#444, #788).
     options.validate().map_err(tiles_error_to_py)?;
+
+    if let Some(shards) = shards {
+        // Each shard is a process of its own.
+        let python: std::ffi::OsString =
+            py.import("sys")?.getattr("executable")?.extract()?;
+        let program = [python, "-m".into(), "tylertoo".into()];
+        let input = TilesInput::Path(input_path);
+        let report = detached(py, || {
+            let prepared = sharded::prepare(&input, &output_path, &options, &shards)?;
+            sharded::build(&prepared, &program, &mut ())
+        })?
+        .map_err(tiles_error_to_py)?;
+        return report_dict(py, &report);
+    }
 
     // #314/#709: core's free-space preflight, raised before the run starts
     // (so it is heard on the failure it predicts) and naming the kwargs.

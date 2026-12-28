@@ -50,7 +50,8 @@ use crate::input_set::ConvertSource;
 /// Cells cover about a 4×4-pixel block of a 256-pixel tile at the equator;
 /// resolutions follow the tables in this module and stop at each system's
 /// resolution limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum CellSystem {
     /// Web Mercator quadkey grid at zoom + 6, capped at 30.
@@ -69,7 +70,7 @@ pub enum CellSystem {
 /// `point_count` and the `--accumulate-attribute` and
 /// `--cluster-categories` rollups, in the tiles layer. See
 /// [`TilesOptions::cell_bands`](crate::TilesOptions::cell_bands).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct CellBand {
     /// Coarsest zoom (inclusive).
@@ -1148,7 +1149,7 @@ fn write_table(
         .build();
     let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &options).map_err(gpq)?;
     let (file, pending) = crate::atomic_output::create(path)?;
-    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema())?;
+    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema(), false)?;
 
     let mut all: Vec<(u64, &CellAcc)> = cells.at(system, res).collect();
     all.par_sort_unstable_by_key(|c| c.0);
