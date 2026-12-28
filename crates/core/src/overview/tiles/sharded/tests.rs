@@ -65,14 +65,8 @@ impl Run {
             .filter(|id| whole.get(id) != sharded.get(id))
             .map(|&id| crate::pmtiles_writer::tile_id_to_zxy(id).unwrap())
             .collect();
-        // The data shards draw no coverage fill.
-        let zooms = if self.options.export.coverage_fill {
-            0..6
-        } else {
-            0..32
-        };
         assert!(
-            !differ.iter().any(|(z, ..)| zooms.contains(z)),
+            differ.is_empty(),
             "{} of {}: {differ:?}",
             differ.len(),
             whole.len()
@@ -173,16 +167,6 @@ fn the_jobs_report_what_the_plan_found() {
             |d| matches!(d, Diagnostic::SavedPlan { diagnostics, .. } if diagnostics.contains(&once))
         )));
     }
-}
-
-#[test]
-fn the_jobs_build_the_unsharded_archive_with_the_coverage_fill() {
-    let mut run = Run::new();
-    run.options.export.coverage_fill = true;
-    run.assert_parity();
-    let said = run.prepare().unwrap().diagnostics.snapshot();
-    let expected = Diagnostic::CoverageFillBelowPivot { count: 1, pivot: 6 };
-    assert_eq!(said, [expected]);
 }
 
 #[test]

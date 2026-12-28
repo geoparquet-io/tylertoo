@@ -135,9 +135,9 @@ def test_accepted_extent_builds_an_archive(extent: int) -> None:
         assert pm.read_bytes()[:8] == b"PMTiles\x03"
 
 
-# #840: the options that chose the level-banded overview file.
+# #840: the options that chose the level-banded overview file. #767: the fill.
 _REMOVED = st.dictionaries(
-    st.sampled_from(["mode", "cogp_compat"]),
+    st.sampled_from(["mode", "cogp_compat", "coverage_fill"]),
     st.one_of(
         st.sampled_from(["duplicating", "partitioning"]),
         st.booleans(),
@@ -158,9 +158,15 @@ _OTHERS = st.fixed_dictionaries(
 )
 
 
+def _pyramid(source: str, output: str, **options: Any) -> Any:
+    return tylertoo.pyramid([f"0-2:{source}"], output, **options)
+
+
 @settings(max_examples=60, deadline=None)
 @given(
-    function=st.sampled_from([tylertoo.overview, tylertoo.convert]),
+    function=st.sampled_from(
+        [tylertoo.overview, tylertoo.convert, tylertoo.export_pmtiles, _pyramid]
+    ),
     removed=_REMOVED,
     others=_OTHERS,
 )
@@ -194,7 +200,6 @@ _BUILD = st.fixed_dictionaries(
     optional={
         "min_zoom": st.integers(0, 12),
         "cluster": st.booleans(),
-        "coverage_fill": st.booleans(),
         "simplify_factor": st.floats(min_value=0, max_value=4),
         "polygon_visibility": st.floats(min_value=0, max_value=8),
         "point_thinning": st.floats(min_value=0, max_value=4),

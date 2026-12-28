@@ -261,12 +261,7 @@ pub(super) fn account_sources<G>(
 /// the parallel encode section (#227). A tile whose every member encoded to
 /// nothing (#431) is an empty carrier the writer loop skips: there is no
 /// tile to write, but the drops must still reach the report.
-pub(super) fn encoded_tile(
-    x: u32,
-    y: u32,
-    mvt: TileMvt,
-    fill: FillTally,
-) -> Result<EncodedTile, ExportError> {
+pub(super) fn encoded_tile(x: u32, y: u32, mvt: TileMvt) -> Result<EncodedTile, ExportError> {
     check_mlt(&mvt)?;
     if mvt.features == 0 {
         return Ok(EncodedTile {
@@ -280,8 +275,6 @@ pub(super) fn encoded_tile(
             encode_quantized: mvt.quantized,
             oversized: mvt.oversized,
             valve: mvt.valve,
-            // The tile is not written, so neither is its fill.
-            fill: FillTally::default(),
         });
     }
     let hash = TileHasher::hash(&mvt.data);
@@ -298,7 +291,6 @@ pub(super) fn encoded_tile(
         encode_quantized: mvt.quantized,
         oversized: mvt.oversized,
         valve: mvt.valve,
-        fill,
     })
 }
 
@@ -308,7 +300,6 @@ pub(super) fn encode_members(
     members: Vec<Member>,
     zoom: u8,
     opts: &ExportOptions,
-    fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
@@ -317,7 +308,6 @@ pub(super) fn encode_members(
         members.into_iter().map(packed).collect(),
         zoom,
         &TileEncoding::single(opts),
-        fills,
         timers,
         diagnostics,
     )
@@ -328,7 +318,6 @@ pub(super) fn encode_layer_members(
     runs: Vec<Run>,
     zoom: u8,
     opts: &TileEncoding<'_>,
-    fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<EncodedTile>, ExportError> {
@@ -344,35 +333,11 @@ pub(super) fn encode_layer_members(
     let encode_tile = |g: &mut [Member]| -> Option<Result<EncodedTile, ExportError>> {
         let (x, y) = key_to_xy(g[0].key, zoom);
         let tb = tile_box(TileCoord::new(x, y, zoom));
-        // #788: the tile's fill is owned for the encode and dropped once
-        // its fill commands are built; a spilled fill's read can fail.
-        let fill = fills.map(|f| {
-            ExportTimers::time(&timers.fill_encode, || {
-                f.get(g[0].key).map(|polys| {
-                    polys.map(|polys| fill_features(&polys, g, &tb, opts, diagnostics))
-                })
-            })
-        });
-        let (fill, mut fill_tally) = match fill.transpose() {
-            Ok(fill) => fill.flatten().unwrap_or_default(),
-            Err(error) => return Some(Err(error)),
-        };
-        let mvt = encode_tile_layers(
-            gzip_cache,
-            g,
-            &tb,
-            &opts.for_tile(zoom, x, y),
-            &fill,
-            &mut fill_tally,
-            diagnostics,
-        );
+        let mvt = encode_tile_layers(gzip_cache, g, &tb, &opts.for_tile(zoom, x, y), diagnostics);
         if let Err(error) = account_sources(g, &mvt, zoom, opts, diagnostics) {
             return Some(Err(error));
         }
-        if let Some(f) = fills {
-            f.note_shed(fill_tally.shed);
-        }
-        Some(encoded_tile(x, y, mvt, fill_tally))
+        Some(encoded_tile(x, y, mvt))
     };
     // #876: each tile's span in the trace, with what it encoded to.
     let encode_group = |tile: std::ops::Range<usize>| {
@@ -457,15 +422,6 @@ pub(super) struct TileMvt {
     pub(super) mlt_error: Option<String>,
 }
 
-// A read-only cached-gzip view for fill's existing cost observer. All raw
-// mutation goes through TileData's invalidating mutable view.
-impl std::ops::Deref for TileMvt {
-    type Target = TileData;
-    fn deref(&self) -> &Self::Target {
-        &self.data
-    }
-}
-
 /// What the size valve did to one tile (#745), for the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ValveTally {
@@ -499,138 +455,6 @@ impl ValveTally {
         let undrawn = self.undrawn.clamp(0, self.merged as isize);
         let left_out = self.dropped as isize - (self.undrawn - undrawn);
         (self.merged - undrawn as usize, left_out.max(0) as usize)
-    }
-}
-
-/// One #750 coverage-fill feature of a tile: the fill polygons that joined
-/// one of the tile's features, drawn with that feature's id and tags. Built
-/// once per tile; the fill then takes only the room the size valve leaves
-/// ([`with_fill`]).
-pub(super) struct FillFeature {
-    pub(super) id: Option<u64>,
-    pub(super) source_row: u64,
-    pub(super) props: SharedProps,
-    pub(super) cmds: Vec<u32>,
-    /// Its polygons and their vertices, for the report.
-    pub(super) polygons: usize,
-    pub(super) vertices: usize,
-    /// Its area in tile units², which decides what is shed first.
-    pub(super) area: f64,
-}
-
-impl FillFeature {
-    pub(super) fn encode_fill(
-        id: Option<u64>,
-        source_row: u64,
-        props: SharedProps,
-        polys: &[&coverage_fill::FillPolygon],
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Self {
-        #[cfg(test)]
-        coverage_fill::cost_probe::update(|c| c.fill_polygons_encoded += polys.len());
-        Self {
-            id,
-            source_row,
-            props,
-            cmds: crate::mvt::encode_tile_unit_polygons(polys.iter().copied(), diagnostics),
-            polygons: polys.len(),
-            vertices: polys.iter().flat_map(|p| p.iter()).map(Vec::len).sum(),
-            area: polys.iter().map(|p| coverage_fill::poly_area(p)).sum(),
-        }
-    }
-}
-
-/// What a tile's coverage fill drew (#750), for the report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct FillTally {
-    /// Fill polygons drawn.
-    pub(super) polygons: usize,
-    /// Their vertices, holes included.
-    pub(super) vertices: usize,
-    /// Fill polygons left out to stay within [`fill_tile_bytes`], or to leave
-    /// the tile's own features their room ([`with_fill`]).
-    pub(super) shed: usize,
-}
-
-/// A tile's fill features: every fill polygon joins the member whose tile-unit
-/// bbox holds it ([`coverage_fill::assign_hosts`]), and each host's polygons
-/// are encoded once as one MultiPolygon.
-pub(super) fn fill_features(
-    polys: &[coverage_fill::FillPolygon],
-    members: &[Member],
-    tb: &TileBounds,
-    opts: &ExportOptions,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> (Vec<FillFeature>, FillTally) {
-    if members.is_empty() || polys.is_empty() {
-        return (Vec::new(), FillTally::default());
-    }
-    let (kept, shed) = coverage_fill::within_budget(polys, fill_tile_bytes(opts));
-    let polys: Vec<&coverage_fill::FillPolygon> = kept.into_iter().map(|i| &polys[i]).collect();
-    let polys = polys.as_slice();
-    let tally = FillTally {
-        polygons: polys.len(),
-        vertices: polys.iter().flat_map(|p| p.iter()).map(Vec::len).sum(),
-        shed,
-    };
-    let proj = crate::mvt::TileProjector::new(tb, opts.extent);
-    // A polygon fill takes a polygon's tags when the tile has polygons: a
-    // road's or a point's would colour it by the wrong attributes.
-    let polygonal = |m: &Member| matches!(m.geom, Geometry::Polygon(_) | Geometry::MultiPolygon(_));
-    let any_polygon = members.iter().any(polygonal);
-    let hosts: Vec<[f64; 4]> = members
-        .iter()
-        .map(|m| match m.geom.bounding_rect() {
-            Some(_) if any_polygon && !polygonal(m) => [f64::INFINITY; 4],
-            Some(r) => {
-                let (x0, y0) = proj.project(r.min().x, r.max().y);
-                let (x1, y1) = proj.project(r.max().x, r.min().y);
-                [x0, y0, x1, y1]
-            }
-            None => [f64::INFINITY; 4],
-        })
-        .collect();
-    let mut groups: std::collections::BTreeMap<usize, Vec<&coverage_fill::FillPolygon>> =
-        std::collections::BTreeMap::new();
-    for (poly, host) in polys
-        .iter()
-        .copied()
-        .zip(coverage_fill::assign_hosts(polys.iter().copied(), &hosts))
-    {
-        groups.entry(host).or_default().push(poly);
-    }
-    let feats = groups
-        .into_iter()
-        .map(|(host, group)| {
-            FillFeature::encode_fill(
-                members[host].id,
-                members[host].seq,
-                members[host].props.clone(),
-                &group,
-                diagnostics,
-            )
-        })
-        .filter(|f| !f.cmds.is_empty())
-        .collect();
-
-    (feats, tally)
-}
-
-/// Tile-byte allowance for a tile's #750 fill: a quarter of its size limit,
-/// with a compressed limit read as about twice that many raw bytes. This is
-/// separate from the memory workspace granted under `MemoryPhase::Fill`.
-/// Unlimited without a limit. A larger share costs the size valve more passes
-/// per dense tile.
-pub(super) fn fill_tile_bytes(opts: &ExportOptions) -> usize {
-    let raw = opts.tile_size_limit.filter(|&l| l > 0);
-    let gz = opts
-        .compressed_tile_size_limit
-        .filter(|&l| l > 0)
-        .map(|l| l.saturating_mul(2));
-    match (raw, gz) {
-        (Some(a), Some(b)) => a.min(b) / 4,
-        (Some(a), None) | (None, Some(a)) => a / 4,
-        (None, None) => usize::MAX,
     }
 }
 
@@ -818,19 +642,12 @@ impl std::ops::Deref for TileEncoding<'_> {
 }
 
 /// Encode a single tile's members to MVT bytes, applying the size valve.
-///
-/// The valve fits the tile's own features alone, exactly as without a #750
-/// fill; the fill then takes only the room they leave ([`with_fill`]), so
-/// it never makes the valve merge or drop a real feature. `fill_tally`
-/// counts what of the fill is drawn and shed.
 #[cfg(test)]
 pub(super) fn encode_tile(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[Member],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     encode_tile_layers(
@@ -838,8 +655,6 @@ pub(super) fn encode_tile(
         &mut members.to_vec(),
         tb,
         &TileEncoding::single(opts),
-        fill,
-        fill_tally,
         diagnostics,
     )
 }
@@ -850,14 +665,12 @@ pub(super) fn encode_tile_layers(
     members: &mut [Member],
     tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    fill: &[FillFeature],
-    fill_tally: &mut FillTally,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if opts.size_valve == SizeValve::Merge && !is_point_like(members) {
-        return merge_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics);
+        return merge_to_fit(gzip_cache, members, tb, opts, diagnostics);
     }
-    drop_to_fit(gzip_cache, members, tb, opts, fill, fill_tally, diagnostics)
+    drop_to_fit(gzip_cache, members, tb, opts, diagnostics)
 }
 
 /// Retained input for the merge's joint valve. No overview is opened until a
@@ -1107,7 +920,6 @@ impl<'a> JoinedTileFitter<'a> {
                     published: &columns.published,
                     feature_id: columns.feature_id.as_ref(),
                     timers: &timers,
-                    fills: None,
                     tiles: Some(&drawn),
                     pins: pins.as_ref(),
                     // A joined tile is fitted alone (merge's joint valve).
@@ -1144,7 +956,6 @@ impl<'a> JoinedTileFitter<'a> {
                     layers: &layers,
                     ..TileEncoding::single(opts)
                 },
-                None,
                 &timers,
                 replay,
             )?;
@@ -1307,10 +1118,9 @@ pub(super) fn build_mvt<M: TileFeature>(
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    build_mvt_with(gzip_cache, members, opts, fill, |m| {
+    build_mvt_with(gzip_cache, members, opts, |m| {
         m.encode(tb, opts.extent, diagnostics)
     })
 }
@@ -1323,13 +1133,12 @@ pub(super) fn build_tile_layers<M: TileFeature>(
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
     if layers.is_empty() {
-        return build_mvt(cache, members, tb, opts, fill, diagnostics);
+        return build_mvt(cache, members, tb, opts, diagnostics);
     }
-    build_tile_layers_with(cache, layers, members, opts, fill, |m| {
+    build_tile_layers_with(cache, layers, members, opts, |m| {
         m.encode(tb, opts.extent, diagnostics)
     })
 }
@@ -1339,14 +1148,12 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
     layers: &[JoinedLayer],
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
 ) -> TileMvt {
     if layers.is_empty() {
-        return build_mvt_with(cache, members, opts, fill, encode);
+        return build_mvt_with(cache, members, opts, encode);
     }
-    debug_assert!(fill.is_empty());
-    let mut out = build_mvt_with(cache, &[] as &[M], opts, &[], &encode);
+    let mut out = build_mvt_with(cache, &[] as &[M], opts, &encode);
     let mut bytes = Vec::new();
     let mut outlines = 0.0;
     // Group in one member walk, preserving both the first occurrence of
@@ -1381,7 +1188,7 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
                     tile_format: TileFormat::Mvt,
                     ..opts.clone()
                 };
-                build_mvt_with(cache, selected, &layer_opts, &[], |m| encode(*m))
+                build_mvt_with(cache, selected, &layer_opts, |m| encode(*m))
             })
         })
     });
@@ -1416,11 +1223,9 @@ pub(super) fn build_mvt_with<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
 ) -> TileMvt {
-    build_mvt_within(gzip_cache, members, opts, fill, encode, usize::MAX)
-        .expect("no limit to exceed")
+    build_mvt_within(gzip_cache, members, opts, encode, usize::MAX).expect("no limit to exceed")
 }
 
 /// [`build_mvt_with`], given up (`None`) as soon as the layer's encoded
@@ -1430,7 +1235,6 @@ pub(super) fn build_mvt_within<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
     opts: &ExportOptions,
-    fill: &[&FillFeature],
     encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
     raw_limit: usize,
 ) -> Option<TileMvt> {
@@ -1457,13 +1261,6 @@ pub(super) fn build_mvt_within<M: TileFeature>(
         }
     };
     let mut layer = crate::mvt::StreamingLayerBuilder::new(&opts.layer_name, opts.extent);
-    // #750: the coverage fill comes first, so a renderer draws it under the
-    // tile's own features. Each fill feature carries its host's id and tags.
-    for f in fill {
-        let geom = EncodedFeatureGeometry::Parts(vec![(f.cmds.clone(), GeomType::Polygon)]);
-        track(f.id.map(|_| f.source_row), &geom);
-        layer.add_borrowed_feature(f.id, geom, f.props.iter());
-    }
     if encode_in_parallel(members) {
         // Bound the geometry staging buffer as well as the serialized layer.
         // Intern and emit each chunk in original member order; only geometry
@@ -1498,9 +1295,7 @@ pub(super) fn build_mvt_within<M: TileFeature>(
             }
         }
     }
-    // The fill is drawn but is not the data's own features: the report,
-    // the tilestats and the empty-tile check count members only (#750).
-    let features = layer.feature_count() - fill.len();
+    let features = layer.feature_count();
     let unencodable = layer.dropped_features();
     let quantized = layer.quantized_features();
     let outline_share = layer.outline_bytes() as f64 / layer.encoded_len().max(1) as f64;
@@ -1837,7 +1632,6 @@ mod tests {
                 layers: &layers,
                 ..TileEncoding::single(&opts)
             },
-            None,
             &ExportTimers::default(),
             &crate::diagnostics::Diagnostics::silent(),
         )
@@ -2106,8 +1900,6 @@ mod tests {
             &members,
             &tb,
             &opts,
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         );
         assert!(!mvt.oversized, "Some(0) must disable the cap");

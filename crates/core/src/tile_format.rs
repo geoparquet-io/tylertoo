@@ -159,8 +159,8 @@ fn mvt_to_mlt(mvt: &[u8], profile: MltProfile) -> Result<Vec<u8>, String> {
         MltProfile::Diffable => EncoderConfig::from_profile(Profile::Diffable),
         MltProfile::FastEncoding => EncoderConfig::from_profile(Profile::FastEncoding),
     }
-    // Feature order is draw order (--feature-order, coverage fill under
-    // the features): no profile may reorder features to save bytes.
+    // Feature order is draw order (--feature-order): no profile may reorder
+    // features to save bytes.
     .with_spatial_morton_sort(false)
     .with_spatial_hilbert_sort(false)
     .with_id_sort(false);
@@ -347,8 +347,8 @@ mod tests {
         );
     }
 
-    /// Feature order is draw order (`--feature-order`, coverage fill), so
-    /// no profile may sort features by id or along a space-filling curve.
+    /// Feature order is draw order (`--feature-order`), so no profile may
+    /// sort features by id or along a space-filling curve.
     #[test]
     fn every_profile_keeps_feature_order() {
         let mut b = TileLayer::builder("l", 4096).unwrap();

@@ -429,7 +429,7 @@ def row(cells) -> str:
     return "| " + " | ".join(cells) + " |"
 
 
-WORK = ("tile_count", "valve_passes", "fill_polygons", "fill_vertices", "fill_shed")
+WORK = ("tile_count", "valve_passes")
 
 
 def work_counts(cell: dict | None) -> dict | None:
@@ -464,10 +464,9 @@ def work_section(report: dict, base_get) -> list[str]:
     return ["## Work", "",
             "Summed over the zooms of the last export: exact for a binary and input, so "
             "compare these before timings. Valve passes count every encode, one per tile "
-            "that fits at once; fill columns are the #750 coverage fill.", "",
-            row(["Dataset", "Setting", "Tiles", "Valve passes", "Fill polygons",
-                 "Fill vertices", "Fill shed"]),
-            row(["---"] * 7), *rows, ""]
+            "that fits at once.", "",
+            row(["Dataset", "Setting", "Tiles", "Valve passes"]),
+            row(["---"] * 4), *rows, ""]
 
 
 def render_markdown(report: dict, baseline: dict | None = None) -> str:

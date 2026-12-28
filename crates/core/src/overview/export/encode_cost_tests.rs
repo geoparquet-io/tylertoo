@@ -26,7 +26,6 @@ fn encode(
         members,
         1,
         opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
@@ -165,8 +164,6 @@ fn dense_capped_tile_encode_peak_live_bytes_is_bounded() {
             &mut members,
             &tile_box(TileCoord::new(0, 0, 1)),
             &TileEncoding::single(&opts),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         );
         let measured = (
@@ -253,12 +250,13 @@ fn tile_fit_reuses_only_unchanged_bytes_and_rechecks_active_limits() {
 
     mvt.data[0] ^= 1;
     assert!(
-        mvt.gzip.is_none(),
+        mvt.data.gzip.is_none(),
         "an in-place edit invalidates gzip immediately"
     );
     let (_, mutation_calls) = gzip_counter::measure(|| tile_fit(&mut mvt, &opts).unwrap());
     assert_eq!(mutation_calls, 1, "changed bytes must be compressed");
-    let decoded = compression::decompress(mvt.gzip.as_ref().unwrap(), Compression::Gzip).unwrap();
+    let decoded =
+        compression::decompress(mvt.data.gzip.as_ref().unwrap(), Compression::Gzip).unwrap();
     assert_eq!(decoded.as_slice(), mvt.data.as_slice());
 
     let (_, missing_calls) = gzip_counter::measure(|| tile_fit(&mut fit_payload(), &opts).unwrap());
@@ -304,7 +302,7 @@ fn an_mlt_conversion_failure_is_an_export_error() {
     let opts = ExportOptions::default();
     let err = tile_fit(&mut failed(), &opts).unwrap_err();
     assert!(matches!(err, ExportError::MltConversion { .. }), "{err}");
-    let Err(err) = encoded_tile(0, 0, failed(), FillTally::default()) else {
+    let Err(err) = encoded_tile(0, 0, failed()) else {
         panic!("a failed conversion was written");
     };
     assert_eq!(err.kind(), ErrorKind::Runtime);

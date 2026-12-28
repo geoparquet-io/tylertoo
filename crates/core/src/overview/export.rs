@@ -15,7 +15,7 @@
 //!    [`resolve_partition_wave`] partitions. Each wave reads the band **once**
 //!    (row groups pruned to the wave's combined bbox), splits every feature
 //!    into its tiles with a **top-down recursive quadtree cascade** (see
-//!    `feature_tile_members`) — each feature clipped once per pyramid level
+//!    `feature_tile_pieces`) — each feature clipped once per pyramid level
 //!    into an already-reduced child region down to the target zoom, so a
 //!    vertex takes part in `O(depth)` clips rather than `O(tiles_spanned)`
 //!    (issue #226) — and *routes* each resulting member to its owning
@@ -142,7 +142,6 @@ use crate::{
     mvt::{EncodedFeatureGeometry, PropertyRef},
     pmtiles_writer::StreamingPmtilesWriter,
     tile::{BboxTileRanges, TileBounds, TileCoord, MAX_ZOOM},
-    vector_tile::tile::GeomType,
     TilesetMetadata,
 };
 
@@ -153,7 +152,6 @@ use tile_data::TileData;
 
 mod collect;
 mod columns;
-mod coverage_fill;
 mod driver;
 pub(crate) mod drop_order;
 mod encode;
@@ -500,15 +498,6 @@ pub struct ExportOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = format!("MLT profile, non-default profiles need `--tile-format mlt`: `web` (default) supports web renderers, omits FastPFOR, FSST, and shared dictionaries, and stores integer columns wider than {small_bits} bits as doubles when every value is exact (absolute value at most {exact}), since older MapLibre GL JS versions read {large_bits}-bit integers as BigInt and style expressions do not compare BigInt with numbers; mlt-core profiles: `native` for MapLibre Native with every codec and stored polygon triangles, `min-size` for smallest tiles, `diffable` for small binary diffs between releases, `fast-encoding` for quickest encoding", small_bits = u32::BITS, large_bits = u64::BITS, exact = crate::tile_format::MAX_EXACT_DOUBLE_INTEGER), long_help = None))]
     pub mlt_profile: MltProfile,
-    /// Experimental (#750): draw, under each tile's own features below the
-    /// finest zoom, the area its child tiles cover, built from the finest
-    /// level before the export starts (`export/coverage_fill.rs`). Default
-    /// `false`. A coarse job ([`Self::zoom_ceiling`]) builds it from the
-    /// file's finest level (#771); a data shard ([`Self::tile_range`]) does
-    /// not build it.
-    #[cfg_attr(feature = "cli", arg(long))]
-    #[cfg_attr(feature = "cli", arg(help = "Fill the holes that dense small polygons (parcels, fields, small admin units) leave at coarse zooms: under each tile's features, also draw the area its child tiles cover, with the attributes of one feature it sits under, in the room the tile's own features leave. Can overdraw scattered fields and holds the finest level's geometry in memory. A sharded `tiles` build's coarse job draws it; data shards (`--tile-range`) do not", long_help = None))]
-    pub coverage_fill: bool,
     /// #803: end each branch of the pyramid at the coarsest zoom whose tile
     /// can carry every canonical feature under it within both size caps,
     /// tippecanoe's `--generate-variable-depth-tile-pyramid`. The archive's
@@ -830,7 +819,6 @@ with_setters!(ExportOptions {
     with_valve_max_step => valve_max_step: f64,
     with_tile_format => tile_format: TileFormat,
     with_mlt_profile => mlt_profile: MltProfile,
-    with_coverage_fill => coverage_fill: bool,
     with_simple_clip_fastpath => simple_clip_fastpath: bool,
     with_max_zoom_simplify_factor => max_zoom_simplify_factor: Option<f64>,
     with_shared_nodes => shared_nodes: bool,
@@ -866,7 +854,6 @@ impl Default for ExportOptions {
             valve_max_step: 2.0,
             tile_format: TileFormat::Mvt,
             mlt_profile: MltProfile::Web,
-            coverage_fill: false,
             variable_depth: false,
             simple_clip_fastpath: true,
             max_zoom_simplify_factor: None,
@@ -1124,14 +1111,6 @@ pub struct ZoomReport {
     /// when every tile fit at once. What the size valve costs, where
     /// `max_valve_passes` shows only its worst tile.
     pub valve_passes: u64,
-    /// #750 coverage-fill polygons drawn into this zoom's tiles; 0 without
-    /// [`ExportOptions::coverage_fill`] and at the finest zoom.
-    pub fill_polygons: usize,
-    /// Vertices of those fill polygons: the fill's share of the encode work.
-    pub fill_vertices: usize,
-    /// Fill polygons left out to stay within the fill's share of a tile's
-    /// size limit, smallest first.
-    pub fill_shed: usize,
     /// #803 stopped tiles at this zoom, counted in `tile_count`: tiles that
     /// hold every finest-level feature under them, with nothing stored
     /// below. 0 without [`ExportOptions::variable_depth`].
@@ -1264,20 +1243,6 @@ pub enum ExportError {
     /// Opening or reading the overview file failed.
     #[error("overview reader error: {0}")]
     Reader(#[from] ReaderError),
-    /// An export phase's required resident state exceeds its memory grant.
-    /// The text does not offer the preflight escape hatch:
-    /// `TYLERTOO_SKIP_MEMORY_PREFLIGHT` covers
-    /// the up-front checks only, never this one.
-    #[error("io error: {phase} needs {needed} bytes but only {available} bytes are available; use a bigger machine or reduce the input with --bbox/--filter.")]
-    #[non_exhaustive]
-    BudgetExceeded {
-        /// Export phase that cannot fit.
-        phase: &'static str,
-        /// Required resident bytes.
-        needed: u64,
-        /// Granted workspace bytes.
-        available: u64,
-    },
     /// I/O error (writing the PMTiles archive).
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -1704,8 +1669,6 @@ struct EncodedTile {
     oversized: bool,
     /// What the size valve did to the tile (#745).
     valve: ValveTally,
-    /// The tile's coverage fill (#750).
-    fill: FillTally,
 }
 
 /// Arrow batch size for the partition read passes (the parquet reader default
@@ -2520,7 +2483,6 @@ fn export_pmtiles_validated(
         options,
         gzip_cache: &gzip_cache,
         start,
-        fills: None,
         terminals: &[],
         level_read,
         member,
@@ -2732,7 +2694,6 @@ fn export_pmtiles_validated(
             shared_zooms.contains(z)
                 && coarsest_zoom <= **z
                 && **z <= max_zoom
-                && !options.coverage_fill
                 && !options.variable_depth
         })
         .flat_map(|(scan, _)| scan.tile_counts)

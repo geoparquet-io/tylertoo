@@ -32,7 +32,6 @@ pub(super) fn process_wave(
         buckets,
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
-        ctx.fills,
         ctx.timers,
         diagnostics,
     )?;
@@ -1708,6 +1707,7 @@ pub(super) fn feature_tile_pieces(
 }
 
 /// [`feature_tile_pieces`] with each whole piece a copy of `geom`.
+#[cfg(test)]
 pub(super) fn feature_tile_members(
     geom: &Geometry<f64>,
     zoom: u8,
@@ -1722,9 +1722,8 @@ pub(super) fn feature_tile_members(
     )
 }
 
-/// [`feature_tile_members`] of the tiles `keys` (sorted) names alone: the
-/// cascade skips the tiles between them, which a key range would clip and
-/// hold (#919).
+/// The members of the tiles `keys` (sorted) names alone: the cascade skips
+/// the tiles between them, which a key range would clip and hold (#919).
 pub(super) fn feature_tile_members_of(
     geom: &Geometry<f64>,
     zoom: u8,
@@ -1886,7 +1885,7 @@ pub(super) fn join_wrapped_pieces(a: Geometry<f64>, b: Geometry<f64>) -> Geometr
     Geometry::GeometryCollection(geo::GeometryCollection(vec![a, b]))
 }
 
-/// One world copy's share of [`feature_tile_members`]: clip `geom` (whose
+/// One world copy's share of [`feature_tile_pieces`]: clip `geom` (whose
 /// bbox is `bbox`) into every tile it belongs to at `zoom` within
 /// `[key_lo, key_hi]`, appending to `out`.
 pub(super) fn copy_tile_members(
@@ -1958,7 +1957,7 @@ pub(super) fn expand_bbox(bbox: &TileBounds, buffer: f64) -> TileBounds {
 /// widening applied in ONE place.
 ///
 /// The scan (`size_bboxes`, which plans the partitions) and the emit
-/// (`feature_tile_members`, which fills them) must agree on this set exactly:
+/// (`feature_tile_pieces`, which fills them) must agree on this set exactly:
 /// the export requires every emitted key to land in a planned partition, and
 /// `route_partition` fails the run on one that does not. Sharing one helper
 /// makes them agree by construction rather than by matching edits.
@@ -2399,58 +2398,8 @@ mod tests {
 
     // --- recursive splitter equivalence (issue #226) -------------------------
 
-    /// #750: the fill may take a quarter of a tile's size limit (a compressed
-    /// limit read as twice that many raw bytes), so the size valve does not
-    /// have to squeeze the tile's own features into half of it.
-    #[test]
-    fn the_fill_tile_bytes_are_a_quarter_of_the_limit() {
-        let raw = ExportOptions {
-            tile_size_limit: Some(1000),
-            compressed_tile_size_limit: None,
-            ..ExportOptions::default()
-        };
-        assert_eq!(fill_tile_bytes(&raw), 250);
-        let gz = ExportOptions {
-            tile_size_limit: None,
-            compressed_tile_size_limit: Some(1000),
-            ..ExportOptions::default()
-        };
-        assert_eq!(fill_tile_bytes(&gz), 500);
-        let none = ExportOptions {
-            tile_size_limit: None,
-            compressed_tile_size_limit: None,
-            ..ExportOptions::default()
-        };
-        assert_eq!(fill_tile_bytes(&none), usize::MAX);
-    }
-
-    /// #750: fill features are drawn but not counted as tile features, so the
-    /// report and tilestats count the data's own features, and a tile whose
-    /// features all failed to encode is not written for its fill alone.
-    #[test]
-    fn fill_features_do_not_count_as_tile_features() {
-        let tb = tile_box(TileCoord::new(512, 300, 10));
-        let fill = [fill_square(7, 0, 0, 100)];
-        let mvt = build_mvt::<Member>(
-            &test_gzip_cache(),
-            &[],
-            &tb,
-            &ExportOptions::default(),
-            &[&fill[0]],
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        assert_eq!(mvt.features, 0);
-        assert!(!mvt.data.is_empty(), "the fill is still encoded");
-        assert_eq!(
-            mvt.source_ids,
-            vec![7],
-            "drawn fill retains its host source identity"
-        );
-    }
-
-    /// A z10 tile of 400 small, merge-able squares with a tag each, and a
-    /// fill of 80 squares between them.
-    fn crowded_tile() -> (TileBounds, Vec<Member>, Vec<FillFeature>) {
+    /// A z10 tile of 400 small, merge-able squares with a tag each.
+    fn crowded_tile() -> (TileBounds, Vec<Member>) {
         let tb = tile_box(TileCoord::new(512, 300, 10));
         let (dx, dy) = (
             (tb.lng_max - tb.lng_min) / 40.0,
@@ -2479,122 +2428,14 @@ mod tests {
                 }
             })
             .collect();
-        let fill: Vec<FillFeature> = (0..80)
-            .map(|i| fill_square(i as u64, 50 * (i % 40) + 2000, 100 * (i / 40) + 2000, 40))
-            .collect();
-        (tb, members, fill)
-    }
-
-    /// #788 phase 1: this guard is already green on main. Fill geometry is
-    /// encoded once; the repeated work is the tile builder and fit checks.
-    #[test]
-    fn phase1_first_fit_encodes_fill_polygons_once() {
-        coverage_fill::cost_probe::take();
-        let (tb, members, fill) = crowded_tile();
-        let polygons: usize = fill.iter().map(|f| f.polygons).sum();
-        let mut tally = FillTally::default();
-        let mvt = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &fill,
-            &mut tally,
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        let counts = coverage_fill::cost_probe::take();
-        assert_eq!(tally.polygons, polygons);
-        assert_eq!(mvt.valve.passes, 2, "one base encode plus one fill pass");
-        assert_eq!(counts.fill_polygons_encoded, polygons, "{counts:?}");
-        assert_eq!(counts.fill_passes, 1, "{counts:?}");
-    }
-
-    /// #767: the base tile already has gzip bytes after its valve fit check.
-    /// `with_fill` must reuse that answer before attempting its first fill.
-    #[test]
-    fn phase1_fill_does_not_recompress_the_cached_base_tile() {
-        coverage_fill::cost_probe::take();
-        let (tb, members, fill) = crowded_tile();
-        let mut tally = FillTally::default();
-        let mvt = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions {
-                compressed_tile_size_limit: Some(500_000),
-                ..Default::default()
-            },
-            &fill,
-            &mut tally,
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        let counts = coverage_fill::cost_probe::take();
-        assert!(mvt.gzip.is_some());
-        assert_eq!(counts.fill_passes, 1);
-        assert_eq!(
-            counts.cached_gzip_rechecks, 0,
-            "a cached base tile was sent through gzip again: {counts:?}"
-        );
-    }
-
-    /// #750: the fill takes only the room the tile's own features leave. A
-    /// tile whose features fit, but not with all of its fill, sheds fill;
-    /// no feature is merged or dropped for it.
-    #[test]
-    fn the_fill_only_takes_the_slack_its_features_leave() {
-        let (tb, members, fill) = crowded_tile();
-        let bare = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &[],
-            &mut FillTally::default(),
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        let all: Vec<&FillFeature> = fill.iter().collect();
-        let full = build_mvt(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &all,
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        let limit = bare.data.len() + (full.data.len() - bare.data.len()) / 2;
-        for valve in [SizeValve::Merge, SizeValve::Drop] {
-            let opts = ExportOptions {
-                tile_size_limit: Some(limit),
-                compressed_tile_size_limit: None,
-                size_valve: valve,
-                ..ExportOptions::default()
-            };
-            let mut tally = FillTally::default();
-            let mvt = encode_tile(
-                &test_gzip_cache(),
-                &members,
-                &tb,
-                &opts,
-                &fill,
-                &mut tally,
-                &crate::diagnostics::Diagnostics::default(),
-            );
-            assert_eq!((mvt.valve.merged, mvt.valve.dropped), (0, 0), "{valve:?}");
-            assert_eq!(mvt.features, members.len(), "{valve:?}");
-            assert!(
-                mvt.data.len() <= limit,
-                "{valve:?}: {} > {limit}",
-                mvt.data.len()
-            );
-            assert!(tally.shed > 0 && tally.polygons > 0, "{valve:?}: {tally:?}");
-        }
+        (tb, members)
     }
 
     /// #922: a tile that merges gives its source points back after the first
-    /// pass that draws them. One that fits at once needs them for its fill.
+    /// pass that draws them.
     #[test]
     fn a_merging_tile_gives_its_source_points_back() {
-        let (tb, members, fill) = crowded_tile();
+        let (tb, members) = crowded_tile();
         let released = |limit| {
             let opts = ExportOptions {
                 tile_size_limit: limit,
@@ -2608,8 +2449,6 @@ mod tests {
                     &members,
                     &tb,
                     &opts,
-                    &fill,
-                    &mut FillTally::default(),
                     &crate::diagnostics::Diagnostics::default(),
                 )
             };
@@ -2620,11 +2459,10 @@ mod tests {
         assert_eq!(released(Some(6_000)), (true, members.len()));
     }
 
-    /// #922: on the coarsest grid only dropping whole features is left. The
-    /// fill is then added to what was drawn, for the source points are gone.
+    /// #922: on the coarsest grid only dropping whole features is left.
     #[test]
-    fn the_last_drops_leave_their_drawing_for_the_fill() {
-        let (tb, mut members, fill) = crowded_tile();
+    fn the_last_drops_fit_the_coarsest_grid() {
+        let (tb, mut members) = crowded_tile();
         // Nothing merges, and two features alone are over: every cut leaves
         // both, so the cuts run out with more than one left.
         for (i, m) in members.iter_mut().enumerate() {
@@ -2646,179 +2484,16 @@ mod tests {
             compressed_tile_size_limit: None,
             ..ExportOptions::default()
         };
-        let mut tally = FillTally::default();
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
             &tb,
             &opts,
-            &fill[..1],
-            &mut tally,
             &crate::diagnostics::Diagnostics::default(),
         );
         assert!(mvt.valve.passes > MAX_DROP_PASSES + 1, "{:?}", mvt.valve);
         assert_eq!((mvt.valve.merged, mvt.valve.over_limit), (0, 0));
-        assert!(mvt.data.len() <= 30_000 && tally.polygons > 0, "{tally:?}");
-    }
-
-    /// #750: a tile with no room for any of its fill is written without it,
-    /// and the encodes spent trying still count as valve passes, so the
-    /// work ratchets see them.
-    #[test]
-    fn fill_that_never_fits_still_counts_its_encodes() {
-        let (tb, members, fill) = crowded_tile();
-        let bare = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &[],
-            &mut FillTally::default(),
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        let opts = ExportOptions {
-            tile_size_limit: Some(bare.data.len()),
-            compressed_tile_size_limit: None,
-            ..ExportOptions::default()
-        };
-        let mut tally = FillTally::default();
-        let mvt = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &opts,
-            &fill,
-            &mut tally,
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        assert_eq!(mvt.data, bare.data, "the tile goes without its fill");
-        assert_eq!(tally.polygons, 0);
-        assert!(mvt.valve.passes > 1, "{:?}", mvt.valve);
-    }
-
-    /// #750: on a tile over its limit without the fill, the valve decides
-    /// exactly as with no fill at all.
-    #[test]
-    fn the_fill_does_not_change_what_the_valve_keeps() {
-        let (tb, members, fill) = crowded_tile();
-        let bare_size = encode_tile(
-            &test_gzip_cache(),
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &[],
-            &mut FillTally::default(),
-            &crate::diagnostics::Diagnostics::default(),
-        )
-        .data
-        .len();
-        for valve in [SizeValve::Merge, SizeValve::Drop] {
-            let opts = ExportOptions {
-                tile_size_limit: Some(bare_size / 2),
-                compressed_tile_size_limit: None,
-                size_valve: valve,
-                ..ExportOptions::default()
-            };
-            let without = encode_tile(
-                &test_gzip_cache(),
-                &members,
-                &tb,
-                &opts,
-                &[],
-                &mut FillTally::default(),
-                &crate::diagnostics::Diagnostics::default(),
-            );
-            let with = encode_tile(
-                &test_gzip_cache(),
-                &members,
-                &tb,
-                &opts,
-                &fill,
-                &mut FillTally::default(),
-                &crate::diagnostics::Diagnostics::default(),
-            );
-            assert!(
-                without.valve.merged + without.valve.dropped > 0,
-                "{valve:?}"
-            );
-            assert_eq!(
-                (with.valve.merged, with.valve.dropped, with.features),
-                (
-                    without.valve.merged,
-                    without.valve.dropped,
-                    without.features
-                ),
-                "{valve:?}"
-            );
-            assert!(
-                with.data.len() <= bare_size / 2 || with.data == without.data,
-                "{valve:?}"
-            );
-        }
-    }
-
-    /// #750: each fill polygon is drawn with the id and tags of the feature
-    /// it lies in, one fill feature per host, so an attribute-styled map
-    /// colours the fill like its neighbours.
-    #[test]
-    fn fill_polygons_carry_their_host_features_tags() {
-        let zoom = 10;
-        let tb = tile_box(TileCoord::new(512, 300, zoom));
-        let mid = (tb.lng_min + tb.lng_max) / 2.0;
-        let half = |lng0: f64, lng1: f64, name: &str, id: u64| Member {
-            key: 0,
-            seq: 0,
-            rank: point_rank(0),
-            geom: Geometry::Polygon(
-                geo::Rect::new(
-                    geo::coord! { x: lng0, y: tb.lat_min },
-                    geo::coord! { x: lng1, y: tb.lat_max },
-                )
-                .to_polygon(),
-            ),
-            props: SharedProps::new(vec![(
-                Arc::from("name"),
-                PropertyValue::String(name.to_string()),
-            )]),
-            id: Some(id),
-            bbox: GapBox::NONE,
-            layer: 0,
-        };
-        let members = [
-            half(tb.lng_min, mid, "west", 7),
-            half(mid, tb.lng_max, "east", 9),
-        ];
-        let square =
-            |x: i32, y: i32| vec![vec![(x, y), (x + 100, y), (x + 100, y + 100), (x, y + 100)]];
-        // Two polygons in the west half, one in the east half.
-        let polys = vec![square(100, 100), square(3000, 2000), square(300, 3000)];
-        let (fill, tally) = fill_features(
-            &polys,
-            &members,
-            &tb,
-            &ExportOptions::default(),
-            &crate::diagnostics::Diagnostics::default(),
-        );
-        assert_eq!(
-            tally,
-            FillTally {
-                polygons: 3,
-                vertices: 12,
-                shed: 0
-            }
-        );
-        let tagged: Vec<(Option<u64>, String)> = fill
-            .iter()
-            .map(|f| match f.props.iter().next().unwrap().1 {
-                PropertyRef::String(s) => (f.id, s.to_owned()),
-                other => panic!("unexpected tag {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            tagged,
-            vec![(Some(7), "west".to_string()), (Some(9), "east".to_string())]
-        );
-        assert!(fill.iter().all(|f| !f.cmds.is_empty()));
+        assert!(mvt.data.len() <= 30_000);
     }
 
     /// The recursive cascade must emit the same tile-key set as the direct

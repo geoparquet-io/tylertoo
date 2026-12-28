@@ -84,12 +84,8 @@ not (
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(valve_encode_peak_live_bytes_matches_price)
   | test(large_polygon_regression)
-  | test(bounded_fills_a_tile_denser_than_its_grant)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
-  | test(=coverage_fill::coverage_fill_closes_coarse_holes_without_overdrawing)
-  | test(=coverage_fill::a_coarse_job_draws_the_unsharded_fill_below_its_ceiling)
-  | test(=coverage_fill::tiles_shard_coarse_draws_the_unsharded_fill)
 )
 """
 
@@ -118,12 +114,8 @@ filter = """
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(valve_encode_peak_live_bytes_matches_price)
   | test(large_polygon_regression)
-  | test(bounded_fills_a_tile_denser_than_its_grant)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
-  | test(=coverage_fill::coverage_fill_closes_coarse_holes_without_overdrawing)
-  | test(=coverage_fill::a_coarse_job_draws_the_unsharded_fill_below_its_ceiling)
-  | test(=coverage_fill::tiles_shard_coarse_draws_the_unsharded_fill)
 """
 slow-timeout = { period = "120s", terminate-after = 15 }
 

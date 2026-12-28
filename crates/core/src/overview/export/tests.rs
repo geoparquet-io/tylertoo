@@ -1293,7 +1293,6 @@ proptest::proptest! {
             encode_quantized: 0,
             oversized: false,
             valve: ValveTally::default(),
-            fill: FillTally::default(),
         };
         let gate = InFlight {
             queue: QueueCharge::new(overlap, price),
@@ -3293,7 +3292,6 @@ fn build_mvt_parallel_geometry_encode_matches_serial() {
             tile_members,
             &tb,
             &opts,
-            &[],
             &crate::diagnostics::Diagnostics::default(),
         );
         assert_eq!(built.data, serial_bytes);
@@ -4522,27 +4520,10 @@ pub(super) fn tile_mvt(key: u64, geom: &Geometry<f64>, zoom: u8, opts: &ExportOp
         std::slice::from_ref(&m),
         &tb,
         opts,
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     )
     .data
     .into_raw()
-}
-
-/// A fill feature of one `side`-unit square at (x, y), hosted by `id`.
-pub(super) fn fill_square(id: u64, x: i32, y: i32, side: i32) -> FillFeature {
-    FillFeature::encode_fill(
-        Some(id),
-        id,
-        SharedProps::new(Vec::new()),
-        &[&vec![vec![
-            (x, y),
-            (x + side, y),
-            (x + side, y + side),
-            (x, y + side),
-        ]]],
-        &crate::diagnostics::Diagnostics::default(),
-    )
 }
 
 /// Feature corpus + zoom caps chosen so the oracle's `tiles×vertices` cost
@@ -7125,7 +7106,6 @@ fn bbox_contained_feature_bypasses_clip_with_identical_output() {
         &[&member],
         &tile_box(tc),
         &opts,
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     )
     .data
@@ -7450,8 +7430,6 @@ fn merge_valve_single_drop_margin_finishes_a_stalling_tile() {
         &members,
         &tile_box(TileCoord::new(512, 511, 10)),
         &opts,
-        &[],
-        &mut FillTally::default(),
         &crate::diagnostics::Diagnostics::default(),
     );
     let v = mvt.valve;
@@ -7576,8 +7554,6 @@ fn merge_valve_starts_from_the_tiles_floor() {
             &TileEncoding::single(&opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -7638,8 +7614,6 @@ fn floored_of(feats: &[Feature], limit: usize, floor: (u64, bool)) -> TileMvt {
         &mut members,
         &tile_box(TileCoord::new(512, 511, 10)),
         &encoding,
-        &[],
-        &mut FillTally::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
 }
@@ -7879,8 +7853,6 @@ fn a_merge_floor_under_a_binding_cap_still_fits() {
             &TileEncoding::single(opts)
                 .with_floors(floors)
                 .for_tile(10, 512, 511),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -7955,8 +7927,6 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
                 &TileEncoding::single(opts)
                     .with_floors(floors)
                     .for_tile(z, x, y),
-                &[],
-                &mut FillTally::default(),
                 &crate::diagnostics::Diagnostics::default(),
             )
         };
@@ -8052,8 +8022,6 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
         &on_pairs,
         &tile_box(TileCoord::new(541, 483, 10)),
         &TileEncoding::single(&opts),
-        &[],
-        &mut FillTally::default(),
         &crate::diagnostics::Diagnostics::default(),
     );
     assert_eq!(alone.data, plain.data);
@@ -8302,8 +8270,6 @@ fn a_point_floor_short_of_the_need_still_keeps_the_cap() {
             &TileEncoding::single(opts)
                 .with_floors(floors)
                 .for_tile(0, 0, 0),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -8368,8 +8334,6 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
             &TileEncoding::single(&opts)
                 .with_floors(Some(&floors))
                 .for_tile(0, 0, 0),
-            &[],
-            &mut FillTally::default(),
             &crate::diagnostics::Diagnostics::default(),
         )
     };
@@ -8413,9 +8377,9 @@ fn drop_to_fit_keeps_what_fits_on_its_first_cut() {
 }
 
 /// Distinct layers leave multiple merged features at the floor, so the
-/// final backstop can shed whole merges. Fill uses the old grid.
+/// final backstop can shed whole merges.
 #[test]
-fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
+fn merge_valve_floor_then_drop_accounts_for_sources() {
     use crate::diagnostics::{Diagnostics, SourceLossCause};
     let members: Vec<_> = disjoint_rings(80, 4)
         .into_iter()
@@ -8440,14 +8404,11 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             ..Default::default()
         };
         let diagnostics = Diagnostics::default();
-        let mut fill = FillTally::default();
         let mvt = encode_tile(
             &test_gzip_cache(),
             &members,
             &tile_box(TileCoord::new(512, 511, 10)),
             &opts,
-            &[fill_square(78, 0, 0, 100)],
-            &mut fill,
             &diagnostics,
         );
         assert!(mvt.data.len() <= 300, "{:?}", mvt.valve);
@@ -8461,8 +8422,6 @@ fn merge_valve_floor_then_drop_accounts_for_sources_and_fill() {
             2 * mvt.valve.dropped_merged
         );
         assert_eq!(mvt.valve.dropped, mvt.valve.dropped_merged_sources);
-        assert_eq!(fill.shed, 1);
-        assert_eq!(fill.polygons, 0);
         let tile = decode_tile(&mvt.data);
         assert_eq!(tile.layers[0].extent, Some(MIN_VALVE_EXTENT));
         let ids: Vec<_> = tile.layers[0]
@@ -8643,8 +8602,6 @@ fn assert_valve_accounts(features: &[AnyFeature], cap: usize, gzip: bool, drop: 
                     members,
                     &tile_box(TileCoord::new(x, y, 10)),
                     &opts,
-                    &[],
-                    &mut FillTally::default(),
                     &Default::default(),
                 )
             })
@@ -8707,14 +8664,11 @@ fn assert_packing_free(features: &[AnyFeature], cap: usize) {
     }
     for (key, members) in tiles {
         let encode = |members: &[Member]| {
-            let mut fill = FillTally::default();
             encode_tile(
                 &test_gzip_cache(),
                 members,
                 &bounds(key),
                 &opts,
-                &[],
-                &mut fill,
                 &diagnostics,
             )
             .data
@@ -8879,7 +8833,6 @@ fn capped_tiles(members: Vec<Member>, cap: usize) -> Vec<(u64, Vec<u8>)> {
         members,
         10,
         &opts,
-        None,
         &timers,
         &diagnostics,
     )
@@ -9422,7 +9375,6 @@ fn encode_members_for_test(
         members,
         10,
         &opts,
-        None,
         &ExportTimers::default(),
         &crate::diagnostics::Diagnostics::default(),
     )
@@ -10202,7 +10154,7 @@ fn joined_layer_encoder_groups_members_once() {
     let bounds = tile_box(TileCoord::new(0, 0, 0));
     let diagnostics = crate::diagnostics::Diagnostics::silent();
     JOINT_LAYER_READS.with(|n| n.set(0));
-    let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &[], &diagnostics);
+    let actual = build_tile_layers(&cache, &layers, &members, &bounds, &opts, &diagnostics);
     assert_eq!(JOINT_LAYER_READS.with(std::cell::Cell::get), members.len());
     let mut expected = Vec::new();
     for (layer, name) in [(0, "a"), (1, "b")] {
@@ -10211,9 +10163,8 @@ fn joined_layer_encoder_groups_members_once() {
             layer_name: name.into(),
             ..opts.clone()
         };
-        expected.extend_from_slice(
-            &build_mvt(&cache, &selected, &bounds, &opts, &[], &diagnostics).data,
-        );
+        expected
+            .extend_from_slice(&build_mvt(&cache, &selected, &bounds, &opts, &diagnostics).data);
     }
     assert_eq!(
         &*actual.data,
@@ -10243,7 +10194,6 @@ fn joined_tile_leaves_out_a_layer_that_draws_nothing() {
             members,
             &tile_box(TileCoord::new(0, 0, 0)),
             &ExportOptions::default(),
-            &[],
             &crate::diagnostics::Diagnostics::silent(),
         )
     };
@@ -12728,74 +12678,6 @@ fn oversized_publication_metadata_fails_before_reading_input() {
     assert!(!out.exists() && !out.with_extension("pmtiles.partial").exists());
 }
 
-/// #750: the coverage fill seeded one zoom below the finest level is
-/// lifted zoom by zoom to the coarsest level, and every coarser level
-/// draws it. The pyramid's per-zoom line reports the area it built.
-#[test]
-fn coverage_fill_is_lifted_to_every_coarser_level() {
-    let logging = crate::test_log::install();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overview.parquet");
-    let host = Geometry::Point(Point::new(12.0, 42.0));
-    let field = Geometry::Polygon(
-        geo::Rect::new(
-            geo::coord! { x: 10.0, y: 40.0 },
-            geo::coord! { x: 15.0, y: 45.0 },
-        )
-        .to_polygon(),
-    );
-    // Levels at z2, z4 and z6: the fill seeds at z5 from the z6 field.
-    write_fixture(
-        &path,
-        &[
-            (vec![0], vec![host.clone()]),
-            (vec![0], vec![host]),
-            (vec![1], vec![field]),
-        ],
-    );
-    crate::test_log::take_thread_lines();
-    let report = export_pmtiles(
-        &path,
-        dir.path().join("out.pmtiles"),
-        &ExportOptions {
-            coverage_fill: true,
-            ..ExportOptions::default()
-        },
-    )
-    .unwrap();
-    let fill = |zoom: u8| {
-        report
-            .zooms
-            .iter()
-            .find(|z| z.zoom == zoom)
-            .map(|z| z.fill_polygons)
-    };
-    assert!(fill(2) > Some(0), "{:?}", report.zooms);
-    assert!(fill(4) > Some(0), "{:?}", report.zooms);
-    if logging {
-        let lines = crate::test_log::take_thread_lines();
-        let z2 = lines
-            .iter()
-            .find(|l| l.contains("coverage fill z2:"))
-            .expect("the pyramid logs z2");
-        assert!(
-            z2.contains("z2: 1 tiles") && !z2.contains("area 0 "),
-            "{z2}"
-        );
-        let summary = lines
-            .iter()
-            .find(|l| l.contains("vertices lifted"))
-            .expect("the fill logs its summary");
-        let vertices: usize = summary
-            .split(" vertices lifted")
-            .next()
-            .and_then(|head| head.rsplit(' ').next())
-            .and_then(|n| n.parse().ok())
-            .expect("a vertex count");
-        assert!(vertices > 0, "{summary}");
-    }
-}
-
 /// #870: without simplification the coarse levels' members are larger than
 /// the finest level's mean, which prices them. A measured member raises the
 /// price, waiting and encoding, and never lowers it.
@@ -13064,7 +12946,6 @@ fn build_mvt_omits_ids_past_the_first_parallel_chunk() {
         &members,
         &tb,
         &ExportOptions::default(),
-        &[],
         &crate::diagnostics::Diagnostics::default(),
     );
     let ids: Vec<Option<u64>> = decode_tile(&built.data).layers[0]

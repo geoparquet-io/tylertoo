@@ -498,7 +498,7 @@ pub enum GeoParquetReadError {
     #[error("{stage}: {message}")]
     #[non_exhaustive]
     Decode {
-        /// What was being decoded (`geometry decode`, `fill seed read`, …).
+        /// What was being decoded (`geometry decode`, …).
         stage: &'static str,
         /// The decoder's message.
         message: String,

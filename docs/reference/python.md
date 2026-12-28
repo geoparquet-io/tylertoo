@@ -229,7 +229,6 @@ export_pmtiles(
     max_compressed_tile_size: int | Literal['auto'] | None = "auto",
     max_zoom_simplify_factor: float | None = None,
     no_simplification_of_shared_nodes: bool = False,
-    coverage_fill: bool = False,
     variable_depth: bool = False,
     tile_range: str | None = None,
     zoom_ceiling: int | None = None,
@@ -272,7 +271,6 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `max_compressed_tile_size`: Maximum gzip-compressed tile size in bytes, like tippecanoe's `-M`; `"auto"` is 500 KiB, and `0` or `None` is no limit.
 * `max_zoom_simplify_factor`: Simplify each feature of the finest (canonical) level once, before clipping, with tolerance factor × GSD at that level's zoom, like `simplify_factor` for coarser levels. Only vertices are removed: features, individual MultiLineString or MultiPolygon parts, and polygon rings (including holes) that would collapse or be dropped under the tolerance keep their original geometry. Defaults to `None`: lines use factor 0.25 and polygons are not simplified. An explicit factor applies to both; `0` disables it. Explicit `None` selects the command's default, like `"auto"` for size caps: no max-zoom simplification under verbatim or for pyramid bands, and 0.25 for both kinds under the tippecanoe preset. Changes the output; leaves coarser levels unchanged, except that variable-depth stop tiles carry the simplified finest-level features. Leaves the overview file unchanged. Comparable to tippecanoe's `-S`, which uses tile units at every zoom: `-S 10` is about factor 2.5.
 * `no_simplification_of_shared_nodes`: Set `True` to rebuild and keep shared-border pins at the finest zoom. Acts only when you set `max_zoom_simplify_factor` above 0 or use `preset="tippecanoe"`, which sets it to 0.25. Defaults to `False`.
-* `coverage_fill`: Experimental: under each tile's features, draw the area its child tiles cover, so a polygon coverage shows no holes at coarse zooms. Holds the finest level's geometry in memory. See [tile size](https://geoparquet-io.github.io/tylertoo/reference/tuning/#tile-size).
 * `variable_depth`: End each branch of the tile pyramid at the coarsest zoom whose tile holds all of that area's finest-level features within both size caps, like tippecanoe's `--generate-variable-depth-tile-pyramid`. The server must serve the nearest ancestor for a missing tile. See [tile size](https://geoparquet-io.github.io/tylertoo/reference/tuning/#tile-size).
 * `tile_range`: Export only the tiles in this tile-id range, `"LO..HI"`: one shard of a sharded build.
 * `zoom_ceiling`: Export only the tiles at or below this zoom: the coarse job of a sharded build.
@@ -325,7 +323,6 @@ pyramid(
     size_valve: Literal['merge', 'drop'] = "merge",
     valve_scope: Literal['smooth', 'tile', 'zoom'] = "smooth",
     valve_max_step: float = 2.0,
-    coverage_fill: bool = False,
     max_zoom_simplify_factor: float | None = None,
     simple_clip_fastpath: bool = True,
     tile_buffer: int = 5,
@@ -367,7 +364,6 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `size_valve`: See `export_pmtiles()`.
 * `valve_scope`: See `export_pmtiles()`.
 * `valve_max_step`: See `export_pmtiles()`.
-* `coverage_fill`: See `export_pmtiles()`.
 * `max_zoom_simplify_factor`: See `export_pmtiles()`. Bands default to `0`: nothing is simplified at the max zoom. `None` selects this default; an explicit factor applies to lines and polygons.
 * `simple_clip_fastpath`: See `export_pmtiles()`.
 * `tile_buffer`: See `export_pmtiles()`.
@@ -595,7 +591,6 @@ convert(
     valve_scope: Literal['smooth', 'tile', 'zoom'] = "smooth",
     valve_max_step: float = 2.0,
     max_compressed_tile_size: int | Literal['auto'] | None = "auto",
-    coverage_fill: bool = False,
     max_zoom_simplify_factor: float | None = None,
     variable_depth: bool = False,
     gsds: Sequence[float] | None = None,
@@ -696,7 +691,6 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `valve_scope`: See `export_pmtiles()`.
 * `valve_max_step`: See `export_pmtiles()`.
 * `max_compressed_tile_size`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
-* `coverage_fill`: See `export_pmtiles()`. With `shards`, fills only zooms below `pivot`.
 * `max_zoom_simplify_factor`: See `export_pmtiles()`.
 * `variable_depth`: See `export_pmtiles()`.
 * `gsds`: See `overview()`.
@@ -1040,9 +1034,6 @@ class ZoomReport(TypedDict):
     valve_dropped_features: int
     max_valve_passes: int
     valve_passes: int
-    fill_polygons: int
-    fill_vertices: int
-    fill_shed: int
     stopped_tiles: int
     reduced_extent_tiles: int
     min_reduced_extent: int | None

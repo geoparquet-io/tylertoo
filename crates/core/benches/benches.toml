@@ -92,14 +92,6 @@ kind = "syscall"
 paths = ['crates/core/src/.*']
 covers = "`convert_to_overviews` then `export_pmtiles` on two small real fixtures, single-threaded: the production path end to end, under `auto` and `--profile speed` (`-speed` ids), plus convert of a synthetic list-heavy and a 100-row-group input under both, read with 2 workers (#876)"
 
-[bench.coverage_fill]
-kind = "syscall"
-paths = [
-    'crates/core/src/overview/(export|export/.*|stream)\.rs',
-    'crates/core/src/(mvt|tile)(\.rs|/.+)',
-]
-covers = "`export_pmtiles` with coverage fill off and on, over a 1,500-field Moldova prefix"
-
 [bench.assign_scaling]
 kind = "syscall"
 covers = "Thread-count scaling of level assignment at dataset scale: a plain wall-clock harness, not Criterion"

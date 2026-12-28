@@ -31,7 +31,6 @@ Decide which information your map needs before adjusting individual knobs.
 | A polygon coverage with connected borders | [`--no-simplification-of-shared-nodes`](cli.md#option-no-simplification-of-shared-nodes) | Extra work and memory to keep shared stretches aligned |
 | Every selected feature and its source geometry | [`--verbatim`](cli.md#option-verbatim) | Dense tiles can become too large to serve |
 | Fewer features at coarse scales | Thinning and the density budget | Some features disappear |
-| More continuous coarse polygon coverage | [`--coverage-fill`](cli.md#option-coverage-fill) | Added area can overdraw scattered polygons and uses a representative feature's attributes |
 | Smaller tiles within a delivery limit | Tile caps and the size valve | Geometry or attributes can change |
 
 Compare the finest level as well as coarse levels. A style that draws polygon

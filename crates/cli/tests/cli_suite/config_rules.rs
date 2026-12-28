@@ -161,6 +161,32 @@ fn overview_says_that_mode_and_cogp_compat_were_removed() {
     assert_refused(code, &stderr, "--cogp-compat was removed", "before INPUT");
 }
 
+/// #767: every command that took `--coverage-fill` refuses it by name.
+#[test]
+fn export_commands_say_that_coverage_fill_was_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("never-read.parquet");
+    let output = dir.path().join("o.pmtiles");
+    let (input, out) = (input.to_str().unwrap(), output.to_str().unwrap());
+    let band = format!("0-2:{input}");
+    for argv in [
+        ["tiles", "--coverage-fill", input, out].as_slice(),
+        &["tiles", input, out, "--shards", "2", "--coverage-fill"],
+        &["export-pmtiles", input, out, "--coverage-fill"],
+        &["pyramid", out, "--coverage-fill", "--band", &band],
+    ] {
+        let (code, stderr) = run_code(argv);
+        assert_refused(
+            code,
+            &stderr,
+            "--coverage-fill was removed",
+            &format!("{argv:?}"),
+        );
+        assert!(stderr.contains("Drop the option"), "{stderr}");
+        assert!(!output.exists());
+    }
+}
+
 /// `export-pmtiles` and `pyramid` surface the same export rules, from the
 /// one `ExportArgs` they share with `tiles`.
 #[test]

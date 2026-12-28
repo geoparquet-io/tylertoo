@@ -259,8 +259,6 @@ pub(super) struct LevelCtx<'a> {
     pub(super) feature_id: Option<&'a ResolvedFeatureId>,
     /// Profiling stage timers (#535); diagnostics only.
     pub(super) timers: &'a ExportTimers,
-    /// The #750 coverage fill, when asked for.
-    pub(super) fills: Option<&'a coverage_fill::FillMap>,
     /// #803: the only tiles to clip into. A partition's key range can span
     /// a stopped tile, whose members must not be drawn again. `None` draws
     /// every tile in the range, which then holds only planned tiles.
@@ -1016,7 +1014,6 @@ pub(super) fn encode_wave_from_store(
         bucket_runs(runs, wave)?,
         ctx.zoom,
         &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
-        ctx.fills,
         ctx.timers,
         diagnostics,
     )
@@ -1051,7 +1048,6 @@ pub(super) fn encode_buckets(
     buckets: Vec<Vec<Run>>,
     zoom: u8,
     opts: &TileEncoding<'_>,
-    fills: Option<&coverage_fill::FillMap>,
     timers: &ExportTimers,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<Vec<Vec<EncodedTile>>, ExportError> {
@@ -1060,7 +1056,6 @@ pub(super) fn encode_buckets(
         buckets,
         zoom,
         opts,
-        fills,
         (timers, diagnostics),
         |_, _, tiles| tiles,
     )
@@ -1075,7 +1070,6 @@ pub(super) fn encode_buckets_each<R: Send>(
     buckets: Vec<Vec<Run>>,
     zoom: u8,
     opts: &TileEncoding<'_>,
-    fills: Option<&coverage_fill::FillMap>,
     (timers, diagnostics): (&ExportTimers, &crate::diagnostics::Diagnostics),
     done: impl Fn(usize, usize, Result<Vec<EncodedTile>, ExportError>) -> R + Sync,
 ) -> Vec<R> {
@@ -1084,7 +1078,7 @@ pub(super) fn encode_buckets_each<R: Send>(
         crate::owner_map::stealing_map(buckets, |(part, runs): (usize, Vec<Run>)| {
             let n = runs.iter().map(Run::len).sum();
             let tiles = site.part(part, || {
-                encode_layer_members(gzip_cache, runs, zoom, opts, fills, timers, diagnostics)
+                encode_layer_members(gzip_cache, runs, zoom, opts, timers, diagnostics)
             });
             done(part, n, tiles)
         })

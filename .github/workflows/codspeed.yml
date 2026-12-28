@@ -7,8 +7,8 @@
 #
 # Bench set (#810): the `cpu` benches of crates/core/benches/benches.toml,
 # minus the [codspeed] exemptions in ci/exemptions.toml, printed by
-# scripts/bench_list.py. Syscall-dominated benches (pipeline, coverage_fill,
-# assign: file I/O and thread wake-ups, which simulation leaves out of its
+# scripts/bench_list.py. Syscall-dominated benches (pipeline, assign:
+# file I/O and thread wake-ups, which simulation leaves out of its
 # count) run only in bench-regression.yml's wall-clock gate.
 #
 # What runs when (simulation is slow: every bench runs under Valgrind):

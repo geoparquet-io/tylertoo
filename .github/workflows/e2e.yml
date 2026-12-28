@@ -22,7 +22,7 @@
 #   4. The strict whole-archive invariants (#779, G3):
 #      benchmarks/e2e/run_e2e.py --invariants runs `tiles` over a settings
 #      matrix (defaults, --verbatim, --polygon-visibility 0,
-#      --simplify-factor 0, --coverage-fill) and decodes EVERY tile with
+#      --simplify-factor 0) and decodes EVERY tile with
 #      scripts/verify_archive.py --strict: tile size <= the caps, OGC-valid
 #      polygons, feature and property accounting, feature counts that never
 #      rise toward coarse zooms, placeholder squares that decay. Steps 1-3

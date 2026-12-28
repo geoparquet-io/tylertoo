@@ -256,21 +256,16 @@ impl TilesShard {
     /// and the level assignment stay full-range, so any saved plan is
     /// byte-identical to a full run's).
     ///
-    /// `export.coverage_fill` skips that ceiling: the coverage fill (#771)
-    /// draws each coarse tile from the finest level, so a coarse job that
-    /// builds the fill needs every level in its intermediate. A data shard
-    /// whose `export` predicts no valve floors (#768: `--valve-scope tile`,
-    /// or no size cap) reads only the tile buffer's margin past its range.
+    /// A data shard whose `export` predicts no valve floors (#768:
+    /// `--valve-scope tile`, or no size cap) reads only the tile buffer's
+    /// margin past its range.
     ///
     /// The facade's own (#709): it applies this to its copy of
     /// [`TilesOptions::convert`], so no caller hand-syncs the two.
     /// Idempotent.
     pub(crate) fn apply_to_convert(&self, convert: &mut ConvertOptions, export: &ExportOptions) {
         self.apply_selection(convert);
-        if self.range.is_none()
-            && !export.coverage_fill
-            && matches!(convert.levels, LevelPlan::ZoomRange { .. })
-        {
+        if self.range.is_none() && matches!(convert.levels, LevelPlan::ZoomRange { .. }) {
             convert.zoom_ceiling = Some(self.pivot_zoom.saturating_sub(1));
         }
         convert.shard_buffer_margin_only = !super::export::valve_predicts(export);
@@ -580,7 +575,6 @@ impl TilesOptions {
             ),
             ("--tile-format", e.tile_format != defaults.tile_format),
             ("--mlt-profile", e.mlt_profile != defaults.mlt_profile),
-            ("--coverage-fill", e.coverage_fill != defaults.coverage_fill),
             (
                 "--generate-variable-depth-tile-pyramid",
                 e.variable_depth != defaults.variable_depth,
@@ -1541,8 +1535,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
     // facade's, not the caller's. Applied to our own copy, so a Rust caller
     // that sets only `TilesOptions::shard` still gets the data shard's row
     // pruning, the fleet digest the merge binding needs, and the coarse
-    // job's ceiling. #771: a coarse job that draws the coverage fill keeps
-    // every level, since the fill is built from the finest.
+    // job's ceiling.
     let convert_options = match &options.shard {
         Some(job) => {
             let mut convert = options.convert.clone();
@@ -2703,24 +2696,6 @@ mod tests {
         let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z6, z7;");
         let events = &report.convert.diagnostics;
         assert!(events.iter().any(named), "{events:?}");
-
-        // A coarse job that fills coverage converts every level.
-        options.export.tile_range = None;
-        options.export.coverage_fill = true;
-        options.shard = Some(TilesShard {
-            role: ShardRole::Coarse,
-            range: None,
-            pivot_zoom: 7,
-            cut_digest: "0123456789abcdef".into(),
-            binding: None,
-        });
-        let outcome = convert_to_pmtiles(&input, &output, &options).unwrap();
-        let TilesOutcome::Converted(report) = outcome else {
-            panic!("{outcome:?}")
-        };
-        let named = |d: &crate::diagnostics::Diagnostic| d.to_string().contains("at z5, z6;");
-        let events = &report.convert.diagnostics;
-        assert!(events.iter().any(named), "{events:?}");
     }
 
     #[test]
@@ -2918,34 +2893,6 @@ mod tests {
     /// ceiling.
     #[test]
     fn the_facade_applies_the_shards_convert_side_consequences() {
-        // #771: a coarse job that draws the coverage fill keeps every level.
-        let mut filled = ConvertOptions {
-            levels: LevelPlan::ZoomRange {
-                min_zoom: 0,
-                max_zoom: 8,
-            },
-            ..ConvertOptions::default()
-        };
-        TilesShard {
-            role: ShardRole::Coarse,
-            range: None,
-            pivot_zoom: 5,
-            cut_digest: "deadbeef".to_string(),
-            binding: None,
-        }
-        .apply_to_convert(
-            &mut filled,
-            &ExportOptions {
-                coverage_fill: true,
-                ..ExportOptions::default()
-            },
-        );
-        assert_eq!(
-            filled.zoom_ceiling, None,
-            "#771: the fill needs the finest level"
-        );
-        assert_eq!(filled.shard_plan_digest.as_deref(), Some("deadbeef"));
-
         let mut convert = ConvertOptions {
             levels: LevelPlan::ZoomRange {
                 min_zoom: 0,

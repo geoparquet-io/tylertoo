@@ -64,7 +64,7 @@ def test_gated_sets():
     # assign_scaling is a wall-clock harness, not criterion: in neither system.
     assert "assign_scaling" not in weekly + codspeed
     # Syscall-dominated benches (CodSpeed's warning on #799/#805) are weekly only.
-    for b in ("pipeline", "coverage_fill", "assign"):
+    for b in ("pipeline", "assign"):
         assert b in weekly and b not in codspeed
     assert "algorithmic" in weekly and "algorithmic" in codspeed
 

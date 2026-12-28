@@ -360,6 +360,7 @@ fn tiles_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<
 }
 
 fn export_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<ExportOptions> {
+    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("export_pmtiles", &values)?;
     config_keywords::export(values, ExportOptions::default()).map_err(config_err)
 }
@@ -367,6 +368,7 @@ fn export_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult
 fn pyramid_config(
     values: serde_json::Map<String, serde_json::Value>,
 ) -> PyResult<tylertoo_core::internal::pyramid::PyramidOptions> {
+    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("pyramid", &values)?;
     config_keywords::pyramid(values).map_err(config_err)
 }
@@ -1233,7 +1235,10 @@ mod config_parity {
             ]
             .concat(),
         );
-        assert_eq!(cli::pyramid_options(&args).export.valve_max_step, 1.25);
+        assert_eq!(
+            cli::pyramid_options(&args).unwrap().export.valve_max_step,
+            1.25
+        );
         assert_eq!(
             pyramid_config(keywords(1.25))
                 .unwrap()
@@ -1311,7 +1316,7 @@ mod config_parity {
         let mut core = tylertoo_core::internal::pyramid::PyramidOptions::default();
         core.export = mlt(core.export);
         let expected = serde_json::to_value(core.validate().unwrap().options()).unwrap();
-        let cli = cli::pyramid_options(&args);
+        let cli = cli::pyramid_options(&args).unwrap();
         assert_eq!(
             serde_json::to_value(cli.validate().unwrap().options()).unwrap(),
             expected
@@ -1327,7 +1332,7 @@ mod config_parity {
     fn pyramid_cli_python_core_configs_are_equal() {
         let defaults =
             cli::PyramidArgs::parse_from(["pyramid", "out", "--band", "0-3:never-read.parquet"]);
-        let cli_defaults = cli::pyramid_options(&defaults);
+        let cli_defaults = cli::pyramid_options(&defaults).unwrap();
         let python = pyramid_config(native_keywords(json!({}))).unwrap();
         let core = tylertoo_core::internal::pyramid::PyramidOptions::default();
         let expected = serde_json::to_value(core.validate().unwrap().options()).unwrap();
@@ -1359,7 +1364,7 @@ mod config_parity {
             "--cluster-categories",
             "kind",
         ]);
-        let cli = cli::pyramid_options(&args);
+        let cli = cli::pyramid_options(&args).unwrap();
         let python = pyramid_config(native_keywords(json!({"generalize": true, "tile_size_limit": 1048576, "extent": 8192, "name": "Bands", "allow_missing_zooms": true, "profile": "bounded", "accumulate_attributes": ["pop:sum"], "cluster_categories": "kind"}))).unwrap();
         let mut core = tylertoo_core::internal::pyramid::PyramidOptions::new(true);
         core.export.profile = tylertoo_core::MemoryProfile::Bounded;

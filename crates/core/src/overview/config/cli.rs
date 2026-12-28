@@ -382,6 +382,8 @@ fn parse_scoped_options<T: Args + Default>(
 pub struct ExportArgs<const FULL: bool = false> {
     options: ExportOptions,
     matches: clap::ArgMatches,
+    /// Removed: accepted only so the error can name it.
+    coverage_fill: bool,
 }
 impl<const FULL: bool> std::ops::Deref for ExportArgs<FULL> {
     type Target = ExportOptions;
@@ -397,6 +399,12 @@ impl<const FULL: bool> Args for ExportArgs<FULL> {
             FULL,
             "export_only",
         )
+        .arg(
+            clap::Arg::new("coverage_fill")
+                .long("coverage-fill")
+                .action(clap::ArgAction::SetTrue)
+                .hide(true),
+        )
     }
     fn augment_args_for_update(command: clap::Command) -> clap::Command {
         Self::augment_args(command)
@@ -404,8 +412,13 @@ impl<const FULL: bool> Args for ExportArgs<FULL> {
 }
 impl<const FULL: bool> FromArgMatches for ExportArgs<FULL> {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let coverage_fill = matches.get_flag("coverage_fill");
         let (options, matches) = parse_scoped_options(matches, (!FULL).then_some("export_only"))?;
-        Ok(Self { options, matches })
+        Ok(Self {
+            options,
+            matches,
+            coverage_fill,
+        })
     }
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
         *self = Self::from_arg_matches(matches)?;
@@ -415,9 +428,18 @@ impl<const FULL: bool> FromArgMatches for ExportArgs<FULL> {
 impl<const FULL: bool> ExportArgs<FULL> {
     /// Apply explicit export flags over command defaults.
     ///
+    /// # Errors
+    /// Returns the core diagnostic for a removed flag.
+    ///
     /// # Panics
     /// Panics only if clap supplied a value incompatible with its typed parser.
-    pub fn apply(&self, mut base: ExportOptions) -> ExportOptions {
+    pub fn apply(&self, mut base: ExportOptions) -> Result<ExportOptions, ConfigError> {
+        if self.coverage_fill {
+            return Err(ConfigError::OptionRemoved {
+                option: "--coverage-fill",
+                reason: super::NO_COVERAGE_FILL,
+            });
+        }
         let caps = (base.tile_size_limit, base.compressed_tile_size_limit);
         base.update_from_arg_matches(&self.matches)
             .expect("clap parsed typed export values");
@@ -432,7 +454,7 @@ impl<const FULL: bool> ExportArgs<FULL> {
         };
         base.tile_size_limit = cap("tile_size_limit").or(caps.0);
         base.compressed_tile_size_limit = cap("max_compressed_tile_size").or(caps.1);
-        base
+        Ok(base)
     }
 }
 /// Clap fields from a facade's actual option struct, over its core defaults.
@@ -768,7 +790,7 @@ pub struct TilesArgs {
     /// Use it to resume after failure: rerun the same command to keep finished
     /// jobs and run the rest. An ordinary run is faster on one machine.
     /// Up to four shards run as separate processes, dividing cores and memory.
-    /// For a cluster, add `--shard-prepare`. Coverage fill stops below the pivot.
+    /// For a cluster, add `--shard-prepare`.
     /// List signed input URLs in a `--files-from` manifest.
     #[arg(
         long,
@@ -929,7 +951,7 @@ pub fn tiles_options(args: &TilesArgs) -> Result<TilesOptions, TilesError> {
     // LOCKSTEP with the plan's placeholder zoom: see `keywords::convert`.
     convert.auto_max_zoom = max_zoom.is_auto();
     convert.max_zoom_unset = args.max_zoom.is_none();
-    let export = args.export.apply(tiles_export_defaults(args));
+    let export = args.export.apply(tiles_export_defaults(args))?;
     let mut options = TilesOptions {
         export: ExportOptions {
             metadata: args.publication.clone(),
@@ -976,7 +998,8 @@ pub fn overview_options(args: &OverviewArgs) -> Result<ConvertOptions, ConvertEr
         ("--cogp-compat", args.cogp_compat),
     ] {
         if given {
-            return Err(ConfigError::OptionRemoved { option }.into());
+            let reason = super::ONE_LAYOUT;
+            return Err(ConfigError::OptionRemoved { option, reason }.into());
         }
     }
     let (levels, bbox) = level_plan(
@@ -1000,26 +1023,29 @@ pub fn export_options(args: &ExportPmtilesArgs) -> Result<ExportOptions, ConfigE
         metadata: args.publication.clone(),
         ..args
             .export
-            .apply(super::Preset::export(args.preset, ExportOptions::default()))
+            .apply(super::Preset::export(args.preset, ExportOptions::default()))?
     })
 }
 
-pub fn pyramid_options(args: &PyramidArgs) -> crate::pyramid::PyramidOptions {
+///
+/// # Errors
+/// Returns a specific configuration error for invalid syntax or option values.
+pub fn pyramid_options(args: &PyramidArgs) -> Result<crate::pyramid::PyramidOptions, ConfigError> {
     let base = crate::pyramid::PyramidOptions::new(args.generalize);
-    crate::pyramid::PyramidOptions {
+    Ok(crate::pyramid::PyramidOptions {
         export: ExportOptions {
             properties: args.properties.clone(),
             profile: args.profile,
             workers: args.workers,
             memory_limit: args.memory_limit,
-            ..args.export.apply(base.export)
+            ..args.export.apply(base.export)?
         },
         // The final archive's overrides; the band exports write none, so
         // GeoParquet bands contribute no inherited value.
         metadata: args.publication.clone(),
         convert: base.convert,
         ..args.facade.options.clone()
-    }
+    })
 }
 
 impl std::ops::Deref for TilesArgs {

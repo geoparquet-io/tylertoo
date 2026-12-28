@@ -262,8 +262,6 @@ impl Case {
                 &mut self.members(),
                 &bounds(),
                 &encoding,
-                &[],
-                &mut FillTally::default(),
                 &Diagnostics::silent(),
             )
         })
@@ -686,8 +684,6 @@ fn whole_and_fitted_at(
             members,
             &bounds(),
             &options,
-            &[],
-            &mut FillTally::default(),
             &Diagnostics::silent(),
         )
     };

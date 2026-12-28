@@ -39,7 +39,6 @@ Lines keep a simplify factor of 1 because dense contour lines get holes at 0.5.
 | [`--polygon-visibility 2`](cli.md#option-polygon-visibility) | A higher gate replaces more outlines with placeholder squares, and a lower one keeps more outlines |
 | [`--drop-rate`](cli.md#option-drop-rate) thins points only | Removing a polygon leaves a hole, and removing a line breaks a network |
 | [`--max-tile-size`](cli.md#option-max-tile-size) is 2 MiB and [`--max-compressed-tile-size`](cli.md#option-max-compressed-tile-size) is 500 KiB | The compressed cap is tippecanoe's; the raw cap limits what a browser must decode |
-| [`--coverage-fill`](cli.md#option-coverage-fill) is off | It makes exports slower and larger, and can overdraw scattered fields |
 | [`--tile-buffer 5`](cli.md#option-tile-buffer) | Smaller archives than 8, with the same content inside each tile |
 | [`--max-zoom-simplify-factor`](cli.md#option-max-zoom-simplify-factor) is 0.25 for lines and 0 for polygons | Simplifying polygons one at a time opens gaps along shared borders |
 

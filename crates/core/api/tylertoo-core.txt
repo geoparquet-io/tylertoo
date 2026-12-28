@@ -330,6 +330,7 @@ pub tylertoo_core::ConfigError::OptionIgnored::option: &'static str
 pub tylertoo_core::ConfigError::OptionIgnored::reason: &'static str
 #[non_exhaustive] pub tylertoo_core::ConfigError::OptionRemoved
 pub tylertoo_core::ConfigError::OptionRemoved::option: &'static str
+pub tylertoo_core::ConfigError::OptionRemoved::reason: &'static str
 pub tylertoo_core::ConfigError::Output(tylertoo_core::OutputNotWritable)
 #[non_exhaustive] pub tylertoo_core::ConfigError::OutputExists
 pub tylertoo_core::ConfigError::OutputExists::kind: tylertoo_core::OutputKind
@@ -654,9 +655,6 @@ pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::parts: usize
 pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::predicted_bytes: u64
 #[non_exhaustive] pub tylertoo_core::Diagnostic::ClipGuardDropped
 pub tylertoo_core::Diagnostic::ClipGuardDropped::count: usize
-#[non_exhaustive] pub tylertoo_core::Diagnostic::CoverageFillBelowPivot
-pub tylertoo_core::Diagnostic::CoverageFillBelowPivot::count: usize
-pub tylertoo_core::Diagnostic::CoverageFillBelowPivot::pivot: u8
 #[non_exhaustive] pub tylertoo_core::Diagnostic::CoveringRejected
 pub tylertoo_core::Diagnostic::CoveringRejected::count: usize
 pub tylertoo_core::Diagnostic::CoveringRejected::reason: tylertoo_core::CoveringWarning
@@ -914,10 +912,6 @@ impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ErrorKind
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ErrorKind
 #[non_exhaustive] pub enum tylertoo_core::ExportError
 pub tylertoo_core::ExportError::Accounting(tylertoo_core::AccountingError)
-#[non_exhaustive] pub tylertoo_core::ExportError::BudgetExceeded
-pub tylertoo_core::ExportError::BudgetExceeded::available: u64
-pub tylertoo_core::ExportError::BudgetExceeded::needed: u64
-pub tylertoo_core::ExportError::BudgetExceeded::phase: &'static str
 pub tylertoo_core::ExportError::Config(tylertoo_core::ConfigError)
 pub tylertoo_core::ExportError::Core(tylertoo_core::Error)
 #[non_exhaustive] pub tylertoo_core::ExportError::CoveringProperty
@@ -2731,7 +2725,6 @@ impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::EntryZoomSpec
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::EntryZoomSpec
 #[non_exhaustive] pub struct tylertoo_core::ExportOptions
 pub tylertoo_core::ExportOptions::compressed_tile_size_limit: core::option::Option<usize>
-pub tylertoo_core::ExportOptions::coverage_fill: bool
 pub tylertoo_core::ExportOptions::extent: u32
 pub tylertoo_core::ExportOptions::feature_id: core::option::Option<alloc::string::String>
 pub tylertoo_core::ExportOptions::feature_order: tylertoo_core::FeatureOrder
@@ -2763,7 +2756,6 @@ impl tylertoo_core::ExportOptions
 pub fn tylertoo_core::ExportOptions::verbatim(self) -> Self
 impl tylertoo_core::ExportOptions
 pub fn tylertoo_core::ExportOptions::with_compressed_tile_size_limit(self, core::option::Option<usize>) -> Self
-pub fn tylertoo_core::ExportOptions::with_coverage_fill(self, bool) -> Self
 pub fn tylertoo_core::ExportOptions::with_extent(self, u32) -> Self
 pub fn tylertoo_core::ExportOptions::with_feature_id(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::ExportOptions::with_feature_order(self, tylertoo_core::FeatureOrder) -> Self
@@ -3735,9 +3727,6 @@ pub tylertoo_core::ZoomReport::dropped_merged_features: usize
 pub tylertoo_core::ZoomReport::dropped_merged_sources: usize
 pub tylertoo_core::ZoomReport::encode_dropped_features: usize
 pub tylertoo_core::ZoomReport::encode_quantized_features: usize
-pub tylertoo_core::ZoomReport::fill_polygons: usize
-pub tylertoo_core::ZoomReport::fill_shed: usize
-pub tylertoo_core::ZoomReport::fill_vertices: usize
 pub tylertoo_core::ZoomReport::level: usize
 pub tylertoo_core::ZoomReport::level_feature_count: usize
 pub tylertoo_core::ZoomReport::max_valve_passes: u32

@@ -1,5 +1,5 @@
 //! Decoded MVT polygons and gunzipped tiles of an archive, shared by the
-//! coverage tests (#750, #802). Decodes the protobuf directly, not through
+//! coverage tests (#802). Decodes the protobuf directly, not through
 //! tylertoo's own decoder.
 
 use std::collections::HashMap;

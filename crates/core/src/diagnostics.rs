@@ -167,9 +167,6 @@ pub enum Diagnostic {
         zoom: u8,
         top: u8,
     },
-    /// The coverage fill of a sharded build stops below `pivot` (#548).
-    #[non_exhaustive]
-    CoverageFillBelowPivot { count: usize, pivot: u8 },
     /// `band`, the last to have the property of a `--property-min-zoom`
     /// rule, ends at zoom `end`, before both the rule's zoom and the
     /// archive's finest, so only features large enough have the property (#794).
@@ -410,7 +407,6 @@ macro_rules! event_count {
             | Self::WideIntegerProperty { count, .. }
             | Self::WideFeatureId { count, .. }
             | Self::PropertyMinZoomPastTop { count, .. }
-            | Self::CoverageFillBelowPivot { count, .. }
             | Self::PropertyMinZoomPastBand { count, .. }
             | Self::PropertyMinZoomNotApplied { count, .. }
             | Self::StringPropertyNotApplied { count, .. }
@@ -474,7 +470,6 @@ impl Diagnostic {
                 | Self::WideIntegerProperty { .. }
                 | Self::WideFeatureId { .. }
                 | Self::PropertyMinZoomPastTop { .. }
-                | Self::CoverageFillBelowPivot { .. }
                 | Self::PropertyMinZoomPastBand { .. }
                 | Self::PropertyMinZoomNotApplied { .. }
                 | Self::StringPropertyNotApplied { .. }
@@ -692,7 +687,6 @@ impl fmt::Display for Diagnostic {
             Self::PropertyMinZoomPastBand {name,zoom,end,band,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but band {band} ends at z{end}: only features as large as the rule's SIZE, if it has one, carry {name:?}"),
             Self::PropertyMinZoomNotApplied {name,band,..} => write!(f, "--property-min-zoom does not reach the pre-tiled band {band}, which keeps {name:?}: tile that band again from its GeoParquet to apply it"),
             Self::PropertyMinZoomPastTop {name,zoom,top,..} => write!(f, "--property-min-zoom delays {name:?} to z{zoom}, but the tiles end at z{top}, which maps also draw at deeper zooms: z{top} carries it on every feature"),
-            Self::CoverageFillBelowPivot {pivot,..} => write!(f, "--coverage-fill fills only the zooms below --pivot {pivot} in a sharded build"),
             Self::StringPropertyNotApplied {name,band,kept:None,..} => write!(f, "band {band} has no property {name:?}, so --string-property {name} does not apply to it"),
             Self::StringPropertyNotApplied {name,band,kept:Some(ty),..} => write!(f, "--string-property {name} does not reach the pre-tiled band {band}, which keeps {name:?} as {ty}: tile that band again from its GeoParquet to write it as text"),
             Self::FeatureOrderColumnAbsent {name,layer,available,..} => write!(f, "--feature-order names {name:?}, which layer {layer:?} does not publish, so the order is unchanged (input row order). Available: {}", available.join(", ")),

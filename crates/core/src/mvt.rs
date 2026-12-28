@@ -714,9 +714,8 @@ fn encode_tile_ring(
 ///
 /// This is the only place polygon commands are produced, and every caller's
 /// parts go through [`tile_polygon::finalize_polygons`] here first: whatever
-/// path built them (plain encode, the merge valve's cached unions, the
-/// coverage fill, placeholder squares, `--verbatim`), what leaves is a valid
-/// OGC MultiPolygon in tile space, or a counted failure (#748).
+/// path built them (plain encode, the merge valve's cached unions, placeholder
+/// squares, `--verbatim`), what leaves is a valid OGC MultiPolygon in tile space, or a counted failure (#748).
 fn encode_tile_polygons(
     polys: Vec<Vec<TileRing>>,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -787,39 +786,6 @@ pub fn encode_multi_polygon(
         .0
         .iter()
         .flat_map(|p| quantized_polygons(p, &proj))
-        .collect();
-    encode_tile_polygons(resolve_part_overlaps(polys), diagnostics)
-}
-
-/// Encode polygons already in integer tile units (each one an exterior
-/// followed by its holes, rings open or closed) as one MultiPolygon command
-/// stream: resolve overlapping parts, make valid and orient exactly as
-/// [`encode_multi_polygon`] does. Empty when nothing has area. The #750
-/// coverage fill is built in tile units, so it skips the projection.
-pub(crate) fn encode_tile_unit_polygons<'a>(
-    polygons: impl IntoIterator<Item = &'a Vec<Vec<(i32, i32)>>>,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Vec<u32> {
-    let close = |ring: &Vec<(i32, i32)>| -> Option<TileRing> {
-        let mut r: TileRing = Vec::with_capacity(ring.len() + 1);
-        for &q in ring {
-            if r.last() != Some(&q) {
-                r.push(q);
-            }
-        }
-        if r.first() != r.last() {
-            r.push(r[0]);
-        }
-        (r.len() >= 4).then_some(r)
-    };
-    let polys: Vec<Vec<TileRing>> = polygons
-        .into_iter()
-        .filter_map(|rings| {
-            let exterior = close(rings.first()?)?;
-            let mut rs = vec![exterior];
-            rs.extend(rings[1..].iter().filter_map(close));
-            Some(rs)
-        })
         .collect();
     encode_tile_polygons(resolve_part_overlaps(polys), diagnostics)
 }
@@ -4115,19 +4081,6 @@ mod tile_space_validity_748 {
             &p,
             &unit_bounds(),
             4096,
-            &crate::diagnostics::Diagnostics::default(),
-        ));
-    }
-
-    /// The same parts through the coverage fill's tile-unit entry point.
-    #[test]
-    fn tile_unit_polygons_go_through_the_owner_too() {
-        let parts = [
-            vec![vec![(679, 3655), (677, 3659), (669, 3653), (677, 3648)]],
-            vec![vec![(668, 3656), (669, 3653), (673, 3654), (677, 3659)]],
-        ];
-        assert_valid(&encode_tile_unit_polygons(
-            parts.iter(),
             &crate::diagnostics::Diagnostics::default(),
         ));
     }
