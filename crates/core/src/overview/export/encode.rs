@@ -900,23 +900,61 @@ impl<'a> JoinedTileFitter<'a> {
 
     /// The joins this fitter may refit; the rest are reported and left to
     /// the source valves (see [`joined_tiles_within`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ExportError::TileExceedsMemory`] for a join past a shard's share: the
+    /// whole build would refit it, so leaving it would change the tiles.
     pub(crate) fn within_memory(
         &self,
         tiles: BTreeSet<u64>,
         diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> BTreeSet<u64> {
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let limit = probe_oom_memory_limit().filter(|limit| {
             limit.source != MemoryLimitSource::Override && !skip_memory_preflight_from_env()
         });
         let Some(limit) = limit else {
-            return tiles;
+            return Ok(tiles);
         };
+        self.within_limit(tiles, limit, diagnostics)
+    }
+
+    pub(super) fn within_limit(
+        &self,
+        tiles: BTreeSet<u64>,
+        limit: MemoryLimit,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let fit = joined_tiles_within(
             &tiles,
             self.sources.iter().map(|s| &s.source.members),
             limit,
         );
         if let Some(first) = tiles.difference(&fit).next() {
+            if limit.source == MemoryLimitSource::Share {
+                let (zoom, x, y) = crate::pmtiles_writer::tile_id_to_zxy(*first)
+                    .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
+                let mut members = 0;
+                let mut estimate_bytes = 0u64;
+                for source in &self.sources {
+                    let source = &source.source.members;
+                    let count = source.tile_counts.get(first).copied().unwrap_or(0);
+                    members += count;
+                    estimate_bytes = estimate_bytes.saturating_add(
+                        (count as u64).saturating_mul(source.member_bytes.unwrap_or(0)),
+                    );
+                }
+                return Err(ExportError::TileExceedsMemory {
+                    level: usize::from(zoom),
+                    zoom,
+                    x,
+                    y,
+                    members,
+                    estimate_bytes,
+                    available_bytes: limit.bytes,
+                    limit_source: limit.source.describe(),
+                });
+            }
             diagnostics.warn(format!(
                 "{} joined tile(s) over a size cap (first id {first}) were not refitted: \
                  their members across layers exceed the {} of {} bytes",
@@ -925,7 +963,7 @@ impl<'a> JoinedTileFitter<'a> {
                 limit.bytes
             ));
         }
-        fit
+        Ok(fit)
     }
 
     pub(crate) fn open(

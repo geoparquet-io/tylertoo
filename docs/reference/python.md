@@ -805,7 +805,7 @@ shard_job(
 
 Run one job of a prepared sharded build.
 
-Prepare the build with `convert(shards=N, shard_prepare=True)`. Run `"coarse"` first, then the data shards in any order, then `"merge"`. A job that has already finished does nothing. The build directory, the input, and the output must be on storage that every job can reach.
+Prepare the build with `convert(shards=N, shard_prepare=True)`. Run `"coarse"` first, then the data shards in any order, then `"merge"`. A coarse job or data shard that has already finished does nothing. The merge removes the build directory, so it runs once. The build directory, the input, and the output must be on storage that every job can reach.
 
 ### Parameters
 
@@ -1269,7 +1269,7 @@ The merge of a `convert(shards=...)` run.
 class ShardMergeReport(TypedDict):
     inputs: int
     tiles_total: int
-    per_zoom_tile_counts: dict[str, int]
+    per_zoom_tile_counts: dict[int, int]
     min_zoom: int
     max_zoom: int
     unique_tiles: int
@@ -1283,7 +1283,7 @@ class ShardMergeReport(TypedDict):
 
 * `inputs`: Number of archives merged.
 * `tiles_total`: Tiles in the output, counting each tile location.
-* `per_zoom_tile_counts`: Tile counts keyed by zoom as a string.
+* `per_zoom_tile_counts`: Tile counts keyed by zoom.
 * `min_zoom`: Coarsest zoom declared by inputs that hold tiles.
 * `max_zoom`: Finest zoom declared by inputs that hold tiles.
 * `unique_tiles`: Distinct tile bodies written.

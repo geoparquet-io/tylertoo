@@ -426,7 +426,7 @@ tylertoo shard-job [OPTIONS] <DIR> <JOB>
 | Argument | Description |
 | --- | --- |
 | `<DIR>` | Build directory on storage every job can reach. |
-| `<JOB>` | Job to run: `coarse`, a data shard's index from 0, or `merge`. |
+| `<JOB>` | Job to run: `coarse`, a data shard's index from 0, or `merge`. `merge` removes DIR, so it runs once. |
 
 ### Options
 

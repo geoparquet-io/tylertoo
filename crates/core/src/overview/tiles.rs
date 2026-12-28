@@ -1145,6 +1145,10 @@ impl crate::error::Classify for TilesError {
             TilesError::Merge(e) => e.kind(),
             TilesError::Sharded(e) => e.kind(),
             TilesError::MergeShards(e) => e.kind(),
+            TilesError::Shard(
+                crate::shard::ShardError::PivotOutOfRange { .. }
+                | crate::shard::ShardError::ShardCountOutOfRange { .. },
+            ) => crate::error::ErrorKind::Usage,
             _ => crate::error::fallback_kind(self),
         }
     }

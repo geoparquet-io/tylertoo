@@ -340,6 +340,9 @@ pub tylertoo_core::ConfigError::OutputIsDirectory::path: std::path::PathBuf
 #[non_exhaustive] pub tylertoo_core::ConfigError::PivotAtMinZoom
 pub tylertoo_core::ConfigError::PivotAtMinZoom::min_zoom: u8
 pub tylertoo_core::ConfigError::PivotAtMinZoom::pivot: u8
+#[non_exhaustive] pub tylertoo_core::ConfigError::PivotPastMaxZoom
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::max_zoom: u8
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::pivot: u8
 pub tylertoo_core::ConfigError::PlanOnlyDataShard
 pub tylertoo_core::ConfigError::PlanOnlyWithoutSavePlan
 pub tylertoo_core::ConfigError::SavePlanWithPlan

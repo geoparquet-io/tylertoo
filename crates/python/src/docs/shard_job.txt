@@ -2,9 +2,10 @@ Run one job of a prepared sharded build.
 
 Prepare the build with `convert(shards=N, shard_prepare=True)`.
 Run `"coarse"` first, then the data shards in any order, then
-`"merge"`. A job that has already finished does nothing. The build
-directory, the input, and the output must be on storage that every
-job can reach.
+`"merge"`. A coarse job or data shard that has already finished does
+nothing. The merge removes the build directory, so it runs once. The
+build directory, the input, and the output must be on storage that
+every job can reach.
 
 Args:
     dir: Build directory.

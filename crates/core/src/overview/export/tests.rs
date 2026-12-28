@@ -9733,6 +9733,49 @@ fn joined_refit_keeps_the_source_exports_shared_border_pins() {
     assert!(fitter.sources[1].pins.is_none(), "no pins without the flag");
 }
 
+/// #548: the whole build has the machine that a shard has a part of, so a
+/// join past that part is not one to leave over its cap.
+#[test]
+fn joined_refit_refuses_a_join_past_a_shards_share() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let point = Geometry::Point(geo::Point::new(1.0, 1.0));
+    write_fixture(input.path(), &[(vec![0], vec![point])]);
+    let source = JointSource {
+        members: JointMembers {
+            tile_counts: BTreeMap::from([(1, 100), (2, 1_000_000)]),
+            member_bytes: Some(10),
+        },
+        path: input.path().to_path_buf(),
+        options: ExportOptions::default(),
+        min_zoom: 0,
+        max_zoom: 0,
+    };
+    let fitter = JoinedTileFitter::open([&source, &source]).unwrap();
+    let diagnostics = crate::diagnostics::Diagnostics::silent();
+    let within = |source| {
+        fitter.within_limit(
+            BTreeSet::from([1, 2]),
+            limit(15_000_000, source),
+            &diagnostics,
+        )
+    };
+    assert_eq!(
+        within(MemoryLimitSource::MemAvailable).unwrap(),
+        BTreeSet::from([1])
+    );
+    let e = within(MemoryLimitSource::Share).unwrap_err();
+    let ExportError::TileExceedsMemory {
+        zoom,
+        members,
+        estimate_bytes,
+        ..
+    } = e
+    else {
+        panic!("{e}");
+    };
+    assert_eq!((zoom, members, estimate_bytes), (1, 2_000_000, 20_000_000));
+}
+
 #[test]
 fn joined_refit_skips_a_join_whose_members_exceed_memory() {
     let per_member = member_resident_bytes(600, 4);

@@ -486,7 +486,7 @@ ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report d
     {
         "inputs": "int",
         "tiles_total": "int",
-        "per_zoom_tile_counts": "dict[str, int]",
+        "per_zoom_tile_counts": "dict[int, int]",
         "min_zoom": "int",
         "max_zoom": "int",
         "unique_tiles": "int",
@@ -503,7 +503,7 @@ ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run.
 Attributes:
     inputs: Number of archives merged.
     tiles_total: Tiles in the output, counting each tile location.
-    per_zoom_tile_counts: Tile counts keyed by zoom as a string.
+    per_zoom_tile_counts: Tile counts keyed by zoom.
     min_zoom: Coarsest zoom declared by inputs that hold tiles.
     max_zoom: Finest zoom declared by inputs that hold tiles.
     unique_tiles: Distinct tile bodies written.

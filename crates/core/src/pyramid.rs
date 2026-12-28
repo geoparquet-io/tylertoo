@@ -3583,11 +3583,14 @@ impl<'a> JoinedTileRetry<'a> {
                 .into_iter()
                 .filter_map(|(zoom, tiles)| {
                     let fitter = fitter.as_ref().expect("pending joins have a fitter");
-                    let tiles = fitter.within_memory(tiles, diagnostics);
+                    let tiles = match fitter.within_memory(tiles, diagnostics) {
+                        Ok(tiles) => tiles,
+                        Err(e) => return Some(Err(joined_export_error(e))),
+                    };
                     let width = fitter.tile_wave(&tiles, joint.expect("pending joins have caps").0);
-                    (!tiles.is_empty()).then_some((zoom, PendingJoinedTiles { tiles, width }))
+                    (!tiles.is_empty()).then_some(Ok((zoom, PendingJoinedTiles { tiles, width })))
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
             fitter,
             export: joint.map(|(export, _)| export),
             replacements: BTreeMap::new(),

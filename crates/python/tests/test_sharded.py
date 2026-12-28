@@ -37,6 +37,7 @@ def test_shards_build_the_same_tiles(tmp_path: Path) -> None:
     assert [job["job"] for job in report["jobs"]] == names
     assert sum(job["tiles"] for job in report["jobs"]) == len(tiles)
     assert report["merge"]["tiles_total"] == len(tiles)
+    assert set(report["merge"]["per_zoom_tile_counts"]) == set(range(6))
     _assert_keys(report, tylertoo.ShardedConvertReport)
     _assert_keys(report["merge"], tylertoo.ShardMergeReport)
     _assert_keys(report["jobs"][0], tylertoo.ShardJobReport)
@@ -91,3 +92,24 @@ def test_refusals(tmp_path: Path, options: dict[str, Any], named: str) -> None:
     with pytest.raises((tylertoo.ConfigError, RuntimeError), match=named):
         tylertoo.convert(str(GRID), str(tmp_path / "o"), max_zoom=5, **options)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("executable", [None, "/bin/true"])
+def test_a_python_that_cannot_run_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str | None
+) -> None:
+    monkeypatch.setattr("sys.executable", executable)
+    with pytest.raises(tylertoo.ConfigError, match="cannot start the shards"):
+        tylertoo.convert(
+            str(GRID), str(tmp_path / "out"), max_zoom=5, shards=2, pivot=3
+        )
+
+
+def test_a_module_in_the_current_directory_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grid = GRID.resolve()
+    monkeypatch.chdir(tmp_path)
+    Path("tylertoo.py").write_text("raise SystemExit('not me')")
+    tylertoo.convert(str(grid), "out", max_zoom=5, shards=2, pivot=3)
+    assert Path("out").exists()

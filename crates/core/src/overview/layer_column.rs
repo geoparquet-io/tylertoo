@@ -737,7 +737,7 @@ fn flush_over_budget(
 }
 
 /// A `--layer-column` input split into its layers, with what each layer runs.
-struct Layers {
+pub(super) struct Layers {
     /// The routing column, as the schema spells it.
     column: String,
     staged: Vec<Staged>,
@@ -760,6 +760,64 @@ impl Layers {
         options: &TilesOptions,
         output: &Path,
     ) -> Result<Self, TilesError> {
+        let (whole, convert, column) = Self::check(source, options)?;
+        let (geo_version, diagnostics) =
+            provenance(source).map_err(|e| TilesError::Convert(e.into()))?;
+        let column = column.as_str();
+        let mut plan = plan_dir::PlanDir::of(&whole)
+            .map(|dir| plan_dir::fingerprint(source, &whole, column, &dir).map(|run| (dir, run)))
+            .transpose()?;
+
+        let dir = super::tiles::intermediate_dir(options, output);
+        let (staged, filtered_rows) = match &mut plan {
+            Some((plan_dir::PlanDir::Load(from), run)) => plan_dir::load(from, run)?,
+            Some((save, _)) => {
+                let plan_dir::PlanDir::Save(to) = &*save else {
+                    unreachable!("a run starts from the plan option");
+                };
+                let work = plan_dir::prepare(to, source)?;
+                let at = work.path();
+                let (mut staged, filtered) = stage(source, column, (options, &whole), output, at)?;
+                plan_dir::keep(at, &mut staged)?;
+                *save = plan_dir::PlanDir::Saving(to.clone(), work);
+                (staged, filtered)
+            }
+            None => stage(source, column, (options, &whole), output, &dir)?,
+        };
+        log::info!(
+            "[tiles] --layer-column {column:?}: {} layer(s): {}",
+            staged.len(),
+            staged
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(Self {
+            column: column.to_string(),
+            staged,
+            filtered_rows,
+            convert,
+            dir,
+            plan,
+            geo_version,
+            diagnostics,
+        })
+    }
+
+    /// The run's own convert options, the layers', and the routing column, or
+    /// what no layer could honour. It reads no row.
+    pub(super) fn check(
+        source: &ConvertSource,
+        options: &TilesOptions,
+    ) -> Result<
+        (
+            super::convert::ConvertOptions,
+            super::convert::ConvertOptions,
+            String,
+        ),
+        TilesError,
+    > {
         let asked = options.layer_column.as_deref().unwrap_or_default();
         let mut convert = options.convert.clone();
         if let Some(job) = &options.shard {
@@ -791,42 +849,8 @@ impl Layers {
         convert.properties =
             stage_columns(source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
         super::tiles::check_export_columns(source, &convert, &options.export)?;
-        let (geo_version, diagnostics) =
-            provenance(source).map_err(|e| TilesError::Convert(e.into()))?;
-        let plan = plan_dir::PlanDir::of(&whole)
-            .map(|dir| plan_dir::fingerprint(source, &whole, column, &dir).map(|run| (dir, run)))
-            .transpose()?;
-
-        let dir = super::tiles::intermediate_dir(options, output);
-        let (staged, filtered_rows) = match &plan {
-            Some((plan_dir::PlanDir::Load(from), run)) => plan_dir::load(from, run)?,
-            Some((plan_dir::PlanDir::Save(to), _)) => {
-                plan_dir::prepare(to, source)?;
-                let (mut staged, filtered) = stage(source, column, (options, &whole), output, to)?;
-                plan_dir::keep(to, &mut staged)?;
-                (staged, filtered)
-            }
-            None => stage(source, column, (options, &whole), output, &dir)?,
-        };
-        log::info!(
-            "[tiles] --layer-column {column:?}: {} layer(s): {}",
-            staged.len(),
-            staged
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        Ok(Self {
-            column: column.to_string(),
-            staged,
-            filtered_rows,
-            convert,
-            dir,
-            plan,
-            geo_version,
-            diagnostics,
-        })
+        let column = column.to_string();
+        Ok((whole, convert, column))
     }
 
     /// The ordinary `tiles` run of layer `i`.
@@ -856,8 +880,9 @@ impl Layers {
     /// Finish a plan directory being written, now that every layer has run.
     fn finish_plan(&mut self) -> Result<(), TilesError> {
         match self.plan.take() {
-            Some((plan_dir::PlanDir::Save(dir), run)) => {
-                plan_dir::finish(&dir, run, &self.staged, self.filtered_rows)
+            Some((plan_dir::PlanDir::Saving(dir, work), run)) => {
+                let rows = self.filtered_rows;
+                plan_dir::finish(&dir, work.path(), run, &mut self.staged, rows)
             }
             _ => Ok(()),
         }

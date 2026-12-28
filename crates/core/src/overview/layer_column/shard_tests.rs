@@ -393,6 +393,26 @@ fn a_plan_of_another_run_is_refused() {
     refused(&|_| (), "mtime");
 }
 
+/// A run that fails leaves the plan of an earlier one as it was.
+#[test]
+fn a_failed_run_keeps_the_earlier_plan() {
+    let fleet = Fleet::new(write_uneven);
+    fleet.run("coarse", &fleet.job(None, "plan")).unwrap();
+    let mut failing = fleet.job(None, "plan");
+    failing.convert.sort_key = Some("nope".into());
+    fleet.run("other", &failing).unwrap_err();
+    failing = fleet.job(None, "plan");
+    failing.convert.filter = Some("crop = 'none such'".into());
+    fleet.run("other", &failing).unwrap_err();
+    fleet.run("shard", &fleet.job(Some(0), "plan")).unwrap();
+    let names: Vec<_> = std::fs::read_dir(fleet.at("plan"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.starts_with("layer"))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
+}
+
 /// An unfinished, foreign or damaged directory is refused by name.
 #[test]
 fn a_bad_plan_directory_is_refused() {

@@ -401,6 +401,18 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
+    /// `--shards` leaves the data shards no zoom.
+    #[error(
+        "--pivot {pivot} is past the finest zoom, z{max_zoom}: the data shards own the zooms \
+         from the pivot. Lower --pivot or raise --max-zoom"
+    )]
+    #[non_exhaustive]
+    PivotPastMaxZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The finest zoom of the build.
+        max_zoom: u8,
+    },
     /// `--shards` leaves the coarse job no zoom.
     #[error(
         "--pivot {pivot} is not past the coarsest zoom, z{min_zoom}: the data shards own the \

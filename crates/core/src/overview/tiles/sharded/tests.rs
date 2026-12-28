@@ -89,8 +89,11 @@ fn directory_refusal(result: Result<impl std::fmt::Debug, TilesError>) -> String
     }
 }
 
+/// A `tylertoo` whose shards run `text`.
 fn script(text: &str) -> Vec<OsString> {
-    ["sh", "-c", text].map(OsString::from).to_vec()
+    let version = env!("CARGO_PKG_VERSION");
+    let text = format!("[ $0 = --version ] && echo tylertoo {version} && exit; {text}");
+    ["sh", "-c", &text].map(OsString::from).to_vec()
 }
 
 #[test]
@@ -131,7 +134,7 @@ fn max_zoom_auto_is_settled_once() {
     // The estimate is under the pivot, and says so before any job runs.
     if whole.export.max_zoom < 6 {
         let e = run.prepare().unwrap_err();
-        assert!(matches!(e, TilesError::Shard(_)), "{e}");
+        assert!(e.to_string().contains("past the finest zoom"), "{e}");
         assert!(!run.at("out.build").exists());
         return;
     }
@@ -145,9 +148,8 @@ fn max_zoom_auto_is_settled_once() {
 #[test]
 fn a_rerun_builds_only_the_shards_that_failed() {
     let run = Run::new();
-    let prepared = run.prepare().unwrap();
     let failing = script("echo starting; echo boom $2 >&2; exit 3");
-    let e = build(&prepared, &failing, &mut ()).unwrap_err();
+    let e = build(run.prepare().unwrap(), &failing, &mut ()).unwrap_err();
     let TilesError::Sharded(ShardedError::Shards { failed, shards }) = &e else {
         panic!("{e}");
     };
@@ -156,8 +158,7 @@ fn a_rerun_builds_only_the_shards_that_failed() {
     assert!(failed[1].log.exists());
 
     // One that exits well without an archive has failed too.
-    let e = build(&prepared, &script("exit 0"), &mut ()).unwrap_err();
-    drop(prepared);
+    let e = build(run.prepare().unwrap(), &script("exit 0"), &mut ()).unwrap_err();
     assert!(
         matches!(&e, TilesError::Sharded(ShardedError::Shards { failed, .. })
         if failed.len() == SHARDS)
@@ -173,7 +174,7 @@ fn a_rerun_builds_only_the_shards_that_failed() {
     run.job(Job::Shard(0)).unwrap();
     run.job(Job::Shard(2)).unwrap();
     let coarse = std::fs::metadata(run.at("out.build/coarse.pmtiles")).unwrap();
-    let e = build(&run.prepare().unwrap(), &failing, &mut ()).unwrap_err();
+    let e = build(run.prepare().unwrap(), &failing, &mut ()).unwrap_err();
     assert!(
         matches!(&e, TilesError::Sharded(ShardedError::Shards { failed, .. })
         if failed.len() == 1 && failed[0].shard == 1)
@@ -183,7 +184,7 @@ fn a_rerun_builds_only_the_shards_that_failed() {
 
     run.job(Job::Shard(1)).unwrap();
     // Nothing is left to start.
-    let report = build(&run.prepare().unwrap(), &failing, &mut ()).unwrap();
+    let report = build(run.prepare().unwrap(), &failing, &mut ()).unwrap();
     assert_eq!(report.jobs.len(), 1 + SHARDS);
     convert_to_pmtiles(&run.input(), &run.at("whole"), &run.options).unwrap();
     assert!(tiles(&run.at("whole")) == tiles(&run.at("out")));
@@ -230,13 +231,14 @@ fn a_build_of_other_input_or_options_is_refused() {
     run.options.convert.profile = MemoryProfile::Bounded;
     let prepared = run.prepare().unwrap();
     assert_eq!(prepared.build.options().convert.workers, Some(3));
+    drop(prepared);
 
     let input = run.at("in.parquet");
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     let file = std::fs::File::options().write(true).open(input).unwrap();
     file.set_modified(later).unwrap();
     let e = directory_refusal(run.prepare());
-    assert!(e.contains("mtime") || e.contains("modified"), "{e}");
+    assert!(e.contains("the input has changed"), "{e}");
 }
 
 #[test]
@@ -296,12 +298,13 @@ fn a_damaged_build_is_refused() {
 #[test]
 fn options_no_job_can_honour_are_refused_before_the_directory() {
     type Set = fn(&mut TilesOptions);
-    let conflicts: [(&str, Set); 6] = [
+    let conflicts: [(&str, Set); 7] = [
         ("--save-plan", |o| o.convert.save_plan = Some("p".into())),
         ("--plan", |o| o.convert.plan = Some("p".into())),
         ("--keep-overview", |o| o.keep_overview = Some("k".into())),
         ("--generate-variable", |o| o.export.variable_depth = true),
         ("--gsd", |o| o.convert.levels = LevelPlan::Gsds(vec![9.0])),
+        ("--pivot 6 is past", |o| o.convert = zooms(0, 5)),
         ("--pivot", |o| {
             o.convert.levels = LevelPlan::ZoomRange {
                 min_zoom: 6,
@@ -343,7 +346,9 @@ fn a_build_removes_only_its_own_files() {
         "shard-0012.pmtiles.partial",
         "shard-0000.log",
         ".tylertoo-build-x",
-        "tylertoo-spool-x.tmp",
+        ".tylertoo-lock",
+        ".tylertoo-merge.lock",
+        ".tylertoo-work-shard-0012-0123456789abcdef",
     ];
     let not = [
         "shard-x.log",
@@ -351,7 +356,10 @@ fn a_build_removes_only_its_own_files() {
         "coarse",
         "in.pmtiles",
         "plans",
-        "shard-1.pmtiles.bak",
+        "shard-1.pmtiles",
+        "shard-0001.pmtiles.bak",
+        ".tylertoo-overview-x",
+        ".tylertoo-work-x",
     ];
     assert!(ours.into_iter().all(is_ours));
     assert!(!not.into_iter().any(is_ours));
@@ -465,4 +473,148 @@ fn the_reports_add_up() {
     for event in [fact, shed(7), advice, skipped, empty(9)] {
         assert!(all.contains(&event), "{event:?} in {all:?}");
     }
+}
+
+/// What no job would find is said before there is a directory.
+#[test]
+fn missing_columns_are_refused_before_the_directory() {
+    type Set = fn(&mut TilesOptions);
+    let missing: [(&str, Set); 5] = [
+        ("nope", |o| o.convert.sort_key = Some("nope".into())),
+        ("nope", |o| o.export.feature_id = Some("nope".into())),
+        ("crop", |o| o.export.feature_id = Some("crop".into())),
+        ("nope", |o| o.convert.filter = Some("nope = 1".into())),
+        ("nope", |o| o.layer_column = Some("nope".into())),
+    ];
+    for (i, (column, set)) in missing.into_iter().enumerate() {
+        for layered in [false, true] {
+            let mut run = Run::new();
+            run.options.layer_column = layered.then(|| "crop".into());
+            set(&mut run.options);
+            let e = run.prepare().unwrap_err();
+            assert!(e.to_string().contains(column), "{i}: {e}");
+            assert!(!run.at("out.build").exists(), "{i}");
+        }
+    }
+}
+
+/// A corrected command replaces a build that has built nothing.
+#[test]
+fn other_options_replace_a_build_without_archives() {
+    let mut run = Run::new();
+    run.options.layer_column = Some("crop".into());
+    let running = run.prepare().unwrap();
+    std::fs::create_dir(run.at("out.build/plan")).unwrap();
+    let coarse = running.hold(Job::Coarse).unwrap();
+    drop(running);
+    run.options.layer_column = None;
+    let e = directory_refusal(run.prepare());
+    assert!(e.contains("is running coarse"), "{e}");
+    drop(coarse);
+    run.prepare().unwrap();
+    assert!(!run.at("out.build/plan").exists());
+    run.assert_parity();
+}
+
+/// The build removes its directory, so nothing of anyone else's can be in it.
+#[test]
+fn a_directory_with_other_files_or_the_output_is_refused() {
+    let run = Run::new();
+    let dir = run.at("scratch");
+    let other = dir.join(".tylertoo-overview-x");
+    std::fs::create_dir_all(&other).unwrap();
+    let sharded = ShardedOptions {
+        shards: SHARDS,
+        pivot_zoom: 6,
+        dir: Some(dir.clone()),
+    };
+    let e = directory_refusal(prepare(
+        &run.input(),
+        &run.at("out"),
+        &run.options,
+        &sharded,
+    ));
+    assert!(e.contains(".tylertoo-overview-x"), "{e}");
+    std::fs::remove_dir(&other).unwrap();
+    let inside = dir.join("shard-0001.pmtiles");
+    let e = directory_refusal(prepare(&run.input(), &inside, &run.options, &sharded));
+    assert!(e.contains("the output is inside it"), "{e}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+/// Temporary files go to a directory that the job's next run clears.
+#[test]
+fn a_job_clears_what_its_last_run_left() {
+    let mut run = Run::new();
+    let spill = run.at("spill");
+    std::fs::create_dir(&spill).unwrap();
+    run.options.convert.spill_dir = Some(spill.clone());
+    let prepared = run.prepare().unwrap();
+    let left = prepared.work_dir(Job::Coarse, &spill).unwrap();
+    std::fs::write(left.join("overview"), "half").unwrap();
+    std::fs::write(spill.join("mine"), "").unwrap();
+    drop(prepared);
+    run.job(Job::Coarse).unwrap();
+    let names: Vec<_> = std::fs::read_dir(&spill)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["mine"]);
+}
+
+/// A job stopped between its archive and its report has not finished.
+#[test]
+fn a_job_without_its_report_runs_again() {
+    let run = Run::new();
+    run.prepare().unwrap();
+    let JobOutcome::Tiled(first) = run.job(Job::Coarse).unwrap() else {
+        panic!("the coarse job tiles");
+    };
+    std::fs::remove_file(run.at("out.build/coarse.json")).unwrap();
+    let JobOutcome::Tiled(again) = run.job(Job::Coarse).unwrap() else {
+        panic!("the coarse job tiles");
+    };
+    assert!(first.tiles > 0);
+    assert_eq!(first.tiles, again.tiles);
+}
+
+#[test]
+fn a_job_refuses_an_input_that_changed_since_the_build_was_prepared() {
+    for before in [vec![], vec![Job::Coarse]] {
+        let run = Run::new();
+        run.prepare().unwrap();
+        let next = [Job::Coarse, Job::Shard(0)][before.len()];
+        for job in before {
+            run.job(job).unwrap();
+        }
+        let input = std::fs::File::options()
+            .write(true)
+            .open(run.at("in.parquet"))
+            .unwrap();
+        input
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let e = directory_refusal(run.job(next));
+        assert!(e.contains("the input has changed since"), "{e}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_that_a_signal_ended_says_so() {
+    let run = Run::new();
+    let killed = script("echo all is well; kill -9 $$");
+    let e = build(run.prepare().unwrap(), &killed, &mut ()).unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains("signal: 9") && !e.contains("all is well"), "{e}");
+}
+
+#[test]
+fn a_program_that_is_not_tylertoo_is_refused_first() {
+    let run = Run::new();
+    for program in ["true", "no-such-program"] {
+        let e = directory_refusal(build(run.prepare().unwrap(), &[program.into()], &mut ()));
+        assert!(e.contains("does not run tylertoo"), "{e}");
+    }
+    assert!(!run.at("out.build/coarse.pmtiles").exists());
 }

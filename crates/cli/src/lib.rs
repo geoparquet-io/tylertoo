@@ -348,6 +348,7 @@ struct ShardJobArgs {
     dir: PathBuf,
 
     /// Job to run: `coarse`, a data shard's index from 0, or `merge`.
+    /// `merge` removes DIR, so it runs once.
     #[arg(value_name = "JOB")]
     job: sharded::Job,
 
@@ -1450,7 +1451,7 @@ fn run_sharded(
         }
     }
     let program = [std::env::current_exe()?.into_os_string()];
-    let report = sharded::build(&prepared, &program, &mut Printer)?;
+    let report = sharded::build(prepared, &program, &mut Printer)?;
     say!(
         "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",
         output.file_name().unwrap_or_default().to_string_lossy(),

@@ -42,9 +42,11 @@ struct Entry {
 }
 
 /// What a run does with its plan directory.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum PlanDir {
     Save(PathBuf),
+    /// Being written, in a directory inside it.
+    Saving(PathBuf, tempfile::TempDir),
     Load(PathBuf),
 }
 
@@ -58,6 +60,7 @@ impl PlanDir {
     pub(super) fn plan_layer(&self, i: usize, convert: &mut ConvertOptions) {
         match self {
             Self::Save(dir) => convert.save_plan = Some(file(dir, i, "plan")),
+            Self::Saving(_, work) => convert.save_plan = Some(file(work.path(), i, "plan")),
             Self::Load(dir) => convert.plan = Some(file(dir, i, "plan")),
         }
     }
@@ -85,7 +88,7 @@ pub(super) fn fingerprint(
     dir: &PlanDir,
 ) -> Result<Fingerprint, TilesError> {
     let flag = match dir {
-        PlanDir::Save(_) => "save-plan",
+        PlanDir::Save(_) | PlanDir::Saving(..) => "save-plan",
         PlanDir::Load(_) => "plan",
     };
     let mut run = Fingerprint::capture(source, None, convert, flag).map_err(TilesError::Convert)?;
@@ -106,9 +109,9 @@ fn is_ours(name: &str) -> bool {
         || name.strip_prefix("layer-").is_some_and(numbered)
 }
 
-/// Make `dir` an empty directory, or refuse it. An earlier run's files are
-/// removed, the index first; a directory that holds anything else is refused.
-pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<(), TilesError> {
+/// Refuse `dir` if it cannot be a plan directory, and make a directory in it
+/// for the new plan. The plan that is there stays until [`finish`].
+pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::TempDir, TilesError> {
     let bad = |what: String| refused("save-plan", dir, what);
     let real = std::fs::canonicalize(dir);
     let inside = source.parts().iter().any(|part| {
@@ -126,6 +129,16 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<(), TilesErr
     if !dir.exists() {
         std::fs::create_dir(dir).map_err(|e| bad(format!("cannot create the directory: {e}")))?;
     }
+    old_entries(dir)?;
+    let mut work = tempfile::Builder::new();
+    work.prefix(TEMP_PREFIX);
+    work.tempdir_in(dir).map_err(|e| bad(e.to_string()))
+}
+
+/// What earlier runs left in `dir`, the index first, or a refusal if it holds
+/// anything else.
+fn old_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, TilesError> {
+    let bad = |what: String| refused("save-plan", dir, what);
     let io = |e: std::io::Error| bad(e.to_string());
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(io)? {
@@ -139,23 +152,16 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<(), TilesErr
         found.push(entry);
     }
     found.sort_by_key(|entry| entry.file_name() != INDEX);
-    for entry in found {
-        if entry.file_type().map_err(io)?.is_dir() {
-            std::fs::remove_dir_all(entry.path()).map_err(io)?;
-        } else {
-            std::fs::remove_file(entry.path()).map_err(io)?;
-        }
-    }
-    crate::atomic_output::probe_directory(dir).map_err(io)
+    Ok(found)
 }
 
-/// Move the finished split to its names in `dir`.
-pub(super) fn keep(dir: &Path, staged: &mut [Staged]) -> Result<(), TilesError> {
+/// Give the finished split its names in `work`.
+pub(super) fn keep(work: &Path, staged: &mut [Staged]) -> Result<(), TilesError> {
     for (i, layer) in staged.iter_mut().enumerate() {
-        let to = file(dir, i, "rows");
+        let to = file(work, i, "rows");
         std::fs::rename(&layer.path, &to).map_err(|e| LayerColumnError::Stage {
             layer: layer.name.clone(),
-            dir: dir.to_path_buf(),
+            dir: work.to_path_buf(),
             message: e.to_string(),
         })?;
         layer.path = to;
@@ -164,21 +170,17 @@ pub(super) fn keep(dir: &Path, staged: &mut [Staged]) -> Result<(), TilesError> 
     Ok(())
 }
 
-/// Write the index: from here on, `dir` is a plan. A layer that draws
-/// nothing at any zoom keeps no plan.
+/// Replace what `dir` holds with the plan in `work`, the index last: from
+/// then on, `dir` is a plan. A layer that draws nothing at any zoom keeps no
+/// plan. The staged rows move with it.
 pub(super) fn finish(
     dir: &Path,
+    work: &Path,
     fingerprint: Fingerprint,
-    staged: &[Staged],
+    staged: &mut [Staged],
     filtered_rows: u64,
 ) -> Result<(), TilesError> {
-    let io = |e: std::io::Error| refused("save-plan", dir, format!("cannot write {INDEX}: {e}"));
-    for (i, _) in staged.iter().enumerate().filter(|(_, l)| !l.planned) {
-        match std::fs::remove_file(file(dir, i, "plan")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
-            _ => {}
-        }
-    }
+    let io = |e: std::io::Error| refused("save-plan", dir, format!("cannot write the plan: {e}"));
     let index = Index {
         format_version: FORMAT_VERSION,
         fingerprint,
@@ -193,9 +195,26 @@ pub(super) fn finish(
         filtered_rows,
     };
     let json = serde_json::to_string_pretty(&index).map_err(|e| io(e.into()))?;
-    let temp = crate::atomic_output::reserve_path(TEMP_PREFIX, ".json", Some(dir)).map_err(io)?;
-    std::fs::write(&temp, format!("{json}\n")).map_err(io)?;
-    std::fs::rename(&temp, dir.join(INDEX)).map_err(io)
+    std::fs::write(work.join(INDEX), format!("{json}\n")).map_err(io)?;
+    for old in old_entries(dir)? {
+        // By name: `work` is absolute, and `dir` may not be.
+        if work.file_name() == Some(&old.file_name()) {
+            continue;
+        }
+        if old.file_type().map_err(io)?.is_dir() {
+            std::fs::remove_dir_all(old.path()).map_err(io)?;
+        } else {
+            std::fs::remove_file(old.path()).map_err(io)?;
+        }
+    }
+    for (i, layer) in staged.iter_mut().enumerate() {
+        layer.path = file(dir, i, "rows");
+        std::fs::rename(file(work, i, "rows"), &layer.path).map_err(io)?;
+        if layer.planned {
+            std::fs::rename(file(work, i, "plan"), file(dir, i, "plan")).map_err(io)?;
+        }
+    }
+    std::fs::rename(work.join(INDEX), dir.join(INDEX)).map_err(io)
 }
 
 /// The split `dir` holds, refused unless `current` is the run it was made for.

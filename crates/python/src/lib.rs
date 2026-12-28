@@ -412,9 +412,12 @@ fn convert(
 
     if let Some((shards, prepare_only)) = shards {
         // Each shard is a process of its own.
-        let python: std::ffi::OsString =
+        let python: Option<std::ffi::OsString> =
             py.import("sys")?.getattr("executable")?.extract()?;
-        let program = [python, "-m".into(), "tylertoo".into()];
+        // `-P`: a `tylertoo.py` in the current directory is not this package.
+        let program = [
+            python.unwrap_or_default(), "-P".into(), "-m".into(), "tylertoo".into(),
+        ];
         let input = TilesInput::Path(input_path);
         if prepare_only {
             let prepared = detached(py, || {
@@ -428,7 +431,7 @@ fn convert(
         }
         let report = detached(py, || {
             let prepared = sharded::prepare(&input, &output_path, &options, &shards)?;
-            sharded::build(&prepared, &program, &mut ())
+            sharded::build(prepared, &program, &mut ())
         })?
         .map_err(tiles_error_to_py)?;
         return report_dict(py, &report);

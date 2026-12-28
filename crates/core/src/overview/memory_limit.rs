@@ -253,7 +253,7 @@ impl MemoryLimitSource {
     pub(super) fn describe(self) -> &'static str {
         match self {
             Self::Override => "--memory-limit / TYLERTOO_AUTO_MEM_LIMIT_BYTES override",
-            Self::Share => "this shard's share of the machine's memory",
+            Self::Share => "this shard's share of the machine's memory (`tylertoo shard-job` runs it alone, with all of it)",
             Self::MemAvailable => "available memory (MemAvailable)",
             Self::CgroupMax => "cgroup hard memory limit (memory.max)",
             Self::CgroupHigh => "cgroup memory.high throttle limit",
