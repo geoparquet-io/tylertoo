@@ -57,7 +57,7 @@
 # enabling ignored tests, so quick runs do not pick it up.
 # `valve_encode_peak_live_bytes_matches_price` and its vertex-heavy variant
 # are dhat-only ledgers (~70s and ~200s). CI's Check job runs them with the
-# other four dhat guards (--all-features --ignore-default-filter); CI's Test
+# other dhat guards (--all-features --ignore-default-filter); CI's Test
 # and Slow Tests jobs build without dhat-heap, so they compile out there.
 #
 # Plain `cargo test` (not nextest) ignores this file entirely: it runs

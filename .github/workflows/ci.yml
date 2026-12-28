@@ -303,7 +303,7 @@ jobs:
         run: similarity-rs --threshold 0.938 --min-lines 10 --skip-test --fail-on-duplicates crates/io/src crates/core/src crates/cli/src crates/python/src
 
       - name: Run the dhat memory guards
-        # The only run of the six dhat-only guards: the Test and Slow Tests
+        # The only run of the dhat-only guards: the Test and Slow Tests
         # jobs build without dhat-heap (#950) and run the rest of the unit
         # tests. Each guard measures the heap peak with dhat, which is valid
         # only with one test per process, so under plain `cargo test` it
