@@ -332,11 +332,15 @@ fn a_damaged_build_is_refused() {
 #[test]
 fn options_no_job_can_honour_are_refused_before_the_directory() {
     type Set = fn(&mut TilesOptions);
-    let conflicts: [(&str, Set); 7] = [
+    let conflicts: [(&str, Set); 8] = [
         ("--save-plan", |o| o.convert.save_plan = Some("p".into())),
         ("--plan", |o| o.convert.plan = Some("p".into())),
         ("--keep-overview", |o| o.keep_overview = Some("k".into())),
         ("--generate-variable", |o| o.export.variable_depth = true),
+        ("--no-simplification-of-shared-nodes with", |o| {
+            o.export.shared_nodes = true;
+            o.export.max_zoom_simplify_factor = Some(0.25);
+        }),
         ("--gsd", |o| o.convert.levels = LevelPlan::Gsds(vec![9.0])),
         ("--pivot 6 is past", |o| o.convert = zooms(0, 5)),
         ("--pivot", |o| {
