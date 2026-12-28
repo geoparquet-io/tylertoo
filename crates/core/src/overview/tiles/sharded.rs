@@ -373,6 +373,10 @@ impl Build {
         convert.workers = free.workers;
         convert.memory_limit = free.memory_limit;
         convert.spill_dir = free.spill_dir;
+        convert.in_flight_batches = free.in_flight_batches;
+        convert.read_workers = free.read_workers;
+        convert.remote_staging = free.remote_staging;
+        same.options.export.partition_wave = crate::ExportOptions::default().partition_wave;
         let mut same = serde_json::to_value(&same).expect("it was read from JSON");
         same["id"].take();
         // The fingerprint names the inputs that a manifest comes to.
@@ -613,6 +617,8 @@ impl Prepared {
         let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.build.options.convert.levels else {
             return Ok(());
         };
+        let cells = self.build.cell_bands.iter().map(|band| band.min_zoom);
+        let min_zoom = cells.fold(min_zoom, u8::min);
         if self.cut.pivot_zoom <= min_zoom {
             return Err(ConfigError::PivotAtMinZoom {
                 pivot: self.cut.pivot_zoom,

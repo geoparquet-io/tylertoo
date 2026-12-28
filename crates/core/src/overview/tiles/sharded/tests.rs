@@ -110,10 +110,13 @@ fn the_jobs_build_the_unsharded_layered_archive() {
 
 #[test]
 fn the_jobs_build_the_unsharded_archive_with_cell_zooms() {
-    let mut run = Run::new();
-    run.options.convert = zooms(4, 7);
-    run.options.cell_bands = vec![CellBand::new(0, 3, CellSystem::Grid)];
-    run.assert_parity();
+    // The second leaves the coarse job no zoom but the cells'.
+    for coarsest in [4, 6] {
+        let mut run = Run::new();
+        run.options.convert = zooms(coarsest, 7);
+        run.options.cell_bands = vec![CellBand::new(0, coarsest - 1, CellSystem::Grid)];
+        run.assert_parity();
+    }
 }
 
 #[test]
@@ -229,6 +232,8 @@ fn a_build_of_other_input_or_options_is_refused() {
     // How much of the machine it uses is not part of the build.
     run.options.convert.workers = Some(3);
     run.options.convert.profile = MemoryProfile::Bounded;
+    run.options.convert.in_flight_batches = 1;
+    run.options.export.partition_wave = 1;
     let prepared = run.prepare().unwrap();
     assert_eq!(prepared.build.options().convert.workers, Some(3));
     drop(prepared);
