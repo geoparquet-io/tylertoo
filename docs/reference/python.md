@@ -266,7 +266,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `name`: Human-readable tileset name, stored in the metadata.
 * `description`: Description of the tileset, stored in the metadata.
 * `attribution`: Attribution text or HTML stored in the archive metadata; MapLibre shows it in its attribution control. Each value is stored as given, and `""` is kept as `""`.
-* `size_valve`: How to reduce a tile that exceeds its limit: `"merge"` merges the densest lines and polygons into a neighbor, which keeps its own attributes. If still over, drop unmerged features, halve the tile extent to its floor, then drop whole features if needed. Merged features are never split into their sources. In a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. `"drop"` removes features, leaving holes. Point tiles use feature dropping in both modes.
+* `size_valve`: How to reduce a tile over its cap. Both choices remeasure the tile after each step. A tile that can't be made to fit is written over the cap, with a warning. `"merge"` (default) keeps nearly all coverage by joining nearby lines and polygons with similar column values. Each group keeps the ID and columns of its most visible member, so a shape can show a neighbor's values. More columns, especially unrelated ones, make each value less exact. Large and overlapping shapes stay separate as far as space allows. If needed, the tile dissolves polygon borders, uses a coarser grid, then drops features. Touching polygons join only when their border is dissolved. `"drop"` keeps each survivor's own shape, ID, and columns; missing features make map counts and areas too low. Polygons thin evenly, smaller ones first in proportion to their size. Lines favor long connected roads across the tile, and some within each part of it. Points thin evenly and never join; point tiles always use dropping. With `valve_scope="tile"`, tiles under the cap are unchanged.
 * `valve_scope`: How far the size valve's thinning reaches past the tile that needs it. `"smooth"` predicts each tile's threshold from the export scan and fades it over the tiles around, so neighbouring tiles differ by at most `valve_max_step` (in point tiles, in the share of points they keep) and the density steps down over several tiles instead of jumping at a tile edge; tiles near a dense one are thinned too. `"tile"` thins each tile only as much as it needs on its own: the most detail, with visible steps at tile edges. `"zoom"` starts every tile from the largest threshold predicted at its zoom, like tippecanoe's one threshold per zoom: no edges, the least detail; `preset="tippecanoe"` sets it; not with `tile_range`.
 * `valve_max_step`: Under `valve_scope="smooth"`, the largest density step allowed between neighbouring tiles: a tile keeps at most this many times more points (or merges at most this many times less hard) than its neighbour. The fade reaches a bounded number of tiles out. Must be above 1, and only applies under `valve_scope="smooth"`. Smaller values spread the thinning further; the default is 2.0; larger values come closer to `valve_scope="tile"`.
 * `max_compressed_tile_size`: Maximum gzip-compressed tile size in bytes, like tippecanoe's `-M`; `"auto"` is 500 KiB, and `0` or `None` is no limit.
@@ -964,10 +964,10 @@ class ExportReport(TypedDict):
     variable_depth: VariableDepthReport | None
 ```
 
-* `oversized_tiles`: Tiles that exceeded a size limit and triggered size reduction.
-* `over_limit_tiles`: Tiles the size valve could not bring under the limit, including one-feature tiles; written as is. Unlike `oversized_tiles`, counts tiles still over the limit, not all tiles that triggered size reduction. The report prints one summary line for these tiles; its `tiles_over_limit` diagnostic lists the largest ten (`z`, `x`, `y`, compressed `bytes`) under `largest`. Under `size_valve="merge"`, in a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. Merged features are never split into their sources. `merged_tiles` counts tiles whose lone survivor is merged.
-* `merged_features`: Tile features merged into a neighbor to fit a size limit (`size_valve="merge"`).
-* `valve_dropped_features`: Tile features dropped to fit a size limit.
+* `oversized_tiles`: Tiles that exceeded a size limit and triggered size reduction. The build prints one line with the features joined and left out, and options to keep more.
+* `over_limit_tiles`: Tiles the size valve could not bring under the limit; written as is. Unlike `oversized_tiles`, counts tiles still over the limit, not all tiles that triggered size reduction. The report prints one summary line for these tiles; its `tiles_over_limit` diagnostic lists the largest ten (`z`, `x`, `y`, compressed `bytes`) under `largest`. Under `size_valve="merge"`, in a tile of lines or polygons, only a lone feature still over the cap at the extent floor is written over it, with a warning. Merged features are never split into their sources. `merged_tiles` counts tiles whose lone survivor is merged.
+* `merged_features`: Tile features absorbed into surviving groups (`size_valve="merge"`). Groups join nearby lines or polygons with similar values and keep one member's ID and columns. Always 0 with `size_valve="drop"`.
+* `valve_dropped_features`: Tile features dropped to fit a size limit, including sources carried by dropped merges. The merge valve drops features only when joining, a coarser grid, and dissolving polygon borders do not suffice.
 * `encode_dropped_features`: Features removed by clipping. A nonzero count logs a warning for lost content.
 * `encode_quantized_features`: Features that collapsed at the tile extent, usually harmless edge slivers.
 * `skipped_property_columns`: Columns MVT cannot encode, such as binary. Struct, list, and map columns become JSON strings.
@@ -1005,7 +1005,7 @@ class ZoomReport(TypedDict):
 * `reduced_extent_tiles`: Tiles drawn on a coarser grid by the merge valve.
 * `min_reduced_extent`: Coarsest grid used for those tiles; None otherwise.
 * `dropped_merged_features`: Whole merged features shed at the extent floor.
-* `dropped_merged_sources`: Source features carried by those dropped merges.
+* `dropped_merged_sources`: Source features carried by those dropped merges, also counted in `valve_dropped_features`.
 * `stopped_tiles`: Tiles at this zoom that end their branch, with nothing stored below (`variable_depth=True`); 0 otherwise.
 
 ### `SkippedPropertyColumn`

@@ -772,6 +772,38 @@ fn tiles_layer_column_reports_each_layer() {
     assert!(report["layers"][0]["export"].is_object());
 }
 
+/// #939: every way to make tiles says once what the size limit cost it, over
+/// all layers.
+#[test]
+fn a_build_says_once_what_the_size_limit_cost() {
+    let Some(fixture) = fixture::realdata("open-buildings.parquet") else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = dir.path().join("out.pmtiles");
+    let kept = dir.path().join("kept.parquet");
+    let (input, output) = (fixture.to_str().unwrap(), output.to_str().unwrap());
+    let kept = kept.to_str().unwrap();
+    let bands = ["a", "b"].map(|layer| format!("9-10:{input}:{layer}"));
+    let tiles = ["tiles", input, output, "--max-zoom", "10"];
+    let layers = [&tiles[..], &["--layer-column", "bf_source"]].concat();
+    let pyramid = vec!["pyramid", output, "--band", &bands[0], "--band", &bands[1]];
+    let tiles = [&tiles[..], &["--keep-overview", kept]].concat();
+    let export = vec!["export-pmtiles", kept, output];
+    for argv in [tiles, export, layers, pyramid] {
+        let out = Command::new(tylertoo_bin())
+            .args(&argv)
+            .args(["--max-compressed-tile-size", "3000", "--force"])
+            .output()
+            .expect("run tylertoo");
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(out.status.success(), "{text}");
+        let said = text.matches("To hold the tile size limit").count();
+        assert_eq!(said, 1, "{argv:?}: {text}");
+    }
+}
+
 /// #873: tiles the size valve leaves over the cap are listed in the report,
 /// largest first and bounded. A remaining merged feature over the cap is
 /// reported after extent reduction and the drop backstop.
@@ -792,7 +824,7 @@ fn tiles_left_over_the_cap_are_listed_and_the_warning_explains_the_floor() {
                 "--max-zoom",
                 "10",
                 "--max-compressed-tile-size",
-                "100",
+                "60",
                 "--size-valve",
                 valve,
                 "--report",
@@ -825,14 +857,14 @@ fn tiles_left_over_the_cap_are_listed_and_the_warning_explains_the_floor() {
             .iter()
             .find(|d| d["kind"] == "tiles_over_limit")
             .unwrap_or_else(|| panic!("{valve}: no tiles_over_limit diagnostic"));
-        // Only the compressed cap binds here, so every tile over 100 stored
+        // Only the compressed cap binds here, so every tile over 60 stored
         // bytes is one the valve left over it: the list is the archive's
         // largest tiles, as `stats` ranks them, cut at ten.
         let expected: Vec<&serde_json::Value> = stats["largest"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|t| t["bytes"].as_u64().unwrap() > 100)
+            .filter(|t| t["bytes"].as_u64().unwrap() > 60)
             .collect();
         assert_eq!(over["count"].as_u64().unwrap(), expected.len() as u64);
         assert!(

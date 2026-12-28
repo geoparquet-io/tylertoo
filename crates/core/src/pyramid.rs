@@ -39,7 +39,8 @@ use crate::overview::convert::{
     convert_to_overviews_for_archive, ConvertError, ConvertOptions, LevelPlan,
 };
 use crate::overview::export::{
-    ExportError, ExportOptions, JoinedTile, JoinedTileFitter, JointSource,
+    drop_order::DropOrder, point_rank, ExportError, ExportOptions, JoinedTile, JoinedTileFitter,
+    JointSource,
 };
 use crate::overview::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
@@ -2165,7 +2166,9 @@ pub fn build_pyramid(
     opts: &PyramidOptions,
 ) -> Result<PyramidReport, PyramidError> {
     let config = opts.validate()?;
-    build_pyramid_validated(bands, output, &config)
+    let report = build_pyramid_validated(bands, output, &config)?;
+    crate::diagnostics::Diagnostics::log_reduced(&report.diagnostics);
+    Ok(report)
 }
 
 fn build_pyramid_validated(
@@ -3069,6 +3072,19 @@ impl MergeAppend<'_> {
         combined: Option<Result<JoinedBytes, PyramidError>>,
     ) -> Result<bool, PyramidError> {
         let (coord, refs, joint) = (tile.coord, tile.refs.as_slice(), self.joint);
+        if let Some((export, sources)) = joint {
+            if !self.retry.will_replace(coord.z, tile.id) {
+                for source in refs.iter().flat_map(|(bi, _)| &sources[*bi]) {
+                    if let Some((merged, dropped)) = source.members.reduced.get(&tile.id) {
+                        self.diagnostics.record(Diagnostic::FeaturesReduced {
+                            count: merged + dropped,
+                            valve: export.size_valve,
+                            merged: *merged,
+                        });
+                    }
+                }
+            }
+        }
         if tile.raw.len() == 1 {
             let from_source =
                 joint.is_some_and(|(_, sources)| has_joint_sources(refs, coord.z, sources));
@@ -3307,7 +3323,7 @@ fn cap_joined_tile(
         // across layers, copying geometry commands without re-clipping.
         // A join retried by the source valve is left to that valve, whose
         // own fallbacks (#873) decide what still exceeds a cap.
-        let count = drop_joined_tile(raw, &mut gzip, export, coord.z).map_err(|error| {
+        let count = drop_joined_tile(raw, &mut gzip, export).map_err(|error| {
             PyramidError::TileCompress {
                 z: coord.z,
                 x: coord.x,
@@ -3315,6 +3331,11 @@ fn cap_joined_tile(
                 error,
             }
         })?;
+        diagnostics.record(crate::diagnostics::Diagnostic::FeaturesReduced {
+            count,
+            valve: export.size_valve,
+            merged: 0,
+        });
         diagnostics.record(crate::diagnostics::Diagnostic::ValveDropped { count });
     }
     // Unsupported encodings and exhausted valves keep the tile and warn.
@@ -3638,18 +3659,27 @@ fn joined_export_error(error: ExportError) -> PyramidError {
     }
 }
 
-/// Whether an MVT feature draws one point: one `MoveTo` of one point, or of a
-/// date-line pair one `world` apart (`draws_one_point`).
-fn draws_one_mvt_point(f: &crate::vector_tile::tile::Feature, world: i64) -> bool {
-    let g = &f.geometry;
-    let at = |i: usize| i64::from(crate::mvt::zigzag_decode(g[i]));
-    f.r#type == Some(crate::vector_tile::tile::GeomType::Point as i32)
-        && (g.len() <= 3
-            || (g.len() == 5 && g[0] == (2 << 3 | 1) && {
-                let (x, y) = (at(1), at(2));
-                let pair = [(x, y), (x + at(3), y + at(4))];
-                crate::overview::export::draws_one_point(pair.into_iter(), world)
-            }))
+/// Rank `f`, the next of a joined tile, as the export ranks its members. A
+/// `unit` of its layer is a share of the tile.
+fn push_mvt_feature(order: &mut DropOrder, f: &crate::vector_tile::tile::Feature, unit: f64) {
+    use crate::vector_tile::tile::GeomType;
+    let rank = point_rank(order.len() as u64);
+    let parts = crate::mvt::parts(&f.geometry);
+    let parts = parts.iter().map(|part| {
+        let place = |&(x, y): &(i32, i32)| (f64::from(x) * unit, f64::from(y) * unit);
+        part.iter().map(place)
+    });
+    match f.r#type() {
+        GeomType::Linestring => order.line(parts),
+        GeomType::Point => order.point(rank),
+        _ => {
+            let none = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            let b = parts.flatten().fold(none, |b, (x, y)| {
+                (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+            });
+            order.polygon(rank, (b.2 - b.0 + b.3 - b.1).max(0.0));
+        }
+    }
 }
 
 /// Fit an archive join with no overview to retry: search the ranked prefix
@@ -3659,7 +3689,6 @@ fn drop_joined_tile(
     raw: &mut Vec<u8>,
     gzip: &mut Vec<u8>,
     opts: &ExportOptions,
-    zoom: u8,
 ) -> Result<usize, std::io::Error> {
     let Ok(tile) = crate::vector_tile::Tile::decode(raw.as_slice()) else {
         return Ok(0);
@@ -3691,24 +3720,19 @@ fn drop_joined_tile(
         .flat_map(|l| &l.features)
         .enumerate()
         .collect();
-    let point_like = tile.layers.iter().all(|l| {
-        // One world at `zoom`, in this layer's units.
-        let world = i64::from(l.extent.unwrap_or(4096)) << zoom;
-        l.features.iter().all(|f| draws_one_mvt_point(f, world))
-    });
-    // Rank once; every keep count below keeps a prefix of this ranking, so
-    // the search's selections nest. Points rank by their bit-reversed
-    // position in the tile, the in-tile form of the export's `point_rank`
-    // (#768): a joined tile is decoded from finished band archives, whose
-    // features no longer carry the input row the export ranks by.
-    let ranked: Vec<&(usize, &crate::vector_tile::tile::Feature)> = if point_like {
-        let bits = usize::BITS - (total - 1).leading_zeros();
-        let mut order: Vec<_> = features.iter().collect();
-        order.sort_by_key(|(index, _)| index.reverse_bits() >> (usize::BITS - bits));
-        order
-    } else {
-        crate::overview::export::select_kept_by_size(&features, total, |(_, f)| f.geometry.len())
-    };
+    // Rank once, as the export does; every keep count below keeps a prefix of
+    // this ranking, so the search's selections nest. A feature ranks by its
+    // position in the tile, not by its input row (#768): a joined tile is
+    // decoded from finished band archives, whose features no longer carry it.
+    let mut order = DropOrder::default();
+    for layer in &tile.layers {
+        let unit = 1.0 / f64::from(layer.extent.unwrap_or(4096));
+        for f in &layer.features {
+            push_mvt_feature(&mut order, f, unit);
+        }
+    }
+    let order = order.finish();
+    let ranked: Vec<_> = order.iter().map(|&i| &features[i]).collect();
     let encode = |kept: &[&(usize, &crate::vector_tile::tile::Feature)],
                   raw: &mut Vec<u8>|
      -> Result<Vec<u8>, std::io::Error> {
@@ -6415,7 +6439,6 @@ mod tests {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            0,
         )
         .unwrap();
         assert_eq!(dropped, n - 1);
@@ -6459,30 +6482,10 @@ mod tests {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            0,
         )
         .unwrap();
         assert!(raw.len() <= cap, "{} > {cap}", raw.len());
         assert!(dropped <= 45, "kept only {} points", 100 - dropped);
-    }
-
-    /// #768: an MVT pair draws one point only one world apart on one row;
-    /// a real pair on one row is two points.
-    #[test]
-    fn only_an_mvt_pair_one_world_apart_draws_one_point() {
-        let zz = |n: i32| ((n << 1) ^ (n >> 31)) as u32;
-        let pair = |dx: i32, dy: i32| crate::vector_tile::tile::Feature {
-            r#type: Some(crate::vector_tile::tile::GeomType::Point as i32),
-            geometry: vec![17, zz(4_000), zz(2_000), zz(dx), zz(dy)],
-            ..Default::default()
-        };
-        assert!(draws_one_mvt_point(&pair(-4_096, 0), 4_096));
-        assert!(!draws_one_mvt_point(&pair(-100, 0), 4_096), "a real pair");
-        assert!(!draws_one_mvt_point(&pair(-4_096, 1), 4_096));
-        assert!(
-            !draws_one_mvt_point(&pair(-4_096, 0), 4_096 << 1),
-            "z1: half a world"
-        );
     }
 
     /// A joined z0 tile holds a date-line point's two copies as one 2-point
@@ -6523,7 +6526,6 @@ mod tests {
                 compressed_tile_size_limit: None,
                 ..Default::default()
             },
-            0,
         )
         .unwrap();
         assert!(
@@ -6611,7 +6613,6 @@ mod tests {
                     compressed_tile_size_limit: None,
                     ..Default::default()
                 },
-                0,
             )
             .unwrap();
             // At most floor(3n/4) survive each pass, even when a cap is
@@ -7630,6 +7631,57 @@ mod tests {
         let cap = a.max(b) + a.min(b) / 2;
         std::env::set_var("TMPDIR", dir.path().join("missing"));
         assert!(run(&bands, Some(cap), "out.pmtiles").unwrap() <= cap);
+    }
+
+    /// #939: what the bands' own tiles and the joined ones lost, counted once
+    /// in each tile written.
+    #[test]
+    fn a_layered_build_counts_the_features_each_tile_lost_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let bands = [("a", 0, 2, 0.0), ("b", 1, 3, 0.4)].map(|(name, min, max, shift)| {
+            let input = dir.path().join(format!("{name}.parquet"));
+            let square = |i: i32| {
+                let (x, y) = (f64::from(i % 60) * 2.0 + shift, f64::from(i / 60) * 2.0);
+                Some(
+                    geo::Rect::new((x, y), (x + 1.5, y + 1.5))
+                        .to_polygon()
+                        .into(),
+                )
+            };
+            let geoms = (0..1800).map(square).collect::<Vec<_>>();
+            crate::overview::testutil::write_input(&input, &geoms, false, None);
+            Band::new(input, name, min, max)
+        });
+        let run = |valve, limit| {
+            let output = dir.path().join("out.pmtiles");
+            let options = PyramidOptions {
+                export: ExportOptions {
+                    size_valve: valve,
+                    tile_size_limit: limit,
+                    compressed_tile_size_limit: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let report = build_pyramid(&bands, &output, &options).unwrap();
+            let features = |raw: &Vec<u8>| -> usize {
+                let tile = crate::vector_tile::Tile::decode(raw.as_slice()).unwrap();
+                tile.layers.iter().map(|l| l.features.len()).sum()
+            };
+            let written: usize = decoded_tiles(&output).values().map(features).sum();
+            let lost = report.diagnostics.iter().filter_map(|d| match d {
+                Diagnostic::FeaturesReduced { count, .. } => Some(*count),
+                _ => None,
+            });
+            (written, lost.sum::<usize>())
+        };
+        for valve in [crate::SizeValve::Merge, crate::SizeValve::Drop] {
+            let (all, none) = run(valve, None);
+            let (written, lost) = run(valve, Some(20_000));
+            assert_eq!(none, 0);
+            assert!(lost > 1_000);
+            assert_eq!(written + lost, all, "{valve:?}");
+        }
     }
 
     #[test]

@@ -74,17 +74,23 @@ Args:
     attribution: Attribution text or HTML stored in the archive
         metadata; MapLibre shows it in its attribution control.
         Each value is stored as given, and `""` is kept as `""`.
-    size_valve: How to reduce a tile that exceeds its limit:
-        `"merge"` merges the densest lines and polygons into a
-        neighbor, which keeps its own attributes. If still over, drop
-        unmerged features, halve the tile extent to its floor, then drop whole
-        features if needed. Merged features are never split into their
-        sources. In a tile of lines or polygons, only a lone feature
-        still over the cap at the extent floor is written over it, with
-        a warning.
-        `"drop"` removes
-        features, leaving holes. Point tiles use feature dropping in
-        both modes.
+    size_valve: How to reduce a tile over its cap. Both choices remeasure
+        the tile after each step. A tile that can't be made to fit is
+        written over the cap, with a warning.
+        `"merge"` (default) keeps nearly all coverage by joining nearby
+        lines and polygons with similar column values. Each group keeps the
+        ID and columns of its most visible member, so a shape can show a
+        neighbor's values. More columns, especially unrelated ones, make each value
+        less exact. Large and overlapping shapes stay separate as far as
+        space allows. If needed, the tile dissolves polygon borders, uses
+        a coarser grid, then drops features.
+        Touching polygons join only when their border is dissolved.
+        `"drop"` keeps each survivor's own shape, ID, and columns; missing
+        features make map counts and areas too low. Polygons thin evenly,
+        smaller ones first in proportion to their size. Lines favor long
+        connected roads across the tile, and some within each part of it.
+        Points thin evenly and never join; point tiles always use dropping.
+        With `valve_scope="tile"`, tiles under the cap are unchanged.
     valve_scope: How far the size valve's thinning reaches past the
         tile that needs it. `"smooth"` predicts each tile's threshold from
         the export scan and fades it over the tiles around, so neighbouring

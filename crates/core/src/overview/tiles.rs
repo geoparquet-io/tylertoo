@@ -1406,14 +1406,24 @@ pub fn convert_to_pmtiles_observed(
             policy.as_str()
         );
     }
-    if let Some(column) = &options.layer_column {
-        return super::layer_column::convert_by_layer(input, output, options, column);
-    }
-    if !options.cell_bands.is_empty() {
-        return convert_with_cells(input, || input.source(), output, options, observer);
-    }
-    let run = crate::diagnostics::Diagnostics::default();
-    convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    let outcome = if let Some(column) = &options.layer_column {
+        super::layer_column::convert_by_layer(input, output, options, column)
+    } else if !options.cell_bands.is_empty() {
+        convert_with_cells(input, || input.source(), output, options, observer)
+    } else {
+        let run = crate::diagnostics::Diagnostics::default();
+        convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    }?;
+    let (layers, own) = match &outcome {
+        TilesOutcome::Converted(report) => (&[][..], &report.export.diagnostics),
+        TilesOutcome::EmptyShard(info) | TilesOutcome::EmptyCoarse(info) => {
+            (&[][..], &info.diagnostics)
+        }
+        TilesOutcome::Layered(report) => (&report.layers[..], &report.diagnostics),
+    };
+    let layers = layers.iter().flat_map(|l| &l.report.export.diagnostics);
+    crate::diagnostics::Diagnostics::log_reduced(layers.chain(own));
+    Ok(outcome)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]

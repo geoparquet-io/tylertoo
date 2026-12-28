@@ -468,7 +468,8 @@ impl RowPass<'_> {
         if let Some(tally) = tally {
             tally.finish();
         }
-        self.diagnostics.log_polygons_as_points();
+        self.diagnostics
+            .log_total(|event| matches!(event, Diagnostic::PolygonsAsPoints { .. }));
         Ok(vertices)
     }
 }

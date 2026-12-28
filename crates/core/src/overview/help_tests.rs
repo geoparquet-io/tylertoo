@@ -19,7 +19,6 @@ fn help_numbers_match_their_owners() {
         ("workers", &[convert::WORKER_THREADS_MAX as f64]),
         ("read_workers", &[convert::READ_WORKERS_MAX as f64]),
         ("tile_buffer", &[export::MAX_TILE_BUFFER_PX as f64]),
-        ("size_valve", &[export::valve::MIN_VALVE_EXTENT as f64]),
         (
             "valve_max_step",
             &[

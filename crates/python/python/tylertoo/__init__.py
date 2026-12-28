@@ -308,7 +308,8 @@ Attributes:
     reduced_extent_tiles: Tiles drawn on a coarser grid by the merge valve.
     min_reduced_extent: Coarsest grid used for those tiles; None otherwise.
     dropped_merged_features: Whole merged features shed at the extent floor.
-    dropped_merged_sources: Source features carried by those dropped merges.
+    dropped_merged_sources: Source features carried by those dropped merges,
+        also counted in `valve_dropped_features`.
     stopped_tiles: Tiles at this zoom that end their branch, with
         nothing stored below (`variable_depth=True`); 0 otherwise."""
 
@@ -370,9 +371,10 @@ ExportReport.__doc__ = """Exported tile counts and encoding diagnostics.
 
 Attributes:
     oversized_tiles: Tiles that exceeded a size limit and triggered
-        size reduction.
+        size reduction. The build prints one line with the
+        features joined and left out, and options to keep more.
     over_limit_tiles: Tiles the size valve could not bring under the
-        limit, including one-feature tiles; written as is. Unlike
+        limit; written as is. Unlike
         `oversized_tiles`, counts tiles still over the limit, not all
         tiles that triggered size reduction. The report prints one
         summary line for these tiles; its `tiles_over_limit` diagnostic
@@ -382,10 +384,14 @@ Attributes:
         floor is written over it, with a warning. Merged features are
         never split into their sources.
         `merged_tiles` counts tiles whose lone survivor is merged.
-    merged_features: Tile features merged into a neighbor to fit a
-        size limit (`size_valve="merge"`).
-    valve_dropped_features: Tile features dropped to fit a size
-        limit.
+    merged_features: Tile features absorbed into surviving groups
+        (`size_valve="merge"`). Groups join nearby lines or polygons with
+        similar values and keep one member's ID and columns. Always 0
+        with `size_valve="drop"`.
+    valve_dropped_features: Tile features dropped to fit a size limit,
+        including sources carried by dropped merges. The merge valve
+        drops features only when joining, a coarser grid, and dissolving
+        polygon borders do not suffice.
     encode_dropped_features: Features removed by clipping. A
         nonzero count logs a warning for lost content.
     encode_quantized_features: Features that collapsed at the tile

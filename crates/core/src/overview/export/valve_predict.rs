@@ -4,9 +4,10 @@
 //! encoder decides it: a point tile (every member a point) always takes the
 //! drop valve, so its need is the share of its members to keep
 //! ([`predict_drop_need`]) under either `--size-valve`; under `merge`, any
-//! other tile's need is a merge threshold over the gaps of its lines and
-//! polygons ([`predict_need`]). The two are separate floor maps
-//! ([`ValveFloors`]): a point tile reads only drop floors, a tile it merges
+//! other tile's need is predicted from the gaps of its lines and polygons
+//! ([`predict_need`]). The valve converts that gap floor to a target feature
+//! count, then groups by place and similar values. The two are separate
+//! floor maps ([`ValveFloors`]): a point tile reads only drop floors, a tile it merges
 //! only merge floors.
 //!
 //! The export scan ([`super::scan_all_levels`]) already visits every row's
@@ -15,7 +16,7 @@
 //! every member is a point, and once a tile holds 1,023 members the rows
 //! they span and, under `merge`, from its 1,024th
 //! member on, a half-octave histogram of each line or polygon member's gap
-//! to the tile's previous member (the merge valve's gap measure,
+//! to the tile's previous member (the predictor's gap measure,
 //! [`super::coalesce_valve::tile_gaps`]). A tile below that holds only its
 //! count, as the scan's tile counts do; the rest is checked against the scan's memory budget
 //! after every batch, and dropped with a warning when it is over
@@ -35,13 +36,14 @@
 //!    its 1,023rd on. Only tiles estimated
 //!    well over (`f < PREDICT_BELOW_FIT`)
 //!    get a need: a false positive puts floors on its neighbours, a missed
-//!    near-cap tile only skips a small step. A tile whose sample prices
-//!    nothing (most of its rows clip empty) is priced at its level's mean.
-//! 2. Need: a point tile keeps `DROP_KEEP × f` of its members. The merge
-//!    valve's threshold is a gap quantile. It keeps about
-//!    `0.8 × f` of the features on its second encode, a little less when it
-//!    takes more (`KEEP_EXP`). The need is the histogram's `1 − keep`
-//!    quantile.
+//!    near-cap tile only skips a small step. A tile whose first sample prices
+//!    nothing (most of its rows clip empty) gets a larger sample. If neither
+//!    prices it, no need is predicted.
+//! 2. Need: a point tile keeps `DROP_KEEP × f` of its members. The predicted
+//!    merge floor targets a kept share of `0.8 × f^KEEP_EXP`.
+//!    The need is one above the histogram's `1 − keep`
+//!    quantile. [`super::coalesce_valve::joined_by_floor`] converts it to
+//!    a count to save; gaps do not choose the actual merge groups.
 //!
 //! The floors ([`floors`]) are each tile's own need and its neighbours'
 //! needs, faded by `1 / --valve-max-step` a ring, one rule for both valves.

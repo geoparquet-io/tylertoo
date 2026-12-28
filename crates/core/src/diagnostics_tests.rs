@@ -2,6 +2,7 @@
 //! `#[non_exhaustive]` outside the crate.
 
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::overview::export::SizeValve;
 
 #[test]
 fn schema_resolution_defers_warning_logs_until_an_operation() {
@@ -679,4 +680,40 @@ fn absent_feature_order_column_is_a_user_warning() {
     for part in ["--feature-order", "\"rnak\"", "\"roads\"", "id, rank"] {
         assert!(message.contains(part), "{message}");
     }
+}
+
+/// #939: one line says how many features a build joined or left out, and
+/// which options change it. A report has the counts, so a frontend need not
+/// print what the log said.
+#[test]
+fn reduced_features_name_the_options_that_change_them() {
+    let line = |valve, merged, dropped| {
+        let sink = Diagnostics::default();
+        for times in [3_usize, 0, 4] {
+            sink.record(Diagnostic::FeaturesReduced {
+                count: (merged + dropped) * times,
+                valve,
+                merged: merged * times,
+            });
+        }
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_detail());
+        let line = events[0].to_string();
+        assert!(line.starts_with("To hold the tile size limit, "), "{line}");
+        assert!(line.contains(" (each counted once in every tile that has it). "));
+        assert!(line.contains("raise --max-compressed-tile-size"));
+        assert!(line.contains("--property-min-zoom") && !line.contains('\n'));
+        line
+    };
+    let both = line(SizeValve::Merge, 10, 1);
+    assert!(both.contains("70 feature(s) were joined"), "{both}");
+    assert!(both.contains(", and 7 feature(s) were left out"), "{both}");
+    assert!(both.contains("--size-valve drop leaves"), "{both}");
+    let drop = line(SizeValve::Drop, 0, 2);
+    assert!(drop.contains("limit, 14 feature(s) were left"), "{drop}");
+    assert!(drop.contains("--size-valve merge joins"), "{drop}");
+    // A tile of points drops under either.
+    let points = line(SizeValve::Merge, 0, 2);
+    assert!(!points.contains("--size-valve"), "{points}");
 }

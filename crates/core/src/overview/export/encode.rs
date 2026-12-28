@@ -483,12 +483,23 @@ pub(super) struct ValveTally {
     /// Encodes the tile took, the first included: 1 for a tile that fit at
     /// once, under either valve.
     pub(super) passes: u32,
-    /// The merge threshold the tile ended on.
-    pub(super) mingap: u64,
     /// Tiles the valve left over the limit: 0 or 1 per tile, summed (#814).
     pub(super) over_limit: usize,
     /// The over-cap tile's lone survivor absorbed another source feature.
     pub(super) over_limit_merged: bool,
+    /// Of the merged and dropped members, those the tile's grid shows nothing
+    /// of, so no tile would have had them. Less than none where a coarser grid
+    /// shows nothing of others.
+    pub(super) undrawn: isize,
+}
+
+impl ValveTally {
+    /// The features the tile lost: those joined, and those left out.
+    pub(super) fn lost(&self) -> (usize, usize) {
+        let undrawn = self.undrawn.clamp(0, self.merged as isize);
+        let left_out = self.dropped as isize - (self.undrawn - undrawn);
+        (self.merged - undrawn as usize, left_out.max(0) as usize)
+    }
 }
 
 /// One #750 coverage-fill feature of a tile: the fill polygons that joined
@@ -630,6 +641,11 @@ pub(super) fn fill_tile_bytes(opts: &ExportOptions) -> usize {
 pub(super) trait TileFeature: Sync {
     /// Its own geometry, without the parts of members merged into it.
     fn own_geometry(&self) -> &Geometry<f64>;
+    /// The width and height of what it draws, together.
+    fn size(&self) -> f64 {
+        let b = geo::BoundingRect::bounding_rect(self.own_geometry());
+        b.map_or(0.0, |b| b.width() + b.height())
+    }
     /// The coordinates it draws, those of merged members included.
     fn coords_count(&self) -> usize {
         self.own_geometry().coords_count()
@@ -694,6 +710,9 @@ impl TileFeature for coalesce_valve::Merged<'_> {
     ) -> EncodedFeatureGeometry {
         self.encode(tb, extent, diagnostics)
     }
+    fn size(&self) -> f64 {
+        self.size()
+    }
     fn coords_count(&self) -> usize {
         self.coords_count()
     }
@@ -717,6 +736,9 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
     }
     fn own_geometry(&self) -> &Geometry<f64> {
         (**self).own_geometry()
+    }
+    fn size(&self) -> f64 {
+        (**self).size()
     }
     fn encode(
         &self,
@@ -857,6 +879,8 @@ pub(crate) struct JointSource {
 pub(crate) struct JointMembers {
     pub(super) tile_counts: BTreeMap<u64, usize>,
     pub(super) member_bytes: Option<u64>,
+    /// Features a tile lost to the valves: those joined, and those left out.
+    pub(crate) reduced: BTreeMap<u64, (usize, usize)>,
 }
 
 /// A merge's retained overview plans. Footers, columns, CRS and zoom ladders
@@ -1064,9 +1088,9 @@ impl<'a> JoinedTileFitter<'a> {
                 }
                 seq_base = next_seq;
             }
-            // DIVERGENCE FROM TIPPECANOE: gaps and predecessors stay within a
-            // layer, with concatenated layer sequences rather than one global
-            // spatial stream (tile.cpp:1176-1195, 2016-2050).
+            // DIVERGENCE FROM TIPPECANOE: only features of one layer join, and not
+            // a feature and the one before it in one global stream
+            // (tile.cpp:1176-1195, 2016-2050).
             let encoded = encode_buckets(
                 &cache,
                 buckets,
@@ -1080,6 +1104,12 @@ impl<'a> JoinedTileFitter<'a> {
                 replay,
             )?;
             for tile in encoded.into_iter().flatten() {
+                let (merged, left_out) = tile.valve.lost();
+                diagnostics.record(crate::diagnostics::Diagnostic::FeaturesReduced {
+                    count: merged + left_out,
+                    valve: opts.size_valve,
+                    merged,
+                });
                 diagnostics.record(crate::diagnostics::Diagnostic::Merged {
                     count: tile.valve.merged,
                 });
@@ -1501,7 +1531,7 @@ pub(crate) mod joined_tile_probe {
 
 #[cfg(test)]
 mod tests {
-    use geo::{LineString, Point};
+    use geo::Point;
 
     use super::super::tests::*;
     use super::*;
@@ -1861,31 +1891,6 @@ mod tests {
         assert_eq!(rows, [0, 4, 8]);
     }
 
-    /// Sized geometries keep the largest-by-vertex-count survivors (pre-#280
-    /// behaviour, unchanged): the biggest features carry the tile's visual
-    /// signal.
-    #[test]
-    fn drop_valve_sized_tile_keeps_largest() {
-        let members: Vec<Member> = (1..=5)
-            .map(|n| {
-                let coords: Vec<(f64, f64)> = (0..n).map(|k| (k as f64, 0.0)).collect();
-                Member {
-                    key: 0,
-                    seq: n as u64,
-                    rank: point_rank(n as u64),
-                    geom: Geometry::LineString(LineString::from(coords)),
-                    props: SharedProps::new(Vec::new()),
-                    id: None,
-                    bbox: GapBox::NONE,
-                    layer: 0,
-                }
-            })
-            .collect();
-        let kept = select_kept_members(&members, 2);
-        let counts: Vec<usize> = kept.iter().map(|m| m.geom.coords_count()).collect();
-        assert_eq!(counts, vec![5, 4]);
-    }
-
     /// At z0 a point within the buffer of the date line reaches the tile
     /// twice, and the two copies join into one 2-point MultiPoint (#342). A
     /// tile holding such members is still a tile of points: it thins by
@@ -2014,76 +2019,25 @@ mod tests {
         );
     }
 
-    /// The oversized-tile valve must not become the draw order.
-    ///
-    /// `select_kept_members` ranks sized geometry by vertex count to choose
-    /// *which* features survive. That ranking is a selection signal; emitting
-    /// the survivors in it silently overrides a pinned `--feature-order`, and
-    /// it does so precisely on the dense tiles a caller pinned an order for.
-    /// Here vertex count runs with `level`, so "largest first" is the exact
-    /// inverse of the requested ascending order and the two are
-    /// distinguishable.
+    /// The size valve chooses which features stay, not the order they draw in:
+    /// that is the tile's, by input or `--feature-order`.
     #[test]
-    fn oversized_valve_keeps_the_requested_feature_order() {
-        let members: Vec<Member> = (1..=5u64)
-            .map(|i| {
-                let coords: Vec<(f64, f64)> = (0..i * 10)
-                    .map(|v| (v as f64 * 1e-6, v as f64 * 1e-6))
-                    .collect();
-                Member {
-                    key: 0,
-                    seq: i,
-                    rank: point_rank(i),
-                    geom: Geometry::LineString(coords.into_iter().collect()),
-                    props: SharedProps::new(vec![(
-                        "level".into(),
-                        PropertyValue::Double(i as f64),
-                    )]),
-                    id: None,
-                    bbox: GapBox::NONE,
-                    layer: 0,
-                }
+    fn what_the_valve_keeps_draws_in_the_order_it_had() {
+        let shape = |i: u64| {
+            let side = f64::from((i * 7 % 10) as u32) + 1.0;
+            Geometry::Rect(geo::Rect::new((0., 0.), (side, side)))
+        };
+        let members: Vec<Member> = (0..40)
+            .map(|i| Member {
+                geom: shape(i),
+                ..point_member(0.0, 0.0, i)
             })
             .collect();
-
-        let ordered = ExportOptions {
-            feature_order: FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: false,
-            },
-            ..ExportOptions::default()
-        };
-        let kept = shed_to_fit(&members, 3, &ordered);
-        let levels: Vec<u64> = kept.iter().map(|m| m.seq).collect();
-        assert_eq!(
-            levels,
-            vec![3, 4, 5],
-            "the three largest survive, but they must be painted in ascending \
-             `level` order, not in the valve's largest-first ranking"
-        );
-
-        // Descending is the valve's own order here, so it must come back
-        // reversed relative to the ascending case rather than untouched.
-        let desc = ExportOptions {
-            feature_order: FeatureOrder::Column {
-                name: "level".to_string(),
-                descending: true,
-            },
-            ..ExportOptions::default()
-        };
-        let kept: Vec<u64> = shed_to_fit(&members, 3, &desc)
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(kept, vec![5, 4, 3]);
-
-        // The default is unchanged: the valve's largest-first ranking stands,
-        // which is the pre-#280 behaviour this must stay byte-identical to.
-        let kept: Vec<u64> = shed_to_fit(&members, 3, &ExportOptions::default())
-            .iter()
-            .map(|m| m.seq)
-            .collect();
-        assert_eq!(kept, vec![5, 4, 3], "default order must not change");
+        for keep in [1, 7, 39, 40, 90] {
+            let kept = select_kept_members(&members, keep);
+            assert_eq!(kept.len(), keep.min(40));
+            assert!(kept.windows(2).all(|w| w[0].seq < w[1].seq));
+        }
     }
 
     /// `Some(0)` is the core off switch (CLI `--max-tile-size 0` / Python

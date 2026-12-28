@@ -7393,13 +7393,16 @@ fn merging_valves_keep_a_coverage_whole() {
         let valve = SizeValve::Merge;
         let ((bytes, area, vertices, features), tally) = run(valve);
         assert!(bytes <= limit, "{valve:?}: {bytes} > {limit}");
+        // A reduced grid is written on one twice as fine, and rounds more.
+        let scale = tally.reduced_extent.map_or(1.0, |e| 2048.0 / f64::from(e));
+        let area = area * scale * scale;
         assert!(
-            (area - full_area).abs() <= 1e-6 * full_area,
+            (area - full_area).abs() <= 0.01 * full_area,
             "{valve:?}: drew {area} of {full_area}"
         );
         assert_eq!(tally.dropped, 0, "{valve:?} must not fall back to dropping");
         assert_eq!(tally.merged + features, full_features, "{valve:?}");
-        assert!(tally.passes > 1 && tally.mingap > 0, "{valve:?}: {tally:?}");
+        assert!(tally.passes > 1, "{valve:?}: {tally:?}");
         assert!(
             vertices < full_vertices / 2,
             "{valve:?}: shared edges should dissolve ({vertices} vs {full_vertices})"
@@ -7696,11 +7699,251 @@ fn merge_valve_starts_from_the_tiles_floor() {
     assert_eq!(v.passes, 1, "{v:?}");
     assert_eq!(v.over_limit, 0, "{v:?}");
     // A neighbour's floor merged a tile that fits on its own: not an
-    // oversized tile. Its own predicted need would make it one.
+    // oversized tile.
     assert!(!floored.oversized, "{v:?}");
+    // Predicted over its limit on its own, it is refilled: here with all.
     let mut own = floors.clone();
     own.merge.own.insert((10, 512, 511));
-    assert!(encode(Some(&own)).oversized);
+    let own = encode(Some(&own));
+    assert_eq!((own.valve.merged, own.oversized), (0, false));
+}
+
+/// A tile of 400 polygons that `--valve-scope smooth` joins as far as it can,
+/// `own` as it is predicted over `limit`.
+fn floored(sides: u32, limit: usize, own: bool) -> TileMvt {
+    floored_of(&disjoint_rings(400, sides), limit, (u64::MAX - 1, own))
+}
+
+fn floored_of(feats: &[Feature], limit: usize, floor: (u64, bool)) -> TileMvt {
+    let mut members: Vec<_> = (0..)
+        .zip(feats)
+        .map(|(i, f)| Member {
+            key: tile_key(512, 511, 10),
+            seq: i,
+            rank: point_rank(i),
+            geom: placed(&f.geom),
+            props: SharedProps::new(vec![(Arc::from("n"), PropertyValue::UInt(i * i))]),
+            id: None,
+            bbox: GapBox::of(&placed(&f.geom)),
+            layer: 0,
+        })
+        .collect();
+    let opts = ExportOptions {
+        tile_size_limit: Some(limit),
+        compressed_tile_size_limit: None,
+        ..Default::default()
+    };
+    let mut encoding = TileEncoding::single(&opts);
+    (encoding.floor.merge, encoding.floor.own) = floor;
+    encode_tile_layers(
+        &test_gzip_cache(),
+        &mut members,
+        &tile_box(TileCoord::new(512, 511, 10)),
+        &encoding,
+        &[],
+        &mut FillTally::default(),
+        &crate::diagnostics::Diagnostics::default(),
+    )
+}
+
+/// #939: a tile over its limit fills it, wherever its floor and the first
+/// guess put it. One beside it stays where its floor put it.
+#[test]
+fn a_tile_joined_too_far_is_joined_less() {
+    let encode = |limit, own| floored(4, limit, own);
+    let whole = encode(1_000_000, true);
+    assert_eq!((whole.valve.merged, whole.oversized), (0, false));
+    let limit = whole.data.len() * 9 / 10;
+    let filled = encode(limit, true);
+    assert!(filled.data.len() <= limit && filled.valve.merged > 0);
+    assert!(filled.data.len() * 100 > limit * 85, "{:?}", filled.valve);
+    let beside = encode(limit, false);
+    assert_eq!(beside.valve.passes, 1);
+    assert!(beside.valve.merged > filled.valve.merged);
+}
+
+/// #939: points join nothing, so they do not count as features that lines or
+/// polygons beside them could go into.
+#[test]
+fn points_do_not_make_others_join_further() {
+    let mut feats = disjoint_rings(400, 4);
+    // Predicted over its limit, and fits once joined as far as that asks.
+    let merged = |feats: &[Feature], share: usize| {
+        let whole = floored_of(feats, 0, (0, false)).data.len();
+        let v = floored_of(feats, whole * share / 100, (1, true)).valve;
+        assert_eq!(v.passes, 1, "{v:?}");
+        v.merged
+    };
+    let alone = merged(&feats, 70);
+    assert!(alone > 100 && alone < 300, "{alone}");
+    for f in disjoint_rings(400, 4) {
+        let at = geo::Centroid::centroid(&f.geom).unwrap();
+        feats.push(Feature {
+            geom: at.into(),
+            ..f
+        });
+    }
+    assert_eq!(merged(&feats, 85), alone);
+}
+
+/// #939: a coarser grid saves much of a coast and little of a parcel.
+#[test]
+fn only_fine_outlines_go_to_a_coarser_grid_at_once() {
+    for (sides, extent, passes) in [(200, Some(2048), 1), (8, None, 2)] {
+        let limit = floored(sides, 10_000_000, true).data.len();
+        let tile = floored(sides, limit * 9 / 10, true);
+        let v = &tile.valve;
+        assert_eq!((v.reduced_extent, v.passes), (extent, passes), "{v:?}");
+    }
+}
+
+/// #939: what draws nothing is not lost to the limit.
+#[test]
+fn a_tile_of_nothing_loses_nothing_to_its_limit() {
+    use geo::Scale;
+    for (n, share, floor) in [(4, 61, 1), (2, 1, 0), (400, 50, 0)] {
+        let mut feats = disjoint_rings(n, 4);
+        for f in &mut feats {
+            f.geom.scale_mut(1e-9);
+        }
+        let size = floored_of(&feats, 0, (floor, false)).data.len();
+        let tile = floored_of(&feats, (size * share / 100).max(1), (floor, false));
+        let v = &tile.valve;
+        assert_eq!(v.lost(), (0, 0), "{n} {v:?}");
+    }
+}
+
+/// #939: a tile whose outlines alone are over its limit goes to a coarser
+/// grid before hardly any feature is left.
+#[test]
+fn a_tile_goes_to_a_coarser_grid_before_it_is_one_feature() {
+    let feats = disjoint_rings(2_000, 12);
+    let whole = floored_of(&feats, 0, (0, false)).data.len();
+    for share in [75, 70, 65] {
+        let limit = whole * share / 100;
+        let tile = floored_of(&feats, limit, (0, false));
+        assert_eq!(tile.valve.over_limit, 0, "{share} {:?}", tile.valve);
+        assert!(
+            tile.features >= limit / 400,
+            "{share} {} {:?}",
+            tile.features,
+            tile.valve
+        );
+    }
+}
+
+/// #939: what a coarser grid shows nothing of is lost to the limit too.
+#[test]
+fn what_a_coarser_grid_loses_is_counted() {
+    use geo::Scale;
+    let mut feats = disjoint_rings(400, 200);
+    for f in feats.iter_mut().step_by(3) {
+        f.geom.scale_mut(0.02);
+    }
+    let mut coarser = 0;
+    feats[1].geom.scale_mut(1e-9);
+    let fits = floored_of(&feats, 10_000_000, (0, false));
+    assert_eq!((fits.quantized, fits.valve.lost()), (1, (0, 0)));
+    let whole = fits;
+    for share in [50, 30, 20, 10, 5] {
+        let tile = floored_of(&feats, whole.data.len() * share / 100, (0, false));
+        let (joined, left_out) = tile.valve.lost();
+        assert_eq!(whole.features - tile.features, joined + left_out, "{share}");
+        coarser += usize::from(tile.quantized > whole.quantized);
+    }
+    assert!(coarser > 0);
+}
+
+/// #939: what the drop valve drops first may be most of the tile. It then
+/// takes back as much as there is room for.
+#[test]
+fn a_tile_that_dropped_too_much_takes_some_back() {
+    let mut feats = disjoint_rings(400, 4);
+    for (i, f) in feats.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0) {
+        use geo::Scale;
+        f.geom.scale_mut(0.1);
+        f.props = vec![("text".into(), PropertyValue::String(format!("{i:0200}")))];
+    }
+    let encode = |limit| {
+        let opts = ExportOptions {
+            size_valve: SizeValve::Drop,
+            tile_size_limit: limit,
+            compressed_tile_size_limit: None,
+            ..Default::default()
+        };
+        encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+    };
+    let limit = encode(None).data.len() / 2;
+    let tile = encode(Some(limit));
+    let size = tile.data.len();
+    assert!(size <= limit && size * 100 > limit * 90, "{size} {limit}");
+}
+
+/// #939: what the tile's grid shows nothing of is not lost to the valve.
+#[test]
+fn the_valve_loses_only_what_would_draw() {
+    let mut feats = disjoint_rings(400, 4);
+    feats.extend((0..50).map(|i| {
+        let at = 0.1 + f64::from(i) * 0.001;
+        let line = LineString::from(vec![(at, 0.2), (at, 0.2 + 1e-12), (at, 0.2)]);
+        Feature {
+            geom: Geometry::Polygon(geo::Polygon::new(line, vec![])),
+            props: vec![("n".to_string(), PropertyValue::Int(0))],
+        }
+    }));
+    for size_valve in [SizeValve::Merge, SizeValve::Drop] {
+        let encode = |limit| {
+            let opts = ExportOptions {
+                size_valve,
+                tile_size_limit: limit,
+                compressed_tile_size_limit: None,
+                ..Default::default()
+            };
+            encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+        };
+        let whole = encode(None);
+        assert_eq!(whole.feature_count, 400);
+        let tile = encode(Some(whole.data.len() * 2 / 3));
+        let (merged, left_out) = tile.valve.lost();
+        assert!(merged + left_out > 50);
+        assert_eq!(
+            tile.feature_count + merged + left_out,
+            400,
+            "{:?}",
+            tile.valve
+        );
+    }
+}
+
+/// #939: a joined feature draws where the member that shows most did.
+#[test]
+fn a_joined_feature_draws_in_the_place_of_its_largest_member() {
+    let square = |x: f64, y: f64, side: f64, kind: &str| Feature {
+        geom: geo::Rect::new((x, y), (x + side, y + side))
+            .to_polygon()
+            .into(),
+        props: vec![("kind".to_owned(), PropertyValue::String(kind.repeat(20)))],
+    };
+    let towns = (0..40).map(|i| square(0.01 + f64::from(i) * 0.005, 0.05, 0.002, "town"));
+    let feats: Vec<_> = [square(0.01, 0.01, 0.002, "land")]
+        .into_iter()
+        .chain(towns)
+        .chain([square(0.01, 0.1, 0.1, "land")])
+        .collect();
+    let encode = |limit| {
+        let opts = ExportOptions {
+            tile_size_limit: limit,
+            compressed_tile_size_limit: None,
+            ..Default::default()
+        };
+        encode_level_tiles(&feats, 10, &opts).unwrap().remove(0)
+    };
+    let tile = encode(Some(encode(None).data.len() * 2 / 3));
+    let layer = &decode_tile(&tile.data).layers[0];
+    let last = layer.features.last().unwrap();
+    let kind = &layer.values[last.tags[1] as usize].string_value;
+    assert_eq!(kind.as_deref(), Some("land".repeat(20).as_str()));
+    assert!(last.geometry.len() > 11, "{:?}", tile.valve);
 }
 
 /// #768: a merge floor short of what a binding cap needs is only where
@@ -8244,9 +8487,9 @@ fn a_drop_floor_thins_a_tile_that_fits_under_any_scope() {
 }
 
 /// #873: the margin starts on the second cut, so a tile that fits on
-/// its first cut is byte-identical to before.
+/// its first cut keeps the share of its features that fits.
 #[test]
-fn drop_to_fit_first_cut_stays_byte_identical() {
+fn drop_to_fit_keeps_what_fits_on_its_first_cut() {
     let feats = disjoint_rings(400, 4);
     let opts = ExportOptions {
         size_valve: SizeValve::Drop,
@@ -8257,11 +8500,6 @@ fn drop_to_fit_first_cut_stays_byte_identical() {
     let full = encode_level_tiles(&feats, 10, &opts).unwrap();
     let limit = full[0].data.len() * 3 / 4;
     let keep = (feats.len() as f64 * limit as f64 / full[0].data.len() as f64).floor() as usize;
-    let first = encode_level_tiles(&feats[..keep], 10, &opts).unwrap();
-    assert!(
-        first[0].data.len() <= limit,
-        "fixture must fit on its first cut"
-    );
     let tiles = encode_level_tiles(
         &feats,
         10,
@@ -8272,7 +8510,8 @@ fn drop_to_fit_first_cut_stays_byte_identical() {
     )
     .unwrap();
     assert_eq!(tiles[0].valve.passes, 2);
-    assert_eq!(tiles[0].data, first[0].data);
+    assert_eq!(feats.len() - tiles[0].valve.dropped, keep);
+    assert!(tiles[0].data.len() <= limit);
 }
 
 /// Distinct layers leave multiple merged features at the floor, so the
@@ -8450,6 +8689,108 @@ proptest::proptest! {
         cap in 400usize..6000,
     ) {
         assert_packing_free(&features, cap);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+    /// #939: whatever a valve does to a tile, each feature it is given is
+    /// drawn, joined or counted as dropped, what is drawn has the id and the
+    /// values of one feature given, polygons are valid, the limit holds, and
+    /// the threads do not show.
+    #[test]
+    fn a_valve_accounts_for_every_feature(
+        mut features in any_features(),
+        cap in 300usize..6000,
+        gzip in proptest::bool::ANY,
+        drop in proptest::bool::ANY,
+        parcels in 0usize..400,
+    ) {
+        // Parcels that share their borders, over and beside the rest.
+        features.extend((0..parcels).map(|i| {
+            let (x, y) = ((i % 20) as f64 * 0.012, (i / 20) as f64 * 0.012);
+            (4, x, y, 0.012, 0)
+        }));
+        assert_valve_accounts(&features, cap, gzip, drop);
+    }
+}
+
+fn assert_valve_accounts(features: &[AnyFeature], cap: usize, gzip: bool, drop: bool) {
+    let opts = ExportOptions {
+        tile_size_limit: (!gzip).then_some(cap),
+        compressed_tile_size_limit: gzip.then_some(cap),
+        size_valve: if drop {
+            SizeValve::Drop
+        } else {
+            SizeValve::Merge
+        },
+        ..Default::default()
+    };
+    let mut tiles: BTreeMap<u64, Vec<Member>> = BTreeMap::new();
+    for mut m in members_of(features) {
+        let (n, other) = (m.seq * 7919 % 1000, m.seq * 31 % 5);
+        m.props = SharedProps::new(vec![
+            ("price".into(), PropertyValue::Double(n as f64 + 0.5)),
+            ("class".into(), PropertyValue::String(format!("c{other}"))),
+        ]);
+        tiles.entry(m.key).or_default().push(m);
+    }
+    for (key, members) in tiles {
+        let (x, y) = key_to_xy(key, 10);
+        let encode = |members: &[Member], threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                encode_tile(
+                    &test_gzip_cache(),
+                    members,
+                    &tile_box(TileCoord::new(x, y, 10)),
+                    &opts,
+                    &[],
+                    &mut FillTally::default(),
+                    &Default::default(),
+                )
+            })
+        };
+        let mvt = encode(&members, 1);
+        let v = &mvt.valve;
+        let tile = decode_tile(&mvt.data);
+        let drawn: Vec<_> = tile.layers.iter().flat_map(|l| &l.features).collect();
+        let size = if gzip {
+            crate::compression::compress(&mvt.data, crate::compression::Compression::Gzip)
+                .unwrap()
+                .len()
+        } else {
+            mvt.data.len()
+        };
+        assert!(size <= cap || v.over_limit == 1, "{size} > {cap}: {v:?}");
+        assert!(v.over_limit == 0 || drawn.len() == 1, "{v:?}");
+        let given = members.len();
+        assert_eq!(
+            drawn.len() + v.merged + v.dropped + mvt.quantized,
+            given,
+            "{v:?}"
+        );
+        for layer in &tile.layers {
+            let mut ids = std::collections::BTreeSet::new();
+            for f in &layer.features {
+                let of = members.iter().find(|m| m.id == f.id).expect("a real id");
+                assert!(ids.insert(f.id), "{:?} twice", f.id);
+                let values: Vec<_> = f
+                    .tags
+                    .chunks(2)
+                    .map(|t| (&layer.keys[t[0] as usize], &layer.values[t[1] as usize]))
+                    .collect();
+                let (n, other) = (of.seq * 7919 % 1000, of.seq * 31 % 5);
+                assert_eq!(values.len(), 2);
+                assert_eq!(values[0].1.float_value, Some(n as f32 + 0.5));
+                assert_eq!(values[1].1.string_value, Some(format!("c{other}")));
+                if f.r#type() == crate::vector_tile::tile::GeomType::Polygon {
+                    assert!(crate::mvt::polygons_are_valid(&f.geometry), "{f:?}");
+                }
+            }
+        }
+        let again = encode(&members, 4);
+        assert!(again.data[..] == mvt.data[..], "the threads show");
     }
 }
 
@@ -8721,11 +9062,9 @@ proptest::proptest! {
     }
 }
 
-/// #873: a lone merged feature is kept over the cap at the extent floor.
-/// #873 review: the merge fallback drops every unmerged feature before it
-/// lowers the extent or drops merged coverage. Keeping the last single
-/// (here a line with a huge tag) made the backstop drop the merged
-/// squares, which were tiny, and write the line alone.
+/// #873 review: the merge fallback drops a feature of its own (here a line
+/// with a huge tag) before merged coverage. Keeping it made the backstop drop
+/// the merged squares, which were tiny, and write the line alone.
 #[test]
 fn merge_valve_drops_the_last_unmerged_feature_before_merged_coverage() {
     let mut feats = disjoint_rings(2, 4);
@@ -8755,7 +9094,6 @@ fn merge_valve_drops_the_last_unmerged_feature_before_merged_coverage() {
     assert_eq!(v.over_limit, 0, "{v:?}");
     assert!(features >= 1 && area > 0.0, "the squares must stay: {v:?}");
     assert_eq!(v.dropped_merged, 0, "{v:?}");
-    assert_eq!(v.reduced_extent, None, "{v:?}");
 }
 
 /// #873 review: when the eight proportional cuts leave unmerged features
@@ -9079,7 +9417,7 @@ fn a_stalled_merge_gives_up_detail_before_features() {
     let extent = decode_tile(&tiles[0].data).layers[0].extent.unwrap();
     assert!(v.passes <= 5, "the merge should stop inching: {v:?}");
     // They share their tags, and no two became one.
-    assert_eq!((v.mingap, v.over_limit), (0, 0), "{features}: {v:?}");
+    assert_eq!(v.over_limit, 0, "{features}: {v:?}");
     let scale = 4096.0 / f64::from(extent);
     let d = std::f64::consts::FRAC_1_SQRT_2 * (scale + 1.0);
     let tolerance = 200.0 * (std::f64::consts::TAU * 36.0 * d + std::f64::consts::PI * d * d);
@@ -9714,6 +10052,7 @@ fn joined_refit_keeps_the_source_exports_shared_border_pins() {
         members: JointMembers {
             tile_counts: BTreeMap::new(),
             member_bytes: None,
+            ..JointMembers::default()
         },
         path: input.path().to_path_buf(),
         options: ExportOptions {
@@ -9739,6 +10078,7 @@ fn joined_refit_skips_a_join_whose_members_exceed_memory() {
     let layer = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 1_000_000)]),
         member_bytes: Some(per_member),
+        ..JointMembers::default()
     };
     let pending = BTreeSet::from([1, 2]);
     let both = [&layer, &layer];
@@ -9766,6 +10106,7 @@ fn joined_wave_uses_the_densest_tile_and_run_profile() {
     let small = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 100), (3, 6_500_000)]),
         member_bytes: Some(member_resident_bytes(600, 4)),
+        ..JointMembers::default()
     };
     let dense = JointMembers {
         tile_counts: BTreeMap::from([(1, 100), (2, 6_500_000)]),
@@ -9805,6 +10146,7 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
     let members = JointMembers {
         tile_counts: BTreeMap::from([(1, 20_000), (2, 100)]),
         member_bytes: Some(member_resident_bytes(600, 4)),
+        ..JointMembers::default()
     };
     let pending = BTreeSet::from([1, 2]);
     let one = joined_tile_wave_under(&pending, [&members].into_iter(), &opts, &budget);
@@ -9825,6 +10167,7 @@ fn joined_wave_sums_layers_for_each_pending_tile() {
     let overflow = JointMembers {
         tile_counts: BTreeMap::from([(1, usize::MAX)]),
         member_bytes: Some(u64::MAX),
+        ..JointMembers::default()
     };
     assert_eq!(
         joined_tile_wave_under(&pending, [&overflow, &overflow].into_iter(), &opts, &budget),
