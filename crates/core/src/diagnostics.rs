@@ -695,7 +695,8 @@ pub struct SourceLoss {
     pub cause: SourceLossCause,
 }
 
-/// The stage responsible for an absent source feature.
+/// The stage responsible for an absent source feature. Of the causes its tiles
+/// give, the first here is reported: one merged in any tile is drawn there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -705,9 +706,9 @@ pub enum SourceLossCause {
     Filtered,
     OutsideBbox,
     OutsideMask,
+    Merged,
     EncodeDropped,
     Quantized,
-    Merged,
     ValveDropped,
     ClipDropped,
 }
