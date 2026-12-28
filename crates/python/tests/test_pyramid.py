@@ -433,6 +433,22 @@ class TestTablesOfCells:
         for zoom in range(int(band[0]), 5):
             assert {t["cell"] for t in tiles if t["zoom"] == zoom} == want
 
+    def test_a_missing_column_is_refused_before_any_band_is_tiled(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The first band's null id is reported when it is read.
+        good, bad = tmp_path / "good.parquet", tmp_path / "bad.parquet"
+        ids = pa.array([h3_cell(40, [0, 1]), None], pa.uint64())
+        pq.write_table(pa.table({"cell": ids}), good)
+        pq.write_table(pa.table({"other": ids}), bad)
+        with pytest.raises(ValueError, match='"cell" is not in the input schema'):
+            tylertoo.pyramid(
+                [f"0-1:h3:{good}:a", f"0-1:h3:{bad}:b"],
+                str(tmp_path / "o.pmtiles"),
+                cell_column="cell",
+            )
+        assert "null cell id" not in caplog.text
+
     def test_the_columns_need_a_cell_band(self, tmp_path: Path) -> None:
         for option in ("cell_column", "weight_column"):
             options: Any = {option: "n"}

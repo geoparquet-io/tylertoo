@@ -2517,12 +2517,7 @@ fn check_cell_bands(
 ) -> Result<(), PyramidError> {
     // #332: the rollups are a cell band's, and a cell band aggregates a
     // GeoParquet source, never an archive.
-    if bands.iter().all(|b| b.cells.is_none())
-        && (!opts.accumulate.is_empty()
-            || opts.cluster_categories.is_some()
-            || opts.cell_column.is_some()
-            || opts.weight_column.is_some())
-    {
+    if bands.iter().all(|b| b.cells.is_none()) && opts.cell_rollup().names_columns() {
         return Err(PyramidError::Bands(
             "--accumulate-attribute, --cluster-categories, --cell-column and \
              --weight-column apply to cell bands \
@@ -2730,6 +2725,16 @@ fn band_exports(
         top_zoom: bands.iter().map(|b| b.max_zoom).max(),
         ..opts.export.clone()
     };
+    let rollup = opts.cell_rollup();
+    // A lone band's own read fails as early.
+    if bands.len() > 1 && rollup.names_columns() {
+        for band in bands.iter().filter(|b| b.cells.is_some()) {
+            crate::input_set::ConvertSource::resolve_path(&band.input)
+                .map_err(Into::into)
+                .and_then(|source| crate::overview::cells::check_input(&source, rollup))
+                .map_err(|e| PyramidError::band_convert(band.layer.clone(), e))?;
+        }
+    }
     let mut exports = vec![export; bands.len()];
     let names = &opts.export.string_properties;
     let rules = &opts.export.property_min_zooms;
@@ -2750,7 +2755,6 @@ fn band_exports(
             continue;
         }
         if band.cells.is_some() {
-            let rollup = opts.cell_rollup();
             export.string_properties.retain(|name| rollup.holds(name));
             export
                 .property_min_zooms

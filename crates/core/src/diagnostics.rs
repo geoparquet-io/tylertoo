@@ -592,44 +592,46 @@ impl Diagnostic {
     }
 
     fn same_kind(&self, other: &Self) -> bool {
-        // Counts and denominators aggregate; every other payload belongs to
-        // its own context. Comparing normalized events also covers future
-        // variants, rather than silently keeping their first payload.
-        fn context_key(event: &Diagnostic) -> Diagnostic {
-            let mut event = event.clone();
-            *event.count_mut() = 0;
-            match &mut event {
-                Diagnostic::OutOfRange {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Wrapped {
-                    context: Some(c), ..
-                }
-                | Diagnostic::Unprojectable {
-                    context: Some(c), ..
-                } => {
-                    c.total = 0;
-                    c.max_abs = 0.0;
-                }
-                Diagnostic::UnusableGeometry { total, .. }
-                | Diagnostic::CellIdMissing { total, .. } => *total = 0,
-                Diagnostic::FeaturesReduced { merged, .. } => *merged = 0,
-                Diagnostic::MergedDropped { sources, .. } => *sources = 0,
-                Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
-                Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
-                Diagnostic::TilesOverLimit {
-                    largest,
-                    merged_tiles,
-                    ..
-                } => {
-                    largest.clear();
-                    *merged_tiles = 0;
-                }
-                _ => {}
+        self.context_key() == other.context_key()
+    }
+
+    /// The event without its counts and denominators, which aggregate; every
+    /// other payload belongs to its own context. Comparing normalized events
+    /// also covers future variants, rather than silently keeping their first
+    /// payload.
+    fn context_key(&self) -> Diagnostic {
+        let mut event = self.clone();
+        *event.count_mut() = 0;
+        match &mut event {
+            Diagnostic::OutOfRange {
+                context: Some(c), ..
             }
-            event
+            | Diagnostic::Wrapped {
+                context: Some(c), ..
+            }
+            | Diagnostic::Unprojectable {
+                context: Some(c), ..
+            } => {
+                c.total = 0;
+                c.max_abs = 0.0;
+            }
+            Diagnostic::CellIdMissing { total: n, .. }
+            | Diagnostic::UnusableGeometry { total: n, .. }
+            | Diagnostic::FeaturesReduced { merged: n, .. }
+            | Diagnostic::MergedDropped { sources: n, .. } => *n = 0,
+            Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
+            Diagnostic::PolygonsAsPoints { zooms, .. } => zooms.clear(),
+            Diagnostic::TilesOverLimit {
+                largest,
+                merged_tiles,
+                ..
+            } => {
+                largest.clear();
+                *merged_tiles = 0;
+            }
+            _ => {}
         }
-        context_key(self) == context_key(other)
+        event
     }
 }
 

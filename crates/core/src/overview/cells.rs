@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
+use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use geo::{Centroid, Coord, Geometry, LineString, MultiPolygon, Polygon};
@@ -208,6 +208,7 @@ impl CellSystem {
     /// The finest resolution whose cells all draw at `zoom` in tiles of
     /// `extent` units. One past it, some are under a unit wide and collapse:
     /// measured in all four systems, five zooms finer at an extent of 4096.
+    /// No finer than `zoom` 0's own, whose cells an extent under 64 collapses.
     pub(crate) fn finest_drawn(self, zoom: u8, extent: u32) -> u8 {
         let finer = extent.max(1).ilog2() as i8 - 7;
         self.resolution(zoom.saturating_add_signed(finer))
@@ -249,13 +250,15 @@ impl CellSystem {
         matches!(self, Self::H3 | Self::A5)
     }
 
-    /// The cell's area in m², `None` without [`has_area`](Self::has_area).
-    fn area(self, id: u64, res: u8) -> Option<f64> {
-        match self {
-            Self::Grid | Self::S2 => None,
-            Self::H3 => Some(h3o::CellIndex::try_from(id).ok()?.area_m2()),
-            Self::A5 => Some(a5::cell_area(i32::from(res))),
-        }
+    /// The area of the cell `(id, resolution)` over that of its ancestor;
+    /// meaningless without [`has_area`](Self::has_area).
+    fn area_share(self, cell: (u64, u8), ancestor: (u64, u8)) -> f64 {
+        let area = |(id, res)| match self {
+            Self::H3 => h3o::CellIndex::try_from(id).map_or(f64::NAN, h3o::CellIndex::area_m2),
+            Self::A5 => a5::cell_area(i32::from(res)),
+            Self::Grid | Self::S2 => f64::NAN,
+        };
+        area(cell) / area(ancestor)
     }
 
     /// Whether every cell tiles its parent exactly, so a coarse cell is the
@@ -267,6 +270,10 @@ impl CellSystem {
     /// Read `token`, a cell id as [`token`](Self::token) writes it, as the
     /// cell's id and resolution. `None` when it is not a cell of this system.
     fn parse_token(self, token: &str) -> Option<(u64, u8)> {
+        // The integer parsers take a sign.
+        if token.contains('+') {
+            return None;
+        }
         match self {
             Self::Grid => {
                 let mut parts = token.split('/');
@@ -521,6 +528,14 @@ impl CellRollup<'_> {
         self.resolution.unwrap_or_else(|| system.resolution(zoom))
     }
 
+    /// Whether the input must have a column these rollups name.
+    pub(crate) fn names_columns(&self) -> bool {
+        !self.accumulate.is_empty()
+            || self.categories.is_some()
+            || self.cell_column.is_some()
+            || self.weight_column.is_some()
+    }
+
     /// The table's cell id column: a named input column keeps its name.
     fn id_name(&self) -> &str {
         self.cell_column.unwrap_or(CELL_COLUMN)
@@ -743,7 +758,7 @@ impl Cells {
     /// The cells at resolution `to`, each the merge of its children at
     /// `from` in child id order (so a float sum adds up the same way every
     /// run). Consumes the children shard by shard.
-    fn roll_up(self, system: CellSystem, from: u8, to: u8) -> Self {
+    fn roll_up(self, system: CellSystem, from: u8, to: u8, specs: &[AccumulateSpec]) -> Self {
         let parts: Vec<Vec<CellMap>> = self
             .0
             .into_par_iter()
@@ -751,8 +766,13 @@ impl Cells {
                 let mut out: Vec<CellMap> = (0..SHARDS).map(|_| CellMap::new()).collect();
                 let mut children: Vec<(u64, CellAcc)> = shard.into_iter().collect();
                 children.sort_unstable_by_key(|c| c.0);
-                for (id, acc) in children {
+                for (id, mut acc) in children {
                     let parent = system.parent(id, from, to);
+                    for (state, spec) in acc.aggs.iter_mut().zip(specs) {
+                        if spec.op == AccumulateOp::PctCell {
+                            state.scale(system.area_share((id, from), (parent, to)));
+                        }
+                    }
                     out[shard_of(parent)]
                         .entry(parent)
                         .and_modify(|p| p.merge(&acc))
@@ -916,7 +936,7 @@ pub(crate) fn write_cell_tables(
                 MemoryPhase::Scan,
                 2 * cells.bytes(specs, cat_bytes, &[]),
             )?;
-            cells = cells.roll_up(system, res, to);
+            cells = cells.roll_up(system, res, to, rollup.accumulate);
             cat_bytes = cells.category_bytes();
             res = to;
         }
@@ -968,6 +988,15 @@ pub(super) fn check_source_columns(
     super::convert::validate_rollup_columns(source.resolved_schema()?, &check, false)
 }
 
+/// Refuse an input that lacks a column `rollup` names, from its footer.
+pub(crate) fn check_input(
+    source: &ConvertSource,
+    rollup: CellRollup<'_>,
+) -> Result<(), ConvertError> {
+    let silent = crate::diagnostics::Diagnostics::silent();
+    Columns::resolve(source, rollup, None, &silent).map(drop)
+}
+
 /// The index of the column `name` that `option` asks for.
 fn named_column(
     source: &ConvertSource,
@@ -993,11 +1022,16 @@ fn named_column(
 /// A batch's `--cell-column`.
 enum CellIds {
     Tokens(StringArray),
-    Integers(UInt64Array),
+    Unsigned(UInt64Array),
+    /// The same 64 bits: half of the S2 and A5 ids are negative here.
+    Signed(Int64Array),
 }
 
 impl CellIds {
     fn holds(data_type: &DataType) -> bool {
+        if let DataType::Dictionary(_, values) = data_type {
+            return values.is_string();
+        }
         matches!(
             data_type,
             DataType::Utf8
@@ -1010,13 +1044,8 @@ impl CellIds {
 
     fn new(column: &dyn Array) -> Result<Self, ConvertError> {
         Ok(match column.data_type() {
-            DataType::UInt64 => Self::Integers(column.as_primitive().clone()),
-            // The same 64 bits: half of the S2 and A5 ids are negative here.
-            DataType::Int64 => Self::Integers(
-                column
-                    .as_primitive::<Int64Type>()
-                    .unary::<_, UInt64Type>(|id| id as u64),
-            ),
+            DataType::UInt64 => Self::Unsigned(column.as_primitive().clone()),
+            DataType::Int64 => Self::Signed(column.as_primitive().clone()),
             _ => Self::Tokens(
                 arrow_cast::cast(column, &DataType::Utf8)?
                     .as_string()
@@ -1032,7 +1061,10 @@ impl CellIds {
             Self::Tokens(ids) if ids.is_valid(row) => (system.parse_token(ids.value(row)))
                 .map(Some)
                 .ok_or_else(|| format!("{:?}", ids.value(row))),
-            Self::Integers(ids) if ids.is_valid(row) => (system.checked_id(ids.value(row)))
+            Self::Unsigned(ids) if ids.is_valid(row) => (system.checked_id(ids.value(row)))
+                .map(Some)
+                .ok_or_else(|| ids.value(row).to_string()),
+            Self::Signed(ids) if ids.is_valid(row) => (system.checked_id(ids.value(row) as u64))
                 .map(Some)
                 .ok_or_else(|| ids.value(row).to_string()),
             _ => Ok(None),
@@ -1209,8 +1241,8 @@ impl Rows<'_> {
             {
                 continue;
             }
-            // The area of the row's own cell.
-            let mut area = None;
+            // What a percentage of the row's own cell is of the one it is in.
+            let mut share = 1.0;
             let placed = match &self.place {
                 Place::Geometry(_, crs) => geoms[row - off]
                     .as_ref()
@@ -1223,8 +1255,12 @@ impl Rows<'_> {
                     })?
                     .map(|(id, res)| {
                         out.span = widen(out.span, Some((res, res)));
-                        area = pct_cell.then(|| system.area(id, res)).flatten();
-                        vec![system.parent(id, res, res.min(resolutions[0]))]
+                        let to = res.min(resolutions[0]);
+                        let ancestor = system.parent(id, res, to);
+                        if pct_cell {
+                            share = system.area_share((id, res), (ancestor, to));
+                        }
+                        vec![ancestor]
                     }),
             };
             let Some(cells) = placed else {
@@ -1244,11 +1280,7 @@ impl Rows<'_> {
                     if v.is_valid(row) && !v.value(row).is_nan() {
                         match spec.op {
                             AccumulateOp::Mean => state.add_mean(v.value(row), weight as u64),
-                            AccumulateOp::PctCell => {
-                                if let Some(area) = area {
-                                    state.add(v.value(row) * area);
-                                }
-                            }
+                            AccumulateOp::PctCell => state.add(v.value(row) * share),
                             _ => state.add(v.value(row)),
                         }
                     }
@@ -1613,15 +1645,9 @@ fn write_table(
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|c| c.count))),
         ];
         for (i, spec) in rollup.accumulate.iter().enumerate() {
-            let values = rows.par_iter().zip(&ids).map(|(c, &id)| {
-                let value = c.aggs[i].finalize(spec.op)?;
-                match spec.op {
-                    AccumulateOp::PctCell => Some(value / system.area(id, res)?),
-                    _ => Some(value),
-                }
-            });
-            let values: Vec<Option<f64>> = values.collect();
-            columns.push(Arc::new(arrow_array::Float64Array::from(values)));
+            columns.push(Arc::new(arrow_array::Float64Array::from_iter(
+                rows.iter().map(|c| c.aggs[i].finalize(spec.op)),
+            )));
         }
         if rollup.categories.is_some() {
             // One pass over the cells' counts, scattered into a column per
@@ -2408,6 +2434,10 @@ mod tests {
             weight_column: None,
             ..BY_ID
         };
+        let area = |system, id, res| match system {
+            CellSystem::H3 => h3o::CellIndex::try_from(id).unwrap().area_m2(),
+            _ => a5::cell_area(i32::from(res)),
+        };
         for system in [CellSystem::H3, CellSystem::A5] {
             let ids: Vec<u64> = (0..80)
                 .map(|i| {
@@ -2418,7 +2448,7 @@ mod tests {
                 .collect();
             let covered = |i: usize| (i % 5 != 0).then_some((i % 7) as f64 * 1e6);
             let shares = ids.iter().enumerate();
-            let shares = shares.map(|(i, &id)| Some(100.0 * covered(i)? / system.area(id, 6)?));
+            let shares = shares.map(|(i, &id)| Some(100.0 * covered(i)? / area(system, id, 6)));
             write_table_of(
                 &src,
                 vec![
@@ -2435,7 +2465,7 @@ mod tests {
                 let mut want = std::collections::BTreeMap::<String, Option<f64>>::new();
                 for (i, &id) in ids.iter().enumerate() {
                     let parent = system.parent(id, 6, res);
-                    let share = covered(i).map(|a| 100.0 * a / system.area(parent, res).unwrap());
+                    let share = covered(i).map(|a| 100.0 * a / area(system, parent, res));
                     let sum = want.entry(system.token(parent, res)).or_default();
                     *sum = match (*sum, share) {
                         (Some(a), Some(b)) => Some(a + b),
@@ -2459,6 +2489,54 @@ mod tests {
             ..rollup
         };
         assert!(check_rollup_columns(of_features).is_err());
+    }
+
+    /// #945: a cell drawn as it came keeps its values to the bit, and equal
+    /// means stay equal.
+    #[test]
+    fn a_cell_at_its_own_resolution_keeps_its_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cells.parquet");
+        let values = |i: u32| (100.0 - f64::from(i % 7) * 0.1, f64::from(i % 401) * 0.1);
+        for system in [CellSystem::H3, CellSystem::A5] {
+            let ids: Vec<u64> = (0..900)
+                .map(|i| (f64::from(i % 30) * 5.0, f64::from(i / 30) * 2.0))
+                .map(|(lon, lat)| system.cell(lon, lat, 6).unwrap())
+                .collect();
+            let of = |f: &dyn Fn(u32) -> f64| -> ArrayRef {
+                Arc::new(arrow_array::Float64Array::from_iter_values((0..900).map(f)))
+            };
+            let weights = Int64Array::from_iter_values((0..900).map(|i| 1 + i * 37 % 1009));
+            write_table_of(
+                &src,
+                vec![
+                    ("h3_cell", Arc::new(UInt64Array::from(ids.clone()))),
+                    ("count", Arc::new(weights)),
+                    ("pct_x", of(&|i| values(i).0)),
+                    ("avg_x", of(&|i| values(i).1)),
+                    ("flat", of(&|_| 21.4)),
+                ],
+            );
+            let accumulate = [
+                spec("pct_x", AccumulateOp::PctCell),
+                spec("avg_x", AccumulateOp::Mean),
+                spec("flat", AccumulateOp::Mean),
+            ];
+            let rollup = CellRollup {
+                accumulate: &accumulate,
+                ..BY_ID
+            };
+            let (rows, _) = roll(&src, system, (0, 14), rollup).unwrap();
+            assert!(rows
+                .iter()
+                .flat_map(|r| r.values())
+                .all(|c| c.1[2] == Some(21.4)));
+            for (i, id) in (0..).zip(&ids) {
+                let got = &rows[14][&system.token(*id, 6)].1;
+                let (pct, avg) = values(i);
+                assert_eq!(got[..2], [Some(pct), Some(avg)], "{system:?}");
+            }
+        }
     }
 
     /// #945: category counts and their ranking follow the weights, and a row
@@ -2594,7 +2672,7 @@ mod tests {
             fails(h3_int.clone(), one.clone(), system, &want);
         }
         for (system, ids) in [
-            (CellSystem::H3, vec!["zz", "", "0", "+85"]),
+            (CellSystem::H3, vec!["zz", "", "0"]),
             (CellSystem::S2, vec!["", "X", "00000000000000001", "0"]),
             (CellSystem::A5, vec!["", "0", "ffffffffffffffff"]),
             (
@@ -2608,6 +2686,25 @@ mod tests {
                 fails(strings(&[Some(id)]), one.clone(), system, "not a cell of");
             }
         }
+        let signed = format!("+{at5}");
+        fails(
+            strings(&[Some(&signed)]),
+            one.clone(),
+            CellSystem::H3,
+            "not a cell of h3",
+        );
+        fails(
+            strings(&[Some("+3/1/1")]),
+            one.clone(),
+            CellSystem::Grid,
+            "not a cell of grid",
+        );
+        fails(
+            ints(&[Some(-1)]),
+            one.clone(),
+            CellSystem::A5,
+            "holds -1, not",
+        );
         let two = strings(&[Some(&at5), Some(&at6)]);
         fails(
             two,
@@ -2678,8 +2775,12 @@ mod tests {
                 assert!(ids.iter().any(|&id| id > i64::MAX as u64), "{system:?}");
             }
             let tokens = ids.iter().map(|&id| system.token(id, 8));
-            let columns: [ArrayRef; 3] = [
-                Arc::new(StringArray::from_iter_values(tokens)),
+            let tokens = StringArray::from_iter_values(tokens);
+            let dictionary =
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+            let columns: [ArrayRef; 4] = [
+                arrow_cast::cast(&tokens, &dictionary).unwrap(),
+                Arc::new(tokens),
                 Arc::new(UInt64Array::from(ids.clone())),
                 Arc::new(Int64Array::from_iter_values(
                     ids.iter().map(|&id| id as i64),
@@ -2692,6 +2793,7 @@ mod tests {
             });
             assert_eq!(rolled[0], rolled[1], "{system:?}");
             assert_eq!(rolled[0], rolled[2], "{system:?}");
+            assert_eq!(rolled[0], rolled[3], "{system:?}");
         }
     }
 
