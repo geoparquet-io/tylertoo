@@ -653,7 +653,11 @@ impl TilesOptions {
             ..self.export.clone()
         }
         .check()?;
-        self.convert.check().map_err(TilesError::Convert)?;
+        if self.layer_column.is_some() {
+            self.check_layered_convert().map_err(TilesError::Convert)?;
+        } else {
+            self.convert.check().map_err(TilesError::Convert)?;
+        }
         if self.export.variable_depth {
             super::export::variable_depth::check_convert(&self.convert, self.shard.is_some())?;
         }
@@ -817,6 +821,26 @@ impl TilesOptions {
         Ok(())
     }
 
+    /// [`ConvertOptions::check`] for a [`TilesOptions::layer_column`] run,
+    /// whose plan is a directory (#839): which plan a run may name is checked
+    /// here, and the directory by [`super::layer_column`].
+    fn check_layered_convert(&self) -> Result<(), ConvertError> {
+        let mut convert = self.convert.clone();
+        let (save, load) = (convert.save_plan.take(), convert.plan.take());
+        if save.is_some() && load.is_some() {
+            return Err(ConfigError::SavePlanWithPlan.into());
+        }
+        if self.shard.as_ref().is_some_and(|job| job.range.is_some()) {
+            if save.is_some() {
+                return Err(super::convert::InvalidOption::ShardWithSavePlan.into());
+            }
+            if load.is_none() {
+                return Err(super::convert::InvalidOption::ShardWithoutPlan.into());
+            }
+        }
+        convert.check()
+    }
+
     /// The options a [`TilesOptions::layer_column`] run (#821) cannot
     /// honour: each layer is its own convert and export.
     fn check_layer_column(&self, column: &str) -> Result<(), ConfigError> {
@@ -825,18 +849,6 @@ impl TilesOptions {
             return Err(conflict(
                 "--layer-name",
                 "the column's values name the layers",
-            ));
-        }
-        if self.shard.is_some() {
-            return Err(conflict(
-                "--shard",
-                "a sharded build shares one convert plan, and each layer needs its own",
-            ));
-        }
-        if self.convert.save_plan.is_some() || self.convert.plan.is_some() {
-            return Err(conflict(
-                "--save-plan or --plan",
-                "a convert plan covers one convert, and each layer runs its own",
             ));
         }
         if self.keep_overview.is_some() {
@@ -1200,6 +1212,9 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
     // #332: the plan is the feature zooms'; cells keep no plan state.
     let source = input.source().map_err(TilesError::Convert)?;
     let options = with_first_names(&source, &options)?;
+    if options.layer_column.is_some() {
+        return super::layer_column::write_plans(&source, &options);
+    }
     let options = options.features();
     let convert = match &options.shard {
         Some(job) => {
@@ -1406,8 +1421,8 @@ pub fn convert_to_pmtiles_observed(
             policy.as_str()
         );
     }
-    if let Some(column) = &options.layer_column {
-        return super::layer_column::convert_by_layer(input, output, options, column);
+    if options.layer_column.is_some() {
+        return super::layer_column::convert_by_layer(input, output, options);
     }
     if !options.cell_bands.is_empty() {
         return convert_with_cells(input, || input.source(), output, options, observer);
@@ -2297,7 +2312,12 @@ pub(super) fn space_preflight(
     .ok()?;
     if options.layer_column.is_some() {
         footprint
-            .add_staged_layers(source, selection, &options.convert, &dir)
+            .add_staged_layers(
+                source,
+                selection,
+                &options.convert,
+                options.convert.save_plan.as_deref().unwrap_or(&dir),
+            )
             .ok()?;
     }
     footprint.warning(remedies)

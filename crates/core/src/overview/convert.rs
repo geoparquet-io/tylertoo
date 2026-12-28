@@ -2092,6 +2092,44 @@ pub struct PlanReport {
     pub duration_secs: f64,
     /// Remote-input fetch counters (#210), `None` for local inputs.
     pub remote_fetch: Option<crate::input::FetchStats>,
+    /// Under `--layer-column`, each layer's own plan, in layer name order;
+    /// the other fields add them up, and `ranking` is the first layer's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<super::layer_column::LayerPlanReport>,
+}
+
+impl PlanReport {
+    /// The report over `layers`' plans; `None` when there are none.
+    pub(super) fn of_layers(layers: Vec<super::layer_column::LayerPlanReport>) -> Option<Self> {
+        let mut plans = layers.iter().map(|l| &l.plan);
+        let mut all = plans.next()?.clone();
+        for plan in plans {
+            all.plan_bytes += plan.plan_bytes;
+            all.input_rows += plan.input_rows;
+            all.input_features += plan.input_features;
+            all.points += plan.points;
+            all.lines += plan.lines;
+            all.polygons += plan.polygons;
+            all.row_groups_total += plan.row_groups_total;
+            all.row_groups_read += plan.row_groups_read;
+            all.pass1_secs += plan.pass1_secs;
+            all.assign_secs += plan.assign_secs;
+            for level in &plan.levels {
+                match (all.levels.iter_mut()).find(|l| l.planned_level == level.planned_level) {
+                    Some(l) => l.feature_count += level.feature_count,
+                    None => all.levels.push(level.clone()),
+                }
+            }
+        }
+        all.levels.sort_by_key(|l| l.planned_level);
+        all.skipped_empty_levels.retain(|s| {
+            !all.levels
+                .iter()
+                .any(|l| l.planned_level == s.planned_level)
+        });
+        all.layers = layers;
+        Some(all)
+    }
 }
 
 /// Result of a conversion, `Serialize` for JSON output (benchmark tasks).

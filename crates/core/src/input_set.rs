@@ -76,6 +76,7 @@ pub struct SingleSource {
     projection: std::sync::OnceLock<Vec<usize>>,
     /// What every read is restricted to ([`ConvertSource::leaf_view`]).
     view: Option<Box<LeafView>>,
+    staged: bool,
 }
 
 /// Part of a Parquet file.
@@ -126,6 +127,7 @@ impl SingleSource {
             meta: std::sync::OnceLock::new(),
             projection: std::sync::OnceLock::new(),
             view: None,
+            staged: false,
         }
     }
 
@@ -510,6 +512,18 @@ impl ConvertSource {
     /// Wrap an already-constructed [`InputSource`] (single file/object).
     pub fn single(source: InputSource) -> Self {
         ConvertSource::Single(SingleSource::new(source))
+    }
+
+    /// The staged rows of one `--layer-column` layer (#839). A plan knows the
+    /// file by its name, size and rows, so its directory can move.
+    pub(crate) fn staged(path: &Path) -> Self {
+        let mut single = SingleSource::new(InputSource::Local(path.to_path_buf()));
+        single.staged = true;
+        ConvertSource::Single(single)
+    }
+
+    pub(crate) fn is_staged(&self) -> bool {
+        matches!(self, ConvertSource::Single(s) if s.staged)
     }
 
     /// [`Self::single`] over a local file whose footer the caller already

@@ -23,20 +23,22 @@
 //! - At most [`MAX_LAYERS`] layers.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::{DataType, SchemaRef};
 use serde::Serialize;
 
-use super::convert::ConvertError;
+use super::convert::{ConvertError, PlanReport};
 use super::read::{read_staged, ReadFlow};
 use super::tiles::{TilesError, TilesInput, TilesOptions, TilesOutcome, TilesReport};
 use crate::atomic_output::{PendingOutput, Reserved};
 use crate::input::InputError;
 use crate::input_set::{ConvertSource, ReadPlan};
 use crate::pyramid::{Band, BandMergeOptions};
+
+mod plan_dir;
 
 /// The layer a null or blank value goes to.
 pub const UNKNOWN_LAYER: &str = "_unknown";
@@ -131,6 +133,17 @@ pub struct LayerReport {
     /// The layer's convert and export.
     #[serde(flatten)]
     pub report: TilesReport,
+}
+
+/// One layer of a layered plan ([`PlanReport::layers`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LayerPlanReport {
+    /// The MVT layer name.
+    pub layer: String,
+    /// The layer's own plan.
+    #[serde(flatten)]
+    pub plan: PlanReport,
 }
 
 /// What a `--layer-column` run produced: one report per layer, in layer
@@ -268,13 +281,26 @@ struct StagedWriter {
     pending: PendingOutput,
     writer: tylertoo_io::BatchWriter<std::fs::File>,
     rows: u64,
+    /// Rows in the row group in progress.
+    unflushed: usize,
+}
+
+impl StagedWriter {
+    fn flush(&mut self) -> Result<(), tylertoo_io::ParquetError> {
+        self.unflushed = 0;
+        self.writer.flush()
+    }
 }
 
 /// A layer's finished staged file.
 struct Staged {
     name: String,
-    path: Reserved,
+    path: PathBuf,
     rows: u64,
+    /// Whether the layer draws at any zoom, as far as the run knows.
+    planned: bool,
+    /// Removes a split that is not kept.
+    temp: Option<Reserved>,
 }
 
 /// What decides, before the split, which input rows reach a layer.
@@ -372,6 +398,7 @@ fn split(
     gates: &Gates,
     dir: &Path,
     convert: &super::convert::ConvertOptions,
+    row_group_rows: usize,
 ) -> Result<(Vec<Staged>, u64), TilesError> {
     let field = schema.field(idx);
     let column = field.name().as_str();
@@ -484,10 +511,14 @@ fn split(
                 .and_then(|p| p.project(&kept))
                 .map_err(|e| stage_err(name, &e))?;
             staged.rows += part.num_rows() as u64;
+            staged.unflushed += part.num_rows();
             staged
                 .writer
                 .write(&part)
                 .map_err(|e| stage_err(name, &e))?;
+            if staged.unflushed >= row_group_rows {
+                staged.flush().map_err(|e| stage_err(name, &e))?;
+            }
         }
         flush_over_budget(&mut layers, budget).map_err(|(name, e)| stage_err(&name, &e))?;
         Ok(())
@@ -520,8 +551,10 @@ fn split(
             staged.pending.publish().map_err(|e| stage_err(&name, &e))?;
             Ok(Staged {
                 name,
-                path: staged.path,
+                path: staged.path.to_path_buf(),
                 rows: staged.rows,
+                planned: true,
+                temp: Some(staged.path),
             })
         })
         .collect::<Result<Vec<_>, LayerColumnError>>()?;
@@ -671,6 +704,7 @@ fn open_staged(
         pending,
         writer,
         rows: 0,
+        unflushed: 0,
     })
 }
 
@@ -693,8 +727,210 @@ fn flush_over_budget(
         if staged.writer.in_progress_size() == 0 {
             return Ok(());
         }
-        staged.writer.flush().map_err(|e| (name.clone(), e))?;
+        staged.flush().map_err(|e| (name.clone(), e))?;
     }
+}
+
+/// A `--layer-column` input split into its layers, with what each layer runs.
+struct Layers {
+    /// The routing column, as the schema spells it.
+    column: String,
+    staged: Vec<Staged>,
+    filtered_rows: u64,
+    /// The layers' own convert options: the gates and the routing column are
+    /// behind them.
+    convert: super::convert::ConvertOptions,
+    /// Where the run's temporary files go.
+    dir: PathBuf,
+    plan: Option<(plan_dir::PlanDir, super::plan_state::Fingerprint)>,
+    geo_version: crate::resolved_schema::GeoVersion,
+    diagnostics: Vec<crate::diagnostics::Diagnostic>,
+}
+
+impl Layers {
+    /// Split `source`, or take the split that `--plan` holds. `options` has its
+    /// columns under their first names.
+    fn of(
+        source: &ConvertSource,
+        options: &TilesOptions,
+        output: &Path,
+    ) -> Result<Self, TilesError> {
+        let asked = options.layer_column.as_deref().unwrap_or_default();
+        let mut convert = options.convert.clone();
+        if let Some(job) = &options.shard {
+            job.apply_selection(&mut convert);
+        }
+        // One zoom range for every layer: `--max-zoom auto` is estimated over
+        // the whole input, as tippecanoe's `-zg` is.
+        let whole = super::tiles::resolve_on_source(
+            source,
+            options.shard.as_ref(),
+            std::borrow::Cow::Owned(convert),
+        )?
+        .into_owned();
+        let file_schema = source
+            .file_schema()
+            .map_err(|e| TilesError::Convert(e.into()))?;
+        let idx = routing_column(&file_schema, asked)?;
+        // The schema's own spelling: the property selection matches names exactly.
+        let column = file_schema.field(idx).name().as_str();
+        // The filter runs once, here, so it may read the routing column and the
+        // layer limit counts only the rows it keeps; the layers skip it.
+        let filter = super::convert::bind_attribute_filter(&whole, &file_schema, &[])
+            .map_err(TilesError::Convert)?;
+        let mut convert = whole.clone();
+        convert.filter = None;
+        for name in [column, asked] {
+            check_knobs(&convert, &options.export, name, Some(&file_schema))?;
+        }
+        convert.properties =
+            stage_columns(source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
+        super::tiles::check_export_columns(source, &convert, &options.export)?;
+        let (geo_version, diagnostics) =
+            provenance(source).map_err(|e| TilesError::Convert(e.into()))?;
+        let plan = plan_dir::PlanDir::of(&whole)
+            .map(|dir| Ok((plan_dir::fingerprint(source, &whole, column, &dir)?, dir)))
+            .transpose()
+            .map_err(|e: TilesError| e)?
+            .map(|(run, dir)| (dir, run));
+
+        let dir = super::tiles::intermediate_dir(options, output);
+        let (staged, filtered_rows) = match &plan {
+            Some((plan_dir::PlanDir::Load(from), run)) => plan_dir::load(from, run)?,
+            Some((plan_dir::PlanDir::Save(to), _)) => {
+                plan_dir::prepare(to, source)?;
+                let (mut staged, filtered) = stage(source, column, (options, &whole), output, to)?;
+                plan_dir::keep(to, &mut staged)?;
+                (staged, filtered)
+            }
+            None => stage(source, column, (options, &whole), output, &dir)?,
+        };
+        log::info!(
+            "[tiles] --layer-column {column:?}: {} layer(s): {}",
+            staged.len(),
+            staged
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(Self {
+            column: column.to_string(),
+            staged,
+            filtered_rows,
+            convert,
+            dir,
+            plan,
+            geo_version,
+            diagnostics,
+        })
+    }
+
+    /// The ordinary `tiles` run of layer `i`.
+    fn options(&self, i: usize, options: &TilesOptions) -> TilesOptions {
+        let mut convert = self.convert.clone();
+        if let Some((dir, _)) = &self.plan {
+            dir.plan_layer(i, &mut convert);
+        }
+        TilesOptions {
+            convert,
+            export: super::export::ExportOptions {
+                // The merged archive's metadata is set once, by the merge.
+                metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
+                ..options.export.clone()
+            },
+            layer_name: Some(self.staged[i].name.clone()),
+            layer_column: None,
+            // The shard plan is for the original input, which it was checked on.
+            shard: options.shard.clone().map(|job| super::tiles::TilesShard {
+                binding: None,
+                ..job
+            }),
+            ..options.clone()
+        }
+    }
+
+    /// Finish a plan directory being written, now that every layer has run.
+    fn finish_plan(&mut self) -> Result<(), TilesError> {
+        match self.plan.take() {
+            Some((plan_dir::PlanDir::Save(dir), run)) => {
+                plan_dir::finish(&dir, run, &self.staged, self.filtered_rows)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// [`split`] `source` by `column` into `to`, once the volume is checked.
+fn stage(
+    source: &ConvertSource,
+    column: &str,
+    (options, convert): (&TilesOptions, &super::convert::ConvertOptions),
+    output: &Path,
+    to: &Path,
+) -> Result<(Vec<Staged>, u64), TilesError> {
+    let schema = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
+    let idx = schema
+        .index_of(column)
+        .expect("the routing column is staged");
+    // Every row, whatever the shard: only `--plan` runs a data shard.
+    let gates = Gates::new(source, &schema, convert).map_err(TilesError::Convert)?;
+    // Warned before the split, which is the first thing to fill the volume.
+    if let Some(msg) = super::tiles::space_preflight(
+        source,
+        gates.row_groups.as_ref(),
+        output,
+        options,
+        super::tiles::CLI_REMEDIES,
+    ) {
+        log::warn!("{msg}");
+    }
+    let row_group_rows = if convert.save_plan.is_some() {
+        plan_dir::ROW_GROUP_ROWS
+    } else {
+        usize::MAX
+    };
+    split(source, &schema, idx, &gates, to, convert, row_group_rows)
+}
+
+fn in_layer(layer: &str, source: TilesError) -> TilesError {
+    TilesError::Layer {
+        layer: layer.to_string(),
+        source: Box::new(source),
+    }
+}
+
+/// `--plan-only` under `--layer-column`: split the input and plan each layer.
+pub(super) fn write_plans(
+    source: &ConvertSource,
+    options: &TilesOptions,
+) -> Result<PlanReport, TilesError> {
+    let dir = options
+        .convert
+        .save_plan
+        .clone()
+        .expect("checked by TilesOptions::validate_for");
+    let start = std::time::Instant::now();
+    let mut layers = Layers::of(source, options, &dir)?;
+    let mut plans = Vec::new();
+    for i in 0..layers.staged.len() {
+        let layer = layers.staged[i].name.clone();
+        let staged = ConvertSource::staged(&layers.staged[i].path);
+        let convert = layers.options(i, options).convert;
+        match super::convert::write_convert_plan_sources(&staged, &convert) {
+            Ok(plan) => plans.push(LayerPlanReport { layer, plan }),
+            Err(e) if super::tiles::convert_produced_nothing(&e) => {
+                layers.staged[i].planned = false;
+            }
+            Err(e) => return Err(in_layer(&layer, TilesError::Convert(e))),
+        }
+    }
+    let mut report =
+        PlanReport::of_layers(plans).ok_or(TilesError::Convert(ConvertError::NoData))?;
+    layers.finish_plan()?;
+    report.path = dir;
+    report.duration_secs = start.elapsed().as_secs_f64();
+    Ok(report)
 }
 
 /// The `--layer-column` run of [`super::tiles::convert_to_pmtiles_observed`]:
@@ -706,182 +942,26 @@ pub(super) fn convert_by_layer(
     input: &TilesInput,
     output: &Path,
     options: &TilesOptions,
-    column: &str,
 ) -> Result<TilesOutcome, TilesError> {
     crate::atomic_output::check_writable(output)?;
     let source = input.source().map_err(TilesError::Convert)?;
     let options = &*super::tiles::with_first_names(&source, options)?;
-    let column = options.layer_column.as_deref().unwrap_or(column);
-    // One zoom range for every layer: `--max-zoom auto` is estimated over
-    // the whole input, as tippecanoe's `-zg` is.
-    let convert = super::tiles::resolve_on_source(
-        &source,
-        None,
-        std::borrow::Cow::Borrowed(&options.convert),
-    )?
-    .into_owned();
-    let file_schema = source
-        .file_schema()
-        .map_err(|e| TilesError::Convert(e.into()))?;
-    let idx = routing_column(&file_schema, column)?;
-    let asked = column;
-    // The schema's own spelling: the property selection matches names exactly.
-    let column = file_schema.field(idx).name().as_str();
-    // The filter runs once, here, so it may read the routing column and the
-    // layer limit counts only the rows it keeps; the layers skip it.
-    let filter = super::convert::bind_attribute_filter(&convert, &file_schema, &[])
-        .map_err(TilesError::Convert)?;
-    let mut convert = convert;
-    convert.filter = None;
-    for name in [column, asked] {
-        check_knobs(&convert, &options.export, name, Some(&file_schema))?;
-    }
-    convert.properties =
-        stage_columns(&source, &convert, idx, filter.as_ref()).map_err(TilesError::Convert)?;
-    super::tiles::check_export_columns(&source, &convert, &options.export)?;
-    let schema = source.schema().map_err(|e| TilesError::Convert(e.into()))?;
-    let idx = schema
-        .index_of(column)
-        .expect("the routing column is staged");
-    let gates = Gates::new(&source, &schema, &options.convert).map_err(TilesError::Convert)?;
-    let (geo_version, input_diagnostics) =
-        provenance(&source).map_err(|e| TilesError::Convert(e.into()))?;
-
-    let dir = super::tiles::intermediate_dir(options, output);
-    // Warned before the split, which is the first thing to fill the volume.
-    if let Some(msg) = super::tiles::space_preflight(
-        &source,
-        gates.row_groups.as_ref(),
-        output,
-        options,
-        super::tiles::CLI_REMEDIES,
-    ) {
-        log::warn!("{msg}");
-    }
-    let (staged, filtered_rows) = split(&source, &schema, idx, &gates, &dir, &options.convert)?;
+    let mut layers = Layers::of(&source, options, output)?;
     drop(source);
-    let retain_overviews = staged.len() > 1 && options.export.has_tile_size_cap();
-    let shared_zooms: Vec<_> = if retain_overviews {
-        (0..=crate::tile::MAX_ZOOM).collect()
-    } else {
-        Vec::new()
-    };
-    log::info!(
-        "[tiles] --layer-column {column:?}: {} layer(s): {}",
-        staged.len(),
-        staged
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    let layer_convert = convert;
-    // The layers log a warning they have in common once (#953).
-    let run = crate::diagnostics::Diagnostics::default();
-    let mut layers = Vec::new();
-    let mut empty_layers = Vec::new();
-    let mut archives: Vec<(Band, Reserved)> = Vec::new();
-    let mut overviews = Vec::new();
-    let mut joint_sources = Vec::new();
-    for layer in staged {
-        let archive =
-            crate::atomic_output::reserve_path(".tylertoo-layer-", ".pmtiles", Some(&dir))
-                .map_err(|source| TilesError::IntermediateCreate {
-                    dir: dir.clone(),
-                    source,
-                })?;
-        let overview =
-            crate::atomic_output::reserve_path(".tylertoo-layer-overview-", ".parquet", Some(&dir))
-                .map_err(|source| TilesError::IntermediateCreate {
-                    dir: dir.clone(),
-                    source,
-                })?;
-        let layer_options = TilesOptions {
-            convert: layer_convert.clone(),
-            export: super::export::ExportOptions {
-                // The merged archive's metadata is set once, by the merge.
-                metadata: crate::pmtiles_metadata::TilesetMetadata::default(),
-                ..options.export.clone()
-            },
-            layer_name: Some(layer.name.clone()),
-            layer_column: None,
-            ..options.clone()
-        };
-        let config = layer_options.validate()?;
-        let staged_input = TilesInput::Path(layer.path.to_path_buf());
-        let in_layer = |e| TilesError::Layer {
-            layer: layer.name.clone(),
-            source: Box::new(e),
-        };
-        let mut retained_export = None;
-        let mut report = match super::tiles::convert_to_pmtiles_retaining_overview(
-            &staged_input,
-            || staged_input.source(),
-            &archive,
-            &config,
-            &mut (),
-            retain_overviews.then_some((&overview, &mut retained_export, shared_zooms.as_slice())),
-            (super::export::AbsentOrder::Warn, &run),
-        ) {
-            Ok(TilesOutcome::Converted(report)) => report,
-            Err(TilesError::Convert(e)) if super::tiles::convert_produced_nothing(&e) => {
-                log::warn!(
-                    "[tiles] layer {:?} has nothing to draw ({e}); left out",
-                    layer.name
-                );
-                empty_layers.push(layer.name);
-                continue;
-            }
-            // Only a shard job ends empty without an error, and
-            // `--layer-column` refuses `--shard`.
-            Ok(other) => {
-                return Err(in_layer(TilesError::Convert(ConvertError::Io(
-                    std::io::Error::other(format!("unexpected outcome {other:?}")),
-                ))))
-            }
-            Err(e) => return Err(in_layer(e)),
-        };
-        if report.export.total_tiles == 0 {
-            log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
-            empty_layers.push(layer.name);
-            continue;
-        }
-        joint_sources.push(if retain_overviews {
-            vec![retained_export.expect("an exported layer has a retained source")]
-        } else {
-            Vec::new()
-        });
-        if retain_overviews {
-            overviews.push(overview);
-        }
-        archives.push((
-            Band::new(
-                archive.to_path_buf(),
-                layer.name.clone(),
-                report.export.min_zoom,
-                report.export.max_zoom,
-            ),
-            archive,
-        ));
-        report.convert.geo_version = geo_version.clone();
-        // Every layer's report is kept until the end: close its loss ledgers'
-        // files, or 64 layers x 17 zooms of them exhaust the descriptor limit.
-        for losses in [&report.convert.source_losses, &report.export.source_losses] {
-            losses
-                .seal()
-                .map_err(|e| in_layer(TilesError::Convert(e.into())))?;
-        }
-        layers.push(LayerReport {
-            layer: layer.name,
-            input_rows: layer.rows,
-            report: *report,
-        });
-    }
-    if archives.is_empty() {
+    let tiled = tile_layers(&mut layers, options)?;
+    if !layers.staged.iter().any(|l| l.planned) {
         return Err(TilesError::Convert(ConvertError::NoData));
     }
-    let bands: Vec<Band> = archives.iter().map(|(band, _)| band.clone()).collect();
+    layers.finish_plan()?;
+    if tiled.archives.is_empty() {
+        // A shard that no layer reaches is as legal as one that no row does.
+        let job = options.shard.as_ref();
+        let job = job.ok_or(TilesError::Convert(ConvertError::NoData))?;
+        return empty_job(job, tiled.input_rows, &layers, output, options);
+    }
+    let bands: Vec<Band> = (tiled.archives.iter())
+        .map(|(band, _)| band.clone())
+        .collect();
     let merged = crate::pyramid::merge_bands_with_sources(
         &bands,
         output,
@@ -890,28 +970,212 @@ pub(super) fn convert_by_layer(
             profile: options.convert.profile,
             metadata: options.export.metadata.clone(),
             // The layers' archives are spooled there already.
-            spill_dir: Some(dir.clone()),
+            spill_dir: Some(layers.dir.clone()),
         },
         &super::export::ExportOptions {
             profile: options.convert.profile,
             ..options.export.clone()
         },
-        &joint_sources,
-        &shared_zooms,
+        &tiled.joint_sources,
+        tiled.shared_zooms,
     )
     .map_err(TilesError::Merge)?;
-    drop(overviews);
+    drop(tiled.overviews);
     Ok(TilesOutcome::Layered(Box::new(LayeredReport {
-        layer_column: column.to_string(),
-        layers,
-        empty_layers,
-        filtered_rows,
+        layer_column: layers.column,
+        layers: tiled.reports,
+        empty_layers: tiled.empty_layers,
+        filtered_rows: layers.filtered_rows,
         total_tiles: merged.total_tiles,
-        diagnostics: input_diagnostics
+        diagnostics: layers
+            .diagnostics
             .into_iter()
             .chain(merged.diagnostics)
             .collect(),
     })))
+}
+
+/// The archive and outcome of a shard job in which every layer came out empty.
+fn empty_job(
+    job: &super::tiles::TilesShard,
+    input_rows: u64,
+    layers: &Layers,
+    output: &Path,
+    options: &TilesOptions,
+) -> Result<TilesOutcome, TilesError> {
+    let (min, max) = match layers.convert.levels {
+        super::convert::LevelPlan::ZoomRange { min_zoom, max_zoom } => (min_zoom, max_zoom),
+        super::convert::LevelPlan::Gsds(_) => (job.pivot_zoom, job.pivot_zoom),
+    };
+    let coarse = job.range.is_none();
+    let empty = super::tiles::EmptyArchive {
+        total_tiles: 0,
+        total_tile_features: 0,
+        input_rows,
+        // Each layer numbers its own rows.
+        source_row_ranges: Vec::new(),
+        diagnostics: layers.diagnostics.clone(),
+        source_losses: crate::diagnostics::SourceLosses::default(),
+        role: job.role,
+        pivot_zoom: job.pivot_zoom,
+        min_zoom: if coarse { min } else { job.pivot_zoom },
+        max_zoom: if coarse {
+            job.pivot_zoom.saturating_sub(1)
+        } else {
+            max
+        },
+        why: "no layer draws a tile here".into(),
+    };
+    super::export::write_empty_archive(
+        output,
+        &layers.staged[0].name,
+        empty.min_zoom,
+        empty.max_zoom,
+        &options.export.metadata,
+        options.export.tile_format,
+    )
+    .map_err(if coarse {
+        TilesError::EmptyCoarseArchive
+    } else {
+        TilesError::EmptyShardArchive
+    })?;
+    Ok(if coarse {
+        TilesOutcome::EmptyCoarse(empty)
+    } else {
+        TilesOutcome::EmptyShard(empty)
+    })
+}
+
+/// What [`tile_layers`] hands the join.
+struct Tiled {
+    archives: Vec<(Band, Reserved)>,
+    reports: Vec<LayerReport>,
+    empty_layers: Vec<String>,
+    /// Rows the layers read.
+    input_rows: u64,
+    joint_sources: Vec<Vec<super::export::JointSource>>,
+    /// Keeps `joint_sources` readable.
+    overviews: Vec<Reserved>,
+    shared_zooms: &'static [u8],
+}
+
+/// Run each layer's own convert and export.
+fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, TilesError> {
+    const ZOOMS: [u8; crate::tile::MAX_ZOOM as usize + 1] = {
+        let mut zooms = [0; crate::tile::MAX_ZOOM as usize + 1];
+        let mut z = 0;
+        while z < zooms.len() {
+            zooms[z] = z as u8;
+            z += 1;
+        }
+        zooms
+    };
+    let retain_overviews = layers.staged.len() > 1 && options.export.has_tile_size_cap();
+    let mut tiled = Tiled {
+        archives: Vec::new(),
+        reports: Vec::new(),
+        empty_layers: Vec::new(),
+        input_rows: 0,
+        joint_sources: Vec::new(),
+        overviews: Vec::new(),
+        shared_zooms: if retain_overviews { &ZOOMS } else { &[] },
+    };
+    // The layers log a warning they have in common once (#953).
+    let run = crate::diagnostics::Diagnostics::default();
+    let reserve = |prefix, suffix| {
+        crate::atomic_output::reserve_path(prefix, suffix, Some(&layers.dir)).map_err(|source| {
+            TilesError::IntermediateCreate {
+                dir: layers.dir.clone(),
+                source,
+            }
+        })
+    };
+    let mut unplanned = Vec::new();
+    for (i, layer) in layers.staged.iter().enumerate() {
+        if !layer.planned {
+            tiled.empty_layers.push(layer.name.clone());
+            continue;
+        }
+        let archive = reserve(".tylertoo-layer-", ".pmtiles")?;
+        let overview = reserve(".tylertoo-layer-overview-", ".parquet")?;
+        let layer_options = layers.options(i, options);
+        let config = layer_options.validate()?;
+        let in_layer = |e| in_layer(&layer.name, e);
+        let mut retained_export = None;
+        let mut report = match super::tiles::convert_to_pmtiles_retaining_overview(
+            &TilesInput::Path(layer.path.clone()),
+            || Ok(ConvertSource::staged(&layer.path)),
+            &archive,
+            &config,
+            &mut (),
+            retain_overviews.then_some((&overview, &mut retained_export, tiled.shared_zooms)),
+            (super::export::AbsentOrder::Warn, &run),
+        ) {
+            Ok(TilesOutcome::Converted(report)) => report,
+            Ok(TilesOutcome::EmptyShard(empty) | TilesOutcome::EmptyCoarse(empty)) => {
+                tiled.empty_layers.push(layer.name.clone());
+                tiled.input_rows += empty.input_rows;
+                continue;
+            }
+            Err(TilesError::Convert(e)) if super::tiles::convert_produced_nothing(&e) => {
+                log::warn!(
+                    "[tiles] layer {:?} has nothing to draw ({e}); left out",
+                    layer.name
+                );
+                unplanned.push(i);
+                tiled.empty_layers.push(layer.name.clone());
+                continue;
+            }
+            Ok(other) => {
+                return Err(in_layer(TilesError::Convert(ConvertError::Io(
+                    std::io::Error::other(format!("unexpected outcome {other:?}")),
+                ))))
+            }
+            Err(e) => return Err(in_layer(e)),
+        };
+        tiled.input_rows += report.convert.input_rows as u64;
+        if report.export.total_tiles == 0 {
+            if options.shard.is_none() {
+                log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
+            }
+            tiled.empty_layers.push(layer.name.clone());
+            continue;
+        }
+        tiled.joint_sources.push(if retain_overviews {
+            vec![retained_export.expect("an exported layer has a retained source")]
+        } else {
+            Vec::new()
+        });
+        if retain_overviews {
+            tiled.overviews.push(overview);
+        }
+        tiled.archives.push((
+            Band::new(
+                archive.to_path_buf(),
+                layer.name.clone(),
+                report.export.min_zoom,
+                report.export.max_zoom,
+            ),
+            archive,
+        ));
+        report.convert.geo_version = layers.geo_version.clone();
+        // Every layer's report is kept until the end: close its loss ledgers'
+        // files, or 64 layers x 17 zooms of them exhaust the descriptor limit.
+        for losses in [&report.convert.source_losses, &report.export.source_losses] {
+            losses
+                .seal()
+                .map_err(|e| in_layer(TilesError::Convert(e.into())))?;
+        }
+        tiled.reports.push(LayerReport {
+            layer: layer.name.clone(),
+            input_rows: layer.rows,
+            report: *report,
+        });
+    }
+    for i in unplanned {
+        layers.staged[i].planned = false;
+    }
+    Ok(tiled)
 }
 
 #[cfg(test)]
@@ -1067,26 +1331,10 @@ mod tests {
     fn refuses_options_a_layer_run_cannot_honour() {
         let base = options("crop");
         type Edit = Box<dyn FnOnce(&mut TilesOptions)>;
-        let cases: [(&str, Edit); 6] = [
+        let cases: [(&str, Edit); 4] = [
             (
                 "--layer-name",
                 Box::new(|o| o.layer_name = Some("x".into())),
-            ),
-            (
-                "--shard",
-                Box::new(|o| {
-                    o.shard = Some(crate::overview::tiles::TilesShard::new(
-                        crate::shard::ShardRole::Coarse,
-                        None,
-                        2,
-                        "0",
-                        None,
-                    ))
-                }),
-            ),
-            (
-                "--save-plan",
-                Box::new(|o| o.convert.save_plan = Some("p".into())),
             ),
             (
                 "--keep-overview",
@@ -1163,7 +1411,16 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let windows = &super::super::read::ROLLING_WINDOWS_READ;
         windows.store(0, std::sync::atomic::Ordering::Relaxed);
-        let (staged, dropped) = split(&source, &schema, idx, &gates, dir.path(), &convert).unwrap();
+        let (staged, dropped) = split(
+            &source,
+            &schema,
+            idx,
+            &gates,
+            dir.path(),
+            &convert,
+            usize::MAX,
+        )
+        .unwrap();
         super::super::convert::TEST_ROLLING_WINDOW.set(None);
         assert_eq!(windows.load(std::sync::atomic::Ordering::Relaxed), 2);
         let total: u64 = staged.iter().map(|s| s.rows).sum();

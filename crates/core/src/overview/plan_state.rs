@@ -295,7 +295,7 @@ impl Fingerprint {
         // Footer facts (rows, row groups) per part: free, and — unlike
         // `fs::metadata` — available for remote objects too (#511).
         let footer = source.part_row_counts()?;
-        let inputs = parts
+        let mut inputs: Vec<InputFingerprint> = parts
             .iter()
             .enumerate()
             .map(|(i, part)| {
@@ -326,6 +326,14 @@ impl Fingerprint {
                 }
             })
             .collect();
+        if source.is_staged() {
+            for part in &mut inputs {
+                part.mtime_nanos = None;
+                if let Some(name) = Path::new(&part.path).file_name() {
+                    part.path = name.to_string_lossy().into_owned();
+                }
+            }
+        }
         warn_remote_binding(source, flag);
         Ok(Fingerprint {
             tylertoo_version: env!("CARGO_PKG_VERSION").to_string(),

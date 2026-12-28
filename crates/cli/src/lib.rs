@@ -1033,6 +1033,15 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
             )
         }
     );
+    for layer in &report.layers {
+        say!(
+            "  layer {:?}: {} row(s) → {} feature(s), {} level(s)",
+            layer.layer,
+            format_number(layer.plan.input_rows as u64),
+            format_number(layer.plan.input_features as u64),
+            layer.plan.levels.len(),
+        );
+    }
     // The provenance an operator most often wants to check before spending
     // shard hours: which column decided every cell winner, and the ladder.
     say!(

@@ -2726,6 +2726,7 @@ pub(crate) fn write_plan_streaming(
         assign_secs: plan.assign_wall.as_secs_f64(),
         duration_secs: start.elapsed().as_secs_f64(),
         remote_fetch: super::convert::log_remote_fetch(source),
+        layers: Vec::new(),
     })
 }
 
