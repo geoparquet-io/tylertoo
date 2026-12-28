@@ -43,10 +43,9 @@ license:
   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 planetiler (https://github.com/onthegomap/planetiler), Apache License 2.0,
-Copyright 2021 Michael Barry and Planetiler Contributors, is a secondary
-reference. Line coalescing in crates/core/src/overview/coalesce.rs follows
-the behavior of its mergeLineStrings. tylertoo contains no planetiler source
-code.
+Copyright 2021 Michael Barry and Planetiler Contributors. Line coalescing in
+crates/core/src/overview/coalesce.rs follows the behavior of its
+mergeLineStrings. tylertoo contains no planetiler source code.
 
 
 EPSG Geodetic Parameter Dataset
