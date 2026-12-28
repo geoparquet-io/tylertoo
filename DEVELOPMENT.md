@@ -222,15 +222,17 @@ the label stays:
 - `codspeed` counts instructions, for CPU changes.
 - `benchmark` measures wall time, for threading, I/O, or memory changes. It
   fails when a bench is at least 10% slower at the low end of its confidence
-  interval.
+  interval, or 50% for a bench under `[noisy]` in `ci/exemptions.toml`.
 
 To run the wall-time comparison locally:
 
 ```bash
 scripts/criterion_compare.sh origin/main
+mapfile -t globs < <(scripts/bench_list.py noisy)
 uv run python scripts/criterion_gate.py --check \
   --criterion-dir target/criterion-compare \
-  --baseline base --warn 10 --fail 10
+  --baseline base --warn 10 --fail 10 \
+  "${globs[@]/#/--noisy=}" --noisy-fail 50
 ```
 
 `benchmarks/valve_guard.py` runs nightly on the 64-core host. It fails when

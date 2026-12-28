@@ -8,7 +8,7 @@ set -e
 STAGED=$(git diff --cached --name-only)
 staged() { printf '%s\n' "$STAGED" | grep -qE "$1"; }
 
-if staged '\.rs$|(^|/)Cargo\.(toml|lock)$|^(clippy|rustfmt)\.toml$|^\.cargo/'; then
+if staged '\.rs$|(^|/)Cargo\.(toml|lock)$|\.proto$|^(clippy|\.rustfmt)\.toml$|^\.cargo/'; then
 echo "Running cargo fmt check..."
 if ! cargo fmt --all -- --check 2>/dev/null; then
     echo ""
@@ -54,8 +54,8 @@ if ! scripts/lint-prose.sh --staged; then
 fi
 echo "Prose lint passed!"
 
-if ! scripts/ci/check_doc_size.py; then
-    exit 1
+if staged '^(AGENTS|CONTRIBUTING|DEVELOPMENT)\.md$|^scripts/ci/check_doc_size\.py$'; then
+    scripts/ci/check_doc_size.py
 fi
 
 if staged '(^|/)Cargo\.(toml|lock)$|^\.cz\.toml$|^crates/python/(pyproject\.toml|uv\.lock)$'; then
