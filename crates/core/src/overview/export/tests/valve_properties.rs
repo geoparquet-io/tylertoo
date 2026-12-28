@@ -666,8 +666,17 @@ fn any_layered_build_tells_what_its_tiles_lost() {
 
 /// `members` drawn whole, and in `share` of the size that takes.
 fn whole_and_fitted(members: &[Member], share: f64) -> (Vec<Shown>, Vec<Shown>, ValveTally) {
+    whole_and_fitted_at(4096, members, share)
+}
+
+fn whole_and_fitted_at(
+    extent: u32,
+    members: &[Member],
+    share: f64,
+) -> (Vec<Shown>, Vec<Shown>, ValveTally) {
     let encode = |tile_size_limit| {
         let options = ExportOptions {
+            extent,
             tile_size_limit,
             compressed_tile_size_limit: None,
             ..Default::default()
@@ -756,6 +765,38 @@ fn dissolved_pieces_are_compact() {
         .collect();
     let (_, tile, valve) = whole_and_fitted(&pile, 0.005);
     assert_eq!((tile.len(), valve.merged, valve.over_limit), (1, 499, 0));
+}
+
+/// An outline too long to look for its cells goes by its box, and the tile
+/// around it still fits.
+#[test]
+fn a_tall_zigzag_is_fitted_among_squares() {
+    let (w, n, e, s) = {
+        let b = bounds();
+        (b.lng_min, b.lat_max, b.lng_max, b.lat_min)
+    };
+    // A comb of 2,200 teeth as tall as the tile: 4,400 edges.
+    let at = |i: i32| w + (e - w) * f64::from(i) / 4_400.0;
+    let teeth = (0..4_400).map(|i| {
+        (
+            at(i),
+            if i / 2 % 2 == 0 {
+                n
+            } else {
+                s + (n - s) * 0.01
+            },
+        )
+    });
+    let comb = geo::Polygon::new(teeth.chain([(e, s), (w, s)]).collect(), vec![]);
+    let mut members = coverage(|x, _| vec![("kind".into(), PropertyValue::UInt(u64::from(x / 8)))]);
+    members.push(member(1_024, comb.into(), vec![]));
+    let (whole, tile, valve) = whole_and_fitted_at(1 << 16, &members, 0.6);
+    assert_eq!(whole.len(), 1_025);
+    assert!(
+        valve.merged > 500 && valve.dropped + valve.over_limit == 0,
+        "{valve:?}"
+    );
+    assert!(tile.iter().any(|f| f.values.is_empty()), "the comb is gone");
 }
 
 /// #939: the drop valve leaves no long run of consecutive rows out, whatever

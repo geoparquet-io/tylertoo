@@ -238,6 +238,10 @@ pub(crate) fn parts(commands: &[u32]) -> Vec<Vec<(i32, i32)>> {
     all
 }
 
+/// [`EncodedFeatureGeometry::cells`] holds no more crossings than this, 16 MB.
+/// Only an outline far finer than the cells has as many.
+const MOST_CROSSINGS: usize = 1 << 20;
+
 impl EncodedFeatureGeometry {
     /// The box of what it draws, in tile units: `[x0, y0, x1, y1]`.
     pub(crate) fn drawn_box(&self) -> Option<[i32; 4]> {
@@ -257,7 +261,8 @@ impl EncodedFeatureGeometry {
     pub(crate) const CELLS: usize = 256 * 256;
 
     /// The cells whose centre the polygons it draws cover, in runs along the
-    /// rows: of 256 a side of the tile.
+    /// rows: of 256 a side of the tile. No cells if the outlines cross more
+    /// rows than [`MOST_CROSSINGS`].
     pub(crate) fn cells(&self, extent: u32) -> Vec<std::ops::Range<usize>> {
         const SIDE: f64 = 256.0;
         let Self::Parts(parts) = self else {
@@ -267,18 +272,28 @@ impl EncodedFeatureGeometry {
         for (commands, _) in parts {
             decode_polygons(commands, &mut polygons);
         }
-        // Where the outlines cross the middle of each row of cells.
-        let mut crossings: Vec<(usize, f64)> = Vec::new();
         let at = |v: i32| f64::from(v) * SIDE / f64::from(extent) - 0.5;
         // The cells with their centre in `[a, b)`.
         let between = |a: f64, b: f64| {
             let whole = |v: f64| v.ceil().clamp(0.0, SIDE) as usize;
             whole(a)..whole(b)
         };
-        for edge in polygons.iter().flatten().flat_map(|ring| ring.windows(2)) {
-            let [a, b] = [edge[0], edge[1]].map(|(x, y)| (at(x), at(y)));
-            let (a, b) = if a.1 < b.1 { (a, b) } else { (b, a) };
-            for row in between(a.1, b.1) {
+        let edges = || {
+            let edges = polygons.iter().flatten().flat_map(|ring| ring.windows(2));
+            edges.map(|edge| {
+                let [a, b] = [edge[0], edge[1]].map(|(x, y)| (at(x), at(y)));
+                let (a, b) = if a.1 < b.1 { (a, b) } else { (b, a) };
+                (a, b, between(a.1, b.1))
+            })
+        };
+        let count = edges().map(|(.., rows)| rows.len()).sum();
+        if count > MOST_CROSSINGS {
+            return Vec::new();
+        }
+        // Where the outlines cross the middle of each row of cells.
+        let mut crossings: Vec<(usize, f64)> = Vec::with_capacity(count);
+        for (a, b, rows) in edges() {
+            for row in rows {
                 let along = (row as f64 - a.1) / (b.1 - a.1);
                 crossings.push((row, a.0 + along * (b.0 - a.0)));
             }
@@ -778,6 +793,20 @@ mod tests {
                 assert!(grown.abs() < 0.05, "{grown:+.3} of the area at {gap}");
             }
         }
+    }
+
+    /// A zigzag of tall edges crosses every row at each: past a limit its cells
+    /// are not looked for, or 100,000 edges would take 400 MB.
+    #[test]
+    fn the_cells_of_an_outline_take_bounded_memory() {
+        let cells = |edges: i32| {
+            let mut ring: TileRing = (0..edges).map(|i| (i, i % 2 * 4096)).collect();
+            ring.push(ring[0]);
+            let commands = super::super::encode_finalized(&[vec![ring]]);
+            EncodedFeatureGeometry::Parts(vec![(commands, GeomType::Polygon)]).cells(4096)
+        };
+        assert!(!cells(4_000).is_empty());
+        assert!(cells(4_200).is_empty() && cells(100_000).is_empty());
     }
 
     /// Polygons touch if they share a point, not if only their boxes do.

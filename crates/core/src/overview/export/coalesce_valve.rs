@@ -525,8 +525,9 @@ impl Alike {
             }
         }
 
-        // What is in the middle of no cell is as large as its box. On a grid
-        // coarser than the cells one counts as a unit.
+        // What is in the middle of no cell, or has too long an outline to
+        // tell, is as large as its box. On a grid coarser than the cells one
+        // counts as a unit.
         let cell = (grid as u64 / 256).max(1).pow(2);
         let weigh = |(i, painted): (usize, Option<Weight>)| {
             let (width, height) = size(i);
