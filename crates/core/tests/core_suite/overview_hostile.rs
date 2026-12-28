@@ -1754,11 +1754,11 @@ fn entry_zoom_ladder_ignores_rejected_rows() {
     );
 }
 
-/// #428: NaN is how plenty of sources spell nodata in a float column, and one
-/// in the `--sort-key` column makes `Priority::beats` answer false in BOTH
-/// directions — not a strict weak order. The row that holds a cell then keeps
-/// it whatever its key says, and the `sort_by`s built on the same comparator
-/// are free to permute, which breaks byte-identity between runs.
+/// #428: NaN is how plenty of sources spell nodata in a float column. Compared
+/// raw, one in the `--sort-key` column would make `Priority::beats` answer false
+/// in BOTH directions, which is not a strict weak order. The row that holds a
+/// cell would then keep it whatever its key says, and the sorts built on the
+/// same comparator could permute between runs.
 ///
 /// A NaN-keyed feature must be treated as KEYLESS — ranked with the rows that
 /// have no key at all — and never dropped: it is a feature with an unrankable

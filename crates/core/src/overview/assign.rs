@@ -1017,7 +1017,7 @@ impl Priority {
             return self.diag_sq > other.diag_sq;
         }
         // 3. larger stable hash wins. Eager, not computed here on a tie — see
-        //    the note on `Priority` for the measurement that settled that.
+        //    the note on `Priority` for why.
         if self.hash != other.hash {
             return self.hash > other.hash;
         }

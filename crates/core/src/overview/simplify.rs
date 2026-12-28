@@ -301,8 +301,8 @@ pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// interchangeable (#407). The floor binds only when a level's GSD is
 /// under one tile unit, as at a large `--gsd-base`.
 ///
-/// `--simplify-factor` does not size it (#745): lowering the factor would
-/// shrink the square and empty dense areas at middle zooms.
+/// `--simplify-factor` does not size it (#745). If it did, lowering the factor
+/// would shrink the square and empty dense areas at middle zooms.
 ///
 /// `0.0` only for a non-positive GSD.
 ///
