@@ -206,8 +206,7 @@ impl CellSystem {
     }
 
     /// The finest resolution whose cells all draw at `zoom` in tiles of
-    /// `extent` units. One past it, some are under a unit wide and collapse:
-    /// measured in all four systems, five zooms finer at an extent of 4096.
+    /// `extent` units. One past it, some are under a unit wide and collapse.
     pub(crate) fn finest_drawn(self, zoom: u8, extent: u32) -> u8 {
         let finer = extent.max(1).ilog2() as i8 - 7;
         let zoom = zoom as i8 + finer;
