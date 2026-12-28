@@ -2413,8 +2413,8 @@ pub enum ConvertError {
     },
     /// A cluster's sum is past the 64-bit integers.
     #[error(
-        "the sum of accumulate-attribute column {name:?} over a cluster is outside the range \
-         of {data_type}; cast the column to DOUBLE"
+        "the sum of accumulate-attribute column {name:?} over a cluster is at or past the \
+         limit of {data_type}; cast the column to DOUBLE"
     )]
     #[non_exhaustive]
     AccumulateSumOverflow {
