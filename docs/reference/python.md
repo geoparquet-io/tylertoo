@@ -315,8 +315,10 @@ pyramid(
     tile_size_limit: int | Literal['auto'] | None = "auto",
     feature_order: Literal['input'] | str = "input",
     work_dir: str | os.PathLike[str] | None = None,
-    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
+    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean', 'pct_cell']] | None = None,
     cluster_categories: str | None = None,
+    cell_column: str | None = None,
+    weight_column: str | None = None,
     allow_missing_zooms: bool = False,
     name: str | None = None,
     description: str | None = None,
@@ -351,14 +353,16 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 
 ### Parameters
 
-* `bands`: Band specs as `"LO-HI:[SYSTEM:]INPUT[:LAYER]"`, such as `"0-7:countries.parquet:admin"`. `INPUT` is a GeoParquet source or a PMTiles archive for zooms `LO` to `HI`; `LAYER` defaults to the input's file stem. See the [pyramid command](https://geoparquet-io.github.io/tylertoo/reference/cli/#tylertoo-pyramid) for the `LO-HI=[SYSTEM=]INPUT[=LAYER]` form. Omit `SYSTEM` to tile the input; `grid`, `h3`, `s2`, or `a5` aggregates GeoParquet features into cells per zoom, counting each feature at its centroid. An input named `grid`, `h3`, `s2`, or `a5` needs a path prefix, such as `./h3`. Cells cover about a 4x4-pixel block of a 256-pixel tile at the equator. Grid uses zoom + 6 (capped at 30); the other systems choose resolutions by equatorial cell area. Each feature counts in the cell holding its centroid at every zoom. Each row has a `cell` id token and `point_count`. Cell tables are tiled verbatim, even with `generalize=True`. Cell bands require GeoParquet, not PMTiles, and reject the convert filter and bbox options.
+* `bands`: Band specs as `"LO-HI:[SYSTEM:]INPUT[:LAYER]"`, such as `"0-7:countries.parquet:admin"`. `INPUT` is a GeoParquet source or a PMTiles archive for zooms `LO` to `HI`; `LAYER` defaults to the input's file stem. See the [pyramid command](https://geoparquet-io.github.io/tylertoo/reference/cli/#tylertoo-pyramid) for the `LO-HI=[SYSTEM=]INPUT[=LAYER]` form. Omit `SYSTEM` to tile the input; `grid`, `h3`, `s2`, or `a5` aggregates GeoParquet features into cells per zoom, counting each feature at its centroid. An input named `grid`, `h3`, `s2`, or `a5` needs a path prefix, such as `./h3`. Use `SYSTEM@RES` (for example, `"0-5:h3@4:cells.parquet"`) to draw resolution `RES` at every zoom, including for raw features; with `cell_column`, `RES` cannot be finer than the input cells. Cells cover about a 4x4-pixel block of a 256-pixel tile at the equator. Grid uses zoom + 6 (capped at 30); the other systems choose resolutions by equatorial cell area. Each feature counts in the cell holding its centroid at every zoom. Each row has a `cell` id token and `point_count`. Cell tables are tiled verbatim, even with `generalize=True`. Cell bands require GeoParquet, not PMTiles, and reject the convert filter and bbox options.
 * `output`: PMTiles archive to write.
 * `generalize`: Generalize each GeoParquet band, as `overview()` does. By default each band is tiled verbatim, keeping every feature, for input already made for its zooms.
 * `tile_size_limit`: Maximum raw tile size in bytes for bands tiled here; `"auto"`, `0` and `None` are no limit, so every feature is kept.
 * `feature_order`: Paint order within a tile for GeoParquet bands; see `export_pmtiles()`. A band without that column keeps input order, with a warning.
 * `work_dir`: Directory for temporary per-band files, deleted after the build, or `None` for the system temporary directory.
-* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name.
+* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name. With `cell_column` and `h3` or `a5`, use `{"pct_area": "pct_cell"}` to aggregate child-cell area percentages as `sum(value * child area) / parent area`.
 * `cluster_categories`: Column to count by category in every cell band; requires a cell band. Writes `COL:label` count columns for the top categories plus `other`, ranked as in `tiles()`. Zero counts are null.
+* `cell_column`: Read all cell-band inputs as cell tables, rolling rows up by IDs in this column without reading geometry. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid `res/x/y` strings. Null IDs are skipped with a warning. Finer zooms draw input cells. Tiles retain this column's name instead of `cell`, with IDs written as string tokens.
+* `weight_column`: Integer column of row weights for all cell bands. Null counts as 0; negative values raise an error. Counts sum weights and retain this column's name instead of `point_count`. Weights affect `mean` and category counts, not `sum`, `min`, or `max`; `cell_column` is optional.
 * `allow_missing_zooms`: Accept a pre-tiled band with fewer zooms than declared. Missing zooms render empty.
 * `name`: The output's tileset name. Unset, the PMTiles bands' name is kept when they agree and left out when they don't.
 * `description`: Description for the output, inherited the same way.

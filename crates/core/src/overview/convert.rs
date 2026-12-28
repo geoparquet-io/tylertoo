@@ -527,6 +527,10 @@ pub struct ConvertOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "cli", arg(skip))]
     pub(crate) max_zoom_unset: bool,
+    /// The input is a cell table this run wrote, which no one can sort.
+    #[serde(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) cell_table: bool,
     /// The zoom thinning counts from when it is coarser than the plan's
     /// `max_zoom`: the assignment, the density budget and coalescing treat it
     /// as their finest level. From it down, every level keeps every feature as
@@ -1118,6 +1122,7 @@ with_setters!(ConvertOptions {
     overview_codec,
     shard_buffer_margin_only,
     max_zoom_unset,
+    cell_table,
     thinning_base_zoom,
 });
 
@@ -1521,6 +1526,14 @@ impl ConvertOptions {
         self
     }
 
+    /// These options for tiling a cell table as it is.
+    pub(crate) fn for_cell_table(self) -> Self {
+        Self {
+            cell_table: true,
+            ..self.verbatim()
+        }
+    }
+
     /// [`Self::coalesce_max_level_rows`], or its default for the profile.
     pub(super) fn coalesce_ceiling(&self) -> usize {
         self.coalesce_max_level_rows.unwrap_or(match self.profile {
@@ -1879,6 +1892,7 @@ impl Default for ConvertOptions {
             },
             auto_max_zoom: false,
             max_zoom_unset: false,
+            cell_table: false,
             thinning_base_zoom: None,
             assign: AssignConfig::default(),
             entry_zoom: None,
@@ -2398,6 +2412,17 @@ pub enum ConvertError {
         /// What is wrong with it.
         problem: String,
     },
+    /// A `--cell-column` or `--weight-column` a cell band cannot use (#945).
+    #[error("{option} {name:?} {problem}")]
+    #[non_exhaustive]
+    CellTableColumn {
+        /// The option that names the column.
+        option: &'static str,
+        /// The requested column name.
+        name: String,
+        /// What is wrong with it.
+        problem: String,
+    },
     /// An `--accumulate-attribute` column is not present in the input schema.
     #[error("accumulate-attribute column {name:?} not found in input schema")]
     #[non_exhaustive]
@@ -2789,6 +2814,16 @@ impl From<tylertoo_io::ParquetError> for ConvertError {
     }
 }
 
+impl ConvertError {
+    pub(super) fn cell_table_column(option: &'static str, name: &str, problem: String) -> Self {
+        Self::CellTableColumn {
+            option,
+            name: name.to_string(),
+            problem,
+        }
+    }
+}
+
 impl crate::error::Classify for ConvertError {
     /// [`ErrorKind::Usage`](crate::error::ErrorKind::Usage) is an option
     /// refused before any input was read ([`ConvertOptions::validate`]'s
@@ -2817,6 +2852,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::SortKeyColumnMissing { .. }
             | ConvertError::ClassRankColumnMissing { .. }
             | ConvertError::ClassRankColumnNotString { .. }
+            | ConvertError::CellTableColumn { .. }
             | ConvertError::AccumulateColumnMissing { .. }
             | ConvertError::AccumulateColumnNotNumeric { .. }
             | ConvertError::AccumulateSumOverflow { .. }
@@ -3355,7 +3391,7 @@ pub fn parse_class_rank(spec: &str) -> Result<ClassRanking, String> {
 }
 
 /// Parse an `--accumulate-attribute` spec: `COL:OP` with OP one of
-/// `sum`, `max`, `min`, `mean` (case-insensitive).
+/// `sum`, `max`, `min`, `mean`, `pct_cell` (case-insensitive).
 ///
 /// # Errors
 ///
@@ -3376,7 +3412,7 @@ pub fn parse_accumulate(spec: &str) -> Result<crate::overview::cluster::Accumula
     let op = AccumulateOp::parse(op.trim()).ok_or_else(|| {
         format!(
             "invalid --accumulate-attribute '{spec}': unknown op {:?} \
-             (expected sum, max, min, or mean)",
+             (expected sum, max, min, mean, or, for a pyramid's cell tables, pct_cell)",
             op.trim()
         )
     })?;
@@ -3837,6 +3873,8 @@ mod ladder_adjustment_tests {
 /// otherwise produce a structurally valid file that is not what was asked for,
 /// which is harder to notice than an error.
 fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError> {
+    // A cluster has no area to be a percentage of.
+    super::cells::check_pct_cell(&options.accumulate, None)?;
     // Aggregation is meaningless without clustering.
     if !options.accumulate.is_empty() && !options.cluster {
         return Err(ConvertError::AccumulateWithoutCluster);
@@ -12083,6 +12121,16 @@ mod tests {
         assert_eq!(s.op, AccumulateOp::Min);
         let s = parse_accumulate("x:max").unwrap();
         assert_eq!(s.op, AccumulateOp::Max);
+
+        let s = parse_accumulate("x:pct_cell").unwrap();
+        assert_eq!(s.op, AccumulateOp::PctCell);
+        let options = ConvertOptions {
+            cluster: true,
+            accumulate: vec![s],
+            ..Default::default()
+        };
+        let err = validate_options(&options).unwrap_err().to_string();
+        assert!(err.contains("pct_cell needs --cell-column"), "{err}");
 
         assert!(parse_accumulate("population").is_err(), "missing op");
         assert!(parse_accumulate(":sum").is_err(), "empty column");
