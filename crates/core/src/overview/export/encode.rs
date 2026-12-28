@@ -1350,7 +1350,10 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
         })
     });
     for layer in built {
-        bytes.extend_from_slice(&layer.data);
+        // A layer's own export writes no tile where nothing is drawn.
+        if layer.features > 0 {
+            bytes.extend_from_slice(&layer.data);
+        }
         out.features += layer.features;
         outlines += layer.outline_share * layer.data.len() as f64;
         out.unencodable += layer.unencodable;

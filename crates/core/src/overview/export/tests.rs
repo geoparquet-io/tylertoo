@@ -9913,6 +9913,37 @@ fn joined_layer_encoder_groups_members_once() {
     );
 }
 
+/// Its own export has no tile there, so whether a layer reached the join must
+/// not show: a shard may not hold that layer at all.
+#[test]
+fn joined_tile_leaves_out_a_layer_that_draws_nothing() {
+    let speck = Member {
+        layer: 1,
+        id: Some(1),
+        geom: placed(&rect_polygon(1.0, 1.0, 1.001, 1.001)),
+        ..point_member(1.0, 1.0, 1)
+    };
+    let layers = ["drawn", "speck"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
+    let build = |members: &[Member]| {
+        build_tile_layers(
+            &test_gzip_cache(),
+            &layers,
+            members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions::default(),
+            &[],
+            &crate::diagnostics::Diagnostics::silent(),
+        )
+    };
+    let alone = build(&[point_member(0.0, 0.0, 0)]);
+    let joined = build(&[point_member(0.0, 0.0, 0), speck]);
+    assert_eq!(joined.quantized, 1, "the speck collapses");
+    assert_eq!(joined.data, alone.data);
+}
+
 /// A wave's runs go to their partitions, in order.
 #[test]
 fn wave_buckets_hold_their_partitions_runs() {
