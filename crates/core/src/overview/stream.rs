@@ -4040,9 +4040,8 @@ fn pass1_memory_json(r: super::convert::Pass1MemoryReport) -> serde_json::Value 
 /// per-phase maxima (a JSON object, so key-sorted: `serde_json` is built
 /// without `preserve_order`), plus the #627 figures: the sampled anonymous
 /// peaks, each phase boundary's anon/file/shmem split, and its cgroup v2
-/// accounting (objects that are empty where the source is unreadable)
-/// — see `context/PROFILING.md` for the
-/// exact contrast with the boundary-sampled `peak_rss_mib` next to it. `null`
+/// accounting (objects that are empty where the source is unreadable).
+/// `null`
 /// only when the sampler never ran (profiling off), which in practice never
 /// happens here since the whole dump is a no-op then.
 fn rss_sampler_json(report: &Option<RssSamplerReport>) -> serde_json::Value {
@@ -4233,7 +4232,7 @@ fn nanos_secs(cell: &atomic::AtomicU64) -> f64 {
 /// a level's wall time under parallelism, and never double-counts through
 /// nested `par_iter`s or work stealing. Work these windows do not cover (the
 /// per-tile member sort before encode, channel waits, rayon scheduling) is
-/// uncounted, not mis-attributed. See `context/PROFILING.md`.
+/// uncounted, not mis-attributed.
 #[derive(Default)]
 #[expect(
     clippy::disallowed_types,
@@ -4505,9 +4504,7 @@ pub(super) struct ExportProfileJsonInputs<'a> {
 
 /// Append a SECOND JSON line to `TYLERTOO_PROFILE_JSON`, if set, for the
 /// export phase — the export-side analogue of [`write_profile_json`] (#535).
-/// See `context/PROFILING.md`'s "Two JSONL lines for one `tiles` run" section
-/// for why this is a second line rather than merged into convert's object;
-/// the two are paired by their shared `run_id`. Same best-effort contract as
+/// The two are paired by their shared `run_id`. Same best-effort contract as
 /// [`write_profile_json`]: an unset/blank env var is a no-op, an open/write
 /// error is only logged, and this can never fail (or otherwise affect the
 /// bytes of) an export. Only a SUCCESSFUL export reaches this.
@@ -8330,8 +8327,7 @@ pub(super) mod tests {
     /// Before the fix the two sample sets were disjoint: a boundary sample
     /// taken between two background ticks (any run shorter than the
     /// interval, or a spike the boundary happened to land on) could exceed
-    /// the "true" peak, and `context/PROFILING.md` had to tell readers the two
-    /// numbers were not comparable.
+    /// the "true" peak.
     #[test]
     fn rss_tracker_true_peak_is_never_below_the_boundary_peak() {
         let sampler = RssSampler::start_if_with_interval(true, "a", Duration::from_secs(30))

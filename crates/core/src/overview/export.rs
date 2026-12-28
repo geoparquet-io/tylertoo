@@ -35,7 +35,7 @@
 //!    spill-backed `MemberStore` that its waves drain (#740), and the coarse
 //!    levels share one read: see "Pass-2 member store" below.
 //!
-//! ## What this deliberately does NOT do (per `context/archive/CARRYOVER.md`)
+//! ## What this deliberately does NOT do
 //!
 //! - **No global cross-zoom external sort / per-tile fan-out.** Tiling is done
 //!   one zoom at a time, one tile partition at a time; each partition is
@@ -216,7 +216,7 @@ pub(crate) const DEFAULT_EXTENT: u32 = 4096;
 
 /// Default per-tile edge buffer, in tile pixels: tippecanoe's `-b 5`
 /// (`main.cpp:3193`). Was 8 until the 5 px buffer was measured 1.7-4.8%
-/// smaller with nothing inside the tile changed (`corpus/SWEEPS.md`).
+/// smaller with nothing inside the tile changed.
 pub(crate) const DEFAULT_TILE_BUFFER_PX: u32 = 5;
 
 /// The finest-zoom simplification factor lines get when

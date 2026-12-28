@@ -85,7 +85,6 @@ pub const DEFAULT_SNAP_GSD_FACTOR: f64 = 0.0;
 /// At a junction (node degree >= 3), the pair of incident lines that best
 /// continue each other merge when their deviation from straight is at most
 /// 60 degrees. Set `--coalesce-junction-angle 0` for strict degree-2 chaining.
-/// See `corpus/SWEEPS.md`, Decision 14, for the maintainer render review.
 pub const DEFAULT_JUNCTION_ANGLE_DEG: f64 = 60.0;
 
 /// Default upper limit on candidate lines per level when no value is set.

@@ -17,8 +17,7 @@
 //!    tiles, buffered like export), pinned by feature/part/vertex counts and
 //!    an xxh3 over every output coordinate's bits.
 //!
-//! If a change to the line clipper moves any of these, the PR must say why
-//! (see `context/ARCHITECTURE.md`, "One boolean-ops engine").
+//! If a change to the line clipper moves any of these, the PR must say why.
 //!
 //! Re-pin history:
 //! - #435 (the switch itself): every hand-built case stayed coordinate-

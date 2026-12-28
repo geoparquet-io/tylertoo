@@ -1832,7 +1832,7 @@ mod tests {
     // through lng 0 — NOT two slivers at the antimeridian. These tests PIN
     // what export-time clipping does with such a geometry: every tile in the
     // world row intersects it ("smearing"). Documenting current behavior,
-    // not desired behavior. See `context/ANTIMERIDIAN.md`.
+    // not desired behavior.
 
     /// A polygon with vertices at lng ±179.9 — intended by the data author as
     /// a 0.2°-wide feature crossing the antimeridian, but stored (verbatim)

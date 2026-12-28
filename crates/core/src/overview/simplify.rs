@@ -1116,8 +1116,7 @@ thread_local! {
 // the smaller endpoint so the result does not depend on winding, and keeps a
 // minimum through its `retain` count rather than `geo`'s `INITIAL_MIN` floor.
 // We keep the last maximum in index order and the `INITIAL_MIN` floor. Both
-// use a strict `> epsilon` split test. Recorded in context/ARCHITECTURE.md
-// (Known Divergences, Simplification row).
+// use a strict `> epsilon` split test.
 fn rdp_coords(
     coords: &[geo::Coord<f64>],
     epsilon: f64,
@@ -1386,7 +1385,7 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 /// crossing. The expensive-to-check case and the low-risk case coincide.
 /// A giant candidate that *did* acquire a crossing is stored in the level
 /// as is, which the overviews spec explicitly permits (geometry validity is
-/// not a conformance requirement, `OVERVIEWS_SPEC` § "validity") and matches
+/// not a conformance requirement, `docs/spec/overviews.md` § "validity") and matches
 /// tippecanoe, which never validates simplification output. It does not
 /// reach a tile invalid: every polygon is checked and repaired again in
 /// tile space after quantization (`mvt::tile_polygon`, #748), so this check

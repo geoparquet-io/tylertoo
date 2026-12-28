@@ -647,7 +647,6 @@ mod tests {
         // so an antimeridian-crossing feature arrives as the INFLATED bbox
         // [-179.9, .., 179.9]. That bbox enumerates every x column at the
         // zoom — the full world row — not two columns at ±180°.
-        // See `context/ANTIMERIDIAN.md`.
         let bbox = TileBounds::new(-179.9, -0.1, 179.9, 0.1);
         let tiles: Vec<_> = tiles_for_bbox(&bbox, 4).collect();
         let x_coords: std::collections::HashSet<_> = tiles.iter().map(|t| t.x).collect();

@@ -2819,7 +2819,7 @@ impl StreamingPmtilesWriter {
             // `go-pmtiles verify` rejects a wider header (#529, #522); a
             // declared range (#380) lives only in `vector_layers`. Renderers
             // building TileJSON from the header see the narrower range --
-            // the empty zooms render identically. See context/ARCHITECTURE.md.
+            // the empty zooms render identically.
             min_zoom: self.actual_min_zoom(),
             max_zoom: self.actual_max_zoom(),
             min_lon: self.bounds.lng_min,

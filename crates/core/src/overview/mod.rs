@@ -2,7 +2,7 @@
 //! the product pipeline of this crate.
 //!
 //! This subtree implements the overview generalization pipeline defined in
-//! `context/OVERVIEWS_SPEC.md`: read gpio-sorted GeoParquet → per-level
+//! `docs/spec/overviews.md`: read gpio-sorted GeoParquet → per-level
 //! grid cell-winner thinning (`assign`) → per-level **world-space**
 //! geometry simplification with tolerance derived from level GSD, not
 //! tile pixels (`simplify`) → level-banded GeoParquet writer (`writer`),

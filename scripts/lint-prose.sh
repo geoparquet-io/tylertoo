@@ -22,13 +22,14 @@ cd "$(git rev-parse --show-toplevel)"
 # rendered, so linting them lints the docstrings. Excluded: README.md, which
 # the maintainer writes by hand in their own voice; pages that only
 # `--8<--`-include a file linted here; and the symlinks under docs/ (their
-# targets are listed directly or out of scope: CHANGELOG.md is generated,
-# context/ is design notes).
+# targets are listed directly or out of scope: CHANGELOG.md is generated); and the
+# format spec, whose normative terms the rules misread.
 in_scope() {
     git ls-files -- \
         CONTRIBUTING.md DEVELOPMENT.md crates/cli/docs/tippecanoe-tables.md \
         ':(glob)docs/**/*.md' ':(glob)examples/*/README.md' \
         ':(exclude)docs/index.md' \
+        ':(exclude)docs/spec/overviews.md' \
         ':(exclude,glob)docs/tutorials/*.md' |
         while IFS= read -r f; do
             [ -L "$f" ] || printf '%s\n' "$f"

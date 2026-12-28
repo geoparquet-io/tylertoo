@@ -345,5 +345,4 @@ can reduce requests for broad queries but read more data for small viewports.
 [`--full-column-stats`](cli.md#option-full-column-stats) keeps statistics on large columns when clients need
 property filtering.
 
-The [sweep history](https://github.com/geoparquet-io/tylertoo/blob/main/corpus/SWEEPS.md)
-records how maintainers chose the shipped settings.
+[How the defaults were chosen](defaults.md) explains the shipped settings.

@@ -73,7 +73,7 @@ struct Cli {
     // DIVERGENCE FROM TIPPECANOE: its `-q` also silences warnings ("Work
     // quietly instead of reporting progress or warning messages"). Ours
     // keeps them: several report data loss that a quiet run should still
-    // show. See context/ARCHITECTURE.md.
+    // show.
     /// Print only warnings and errors. The output of `stats` and `validate`
     /// still prints.
     #[arg(short, long, global = true)]

@@ -62,10 +62,6 @@
 //! Either way that bounds memory and geometry work, not I/O: the selected
 //! row groups' sampled column is still read once. The shape sample then reads
 //! the geometry column of at most 8 row groups (`DETAIL_ROW_GROUPS`). Points have no extent, so an input of points skips it.
-//!
-//! How this differs from tippecanoe's method (4096-unit resolution, vertex
-//! spacing, quadkey deltas) and why the whole-file footer statistics are not
-//! used is recorded in the divergence table of `context/ARCHITECTURE.md`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -118,8 +114,8 @@ const DETAIL_GAPS: usize = 1_000_000;
 /// Tile width, in pixels, the resolvable distance is compared against: the
 /// standard 256 px web-map tile. tippecanoe instead resolves at its full
 /// 4096-unit tile extent (`ceil(log2(360 / want_deg) - full_detail)`,
-/// `full_detail = 12`), which would put the same distance four zooms finer;
-/// see the ARCHITECTURE.md divergence row. Deliberately not
+/// `full_detail = 12`), which would put the same distance four zooms finer.
+/// Deliberately not
 /// [`super::level::GSD_TILE_BASE`] (1024), which calibrates simplification
 /// tolerance, a different question.
 const AUTO_ZOOM_TILE_PIXELS: f64 = 256.0;

@@ -2209,7 +2209,7 @@ fn an_overview_of_a_part_of_the_data_is_refused_as_a_source() {
 // These tests pin what the verbatim contract does DOWNSTREAM: the bbox math
 // never produces a wrapped bbox, and export smears an antimeridian-crossing
 // polygon across the whole world row. They document current behavior, not
-// desired behavior. See `context/ANTIMERIDIAN.md`.
+// desired behavior.
 
 #[test]
 fn antimeridian_suspect_features_warned_normal_inputs_clean() {

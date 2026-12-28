@@ -3,8 +3,7 @@
 //! Runs every candidate clipping engine over the same hostile inputs at three
 //! zooms with export's tile buffer, scores each output with the same oracles,
 //! and writes a markdown scorecard. The committed snapshot and the decision it
-//! led to live in `corpus/HOSTILE_GEOMETRY.md`; the decision record is in
-//! `context/ARCHITECTURE.md` ("Clipping engine (#205)").
+//! led to live in `corpus/HOSTILE_GEOMETRY.md`.
 //!
 //! # Corpora
 //!

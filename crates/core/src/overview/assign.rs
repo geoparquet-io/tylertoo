@@ -734,10 +734,9 @@ impl From<Vec<AssignFeature>> for FeatureTable {
 /// Thinning / visibility / sort configuration.
 ///
 /// Defaults: point thinning 2, line and polygon thinning off; line visibility
-/// 12, polygon 2; sort descending. See corpus/SWEEPS.md, Decision 14, for
-/// the point and line defaults. Polygon
+/// 12, polygon 2; sort descending. Polygon
 /// visibility was retuned 4.0 → 2.0 in the 2026-07-15 coarse-zoom
-/// sweep (#259, corpus/SWEEPS.md Decision 6): write-time RDP already
+/// sweep (#259): write-time RDP already
 /// drops polygons whose simplified exterior falls below the level
 /// tolerance (an effective ~2×GSD area gate on real-world shapes), so
 /// the old 4×GSD eligibility gate was strictly stricter than what
@@ -816,7 +815,6 @@ pub const CLUSTER_POINT_THINNING_DEFAULT: f64 = 16.0;
 impl Default for AssignConfig {
     fn default() -> Self {
         Self {
-            // #964: see `corpus/SWEEPS.md`.
             point_thinning: 2.0,
             line_thinning: 0.0,
             // #745: off. A thinning cell keeps one polygon per pixel-sized
@@ -1382,8 +1380,8 @@ pub fn assign_levels(
 /// admitted to the band is also a *member* of the finer polygon levels down
 /// to canonical. Write-time simplification still applies its 1×GSD
 /// visibility gate there, so sub-visible polygons drop from those finer
-/// levels' output (or collapse per the disposition); per the #259 sweep
-/// (corpus/SWEEPS.md Decision 6), polygons between the 1×GSD write gate and
+/// levels' output (or collapse per the disposition); per the #259 sweep,
+/// polygons between the 1×GSD write gate and
 /// the 2×GSD assign gate are mostly killed by RDP anyway.
 #[expect(
     clippy::disallowed_types,
@@ -1482,7 +1480,7 @@ pub fn assign_levels_banded(
 // Cell-winner thinning (above) stops binding once the grid cell is smaller than
 // the typical feature spacing: at mid zooms *every* feature wins its own cell,
 // so counts plateau at ~the whole dataset (Portland roads: ours/tippecanoe ≈
-// 2–3x at z9–z11; see `corpus/SWEEPS.md`). Tippecanoe instead applies a
+// 2–3x at z9–z11). Tippecanoe instead applies a
 // rank-ordered drop-rate per zoom. This stage layers that on top of the
 // cell-winner assignment: it imposes a per-level feature **budget** that decays
 // geometrically toward coarse zooms and drops the lowest-priority survivors
@@ -1718,13 +1716,13 @@ impl Default for DensityBudgetConfig {
             enabled: true,
             // DIVERGENCE FROM TIPPECANOE: gentler than its `-r 2.5`, which
             // `--preset tippecanoe` restores, so that middle zooms still show
-            // where points are dense (#964, `corpus/SWEEPS.md`). Points only
+            // where points are dense (#964). Points only
             // by default (#745).
             drop_rate: 1.75,
             gamma: 1.0,
             // DIVERGENCE FROM TIPPECANOE: its `-r` applies however few points
             // a tile holds. This stops a layer from leaving its coarse tiles
-            // nearly empty (#947, `corpus/SWEEPS.md` Decision 15).
+            // nearly empty (#947).
             tile_target: 4000,
             kinds: BudgetKinds::default(),
         }
@@ -3252,8 +3250,7 @@ mod tests {
     fn default_visibility_gates() {
         // #259: the default polygon gate is 2.0 — the write-time RDP
         // collapse already imposes an effective ~2×GSD survival bar, so a
-        // 4×GSD eligibility gate only starved coarse levels (see
-        // corpus/SWEEPS.md Decision 6). #964 set the line gate to 12;
+        // 4×GSD eligibility gate only starved coarse levels. #964 set the line gate to 12;
         // points are never gated.
         let cfg = AssignConfig::default();
         assert_eq!(cfg.polygon_visibility, 2.0);
@@ -4255,8 +4252,7 @@ mod tests {
     // an *inflated* bbox spanning nearly the whole world (lng_min ≈ -179.9,
     // lng_max ≈ +179.9) rather than a wrapped one (lng_min > lng_max never
     // arises). These tests PIN the downstream consequences for level
-    // assignment — they document current behavior, not desired behavior. See
-    // `context/ANTIMERIDIAN.md`.
+    // assignment — they document current behavior, not desired behavior.
 
     #[test]
     fn antimeridian_inflated_bbox_assigned_to_coarsest_level() {

@@ -31,6 +31,18 @@ The max zoom exceptions are:
 
 Lines keep a simplify factor of 1 because dense contour lines get holes at 0.5.
 
+## Other defaults
+
+| Default | Why |
+| --- | --- |
+| [`--point-thinning`](cli.md#option-point-thinning) is 16 with [`--cluster`](cli.md#option-cluster) | Clusters need larger cells to hold more than a few points |
+| [`--polygon-visibility 2`](cli.md#option-polygon-visibility) | Simplification already drops smaller polygons, so a higher gate only empties coarse zooms |
+| [`--drop-rate`](cli.md#option-drop-rate) thins points only | Removing a polygon leaves a hole, and removing a line breaks a network |
+| [`--max-tile-size`](cli.md#option-max-tile-size) is 2 MiB and [`--max-compressed-tile-size`](cli.md#option-max-compressed-tile-size) is 500 KiB | The compressed cap is tippecanoe's; the raw cap limits what a browser must decode |
+| [`--coverage-fill`](cli.md#option-coverage-fill) is off | It makes exports slower and larger, and can overdraw scattered fields |
+| [`--tile-buffer 5`](cli.md#option-tile-buffer) | Smaller archives than 8, with the same content inside each tile |
+| [`--max-zoom-simplify-factor`](cli.md#option-max-zoom-simplify-factor) is 0.25 for lines and 0 for polygons | Simplifying polygons one at a time opens gaps along shared borders |
+
 ## How we chose
 
 For each geometry type, we tuned up to five candidates on real tiles across

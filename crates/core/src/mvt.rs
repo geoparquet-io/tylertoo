@@ -884,7 +884,7 @@ pub fn encode_geometry(
 /// (`read_json.cpp`, `serialize_geojson_feature`). We group by kind instead
 /// so the collection contributes at most three features per tile and its
 /// `--feature-id` is shared by as few features as possible; the rendered
-/// content is the same. See `context/ARCHITECTURE.md` (#431).
+/// content is the same.
 pub fn flatten_geometry_collection(gc: &geo::GeometryCollection<f64>) -> Vec<Geometry> {
     let mut polygons: Vec<Polygon> = Vec::new();
     let mut lines: Vec<LineString> = Vec::new();

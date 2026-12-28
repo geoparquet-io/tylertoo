@@ -1,7 +1,7 @@
 //! Shared metadata model for GeoParquet overviews.
 //!
 //! This module implements the footer metadata schema of the GeoParquet
-//! Overviews specification (`context/OVERVIEWS_SPEC.md`, §3) and the GSD/zoom
+//! Overviews specification (`docs/spec/overviews.md`, §3) and the GSD/zoom
 //! mapping (§5.2).
 //!
 //! [`Generalization`] records how a file's levels were made. The footer

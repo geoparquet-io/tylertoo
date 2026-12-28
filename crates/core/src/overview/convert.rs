@@ -1144,13 +1144,13 @@ pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 
 /// Upper clamp for auto-sized in-flight batches.
 ///
-/// Re-measured for #648 (`corpus/SWEEPS.md`, Decision 7): on 16 threads,
+/// Re-measured for #648: on 16 threads,
 /// depths 4 through 64 gave the same wall time and peak RSS on Overture
 /// Germany segments and fieldmaps adm4. At the time in-flight depth was
 /// read-ahead only, because the consumer took one batch at a time. Since
 /// #494 half of it is the consumer's compute window
 /// (`pipe::split_in_flight`), so 16 means 8 batches processed at
-/// once, or more past 32 cores (`pass2_window`); the cap stands until Decision 7 is re-swept. The ceiling is also a
+/// once, or more past 32 cores (`pass2_window`). The ceiling is also a
 /// memory bound for wide machines. Without it a 128-core box would hold 128
 /// resident batches (`in_flight × read_batch_size` rows). Power users can
 /// still pass a larger explicit value.
@@ -2163,8 +2163,8 @@ pub struct ConvertReport {
     pub row_groups_read: usize,
     /// Features whose bbox spans more than 180° of longitude — almost
     /// certainly antimeridian-crossing geometry stored verbatim. Warned
-    /// about (one aggregate `log::warn!`), never mutated; see
-    /// `context/ANTIMERIDIAN.md` (issue #188).
+    /// about (one aggregate `log::warn!`), never mutated
+    /// (issue #188).
     pub antimeridian_suspect_features: usize,
     /// Features whose bounding box falls outside the coordinate range the
     /// tiler can draw: beyond ±90° latitude or ±540° longitude for EPSG:4326,
@@ -4961,7 +4961,6 @@ pub(crate) fn select_input_row_groups(
 /// A [`RowOrder::ratio`] above this reads as input in no spatial order
 /// (#768). Hilbert-sorted inputs score at most about 1.2 (1 for uniform
 /// points); the banded NZ parcels of #768 score 5.3, shuffled input hundreds.
-/// The calibration table is in `context/ARCHITECTURE.md`.
 pub(super) const UNSORTED_ROW_ORDER: f64 = 2.5;
 
 /// Gaps a [`RowOrder`] needs before it judges the input.
@@ -5027,7 +5026,7 @@ pub(super) fn geometry_bbox(g: &Geometry<f64>) -> [f64; 4] {
 /// Whether a feature bbox is antimeridian-suspect: wider than 180° of
 /// longitude. A real feature that wide is essentially impossible; the near
 /// certain cause is an antimeridian-crossing geometry stored verbatim, whose
-/// min/max bbox inflates to ~360° (see `context/ANTIMERIDIAN.md`, #188).
+/// min/max bbox inflates to ~360° (#188).
 /// Detection only — geometry is never mutated.
 pub(super) fn bbox_antimeridian_suspect(bbox: &[f64; 4], crs: Crs) -> bool {
     bbox[2] - bbox[0] > crs_coordinate_range(crs).max_x
@@ -5563,7 +5562,7 @@ impl BboxTally {
     /// DIVERGENCE FROM THE TICKET'S WORDING: the all-lost check fires at the
     /// end of pass 1 rather than "at the end of convert". Pass 1 already knows
     /// the answer, and failing here costs no second pass and leaves no
-    /// half-written overview behind (see `context/ARCHITECTURE.md`).
+    /// half-written overview behind.
     pub(super) fn finish(
         self,
         total: usize,
