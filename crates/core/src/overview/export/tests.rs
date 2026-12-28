@@ -10086,6 +10086,40 @@ fn joined_refit_passes_over_a_layer_that_draws_nothing_there() {
     assert!(fit(&[&points]) == fit(&[&points, &specks]));
 }
 
+/// #548: a shard short of memory must fail, not simplify otherwise than the
+/// whole build. nextest gives the test, and so the share, its own process.
+#[test]
+fn a_shard_does_not_go_on_without_its_pins() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let squares = (0..2)
+        .map(|i| rect_polygon(f64::from(i), 0.0, f64::from(i) + 1.0, 1.0))
+        .collect();
+    write_fixture(input.path(), &[(vec![0; 2], squares)]);
+    let opts = ExportOptions {
+        max_zoom_simplify_factor: Some(1.0),
+        ..Default::default()
+    }
+    .with_shared_nodes(true);
+    let reader = OverviewFile::open(input.path()).unwrap();
+    let plane = reader.plane(2, &opts).unwrap();
+    let band = BandRead {
+        file: &reader,
+        budget: export_budget(),
+        profile: opts.profile,
+    };
+    let pins = || {
+        let mut budget = MemoryBudget::with_available(Some(1));
+        let silent = crate::diagnostics::Diagnostics::silent();
+        finest_level_pins((&reader, band), plane, &opts, &mut budget, &silent)
+    };
+    assert!(pins().unwrap().is_none());
+    crate::overview::memory_limit::set_memory_share();
+    let Err(e) = pins() else {
+        panic!("the pins were dropped");
+    };
+    assert!(e.to_string().contains("part of the memory"), "{e}");
+}
+
 #[test]
 fn joined_refit_keeps_the_source_exports_shared_border_pins() {
     // Two squares sharing a jagged border: its inner vertices are pins.
