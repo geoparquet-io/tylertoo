@@ -34,6 +34,7 @@ from ._tylertoo import (
     overview,
     pyramid,
     serve,
+    shard_job,
     stats,
     validate,
 )
@@ -49,10 +50,14 @@ __all__ = [
     "LevelReport",
     "OutOfRangeExemplar",
     "OverviewReport",
+    "PreparedShards",
     "PublicationMetadata",
     "PyramidBandReport",
     "PyramidReport",
     "RemoteFetch",
+    "ShardJobReport",
+    "ShardMergeReport",
+    "ShardedConvertReport",
     "SkippedLevel",
     "SkippedPropertyColumn",
     "SourceLoss",
@@ -67,6 +72,7 @@ __all__ = [
     "overview",
     "pyramid",
     "serve",
+    "shard_job",
     "stats",
     "validate",
 ]
@@ -457,7 +463,99 @@ Attributes:
     filtered_rows: Input rows `filter` or `bbox` dropped before the
         split, in no layer.
     total_tiles: Distinct tiles in the merged archive.
-    diagnostics: The merge's own diagnostics."""
+    diagnostics: The merge's own diagnostics, and those of the layers in
+        `empty_layers`."""
+
+
+ShardJobReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardJobReport",
+    {
+        "job": "str",
+        "tiles": "int",
+        "duration_secs": "float",
+        "diagnostics": "list[Diagnostic]",
+    },
+)
+ShardJobReport.__doc__ = """One job of a `convert(shards=...)` run.
+
+Attributes:
+    job: `"coarse"`, or `"shard-"` followed by the shard's index.
+    tiles: Tiles in the job's archive.
+    duration_secs: Wall-clock seconds in the run that built this job.
+    diagnostics: The job's warnings and counters.
+
+A job finished by an earlier run reports what it did then."""
+
+
+ShardMergeReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardMergeReport",
+    {
+        "inputs": "int",
+        "tiles_total": "int",
+        "per_zoom_tile_counts": "dict[int, int]",
+        "min_zoom": "int",
+        "max_zoom": "int",
+        "unique_tiles": "int",
+        "bytes_written": "int",
+        "inputs_without_bounds": "list[str]",
+        "metadata": "PublicationMetadata",
+        "metadata_conflicts": "list[str]",
+        "inputs_without_metadata": "list[str]",
+        "duration_secs": "float",
+    },
+)
+ShardMergeReport.__doc__ = """The merge of a `convert(shards=...)` run.
+
+Attributes:
+    inputs: Number of archives merged.
+    tiles_total: Tiles in the output, counting each tile location.
+    per_zoom_tile_counts: Tile counts keyed by zoom.
+    min_zoom: Coarsest zoom declared by inputs that hold tiles.
+    max_zoom: Finest zoom declared by inputs that hold tiles.
+    unique_tiles: Distinct tile bodies written.
+    bytes_written: Bytes of tile data in the output.
+    inputs_without_bounds: Inputs with no usable bounds, excluded
+        from the output's bounds.
+    metadata: Publication metadata written to the output.
+    metadata_conflicts: Name or description fields that inputs
+        disagree on, left out of the output.
+    inputs_without_metadata: Inputs with absent or invalid JSON
+        metadata, which pass on no credit.
+    duration_secs: Wall-clock seconds for the merge."""
+
+
+PreparedShards = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "PreparedShards",
+    {
+        "dir": "str",
+        "jobs": "list[str]",
+    },
+)
+PreparedShards.__doc__ = """What `convert(shard_prepare=True)` prepared.
+
+Attributes:
+    dir: Path of the build directory.
+    jobs: Jobs to pass to `shard_job()`: the coarse job, the data
+        shards, then the merge."""
+
+
+ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "ShardedConvertReport",
+    {
+        "jobs": "list[ShardJobReport]",
+        "merge": "ShardMergeReport",
+        "diagnostics": "list[Diagnostic]",
+        "duration_secs": "float",
+    },
+)
+ShardedConvertReport.__doc__ = """The report of a `convert(shards=...)` run.
+
+Attributes:
+    jobs: Coarse job first, then data shards in index order.
+        Jobs finished by an earlier run report what they did then.
+    merge: Merge report, with the output's tile counts.
+    diagnostics: Combined job warnings and counters.
+    duration_secs: Wall-clock seconds for this call."""
 
 
 PyramidBandReport = TypedDict(  # noqa: UP013 - keys describe serialized report data

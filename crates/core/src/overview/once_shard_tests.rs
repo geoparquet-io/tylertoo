@@ -101,6 +101,7 @@ proptest! {
         input in input(10..60),
         (pivot, more, shards) in (1u8..7, 0u8..2, 1usize..4),
         (cluster, coalesce_lines, keep, tile_scope) in any::<(bool, bool, bool, bool)>(),
+        layered in any::<bool>(),
         collapse in prop_oneof![
             Just(CollapseMode::Drop), Just(CollapseMode::Point), Just(CollapseMode::Square),
         ],
@@ -108,6 +109,8 @@ proptest! {
         max_row_group_size in 1usize..40,
         rule in proptest::option::of((0u8..10, 1u32..200)),
     ) {
+        // Each layer has an intermediate of its own, and none is kept.
+        let keep = keep && !layered;
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         let input = input.write(dir.path()).path;
@@ -119,6 +122,9 @@ proptest! {
         convert.simplify.collapse = collapse;
         if cluster {
             convert = clustered(convert);
+            if layered {
+                convert.cluster_categories = None;
+            }
         }
         let run = |name: &str, shard: Option<TilesShard>, plan: (Option<&str>, Option<&str>)| {
             let mut convert = convert.clone();
@@ -135,7 +141,8 @@ proptest! {
                         .collect(),
                     ..Default::default()
                 },
-                layer_name: Some("l".into()),
+                layer_name: (!layered).then(|| "l".into()),
+                layer_column: layered.then(|| "kind".into()),
                 keep_overview: keep.then(|| at(&format!("{name}.parquet"))),
                 shard,
                 ..Default::default()

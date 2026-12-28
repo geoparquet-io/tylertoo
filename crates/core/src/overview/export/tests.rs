@@ -10031,6 +10031,61 @@ fn joined_wave_prices_original_members_even_when_source_valve_output_is_small() 
     );
 }
 
+/// #839: a shard may not hold a layer that draws nothing in a tile, so the
+/// features that collapse there must not steer the tile's valve either.
+#[test]
+fn joined_refit_passes_over_a_layer_that_draws_nothing_there() {
+    let at = |i: usize| {
+        (
+            (i * 37 % 300) as f64 * 0.2 + 10.0,
+            (i * 53 % 140) as f64 * 0.3 + 10.0,
+        )
+    };
+    let tile = tile_key(2, 1, 2);
+    let points = (0..300).map(|i| Geometry::Point(at(i).into())).collect();
+    let specks = (0..300)
+        .map(at)
+        .map(|(x, y)| rect_polygon(x, y, x + 1e-6, y + 1e-6))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let source = |name: &str, geoms: Vec<Geometry<f64>>| {
+        let path = dir.path().join(name);
+        write_fixture(&path, &[(vec![0; geoms.len()], geoms)]);
+        let options = ExportOptions {
+            layer_name: name.into(),
+            size_valve: SizeValve::Merge,
+            tile_size_limit: Some(2_000),
+            ..Default::default()
+        };
+        let (_, members) = export_pmtiles_for_join(
+            &path,
+            &dir.path().join("out"),
+            &options,
+            &[2],
+            &crate::diagnostics::Diagnostics::silent(),
+            None,
+        )
+        .unwrap();
+        JointSource {
+            members,
+            path,
+            options,
+            min_zoom: 2,
+            max_zoom: 2,
+        }
+    };
+    let (points, specks) = (source("points", points), source("specks", specks));
+    assert_eq!(specks.members.tile_counts, BTreeMap::from([(tile, 0)]));
+    let fit = |sources: &[&JointSource]| {
+        let fitter = JoinedTileFitter::open(sources.iter().copied()).unwrap();
+        let silent = crate::diagnostics::Diagnostics::silent();
+        let tiles = BTreeSet::from([tile]);
+        let fitted = fitter.fit_joined_tiles(2, &tiles, &points.options, &silent);
+        fitted.unwrap().remove(&tile).unwrap().data
+    };
+    assert!(fit(&[&points]) == fit(&[&points, &specks]));
+}
+
 #[test]
 fn joined_refit_keeps_the_source_exports_shared_border_pins() {
     // Two squares sharing a jagged border: its inner vertices are pins.
@@ -10072,6 +10127,50 @@ fn joined_refit_keeps_the_source_exports_shared_border_pins() {
         "the flag's pins reach the refit"
     );
     assert!(fitter.sources[1].pins.is_none(), "no pins without the flag");
+}
+
+/// #548: the whole build has the machine that a shard has a part of, so a
+/// join past that part is not one to leave over its cap.
+#[test]
+fn joined_refit_refuses_a_join_past_a_shards_share() {
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let point = Geometry::Point(geo::Point::new(1.0, 1.0));
+    write_fixture(input.path(), &[(vec![0], vec![point])]);
+    let source = JointSource {
+        members: JointMembers {
+            tile_counts: BTreeMap::from([(1, 100), (2, 1_000_000)]),
+            member_bytes: Some(10),
+            ..JointMembers::default()
+        },
+        path: input.path().to_path_buf(),
+        options: ExportOptions::default(),
+        min_zoom: 0,
+        max_zoom: 0,
+    };
+    let fitter = JoinedTileFitter::open([&source, &source]).unwrap();
+    let diagnostics = crate::diagnostics::Diagnostics::silent();
+    let within = |source| {
+        fitter.within_limit(
+            BTreeSet::from([1, 2]),
+            limit(15_000_000, source),
+            &diagnostics,
+        )
+    };
+    assert_eq!(
+        within(MemoryLimitSource::MemAvailable).unwrap(),
+        BTreeSet::from([1])
+    );
+    let e = within(MemoryLimitSource::Share).unwrap_err();
+    let ExportError::TileExceedsMemory {
+        zoom,
+        members,
+        estimate_bytes,
+        ..
+    } = e
+    else {
+        panic!("{e}");
+    };
+    assert_eq!((zoom, members, estimate_bytes), (1, 2_000_000, 20_000_000));
 }
 
 #[test]
@@ -10213,6 +10312,37 @@ fn joined_layer_encoder_groups_members_once() {
         expected.as_slice(),
         "preserve layer and feature order"
     );
+}
+
+/// Its own export has no tile there, so whether a layer reached the join must
+/// not show: a shard may not hold that layer at all.
+#[test]
+fn joined_tile_leaves_out_a_layer_that_draws_nothing() {
+    let speck = Member {
+        layer: 1,
+        id: Some(1),
+        geom: placed(&rect_polygon(1.0, 1.0, 1.001, 1.001)),
+        ..point_member(1.0, 1.0, 1)
+    };
+    let layers = ["drawn", "speck"].map(|name| JoinedLayer {
+        name: name.into(),
+        order: FeatureOrder::Input,
+    });
+    let build = |members: &[Member]| {
+        build_tile_layers(
+            &test_gzip_cache(),
+            &layers,
+            members,
+            &tile_box(TileCoord::new(0, 0, 0)),
+            &ExportOptions::default(),
+            &[],
+            &crate::diagnostics::Diagnostics::silent(),
+        )
+    };
+    let alone = build(&[point_member(0.0, 0.0, 0)]);
+    let joined = build(&[point_member(0.0, 0.0, 0), speck]);
+    assert_eq!(joined.quantized, 1, "the speck collapses");
+    assert_eq!(joined.data, alone.data);
 }
 
 /// A wave's runs go to their partitions, in order.

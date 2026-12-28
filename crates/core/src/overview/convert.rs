@@ -930,40 +930,34 @@ pub struct ConvertOptions {
     ))]
     #[cfg_attr(feature = "cli", arg(help = "How remote input is staged to local disk. `full` stages it all first, `rolling` stages it in windows that need less disk, and `auto` picks `rolling` for a sharded coarse job or when `full` would not fit. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", long_help = None))]
     pub remote_staging: RemoteStaging,
-    /// Write the **convert plan artifact** to this path once pass 1 and the
-    /// level assignment are done, then carry on with the conversion.
+    /// Save the convert plan here and continue converting. Reuse it with
+    /// [`plan`](Self::plan) to skip the first pass and level assignment.
+    /// Sharded builds share the saved plan.
     ///
-    /// The plan holds the complete assignment result — the row-indexed winner
-    /// table, the per-level counts, the cluster / coalesce / carrier side
-    /// tables, the resolved ranking provenance and the dataset-wide tallies —
-    /// plus a fingerprint of the inputs and the thinning-relevant options.
-    /// Feeding it back via [`plan`](Self::plan) skips pass 1 and the
-    /// assignment entirely.
+    /// With `--layer-column`, write a directory holding each layer's rows and
+    /// plan. Allow disk space for a copy of the selected input. Put the directory
+    /// on shared storage for data shards. You can move or rename it;
+    /// `overview` does not read this directory.
     ///
-    /// The assignment is dataset-global (the density budget water-fills a
-    /// super-cell over every candidate of a level; the level walk carries a
-    /// running kept count; the entry-zoom ladder dense-ranks the whole
-    /// column), so a sharded build MUST consume one plan rather than
-    /// recompute the assignment per shard. Mutually exclusive with
-    /// [`plan`](Self::plan). Streaming pipeline only. Default `None`.
+    /// Mutually exclusive with [`plan`](Self::plan). Streaming pipeline only.
+    /// Default `None`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
     )]
     #[cfg_attr(feature = "cli", arg(help = "Save the convert plan to PATH and continue converting. Reuse it with `--plan`; sharded builds share one plan", long_help = None))]
     pub save_plan: Option<PathBuf>,
-    /// Load a previously saved convert plan from this path instead of running
-    /// pass 1 and the level assignment.
+    /// Reuse a saved convert plan to skip the first pass and level assignment.
+    /// The tylertoo version, thinning options, inputs, and selected row groups
+    /// must match. You can change write settings such as compression and
+    /// row-group sizing.
     ///
-    /// The plan's fingerprint must match this run: the tylertoo version, every
-    /// thinning-relevant option, and each input part's path, size, local mtime
-    /// or remote ETag, and selected row groups. Any mismatch names the offending
-    /// field — a stale plan never silently produces a different pyramid. The
-    /// *write-side* knobs (profile, row-group sizing, in-flight depth,
-    /// compression, spill directory) are deliberately not fingerprinted, so
-    /// one plan can be replayed across them. Mutually exclusive with
-    /// [`save_plan`](Self::save_plan). Streaming pipeline only. Default
-    /// `None`.
+    /// With `--layer-column`, read the directory that
+    /// [`save_plan`](Self::save_plan) writes. You can move or rename it. Data
+    /// shards need it on shared storage; `overview` does not read it.
+    ///
+    /// Mutually exclusive with [`save_plan`](Self::save_plan). Streaming
+    /// pipeline only. Default `None`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "PATH", help_heading = "Memory & performance")
@@ -2092,6 +2086,44 @@ pub struct PlanReport {
     pub duration_secs: f64,
     /// Remote-input fetch counters (#210), `None` for local inputs.
     pub remote_fetch: Option<crate::input::FetchStats>,
+    /// Under `--layer-column`, each layer's own plan, in layer name order;
+    /// the other fields add them up, and `ranking` is the first layer's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<super::layer_column::LayerPlanReport>,
+}
+
+impl PlanReport {
+    /// The report over `layers`' plans; `None` when there are none.
+    pub(super) fn of_layers(layers: Vec<super::layer_column::LayerPlanReport>) -> Option<Self> {
+        let mut plans = layers.iter().map(|l| &l.plan);
+        let mut all = plans.next()?.clone();
+        for plan in plans {
+            all.plan_bytes += plan.plan_bytes;
+            all.input_rows += plan.input_rows;
+            all.input_features += plan.input_features;
+            all.points += plan.points;
+            all.lines += plan.lines;
+            all.polygons += plan.polygons;
+            all.row_groups_total += plan.row_groups_total;
+            all.row_groups_read += plan.row_groups_read;
+            all.pass1_secs += plan.pass1_secs;
+            all.assign_secs += plan.assign_secs;
+            for level in &plan.levels {
+                match (all.levels.iter_mut()).find(|l| l.planned_level == level.planned_level) {
+                    Some(l) => l.feature_count += level.feature_count,
+                    None => all.levels.push(level.clone()),
+                }
+            }
+        }
+        all.levels.sort_by_key(|l| l.planned_level);
+        all.skipped_empty_levels.retain(|s| {
+            !all.levels
+                .iter()
+                .any(|l| l.planned_level == s.planned_level)
+        });
+        all.layers = layers;
+        Some(all)
+    }
 }
 
 /// Result of a conversion, `Serialize` for JSON output (benchmark tasks).
@@ -3471,8 +3503,16 @@ pub fn write_convert_plan_sources(
     source: &ConvertSource,
     options: &ConvertOptions,
 ) -> Result<PlanReport, ConvertError> {
+    write_convert_plan_recorded(source, options, &crate::diagnostics::Diagnostics::default())
+}
+
+/// [`write_convert_plan_sources`], which reports to `diagnostics`.
+pub(super) fn write_convert_plan_recorded(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<PlanReport, ConvertError> {
     options.validate()?;
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run

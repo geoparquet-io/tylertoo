@@ -41,8 +41,8 @@ use tylertoo_core::internal::overview::export::{
     export_pmtiles as export_pmtiles_core, ExportError, ExportOptions,
 };
 use tylertoo_core::internal::overview::tiles::{
-    convert_to_pmtiles, intermediate_space_preflight, SpaceRemedies, TilesError, TilesInput,
-    TilesOptions, TilesOutcome,
+    convert_to_pmtiles, intermediate_space_preflight, sharded, SpaceRemedies, TilesError,
+    TilesInput, TilesOptions, TilesOutcome,
 };
 use tylertoo_core::internal::pyramid::{build_pyramid, parse_bands, PyramidError};
 use tylertoo_core::internal::stats::compute_stats;
@@ -401,6 +401,7 @@ fn convert(
     }
 
     values.extend(keywords(Some(&positional))?);
+    let shards = config_keywords::sharded(&mut values).map_err(config_err)?;
     let options = tiles_config(values)?;
     let _allocator = tylertoo_cli::apply_memory_profile_allocator(options.convert.profile, options.convert.memory_limit);
     enter(py);
@@ -408,6 +409,27 @@ fn convert(
     // facade runs it again, then resolves `max_zoom="auto"` over the source
     // it converts (#444, #788).
     options.validate().map_err(tiles_error_to_py)?;
+
+    if let Some((shards, prepare_only)) = shards {
+        let program = shard_program(py)?;
+        let input = TilesInput::Path(input_path);
+        if prepare_only {
+            let prepared = detached(py, || {
+                sharded::prepare(&input, &output_path, &options, &shards)
+            })?
+            .map_err(tiles_error_to_py)?;
+            let dict = PyDict::new(py);
+            dict.set_item("dir", prepared.dir().as_os_str())?;
+            dict.set_item("jobs", prepared.job_names())?;
+            return Ok(dict.into());
+        }
+        let report = detached(py, || {
+            let prepared = sharded::prepare(&input, &output_path, &options, &shards)?;
+            sharded::build(prepared, &program, &mut ())
+        })?
+        .map_err(tiles_error_to_py)?;
+        return report_dict(py, &report);
+    }
 
     // #314/#709: core's free-space preflight, raised before the run starts
     // (so it is heard on the failure it predicts) and naming the kwargs.
@@ -605,6 +627,36 @@ fn decode(
 }
 }
 
+signature_shard_job! {
+fn shard_job(
+    py: Python<'_>,
+    dir: PathBuf,
+    job: &str,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let mut values = keywords(kwargs)?;
+    check_keywords("shard_job", &values)?;
+    let mut size = |key| -> PyResult<Option<usize>> {
+        values.remove(key).map_or(Ok(None), serde_json::from_value).map_err(|e| config_err(format!("{key}: {e}")))
+    };
+    let resources = sharded::JobResources {
+        workers: size("workers")?,
+        memory_limit: size("memory_limit")?,
+        supervised: false,
+    };
+    let job: sharded::Job = job.parse().map_err(config_err)?;
+    let build = sharded::Prepared::open(&dir).map_err(tiles_error_to_py)?;
+    let (profile, limit) = build.memory();
+    let _allocator = tylertoo_cli::apply_memory_profile_allocator(profile, resources.memory_limit.or(limit));
+    enter(py);
+    let outcome = detached(py, || build.run_job(job, resources))?.map_err(tiles_error_to_py)?;
+    match outcome {
+        sharded::JobOutcome::Tiled(report) => report_dict(py, &report),
+        sharded::JobOutcome::Merged(report, _) => report_dict(py, &report),
+    }
+}
+}
+
 signature_stats! {
 fn stats(
     py: Python<'_>,
@@ -733,15 +785,31 @@ fn _defaults(py: Python<'_>) -> PyResult<Py<PyDict>> {
 /// for `python -m tylertoo` (#819). The binary's own code: its stderr
 /// logger, `--quiet`, and exit codes, a panic included (101).
 #[pyfunction]
-fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> u8 {
-    let code = py.detach(|| tylertoo_cli::run(argv));
+fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> PyResult<u8> {
+    let program = shard_program(py)?;
+    let code = py.detach(|| {
+        tylertoo_cli::PROGRAM.get_or_init(|| program);
+        tylertoo_cli::run(argv)
+    });
     // After a binding installed the bridge, the CLI's user warnings land in
     // the buffer (and `RUST_LOG` is not read); print them, as `--quiet`
     // keeps warnings too.
     for message in take_user_warnings() {
         eprintln!("{message}");
     }
-    code
+    Ok(code)
+}
+
+/// What runs `tylertoo` for a data shard, which is a process of its own.
+fn shard_program(py: Python<'_>) -> PyResult<Vec<std::ffi::OsString>> {
+    let python: Option<std::ffi::OsString> = py.import("sys")?.getattr("executable")?.extract()?;
+    // `-P`: a `tylertoo.py` in the current directory is not this package.
+    Ok(vec![
+        python.unwrap_or_default(),
+        "-P".into(),
+        "-m".into(),
+        "tylertoo".into(),
+    ])
 }
 
 /// The compiled extension, imported as `tylertoo._tylertoo`.
@@ -764,6 +832,7 @@ fn _tylertoo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(pyramid, m)?)?;
     m.add_function(wrap_pyfunction!(stats, m)?)?;
+    m.add_function(wrap_pyfunction!(shard_job, m)?)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(_defaults, m)?)?;
     m.add_function(wrap_pyfunction!(_run_cli, m)?)?;

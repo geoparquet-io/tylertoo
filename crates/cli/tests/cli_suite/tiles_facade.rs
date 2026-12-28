@@ -787,10 +787,11 @@ fn a_build_says_once_what_the_size_limit_cost() {
     let bands = ["a", "b"].map(|layer| format!("9-10:{input}:{layer}"));
     let tiles = ["tiles", input, output, "--max-zoom", "10"];
     let layers = [&tiles[..], &["--layer-column", "bf_source"]].concat();
+    let sharded = [&tiles[..], &["--shards", "2", "--pivot", "9"]].concat();
     let pyramid = vec!["pyramid", output, "--band", &bands[0], "--band", &bands[1]];
     let tiles = [&tiles[..], &["--keep-overview", kept]].concat();
     let export = vec!["export-pmtiles", kept, output];
-    for argv in [tiles, export, layers, pyramid] {
+    for argv in [tiles, export, layers, sharded, pyramid] {
         let out = Command::new(tylertoo_bin())
             .args(&argv)
             .args(["--max-compressed-tile-size", "3000", "--force"])

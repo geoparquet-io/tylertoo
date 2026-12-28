@@ -15,6 +15,7 @@ mod presigned_http;
 mod profile_json_dump;
 mod publication_metadata;
 mod serve;
+mod sharded;
 mod stats_facade;
 mod tiles_facade;
 

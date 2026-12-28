@@ -865,6 +865,22 @@ impl ShardPlan {
         }
     }
 
+    /// Whether tiles of `pivot_zoom` can be cut into `shards`, which needs no input.
+    pub(crate) fn check_cut(pivot_zoom: u8, shards: usize) -> Result<(), ShardError> {
+        if pivot_zoom == 0 || pivot_zoom > MAX_SHARD_PIVOT_ZOOM {
+            return Err(ShardError::PivotOutOfRange { pivot: pivot_zoom });
+        }
+        let tiles = zoom_tile_count(pivot_zoom);
+        if shards == 0 || shards as u64 > tiles {
+            return Err(ShardError::ShardCountOutOfRange {
+                shards,
+                pivot: pivot_zoom,
+                max: tiles,
+            });
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     /// Cut a plan for `source`, balancing on footer statistics alone.
     ///
@@ -877,17 +893,7 @@ impl ShardPlan {
         pivot_zoom: u8,
         shards: usize,
     ) -> Result<Self, ShardError> {
-        if pivot_zoom == 0 || pivot_zoom > MAX_SHARD_PIVOT_ZOOM {
-            return Err(ShardError::PivotOutOfRange { pivot: pivot_zoom });
-        }
-        let tiles = zoom_tile_count(pivot_zoom);
-        if shards == 0 || shards as u64 > tiles {
-            return Err(ShardError::ShardCountOutOfRange {
-                shards,
-                pivot: pivot_zoom,
-                max: tiles,
-            });
-        }
+        Self::check_cut(pivot_zoom, shards)?;
 
         // The estimator works in lon/lat; an EPSG:3857 file's statistics are
         // metres.

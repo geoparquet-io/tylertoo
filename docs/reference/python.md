@@ -660,17 +660,21 @@ convert(
     memory_limit: int | None = None,
     in_flight_batches: int = 0,
     read_workers: int = 0,
+    shards: int | None = None,
+    pivot: int = 6,
+    shard_dir: str | os.PathLike[str] | None = None,
+    shard_prepare: bool = False,
     save_plan: str | os.PathLike[str] | None = None,
     plan: str | os.PathLike[str] | None = None,
     tile_format: Literal['mvt', 'mlt'] = "mvt",
     mlt_profile: Literal['web', 'native', 'min-size', 'diffable', 'fast-encoding'] = "web",
     remote_staging: Literal['auto', 'full', 'rolling'] = "auto",
-) -> ConvertReport | LayeredConvertReport
+) -> ConvertReport | LayeredConvertReport | ShardedConvertReport | PreparedShards
 ```
 
 Convert GeoParquet to PMTiles in one call, like `tylertoo tiles`.
 
-Runs the same core facade as `tylertoo tiles`, with the same options and defaults, so the chain — the removed-after-export intermediate overview, its free-space preflight, the option rules, and the declared zoom range — matches the CLI. `overview()` followed by `export_pmtiles()` is the same chain in two steps. Sharded builds (`--shard`, `--plan-only`) have no keyword: run them with the CLI the wheel installs, `python -m tylertoo`.
+Runs the same core facade as `tylertoo tiles`, with the same options and defaults, so the chain — the removed-after-export intermediate overview, its free-space preflight, the option rules, and the declared zoom range — matches the CLI. `overview()` followed by `export_pmtiles()` is the same chain in two steps. Use `shards` for a build you can resume after failure. `--shard` and `--plan-only` have no keyword: use `python -m tylertoo`.
 
 ### Parameters
 
@@ -683,7 +687,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `simple_clip_fastpath`: See `export_pmtiles()`.
 * `feature_order`: See `export_pmtiles()`. If your tiles would lack the property, `convert()` raises `ValueError` before conversion, except it checks `COL:value` counts from `cluster_categories` after conversion because their labels come from the data.
 * `spill_dir`: Scratch directory for the intermediate overview and the export's spill (the CLI's `--spill-dir`). Without this, the intermediate goes to `$TMPDIR`, then the output's directory. Set it when `$TMPDIR` is small or a tmpfs. Before reading, a `UserWarning` reports space shortages for staged input and staged layers only. After pass 1, space shortages for the intermediate overview and pass-2 spill are logged as warnings by `tylertoo_core` during the run (with a recheck when pass 2 measures the selected properties), appear in the report as `disk_shortage` diagnostics, and are raised as a `UserWarning` once the run succeeds.
-* `layer_column`: Put each feature in the layer named by its value in this column (the CLI's `--layer-column`), and null or blank values in `"_unknown"`. The column is not written as a property. Thinning uses each layer's own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted once in the report. Excludes `layer_name`, `keep_overview`, `save_plan`, `plan` and `variable_depth`. At most 64 layers.
+* `layer_column`: Put each feature in the layer named by its value in this column (the CLI's `--layer-column`), and null or blank values in `"_unknown"`. The column is not written as a property. Thinning uses each layer's own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted once in the report. Excludes `layer_name`, `keep_overview` and `variable_depth`. At most 64 layers.
 * `bands`: The CLI's `--band`, a list of "LO-HI:KIND" strings. Ranges are inclusive; use "Z:KIND" for one zoom. Kinds `geom`, `point` and `square` draw features; `grid`, `h3`, `s2` and `a5` draw occupied grid cells. Cells and features share one tiles layer. Cells carry `cell` (the cell id), `point_count` (features counted by centroid) and per-cell totals. `accumulate_attributes` and `cluster_categories` total into cells without `cluster`. Requires at least one feature band, with contiguous ranges. No overlaps. Uncovered zooms are empty, with a warning. Excludes `min_zoom`, `max_zoom`, `gsds` and `representation`.
 * `include_properties`: See `overview()`.
 * `exclude_properties`: See `overview()`.
@@ -692,7 +696,7 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `valve_scope`: See `export_pmtiles()`.
 * `valve_max_step`: See `export_pmtiles()`.
 * `max_compressed_tile_size`: See `export_pmtiles()`. `"auto"` is no limit with `verbatim`.
-* `coverage_fill`: See `export_pmtiles()`.
+* `coverage_fill`: See `export_pmtiles()`. With `shards`, fills only zooms below `pivot`.
 * `max_zoom_simplify_factor`: See `export_pmtiles()`.
 * `variable_depth`: See `export_pmtiles()`.
 * `gsds`: See `overview()`.
@@ -757,21 +761,25 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 * `memory_limit`: See `overview()`.
 * `in_flight_batches`: See `overview()`.
 * `read_workers`: See `overview()`.
-* `save_plan`: See `overview()`.
-* `plan`: See `overview()`.
+* `shards`: Number of data shards. Builds the same tiles as a run without it: a coarse job, data shards, then a merge. Use it to resume after failure: run the same call again to keep finished jobs and run the rest. An ordinary run is faster on one machine. Up to four shards run as separate processes, dividing cores and memory. A signed input URL with a query is refused; use `python -m tylertoo` with `--files-from`.
+* `pivot`: First zoom of the data shards, or 6. Requires `shards`. Must be above `min_zoom` and at most the finest zoom. The coarse job builds lower zooms and the plan.
+* `shard_dir`: Build directory for `shards`, or the output path plus `.build`. Removed after writing the output. A directory for different input, options, or tylertoo version is refused.
+* `shard_prepare`: Write the build directory and stop, so that a cluster can run the jobs with `shard_job()`. Requires `shards`. Put the build directory, input, and output on storage every job can reach. Defaults to `False`.
+* `save_plan`: See `overview()`. With `layer_column`, writes a directory holding each layer's rows and plan. Allow disk for a copy of the selected input. Data shards need it on shared storage. You can move or rename the directory.
+* `plan`: See `overview()`. With `layer_column`, reads the directory that `save_plan` writes. `overview()` does not read it.
 * `tile_format`: See `export_pmtiles()`.
 * `mlt_profile`: See `export_pmtiles()`.
 
 ### Returns
 
-`ConvertReport | LayeredConvertReport`: Both halves' reports, keyed `"convert"` and `"export"` like the CLI's `tiles --report` JSON. With `layer_column`, a `LayeredConvertReport` holding one such report per layer.
+`ConvertReport | LayeredConvertReport | ShardedConvertReport | PreparedShards`: Both halves' reports, keyed `"convert"` and `"export"` like the CLI's `tiles --report` JSON. With `layer_column`, a `LayeredConvertReport` holding one such report per layer. With `shards`, a `ShardedConvertReport`: `jobs` holds the coarse job first, then the data shards, with each job's `job`, `tiles`, `duration_secs`, and `diagnostics`. A job finished by an earlier run reports what it did then. `merge` holds the merge report; `duration_secs` measures this call. With `shard_prepare`, a `PreparedShards` with the build directory and its jobs.
 
 ### Raises
 
-* `ConfigError`: Invalid or conflicting options, refused before any input is read.
+* `ConfigError`: Invalid or conflicting options, refused before any input is read. Also raised for a refused sharded build directory.
 * `ValueError`: A missing or mistyped column, or a property selection the input cannot satisfy.
 * `MemoryError`: Too little memory for this input.
-* `RuntimeError`: Conversion or export failed.
+* `RuntimeError`: Conversion, export, a data shard, or the merge failed. Finished shard jobs are kept; run the same call again to build only the rest.
 
 ### Example
 
@@ -781,6 +789,46 @@ Runs the same core facade as `tylertoo tiles`, with the same options and default
 ... )
 >>> sorted(report)
 ['convert', 'export']
+```
+
+## `shard_job`
+
+```python
+shard_job(
+    dir: str | os.PathLike[str],
+    job: str,
+    *,
+    workers: int | None = None,
+    memory_limit: int | None = None,
+) -> ShardJobReport | ShardMergeReport
+```
+
+Run one job of a prepared sharded build.
+
+Prepare the build with `convert(shards=N, shard_prepare=True)`. Run `"coarse"` first, then the data shards in any order, then `"merge"`. A coarse job or data shard that has already finished does nothing. The merge removes the build directory, so it runs once. The build directory, the input, and the output must be on storage that every job can reach.
+
+### Parameters
+
+* `dir`: Build directory.
+* `job`: `"coarse"`, a data shard such as `"shard-0000"` or its index `"0"`, or `"merge"`. `PreparedShards` lists them.
+* `workers`: Worker threads for this job. By default, the build's own setting.
+* `memory_limit`: Memory limit for this job, in bytes. By default, the build's own setting.
+
+### Returns
+
+`ShardJobReport | ShardMergeReport`: A `ShardJobReport`, or a `ShardMergeReport` for the merge.
+
+### Raises
+
+* `ConfigError`: An unknown keyword or job, a bad value, or a directory that holds no build of this tylertoo version.
+* `RuntimeError`: The job failed, or one that must come first has not finished.
+
+### Example
+
+```python
+>>> build = convert("in.parquet", "out.pmtiles", shards=4, shard_prepare=True)
+>>> for job in build["jobs"]:
+...     report = shard_job(build["dir"], job)
 ```
 
 ## Report types
@@ -1160,7 +1208,7 @@ class LayeredConvertReport(TypedDict):
 * `empty_layers`: Layers whose features all generalized or filtered away, left out of the archive.
 * `filtered_rows`: Input rows `filter` or `bbox` dropped before the split, in no layer.
 * `total_tiles`: Distinct tiles in the merged archive.
-* `diagnostics`: The merge's own diagnostics.
+* `diagnostics`: The merge's own diagnostics, and those of the layers in `empty_layers`.
 
 ### `LayerReport`
 
@@ -1178,6 +1226,86 @@ class LayerReport(TypedDict):
 * `input_rows`: Input rows routed to this layer, after `filter` and `bbox`. Row numbers in the layer's reports count these rows, in input order.
 * `convert`: The layer's overview conversion.
 * `export`: The layer's PMTiles export.
+
+### `ShardedConvertReport`
+
+The report of a `convert(shards=...)` run.
+
+```python
+class ShardedConvertReport(TypedDict):
+    jobs: list[ShardJobReport]
+    merge: ShardMergeReport
+    diagnostics: list[Diagnostic]
+    duration_secs: float
+```
+
+* `jobs`: Coarse job first, then data shards in index order. Jobs finished by an earlier run report what they did then.
+* `merge`: Merge report, with the output's tile counts.
+* `diagnostics`: Combined job warnings and counters.
+* `duration_secs`: Wall-clock seconds for this call.
+
+### `ShardJobReport`
+
+One job of a `convert(shards=...)` run.
+
+```python
+class ShardJobReport(TypedDict):
+    job: str
+    tiles: int
+    duration_secs: float
+    diagnostics: list[Diagnostic]
+```
+
+* `job`: `"coarse"`, or `"shard-"` followed by the shard's index.
+* `tiles`: Tiles in the job's archive.
+* `duration_secs`: Wall-clock seconds in the run that built this job.
+* `diagnostics`: The job's warnings and counters.
+
+### `ShardMergeReport`
+
+The merge of a `convert(shards=...)` run.
+
+```python
+class ShardMergeReport(TypedDict):
+    inputs: int
+    tiles_total: int
+    per_zoom_tile_counts: dict[int, int]
+    min_zoom: int
+    max_zoom: int
+    unique_tiles: int
+    bytes_written: int
+    inputs_without_bounds: list[str]
+    metadata: PublicationMetadata
+    metadata_conflicts: list[str]
+    inputs_without_metadata: list[str]
+    duration_secs: float
+```
+
+* `inputs`: Number of archives merged.
+* `tiles_total`: Tiles in the output, counting each tile location.
+* `per_zoom_tile_counts`: Tile counts keyed by zoom.
+* `min_zoom`: Coarsest zoom declared by inputs that hold tiles.
+* `max_zoom`: Finest zoom declared by inputs that hold tiles.
+* `unique_tiles`: Distinct tile bodies written.
+* `bytes_written`: Bytes of tile data in the output.
+* `inputs_without_bounds`: Inputs with no usable bounds, excluded from the output's bounds.
+* `metadata`: Publication metadata written to the output.
+* `metadata_conflicts`: Name or description fields that inputs disagree on, left out of the output.
+* `inputs_without_metadata`: Inputs with absent or invalid JSON metadata, which pass on no credit.
+* `duration_secs`: Wall-clock seconds for the merge.
+
+### `PreparedShards`
+
+What `convert(shard_prepare=True)` prepared.
+
+```python
+class PreparedShards(TypedDict):
+    dir: str
+    jobs: list[str]
+```
+
+* `dir`: Path of the build directory.
+* `jobs`: Jobs to pass to `shard_job()`: the coarse job, the data shards, then the merge.
 
 ## Errors
 

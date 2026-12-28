@@ -5153,7 +5153,7 @@ mod tests {
 
         let source = open_parquet(Bytes::from(input)).unwrap();
         let mut copy = Vec::new();
-        let mut writer = crate::batch_writer(&mut copy, source.schema().clone()).unwrap();
+        let mut writer = crate::batch_writer(&mut copy, source.schema().clone(), false).unwrap();
         for batch in source.build().unwrap() {
             writer.write(&batch.unwrap()).unwrap();
         }
@@ -5173,7 +5173,7 @@ mod tests {
             arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false),
         ]));
         let mut file = Vec::new();
-        let mut writer = crate::batch_writer(&mut file, schema.clone()).unwrap();
+        let mut writer = crate::batch_writer(&mut file, schema.clone(), false).unwrap();
         for g in 0..4i64 {
             let ids = arrow_array::Int64Array::from_iter_values(g * 1000..(g + 1) * 1000);
             let text = arrow_array::StringArray::from_iter_values(

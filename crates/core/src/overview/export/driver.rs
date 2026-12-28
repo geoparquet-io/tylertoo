@@ -1998,6 +1998,8 @@ pub(super) struct LevelTally {
     pub(super) over_limit_largest: Vec<crate::stats::LargestTile>,
     pub(super) over_limit_merged: usize,
     pub(super) reduced: Vec<(u64, (usize, usize))>,
+    /// The tiles that have members but draw none of them.
+    pub(super) undrawn: Vec<u64>,
 }
 
 /// Append one wave's encoded tiles to the writer in order, and add them to
@@ -2069,7 +2071,9 @@ pub(super) fn write_tile(
     tally.fill.polygons += t.fill.polygons;
     tally.fill.vertices += t.fill.vertices;
     tally.fill.shed += t.fill.shed;
-    if t.feature_count > 0 {
+    if t.feature_count == 0 {
+        tally.undrawn.push(tile_key(t.x, t.y, zoom));
+    } else {
         if let Some(extent) = t.valve.reduced_extent {
             tally.valve.reduced_tiles += 1;
             tally.valve.reduced_extent =
@@ -2187,6 +2191,7 @@ pub(super) fn finish_level(
         over_limit_largest: tally.over_limit_largest.clone(),
         over_limit_merged: tally.over_limit_merged,
         reduced: tally.reduced.clone(),
+        undrawn: tally.undrawn.clone(),
         reduced_extent_tiles: tally.valve.reduced_tiles,
         min_reduced_extent: tally.valve.reduced_extent,
         dropped_merged_features: tally.valve.dropped_merged,

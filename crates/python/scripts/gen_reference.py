@@ -37,6 +37,7 @@ FUNCTION_ORDER = [
     "stats",
     "serve",
     "convert",
+    "shard_job",
 ]
 
 # Start groups at named arguments, retaining docstring order.
@@ -73,6 +74,10 @@ TYPE_ORDER = [
     "ConvertReport",
     "LayeredConvertReport",
     "LayerReport",
+    "ShardedConvertReport",
+    "ShardJobReport",
+    "ShardMergeReport",
+    "PreparedShards",
 ]
 
 # Exception classes, after the report types.
@@ -140,13 +145,31 @@ def _annotations(name: str) -> dict[str, str]:
         pairs = [(arg.arg, arg.annotation) for arg in args]
         pairs.append(("return", function.returns))
         for key, annotation in pairs:
-            text = None if annotation is None else ast.unparse(annotation)
-            if text is not None and text not in texts.setdefault(key, []):
-                texts[key].append(text)
+            for text in _union_members(annotation):
+                if text not in texts.setdefault(key, []):
+                    texts[key].append(text)
     return {
-        key: " | ".join(sorted(alts, key=lambda t: t == "None"))
+        key: " | ".join(sorted(alts, key=lambda t: t == "None")).replace(
+            "Literal[False] | Literal[True]", "bool"
+        )
         for key, alts in texts.items()
     }
+
+
+def _union_members(annotation: ast.expr | None) -> list[str]:
+    """Split a union annotation.
+
+    Args:
+        annotation: Annotation of a parameter or return value.
+
+    Returns:
+        The types that `X | Y` joins, as source text.
+    """
+    if annotation is None:
+        return []
+    if isinstance(annotation, ast.BinOp):
+        return _union_members(annotation.left) + _union_members(annotation.right)
+    return [ast.unparse(annotation)]
 
 
 def _signature(name: str, func: Any) -> str:

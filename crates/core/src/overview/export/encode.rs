@@ -877,6 +877,8 @@ pub(crate) struct JointSource {
 /// shed or merge members. Tile ids already include the zoom.
 #[derive(Clone, Default)]
 pub(crate) struct JointMembers {
+    /// Zero for a tile where the source draws nothing. A join's refit passes
+    /// over the source there: a shard may not hold it at all (#839).
     pub(super) tile_counts: BTreeMap<u64, usize>,
     pub(super) member_bytes: Option<u64>,
     /// Features a tile lost to the valves: those joined, and those left out.
@@ -924,23 +926,62 @@ impl<'a> JoinedTileFitter<'a> {
 
     /// The joins this fitter may refit; the rest are reported and left to
     /// the source valves (see [`joined_tiles_within`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ExportError::TileExceedsMemory`] for a join past a shard's share: the
+    /// whole build would refit it, so leaving it would change the tiles.
     pub(crate) fn within_memory(
         &self,
         tiles: BTreeSet<u64>,
         diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> BTreeSet<u64> {
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let limit = probe_oom_memory_limit().filter(|limit| {
             limit.source != MemoryLimitSource::Override && !skip_memory_preflight_from_env()
         });
         let Some(limit) = limit else {
-            return tiles;
+            return Ok(tiles);
         };
+        self.within_limit(tiles, limit, diagnostics)
+    }
+
+    pub(super) fn within_limit(
+        &self,
+        tiles: BTreeSet<u64>,
+        limit: MemoryLimit,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<BTreeSet<u64>, ExportError> {
         let fit = joined_tiles_within(
             &tiles,
             self.sources.iter().map(|s| &s.source.members),
             limit,
         );
         if let Some(first) = tiles.difference(&fit).next() {
+            if limit.source == MemoryLimitSource::Share {
+                let (zoom, x, y) = crate::pmtiles_writer::tile_id_to_zxy(*first)
+                    .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
+                let mut members = 0;
+                let mut estimate_bytes = 0u64;
+                for source in &self.sources {
+                    let source = &source.source.members;
+                    let count = source.tile_counts.get(first).copied().unwrap_or(0);
+                    members += count;
+                    estimate_bytes = estimate_bytes.saturating_add(
+                        (count as u64).saturating_mul(source.member_bytes.unwrap_or(0)),
+                    );
+                }
+                let coarsest = self.sources.iter().map(|s| s.source.min_zoom).min();
+                return Err(ExportError::TileExceedsMemory {
+                    level: usize::from(zoom.saturating_sub(coarsest.unwrap_or(0))),
+                    zoom,
+                    x,
+                    y,
+                    members,
+                    estimate_bytes,
+                    available_bytes: limit.bytes,
+                    limit_source: limit.source.describe(),
+                });
+            }
             diagnostics.warn(format!(
                 "{} joined tile(s) over a size cap (first id {first}) were not refitted: \
                  their members across layers exceed the {} of {} bytes",
@@ -949,7 +990,7 @@ impl<'a> JoinedTileFitter<'a> {
                 limit.bytes
             ));
         }
-        fit
+        Ok(fit)
     }
 
     pub(crate) fn open(
@@ -1020,7 +1061,7 @@ impl<'a> JoinedTileFitter<'a> {
         // valve chains, while a wave reads each layer only once. The tile-set
         // restriction also prunes disjoint bboxes and prevents clipping holes
         // between requested ids, as in variable-depth and shard exports.
-        let tile_counts = tiles.iter().map(|&id| (id, 1)).collect();
+        let tile_counts: BTreeMap<_, _> = tiles.iter().map(|&id| (id, 1)).collect();
         let plan = LevelPlan::cut(
             zoom,
             plan_partitions(&tile_counts, zoom, 1),
@@ -1047,6 +1088,12 @@ impl<'a> JoinedTileFitter<'a> {
                 let Some(level_idx) = zooms.iter().position(|&z| z == zoom) else {
                     continue;
                 };
+                let counts = &source.members.tile_counts;
+                let mut drawn = tile_counts.clone();
+                drawn.retain(|id, _| counts.get(id) != Some(&0));
+                if drawn.is_empty() {
+                    continue;
+                }
                 let ctx = LevelCtx {
                     reader,
                     band: BandRead {
@@ -1063,7 +1110,7 @@ impl<'a> JoinedTileFitter<'a> {
                     feature_id: columns.feature_id.as_ref(),
                     timers: &timers,
                     fills: None,
-                    tiles: Some(&tile_counts),
+                    tiles: Some(&drawn),
                     pins: pins.as_ref(),
                     // A joined tile is fitted alone (merge's joint valve).
                     floors: None,
@@ -1341,7 +1388,10 @@ pub(super) fn build_tile_layers_with<M: TileFeature>(
         })
     });
     for layer in built {
-        bytes.extend_from_slice(&layer.data);
+        // A layer's own export writes no tile where nothing is drawn.
+        if layer.features > 0 {
+            bytes.extend_from_slice(&layer.data);
+        }
         out.features += layer.features;
         outlines += layer.outline_share * layer.data.len() as f64;
         out.unencodable += layer.unencodable;

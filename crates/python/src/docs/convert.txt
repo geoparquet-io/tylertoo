@@ -5,8 +5,9 @@ options and defaults, so the chain — the removed-after-export
 intermediate overview, its free-space preflight, the option rules,
 and the declared zoom range — matches the CLI. `overview()`
 followed by `export_pmtiles()` is the same chain in two steps.
-Sharded builds (`--shard`, `--plan-only`) have no keyword: run
-them with the CLI the wheel installs, `python -m tylertoo`.
+Use `shards` for a build you can resume after failure.
+`--shard` and `--plan-only` have no keyword: use
+`python -m tylertoo`.
 
 Args:
     input: See `overview()`.
@@ -49,8 +50,8 @@ Args:
         The size caps apply to the joined tile, with one size valve
         across source layers. Tiles still over a cap are kept with
         a warning and counted once in the report.
-        Excludes `layer_name`, `keep_overview`, `save_plan`,
-        `plan` and `variable_depth`. At most 64 layers.
+        Excludes `layer_name`, `keep_overview` and `variable_depth`.
+        At most 64 layers.
     bands: The CLI's `--band`, a list of "LO-HI:KIND" strings.
         Ranges are inclusive; use "Z:KIND" for one zoom.
         Kinds `geom`, `point` and `square` draw features;
@@ -70,7 +71,8 @@ Args:
     valve_max_step: See `export_pmtiles()`.
     max_compressed_tile_size: See `export_pmtiles()`. `"auto"` is no
         limit with `verbatim`.
-    coverage_fill: See `export_pmtiles()`.
+    coverage_fill: See `export_pmtiles()`. With `shards`, fills only
+        zooms below `pivot`.
     max_zoom_simplify_factor: See `export_pmtiles()`.
     variable_depth: See `export_pmtiles()`.
     gsds: See `overview()`.
@@ -147,8 +149,29 @@ Args:
     memory_limit: See `overview()`.
     in_flight_batches: See `overview()`.
     read_workers: See `overview()`.
-    save_plan: See `overview()`.
-    plan: See `overview()`.
+    shards: Number of data shards. Builds the same tiles as a run
+        without it: a coarse job, data shards, then a merge. Use it
+        to resume after failure: run the same call again to keep
+        finished jobs and run the rest. An ordinary run is faster
+        on one machine. Up to four shards run as separate processes,
+        dividing cores and memory. A signed input URL with a query
+        is refused; use `python -m tylertoo` with `--files-from`.
+    pivot: First zoom of the data shards, or {default:pivot}.
+        Requires `shards`. Must be above `min_zoom` and at most the
+        finest zoom. The coarse job builds lower zooms and the plan.
+    shard_dir: Build directory for `shards`, or the output path plus
+        `.build`. Removed after writing the output. A directory for
+        different input, options, or tylertoo version is refused.
+    shard_prepare: Write the build directory and stop, so that a
+        cluster can run the jobs with `shard_job()`. Requires
+        `shards`. Put the build directory, input, and output on
+        storage every job can reach. Defaults to `False`.
+    save_plan: See `overview()`. With `layer_column`, writes a
+        directory holding each layer's rows and plan. Allow disk
+        for a copy of the selected input. Data shards need it on
+        shared storage. You can move or rename the directory.
+    plan: See `overview()`. With `layer_column`, reads the directory
+        that `save_plan` writes. `overview()` does not read it.
     tile_format: See `export_pmtiles()`.
     mlt_profile: See `export_pmtiles()`.
 
@@ -156,14 +179,23 @@ Returns:
     Both halves' reports, keyed `"convert"` and `"export"` like the
     CLI's `tiles --report` JSON. With `layer_column`, a
     `LayeredConvertReport` holding one such report per layer.
+    With `shards`, a `ShardedConvertReport`: `jobs` holds the coarse
+    job first, then the data shards, with each job's `job`, `tiles`,
+    `duration_secs`, and `diagnostics`. A job finished by an earlier
+    run reports what it did then. `merge` holds the merge report;
+    `duration_secs` measures this call. With `shard_prepare`, a
+    `PreparedShards` with the build directory and its jobs.
 
 Raises:
     ConfigError: Invalid or conflicting options, refused before any
-        input is read.
+        input is read. Also raised for a refused sharded build
+        directory.
     ValueError: A missing or mistyped column, or a property
         selection the input cannot satisfy.
     MemoryError: Too little memory for this input.
-    RuntimeError: Conversion or export failed.
+    RuntimeError: Conversion, export, a data shard, or the merge
+        failed. Finished shard jobs are kept; run the same call
+        again to build only the rest.
 
 Example:
     >>> report = convert(

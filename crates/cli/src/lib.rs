@@ -18,7 +18,7 @@ use tylertoo_core::internal::overview::config::cli::{
 };
 
 use tylertoo_core::internal::overview::config::{self, OutputKind};
-use tylertoo_core::internal::overview::tiles::TilesOptions;
+use tylertoo_core::internal::overview::tiles::{self, sharded, TilesOptions};
 use tylertoo_core::MemoryProfile;
 use tylertoo_core::TilesetMetadata as TilesetMetadataArgs;
 
@@ -109,6 +109,9 @@ enum Command {
     /// finest zoom. See
     /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     ShardPlan(ShardPlanArgs),
+    /// Run one job prepared by `tiles --shards --shard-prepare`.
+    /// Run `coarse` first, then data shards in any order, then `merge`.
+    ShardJob(ShardJobArgs),
     /// Serve PMTiles archives over HTTP with a map viewer.
     #[command(long_about = format!(r#"Serve PMTiles archives over HTTP with a map viewer.
 
@@ -329,12 +332,37 @@ pub struct ShardPlanArgs {
     /// Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the
     /// coarse job covers lower zooms. Choose a zoom with a few populated
     /// tiles per shard.
-    #[arg(long, value_name = "ZOOM", default_value = "6")]
+    #[arg(long, value_name = "ZOOM", default_value_t = tiles::sharded::DEFAULT_PIVOT)]
     pub pivot: u8,
 
     /// Overwrite an existing plan at `--output`.
     #[arg(short, long)]
     pub force: bool,
+}
+
+/// Arguments for `tylertoo shard-job`.
+#[derive(Parser, Debug)]
+struct ShardJobArgs {
+    /// Build directory on storage every job can reach.
+    #[arg(value_name = "DIR")]
+    dir: PathBuf,
+
+    /// Job to run: `coarse`, a data shard's index from 0, or `merge`.
+    /// `merge` removes DIR, so it runs once.
+    #[arg(value_name = "JOB")]
+    job: sharded::Job,
+
+    /// Worker threads for this job, replacing the build setting.
+    #[arg(long, value_name = "N")]
+    workers: Option<usize>,
+
+    /// Memory limit for this job, replacing the build setting.
+    #[arg(long, value_name = "SIZE", value_parser = config::cli::parse_size_bytes)]
+    memory_limit: Option<usize>,
+
+    /// `tiles --shards` runs this job beside others.
+    #[arg(long, hide = true)]
+    supervised: bool,
 }
 
 /// Arguments for `tylertoo validate`.
@@ -415,6 +443,14 @@ where
     status
 }
 
+/// The command that runs this CLI again, where that is not the current
+/// executable: under Python, it is the interpreter.
+#[expect(
+    clippy::disallowed_types,
+    reason = "#548: a process is started one way, and it is no warning state"
+)]
+pub static PROGRAM: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
 /// The memory profile and limit of a command that takes them.
 fn command_profile(command: &Command) -> Option<(MemoryProfile, Option<usize>)> {
     match command {
@@ -480,6 +516,7 @@ where
         Command::Pyramid(args) => run_pyramid(*args),
         Command::Merge(args) => run_merge(args),
         Command::ShardPlan(args) => run_shard_plan(args),
+        Command::ShardJob(args) => run_shard_job(&args),
         Command::Serve(args) => run_serve(&args),
         Command::Tiles(args) => run_tiles(*args),
         #[cfg(feature = "gen-docs")]
@@ -1033,6 +1070,15 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
             )
         }
     );
+    for layer in &report.layers {
+        say!(
+            "  layer {:?}: {} row(s) → {} feature(s), {} level(s)",
+            layer.layer,
+            format_number(layer.plan.input_rows as u64),
+            format_number(layer.plan.input_features as u64),
+            layer.plan.levels.len(),
+        );
+    }
     // The provenance an operator most often wants to check before spending
     // shard hours: which column decided every cell winner, and the ladder.
     say!(
@@ -1067,6 +1113,12 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
     if shard.is_some() {
         say!(
             "  next:   give this plan to every data shard with --plan {}",
+            save_plan.display()
+        );
+    } else if let Some(column) = &options.layer_column {
+        say!(
+            "  next:   replay this plan in an unsharded run (`tiles --layer-column {column} \
+             --plan {}`). For a sharded build, re-run with --shard coarse --shard-plan",
             save_plan.display()
         );
     } else {
@@ -1146,6 +1198,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     resolve_tiles_job(&args, &spec, &mut tiles_options)?;
     let squares = makes_placeholder_squares(&tiles_options.convert);
     let input = tiles_input(&spec);
+    if let Some(shards) = args.shards {
+        return run_sharded(&args, shards, &input, &output, &tiles_options);
+    }
 
     // #314: the disk cost of the one-shot facade must not be silent — name
     // the intermediate's path, size and fate between the two halves, so a
@@ -1371,6 +1426,109 @@ fn print_diagnostics<'a>(
     for diagnostic in events.into_iter().filter(|d| !d.is_detail()) {
         say!("  {diagnostic}");
     }
+}
+
+/// `tiles --shards N` (#548).
+fn run_sharded(
+    args: &TilesArgs,
+    shards: usize,
+    input: &tiles::TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+) -> Result<()> {
+    let sharded = sharded::ShardedOptions {
+        shards,
+        pivot_zoom: args.pivot,
+        dir: args.shard_dir.clone(),
+    };
+    let prepared = sharded::prepare(input, output, options, &sharded)?;
+    if args.shard_prepare {
+        print_fleet(&prepared);
+        return Ok(());
+    }
+
+    struct Printer;
+    impl tiles::TilesObserver for Printer {
+        fn job_finished(&mut self, job: &sharded::JobReport) {
+            say!(
+                "  {}: {} tiles in {:.2}s",
+                job.job,
+                format_number(job.tiles as u64),
+                job.duration_secs
+            );
+        }
+    }
+    let program = match PROGRAM.get() {
+        Some(program) => program.clone(),
+        None => vec![std::env::current_exe()?.into_os_string()],
+    };
+    let report = sharded::build(prepared, &program, &mut Printer)?;
+    say!(
+        "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",
+        output.file_name().unwrap_or_default().to_string_lossy(),
+        format_number(report.merge.tiles_total),
+        report.merge.min_zoom,
+        report.merge.max_zoom,
+        report.duration_secs
+    );
+    print_diagnostics(&report.diagnostics);
+    if let Some(path) = &args.report {
+        write_report(path, &report)?;
+    }
+    Ok(())
+}
+
+/// The commands that run `prepared` on a Slurm cluster.
+fn print_fleet(prepared: &sharded::Prepared) {
+    let dir = prepared.dir().display().to_string();
+    let last = prepared.cut().shards() - 1;
+    say!("✓ Prepared {dir}. Every job reads it, so it must be on shared storage.");
+    say!("  On Slurm, with the resources each job needs added to its sbatch:");
+    // Quoted for the shell of the job, then for the one that submits it.
+    let job = |job: &str| {
+        let command = format!("tylertoo shard-job '{}' {job}", dir.replace('\'', r"'\''"));
+        command
+            .replace('\\', r"\\")
+            .replace('"', "\\\"")
+            .replace('$', r"\$")
+            .replace('`', r"\`")
+    };
+    say!("  coarse=$(sbatch --parsable --wrap \"{}\")", job("coarse"));
+    say!(
+        "  shards=$(sbatch --parsable --dependency=afterok:$coarse --array=0-{last} --wrap \"{}\")",
+        job("$SLURM_ARRAY_TASK_ID")
+    );
+    say!(
+        "  sbatch --dependency=afterok:$shards --wrap \"{}\"",
+        job("merge")
+    );
+}
+
+/// Run `tylertoo shard-job`.
+fn run_shard_job(args: &ShardJobArgs) -> Result<()> {
+    let resources = sharded::JobResources {
+        workers: args.workers,
+        memory_limit: args.memory_limit,
+        supervised: args.supervised,
+    };
+    let build = sharded::Prepared::open(&args.dir)?;
+    let (profile, limit) = build.memory();
+    let _allocator = apply_memory_profile_allocator(profile, args.memory_limit.or(limit));
+    match build.run_job(args.job, resources)? {
+        sharded::JobOutcome::Tiled(job) => {
+            say!("✓ {}: {} tiles", job.job, format_number(job.tiles as u64));
+            print_diagnostics(&job.diagnostics);
+        }
+        sharded::JobOutcome::Merged(merge, output) => say!(
+            "✓ Merged {} archives into {}: {} tiles across z{}..z{}",
+            merge.inputs,
+            output.display(),
+            format_number(merge.tiles_total),
+            merge.min_zoom,
+            merge.max_zoom
+        ),
+    }
+    Ok(())
 }
 
 /// Run `tylertoo overview`: build a multi-resolution overview GeoParquet file.
@@ -2107,6 +2265,10 @@ mod tests {
         "files-from",
         "shard",
         "shard-plan",
+        "shards",
+        "pivot",
+        "shard-dir",
+        "shard-prepare",
         "plan-only",
         "tile-range",
         "zoom-ceiling",

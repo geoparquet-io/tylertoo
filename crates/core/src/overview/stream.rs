@@ -2730,6 +2730,7 @@ pub(crate) fn write_plan_streaming(
         assign_secs: plan.assign_wall.as_secs_f64(),
         duration_secs: start.elapsed().as_secs_f64(),
         remote_fetch: super::convert::log_remote_fetch(source),
+        layers: Vec::new(),
     })
 }
 
@@ -4623,6 +4624,20 @@ enum RankPlan {
         confidence: Option<(usize, String)>,
     },
     SizeFallback,
+}
+
+/// Refuse the columns that pass 1 would not find, before it runs.
+pub(super) fn check_pass1_columns(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+) -> Result<(), ConvertError> {
+    let schema = source.file_schema()?;
+    super::convert::bind_attribute_filter(options, &schema, &[])?;
+    let Some((columns, options)) = super::convert::predicted_overview(source, options)? else {
+        return Ok(());
+    };
+    build_rank_plan(&columns, &options)?;
+    super::convert::validate_rollup_columns(&columns, &options, false).map(drop)
 }
 
 /// Build the [`RankPlan`] from the schema, validating explicit columns eagerly

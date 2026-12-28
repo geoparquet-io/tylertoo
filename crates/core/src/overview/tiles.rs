@@ -22,6 +22,8 @@
 //! The chain is `overview` convert → `export-pmtiles` through a materialized
 //! intermediate overview file — this is NOT zero-disk.
 
+pub mod sharded;
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +58,14 @@ pub enum TilesInput {
     Path(PathBuf),
     /// A manifest file listing explicit paths/URLs, one per line.
     Manifest(PathBuf),
+    /// A manifest file whose relative paths start in `dir`.
+    #[doc(hidden)]
+    ManifestIn {
+        /// The manifest.
+        manifest: PathBuf,
+        /// Where its relative paths start.
+        dir: PathBuf,
+    },
 }
 
 impl TilesInput {
@@ -67,7 +77,9 @@ impl TilesInput {
     #[doc(hidden)]
     pub fn derive_layer_name(&self) -> String {
         let p = match self {
-            TilesInput::Path(p) | TilesInput::Manifest(p) => p,
+            TilesInput::Path(p)
+            | TilesInput::Manifest(p)
+            | TilesInput::ManifestIn { manifest: p, .. } => p,
         };
         crate::input_set::derive_layer_name(&p.to_string_lossy())
     }
@@ -84,6 +96,9 @@ impl TilesInput {
         match self {
             TilesInput::Path(p) => Ok(ConvertSource::resolve_path(p)?),
             TilesInput::Manifest(m) => Ok(ConvertSource::from_manifest(m)?),
+            TilesInput::ManifestIn { manifest, dir } => {
+                Ok(ConvertSource::from_manifest_in(manifest, dir)?)
+            }
         }
     }
 
@@ -106,7 +121,7 @@ impl TilesInput {
         options.validate()?;
         match self {
             TilesInput::Path(p) => convert_to_overviews(p, output, options),
-            TilesInput::Manifest(_) => {
+            TilesInput::Manifest(_) | TilesInput::ManifestIn { .. } => {
                 convert_to_overviews_sources(&self.source()?, output, options)
             }
         }
@@ -330,7 +345,7 @@ pub struct TilesOptions {
         feature = "cli",
         arg(long, value_name = "COLUMN", conflicts_with = "layer_name")
     )]
-    #[cfg_attr(feature = "cli", arg(help = "Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. `--save-plan` and `--plan` then name a directory with a copy of each layer's rows", long_help = None))]
     pub layer_column: Option<String>,
     /// Keep the overview at this path instead of a removed temp file (#314).
     /// A kept overview also holds each feature's source geometry. Its parent
@@ -608,6 +623,10 @@ impl TilesOptions {
         // data shard), where convert's own check would only say `--shard`
         // and `--save-plan` exclude each other.
         if let Some(job) = &self.shard {
+            let factor = self.export.max_zoom_simplify_factor;
+            if self.export.shared_nodes && factor.is_some_and(|f| f > 0.0) {
+                return Err(ConfigError::ShardPinsMaxZoom.into());
+            }
             if let Some(range) = job.range.filter(|r| r.pivot_zoom() != job.pivot_zoom) {
                 return Err(ConfigError::ShardPivotMismatch {
                     pivot: job.pivot_zoom,
@@ -653,7 +672,11 @@ impl TilesOptions {
             ..self.export.clone()
         }
         .check()?;
-        self.convert.check().map_err(TilesError::Convert)?;
+        if self.layer_column.is_some() {
+            self.check_layered_convert().map_err(TilesError::Convert)?;
+        } else {
+            self.convert.check().map_err(TilesError::Convert)?;
+        }
         if self.export.variable_depth {
             super::export::variable_depth::check_convert(&self.convert, self.shard.is_some())?;
         }
@@ -817,6 +840,27 @@ impl TilesOptions {
         Ok(())
     }
 
+    /// [`ConvertOptions::check`] for a [`TilesOptions::layer_column`] run,
+    /// whose plan is a directory (#839): which plan a run may name is checked
+    /// here, and the directory by [`super::layer_column`].
+    fn check_layered_convert(&self) -> Result<(), ConvertError> {
+        let mut convert = self.convert.clone();
+        let (save, load) = (convert.save_plan.take(), convert.plan.take());
+        let shard = convert.shard.take();
+        if save.is_some() && load.is_some() {
+            return Err(ConfigError::SavePlanWithPlan.into());
+        }
+        if shard.is_some() || self.shard.as_ref().is_some_and(|job| job.range.is_some()) {
+            if save.is_some() {
+                return Err(super::convert::InvalidOption::ShardWithSavePlan.into());
+            }
+            if load.is_none() {
+                return Err(super::convert::InvalidOption::ShardWithoutPlan.into());
+            }
+        }
+        convert.check()
+    }
+
     /// The options a [`TilesOptions::layer_column`] run (#821) cannot
     /// honour: each layer is its own convert and export.
     fn check_layer_column(&self, column: &str) -> Result<(), ConfigError> {
@@ -825,18 +869,6 @@ impl TilesOptions {
             return Err(conflict(
                 "--layer-name",
                 "the column's values name the layers",
-            ));
-        }
-        if self.shard.is_some() {
-            return Err(conflict(
-                "--shard",
-                "a sharded build shares one convert plan, and each layer needs its own",
-            ));
-        }
-        if self.convert.save_plan.is_some() || self.convert.plan.is_some() {
-            return Err(conflict(
-                "--save-plan or --plan",
-                "a convert plan covers one convert, and each layer runs its own",
             ));
         }
         if self.keep_overview.is_some() {
@@ -1004,6 +1036,9 @@ pub trait TilesObserver {
     /// export the file's location matters most.
     fn overview_written(&mut self, _intermediate: &IntermediateOverview, _convert: &ConvertReport) {
     }
+
+    /// The coarse job or a data shard of a [`sharded::build`] finished.
+    fn job_finished(&mut self, _job: &sharded::JobReport) {}
 }
 
 /// The no-op observer [`convert_to_pmtiles`] runs with.
@@ -1085,6 +1120,12 @@ pub enum TilesError {
         /// Its failure.
         source: Box<TilesError>,
     },
+    /// A sharded build (#548) did not finish.
+    #[error(transparent)]
+    Sharded(#[from] sharded::ShardedError),
+    /// Merging the archives of a sharded build failed.
+    #[error("merging the shards failed: {0}")]
+    MergeShards(Box<crate::Error>),
 }
 
 /// `prefix`, unless the error is a refused option, which names no step.
@@ -1106,6 +1147,12 @@ impl crate::error::Classify for TilesError {
             TilesError::LayerColumn(e) => e.kind(),
             TilesError::Layer { source, .. } | TilesError::CellBand { source, .. } => source.kind(),
             TilesError::Merge(e) => e.kind(),
+            TilesError::Sharded(e) => e.kind(),
+            TilesError::MergeShards(e) => e.kind(),
+            TilesError::Shard(
+                crate::shard::ShardError::PivotOutOfRange { .. }
+                | crate::shard::ShardError::ShardCountOutOfRange { .. },
+            ) => crate::error::ErrorKind::Usage,
             _ => crate::error::fallback_kind(self),
         }
     }
@@ -1200,6 +1247,9 @@ pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanRepo
     // #332: the plan is the feature zooms'; cells keep no plan state.
     let source = input.source().map_err(TilesError::Convert)?;
     let options = with_first_names(&source, &options)?;
+    if options.layer_column.is_some() {
+        return super::layer_column::write_plans(&source, &options);
+    }
     let options = options.features();
     let convert = match &options.shard {
         Some(job) => {
@@ -1397,23 +1447,7 @@ pub fn convert_to_pmtiles_observed(
     options: &TilesOptions,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
-    let options = &*options.settled();
-    let config = options.validate()?;
-    let policy = options.convert.row_group_size_policy;
-    if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
-        log::info!(
-            "--row-group-size-policy {} applies to a kept overview; this run's is temporary",
-            policy.as_str()
-        );
-    }
-    let outcome = if let Some(column) = &options.layer_column {
-        super::layer_column::convert_by_layer(input, output, options, column)
-    } else if !options.cell_bands.is_empty() {
-        convert_with_cells(input, || input.source(), output, options, observer)
-    } else {
-        let run = crate::diagnostics::Diagnostics::default();
-        convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
-    }?;
+    let outcome = convert_to_pmtiles_unsummed(input, output, options, observer)?;
     let (layers, own) = match &outcome {
         TilesOutcome::Converted(report) => (&[][..], &report.export.diagnostics),
         TilesOutcome::EmptyShard(info) | TilesOutcome::EmptyCoarse(info) => {
@@ -1424,6 +1458,33 @@ pub fn convert_to_pmtiles_observed(
     let layers = layers.iter().flat_map(|l| &l.report.export.diagnostics);
     crate::diagnostics::Diagnostics::log_reduced(layers.chain(own));
     Ok(outcome)
+}
+
+/// [`convert_to_pmtiles_observed`] for one job of a build, whose merge says
+/// what the size limit cost all of them.
+fn convert_to_pmtiles_unsummed(
+    input: &TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+    observer: &mut dyn TilesObserver,
+) -> Result<TilesOutcome, TilesError> {
+    let options = &*options.settled();
+    let config = options.validate()?;
+    let policy = options.convert.row_group_size_policy;
+    if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
+        log::info!(
+            "--row-group-size-policy {} applies to a kept overview; this run's is temporary",
+            policy.as_str()
+        );
+    }
+    if options.layer_column.is_some() {
+        super::layer_column::convert_by_layer(input, output, options)
+    } else if !options.cell_bands.is_empty() {
+        convert_with_cells(input, || input.source(), output, options, observer)
+    } else {
+        let run = crate::diagnostics::Diagnostics::default();
+        convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    }
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]
@@ -1899,7 +1960,7 @@ fn convert_with_cells(
         .as_ref()
         .filter(|_| coarse_owns_no_feature_zoom(options))
     {
-        write_coarse_plan(&source, job, &features.convert)?;
+        write_coarse_plan(&source, job, &features.convert, &diagnostics)?;
         Err(None)
     } else {
         let config = features.validate()?;
@@ -1993,12 +2054,17 @@ fn write_coarse_plan(
     source: &ConvertSource,
     job: &TilesShard,
     convert: &ConvertOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), TilesError> {
     let mut convert = convert.clone();
     job.apply_selection(&mut convert);
     let convert = resolve_on_source(source, Some(job), Cow::Owned(convert))?;
     if convert.save_plan.is_some() {
-        write_convert_plan_sources(source, &convert).map_err(TilesError::Convert)?;
+        // The plan keeps what it finds, which the cells may have found too.
+        let own = crate::diagnostics::Diagnostics::default().logging_with(diagnostics);
+        super::convert::write_convert_plan_recorded(source, &convert, &own)
+            .map_err(TilesError::Convert)?;
+        diagnostics.extend(own.snapshot());
     }
     Ok(())
 }
@@ -2305,9 +2371,14 @@ pub(super) fn space_preflight(
         Some(&dir.join("overview.parquet")),
     )
     .ok()?;
-    if options.layer_column.is_some() {
+    if options.layer_column.is_some() && options.convert.plan.is_none() {
         footprint
-            .add_staged_layers(source, selection, &options.convert, &dir)
+            .add_staged_layers(
+                source,
+                selection,
+                &options.convert,
+                options.convert.save_plan.as_deref().unwrap_or(&dir),
+            )
             .ok()?;
     }
     footprint.warning(remedies)

@@ -392,6 +392,48 @@ pub enum ConfigError {
         /// Why not.
         reason: &'static str,
     },
+    /// One job of a sharded build that would pin the shared borders of the
+    /// maximum zoom, from the rows it reads alone (#548).
+    #[error(
+        "a sharded build cannot keep shared borders at the maximum zoom: a shard does not read \
+         every neighbour of a polygon that reaches past it, so their border could come out \
+         different. Drop --no-simplification-of-shared-nodes, or pass \
+         --max-zoom-simplify-factor 0"
+    )]
+    ShardPinsMaxZoom,
+    /// An option `--shards` cannot be combined with (#548).
+    #[error("--shards cannot be combined with {option}: {reason}")]
+    #[non_exhaustive]
+    ShardsConflict {
+        /// The other option.
+        option: &'static str,
+        /// Why not.
+        reason: &'static str,
+    },
+    /// `--shards` leaves the data shards no zoom.
+    #[error(
+        "--pivot {pivot} is past the finest zoom, z{max_zoom}: the data shards own the zooms \
+         from the pivot. Lower --pivot or raise --max-zoom"
+    )]
+    #[non_exhaustive]
+    PivotPastMaxZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The finest zoom of the build.
+        max_zoom: u8,
+    },
+    /// `--shards` leaves the coarse job no zoom.
+    #[error(
+        "--pivot {pivot} is not past the coarsest zoom, z{min_zoom}: the data shards own the \
+         zooms from the pivot, and the coarse job those below it"
+    )]
+    #[non_exhaustive]
+    PivotAtMinZoom {
+        /// The pivot.
+        pivot: u8,
+        /// The coarsest zoom of the build.
+        min_zoom: u8,
+    },
     /// A knob reads or writes the `--layer-column` column, which no layer
     /// keeps (#821).
     #[error(

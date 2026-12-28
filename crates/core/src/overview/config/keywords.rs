@@ -339,6 +339,7 @@ fn facade_defaults<T: Serialize>(options: T) -> Map<String, Value> {
 /// # Panics
 /// Panics if a core option struct fails serialization as an object.
 pub fn command_defaults(command: &str) -> Map<String, Value> {
+    use crate::overview::tiles::sharded::DEFAULT_PIVOT;
     use crate::overview::tiles::TilesOptions;
     use crate::pyramid::PyramidOptions;
     let mut out = match command {
@@ -379,6 +380,11 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
             out.extend(facade_defaults(TilesOptions::default()));
             // #332: `--band`, as a list of specs.
             out.insert("bands".into(), Value::Null);
+            // #548: how the build runs, not what it builds ([`sharded`]).
+            out.insert("shards".into(), Value::Null);
+            out.insert("pivot".into(), DEFAULT_PIVOT.into());
+            out.insert("shard_dir".into(), Value::Null);
+            out.insert("shard_prepare".into(), false.into());
             out
         }
         "pyramid" => {
@@ -410,6 +416,10 @@ pub fn command_defaults(command: &str) -> Map<String, Value> {
             ("host".into(), "127.0.0.1".into()),
             ("port".into(), 8080.into()),
             ("cors".into(), Value::Array(Vec::new())),
+        ]),
+        "shard_job" => Map::from_iter([
+            ("workers".into(), Value::Null),
+            ("memory_limit".into(), Value::Null),
         ]),
         "decode" => Map::from_iter([
             ("min_zoom".into(), Value::Null),
@@ -443,6 +453,39 @@ fn max_zoom_value(value: Value) -> Result<crate::overview::auto_zoom::MaxZoom, C
         .and_then(|n| u8::try_from(n).ok())
         .map(MaxZoom::Fixed)
         .ok_or_else(|| error("max_zoom", "must be an int between 0 and 255 or \"auto\"").into())
+}
+
+/// Take the keywords of a sharded `convert` (#548) out of its call. The flag
+/// is `shard_prepare`.
+///
+/// # Errors
+/// Returns the core diagnostic for a bad value, or another of the keywords
+/// without `shards`.
+pub fn sharded(
+    values: &mut Map<String, Value>,
+) -> Result<Option<(crate::overview::tiles::sharded::ShardedOptions, bool)>, ConfigError> {
+    use crate::overview::tiles::sharded::{ShardedOptions, DEFAULT_PIVOT};
+    let shards: Option<usize> = take(values, "shards")?;
+    let pivot: Option<u8> = take(values, "pivot")?;
+    let dir: Option<std::path::PathBuf> = take(values, "shard_dir")?;
+    let prepare: bool = take(values, "shard_prepare")?;
+    let Some(shards) = shards else {
+        let alone = [
+            ("pivot", pivot.is_some()),
+            ("shard_dir", dir.is_some()),
+            ("shard_prepare", prepare),
+        ];
+        return match alone.into_iter().find(|(_, given)| *given) {
+            Some((key, _)) => Err(error(key, "needs shards")),
+            None => Ok(None),
+        };
+    };
+    let options = ShardedOptions {
+        shards,
+        pivot_zoom: pivot.unwrap_or(DEFAULT_PIVOT),
+        dir,
+    };
+    Ok(Some((options, prepare)))
 }
 
 /// Build the complete tiles configuration from a flat keyword call.

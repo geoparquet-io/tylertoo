@@ -76,6 +76,7 @@ pub struct SingleSource {
     projection: std::sync::OnceLock<Vec<usize>>,
     /// What every read is restricted to ([`ConvertSource::leaf_view`]).
     view: Option<Box<LeafView>>,
+    staged: bool,
 }
 
 /// Part of a Parquet file.
@@ -126,6 +127,7 @@ impl SingleSource {
             meta: std::sync::OnceLock::new(),
             projection: std::sync::OnceLock::new(),
             view: None,
+            staged: false,
         }
     }
 
@@ -512,6 +514,18 @@ impl ConvertSource {
         ConvertSource::Single(SingleSource::new(source))
     }
 
+    /// The staged rows of one `--layer-column` layer (#839). A plan knows the
+    /// file by its name, size and rows, so its directory can move.
+    pub(crate) fn staged(path: &Path) -> Self {
+        let mut single = SingleSource::new(InputSource::Local(path.to_path_buf()));
+        single.staged = true;
+        ConvertSource::Single(single)
+    }
+
+    pub(crate) fn is_staged(&self) -> bool {
+        matches!(self, ConvertSource::Single(s) if s.staged)
+    }
+
     /// [`Self::single`] over a local file whose footer the caller already
     /// opened and resolved, so it is parsed once (#833), restricted to
     /// `view`: a struct column reads, prices and shows only the children it keeps
@@ -680,6 +694,16 @@ impl ConvertSource {
     /// entries, or names a missing local file or an entry that cannot be
     /// opened, or if the entries are incompatible.
     pub fn from_manifest(manifest: &Path) -> Result<Self, InputError> {
+        Self::from_manifest_in(manifest, Path::new(""))
+    }
+
+    /// [`ConvertSource::from_manifest`], with the manifest's relative paths
+    /// taken from `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InputError`] in the cases [`ConvertSource::from_manifest`] does.
+    pub(crate) fn from_manifest_in(manifest: &Path, dir: &Path) -> Result<Self, InputError> {
         let text = std::fs::read_to_string(manifest).map_err(|e| InputError::ManifestRead {
             path: manifest.display().to_string(),
             source: e,
@@ -687,9 +711,14 @@ impl ConvertSource {
         let entries: Vec<(String, String)> = manifest_entries(&text)
             .into_iter()
             .map(|(line, entry)| {
+                let local = crate::input::url_scheme(entry).is_none();
                 (
                     format!("line {line} of manifest {}", manifest.display()),
-                    entry.to_string(),
+                    if local {
+                        dir.join(entry).to_string_lossy().into_owned()
+                    } else {
+                        entry.to_string()
+                    },
                 )
             })
             .collect();
@@ -2244,14 +2273,23 @@ pub(crate) fn list_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, InputError>
 }
 
 /// Expand a glob pattern to `.parquet` files: matched files filtered by
-/// extension, sorted lexicographically, deduplicated.
+/// extension, sorted lexicographically, deduplicated. Temporary files of
+/// tylertoo's are no input: another job of a sharded build may be writing
+/// them under the same tree (#548).
 pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, InputError> {
     let paths = glob::glob(pattern).map_err(|e| InputError::GlobPattern {
         pattern: pattern.to_string(),
         message: e.to_string(),
     })?;
+    let temporary = |path: &Path| {
+        let named = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with(".tylertoo-");
+        path.iter().any(named) && !pattern.contains(".tylertoo-")
+    };
     let mut files = Vec::new();
     for entry in paths {
+        if temporary(entry.as_ref().map_or_else(|e| e.path(), PathBuf::as_path)) {
+            continue;
+        }
         // glob 0.3.3 dropped `impl From<GlobError> for io::Error` and 0.3.4
         // restored it, deprecating `into_error`. The floor in Cargo.toml is
         // 0.3.4 so that `into` is the one form that compiles warning-free.
@@ -2475,6 +2513,21 @@ mod tests {
             }
             other => panic!("expected NoParquetInputs, got {other:?}"),
         }
+    }
+
+    /// #548: a running shard, or one that was killed, is no input of another.
+    #[test]
+    fn a_glob_passes_over_temporary_files() {
+        let dir = tmpdir();
+        write_standard(&dir.path().join("in.parquet"), vec![1], false);
+        let work =
+            (dir.path()).join("out.pmtiles.build/.tylertoo-work-shard-0000-0123456789abcdef");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(".tylertoo-overview-x.parquet"), "half").unwrap();
+        std::fs::write(dir.path().join(".tylertoo-overview-y.parquet"), "half").unwrap();
+        let glob = |of: &Path| expand_glob(&format!("{}/**/*.parquet", of.display())).unwrap();
+        assert_eq!(glob(dir.path()), [dir.path().join("in.parquet")]);
+        assert_eq!(glob(&work).len(), 1, "one the pattern names is read");
     }
 
     #[test]

@@ -36,6 +36,7 @@ Exit status:
 | [`pyramid`](#tylertoo-pyramid) | Build one archive from several inputs, each owning a zoom range |
 | [`merge`](#tylertoo-merge) | Combine PMTiles archives that hold disjoint tiles into one |
 | [`shard-plan`](#tylertoo-shard-plan) | Cut a dataset's tile space into N disjoint shards for a sharded build |
+| [`shard-job`](#tylertoo-shard-job) | Run one job prepared by `tiles --shards --shard-prepare`. Run `coarse` first, then data shards in any order, then `merge` |
 | [`serve`](#tylertoo-serve) | Serve PMTiles archives over HTTP with a map viewer |
 
 ### Global options
@@ -94,7 +95,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-verbose"></a>`-v`, `--verbose` | CLI only | Print per-level and per-zoom breakdowns. |
 | <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists. |
 | <a id="option-layer-name"></a>`--layer-name <LAYER_NAME>` | `layer_name` | Layer name for the tiles. Defaults to the input's file stem. |
-| <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. |
+| <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. `--save-plan` and `--plan` then name a directory with a copy of each layer's rows. |
 | <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output. |
 | <a id="option-temp-compression"></a>`--temp-compression <CODEC>` | `temp_compression` | Compression of the temporary intermediate overview: `lz4` uses less CPU, and `zstd` writes a smaller file, for a host short of temp disk or on a slow disk. No effect with --keep-overview, whose file is always ZSTD. Does not change the PMTiles output. Default: `lz4`. Possible values: `lz4`, `zstd`. |
 
@@ -108,10 +109,14 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 
 | Option | Python | Description |
 | --- | --- | --- |
-| <a id="option-shard"></a>`--shard <I/N\|coarse>` | CLI only | Build one shard: `I/N` for data shard I of N, or `coarse` for the zooms below the pivot. Requires `--shard-plan`, and data shards also need `--plan`. See <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>. |
-| <a id="option-shard-plan"></a>`--shard-plan <PATH>` | CLI only | The shard plan from `tylertoo shard-plan` that every job shares. Give every job the same inputs and settings. If a saved convert plan no longer matches the inputs or selection settings, rebuild it with `--plan-only` and `--save-plan` before restarting the data jobs. |
+| <a id="option-shard"></a>`--shard <I/N\|coarse>` | CLI only | Build one shard: `I/N` for data shard I of N, or `coarse` for the zooms below the pivot. Requires `--shard-plan`, and data shards also need `--plan`. Use `--shards` to run the whole build. See <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>. |
+| <a id="option-shard-plan"></a>`--shard-plan <PATH>` | CLI only | The shard plan from `tylertoo shard-plan` that every job shares. Use `--shards` to prepare and run the whole build. Give every job the same inputs and settings. If a saved convert plan no longer matches the inputs or selection settings, rebuild it with `--plan-only` and `--save-plan` before restarting the data jobs. |
 | <a id="option-tile-range"></a>`--tile-range <LO..HI>` | `tile_range` | Emit only the tiles in this tile-id range, `LO..HI`: two tile ids at one zoom, plus their descendants. Prefer `--shard`, which also skips input the range cannot reach. |
 | <a id="option-plan-only"></a>`--plan-only` | CLI only | Write the convert plan (`--save-plan`) and stop, with no export and no OUTPUT. Requires `--save-plan`. Use it when only the data jobs need tiles. The plan still covers the whole input and its selection settings; it does not create the separate `--shard-plan`. |
+| <a id="option-shards"></a>`--shards <N>` | `shards` | Build the same tiles as a coarse job, N data shards, then a merge. Use it to resume after failure: rerun the same command to keep finished jobs and run the rest. An ordinary run is faster on one machine. Up to four shards run as separate processes, dividing cores and memory. For a cluster, add `--shard-prepare`. Coverage fill stops below the pivot. List signed input URLs in a `--files-from` manifest. |
+| <a id="option-pivot"></a>`--pivot <ZOOM>` | `pivot` | First zoom of the data shards; the coarse job builds lower zooms and the convert plan. Must be above `--min-zoom` and at most the finest zoom. Default: `6`. |
+| <a id="option-shard-dir"></a>`--shard-dir <DIR>` | `shard_dir` | Keep build jobs in DIR to resume after failure (otherwise OUTPUT.build). Removed after writing the output. Refuses a directory for different input, options, or tylertoo version. |
+| <a id="option-shard-prepare"></a>`--shard-prepare` | `shard_prepare` | Prepare a cluster build, print its Slurm commands, and stop. Put the build directory, input, and output on storage every job can reach. |
 
 Also accepts all [shared conversion options](#shared-conversion-options).
 
@@ -404,9 +409,31 @@ tylertoo shard-plan [OPTIONS] --output <PATH> --shards <N> [INPUT]
 | --- | --- |
 | `--files-from <PATH>` | Plan for the inputs this manifest lists, one path or URL per line in dataset row order, instead of `INPUT`. Give every job in the fleet the same manifest. |
 | <a id="option-output"></a>`-o`, `--output <PATH>` | Where to write the shard plan. |
-| <a id="option-shards"></a>`--shards <N>` | Number of data shards. Run one `tiles --shard i/N` job per shard plus one `--shard coarse` job, then merge the data archives and the coarse archive. |
-| <a id="option-pivot"></a>`--pivot <ZOOM>` | Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the coarse job covers lower zooms. Choose a zoom with a few populated tiles per shard. Default: `6`. |
+| `--shards <N>` | Number of data shards. Run one `tiles --shard i/N` job per shard plus one `--shard coarse` job, then merge the data archives and the coarse archive. |
+| `--pivot <ZOOM>` | Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the coarse job covers lower zooms. Choose a zoom with a few populated tiles per shard. Default: `6`. |
 | `-f`, `--force` | Overwrite an existing plan at `--output`. |
+
+## `tylertoo shard-job`
+
+Run one job prepared by `tiles --shards --shard-prepare`. Run `coarse` first, then data shards in any order, then `merge`
+
+```text
+tylertoo shard-job [OPTIONS] <DIR> <JOB>
+```
+
+### Arguments
+
+| Argument | Description |
+| --- | --- |
+| `<DIR>` | Build directory on storage every job can reach. |
+| `<JOB>` | Job to run: `coarse`, a data shard's index from 0, or `merge`. `merge` removes DIR, so it runs once. |
+
+### Options
+
+| Option | Python | Description |
+| --- | --- | --- |
+| `--workers <N>` | `workers` | Worker threads for this job, replacing the build setting. |
+| `--memory-limit <SIZE>` | `memory_limit` | Memory limit for this job, replacing the build setting. |
 
 ## `tylertoo serve`
 

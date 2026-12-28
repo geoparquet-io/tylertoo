@@ -1153,6 +1153,8 @@ pub struct ZoomReport {
     /// left out. For a merge of layers, which may replace the tile (#939).
     #[serde(skip)]
     reduced: Vec<(u64, (usize, usize))>,
+    #[serde(skip)]
+    undrawn: Vec<u64>,
     /// #873 tiles at this zoom that the merge valve drew on a coarser grid
     /// (halved down to 512) to fit their cap. A tile may state a larger
     /// extent: such a grid is written on one twice as fine (#922).
@@ -2739,24 +2741,31 @@ fn export_pmtiles_validated(
         .filter(|zoom| shared_zooms.contains(&zoom.zoom))
         .flat_map(|zoom| std::mem::take(&mut zoom.reduced))
         .collect();
+    // Move the existing scan counts, retaining only zooms the join can
+    // retry. No additional overview scan or count-map copy is needed.
+    let mut tile_counts: BTreeMap<_, _> = scans
+        .into_iter()
+        .zip(&level_zooms)
+        .filter(|(_, z)| {
+            shared_zooms.contains(z)
+                && coarsest_zoom <= **z
+                && **z <= max_zoom
+                && !options.coverage_fill
+                && !options.variable_depth
+        })
+        .flat_map(|(scan, _)| scan.tile_counts)
+        .collect();
+    for id in zooms
+        .iter_mut()
+        .flat_map(|z| std::mem::take(&mut z.undrawn))
+    {
+        tile_counts.entry(id).and_modify(|count| *count = 0);
+    }
     Ok(Pass2Run {
-        // Move the existing scan counts, retaining only zooms the join can
-        // retry. No additional overview scan or count-map copy is needed.
         joint_members: JointMembers {
             member_bytes: fit_member_bytes,
             reduced,
-            tile_counts: scans
-                .into_iter()
-                .zip(&level_zooms)
-                .filter(|(_, z)| {
-                    shared_zooms.contains(z)
-                        && coarsest_zoom <= **z
-                        && **z <= max_zoom
-                        && !options.coverage_fill
-                        && !options.variable_depth
-                })
-                .flat_map(|(scan, _)| scan.tile_counts)
-                .collect(),
+            tile_counts,
         },
         report: ExportReport::from_zooms(
             (min_zoom, max_zoom),

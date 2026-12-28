@@ -731,7 +731,7 @@ pub struct TilesArgs {
 
     /// Build one shard: `I/N` for data shard I of N, or
     /// `coarse` for the zooms below the pivot. Requires `--shard-plan`, and
-    /// data shards also need `--plan`. See
+    /// data shards also need `--plan`. Use `--shards` to run the whole build. See
     /// <https://geoparquet-io.github.io/tylertoo/tutorials/brazil/#2-split-the-build-across-workers>.
     #[arg(
         long,
@@ -742,6 +742,7 @@ pub struct TilesArgs {
     pub shard: Option<String>,
 
     /// The shard plan from `tylertoo shard-plan` that every job shares.
+    /// Use `--shards` to prepare and run the whole build.
     /// Give every job the same inputs and settings. If a saved convert plan
     /// no longer matches the inputs or selection settings, rebuild it with
     /// `--plan-only` and `--save-plan` before restarting the data jobs.
@@ -762,6 +763,52 @@ pub struct TilesArgs {
     // Needs --save-plan: core's rule (`ConfigError::PlanOnlyWithoutSavePlan`).
     #[arg(long, help_heading = "Sharded builds")]
     pub plan_only: bool,
+
+    /// Build the same tiles as a coarse job, N data shards, then a merge.
+    /// Use it to resume after failure: rerun the same command to keep finished
+    /// jobs and run the rest. An ordinary run is faster on one machine.
+    /// Up to four shards run as separate processes, dividing cores and memory.
+    /// For a cluster, add `--shard-prepare`. Coverage fill stops below the pivot.
+    /// List signed input URLs in a `--files-from` manifest.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["shard", "shard_plan", "plan_only"],
+        help_heading = "Sharded builds"
+    )]
+    pub shards: Option<usize>,
+
+    /// First zoom of the data shards; the coarse job builds lower zooms and
+    /// the convert plan. Must be above `--min-zoom` and at most the finest zoom.
+    #[arg(
+        long,
+        value_name = "ZOOM",
+        requires = "shards",
+        default_value_t = crate::overview::tiles::sharded::DEFAULT_PIVOT,
+        help_heading = "Sharded builds"
+    )]
+    pub pivot: u8,
+
+    /// Keep build jobs in DIR to resume after failure (otherwise OUTPUT.build).
+    /// Removed after writing the output. Refuses a directory for different
+    /// input, options, or tylertoo version.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "shards",
+        help_heading = "Sharded builds"
+    )]
+    pub shard_dir: Option<PathBuf>,
+
+    /// Prepare a cluster build, print its Slurm commands, and stop.
+    /// Put the build directory, input, and output on storage every job can reach.
+    #[arg(
+        long,
+        requires = "shards",
+        conflicts_with = "report",
+        help_heading = "Sharded builds"
+    )]
+    pub shard_prepare: bool,
 
     /// Print per-level and per-zoom breakdowns.
     #[arg(short, long)]

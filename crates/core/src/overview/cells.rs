@@ -50,7 +50,8 @@ use crate::input_set::ConvertSource;
 /// Cells cover about a 4×4-pixel block of a 256-pixel tile at the equator;
 /// resolutions follow the tables in this module and stop at each system's
 /// resolution limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum CellSystem {
     /// Web Mercator quadkey grid at zoom + 6, capped at 30.
@@ -69,7 +70,7 @@ pub enum CellSystem {
 /// `point_count` and the `--accumulate-attribute` and
 /// `--cluster-categories` rollups, in the tiles layer. See
 /// [`TilesOptions::cell_bands`](crate::TilesOptions::cell_bands).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct CellBand {
     /// Coarsest zoom (inclusive).
@@ -813,6 +814,17 @@ fn rollup_options(schema: &Schema, rollup: CellRollup<'_>) -> ConvertOptions {
     options
 }
 
+/// Refuse a rollup column that `source` lacks or that cannot be rolled up.
+/// Returns the accumulate columns' indices.
+pub(super) fn check_source_columns(
+    source: &ConvertSource,
+    rollup: CellRollup<'_>,
+) -> Result<Vec<usize>, ConvertError> {
+    let check = rollup_options(&*source.file_schema()?, rollup);
+    // A cell table drops the input's other columns: they cannot collide.
+    super::convert::validate_rollup_columns(source.resolved_schema()?, &check, false)
+}
+
 /// Read `source` once into the cell map at `max_zoom`'s resolution, the
 /// rows `gates` keep only. Returns the map, its category counts keyed by
 /// category slot, the slot labels, the budget it was charged to, and its
@@ -843,9 +855,8 @@ fn aggregate(
         .geometry_index()
         .ok_or(ConvertError::NoGeometryColumn { input })?;
     // The rollup columns are checked exactly as `--cluster` checks them.
+    let acc_idx = check_source_columns(source, rollup)?;
     let check = rollup_options(&*source.file_schema()?, rollup);
-    // A cell table drops the input's other columns: they cannot collide.
-    let acc_idx = super::convert::validate_rollup_columns(descriptor, &check, false)?;
     let cat_idx = super::convert::cluster_category_column(descriptor.schema(), &check);
     let mut projection: Vec<usize> = std::iter::once(geom_idx)
         .chain(acc_idx.iter().copied())
@@ -1148,7 +1159,7 @@ fn write_table(
         .build();
     let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &options).map_err(gpq)?;
     let (file, pending) = crate::atomic_output::create(path)?;
-    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema())?;
+    let mut writer = tylertoo_io::batch_writer(file, encoder.target_schema(), false)?;
 
     let mut all: Vec<(u64, &CellAcc)> = cells.at(system, res).collect();
     all.par_sort_unstable_by_key(|c| c.0);

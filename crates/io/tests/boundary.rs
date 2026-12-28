@@ -146,7 +146,7 @@ fn row_limit_is_applied_before_batch_decoding() {
     )
     .unwrap();
     let mut file = tempfile::tempfile().unwrap();
-    let mut writer = tylertoo_io::batch_writer(&mut file, schema).unwrap();
+    let mut writer = tylertoo_io::batch_writer(&mut file, schema, false).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let mut reader = open_parquet(file).unwrap().with_limit(2).build().unwrap();
@@ -163,7 +163,7 @@ fn batch_writer_bounds_row_groups_by_bytes() {
     const BATCH_ROWS: usize = 8192;
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Binary, false)]));
     let mut file = tempfile::tempfile().unwrap();
-    let mut writer = tylertoo_io::batch_writer(&mut file, schema.clone()).unwrap();
+    let mut writer = tylertoo_io::batch_writer(&mut file, schema.clone(), false).unwrap();
     // 640k distinct 256-byte rows: ~160 MB, past the cap but under 1M rows.
     for b in 0..80usize {
         let values: Vec<Vec<u8>> = (0..BATCH_ROWS)

@@ -164,6 +164,10 @@ impl core::hash::Hash for tylertoo_core::CellSystem
 pub fn tylertoo_core::CellSystem::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::Copy for tylertoo_core::CellSystem
 impl core::marker::StructuralPartialEq for tylertoo_core::CellSystem
+impl serde_core::ser::Serialize for tylertoo_core::CellSystem
+pub fn tylertoo_core::CellSystem::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::CellSystem
+pub fn tylertoo_core::CellSystem::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for tylertoo_core::CellSystem
 impl core::marker::Send for tylertoo_core::CellSystem
 impl core::marker::Sync for tylertoo_core::CellSystem
@@ -333,12 +337,22 @@ pub tylertoo_core::ConfigError::OutputExists::path: std::path::PathBuf
 #[non_exhaustive] pub tylertoo_core::ConfigError::OutputIsDirectory
 pub tylertoo_core::ConfigError::OutputIsDirectory::kind: tylertoo_core::OutputKind
 pub tylertoo_core::ConfigError::OutputIsDirectory::path: std::path::PathBuf
+#[non_exhaustive] pub tylertoo_core::ConfigError::PivotAtMinZoom
+pub tylertoo_core::ConfigError::PivotAtMinZoom::min_zoom: u8
+pub tylertoo_core::ConfigError::PivotAtMinZoom::pivot: u8
+#[non_exhaustive] pub tylertoo_core::ConfigError::PivotPastMaxZoom
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::max_zoom: u8
+pub tylertoo_core::ConfigError::PivotPastMaxZoom::pivot: u8
 pub tylertoo_core::ConfigError::PlanOnlyDataShard
 pub tylertoo_core::ConfigError::PlanOnlyWithoutSavePlan
 pub tylertoo_core::ConfigError::SavePlanWithPlan
+pub tylertoo_core::ConfigError::ShardPinsMaxZoom
 #[non_exhaustive] pub tylertoo_core::ConfigError::ShardPivotMismatch
 pub tylertoo_core::ConfigError::ShardPivotMismatch::pivot: u8
 pub tylertoo_core::ConfigError::ShardPivotMismatch::range_pivot: u8
+#[non_exhaustive] pub tylertoo_core::ConfigError::ShardsConflict
+pub tylertoo_core::ConfigError::ShardsConflict::option: &'static str
+pub tylertoo_core::ConfigError::ShardsConflict::reason: &'static str
 pub tylertoo_core::ConfigError::SpillDirNotDirectory(std::path::PathBuf)
 #[non_exhaustive] pub tylertoo_core::ConfigError::SpillDirNotWritable
 pub tylertoo_core::ConfigError::SpillDirNotWritable::dir: std::path::PathBuf
@@ -640,6 +654,9 @@ pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::parts: usize
 pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::predicted_bytes: u64
 #[non_exhaustive] pub tylertoo_core::Diagnostic::ClipGuardDropped
 pub tylertoo_core::Diagnostic::ClipGuardDropped::count: usize
+#[non_exhaustive] pub tylertoo_core::Diagnostic::CoverageFillBelowPivot
+pub tylertoo_core::Diagnostic::CoverageFillBelowPivot::count: usize
+pub tylertoo_core::Diagnostic::CoverageFillBelowPivot::pivot: u8
 #[non_exhaustive] pub tylertoo_core::Diagnostic::CoveringRejected
 pub tylertoo_core::Diagnostic::CoveringRejected::count: usize
 pub tylertoo_core::Diagnostic::CoveringRejected::reason: tylertoo_core::CoveringWarning
@@ -1908,6 +1925,31 @@ impl core::marker::Unpin for tylertoo_core::ShardRole
 impl core::marker::UnsafeUnpin for tylertoo_core::ShardRole
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardRole
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardRole
+#[non_exhaustive] pub enum tylertoo_core::ShardedError
+#[non_exhaustive] pub tylertoo_core::ShardedError::Directory
+pub tylertoo_core::ShardedError::Directory::dir: std::path::PathBuf
+pub tylertoo_core::ShardedError::Directory::what: alloc::string::String
+#[non_exhaustive] pub tylertoo_core::ShardedError::NotReady
+pub tylertoo_core::ShardedError::NotReady::missing: alloc::vec::Vec<alloc::string::String>
+#[non_exhaustive] pub tylertoo_core::ShardedError::Shards
+pub tylertoo_core::ShardedError::Shards::failed: alloc::vec::Vec<tylertoo_core::ShardFailure>
+pub tylertoo_core::ShardedError::Shards::shards: usize
+impl core::convert::From<tylertoo_core::ShardedError> for tylertoo_core::TilesError
+pub fn tylertoo_core::TilesError::from(tylertoo_core::ShardedError) -> Self
+impl core::error::Error for tylertoo_core::ShardedError
+impl core::fmt::Debug for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl tylertoo_core::Classify for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::kind(&self) -> tylertoo_core::ErrorKind
+impl core::marker::Freeze for tylertoo_core::ShardedError
+impl core::marker::Send for tylertoo_core::ShardedError
+impl core::marker::Sync for tylertoo_core::ShardedError
+impl core::marker::Unpin for tylertoo_core::ShardedError
+impl core::marker::UnsafeUnpin for tylertoo_core::ShardedError
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardedError
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardedError
 #[non_exhaustive] pub enum tylertoo_core::SizeValve
 pub tylertoo_core::SizeValve::Drop
 pub tylertoo_core::SizeValve::Merge
@@ -2072,14 +2114,18 @@ pub tylertoo_core::TilesError::Layer::layer: alloc::string::String
 pub tylertoo_core::TilesError::Layer::source: alloc::boxed::Box<tylertoo_core::TilesError>
 pub tylertoo_core::TilesError::LayerColumn(tylertoo_core::LayerColumnError)
 pub tylertoo_core::TilesError::Merge(tylertoo_core::PyramidError)
+pub tylertoo_core::TilesError::MergeShards(alloc::boxed::Box<tylertoo_core::Error>)
 pub tylertoo_core::TilesError::Output(tylertoo_core::OutputNotWritable)
 pub tylertoo_core::TilesError::Shard(tylertoo_core::ShardError)
+pub tylertoo_core::TilesError::Sharded(tylertoo_core::ShardedError)
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::LayerColumnError> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::LayerColumnError) -> Self
 impl core::convert::From<tylertoo_core::OutputNotWritable> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::OutputNotWritable) -> Self
+impl core::convert::From<tylertoo_core::ShardedError> for tylertoo_core::TilesError
+pub fn tylertoo_core::TilesError::from(tylertoo_core::ShardedError) -> Self
 impl core::error::Error for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
 impl core::fmt::Debug for tylertoo_core::TilesError
@@ -2369,6 +2415,10 @@ impl core::hash::Hash for tylertoo_core::CellBand
 pub fn tylertoo_core::CellBand::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::Copy for tylertoo_core::CellBand
 impl core::marker::StructuralPartialEq for tylertoo_core::CellBand
+impl serde_core::ser::Serialize for tylertoo_core::CellBand
+pub fn tylertoo_core::CellBand::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for tylertoo_core::CellBand
+pub fn tylertoo_core::CellBand::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for tylertoo_core::CellBand
 impl core::marker::Send for tylertoo_core::CellBand
 impl core::marker::Sync for tylertoo_core::CellBand
@@ -2898,6 +2948,25 @@ impl core::marker::Unpin for tylertoo_core::LargestTile
 impl core::marker::UnsafeUnpin for tylertoo_core::LargestTile
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::LargestTile
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::LargestTile
+#[non_exhaustive] pub struct tylertoo_core::LayerPlanReport
+pub tylertoo_core::LayerPlanReport::layer: alloc::string::String
+pub tylertoo_core::LayerPlanReport::plan: tylertoo_core::PlanReport
+impl core::clone::Clone for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::clone(&self) -> tylertoo_core::LayerPlanReport
+impl core::cmp::PartialEq for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::eq(&self, &tylertoo_core::LayerPlanReport) -> bool
+impl core::fmt::Debug for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for tylertoo_core::LayerPlanReport
+impl serde_core::ser::Serialize for tylertoo_core::LayerPlanReport
+pub fn tylertoo_core::LayerPlanReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for tylertoo_core::LayerPlanReport
+impl core::marker::Send for tylertoo_core::LayerPlanReport
+impl core::marker::Sync for tylertoo_core::LayerPlanReport
+impl core::marker::Unpin for tylertoo_core::LayerPlanReport
+impl core::marker::UnsafeUnpin for tylertoo_core::LayerPlanReport
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::LayerPlanReport
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::LayerPlanReport
 #[non_exhaustive] pub struct tylertoo_core::LayerReport
 pub tylertoo_core::LayerReport::input_rows: u64
 pub tylertoo_core::LayerReport::layer: alloc::string::String
@@ -3039,6 +3108,7 @@ pub tylertoo_core::PlanReport::duration_secs: f64
 pub tylertoo_core::PlanReport::entry_zoom: core::option::Option<alloc::string::String>
 pub tylertoo_core::PlanReport::input_features: usize
 pub tylertoo_core::PlanReport::input_rows: usize
+pub tylertoo_core::PlanReport::layers: alloc::vec::Vec<tylertoo_core::LayerPlanReport>
 pub tylertoo_core::PlanReport::levels: alloc::vec::Vec<tylertoo_core::PlanLevelReport>
 pub tylertoo_core::PlanReport::lines: usize
 pub tylertoo_core::PlanReport::pass1_secs: f64
@@ -3273,6 +3343,23 @@ impl core::marker::Unpin for tylertoo_core::ShardBinding
 impl core::marker::UnsafeUnpin for tylertoo_core::ShardBinding
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardBinding
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardBinding
+#[non_exhaustive] pub struct tylertoo_core::ShardFailure
+pub tylertoo_core::ShardFailure::log: std::path::PathBuf
+pub tylertoo_core::ShardFailure::shard: usize
+pub tylertoo_core::ShardFailure::why: alloc::string::String
+impl core::clone::Clone for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::clone(&self) -> tylertoo_core::ShardFailure
+impl core::fmt::Debug for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for tylertoo_core::ShardFailure
+pub fn tylertoo_core::ShardFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for tylertoo_core::ShardFailure
+impl core::marker::Send for tylertoo_core::ShardFailure
+impl core::marker::Sync for tylertoo_core::ShardFailure
+impl core::marker::Unpin for tylertoo_core::ShardFailure
+impl core::marker::UnsafeUnpin for tylertoo_core::ShardFailure
+impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ShardFailure
+impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ShardFailure
 #[non_exhaustive] pub struct tylertoo_core::ShardInput
 pub tylertoo_core::ShardInput::num_rows: i64
 pub tylertoo_core::ShardInput::path: alloc::string::String
@@ -3706,6 +3793,8 @@ impl tylertoo_core::Classify for tylertoo_core::LayerColumnError
 pub fn tylertoo_core::LayerColumnError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::PyramidError
 pub fn tylertoo_core::PyramidError::kind(&self) -> tylertoo_core::ErrorKind
+impl tylertoo_core::Classify for tylertoo_core::ShardedError
+pub fn tylertoo_core::ShardedError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::kind(&self) -> tylertoo_core::ErrorKind
 impl tylertoo_core::Classify for tylertoo_core::WriteError
