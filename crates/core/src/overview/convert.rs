@@ -5665,7 +5665,7 @@ impl Pass1Price {
     };
 
     /// The table path with `--cluster`: the cluster tables take the run to about
-    /// 275 B/row (1,617 MiB at 5M points, 10,733 MiB at 40M). 7 × 42 = 294.
+    /// 275 B/row (1,580 MiB at 5M points, 10,733 MiB at 40M). 7 × 42 = 294.
     pub(super) const CLUSTERED: Self = Self {
         factor: 7.0,
         ..Self::TABLE
