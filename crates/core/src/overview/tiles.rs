@@ -1960,7 +1960,7 @@ fn convert_with_cells(
         .as_ref()
         .filter(|_| coarse_owns_no_feature_zoom(options))
     {
-        write_coarse_plan(&source, job, &features.convert)?;
+        write_coarse_plan(&source, job, &features.convert, &diagnostics)?;
         Err(None)
     } else {
         let config = features.validate()?;
@@ -2054,12 +2054,14 @@ fn write_coarse_plan(
     source: &ConvertSource,
     job: &TilesShard,
     convert: &ConvertOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), TilesError> {
     let mut convert = convert.clone();
     job.apply_selection(&mut convert);
     let convert = resolve_on_source(source, Some(job), Cow::Owned(convert))?;
     if convert.save_plan.is_some() {
-        write_convert_plan_sources(source, &convert).map_err(TilesError::Convert)?;
+        super::convert::write_convert_plan_recorded(source, &convert, diagnostics)
+            .map_err(TilesError::Convert)?;
     }
     Ok(())
 }

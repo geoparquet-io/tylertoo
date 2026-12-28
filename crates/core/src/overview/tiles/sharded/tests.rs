@@ -119,6 +119,48 @@ fn the_jobs_build_the_unsharded_archive_with_cell_zooms() {
     }
 }
 
+/// What only the plan's scan finds is said once, also by a coarse job that
+/// builds no feature zoom.
+#[test]
+fn the_jobs_report_what_the_plan_found() {
+    use crate::overview::testutil::write_input_with_column;
+    for coarsest in [4, 6] {
+        let mut run = Run::new();
+        let mut geoms: Vec<Option<geo::Geometry<f64>>> = (0..40)
+            .map(|i| Some(geo::Point::new(f64::from(i) * 8.0 - 160.0, 10.0).into()))
+            .collect();
+        geoms.push(Some(geo::Point::new(500.0, 10.0).into()));
+        let ids: Vec<_> = (0..41).collect();
+        let ids = std::sync::Arc::new(arrow_array::Int64Array::from(ids));
+        write_input_with_column(&run.at("in.parquet"), &geoms, "n", ids, None);
+        run.options.convert = zooms(coarsest, 7);
+        run.options.cell_bands = vec![CellBand::new(0, coarsest - 1, CellSystem::Grid)];
+        let outside = |all: &[Diagnostic]| -> Vec<usize> {
+            let found = all.iter().filter_map(|d| match d {
+                Diagnostic::Wrapped { count, .. } => Some(*count),
+                _ => None,
+            });
+            found.collect()
+        };
+        let whole = convert_to_pmtiles(&run.input(), &run.at("whole"), &run.options).unwrap();
+        let TilesOutcome::Converted(whole) = whole else {
+            panic!("it has tiles");
+        };
+        let mut said = whole.convert.diagnostics;
+        said.extend(whole.export.diagnostics);
+        run.prepare().unwrap();
+        let mut reports = Vec::new();
+        for job in std::iter::once(Job::Coarse).chain((0..SHARDS).map(Job::Shard)) {
+            let JobOutcome::Tiled(report) = run.job(job).unwrap() else {
+                panic!("{job} tiles");
+            };
+            reports.push(report);
+        }
+        assert_eq!(outside(&said), [1]);
+        assert_eq!(outside(&added_up(&reports)), [1], "from z{coarsest}");
+    }
+}
+
 #[test]
 fn the_jobs_build_the_unsharded_archive_with_the_coverage_fill() {
     let mut run = Run::new();

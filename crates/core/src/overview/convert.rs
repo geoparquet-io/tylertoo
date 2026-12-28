@@ -3503,8 +3503,16 @@ pub fn write_convert_plan_sources(
     source: &ConvertSource,
     options: &ConvertOptions,
 ) -> Result<PlanReport, ConvertError> {
+    write_convert_plan_recorded(source, options, &crate::diagnostics::Diagnostics::default())
+}
+
+/// [`write_convert_plan_sources`], which reports to `diagnostics`.
+pub(super) fn write_convert_plan_recorded(
+    source: &ConvertSource,
+    options: &ConvertOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<PlanReport, ConvertError> {
     options.validate()?;
-    let diagnostics = &crate::diagnostics::Diagnostics::default();
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run
