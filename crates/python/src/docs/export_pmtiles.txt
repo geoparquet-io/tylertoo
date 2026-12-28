@@ -79,7 +79,7 @@ Args:
         written over the cap, with a warning.
         `"merge"` (default) keeps nearly all coverage by joining nearby
         lines and polygons with similar column values. Each group keeps the
-        ID and columns of its most visible member, so a shape can show a
+        ID and columns of one member, usually its most visible, so a shape can show a
         neighbor's values. More columns, especially unrelated ones, make each value
         less exact. Large and overlapping shapes stay separate as far as
         space allows. If needed, the tile dissolves polygon borders, uses

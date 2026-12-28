@@ -293,7 +293,7 @@ pub const DEFAULT_COMPRESSED_TILE_SIZE_LIMIT: usize = 500 * 1024;
 pub enum SizeValve {
     /// The map stays complete (the default). Lines and polygons near each
     /// other with like values become one feature, which has the id and the
-    /// attributes of the one that shows most. If that is not enough, like
+    /// attributes of one, usually the one that shows most. If that is not enough, like
     /// polygons lose the borders between them, on a coarser grid if need be.
     /// Features are dropped only from a tile that still does not fit. Only a
     /// lone feature over the limit is written as it is, with a warning.
@@ -455,7 +455,7 @@ pub struct ExportOptions {
         value_name = "merge|drop",
         default_value_t = ExportOptions::default().size_valve
     ))]
-    #[cfg_attr(feature = "cli", arg(help = "Over the size cap, `merge` (default) joins nearby lines and polygons with similar values, keeping the ID and columns of the most visible one; if needed, it dissolves polygon borders, coarsens the grid, then drops features. `drop` leaves features out and keeps each survivor's own shape, ID, and columns. Both remeasure the tile after each step; a tile that cannot be made to fit is written over the cap, with a warning. Point tiles always use dropping", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Over the size cap, `merge` (default) joins nearby lines and polygons with similar values, keeping the ID and columns of one, usually the most visible; if needed, it dissolves polygon borders, coarsens the grid, then drops features. `drop` leaves features out and keeps each survivor's own shape, ID, and columns. Both remeasure the tile after each step; a tile that cannot be made to fit is written over the cap, with a warning. Point tiles always use dropping", long_help = None))]
     pub size_valve: SizeValve,
     /// How far the size valve's threshold reaches past the tile it fits
     /// (#768). Default [`ValveScope::Smooth`].
