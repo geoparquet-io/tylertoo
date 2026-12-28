@@ -137,23 +137,42 @@ fn a_sum_past_the_column_type_is_written_whole() {
     }
 }
 
-/// 64 bits are the most a sum has: past them the run is refused, before it
-/// saves a plan or writes a level.
+/// Of several specs on a column the last is written, so it sets the type.
+#[test]
+fn the_last_spec_on_a_column_sets_its_type() {
+    use AccumulateOp::{Mean, Sum};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let values = column(&DataType::Int8, &[Some(100); 4]);
+    write(&path("in"), vec![("n", values)]);
+    for (specs, kind, value) in [
+        ([("n", Sum), ("n", Mean)], DataType::Int8, 100),
+        ([("n", Mean), ("n", Sum)], DataType::Int64, 400),
+    ] {
+        convert_to_overviews(path("in"), path("out"), &options(&specs)).unwrap();
+        let levels = published(&path("out"), "n");
+        assert_eq!(levels[0], (kind.clone(), vec![Some(value)]));
+        assert!(levels.iter().all(|(found, _)| *found == kind));
+    }
+}
+
+/// 64 bits are the most a sum has: past them, by as little as one, the run is
+/// refused, before it saves a plan or writes a level.
 #[test]
 fn a_sum_past_64_bits_is_refused() {
     use AccumulateOp::{Max, Mean, Min, Sum};
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
-    let signed = |v: i64| -> ArrayRef { std::sync::Arc::new(Int64Array::from(vec![v; 3])) };
-    let unsigned: ArrayRef = std::sync::Arc::new(UInt64Array::from(vec![u64::MAX; 3]));
+    let signed = |v: [i64; 3]| -> ArrayRef { std::sync::Arc::new(Int64Array::from(v.to_vec())) };
+    let unsigned: ArrayRef = std::sync::Arc::new(UInt64Array::from(vec![u64::MAX, 1, 0]));
     write(
         &path("in"),
         vec![
-            ("high", signed(i64::MAX)),
-            ("low", signed(i64::MIN)),
+            ("high", signed([i64::MAX, 1, 0])),
+            ("low", signed([i64::MIN, -1, 0])),
             ("unsigned", unsigned),
             // Renamed in the file; the error names the input's column.
-            ("level", signed(i64::MAX)),
+            ("level", signed([i64::MAX; 3])),
         ],
     );
     for name in ["high", "low", "unsigned", "level"] {

@@ -4441,14 +4441,14 @@ fn refuse_sum_overflow(
         }
         let field = descriptor.schema().field_with_name(&spec.column)?;
         let data_type = spec.op.output_type(field.data_type());
-        // The maxima round up as `f64`, so a value equal to one still fits.
-        let (min, max) = match data_type {
-            DataType::Int64 => (i64::MIN as f64, i64::MAX as f64),
-            DataType::UInt64 => (0.0, u64::MAX as f64),
+        // 2^63 or 2^64, as `f64`. A sum that rounds to it may be past the type.
+        let limit = match data_type {
+            DataType::Int64 => i64::MAX as f64,
+            DataType::UInt64 => u64::MAX as f64,
             _ => continue,
         };
         let mut sums = tables.iter().flat_map(HashMap::values);
-        if sums.any(|e| e.aggregates[s].is_some_and(|v| v < min || v > max)) {
+        if sums.any(|e| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
             return Err(ConvertError::AccumulateSumOverflow {
                 name: descriptor.data_name(&spec.column),
                 data_type: data_type.to_string(),
@@ -6911,10 +6911,11 @@ pub(super) fn append_point_count_field(
     categories: Option<&ClusterCategories>,
 ) -> Schema {
     let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    // The last of several specs on a column is the one written.
     for spec in &options.accumulate {
-        for field in fields.iter_mut().filter(|f| *f.name() == spec.column) {
-            let data_type = spec.op.output_type(field.data_type());
-            *field = Arc::new(field.as_ref().clone().with_data_type(data_type));
+        if let Some((i, source)) = schema.column_with_name(&spec.column) {
+            let data_type = spec.op.output_type(source.data_type());
+            fields[i] = Arc::new(source.clone().with_data_type(data_type));
         }
     }
     fields.push(Arc::new(Field::new(
