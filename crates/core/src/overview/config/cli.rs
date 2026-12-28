@@ -1030,7 +1030,6 @@ pub fn export_options(args: &ExportPmtilesArgs) -> Result<ExportOptions, ConfigE
     })
 }
 
-///
 /// # Errors
 /// Returns a specific configuration error for invalid syntax or option values.
 pub fn pyramid_options(args: &PyramidArgs) -> Result<crate::pyramid::PyramidOptions, ConfigError> {

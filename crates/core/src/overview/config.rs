@@ -45,7 +45,7 @@ const ONE_LAYOUT: &str = "an overview now stores each feature once and still ser
                           level in full, so there is no other layout or footer to ask for";
 /// Why `--coverage-fill` went.
 const NO_COVERAGE_FILL: &str =
-    "it drew shapes a second time, which only made them darker, and slowed the export";
+    "it drew shapes a second time, which made them darker, and slowed the export";
 
 /// What an output file is, for [`ConfigError::OutputIsDirectory`]'s message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -992,7 +992,6 @@ class TestPublicationMetadata:
 
 
 @needs_buildings
-@needs_buildings
 @pytest.mark.parametrize(
     "command", ["convert", "overview", "pyramid", "export_pmtiles"]
 )

@@ -336,6 +336,7 @@ fn check_keywords(
     command: &str,
     values: &serde_json::Map<String, serde_json::Value>,
 ) -> PyResult<()> {
+    config_keywords::refuse_removed(values).map_err(config_err)?;
     let defaults = config_keywords::command_defaults(command);
     for key in values.keys() {
         if !defaults.contains_key(key) {
@@ -348,19 +349,16 @@ fn check_keywords(
 /// `max_zoom="auto"` (#444) parses into the options' auto flag; the
 /// conversion estimates it over its own source (#788).
 fn overview_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<ConvertOptions> {
-    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("overview", &values)?;
     config_keywords::convert(values, ConvertOptions::default()).map_err(convert_error_to_py)
 }
 
 fn tiles_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<TilesOptions> {
-    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("convert", &values)?;
     config_keywords::tiles(values).map_err(tiles_error_to_py)
 }
 
 fn export_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult<ExportOptions> {
-    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("export_pmtiles", &values)?;
     config_keywords::export(values, ExportOptions::default()).map_err(config_err)
 }
@@ -368,7 +366,6 @@ fn export_config(values: serde_json::Map<String, serde_json::Value>) -> PyResult
 fn pyramid_config(
     values: serde_json::Map<String, serde_json::Value>,
 ) -> PyResult<tylertoo_core::internal::pyramid::PyramidOptions> {
-    config_keywords::refuse_removed(&values).map_err(config_err)?;
     check_keywords("pyramid", &values)?;
     config_keywords::pyramid(values).map_err(config_err)
 }

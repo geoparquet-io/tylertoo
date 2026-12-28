@@ -745,9 +745,9 @@ pub(super) fn merge_to_fit(
                 },
                 ..mvt
             };
-            let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
-            draw_order(&mut feats);
             if absorbed > 0 && opts.feature_id.is_some() {
+                let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
+                draw_order(&mut feats);
                 account_merged_sources(&merged, &feats, &ordered, &mut fitted);
             }
             return fitted;
