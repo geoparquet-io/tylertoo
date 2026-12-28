@@ -585,8 +585,13 @@ fn a_directory_with_other_files_or_the_output_is_refused() {
     std::fs::remove_dir(&other).unwrap();
     let inside = dir.join("shard-0001.pmtiles");
     let e = directory_refusal(prepare(&run.input(), &inside, &run.options, &sharded));
-    assert!(e.contains("the output is inside it"), "{e}");
+    assert!(e.contains("the output is it or is inside it"), "{e}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    std::fs::remove_dir(&dir).unwrap();
+    let e = directory_refusal(prepare(&run.input(), &dir, &run.options, &sharded));
+    assert!(e.contains("the output is it"), "{e}");
+    assert!(!dir.exists());
 }
 
 /// Temporary files go to a directory that the job's next run clears.

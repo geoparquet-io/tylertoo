@@ -484,14 +484,14 @@ pub fn prepare(
     });
     let dir = absolute(&dir);
     let output = absolute(output);
-    if let (Ok(dir), Some(Ok(parent))) = (
-        std::fs::canonicalize(&dir),
-        output.parent().map(std::fs::canonicalize),
-    ) {
-        if parent.starts_with(&dir) {
+    // Neither need exist yet, but what holds it must.
+    let real = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    let real_dir = dir.canonicalize().ok().or_else(|| real(&dir));
+    if let (Some(real_dir), Some(output)) = (real_dir, real(&output)) {
+        if output.starts_with(real_dir) {
             return Err(refused(
                 &dir,
-                "the output is inside it, and the build removes it at the end",
+                "the output is it or is inside it, and the build removes it at the end",
             ));
         }
     }
