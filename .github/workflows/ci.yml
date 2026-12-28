@@ -1078,11 +1078,12 @@ jobs:
         # was the CI long pole at ~11 min. llvm-cov also counts the CLI
         # subprocesses those e2e tests spawn, which tarpaulin could not.
         # nextest runs every test from every binary in parallel; cargo test
-        # runs the test binaries one after another.
-        run: >-
-          cargo llvm-cov nextest --all-features --workspace
-          --exclude tylertoo-python
-          --lcov --output-path lcov.info
+        # runs the test binaries one after another. No dhat-heap (#950).
+        run: |
+          features=$(scripts/ci/test_features.sh tylertoo-io tylertoo-core tylertoo)
+          cargo llvm-cov nextest --features "$features" --workspace \
+            --exclude tylertoo-python \
+            --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         if: always()

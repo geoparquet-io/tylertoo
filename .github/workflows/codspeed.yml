@@ -50,6 +50,7 @@ on:
       - "ci/exemptions.toml"
       - ".github/workflows/codspeed.yml"
       - "scripts/bench_list.py"
+      - "scripts/ci/test_features.sh"
   # Every push to main, unfiltered (#810): each one is the base some PR
   # compares against.
   push:
@@ -193,7 +194,9 @@ jobs:
           for b in "${benches[@]}"; do
             bench_args+=(--bench "$b")
           done
-          build=(cargo codspeed build -m simulation -p tylertoo-core --all-features --locked)
+          # No dhat-heap (#950): it would benchmark dhat's allocator.
+          features=$(scripts/ci/test_features.sh tylertoo-core)
+          build=(cargo codspeed build -m simulation -p tylertoo-core --features "$features" --locked)
           "${build[@]}" --bench "${benches[0]}"
           if [ "${#benches[@]}" -gt 1 ]; then
             "${build[@]}" -j 1 "${bench_args[@]}"

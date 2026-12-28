@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# test_features.sh: print the --features list the Test and Slow Tests jobs
-# build: every feature of every workspace package except `default` and the
-# dhat ones. dhat-heap makes dhat::Alloc the global allocator of every test
-# binary and of the CLI they spawn, and dhat takes one global lock on every
-# allocation even when no profiler runs (#950). The list is read from the
-# manifests, so a new feature is tested without editing it.
+# test_features.sh: print the --features list the Test, Slow Tests, Coverage
+# and bench jobs build: every feature of every workspace package except
+# `default` and the dhat ones. dhat-heap makes dhat::Alloc the global
+# allocator of every test and bench binary and of the CLI they spawn, and
+# dhat takes one global lock on every allocation even when no profiler runs
+# (#950). The list is read from the manifests, so a new feature is tested
+# without editing it.
 #
 #   features=$(scripts/ci/test_features.sh)
 #   cargo nextest run --locked --features "$features" --profile quick
+#
+# Package names as arguments keep only those packages' features, for a build
+# of part of the workspace: cargo rejects features of packages it leaves out.
 #
 # The dhat-only memory guards run in the Check job, with --all-features.
 set -euo pipefail
@@ -37,4 +41,7 @@ if ! grep -qF "\"$features\"" .cargo/config.toml; then
   exit 1
 fi
 
-echo "$features"
+# `grep .` fails on an empty list, such as a misspelled package's.
+jq -rn --arg features "$features" '[$features | split(",")[]
+  | select($ARGS.positional == [] or (split("/")[0] | IN($ARGS.positional[])))]
+  | join(",")' --args "$@" | grep .

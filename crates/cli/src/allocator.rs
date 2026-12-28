@@ -42,7 +42,7 @@ impl Drop for AllocatorGuard {
 }
 
 /// The policy decision in milliseconds, compiled in every configuration so
-/// `--all-features` (dhat) CI still tests it.
+/// any build can test it.
 fn purge_delay(profile: MemoryProfile, limited: bool) -> Option<i64> {
     match profile {
         MemoryProfile::Bounded => Some(0),

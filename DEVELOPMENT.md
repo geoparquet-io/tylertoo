@@ -329,7 +329,8 @@ that the benches build and run the way CI runs them:
 
 ```bash
 cargo install cargo-codspeed --version 5.0.3 --locked
-cargo codspeed build -m simulation -p tylertoo-core --all-features
+cargo codspeed build -m simulation -p tylertoo-core \
+  --features "$(scripts/ci/test_features.sh tylertoo-core)"
 cargo codspeed run -m simulation -p tylertoo-core
 ```
 
@@ -524,8 +525,9 @@ cargo test --release -p tylertoo-core \
 # Coverage: Codecov native project targets in codecov.yml
 cargo install cargo-llvm-cov    # once
 rustup component add llvm-tools-preview
-cargo llvm-cov nextest --all-features --workspace \
-  --exclude tylertoo-python \
+cargo llvm-cov nextest --workspace --exclude tylertoo-python \
+  --features "$(scripts/ci/test_features.sh \
+    tylertoo-io tylertoo-core tylertoo)" \
   --lcov --output-path lcov.info
 ```
 

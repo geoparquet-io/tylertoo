@@ -47,8 +47,8 @@ on purpose; the ones in `crates/core/src/fuzz.rs` only call public API, and
 live in core so `crates/core/tests/fuzz_seeds.rs` can replay the committed
 seeds through exactly what the nightly run fuzzes. This crate and that test
 are the only things that enable the feature; it is outside the public-API
-baseline. CI's test tiers run with `--all-features`, so every PR compiles the
-hooks and replays the seeds.
+baseline. CI's test tiers build every feature but `dhat-heap`, so every PR
+compiles the hooks and replays the seeds.
 
 ## Coverage
 
