@@ -39,6 +39,7 @@ use crate::input_set::{ConvertSource, ReadPlan};
 use crate::pyramid::{Band, BandMergeOptions};
 
 mod plan_dir;
+pub(super) use plan_dir::remove;
 
 /// The layer a null or blank value goes to.
 pub const UNKNOWN_LAYER: &str = "_unknown";

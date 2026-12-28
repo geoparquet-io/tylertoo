@@ -944,8 +944,9 @@ impl<'a> JoinedTileFitter<'a> {
                         (count as u64).saturating_mul(source.member_bytes.unwrap_or(0)),
                     );
                 }
+                let coarsest = self.sources.iter().map(|s| s.source.min_zoom).min();
                 return Err(ExportError::TileExceedsMemory {
-                    level: usize::from(zoom),
+                    level: usize::from(zoom.saturating_sub(coarsest.unwrap_or(0))),
                     zoom,
                     x,
                     y,

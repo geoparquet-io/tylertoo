@@ -496,6 +496,15 @@ fn missing_columns_are_refused_before_the_directory() {
             assert!(!run.at("out.build").exists(), "{i}");
         }
     }
+    let mut run = Run::new();
+    run.options.convert = zooms(4, 7);
+    run.options.cell_bands = vec![CellBand::new(0, 3, CellSystem::Grid)];
+    run.options.convert.accumulate = vec![crate::overview::cluster::AccumulateSpec {
+        column: "nope".into(),
+        op: crate::overview::cluster::AccumulateOp::Sum,
+    }];
+    let e = run.prepare().unwrap_err();
+    assert!(e.to_string().contains("nope"), "{e}");
 }
 
 /// A corrected command replaces a build that has built nothing.
@@ -554,6 +563,8 @@ fn a_job_clears_what_its_last_run_left() {
     std::fs::write(left.join("overview"), "half").unwrap();
     std::fs::write(spill.join("mine"), "").unwrap();
     drop(prepared);
+    // A rerun knows the build's files as its own.
+    run.prepare().unwrap();
     run.job(Job::Coarse).unwrap();
     let names: Vec<_> = std::fs::read_dir(&spill)
         .unwrap()

@@ -398,6 +398,9 @@ fn a_plan_of_another_run_is_refused() {
 fn a_failed_run_keeps_the_earlier_plan() {
     let fleet = Fleet::new(write_uneven);
     fleet.run("coarse", &fleet.job(None, "plan")).unwrap();
+    let left = fleet.at("plan").join(".tylertoo-layer-x");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("layer-000.rows"), "half").unwrap();
     let mut failing = fleet.job(None, "plan");
     failing.convert.sort_key = Some("nope".into());
     fleet.run("other", &failing).unwrap_err();

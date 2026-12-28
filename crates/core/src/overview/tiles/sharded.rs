@@ -4,12 +4,13 @@
 //! A build directory holds everything the jobs share: the options and the
 //! input's identity (`build.json`), the cut (`shards.json`), the convert plan,
 //! and one archive per job. [`Prepared::run_job`] runs one job from it, wherever the
-//! directory is mounted; [`build`] runs them all on this machine. An archive
-//! is published by a rename, so one that exists is finished, and a rerun
-//! goes on from there.
+//! directory is mounted; [`build`] runs them all on this machine. A job
+//! writes its archive, then its report: one that has both is finished, and a
+//! rerun goes on from there.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,7 +28,7 @@ use crate::atomic_output::reserve_path;
 use crate::diagnostics::{Diagnostic, Diagnostics, USER_WARNING_LOG_TARGET};
 use crate::input_set::ConvertSource;
 use crate::merge::{merge_shards, MergeOptions, MergeReport};
-use crate::overview::cells::CellBand;
+use crate::overview::cells::{check_source_columns, CellBand};
 use crate::overview::layer_column::Layers;
 use crate::overview::plan_state::{Fingerprint, SelectionRule};
 use crate::overview::stream::check_pass1_columns;
@@ -213,6 +214,9 @@ fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
 #[serde(deny_unknown_fields)]
 struct Build {
     format_version: u32,
+    /// Tells its temporary files from those of a build of the same path on
+    /// another machine.
+    id: u64,
     input: PathBuf,
     /// `input` lists the inputs, and its relative paths start here.
     manifest: Option<PathBuf>,
@@ -283,11 +287,7 @@ fn remove_ours(dir: &Path, locked: bool) -> std::io::Result<()> {
         if !is_ours(&name.to_string_lossy()) || (locked && name == LOCK) {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        crate::overview::layer_column::remove(&entry)?;
     }
     Ok(())
 }
@@ -374,6 +374,7 @@ impl Build {
         convert.memory_limit = free.memory_limit;
         convert.spill_dir = free.spill_dir;
         let mut same = serde_json::to_value(&same).expect("it was read from JSON");
+        same["id"].take();
         // The fingerprint names the inputs that a manifest comes to.
         same["fingerprint"].take();
         same["manifest"] = self.manifest.is_some().into();
@@ -525,6 +526,7 @@ pub fn prepare(
     };
     let build = Build {
         format_version: FORMAT_VERSION,
+        id: RandomState::new().build_hasher().finish(),
         manifest,
         input: path,
         output,
@@ -657,6 +659,7 @@ impl Prepared {
             check_export_columns(source, &options.convert, &options.export)?;
             options.convert.clone()
         } else {
+            check_source_columns(source, options.cell_rollup()).map_err(TilesError::Convert)?;
             feature_zooms(source, &options, &Diagnostics::silent())?.convert
         };
         check_pass1_columns(source, &convert).map_err(TilesError::Convert)
@@ -707,6 +710,8 @@ impl Prepared {
                 // It has built nothing: a corrected command takes its place.
                 let _held = self.hold(Job::Coarse)?;
                 remove_ours(dir, true).map_err(io)?;
+            } else {
+                self.build.id = there.id;
             }
         }
         let text = serde_json::to_string_pretty(&self.build)
@@ -746,8 +751,8 @@ impl Prepared {
         (convert.profile, convert.memory_limit)
     }
 
-    /// Run one job of the build (`tylertoo shard-job`). A job whose archive is
-    /// there does nothing.
+    /// Run one job of the build (`tylertoo shard-job`). One that has finished
+    /// does nothing.
     ///
     /// # Errors
     ///
@@ -778,8 +783,7 @@ impl Prepared {
     /// An empty directory in `base` for `job`'s temporary files. It has a name
     /// of its own, so that a run clears what one that was killed left there.
     fn work_dir(&self, job: Job, base: &Path) -> Result<PathBuf, TilesError> {
-        let build = xxhash_rust::xxh3::xxh3_64(self.dir.as_os_str().as_encoded_bytes());
-        let work = base.join(format!(".tylertoo-work-{job}-{build:016x}"));
+        let work = base.join(format!(".tylertoo-work-{job}-{:016x}", self.build.id));
         // What stays behind makes the next step fail.
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir(&work).map_err(|source| TilesError::IntermediateCreate {

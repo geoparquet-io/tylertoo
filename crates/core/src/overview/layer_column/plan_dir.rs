@@ -110,7 +110,8 @@ fn is_ours(name: &str) -> bool {
 }
 
 /// Refuse `dir` if it cannot be a plan directory, and make a directory in it
-/// for the new plan. The plan that is there stays until [`finish`].
+/// for the new plan. The plan that is there stays until [`finish`]; what a
+/// run that was killed staged there goes now.
 pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::TempDir, TilesError> {
     let bad = |what: String| refused("save-plan", dir, what);
     let real = std::fs::canonicalize(dir);
@@ -129,7 +130,11 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::Te
     if !dir.exists() {
         std::fs::create_dir(dir).map_err(|e| bad(format!("cannot create the directory: {e}")))?;
     }
-    old_entries(dir)?;
+    for old in old_entries(dir)? {
+        if old.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            remove(&old).map_err(|e| bad(e.to_string()))?;
+        }
+    }
     let mut work = tempfile::Builder::new();
     work.prefix(TEMP_PREFIX);
     work.tempdir_in(dir).map_err(|e| bad(e.to_string()))
@@ -153,6 +158,14 @@ fn old_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, TilesError> {
     }
     found.sort_by_key(|entry| entry.file_name() != INDEX);
     Ok(found)
+}
+
+pub(in crate::overview) fn remove(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    if entry.file_type()?.is_dir() {
+        std::fs::remove_dir_all(entry.path())
+    } else {
+        std::fs::remove_file(entry.path())
+    }
 }
 
 /// Give the finished split its names in `work`.
@@ -201,11 +214,7 @@ pub(super) fn finish(
         if work.file_name() == Some(&old.file_name()) {
             continue;
         }
-        if old.file_type().map_err(io)?.is_dir() {
-            std::fs::remove_dir_all(old.path()).map_err(io)?;
-        } else {
-            std::fs::remove_file(old.path()).map_err(io)?;
-        }
+        remove(&old).map_err(io)?;
     }
     for (i, layer) in staged.iter_mut().enumerate() {
         layer.path = file(dir, i, "rows");
