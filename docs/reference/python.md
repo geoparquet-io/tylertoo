@@ -317,6 +317,8 @@ pyramid(
     work_dir: str | os.PathLike[str] | None = None,
     accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
     cluster_categories: str | None = None,
+    cell_column: str | None = None,
+    weight_column: str | None = None,
     allow_missing_zooms: bool = False,
     name: str | None = None,
     description: str | None = None,
@@ -359,6 +361,8 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `work_dir`: Directory for temporary per-band files, deleted after the build, or `None` for the system temporary directory.
 * `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name.
 * `cluster_categories`: Column to count by category in every cell band; requires a cell band. Writes `COL:label` count columns for the top categories plus `other`, ranked as in `tiles()`. Zero counts are null.
+* `cell_column`: Read all cell-band inputs as cell tables, rolling rows up by IDs in this column without reading geometry. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid `res/x/y` strings. Null IDs are skipped with a warning. Finer zooms draw input cells. Tiles retain this column's name instead of `cell`, with IDs written as string tokens.
+* `weight_column`: Integer column of row weights for all cell bands. Null counts as 0; negative values raise an error. Counts sum weights and retain this column's name instead of `point_count`. Weights affect `mean` and category counts, not `sum`, `min`, or `max`; `cell_column` is optional.
 * `allow_missing_zooms`: Accept a pre-tiled band with fewer zooms than declared. Missing zooms render empty.
 * `name`: The output's tileset name. Unset, the PMTiles bands' name is kept when they agree and left out when they don't.
 * `description`: Description for the output, inherited the same way.

@@ -749,6 +749,7 @@ impl TilesOptions {
         super::cells::CellRollup {
             accumulate: &self.convert.accumulate,
             categories: self.convert.cluster_categories.as_deref(),
+            ..Default::default()
         }
     }
 

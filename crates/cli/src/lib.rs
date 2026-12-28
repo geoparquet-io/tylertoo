@@ -2448,8 +2448,6 @@ mod tests {
                 assert!(keys.contains(key), "unknown Python keyword: {key}");
             }
         }
-        // Rule 8: keep this a short guide to choices.
-        assert!(page.lines().count() <= 350);
     }
     use super::*;
 

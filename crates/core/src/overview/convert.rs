@@ -2424,6 +2424,17 @@ pub enum ConvertError {
         /// What is wrong with it.
         problem: String,
     },
+    /// A `--cell-column` or `--weight-column` a cell band cannot use (#945).
+    #[error("{option} {name:?} {problem}")]
+    #[non_exhaustive]
+    CellTableColumn {
+        /// The option that names the column.
+        option: &'static str,
+        /// The requested column name.
+        name: String,
+        /// What is wrong with it.
+        problem: String,
+    },
     /// An `--accumulate-attribute` column is not present in the input schema.
     #[error("accumulate-attribute column {name:?} not found in input schema")]
     #[non_exhaustive]
@@ -2815,6 +2826,16 @@ impl From<tylertoo_io::ParquetError> for ConvertError {
     }
 }
 
+impl ConvertError {
+    pub(super) fn cell_table_column(option: &'static str, name: &str, problem: String) -> Self {
+        Self::CellTableColumn {
+            option,
+            name: name.to_string(),
+            problem,
+        }
+    }
+}
+
 impl crate::error::Classify for ConvertError {
     /// [`ErrorKind::Usage`](crate::error::ErrorKind::Usage) is an option
     /// refused before any input was read ([`ConvertOptions::validate`]'s
@@ -2843,6 +2864,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::SortKeyColumnMissing { .. }
             | ConvertError::ClassRankColumnMissing { .. }
             | ConvertError::ClassRankColumnNotString { .. }
+            | ConvertError::CellTableColumn { .. }
             | ConvertError::AccumulateColumnMissing { .. }
             | ConvertError::AccumulateColumnNotNumeric { .. }
             | ConvertError::AccumulateSumOverflow { .. }

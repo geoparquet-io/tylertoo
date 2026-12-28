@@ -222,6 +222,9 @@ pub enum Diagnostic {
     },
     #[non_exhaustive]
     UnusableGeometry { count: usize, total: usize },
+    /// Rows of a table of cells with no `--cell-column` id (#945).
+    #[non_exhaustive]
+    CellIdMissing { count: usize, total: usize },
     #[non_exhaustive]
     CrsAssumed {
         count: usize,
@@ -418,6 +421,7 @@ macro_rules! event_count {
             | Self::CrsMetadata { count, .. }
             | Self::CoveringRejected { count, .. }
             | Self::UnusableGeometry { count, .. }
+            | Self::CellIdMissing { count, .. }
             | Self::CrsAssumed { count, .. }
             | Self::EmptyLevels { count, .. }
             | Self::PolygonsAsPoints { count, .. }
@@ -528,7 +532,8 @@ impl Diagnostic {
                     _ => None,
                 };
             }
-            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. }) => {
+            (Self::UnusableGeometry { total: a, .. }, Self::UnusableGeometry { total: b, .. })
+            | (Self::CellIdMissing { total: a, .. }, Self::CellIdMissing { total: b, .. }) => {
                 *a = a.saturating_add(*b)
             }
             (
@@ -606,7 +611,8 @@ impl Diagnostic {
                     c.total = 0;
                     c.max_abs = 0.0;
                 }
-                Diagnostic::UnusableGeometry { total, .. } => *total = 0,
+                Diagnostic::UnusableGeometry { total, .. }
+                | Diagnostic::CellIdMissing { total, .. } => *total = 0,
                 Diagnostic::FeaturesReduced { merged, .. } => *merged = 0,
                 Diagnostic::MergedDropped { sources, .. } => *sources = 0,
                 Diagnostic::ExtentReduced { min_extent, .. } => *min_extent = 0,
@@ -699,6 +705,7 @@ impl fmt::Display for Diagnostic {
             Self::CrsMetadata {reason,..} => reason.fmt(f),
             Self::CoveringRejected {reason,..} => write!(f, "bbox covering fast path declined: {reason}; reading the geometry column"),
             Self::UnusableGeometry {total,..} => write!(f, "skipping {n} of {total} input rows with a null, empty, or non-finite geometry"),
+            Self::CellIdMissing {total,..} => write!(f, "skipping {n} of {total} input rows with a null cell id"),
             Self::CrsAssumed {input,root,..} => write!(f, "input {input}: no CRS declared in the GeoParquet metadata; assuming WGS84 lon/lat (EPSG:4326). If the coordinates are not lon/lat degrees the output will be misplaced — check the input with `gpio inspect {}`", gpio_inspect_arg(if root.is_empty() { input } else { root })),
             Self::EmptyLevels {levels,gsd_min,gsd_max,input_features,first_written_gsd,first_written_zoom,..} => {
                 let ids = levels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");

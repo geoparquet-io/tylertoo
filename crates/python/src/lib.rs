@@ -1358,9 +1358,13 @@ mod config_parity {
             "pop:sum",
             "--cluster-categories",
             "kind",
+            "--cell-column",
+            "h3_cell",
+            "--weight-column",
+            "count",
         ]);
         let cli = cli::pyramid_options(&args);
-        let python = pyramid_config(native_keywords(json!({"generalize": true, "tile_size_limit": 1048576, "extent": 8192, "name": "Bands", "allow_missing_zooms": true, "profile": "bounded", "accumulate_attributes": ["pop:sum"], "cluster_categories": "kind"}))).unwrap();
+        let python = pyramid_config(native_keywords(json!({"generalize": true, "tile_size_limit": 1048576, "extent": 8192, "name": "Bands", "allow_missing_zooms": true, "profile": "bounded", "accumulate_attributes": ["pop:sum"], "cluster_categories": "kind", "cell_column": "h3_cell", "weight_column": "count"}))).unwrap();
         let mut core = tylertoo_core::internal::pyramid::PyramidOptions::new(true);
         core.export.profile = tylertoo_core::MemoryProfile::Bounded;
         core.export.tile_size_limit = Some(1048576);
@@ -1372,6 +1376,8 @@ mod config_parity {
             tylertoo_core::AccumulateOp::Sum,
         )];
         core.cluster_categories = Some("kind".into());
+        core.cell_column = Some("h3_cell".into());
+        core.weight_column = Some("count".into());
         let core = serde_json::to_value(core.validate().unwrap().options()).unwrap();
         assert_eq!(
             serde_json::to_value(cli.validate().unwrap().options()).unwrap(),

@@ -162,6 +162,7 @@ def pyramid(
     | None = None,
     allow_missing_zooms: bool = False,
     attribution: str | None = None,
+    cell_column: str | None = None,
     cluster_categories: str | None = None,
     coverage_fill: bool = False,
     description: str | None = None,
@@ -191,6 +192,7 @@ def pyramid(
     tile_buffer: int = 5,
     tile_format: Literal["mvt", "mlt"] = "mvt",
     tile_size_limit: int | Literal["auto"] | None = "auto",
+    weight_column: str | None = None,
     work_dir: str | os.PathLike[str] | None = None,
 ) -> PyramidReport: ...
 def decode(

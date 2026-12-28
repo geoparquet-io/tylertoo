@@ -2003,6 +2003,22 @@ pub struct PyramidOptions {
     #[cfg_attr(feature = "cli", arg(long, value_name = "COL"))]
     #[cfg_attr(feature = "cli", arg(help = "Count a string column's values in every cell band as COL:label columns (up to 100 values plus 'other'). Requires a cell band; ranks categories as in tiles", long_help = None))]
     pub cluster_categories: Option<String>,
+    /// The column of cell ids in an input that is already a table of cells,
+    /// for every cell band (#945). Rows roll up by id to their cell's
+    /// ancestors, and the geometry is not read. The ids are the band's
+    /// system's, all of one resolution: H3, S2 and A5 tokens or 64-bit
+    /// integers, or `res/x/y` grid cells. The tiles keep the column's name
+    /// in place of `cell`, with the ids as tokens.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "COL"))]
+    #[cfg_attr(feature = "cli", arg(help = "Read all cell-band inputs as cell tables with IDs in this column; geometry is not needed. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid 'res/x/y' strings. Null IDs are skipped with a warning. Tiles retain the column as string tokens; finer zooms draw input cells", long_help = None))]
+    pub cell_column: Option<String>,
+    /// The integer column that says how many features each input row stands
+    /// for, for every cell band (#945). The count is its sum, under its own
+    /// name in place of `point_count`; `mean` and the category counts are
+    /// weighted by it. A null counts as 0.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "COL"))]
+    #[cfg_attr(feature = "cli", arg(help = "Use this integer column as row weights in all cell bands. Null means 0; negative values fail. Counts sum weights and retain the column's name in tiles. Weights affect mean and category counts, not sum, min, or max. Works without --cell-column", long_help = None))]
+    pub weight_column: Option<String>,
 }
 
 with_setters!(PyramidOptions {
@@ -2013,6 +2029,8 @@ with_setters!(PyramidOptions {
     with_metadata => metadata: TilesetMetadata,
     with_accumulate => accumulate: Vec<crate::overview::cluster::AccumulateSpec>,
     with_cluster_categories => cluster_categories: Option<String>,
+    with_cell_column => cell_column: Option<String>,
+    with_weight_column => weight_column: Option<String>,
 });
 
 impl Default for PyramidOptions {
@@ -2028,6 +2046,8 @@ impl Default for PyramidOptions {
             metadata: TilesetMetadata::default(),
             accumulate: Vec::new(),
             cluster_categories: None,
+            cell_column: None,
+            weight_column: None,
         }
     }
 }
@@ -2134,6 +2154,8 @@ impl PyramidOptions {
         CellRollup {
             accumulate: &self.accumulate,
             categories: self.cluster_categories.as_deref(),
+            cell_column: self.cell_column.as_deref(),
+            weight_column: self.weight_column.as_deref(),
         }
     }
 }
@@ -2210,34 +2232,7 @@ fn build_pyramid_validated(
         .collect();
     warn_pairs(&source_involved, diagnostics);
 
-    // #332: the rollups are a cell band's, and a cell band aggregates a
-    // GeoParquet source, never an archive.
-    if bands.iter().all(|b| b.cells.is_none())
-        && (!opts.accumulate.is_empty() || opts.cluster_categories.is_some())
-    {
-        return Err(PyramidError::Bands(
-            "--accumulate-attribute and --cluster-categories apply to cell bands \
-             (LO-HI:SYSTEM:INPUT[:LAYER]), and no band is one"
-                .to_string(),
-        ));
-    }
-    if bands.iter().any(|b| b.cells.is_some())
-        && (opts.convert.filter.is_some() || opts.convert.bbox.is_some())
-    {
-        return Err(PyramidError::Bands(
-            "a cell band counts every feature of its input: it does not take the \
-             convert options' filter or bbox"
-                .to_string(),
-        ));
-    }
-    for (band, kind) in bands.iter().zip(&kinds) {
-        if band.cells.is_some() && *kind == BandSource::Archive {
-            return Err(PyramidError::Bands(format!(
-                "band {}: a cell band aggregates a GeoParquet source, not a PMTiles archive",
-                band_label(band)
-            )));
-        }
-    }
+    check_cell_bands(bands, &kinds, opts)?;
 
     // #514: validate every pre-tiled Archive band's declared zoom range now,
     // before any Source band below is tiled. The equivalent check inside
@@ -2443,6 +2438,47 @@ fn build_pyramid_validated(
     diagnostics.extend(report.diagnostics);
     report.diagnostics = diagnostics.snapshot();
     Ok(report)
+}
+
+/// The rules of cell bands that need the whole band set (#332).
+fn check_cell_bands(
+    bands: &[Band],
+    kinds: &[BandSource],
+    opts: &PyramidOptions,
+) -> Result<(), PyramidError> {
+    // #332: the rollups are a cell band's, and a cell band aggregates a
+    // GeoParquet source, never an archive.
+    if bands.iter().all(|b| b.cells.is_none())
+        && (!opts.accumulate.is_empty()
+            || opts.cluster_categories.is_some()
+            || opts.cell_column.is_some()
+            || opts.weight_column.is_some())
+    {
+        return Err(PyramidError::Bands(
+            "--accumulate-attribute, --cluster-categories, --cell-column and \
+             --weight-column apply to cell bands \
+             (LO-HI:SYSTEM:INPUT[:LAYER]), and no band is one"
+                .to_string(),
+        ));
+    }
+    if bands.iter().any(|b| b.cells.is_some())
+        && (opts.convert.filter.is_some() || opts.convert.bbox.is_some())
+    {
+        return Err(PyramidError::Bands(
+            "a cell band counts every feature of its input: it does not take the \
+             convert options' filter or bbox"
+                .to_string(),
+        ));
+    }
+    for (band, kind) in bands.iter().zip(kinds) {
+        if band.cells.is_some() && *kind == BandSource::Archive {
+            return Err(PyramidError::Bands(format!(
+                "band {}: a cell band aggregates a GeoParquet source, not a PMTiles archive",
+                band_label(band)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Check that a pre-tiled `band` can join the merge, and return its

@@ -415,6 +415,18 @@ impl AggState {
         self.count += 1;
     }
 
+    /// Add `n` contributors whose mean is `v`, for a mean of means (#945).
+    pub(crate) fn add_mean(&mut self, v: f64, n: u64) {
+        if n > 0 {
+            self.merge(&Self {
+                sum: v * n as f64,
+                min: v,
+                max: v,
+                count: n,
+            });
+        }
+    }
+
     /// Fold another partial state in: the result is the state of both
     /// contributor sets, in either order.
     pub(crate) fn merge(&mut self, other: &Self) {

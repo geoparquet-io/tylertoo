@@ -44,6 +44,18 @@ Args:
         requires a cell band. Writes `COL:label` count columns for the
         top categories plus `other`, ranked as in `tiles()`.
         Zero counts are null.
+    cell_column: Read all cell-band inputs as cell tables, rolling rows
+        up by IDs in this column without reading geometry. IDs must
+        share the band's system and one resolution. Accepts string
+        tokens, 64-bit integers, or grid `res/x/y` strings. Null IDs are
+        skipped with a warning. Finer zooms draw input cells. Tiles
+        retain this column's name instead of `cell`, with IDs written as
+        string tokens.
+    weight_column: Integer column of row weights for all cell bands. Null
+        counts as 0; negative values raise an error. Counts sum weights
+        and retain this column's name instead of `point_count`. Weights
+        affect `mean` and category counts, not `sum`, `min`, or `max`;
+        `cell_column` is optional.
     allow_missing_zooms: Accept a pre-tiled band with fewer zooms
         than declared. Missing zooms render empty.
     name: The output's tileset name. Unset, the PMTiles bands'

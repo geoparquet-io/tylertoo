@@ -417,6 +417,10 @@ pub tylertoo_core::ConvertError::AutoZoomNoSignal::sampled: usize
 pub tylertoo_core::ConvertError::BudgetExceeded::available: u64
 pub tylertoo_core::ConvertError::BudgetExceeded::needed: u64
 pub tylertoo_core::ConvertError::BudgetExceeded::phase: &'static str
+#[non_exhaustive] pub tylertoo_core::ConvertError::CellTableColumn
+pub tylertoo_core::ConvertError::CellTableColumn::name: alloc::string::String
+pub tylertoo_core::ConvertError::CellTableColumn::option: &'static str
+pub tylertoo_core::ConvertError::CellTableColumn::problem: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::ClassRankColumnMissing
 pub tylertoo_core::ConvertError::ClassRankColumnMissing::name: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::ConvertError::ClassRankColumnNotString
@@ -652,6 +656,9 @@ pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::input: alloc::string:
 pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::observed_bytes: u64
 pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::parts: usize
 pub tylertoo_core::Diagnostic::AssignMemoryUnderestimated::predicted_bytes: u64
+#[non_exhaustive] pub tylertoo_core::Diagnostic::CellIdMissing
+pub tylertoo_core::Diagnostic::CellIdMissing::count: usize
+pub tylertoo_core::Diagnostic::CellIdMissing::total: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::ClipGuardDropped
 pub tylertoo_core::Diagnostic::ClipGuardDropped::count: usize
 #[non_exhaustive] pub tylertoo_core::Diagnostic::CoverageFillBelowPivot
@@ -3197,20 +3204,24 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::PropertySelection
 #[non_exhaustive] pub struct tylertoo_core::PyramidOptions
 pub tylertoo_core::PyramidOptions::accumulate: alloc::vec::Vec<tylertoo_core::AccumulateSpec>
 pub tylertoo_core::PyramidOptions::allow_missing_zooms: bool
+pub tylertoo_core::PyramidOptions::cell_column: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::cluster_categories: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::convert: tylertoo_core::ConvertOptions
 pub tylertoo_core::PyramidOptions::export: tylertoo_core::ExportOptions
 pub tylertoo_core::PyramidOptions::metadata: tylertoo_core::TilesetMetadata
+pub tylertoo_core::PyramidOptions::weight_column: core::option::Option<alloc::string::String>
 pub tylertoo_core::PyramidOptions::work_dir: core::option::Option<std::path::PathBuf>
 impl tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::new(bool) -> Self
 impl tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::with_accumulate(self, alloc::vec::Vec<tylertoo_core::AccumulateSpec>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_allow_missing_zooms(self, bool) -> Self
+pub fn tylertoo_core::PyramidOptions::with_cell_column(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_cluster_categories(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_convert(self, tylertoo_core::ConvertOptions) -> Self
 pub fn tylertoo_core::PyramidOptions::with_export(self, tylertoo_core::ExportOptions) -> Self
 pub fn tylertoo_core::PyramidOptions::with_metadata(self, tylertoo_core::TilesetMetadata) -> Self
+pub fn tylertoo_core::PyramidOptions::with_weight_column(self, core::option::Option<alloc::string::String>) -> Self
 pub fn tylertoo_core::PyramidOptions::with_work_dir(self, core::option::Option<std::path::PathBuf>) -> Self
 impl core::clone::Clone for tylertoo_core::PyramidOptions
 pub fn tylertoo_core::PyramidOptions::clone(&self) -> tylertoo_core::PyramidOptions
