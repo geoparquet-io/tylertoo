@@ -32,7 +32,6 @@ use crate::shard::{ShardPlan, ShardRole};
 const BUILD: &str = "build.json";
 const SHARDS: &str = "shards.json";
 const PLAN: &str = "plan";
-const LOCK: &str = ".tylertoo-lock";
 const FORMAT_VERSION: u32 = 1;
 /// The pivot where none is given.
 pub const DEFAULT_PIVOT: u8 = 6;
@@ -614,7 +613,7 @@ impl Prepared {
                 }
             }
         }
-        self.lock = Some(lock(dir)?);
+        self.lock = Some(lock(dir, ".tylertoo-lock", "another run is building it")?);
         let text = serde_json::to_string_pretty(&self.build)
             .map_err(|e| refused(dir, format!("cannot write {BUILD}: {e}")))?;
         publish(dir, BUILD, &text)?;
@@ -673,8 +672,15 @@ impl Prepared {
         }
     }
 
+    /// Hold `job`, whose files have fixed names, for this process.
+    fn hold(&self, job: Job) -> Result<std::fs::File, TilesError> {
+        let busy = format!("another process is running {job}");
+        lock(&self.dir, &format!(".tylertoo-{job}.lock"), &busy)
+    }
+
     /// Run the coarse job or a data shard, unless its archive is there.
     fn tile(&self, job: Job, observer: &mut dyn TilesObserver) -> Result<JobReport, TilesError> {
+        let _held = self.hold(job)?;
         if self.is_done(job) {
             log::info!("[tiles] {job} is already built");
             return Ok(self.report(job));
@@ -734,6 +740,7 @@ impl Prepared {
 
     /// Join the archives into the output, then remove the build.
     fn merge(&self) -> Result<MergeReport, TilesError> {
+        let _held = self.hold(Job::Merge)?;
         let missing: Vec<_> = (self.jobs())
             .filter(|job| !self.is_done(*job))
             .map(|job| job.to_string())
@@ -829,16 +836,17 @@ pub fn build(
     })
 }
 
-/// Hold the build for this process, where the filesystem has locks.
-fn lock(dir: &Path) -> Result<std::fs::File, TilesError> {
+/// Hold `dir`/`name` for this process, where the filesystem has locks. `busy`
+/// says who else holds it.
+fn lock(dir: &Path, name: &str, busy: &str) -> Result<std::fs::File, TilesError> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join(LOCK))
+        .open(dir.join(name))
         .map_err(|e| refused(dir, e))?;
     match file.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => Err(refused(dir, "another run is building it")),
+        Err(std::fs::TryLockError::WouldBlock) => Err(refused(dir, busy)),
         _ => Ok(file),
     }
 }

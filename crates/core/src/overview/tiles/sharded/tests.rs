@@ -367,6 +367,22 @@ fn one_run_at_a_time() {
     run.prepare().unwrap();
 }
 
+/// Two processes of one job would write the same file.
+#[test]
+fn a_job_runs_once_at_a_time() {
+    let run = Run::new();
+    let prepared = run.prepare().unwrap();
+    run.job(Job::Coarse).unwrap();
+    for job in [Job::Shard(0), Job::Merge] {
+        let held = prepared.hold(job).unwrap();
+        let e = directory_refusal(run.job(job));
+        assert!(e.contains(&format!("is running {job}")), "{e}");
+        run.job(Job::Shard(1)).unwrap();
+        drop(held);
+    }
+    run.job(Job::Shard(0)).unwrap();
+}
+
 /// `build.json` gives every number back as it was.
 #[test]
 fn a_build_holds_any_bbox() {

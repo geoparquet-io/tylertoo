@@ -164,7 +164,8 @@ pub struct LayeredReport {
     /// Distinct tiles in the merged archive.
     pub total_tiles: usize,
     /// A multipart input's schema warnings (each layer reads a copy of the
-    /// first part's footer), then the merge's own diagnostics.
+    /// first part's footer), those of each layer in `empty_layers`, then the
+    /// merge's own.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
 }
 
@@ -689,6 +690,8 @@ fn reprojects(source: &ConvertSource) -> Result<bool, InputError> {
 }
 
 /// Create one layer's staged file under `dir`.
+// shortcut: it gets no `bbox` covering when the input has none, so a data
+// shard prunes it no better than the input. Generate one if shards read too much.
 fn open_staged(
     dir: &Path,
     schema: &SchemaRef,

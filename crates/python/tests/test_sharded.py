@@ -22,6 +22,10 @@ def _features(path: Path) -> dict[tuple[int, int, int], dict[str, Any]]:
         }
 
 
+def _assert_keys(report: Any, declared: type) -> None:
+    assert set(report) == set(declared.__annotations__)
+
+
 def test_shards_build_the_same_tiles(tmp_path: Path) -> None:
     whole, sharded = tmp_path / "whole.pmtiles", tmp_path / "sharded.pmtiles"
     tylertoo.convert(str(GRID), str(whole), max_zoom=5)
@@ -33,9 +37,9 @@ def test_shards_build_the_same_tiles(tmp_path: Path) -> None:
     assert [job["job"] for job in report["jobs"]] == names
     assert sum(job["tiles"] for job in report["jobs"]) == len(tiles)
     assert report["merge"]["tiles_total"] == len(tiles)
-    assert set(report) == set(tylertoo.ShardedConvertReport.__annotations__)
-    assert set(report["merge"]) == set(tylertoo.ShardMergeReport.__annotations__)
-    assert set(report["jobs"][0]) == set(tylertoo.ShardJobReport.__annotations__)
+    _assert_keys(report, tylertoo.ShardedConvertReport)
+    _assert_keys(report["merge"], tylertoo.ShardMergeReport)
+    _assert_keys(report["jobs"][0], tylertoo.ShardJobReport)
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "sharded.pmtiles",
         "whole.pmtiles",
@@ -48,9 +52,22 @@ def test_jobs_run_one_by_one(tmp_path: Path) -> None:
     build = tylertoo.convert(
         str(GRID), str(sharded), max_zoom=5, shards=2, pivot=3, shard_prepare=True
     )
-    assert set(build) == set(tylertoo.PreparedShards.__annotations__)
+    _assert_keys(build, tylertoo.PreparedShards)
     assert build["jobs"] == ["coarse", "shard-0000", "shard-0001", "merge"]
     assert json.loads(json.dumps(build)) == build
+    reports = [
+        tylertoo.shard_job(build["dir"], job, workers=2) for job in build["jobs"]
+    ]
+    _assert_keys(reports[0], tylertoo.ShardJobReport)
+    _assert_keys(reports[-1], tylertoo.ShardMergeReport)
+    assert _features(whole) == _features(sharded)
+
+
+def test_shard_job_refusals(tmp_path: Path) -> None:
+    out = str(tmp_path / "out")
+    build = tylertoo.convert(
+        str(GRID), out, max_zoom=5, shards=2, pivot=3, shard_prepare=True
+    )
     for early in ("merge", "0"):
         with pytest.raises(RuntimeError, match="too early: coarse"):
             tylertoo.shard_job(build["dir"], early)
@@ -58,12 +75,6 @@ def test_jobs_run_one_by_one(tmp_path: Path) -> None:
         tylertoo.shard_job(build["dir"], "middle")
     with pytest.raises(tylertoo.ConfigError, match="worker"):
         tylertoo.shard_job(build["dir"], "coarse", worker=1)  # type: ignore[call-arg]
-    reports = [
-        tylertoo.shard_job(build["dir"], job, workers=2) for job in build["jobs"]
-    ]
-    assert set(reports[0]) == set(tylertoo.ShardJobReport.__annotations__)
-    assert set(reports[-1]) == set(tylertoo.ShardMergeReport.__annotations__)
-    assert _features(whole) == _features(sharded)
 
 
 @pytest.mark.parametrize(

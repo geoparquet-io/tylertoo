@@ -1208,7 +1208,7 @@ class LayeredConvertReport(TypedDict):
 * `empty_layers`: Layers whose features all generalized or filtered away, left out of the archive.
 * `filtered_rows`: Input rows `filter` or `bbox` dropped before the split, in no layer.
 * `total_tiles`: Distinct tiles in the merged archive.
-* `diagnostics`: The merge's own diagnostics.
+* `diagnostics`: The merge's own diagnostics, and those of the layers in `empty_layers`.
 
 ### `LayerReport`
 
@@ -1296,7 +1296,7 @@ class ShardMergeReport(TypedDict):
 
 ### `PreparedShards`
 
-The build directory that `convert(shard_prepare=True)` wrote.
+What `convert(shard_prepare=True)` prepared.
 
 ```python
 class PreparedShards(TypedDict):
@@ -1304,7 +1304,7 @@ class PreparedShards(TypedDict):
     jobs: list[str]
 ```
 
-* `dir`: The build directory, as a path.
+* `dir`: Path of the build directory.
 * `jobs`: Jobs to pass to `shard_job()`: the coarse job, the data shards, then the merge.
 
 ## Errors

@@ -457,7 +457,8 @@ Attributes:
     filtered_rows: Input rows `filter` or `bbox` dropped before the
         split, in no layer.
     total_tiles: Distinct tiles in the merged archive.
-    diagnostics: The merge's own diagnostics."""
+    diagnostics: The merge's own diagnostics, and those of the layers in
+        `empty_layers`."""
 
 
 ShardJobReport = TypedDict(  # noqa: UP013 - keys describe serialized report data
@@ -517,17 +518,19 @@ Attributes:
     duration_secs: Wall-clock seconds for the merge."""
 
 
-class PreparedShards(TypedDict):
-    """The build directory that `convert(shard_prepare=True)` wrote.
+PreparedShards = TypedDict(  # noqa: UP013 - keys describe serialized report data
+    "PreparedShards",
+    {
+        "dir": "str",
+        "jobs": "list[str]",
+    },
+)
+PreparedShards.__doc__ = """What `convert(shard_prepare=True)` prepared.
 
-    Attributes:
-        dir: The build directory, as a path.
-        jobs: Jobs to pass to `shard_job()`: the coarse job, the data
-            shards, then the merge.
-    """
-
-    dir: str
-    jobs: list[str]
+Attributes:
+    dir: Path of the build directory.
+    jobs: Jobs to pass to `shard_job()`: the coarse job, the data
+        shards, then the merge."""
 
 
 ShardedConvertReport = TypedDict(  # noqa: UP013 - keys describe serialized report data

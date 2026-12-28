@@ -802,7 +802,12 @@ pub struct TilesArgs {
 
     /// Prepare a cluster build, print its Slurm commands, and stop.
     /// Put the build directory, input, and output on storage every job can reach.
-    #[arg(long, requires = "shards", help_heading = "Sharded builds")]
+    #[arg(
+        long,
+        requires = "shards",
+        conflicts_with = "report",
+        help_heading = "Sharded builds"
+    )]
     pub shard_prepare: bool,
 
     /// Print per-level and per-zoom breakdowns.
