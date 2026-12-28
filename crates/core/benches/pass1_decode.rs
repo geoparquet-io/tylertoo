@@ -1,17 +1,12 @@
 //! Pass-1 scan/decode benchmark (#448).
 //!
-//! Times the Arrow-native geometry decode path CLAUDE.md documents as the
-//! columnar-I/O contract: read a GeoParquet file's record batches with a
-//! plain `ParquetRecordBatchReaderBuilder`, then for each batch's geometry
-//! column call [`geoarrow::array::from_arrow_array`] +
-//! [`tylertoo_core::internal::batch_processor::extract_geometries_from_array`]. Until
-//! #650 that was the pair `overview::stream::scan_chunk` (the production
-//! pass-1 path) wrapped per chunk; pass 1 now scans geometry in place and
-//! converts only the rows whose geometry it needs (coalesced lines, or every
-//! row for the #384 accumulator), so this bench times the full conversion
-//! that the in-memory path and pass 2 still pay. Batch decode is the thing
-//! this bench isolates; the file open/schema resolution happens once outside
-//! the timed closure.
+//! Times the Arrow-native geometry decode path: read a GeoParquet file's record
+//! batches with a plain `ParquetRecordBatchReaderBuilder`, then for each
+//! batch's geometry column call [`geoarrow::array::from_arrow_array`] +
+//! [`tylertoo_core::internal::batch_processor::extract_geometries_from_array`].
+//! Pass 1 converts only the rows whose geometry it needs, so this bench times
+//! the full conversion that the in-memory path and pass 2 pay. The file open
+//! and schema resolution happen once, outside the timed closure.
 //!
 //! Run with: cargo bench --package tylertoo-core --bench `pass1_decode`
 // #779: test code; reads and writes its own trusted fixtures

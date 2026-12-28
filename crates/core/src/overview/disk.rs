@@ -81,9 +81,8 @@ fn most_vertices(class: usize) -> u64 {
 const OUTPUT_PER_INTERMEDIATE: (u64, u64) = (1, 2);
 // shortcut: empirical, not derived from the member encoding. Export's member
 // spill holds the finest levels' full-detail rows, which the pass-2 row price
-// undercounts: measured/priced was 1.95x (BR_MT filtered, bounded, 16 cores:
-// 2.94 vs 1.51 GiB) and 1.40x (segments). 3x leaves 50% over the worst.
-// Upgrade by pricing `Partition::members` and the member codec at export.
+// undercounts. Upgrade by pricing `Partition::members` and the member codec at
+// export.
 const MEMBER_SPILL_FACTOR: u64 = 3;
 
 /// Warnings core emits through diagnostics reach both frontends.

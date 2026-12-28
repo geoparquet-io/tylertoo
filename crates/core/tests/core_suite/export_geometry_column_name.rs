@@ -1,17 +1,14 @@
 //! Export must tile the overview's primary geometry column whatever its name.
 //!
 //! `convert_to_overviews` resolves the input's geometry column from the `geo`
-//! metadata's `primary_column`, so a `SHAPE` column (the Esri file
-//! geodatabase name) converts. Export looked the column up by name only
-//! (`geometry`, else the first name containing `geom`), so the same overview
-//! failed with "overview file has no geometry column", or picked an attribute
-//! such as `geom_type` when one came first (#675).
+//! metadata's `primary_column`, so a `SHAPE` column (the Esri file geodatabase
+//! name) converts, and export must find the same column rather than look for a
+//! name containing `geom` (#675).
 //!
-//! An input can also carry a second geometry column (a precomputed
-//! `centroid`) ahead of the primary one. The overview writer used to leave
-//! `primary_column` to the geoparquet crate, which picks the alphabetically
-//! first geometry column unless one is named `geometry`; the overview then
-//! declared `centroid` primary and export tiled the ungeneralized points.
+//! An input can also carry a second geometry column (a precomputed `centroid`)
+//! ahead of the primary one. The geoparquet crate defaults `primary_column` to
+//! the alphabetically first geometry column unless one is named `geometry`, so
+//! the overview writer must set it.
 //! Every round trip here decodes the archive and checks the features are the
 //! input's polygons, not merely that some features came out.
 #![expect(

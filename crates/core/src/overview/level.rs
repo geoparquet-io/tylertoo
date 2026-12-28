@@ -1,8 +1,7 @@
 //! Shared metadata model for GeoParquet overviews.
 //!
 //! This module implements the footer metadata schema of the GeoParquet
-//! Overviews specification (`context/OVERVIEWS_SPEC.md`, §3) and the GSD/zoom
-//! mapping (§5.2).
+//! Overviews specification and its GSD/zoom mapping.
 //!
 //! [`Generalization`] records how a file's levels were made. The footer
 //! object it is part of is `super::levels`'s.
@@ -71,7 +70,7 @@ impl Crs {
 /// `gsd(z, base) = 40_075_016.69 / base / 2^z`. The `base` is the cogp-rs
 /// CLI-configurable knob (spec §5.2): a larger base yields smaller GSDs at every
 /// zoom (finer detail retained / less thinning), a smaller base yields larger
-/// GSDs (coarser / more thinning). See `docs/reference/tuning.md`.
+/// GSDs (coarser / more thinning).
 pub fn gsd_with_base(z: u8, base: f64) -> f64 {
     WEBMERC_CIRCUMFERENCE_M / base / 2f64.powi(z as i32)
 }

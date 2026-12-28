@@ -1,6 +1,5 @@
 # The one bench list (#810). scripts/bench_list.py reads it for
-# criterion_compare.sh (the weekly wall-clock gate), codspeed.yml, and the
-# DEVELOPMENT.md table. Every [[bench]] in crates/core/Cargo.toml has an
+# criterion_compare.sh (the weekly wall-clock gate), and codspeed.yml. Every [[bench]] in crates/core/Cargo.toml has an
 # entry here and every entry has a [[bench]] (scripts/ci/tests/test_bench_list.py).
 #
 # A bench runs in both systems unless ci/exemptions.toml exempts it from
@@ -16,7 +15,7 @@
 #           Kept by hand: each bench's entry modules and their direct
 #           `use crate::` dependencies. A change that moves a bench only
 #           through a distant module shows up in the next run on main.
-#   covers  the DEVELOPMENT.md table text.
+#   covers  what the bench measures.
 
 # A change to one of these can move every bench: the build, the generated MVT
 # protobuf, the shared bench support, and the bench list itself. Not

@@ -14,14 +14,14 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_repo_is_consistent():
-    """Every [[bench]] is listed, every exemption names a listed bench, docs match."""
+    """Every [[bench]] is listed, and every exemption names a listed bench."""
     assert bl.problems(ROOT) == []
 
 
 @pytest.fixture
 def repo(tmp_path):
     """A copy of the files the bench list reads, safe to break."""
-    for rel in (bl.BENCHES, bl.EXEMPTIONS, bl.CARGO, bl.DOC):
+    for rel in (bl.BENCHES, bl.EXEMPTIONS, bl.CARGO):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / rel, tmp_path / rel)
     return tmp_path
@@ -55,11 +55,6 @@ def test_syscall_bench_on_codspeed_fails(repo):
 def test_exemption_for_unknown_bench_fails(repo):
     _edit(repo / bl.EXEMPTIONS, "[codspeed.pipeline]", "[codspeed.pipline]")
     assert any("pipline" in p for p in bl.problems(repo))
-
-
-def test_hand_edited_doc_table_fails(repo):
-    _edit(repo / bl.DOC, "| `clipping` |", "| `clipping` (fast) |")
-    assert any(bl.DOC in p for p in bl.problems(repo))
 
 
 def test_gated_sets():

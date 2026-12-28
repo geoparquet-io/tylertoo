@@ -131,10 +131,8 @@ fn export_pmtiles_rejects_missing_spill_dir_up_front() {
     );
 }
 
-/// #452: an output in a directory that does not exist used to be found only
-/// when the output was created — after the whole convert (or every pyramid
-/// band, or the decode's first pass). Every writer now checks first: the
-/// input here does not exist either, and the output error must win.
+/// #452: an output in a directory that does not exist is refused before any
+/// work. The input here does not exist either, and the output error must win.
 #[test]
 fn missing_output_directory_is_refused_before_the_input_is_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,9 +178,8 @@ fn missing_output_directory_is_refused_before_the_input_is_read() {
     assert!(!missing_dir.exists(), "nothing may create the directory");
 }
 
-/// #452: `--report` is written when the run ends, so a report path in a
-/// missing directory used to throw the finished run away. It is checked up
-/// front on every subcommand that takes it.
+/// #452: `--report` is written when the run ends, so a report path in a missing
+/// directory is checked up front on every subcommand that takes it.
 #[test]
 fn report_into_a_missing_directory_is_refused_up_front() {
     let dir = tempfile::tempdir().unwrap();

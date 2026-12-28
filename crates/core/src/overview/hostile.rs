@@ -298,8 +298,8 @@ fn the_all_lost_gate_fires_at_99_percent_not_only_at_100() {
         ..Default::default()
     };
 
-    // 999,988 of 1,000,000 out of range (99.9988%) — a dozen placeholders no
-    // longer buy a "successful" empty archive.
+    // 999,988 of 1,000,000 out of range (99.9988%): a dozen placeholders must
+    // not buy a "successful" empty archive.
     let err = all_lost_error(&lost(999_988, 0), 1_000_000, Crs::Epsg4326)
         .expect("99.9% lost is a failed conversion");
     let msg = err.to_string();

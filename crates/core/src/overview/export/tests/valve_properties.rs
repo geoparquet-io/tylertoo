@@ -96,7 +96,7 @@ fn value(column: u8, row: u64) -> Option<PropertyValue> {
         1 => Some(PropertyValue::UInt(row)),
         2 => text(format!("kind {}", any % 5)),
         3 => Some(PropertyValue::Double((any % 10_000) as f64 / 7.0)),
-        4 => (any % 9 == 0).then(|| PropertyValue::String("yes".into())),
+        4 => (any.is_multiple_of(9)).then(|| PropertyValue::String("yes".into())),
         5 => text(format!("{}{:2$}", any % 50, "", 300)),
         6 => Some(PropertyValue::Double(
             [
@@ -112,7 +112,7 @@ fn value(column: u8, row: u64) -> Option<PropertyValue> {
         7 => Some(PropertyValue::Int([i64::MIN, i64::MAX, -1, 0][one_of(4)])),
         8 => Some(PropertyValue::UInt([u64::MAX, 1 << 63, 0][one_of(3)])),
         9 => text(format!("20{:02}-{:02}-01", any % 30, any % 12 + 1)),
-        10 => Some(PropertyValue::Bool(any % 2 == 0)),
+        10 => Some(PropertyValue::Bool(any.is_multiple_of(2))),
         11 => match any % 3 {
             0 => text("NaN".into()),
             1 => Some(PropertyValue::Float(f32::NAN)),

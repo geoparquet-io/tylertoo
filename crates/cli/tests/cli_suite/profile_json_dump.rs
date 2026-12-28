@@ -1,18 +1,9 @@
 //! `TYLERTOO_PROFILE_JSON` dump: the measurement base the perf series
 //! (pass-1 parallelization, pass-2 throughput, checkpoint work) is gated on.
 //!
-//! This MUST be a subprocess test, not an in-process one. An earlier version
-//! lived in `overview::convert::tests` and set the env var in-process with
-//! `std::env::set_var`/`remove_var`. `TYLERTOO_PROFILE_JSON` is read by
-//! `crate::overview::stream::write_profile_json` — but an env var is
-//! process-global state, so setting it in-process is visible to every OTHER
-//! `overview::convert` test running concurrently in the same `cargo test`
-//! process: those tests' conversions also appended lines to the temp file (or
-//! raced the `remove_var`), which is why the test passed in isolation but
-//! flaked in the full parallel suite (see #502, and the pattern this test
-//! follows from `thread_count_determinism.rs`, #487). Spawning the CLI as a
-//! child process and setting the var only in that child's environment
-//! (`Command::env`) touches no shared state at all.
+//! This MUST be a subprocess test. `TYLERTOO_PROFILE_JSON` is process-global
+//! state, so setting it in-process would make every conversion running in the
+//! same test binary append to the same file.
 
 use std::process::Command;
 
@@ -33,8 +24,7 @@ fn tylertoo_bin() -> &'static str {
 /// #535 step 1: a one-shot `tiles` run now writes TWO JSONL lines to
 /// `TYLERTOO_PROFILE_JSON` — convert's (unchanged schema, emitted the instant
 /// `convert_to_overviews` finishes) followed by export's own. See
-/// `write_export_profile_json`'s doc and `context/PROFILING.md`'s "Two JSONL
-/// lines for one `tiles` run" section for why this is two lines rather than
+/// `write_export_profile_json`'s doc for why this is two lines rather than
 /// one merged object: convert's line is already on disk by the time export
 /// starts, and merging would mean threading convert's report through the
 /// export call chain purely to serve profiling.
@@ -277,14 +267,9 @@ fn check_convert_line(
     // --- #533 regression guard: the phase walls must partition the run. ---
     //
     // Every entry of `phase_walls` is a DISJOINT wall-clock window of the same
-    // conversion, so their sum can never exceed `total`. Before #533 the
-    // pass-1 wall was an `Instant` carried all the way to the end of the run
-    // and elapsed there, so `phase_walls.pass1` silently swallowed the level
-    // assignment, all of pass 2 and `writer.finish()` — it was ≈ `total`, the
-    // sum was ≈ 2× `total`, `pass1.rows_per_sec` was wrong by the same factor,
-    // and the assignment (the single largest stage on a planet-scale run) had
-    // no entry at all. The tolerance is a hair over 1.0 only to absorb the
-    // handful of microseconds of bookkeeping between the phase boundaries.
+    // conversion, so their sum can never exceed `total`. The tolerance is a
+    // hair over 1.0 only to absorb the bookkeeping between the phase
+    // boundaries.
     let wall = |name: &str| -> f64 {
         value["phase_walls"][name]
             .as_f64()
@@ -1049,8 +1034,8 @@ fn failed_run_leaves_no_zero_byte_profile_json() {
     // A writable profile path, but an overview output that fails on its first
     // write: every preflight passes (so the profile one runs), the conversion
     // then fails long before the dump would be appended. A missing output
-    // directory no longer works for this — it is refused up front (#452),
-    // before the profile preflight.
+    // directory would not do: it is refused up front (#452), before the profile
+    // preflight.
     let out = std::path::Path::new("/dev/full");
     if !out.exists() {
         eprintln!("Skipping failed_run_leaves_no_zero_byte_profile_json: no /dev/full");

@@ -5,14 +5,10 @@
 //! with a typed, actionable error -- never a panic, never silent wrong output.
 //! Fixtures are generated programmatically (no binary fixtures checked in).
 //!
-//! Moved here from `crates/core/src/overview/hostile.rs` (#457): the suite
-//! only ever drove the pipeline through its public API (`convert_to_overviews`,
-//! `export_pmtiles`, `check`, ...) with real parquet I/O -- exactly
-//! the kind of full-pipeline test that used to make `cargo test --lib` a trap. As a
-//! module of `core_suite` it no longer runs under `--lib`. It is
-//! fast (tiny synthetic fixtures), so it runs in nextest's `quick` profile
-//! and therefore also `full` (see `.config/nextest.toml`), and under plain
-//! `cargo test`.
+//! The suite drives the pipeline through its public API
+//! (`convert_to_overviews`, `export_pmtiles`, `check`, ...) with real parquet
+//! I/O. It is fast (tiny synthetic fixtures), so it runs in nextest's `quick`
+//! profile and therefore also `full` (see `.config/nextest.toml`).
 //!
 //! A handful of white-box tests that exercise `pub(super)` helpers in
 //! `overview::convert` (bbox/CRS classification, the all-lost gate) could not
@@ -871,11 +867,10 @@ fn min_zoom_greater_than_max_zoom_rejected() {
     assert!(matches!(err, ConvertError::InvalidLevels(_)), "got: {err}");
 }
 
-/// BEHAVIOUR CHANGE (#371): a z0..z45 plan used to convert happily. It cannot
-/// produce a usable archive — past z31 the PMTiles Hilbert tile id has no u64
-/// address, and `1u32 << z` masks in release so every tile id is wrong — and a
-/// realistic input spins for hours getting there. The plan is now rejected at
-/// options validation, before the input is opened.
+/// #371: a z0..z45 plan cannot produce a usable archive — past z31 the PMTiles
+/// Hilbert tile id has no u64 address, and `1u32 << z` masks in release so
+/// every tile id is wrong. It is rejected at options validation, before the
+/// input is opened.
 #[test]
 fn forty_plus_zoom_levels_rejected() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -900,8 +895,7 @@ fn forty_plus_zoom_levels_rejected() {
 /// spans on the order of 3e6 tiles — the CPU/RSS blowup of #371 is still
 /// reachable at the ceiling with line or polygon data. Deliberately not tested
 /// here: the point of this file is fast adversarial coverage, and a z30 line
-/// would take longer than every other test combined. See the max-zoom section
-/// of `docs/reference/tuning.md`.
+/// would take longer than every other test combined.
 #[test]
 fn points_at_the_max_zoom_ceiling_convert() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -947,12 +941,9 @@ fn gsd_base_extremes_rejected() {
 
 /// Negative, NaN and infinite thinning factors are meaningless and rejected.
 ///
-/// `0` is NOT in this list any more: it is the documented off switch
-/// (#345/#360, see [`zero_thinning_is_the_off_switch_not_an_error`]). It used
-/// to be rejected because a zero cell size made the grid pass *skip* every
-/// feature — the opposite of what a caller means by "no thinning" — which
-/// forced a `1e-9` workaround. The grid pass now treats a zero factor as "every
-/// feature is its own cell", so the value means what it reads like.
+/// `0` is NOT in this list: it is the documented off switch (#345/#360, see
+/// [`zero_thinning_is_the_off_switch_not_an_error`]). The grid pass treats a
+/// zero factor as "every feature is its own cell".
 #[test]
 fn thinning_negative_nan_rejected() {
     let tin = tempfile::NamedTempFile::new().unwrap();
@@ -1258,8 +1249,7 @@ fn cell_aggregate(n: usize) -> Vec<Option<Geometry<f64>>> {
 /// generalizing ladder answers the wrong question. The gates ask "is this
 /// feature big enough to see"; for an aggregate the question is "what do these
 /// cells sum to", so a coarse level shows some children and silently omits the
-/// rest. The reporter measured z0 falling from 3,399 cells to 278 — 92% of a
-/// choropleth in which every cell must be drawn.
+/// rest.
 ///
 /// Verbatim must keep every feature at every level.
 #[test]
@@ -1764,13 +1754,11 @@ fn entry_zoom_ladder_ignores_rejected_rows() {
     );
 }
 
-/// #428: NaN is how plenty of sources spell nodata in a float column, and one
-/// in the `--sort-key` column used to reach `Priority::beats`, which answers
-/// false in BOTH directions for it — not a strict weak order. The row that
-/// holds a cell then keeps it whatever its key says (so the documented
-/// "larger key wins" rule inverts wherever a NaN row comes first), and the
-/// `sort_by`s built on the same comparator are free to permute, which breaks
-/// byte-identity between runs.
+/// #428: NaN is how plenty of sources spell nodata in a float column. Compared
+/// raw, one in the `--sort-key` column would make `Priority::beats` answer false
+/// in BOTH directions, which is not a strict weak order. The row that holds a
+/// cell would then keep it whatever its key says, and the sorts built on the
+/// same comparator could permute between runs.
 ///
 /// A NaN-keyed feature must be treated as KEYLESS — ranked with the rows that
 /// have no key at all — and never dropped: it is a feature with an unrankable
@@ -2209,7 +2197,7 @@ fn an_overview_of_a_part_of_the_data_is_refused_as_a_source() {
 // These tests pin what the verbatim contract does DOWNSTREAM: the bbox math
 // never produces a wrapped bbox, and export smears an antimeridian-crossing
 // polygon across the whole world row. They document current behavior, not
-// desired behavior. See `context/ANTIMERIDIAN.md`.
+// desired behavior.
 
 #[test]
 fn antimeridian_suspect_features_warned_normal_inputs_clean() {
@@ -2317,7 +2305,7 @@ fn lnglat_rect(lng_min: f64, lat_min: f64, lng_max: f64, lat_max: f64) -> Geomet
 
 /// The #342 reproducer end to end: a cell overhanging +180° plus a control.
 /// tippecanoe draws the overhang's 180°–181° part at the west edge of the
-/// map; tylertoo used to clip it away and write no west-edge tile at all.
+/// map.
 /// The convert must not count the cell as lost either, since nothing is.
 #[test]
 fn overhanging_cell_is_drawn_on_both_sides_of_the_antimeridian() {
@@ -2403,8 +2391,7 @@ fn bbox_on_the_far_side_of_the_antimeridian_selects_the_overhang() {
 }
 
 /// A dataset on the 0..360 longitude convention tiles at its wrapped
-/// position, as tippecanoe tiles it. Before #342 every feature counted as
-/// out of range and the convert failed with nothing left to tile.
+/// position, as tippecanoe tiles it (#342).
 #[test]
 fn zero_to_360_dataset_converts_and_tiles_at_wrapped_longitudes() {
     use tylertoo_core::internal::decode::{decode_pmtiles, DecodeOptions};
@@ -2784,7 +2771,7 @@ fn tiny_polygon_accumulator_preserves_dropped_area_at_coarse_levels() {
         .map(|g| mercator(g).unsigned_area())
         .sum();
 
-    // Drop (the default before #745): nothing survives at z2..z5.
+    // Drop: nothing survives at z2..z5.
     let tout = tempfile::NamedTempFile::new().unwrap();
     let mut drop = opts();
     drop.simplify.collapse = CollapseMode::Drop;
@@ -2871,8 +2858,7 @@ fn scattered_fields(n: usize) -> Vec<Option<Geometry<f64>>> {
 /// `--collapse-square` at a small and a zero `--simplify-factor`. The
 /// placeholder is one GSD wide (four tile units) whatever the factor, so
 /// every coarse level must hold placeholder squares of that width and every
-/// one must reach the tiles. (Before #745 the square shrank with the factor
-/// and factor 0 had none, which emptied dense areas at middle zooms.)
+/// one must reach the tiles.
 #[test]
 fn small_factor_placeholders_reach_the_tiles() {
     use std::collections::HashSet;

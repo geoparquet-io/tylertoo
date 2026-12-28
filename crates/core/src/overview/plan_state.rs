@@ -111,18 +111,6 @@ pub(super) const PLAN_META_KEY: &str = "tylertoo:convert_plan";
 
 /// On-disk format version of the plan artifact. Bump on any incompatible
 /// change to the section layout or the JSON block.
-///
-/// v2 wrapped the Arrow IPC payload in the [`PLAN_MAGIC`] + checksum header
-/// (#512) and added the per-part row count to the fingerprint (#511). v3
-/// added the resolved entry-zoom ladder (`entry_zoom`) to the JSON block
-/// (#446). v4 added remote-object provenance. v5 replaces the independent
-/// diagnostic counters with the typed channel and exact source losses (#779).
-/// The optional ETag/last-modified fields alone were backwards readable, but
-/// older plans cannot provide the required typed totals. v6 streams losses in
-/// a length-prefixed JSONL partition before IPC, outside resident metadata.
-/// v7 adds the `--cluster-categories` labels and per-entry counts (#827).
-/// v8 replaces the coalesce line scratch with the chain tables built from it
-/// (#546). v10 holds positions in Web Mercator meters for every input (#870).
 pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
 
 /// The first bytes of every plan artifact, ahead of the Arrow IPC payload.
@@ -515,7 +503,7 @@ fn verify_input(
 /// ascending index order), so the shard's domain is a handful of runs rather
 /// than a per-row bitmap — however many rows the dataset has.
 ///
-/// **That construction is a cross-module contract**, and since #494 it holds
+/// **That construction is a cross-module contract**, and it holds
 /// for the parallel pass-2 read too: `ConvertSource::read_segments` cuts the
 /// SELECTED row groups into segments in exactly that order and the merge
 /// counts `row_offset` over them from zero, so a shard's row stream is its
@@ -1692,8 +1680,7 @@ impl ConvertPlan {
             .map_err(|e| plan_err(path, &format!("its record batch is unreadable: {e}")))?
             .ok_or_else(|| plan_err(path, "holds no record batch"))?;
         // Every section is one list VALUE of a single-row batch. A zero-row
-        // batch is schema-valid and used to panic inside arrow at
-        // `list.value(0)`.
+        // batch is schema-valid, and `list.value(0)` on it panics.
         if batch.num_rows() != 1 {
             return Err(plan_err(
                 path,
@@ -2832,8 +2819,7 @@ mod tests {
                 num_rows: Some(rows),
             }],
         };
-        // Same URL, same size, same row groups, different contents: the
-        // pre-#511 fingerprint accepted this and replayed into corruption.
+        // Same URL, same size, same row groups, different contents (#511).
         let err = remote(1_000_000, Some(4096))
             .verify(&remote(999_999, Some(4096)))
             .unwrap_err()
@@ -3262,8 +3248,8 @@ mod tests {
         err
     }
 
-    /// Class (a): a schema-valid plan whose record batch has ZERO rows used
-    /// to panic inside arrow at `list.value(0)`.
+    /// Class (a): a schema-valid plan whose record batch has ZERO rows, on
+    /// which arrow's `list.value(0)` panics.
     #[test]
     fn plan_rejects_zero_row_batch() {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -3305,14 +3291,12 @@ mod tests {
         assert!(err.contains("cluster aggregate section"), "{err}");
     }
 
-    /// Class (c): a single flipped byte anywhere in the payload used to be
-    /// accepted (121/203 positions), quietly wrong, or panic inside arrow's
-    /// buffer/IPC decoders (11/203). The checksum turns every one of those
-    /// into the same named error, before a byte reaches a decoder.
+    /// Class (c): a single flipped byte anywhere in the payload is the same
+    /// named error, from the checksum, before a byte reaches a decoder.
     /// #684: a plan whose checksum is right but whose Arrow IPC payload was
-    /// crafted (a buffer offset past its body) panicked inside arrow-ipc's
-    /// `read_buffer`. The checksum cannot catch a crafted plan, so the
-    /// decode itself must turn the panic into the `--plan` error.
+    /// crafted (a buffer offset past its body) panics inside arrow-ipc's
+    /// `read_buffer`. The checksum cannot catch a crafted plan, so the decode
+    /// itself must turn the panic into the `--plan` error.
     #[test]
     fn plan_with_a_crafted_ipc_buffer_is_an_error_not_a_panic() {
         let mut payload = std::fs::read(concat!(
@@ -3828,8 +3812,7 @@ mod tests {
     /// The review's first forge probe, end to end: a checksum-VALID plan
     /// whose `kinds` is one row short of `min_levels`, replayed with NO
     /// pruning. Pass 2's batch fan-out does `finest.kinds[g]` for every row
-    /// it reads, so this used to be an out-of-bounds PANIC on the last row —
-    /// reached through a header that verified perfectly.
+    /// it reads, so replaying this plan would index out of bounds.
     #[test]
     fn convert_with_forged_short_kinds_is_refused() {
         use super::super::convert::{convert_to_overviews, LevelPlan};
@@ -3874,13 +3857,10 @@ mod tests {
         assert!(err.contains("kinds"), "names the section: {err}");
     }
 
-    /// The review's second forge probe: the same class of forgery under
-    /// `--bbox`. The dataset-level row-domain check used to be gated on
-    /// `unpruned_total_rows()`, which gives up the moment ANY part is
-    /// row-group pruned — so the one structural check between a forged plan
-    /// and an out-of-bounds index in pass 2 simply did not run under
-    /// `--bbox` / `--filter`. The identical forgery WITHOUT a bbox was caught
-    /// cleanly, which is what made it a hole rather than a gap.
+    /// The same class of forgery under `--bbox`: the dataset-level row-domain
+    /// check must run for a row-group-pruned read too, since it is the one
+    /// structural check between a forged plan and an out-of-bounds index in
+    /// pass 2.
     #[test]
     fn convert_with_forged_truncated_tables_is_refused_under_bbox() {
         use super::super::convert::{convert_to_overviews, LevelPlan};
@@ -3980,7 +3960,7 @@ mod tests {
         // #511's probe, both directions. Rewrite the input at the SAME path
         // with FEWER rows: `min_levels` is indexed by row position, so a
         // replay would silently truncate the pyramid. Then with MORE rows,
-        // which used to panic with an out-of-bounds index in pass 2. The
+        // which would index out of bounds in pass 2. The
         // error must name the row count, because that is the one term of the
         // fingerprint a remote input also has (size/mtime do not survive an
         // `s3://` display name).

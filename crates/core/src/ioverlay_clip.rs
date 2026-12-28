@@ -327,8 +327,8 @@ pub fn clip_multipolygon_ioverlay(
 /// ([`clip_polygon_ioverlay`], [`clip_multipolygon_ioverlay`],
 /// [`clip_multilinestring_ioverlay`], and `clip.rs`'s polygon paths) drop the
 /// feature from that tile; [`repair_polygon_ioverlay`] hand their input back unmerged or unrepaired.
-/// Either way the input never reached the engine, and before #707 nothing
-/// said so: the feature vanished from every tile at every zoom with exit 0.
+/// Either way the input never reached the engine, and nothing else reports it
+/// (#707).
 pub(crate) fn count_guard_drop(diagnostics: &crate::diagnostics::Diagnostics) {
     diagnostics.record(crate::diagnostics::Diagnostic::ClipGuardDropped { count: 1 });
 }

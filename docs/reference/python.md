@@ -119,7 +119,7 @@ The file keeps the values of the source columns. A source column named `level`, 
 * `simplify_factor`: Simplification tolerance, in GSDs. With `None`, polygons use 0.5; lines and other types use 1 (zero with `verbatim`). An explicit factor applies to every type.
 * `collapse`: Represent small polygons as points instead of the default placeholder squares.
 * `collapse_square`: Represent small polygons as placeholder squares. Squares are the default except with an entry-zoom ladder, which uses points unless you set this option.
-* `no_collapse`: Drop small polygons instead of using placeholders. This was the default before #745. Output is smaller, but polygon coverages have holes at coarse zooms.
+* `no_collapse`: Drop small polygons instead of using placeholders. Output is smaller, but polygon coverages have holes at coarse zooms.
 * `no_simplification_of_shared_nodes`: Set `True` to keep junction pins and simplify shared polygon borders identically with `simplify_factor` above 0. Defaults to `False`.
 * `representation`: Geometry kind per zoom band, such as `"0-7:point,8-14:geom"`.
 * `cascade`: Speed up simplification by deriving each level from the next finer one.

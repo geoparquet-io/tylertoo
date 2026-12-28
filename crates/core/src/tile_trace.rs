@@ -7,8 +7,8 @@
 //! the file when it ends ([`Session`]); no tile waits on another's lock.
 //! Every event carries `ev`, the OS thread id `tid`, and nanoseconds since
 //! the export started on one monotonic clock. Lines are grouped by thread,
-//! not time, between the export's `start` and `end` lines. `context/PROFILING.md` lists
-//! the events and fields; `benchmarks/tile_trace.py` reads them.
+//! not time, between the export's `start` and `end` lines.
+//! `benchmarks/tile_trace.py` reads them.
 //!
 //! Each thread keeps a stack of the traced work it is inside: tiles
 //! ([`tile`]), the closure bodies of nested parallel calls ([`Site::body`]),

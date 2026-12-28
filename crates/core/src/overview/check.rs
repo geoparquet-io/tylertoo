@@ -214,7 +214,7 @@ pub fn fuzz_parquet_footer(thrift: &[u8]) -> Result<ValidationReport, tylertoo_i
     }
 
     // Without the key-value metadata: the embedded `ARROW:schema` hint is
-    // arrow-ipc's to decode (guarded by the owner since #779, #683);
+    // arrow-ipc's to decode (guarded by its owner, #683);
     // `overview_file` and `remote_footer` reach that through the real open.
     // Here the filters only need column names and types.
     if let Ok(schema) = tylertoo_io::schema_without_metadata(&md) {

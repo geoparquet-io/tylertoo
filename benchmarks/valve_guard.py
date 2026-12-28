@@ -103,13 +103,13 @@ CPU_MIN_BASELINE_S = 0.05  # a shorter phase's core-seconds are noise: skipped, 
 CORE_PHASES = ("convert/pass2 (output sink)", "export/levels")
 EXEMPTIONS = HERE.parent / "ci" / "exemptions.toml"
 # The 64-core development box's class, where the baseline is recorded by hand
-# (context/PROFILING.md). Here a
+# (`record`). Here a
 # baseline lacking a field the gate checks fails instead of reading NOT
 # APPLICABLE, so a stale baseline cannot switch the #817 gate off.
 PINNED_CLASS = "aarch64/0xd40/64"
 RECORD_CMD = ("uv run --no-project --python 3.12 python -I benchmarks/valve_guard.py record "
               "--mim <release tylertoo> --glibc <glibc tylertoo> --data ~/bench-data "
-              "(context/PROFILING.md, effective-cores gate)")
+              "(see this script's docstring)")
 
 SIZE_ARGS = ["--max-tile-size", "2000000", "--feature-order", "_size:desc"]
 OVERVIEW_792 = ["--max-zoom", "14", "--no-density-drop", "--polygon-visibility", "0",

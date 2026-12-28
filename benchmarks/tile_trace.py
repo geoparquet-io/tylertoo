@@ -20,7 +20,6 @@ Prints, for each export in the trace (one per `start` event):
     thread's wall went, and its reader threads' busy and blocked time;
 
 and with `--json` writes the same as one JSON object. Standard library only.
-`context/PROFILING.md` lists the trace's events and fields.
 """
 
 import argparse

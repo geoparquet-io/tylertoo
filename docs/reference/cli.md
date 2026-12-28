@@ -519,7 +519,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-gsd-base"></a>`--gsd-base <F>` | `gsd_base` | Base of the zoom-to-GSD mapping: a larger base keeps more detail at every level. Uses an equatorial circumference of 40075016.69 meters. No effect with `--gsd`. Default: `1024`. |
 | <a id="option-collapse"></a>`--collapse` | `collapse` | Replace polygons too small for a level with a point instead of the default placeholder square. Fill styles ignore points; add a circle layer. |
 | <a id="option-collapse-square"></a>`--collapse-square` | `collapse_square` | Replace polygons too small for a level, and those thinned out at coarse levels, with small placeholder squares marking their area. This is the default; output remains Polygon. |
-| <a id="option-no-collapse"></a>`--no-collapse` | `no_collapse` | Drop polygons too small for a level instead of replacing them with placeholder squares: smaller files, but a polygon coverage shows holes at coarse zooms (the default before #745). |
+| <a id="option-no-collapse"></a>`--no-collapse` | `no_collapse` | Drop polygons too small for a level instead of replacing them with placeholder squares: smaller files, but a polygon coverage shows holes at coarse zooms. |
 | <a id="option-representation"></a>`--representation <SPEC>` | `representation` | Polygon representation by zoom band: comma-separated `LO-HI:KIND`, where `KIND` is `geom`, `point`, or `square`. Ranges are inclusive. Band rules: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#collapse-and-representation>. |
 
 ### Density budget

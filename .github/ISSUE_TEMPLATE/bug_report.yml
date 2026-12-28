@@ -8,6 +8,12 @@ body:
         Thanks for taking the time to report a bug! The more detail you
         give us, the faster we can reproduce and fix it.
 
+        Before you file, search open and closed issues, and comment there if
+        one covers this. Put small, related findings in one issue.
+        File a `P0` or `P1` (see Priority below) on its own.
+
+        If the fix is clear, please open a PR with it too.
+
   - type: input
     id: version
     attributes:
@@ -70,7 +76,9 @@ body:
     id: impact
     attributes:
       label: Impact
-      description: What does this bug do to your work?
+      description: >
+        What does this bug do to your work? Agents label a slow or
+        memory-hungry run `optimization` instead of `bug`.
       options:
         - Wrong output, with no error or warning
         - A crash or an error on my data
@@ -78,6 +86,24 @@ body:
         - Something else (explain under "Anything else?")
     validations:
       required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      description: >
+        Your best guess. Go one level up when the harm is silent and you
+        confirmed it. A workaround counts only when the error message, the CLI
+        help, or the docs mention it. A run that can't finish on ordinary data
+        is a failure, not a slowdown. Maintainers set the matching label, and
+        agents label the issues they file.
+      options:
+        - "P0: ordinary data fails or comes out wrong, with no documented workaround"
+        - "P1: ordinary data fails or comes out wrong, with a documented workaround"
+        - "P2: slow, fails on a narrow trigger, or gives a weak diagnostic"
+        - "P3: crafted or hostile input, a nit, or cleanup"
+    validations:
+      required: false
 
   - type: textarea
     id: workaround

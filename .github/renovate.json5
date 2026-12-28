@@ -24,8 +24,7 @@
     {
       // geo, geo-types, i_overlay, i_float, i_shape and earcut can change
       // rendered tile geometry at any semver level, so green CI never approves
-      // one. See "Policy: geometry-engine bumps are not green-CI merges" in
-      // context/ARCHITECTURE.md.
+      // one. See "Critical constraints" in AGENTS.md.
       description: "Geometry-engine bumps never auto-merge.",
       matchPackageNames: ["geo", "geo-types", "i_overlay", "i_float", "i_shape", "earcut"],
       groupName: "geometry engine",

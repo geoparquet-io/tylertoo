@@ -72,16 +72,11 @@ pub(super) enum ReadFlow {
 /// shrink the caps). The caller asked for memory over speed, so a rich machine does not
 /// get to build the full [`READ_AHEAD_MAX_BATCHES`] queue per worker.
 ///
-/// This caps the *generous* end and nothing else. Halving the budget slice
-/// instead was measured and rejected: it took a 58-column fixture from 3
-/// reader threads to none under `bounded`, and `bounded` is a profile this
-/// parallel read exists to speed up (#494's Brazil measurement is a
-/// `--profile bounded` run). A ceiling on depth never costs a worker, and it
-/// only binds when `affordable / workers` was already above it.
+/// This caps the *generous* end and nothing else: a ceiling on depth never
+/// costs a worker, and it only binds when `affordable / workers` was already
+/// above it.
 ///
-/// 4, the floor (#874 RA sweep): peak RSS fell with every step down from 16
-/// (Moldova -18%, Overture places -13%) at 0-9% wall, and the floor is as low
-/// as a worker may go.
+/// 4 is the floor, as low as a worker may go (#874).
 const READ_AHEAD_BOUNDED_MAX_BATCHES: usize = READ_AHEAD_MIN_BATCHES;
 
 /// Most read workers under `bounded`: main's cap, its auto reader count's
@@ -117,9 +112,7 @@ struct ReadShape {
 /// From the footers when [`ReadTuning::footer`] is known
 /// ([`footer_price`]), and never past [`tylertoo_io::decoded_batch_limit`],
 /// the most the reader builds into one batch, or one row where that is larger
-/// (#955). Measured
-/// (`.788/PROFILE-LOG.md`, dhat): Moldova's 8,192-row batches hold 7.6 MiB
-/// live, priced at 17 MiB this way where the model below charged 64 MiB.
+/// (#955).
 ///
 /// Without footer bytes, the per-row model floored at a whole decoded batch.
 /// The model's fixed non-geometry term is not decoration: the geometry weight
@@ -147,9 +140,7 @@ pub(super) fn read_batch_price(tuning: ReadTuning) -> Price {
 }
 
 /// What one reader holds besides its queue, in read batches (#716): the
-/// largest row group it decodes, at the footers' decoded row. Measured
-/// (`.788/PROFILE-LOG.md`, dhat): NZ parcels' pass-1 readers held about 49
-/// MiB each inside the parquet reader under 4 workers, unpriced until then.
+/// largest row group it decodes, at the footers' decoded row.
 fn reader_batches(tuning: ReadTuning) -> usize {
     let Some(footer) = tuning.footer else {
         return 0;
@@ -193,9 +184,7 @@ pub(super) fn grant_read_ahead(
 /// Decoded bytes per footer byte (#716). A footer's uncompressed size is
 /// AFTER dictionary and RLE encoding, so a dictionary string column decodes
 /// past it unless the footer also records its unencoded byte-array size,
-/// which pyarrow-written files do not. Measured (`.788/PROFILE-LOG.md`,
-/// dhat): Moldova's batches hold 0.96× their footer bytes, NZ parcels' (801
-/// byte-array chunks without the statistic) 1.9×. Priced at the worse one.
+/// which pyarrow-written files do not.
 const DECODED_PER_FOOTER_BYTE: u64 = 2;
 
 /// Bytes a decoded column adds to each row beyond its footer bytes: its
@@ -832,14 +821,11 @@ where
 /// allow it (#717).
 ///
 /// [`ReadShape::segment_target_rows`] is a ceiling set by what a worker can
-/// buffer. On a machine with memory to spare it is large, and on its own it
-/// cut a 20-row-group input into 3 segments for 4 workers: the merge then
-/// drained worker 0's long first segment at one reader's speed while the
-/// others sat on full queues. Smaller segments keep every worker reading
-/// for the whole pass. Each one costs a reader open (the footer is reused)
-/// and, at its seam, one spliced batch. On the 20× Madagascar input, going
-/// from 1 to 4 segments per worker took pass 1 from 0.46 s to 0.26 s and pass
-/// 2 from 2.2 s to 1.55 s.
+/// buffer. On a machine with memory to spare it is large, and the merge would
+/// drain a long first segment at one reader's speed while the others sat on
+/// full queues. Smaller segments keep every worker reading for the whole pass.
+/// Each one costs a reader open (the footer is reused) and, at its seam, one
+/// spliced batch.
 const SEGMENTS_PER_WORKER: usize = 4;
 
 /// The segments [`read_in_order`] hands its workers: at most the shape's
@@ -894,8 +880,8 @@ pub(super) fn parallel_read_segments(
     }
 }
 
-/// The pre-#494 path, unchanged and still the reference: one reader, one
-/// thread, batches straight through.
+/// The sequential path, and the reference: one reader, one thread, batches
+/// straight through.
 fn read_sequentially<F>(
     source: &ConvertSource,
     row_groups: Option<&RowGroupSelection>,

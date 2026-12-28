@@ -200,14 +200,10 @@ pub fn compress(data: &[u8], compression: Compression) -> io::Result<Vec<u8>> {
 /// #112) uses this for directories, JSON metadata, and tile data, honoring
 /// the compression codes declared in the archive header.
 ///
-/// **Behavior change (#417):** this used to decompress without limit. Every
-/// input is archive-controlled, so a KB-sized bomb could become tens of
-/// gigabytes of resident memory. It now refuses to hand back more than
-/// [`MAX_TILE_BYTES`] — the largest single payload any PMTiles section
-/// legitimately holds. The signature is unchanged; a caller that was
-/// decompressing a payload larger than that now gets an error instead of the
-/// bytes. Use [`decompress_capped`] to name a different (normally tighter)
-/// ceiling.
+/// Every input is archive-controlled, so this refuses to hand back more than
+/// [`MAX_TILE_BYTES`], the largest single payload any PMTiles section
+/// legitimately holds. Use [`decompress_capped`] to name a different (normally
+/// tighter) ceiling.
 ///
 /// # Arguments
 /// * `data` - Compressed input data
@@ -309,10 +305,9 @@ fn decompress_zstd(data: &[u8], max_out: u64) -> io::Result<Vec<u8>> {
 /// The most scratch bytes a thread keeps in [`compress_gzip`] between tiles.
 const MAX_GZIP_SCRATCH: usize = 1 << 20;
 
-/// Compress data with gzip: libdeflate at level 6. Its output is plain
-/// gzip (RFC 1952) like zlib's, 0.5-1.8% smaller per archive than zlib-rs at
-/// the same level, in less CPU. A tile is compressed whole, which is the
-/// case libdeflate is built for; decompression stays on flate2.
+/// Compress data with gzip: libdeflate at level 6. Its output is plain gzip
+/// (RFC 1952). A tile is compressed whole, which is the case libdeflate is
+/// built for; decompression stays on flate2.
 fn compress_gzip(data: &[u8], _: ()) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     gzip_counter::note();

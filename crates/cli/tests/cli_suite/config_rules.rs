@@ -1,11 +1,9 @@
 //! Core's option rules fire through the CLI (#779).
 //!
-//! Each rule below used to be a `bail!` or a preflight in `main.rs` (and
-//! often a second copy in the Python bindings). Core owns them now
-//! (`overview::config`, `TilesOptions::validate`, `PyramidOptions::validate`)
-//! and the CLI only surfaces the error. Every input here is missing on
-//! purpose: a rule must fire before anything is read. The Python side is
-//! `crates/python/tests/test_config.py`.
+//! Core owns the rules (`overview::config`, `TilesOptions::validate`,
+//! `PyramidOptions::validate`) and the CLI only surfaces the error. Every input
+//! here is missing on purpose: a rule must fire before anything is read. The
+//! Python side is `crates/python/tests/test_config.py`.
 //!
 //! A refused option is a usage error: exit 2, as clap's own are, and the
 //! message alone, with no "... failed:" prefix naming a step that never ran.
@@ -82,10 +80,10 @@ fn tiles_surfaces_every_core_rule() {
             &["--read-workers", "18446744073709551615"][..],
             "read-workers",
         ),
-        // #433 (1e37cbe): the export knobs that need no file.
+        // #433: the export knobs that need no file.
         (&["--tile-buffer", "257"][..], "--tile-buffer 257"),
         (&["--extent", "0"][..], "extent 0"),
-        // #427 (492502f): the spill directory.
+        // #427: the spill directory.
         (
             &["--spill-dir", "/nonexistent/tylertoo-779"][..],
             "not an existing directory",
@@ -93,14 +91,12 @@ fn tiles_surfaces_every_core_rule() {
         (&["--point-thinning", "NaN"][..], "point-thinning"),
         (&["--simplify-factor", "NaN"][..], "simplify-factor"),
         (&["--drop-gamma", "NaN"][..], "drop-gamma"),
-        // #428 (b8fa58a): a NaN class rank.
+        // #428: a NaN class rank.
         (&["--class-rank", "c:a=nan"][..], "finite"),
-        // Q1: formerly a `bail!` "(also enforced in core)".
         (
             &["--class-rank", "c:a=1", "--sort-key", "pop"][..],
             "mutually exclusive",
         ),
-        // Q4: formerly a `bail!` "(also enforced in core)".
         (&["--accumulate-attribute", "pop:sum"][..], "--cluster"),
         // #827: category counts without clustering.
         (&["--cluster-categories", "kind"][..], "--cluster"),
@@ -206,7 +202,7 @@ fn unreadable_input_is_a_runtime_error() {
     assert!(!output.exists());
 }
 
-/// #849: the tippecanoe preset sets no raw cap, and variable depth used to
+/// #849: the tippecanoe preset sets no raw cap, and variable depth must not
 /// refuse that as a `--max-tile-size 0` nobody passed.
 #[test]
 fn tippecanoe_preset_builds_a_variable_depth_pyramid() {
@@ -251,8 +247,8 @@ fn every_writer_refuses_a_directory_output() {
     }
 }
 
-/// The exclusions clap used to own (`conflicts_with` / `requires`) are
-/// core's now, so the CLI and Python refuse them with one message (#779).
+/// Option exclusions are core's, not clap's, so the CLI and Python refuse them
+/// with one message (#779).
 #[test]
 fn the_former_clap_exclusions_are_core_rules() {
     let dir = tempfile::tempdir().unwrap();

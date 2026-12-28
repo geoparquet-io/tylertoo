@@ -1223,7 +1223,7 @@ pub(super) fn is_temporal_scalar(dt: &DataType) -> bool {
 /// the tz is always `None` or a UTC spelling. Those we normalise to the fixed
 /// offset `+00:00`, which arrow renders identically (`...Z`) with no extra
 /// dependency. A genuine named zone cannot arrive by that route; if one ever
-/// does it is not advertised and not encoded, exactly as before this change.
+/// does it is not advertised and not encoded.
 pub(super) fn utc_equivalent_tz(tz: &str) -> bool {
     matches!(
         tz.trim(),

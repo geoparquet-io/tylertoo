@@ -1,12 +1,10 @@
 //! Write-to-sibling-then-rename for file outputs (#427).
 //!
-//! Every long-running writer used to open its destination with
-//! `File::create`, which truncates it on the spot. A run killed part-way
-//! through — Ctrl-C, OOM, a Slurm walltime — then left a footer-less file at
-//! the destination *and* had already destroyed whatever good output was there
-//! before. The PMTiles exporter fixed this for itself (#459/#528:
-//! `<output>.partial` + rename at finalize); this module is the same contract
-//! for the GeoParquet outputs (`overview`, `decode`):
+//! `File::create` truncates its destination on the spot, so a run killed
+//! part-way through would leave a footer-less file there *and* destroy the
+//! output that was there before. This module is the contract that prevents it
+//! for the GeoParquet outputs (`overview`, `decode`); the PMTiles exporter has
+//! the same one (#459/#528):
 //!
 //! - the destination is untouched until the output is complete;
 //! - the output is built in a uniquely-named sibling

@@ -155,7 +155,7 @@ pub enum ConfigError {
     #[error("{0}")]
     MetadataTooLarge(String),
     /// A class ranking built without [`ClassRanking::new`] carries a rank
-    /// that is not finite (#428, b8fa58a). A NaN is not ordered, so the
+    /// that is not finite (#428). A NaN is not ordered, so the
     /// incumbent of a contested cell would silently keep it.
     #[error("{}", rank_not_finite_message(class.as_deref(), *rank))]
     #[non_exhaustive]
@@ -954,7 +954,7 @@ mod tests {
     }
 
     /// #279/#745: the three switches resolve to one disposition, and any two
-    /// together are refused (the Python check, formerly lib.rs-only).
+    /// together are refused.
     #[test]
     fn collapse_mode_resolves_one_switch_and_refuses_two() {
         assert_eq!(
@@ -983,8 +983,7 @@ mod tests {
         }
     }
 
-    /// #364: a ladder from a column or spelled out, never both (formerly a
-    /// clap conflict on the CLI and a separate check in Python).
+    /// #364: a ladder from a column or spelled out, never both.
     #[test]
     fn entry_zoom_takes_one_spelling() {
         assert!(entry_zoom(None, 1, None).unwrap().is_none());
@@ -1010,7 +1009,7 @@ mod tests {
         );
     }
 
-    /// #428 (b8fa58a): a NaN rank is refused through every spelling — the
+    /// #428: a NaN rank is refused through every spelling — the
     /// `--class-rank` spec, the structured parts, and a struct literal.
     #[test]
     fn class_ranking_refuses_non_finite_ranks_in_every_spelling() {
@@ -1051,8 +1050,7 @@ mod tests {
     }
 
     /// `--bbox` corners are finite and ordered, as a typed config error so
-    /// every frontend classes it with the other pre-read refusals (the CLI
-    /// bailed on the order itself before #779).
+    /// every frontend classes it with the other pre-read refusals.
     #[test]
     fn bbox_must_be_finite_and_ordered() {
         use crate::overview::convert::{ConvertError, ConvertOptions};
@@ -1079,7 +1077,7 @@ mod tests {
     }
 
     /// The structured spelling pairs its parts, and the two spellings are
-    /// exclusive (the Python rules, formerly lib.rs-only).
+    /// exclusive.
     #[test]
     fn class_ranking_pairs_its_parts() {
         let ranks = || Some(BTreeMap::from([("a".to_string(), 2.0)]));
