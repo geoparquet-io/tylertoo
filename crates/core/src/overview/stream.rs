@@ -6800,6 +6800,30 @@ pub(super) mod tests {
         assert_eq!(run(&summing, 2 * limit).unwrap(), Fits);
         let refusal = run(&summing, 1).unwrap_err().to_string();
         assert!(refusal.contains("; × 3.5 ="), "{refusal}");
+
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let geoms: Vec<_> = mixed_geometries(10, 0, 0).into_iter().map(Some).collect();
+        let kinds = Arc::new(arrow_array::StringArray::from(vec!["a"; geoms.len()]));
+        super::super::testutil::write_input_with_column(input.path(), &geoms, "kind", kinds, None);
+        let source = ConvertSource::resolve_path(input.path()).unwrap();
+        let max = AccumulateSpec::new("id", AccumulateOp::Max);
+        let both = ConvertOptions {
+            accumulate: vec![max.clone(), max],
+            cluster_categories: Some("kind".into()),
+            ..clustered
+        };
+        let refusal = preflight_with_memory_limit(
+            &source,
+            &both,
+            hard_limit(1),
+            false,
+            &crate::diagnostics::Diagnostics::default(),
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(refusal.contains("; × 6.5 ="), "{refusal}");
     }
 
     // `Option` because every call site feeds an `Option<MemoryLimit>` parameter.

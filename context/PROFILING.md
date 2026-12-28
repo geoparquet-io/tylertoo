@@ -75,7 +75,10 @@ that estimate exceeds probed memory. It fails only when what the path cannot run
 cgroup limit and no
 per-feature filter can reduce the row count. `TYLERTOO_SKIP_MEMORY_PREFLIGHT=1`
 downgrades that failure to a warning. Passing preflight does not prove the
-whole run fits.
+whole run fits. In particular, a repeated location is a cluster at every level
+but the finest, which the footers cannot tell: 20M points with every location
+doubled took 697 B/row with two attributes, categories and `--save-plan`,
+against a price of 273.
 
 ### Pass 1: scan and assignment
 
@@ -484,8 +487,8 @@ a write failure only logs — it never fails the conversion (see
 footer row counts and the selected assignment path: `rows × bytes_per_row`
 against a fresh, source-attributed memory probe. `Pass1Price` uses
 `streamed_bytes_per_row` with a 1.5 recommendation multiplier, or the table
-path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 2.5, or 7 with
-`--cluster`. The dump records
+path's worst case (`PASS1_BYTES_PER_ROW`, 42 B) with 2.5, more when clusters
+sum attributes or count categories (see [Budget and profiles](#budget-and-profiles)). The dump records
 `bytes_per_row`. A `warned` verdict on a job that then died is the single most useful line in
 this dump. `not_checked` means a
 `--plan` replay, which builds no feature table.
