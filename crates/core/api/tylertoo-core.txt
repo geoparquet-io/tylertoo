@@ -101,6 +101,8 @@ impl core::marker::UnsafeUnpin for tylertoo_core::ArchiveError
 impl !core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ArchiveError
 impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ArchiveError
 #[non_exhaustive] pub enum tylertoo_core::BandSpecError
+#[non_exhaustive] pub tylertoo_core::BandSpecError::BadCellResolution
+pub tylertoo_core::BandSpecError::BadCellResolution::spec: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::BandSpecError::BadMaxZoom
 pub tylertoo_core::BandSpecError::BadMaxZoom::spec: alloc::string::String
 pub tylertoo_core::BandSpecError::BadMaxZoom::zoom: alloc::string::String
@@ -2323,6 +2325,7 @@ impl core::marker::UnsafeUnpin for tylertoo_core::AssignConfig
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::AssignConfig
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::AssignConfig
 #[non_exhaustive] pub struct tylertoo_core::Band
+pub tylertoo_core::Band::cell_resolution: core::option::Option<u8>
 pub tylertoo_core::Band::cells: core::option::Option<tylertoo_core::CellSystem>
 pub tylertoo_core::Band::input: std::path::PathBuf
 pub tylertoo_core::Band::layer: alloc::string::String
@@ -2331,6 +2334,7 @@ pub tylertoo_core::Band::min_zoom: u8
 impl tylertoo_core::Band
 pub fn tylertoo_core::Band::new(impl core::convert::Into<std::path::PathBuf>, impl core::convert::Into<alloc::string::String>, u8, u8) -> Self
 pub fn tylertoo_core::Band::parse(&str) -> core::result::Result<Self, tylertoo_core::BandSpecError>
+pub fn tylertoo_core::Band::with_cell_resolution(self, u8) -> Self
 pub fn tylertoo_core::Band::with_cells(self, tylertoo_core::CellSystem) -> Self
 impl core::clone::Clone for tylertoo_core::Band
 pub fn tylertoo_core::Band::clone(&self) -> tylertoo_core::Band

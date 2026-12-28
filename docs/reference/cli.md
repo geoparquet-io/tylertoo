@@ -316,7 +316,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 
 | Option | Python | Description |
 | --- | --- | --- |
-| `--band <LO-HI:[SYSTEM:]INPUT[:LAYER]>` | `bands` | One zoom band as `LO-HI:[SYSTEM:]INPUT[:LAYER]` or `LO-HI=[SYSTEM=]INPUT[=LAYER]` (repeatable; layer defaults to file stem). Omit SYSTEM to tile GeoParquet or reuse PMTiles; grid/h3/s2/a5 aggregate GeoParquet centroids into cells: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
+| `--band <LO-HI:[SYSTEM:]INPUT[:LAYER]>` | `bands` | One zoom band as `LO-HI:[SYSTEM:]INPUT[:LAYER]` or `LO-HI=[SYSTEM=]INPUT[=LAYER]` (repeatable; layer defaults to file stem). Omit SYSTEM to tile GeoParquet or reuse PMTiles; grid/h3/s2/a5 aggregate GeoParquet centroids into cells. Use `SYSTEM@RES` (for example, `0-5:h3@4:cells.parquet`) to draw resolution `RES` at every zoom, including for raw features; with `--cell-column`, `RES` cannot be finer than the input cells: <https://geoparquet-io.github.io/tylertoo/reference/tuning/#several-layers>. |
 | `--name <TEXT>` | `name` | Human-readable name stored in the archive metadata. |
 | `--description <TEXT>` | `description` | Description stored in the archive metadata. |
 | `--attribution <TEXT>` | `attribution` | Attribution text or HTML stored in the archive metadata. |

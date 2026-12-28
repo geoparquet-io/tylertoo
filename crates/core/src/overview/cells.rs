@@ -205,6 +205,12 @@ impl CellSystem {
         }
     }
 
+    /// The finest resolution whose cells all draw at `zoom`. One past it, some
+    /// are under a tile unit wide and collapse: measured in all four systems.
+    pub(crate) fn finest_drawn(self, zoom: u8) -> u8 {
+        self.resolution(zoom.saturating_add(5))
+    }
+
     /// The id of the cell at `res` holding `(lon, lat)` degrees, or `None`
     /// for a point the system cannot place.
     fn cell(self, lon: f64, lat: f64, res: u8) -> Option<u64> {
@@ -489,9 +495,16 @@ pub(crate) struct CellRollup<'a> {
     pub cell_column: Option<&'a str>,
     /// `--weight-column`: how many features each input row stands for.
     pub weight_column: Option<&'a str>,
+    /// `SYSTEM@RES`: the resolution to draw at every zoom, not each zoom's own.
+    pub resolution: Option<u8>,
 }
 
 impl CellRollup<'_> {
+    /// The resolution of `system`'s cells at `zoom`.
+    fn resolution_at(&self, system: CellSystem, zoom: u8) -> u8 {
+        self.resolution.unwrap_or_else(|| system.resolution(zoom))
+    }
+
     /// The table's cell id column: a named input column keeps its name.
     fn id_name(&self) -> &str {
         self.cell_column.unwrap_or(CELL_COLUMN)
@@ -783,7 +796,8 @@ fn cell_bytes(specs: usize) -> u64 {
 /// Each feature lands in the cell holding its centroid (a point is its own
 /// centroid), or, with a [`cell_column`](CellRollup::cell_column) (#945), in
 /// the ancestor of the cell its id names. A table of cells has none finer
-/// than its own, so zooms past its resolution draw the input's cells.
+/// than its own, so zooms past its resolution draw the input's cells, and a
+/// [`resolution`](CellRollup::resolution) past it is an error.
 /// With `gates` (#332), only the rows `--filter`, `--bbox` and
 /// `--mask` keep are counted, each kept or dropped by its own geometry as
 /// conversion keeps it, and only the row groups they select are read.
@@ -818,10 +832,10 @@ pub(crate) fn write_cell_tables(
     // band draws.
     let rolls_up = system.nests() || rollup.cell_column.is_some();
     let mut resolutions: Vec<u8> = if rolls_up {
-        vec![system.resolution(max_zoom)]
+        vec![rollup.resolution_at(system, max_zoom)]
     } else {
         (min_zoom..=max_zoom)
-            .map(|z| system.resolution(z))
+            .map(|z| rollup.resolution_at(system, z))
             .collect()
     };
     resolutions.dedup();
@@ -849,9 +863,13 @@ pub(crate) fn write_cell_tables(
         cells.bytes(specs, cat_bytes, &[])
     );
     let finest = input_resolution.unwrap_or(u8::MAX);
-    let mut res = system.resolution(max_zoom).min(finest);
+    if let Some(res) = rollup.resolution.filter(|&res| res > finest) {
+        let problem = format!("holds cells at resolution {finest}, coarser than the band's @{res}");
+        return Err(bad_ids(rollup, problem));
+    }
+    let mut res = rollup.resolution_at(system, max_zoom).min(finest);
     for z in (min_zoom..=max_zoom).rev() {
-        let to = system.resolution(z).min(finest);
+        let to = rollup.resolution_at(system, z).min(finest);
         if to < res && !rolls_up {
             // The finer cells are written; the coarser ones were counted.
             cells.retain_at_most(system, to);
@@ -2160,7 +2178,73 @@ mod tests {
         Ok((tables.iter().map(read).collect(), diagnostics.snapshot()))
     }
 
+    /// #945: `@RES` draws one resolution at every zoom, of features and of
+    /// cells, but never one the input's cells cannot be split into.
+    #[test]
+    fn a_fixed_resolution_draws_at_every_zoom() {
+        let dir = tempfile::tempdir().unwrap();
+        let (raw, src) = (dir.path().join("raw.parquet"), dir.path().join("c.parquet"));
+        let points: Vec<(f64, f64)> = (0..60)
+            .map(|i| (f64::from(i) * 0.37, f64::from(i % 7) * 0.9))
+            .collect();
+        let geoms: Vec<_> = (points.iter())
+            .map(|&p| Some(Geometry::Point(p.into())))
+            .collect();
+        crate::overview::testutil::write_input(&raw, &geoms, false, None);
+        for system in CellSystem::ALL {
+            let at = |res| {
+                let token =
+                    |&(x, y): &(f64, f64)| system.token(system.cell(x, y, res).unwrap(), res);
+                points.iter().map(token).collect::<Vec<_>>()
+            };
+            let fixed = |resolution| CellRollup {
+                resolution: Some(resolution),
+                ..Default::default()
+            };
+            let mut want = Table::new();
+            for id in at(4) {
+                want.entry(id).or_default().0 += 1;
+            }
+            let (rows, _) = roll(&raw, system, (0, 9), fixed(4)).unwrap();
+            assert!(rows.iter().all(|r| *r == want), "{system:?}");
+
+            let ids: ArrayRef = Arc::new(StringArray::from(at(6)));
+            write_table_of(
+                &src,
+                vec![("h3_cell", ids), ("count", ints(&[Some(1); 60]))],
+            );
+            let same = roll(&src, system, (3, 5), with_resolution(6)).unwrap().0;
+            assert_eq!(
+                same[0].len(),
+                at(6).iter().collect::<std::collections::HashSet<_>>().len()
+            );
+            assert!(same.iter().all(|r| *r == same[0]));
+            assert_eq!(
+                roll(&src, system, (0, 1), with_resolution(0)).unwrap().0[0]
+                    .values()
+                    .map(|c| c.0)
+                    .sum::<i64>(),
+                60
+            );
+            let err = roll(&src, system, (0, 1), with_resolution(7))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("at resolution 6, coarser than the band's @7"),
+                "{err}"
+            );
+        }
+    }
+
+    fn with_resolution(resolution: u8) -> CellRollup<'static> {
+        CellRollup {
+            resolution: Some(resolution),
+            ..BY_ID
+        }
+    }
+
     const BY_ID: CellRollup<'static> = CellRollup {
+        resolution: None,
         accumulate: &[],
         categories: None,
         cell_column: Some("h3_cell"),

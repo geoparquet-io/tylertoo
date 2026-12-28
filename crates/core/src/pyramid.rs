@@ -207,6 +207,8 @@ pub struct Band {
     /// Aggregate the GeoParquet input into this system's cells per zoom.
     /// `None` tiles the input verbatim; cell tables are always tiled verbatim.
     pub cells: Option<CellSystem>,
+    /// Draw cells of this resolution at every zoom, not of each zoom's own.
+    pub cell_resolution: Option<u8>,
 }
 
 impl Band {
@@ -224,6 +226,7 @@ impl Band {
             min_zoom,
             max_zoom,
             cells: None,
+            cell_resolution: None,
         }
     }
 
@@ -232,6 +235,14 @@ impl Band {
     #[must_use]
     pub fn with_cells(mut self, system: CellSystem) -> Self {
         self.cells = Some(system);
+        self
+    }
+
+    /// Draw cells of `resolution` at every zoom of a cell band.
+    /// [`validate_bands`] checks that the band's system has it.
+    #[must_use]
+    pub fn with_cell_resolution(mut self, resolution: u8) -> Self {
+        self.cell_resolution = Some(resolution);
         self
     }
 
@@ -248,8 +259,9 @@ impl Band {
     ///
     /// Insert `SYSTEM` before `INPUT` to aggregate a GeoParquet input into
     /// cells: `LO-HI:SYSTEM:INPUT[:LAYER]` or `LO-HI=SYSTEM=INPUT[=LAYER]`,
-    /// with `SYSTEM` one of `grid`, `h3`, `s2`, `a5`. An input literally
-    /// named after a system needs a path prefix, such as `./h3`.
+    /// with `SYSTEM` one of `grid`, `h3`, `s2`, `a5`. `SYSTEM@RES` draws cells
+    /// of resolution `RES` at every zoom. An input literally named after
+    /// either needs a path prefix, such as `./h3` or `./h3@4`.
     ///
     /// Which one a spec is in is decided by whichever of `:` and `=` closes
     /// the zoom range, i.e. whichever comes first (`band_separator`).
@@ -277,8 +289,8 @@ impl Band {
     ///
     /// # Errors
     ///
-    /// A [`BandSpecError`] if the spec has no zoom range, a zoom that does
-    /// not parse, a minimum above the maximum, a maximum above
+    /// A [`BandSpecError`] if the spec has no zoom range, a zoom or cell
+    /// resolution that does not parse, a minimum above the maximum, a maximum above
     /// [`crate::tile::MAX_ZOOM`], an empty input or layer, or no layer when
     /// none can be derived from the input.
     pub fn parse(spec: &str) -> Result<Self, BandSpecError> {
@@ -298,10 +310,21 @@ impl Band {
         let (range, rest) = spec.split_at(at);
         let rest = &rest[sep.len_utf8()..];
         // `SYSTEM<sep>INPUT…` makes a cell band (#332).
+        let mut cell_resolution = None;
         let (cells, rest) = match rest.split_once(sep) {
             Some((head, tail)) if !tail.trim().is_empty() => {
-                match CellSystem::from_name(head.trim()) {
-                    Some(system) => (Some(system), tail),
+                let (name, resolution) = match head.trim().split_once('@') {
+                    Some((name, resolution)) => (name, Some(resolution)),
+                    None => (head.trim(), None),
+                };
+                match CellSystem::from_name(name) {
+                    Some(system) => {
+                        cell_resolution = resolution
+                            .map(|r| r.parse())
+                            .transpose()
+                            .map_err(|_| E::BadCellResolution { spec: owned() })?;
+                        (Some(system), tail)
+                    }
                     None => (None, rest),
                 }
             }
@@ -361,6 +384,7 @@ impl Band {
             min_zoom,
             max_zoom,
             cells,
+            cell_resolution,
         })
     }
 }
@@ -428,6 +452,13 @@ pub enum BandSpecError {
         /// The maximum zoom.
         max_zoom: u8,
     },
+    /// The `RES` of a `SYSTEM@RES` is not a `u8`.
+    #[error("band {spec:?}: the cell resolution after '@' must be a whole number")]
+    #[non_exhaustive]
+    BadCellResolution {
+        /// The spec.
+        spec: String,
+    },
     /// The layer after the last separator is empty.
     #[error("band {spec:?}: empty layer name")]
     #[non_exhaustive]
@@ -463,7 +494,8 @@ impl crate::error::Classify for BandSpecError {
 
 /// Both accepted band spellings, named in every ill-formed-spec error so the
 /// escape form is discoverable from the message rather than the manual.
-const BAND_FORMS: &str = "expected LO-HI:INPUT[:LAYER] or LO-HI=INPUT[=LAYER]";
+const BAND_FORMS: &str =
+    "expected LO-HI:[SYSTEM[@RES]:]INPUT[:LAYER] or LO-HI=[SYSTEM[@RES]=]INPUT[=LAYER]";
 
 /// Which separator closes the zoom range, and its byte offset.
 ///
@@ -703,7 +735,8 @@ fn classify_band_input_with_diagnostics(
 /// # Errors
 ///
 /// Returns a description of the problem if `bands` is empty, if two bands of
-/// one layer share a zoom, or if a band names a remote `.pmtiles` archive.
+/// one layer share a zoom, if a band names a remote `.pmtiles` archive, or if
+/// a band's cell system does not have its cell resolution.
 pub fn validate_bands(bands: &[Band]) -> Result<(), PyramidError> {
     validate_bands_with_diagnostics(bands, &crate::diagnostics::Diagnostics::default())
 }
@@ -720,6 +753,22 @@ fn validate_bands_with_diagnostics(
     for band in bands {
         if let Some(msg) = remote_archive_rejection(&band.input) {
             return Err(PyramidError::Bands(msg));
+        }
+        if let Some(res) = band.cell_resolution {
+            let finest = band.cells.map(|system| system.resolution(u8::MAX));
+            if finest.is_none_or(|finest| res > finest) {
+                return Err(PyramidError::Bands(match (band.cells, finest) {
+                    (Some(system), Some(finest)) => format!(
+                        "band {}: {} has resolutions 0 to {finest}, not {res}",
+                        band_label(band),
+                        system.name()
+                    ),
+                    _ => format!(
+                        "band {}: a cell resolution needs a cell system",
+                        band_label(band)
+                    ),
+                }));
+            }
         }
     }
     let mut sorted: Vec<&Band> = bands.iter().collect();
@@ -738,6 +787,21 @@ fn validate_bands_with_diagnostics(
                 )));
             }
         }
+    }
+    for (band, system, res) in (bands.iter())
+        .filter_map(|b| Some((b, b.cells?, b.cell_resolution?)))
+        .filter(|(b, system, res)| *res > system.finest_drawn(b.min_zoom))
+    {
+        let whole = (band.min_zoom..=band.max_zoom).find(|&z| res <= system.finest_drawn(z));
+        diagnostics.warn(format!(
+            "band {}: {}@{res} cells can be too small to draw {}, and tiles leave out \
+             those that are; use a resolution of at most {} for z{}",
+            band_label(band),
+            system.name(),
+            whole.map_or("at its zooms".to_string(), |z| format!("below z{z}")),
+            system.finest_drawn(band.min_zoom),
+            band.min_zoom,
+        ));
     }
     // A gap is legal — the caller may not want those zooms — but it is
     // rarely deliberate, and the merged archive cannot express it: the
@@ -2156,6 +2220,7 @@ impl PyramidOptions {
             categories: self.cluster_categories.as_deref(),
             cell_column: self.cell_column.as_deref(),
             weight_column: self.weight_column.as_deref(),
+            resolution: None,
         }
     }
 }
@@ -2366,7 +2431,10 @@ fn build_pyramid_validated(
                     .map(|_| named(".parquet"))
                     .collect::<Result<Vec<_>, _>>()?;
                 let paths: Vec<&Path> = tables.iter().map(|t| &**t).collect();
-                let rollup = opts.cell_rollup();
+                let rollup = crate::overview::cells::CellRollup {
+                    resolution: band.cell_resolution,
+                    ..opts.cell_rollup()
+                };
                 let resources = cell_resources(opts);
                 let source = crate::input_set::ConvertSource::resolve_path(&band.input)
                     .map_err(|e| PyramidError::band_convert(band.layer.clone(), e.into()))?;
@@ -4719,6 +4787,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 2,
                 cells: None,
+                cell_resolution: None,
             },
             Band {
                 input: fine.clone(),
@@ -4726,6 +4795,7 @@ mod tests {
                 min_zoom: 3,
                 max_zoom: 4,
                 cells: None,
+                cell_resolution: None,
             },
         ];
         let report = build_pyramid(
@@ -4795,6 +4865,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 3,
                 cells: None,
+                cell_resolution: None,
             },
             Band {
                 input: b,
@@ -4802,6 +4873,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 3,
                 cells: None,
+                cell_resolution: None,
             },
         ];
         let report = build_pyramid(
@@ -4868,6 +4940,7 @@ mod tests {
                 min_zoom: 0,
                 max_zoom: 1,
                 cells: None,
+                cell_resolution: None,
             }],
             &pre,
             &PyramidOptions {
@@ -4891,6 +4964,7 @@ mod tests {
                     min_zoom: 0,
                     max_zoom: 1,
                     cells: None,
+                    cell_resolution: None,
                 },
                 Band {
                     input: fine,
@@ -4898,6 +4972,7 @@ mod tests {
                     min_zoom: 2,
                     max_zoom: 3,
                     cells: None,
+                    cell_resolution: None,
                 },
             ],
             &out,
@@ -4949,6 +5024,7 @@ mod tests {
                     min_zoom: 0,
                     max_zoom: 3,
                     cells: None,
+                    cell_resolution: None,
                 },
                 Band {
                     input: src,
@@ -4956,6 +5032,7 @@ mod tests {
                     min_zoom: 3,
                     max_zoom: 5,
                     cells: None,
+                    cell_resolution: None,
                 },
             ],
             &out,
@@ -5006,6 +5083,7 @@ mod tests {
                     min_zoom: 6,
                     max_zoom: 7,
                     cells: None,
+                    cell_resolution: None,
                 },
                 Band {
                     input: archive,
@@ -5013,6 +5091,7 @@ mod tests {
                     min_zoom: 8,
                     max_zoom: 10,
                     cells: None,
+                    cell_resolution: None,
                 },
             ],
             &out,
@@ -5067,6 +5146,7 @@ mod tests {
             min_zoom,
             max_zoom,
             cells: None,
+            cell_resolution: None,
         };
         let bands = vec![
             band(wiggly("coarse.parquet", 0.03), 0, 2),
@@ -5309,7 +5389,51 @@ mod tests {
         let b = Band::parse("0-3:s2:pts.parquet").unwrap();
         assert_eq!(b.cells, Some(CellSystem::S2));
 
+        for (spec, resolution) in [
+            ("0-3:h3@4:pts.parquet", 4),
+            ("0-3=h3@4=pts.parquet", 4),
+            ("0-3:a5@0:pts.parquet:x", 0),
+        ] {
+            let b = Band::parse(spec).unwrap();
+            assert!(b.cells.is_some());
+            assert_eq!(b.cell_resolution, Some(resolution), "{spec}");
+            assert_eq!(b.input, PathBuf::from("pts.parquet"));
+        }
+        for bad in ["0-3:h3@:p", "0-3:h3@x:p", "0-3:h3@-1:p", "0-3:h3@256:p"] {
+            assert!(
+                matches!(
+                    Band::parse(bad),
+                    Err(BandSpecError::BadCellResolution { .. })
+                ),
+                "{bad}"
+            );
+        }
+        for (system, finest) in [("grid", 30), ("h3", 15), ("s2", 30), ("a5", 29)] {
+            let band = |res| Band::parse(&format!("0-3:{system}@{res}:p")).unwrap();
+            validate_bands(&[band(finest)]).unwrap();
+            let err = validate_bands(&[band(finest + 1)]).unwrap_err().to_string();
+            assert!(err.contains(&format!("resolutions 0 to {finest}")), "{err}");
+        }
+        assert!(validate_bands(&[Band::new("p", "l", 0, 1).with_cell_resolution(3)]).is_err());
+
+        // Tiles drop cells more than five zooms finer than they are drawn at.
+        for (spec, warning) in [
+            ("3-5:h3@7:p", None),
+            ("0-5:h3@7:p", Some("below z3")),
+            ("0-1:h3@7:p", Some("at its zooms")),
+        ] {
+            let diagnostics = crate::diagnostics::Diagnostics::default();
+            validate_bands_with_diagnostics(&[Band::parse(spec).unwrap()], &diagnostics).unwrap();
+            let found = diagnostics.snapshot();
+            assert_eq!(found.len(), usize::from(warning.is_some()), "{found:?}");
+            for (found, want) in found.iter().zip(warning) {
+                assert!(found.to_string().contains(want), "{found}");
+            }
+        }
+
         for plain in [
+            "0-5:./h3@4:x",
+            "0-5:me@host/p.parquet:x",
             "0-5:cells_r5.parquet:aggregate",
             "0-5:h3.parquet:x",
             "0-5:./h3:x",
@@ -8468,6 +8592,7 @@ mod tests {
             min_zoom: 3,
             max_zoom: 3,
             cells: None,
+            cell_resolution: None,
         };
         let out = dir.path().join("merged.pmtiles");
         merge_bands(&[band], &out).unwrap();
@@ -8827,6 +8952,7 @@ mod tests {
             min_zoom: lo,
             max_zoom: hi,
             cells: None,
+            cell_resolution: None,
         };
         let fit = band_archive_range_fit;
 
@@ -9860,8 +9986,8 @@ mod tests {
     #[test]
     fn band_spec_error_shows_both_forms() {
         let err = Band::parse("0-5").unwrap_err().to_string();
-        assert!(err.contains("LO-HI:INPUT[:LAYER]"), "{err}");
-        assert!(err.contains("LO-HI=INPUT[=LAYER]"), "{err}");
+        assert!(err.contains("LO-HI:[SYSTEM[@RES]:]INPUT[:LAYER]"), "{err}");
+        assert!(err.contains("LO-HI=[SYSTEM[@RES]=]INPUT[=LAYER]"), "{err}");
     }
 
     /// Each refusal's variant, kind and message; the messages are the
@@ -9874,7 +10000,7 @@ mod tests {
             (
                 "0-5",
                 |e| matches!(e, BandSpecError::NoZoomRange { .. }),
-                "band \"0-5\": expected LO-HI:INPUT[:LAYER] or LO-HI=INPUT[=LAYER]",
+                "band \"0-5\": expected LO-HI:[SYSTEM[@RES]:]INPUT[:LAYER] or LO-HI=[SYSTEM[@RES]=]INPUT[=LAYER]",
             ),
             (
                 "5:a.parquet",
@@ -10013,6 +10139,7 @@ mod tests {
             min_zoom,
             max_zoom,
             cells: None,
+            cell_resolution: None,
         }
     }
 

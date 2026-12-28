@@ -15,7 +15,10 @@ Args:
         to tile the input; `grid`, `h3`, `s2`, or `a5` aggregates
         GeoParquet features into cells per zoom, counting each feature
         at its centroid. An input named `grid`, `h3`, `s2`, or `a5`
-        needs a path prefix, such as `./h3`.
+        needs a path prefix, such as `./h3`. Use `SYSTEM@RES` (for
+        example, `"0-5:h3@4:cells.parquet"`) to draw resolution `RES` at
+        every zoom, including for raw features; with `cell_column`,
+        `RES` cannot be finer than the input cells.
         Cells cover about a 4x4-pixel block of a 256-pixel tile at the
         equator. Grid uses zoom + 6 (capped at 30); the other systems
         choose resolutions by equatorial cell area. Each feature counts
