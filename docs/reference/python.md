@@ -315,7 +315,7 @@ pyramid(
     tile_size_limit: int | Literal['auto'] | None = "auto",
     feature_order: Literal['input'] | str = "input",
     work_dir: str | os.PathLike[str] | None = None,
-    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean']] | None = None,
+    accumulate_attributes: dict[str, Literal['sum', 'max', 'min', 'mean', 'pct_cell']] | None = None,
     cluster_categories: str | None = None,
     cell_column: str | None = None,
     weight_column: str | None = None,
@@ -359,7 +359,7 @@ Each band names a zoom range, an input, and an MVT layer. Bands of different lay
 * `tile_size_limit`: Maximum raw tile size in bytes for bands tiled here; `"auto"`, `0` and `None` are no limit, so every feature is kept.
 * `feature_order`: Paint order within a tile for GeoParquet bands; see `export_pmtiles()`. A band without that column keeps input order, with a warning.
 * `work_dir`: Directory for temporary per-band files, deleted after the build, or `None` for the system temporary directory.
-* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name.
+* `accumulate_attributes`: Aggregation method for each numeric column, `sum`, `min`, `max`, or `mean`. Applies to every cell band and requires one. Each column's result is a Float64 column of the same name. With `cell_column` and `h3` or `a5`, use `{"pct_area": "pct_cell"}` to aggregate child-cell area percentages as `sum(value * child area) / parent area`.
 * `cluster_categories`: Column to count by category in every cell band; requires a cell band. Writes `COL:label` count columns for the top categories plus `other`, ranked as in `tiles()`. Zero counts are null.
 * `cell_column`: Read all cell-band inputs as cell tables, rolling rows up by IDs in this column without reading geometry. IDs must share the band's system and one resolution. Accepts string tokens, 64-bit integers, or grid `res/x/y` strings. Null IDs are skipped with a warning. Finer zooms draw input cells. Tiles retain this column's name instead of `cell`, with IDs written as string tokens.
 * `weight_column`: Integer column of row weights for all cell bands. Null counts as 0; negative values raise an error. Counts sum weights and retain this column's name instead of `point_count`. Weights affect `mean` and category counts, not `sum`, `min`, or `max`; `cell_column` is optional.

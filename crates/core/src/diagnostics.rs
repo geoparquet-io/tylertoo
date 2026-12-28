@@ -965,6 +965,14 @@ impl Diagnostics {
     pub fn record(&self, event: Diagnostic) {
         self.insert(event, false);
     }
+    /// Aggregate an event that [`Self::record`] keeps quiet, and log it by
+    /// itself: each is about an input of its own.
+    pub(crate) fn record_each(&self, event: Diagnostic) {
+        if self.emit_logs {
+            log::warn!("{event}");
+        }
+        self.record(event);
+    }
     /// Record a warning once in this run, even for multipart input.
     pub fn once(&self, event: Diagnostic) {
         self.insert(event, true);
@@ -1016,7 +1024,8 @@ impl Diagnostics {
                             | CoveringWarning::Reprojected,
                         ..
                     } => log::debug!("{event}"),
-                    // The first says too little: `log_total` logs these.
+                    // The first says too little: `log_total` or `record_each`
+                    // logs these.
                     Diagnostic::PolygonsAsPoints { .. }
                     | Diagnostic::FeaturesReduced { .. }
                     | Diagnostic::CellIdMissing { .. } => {}

@@ -302,6 +302,7 @@ proptest! {
             Max => *some.iter().max().unwrap(),
             Min => *some.iter().min().unwrap(),
             Mean => (total as f64 / some.len() as f64).round() as i128,
+            _ => unreachable!("not in `ops`"),
         });
         let ops = [("sum", Sum), ("max", Max), ("min", Min), ("mean", Mean)];
         let columns = ops.map(|(name, _)| (name, column(&kind, &values)));

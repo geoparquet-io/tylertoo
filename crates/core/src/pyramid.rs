@@ -2049,7 +2049,7 @@ pub struct PyramidOptions {
         with = "crate::overview::config::accumulation"
     )]
     #[cfg_attr(feature = "cli", arg(long = "accumulate-attribute", id = "accumulate_attributes", value_name = "COL:OP", value_parser = crate::overview::convert::parse_accumulate))]
-    #[cfg_attr(feature = "cli", arg(help = "Aggregate a numeric column in every cell band as COL:OP, where OP is sum, min, max, or mean (repeatable). Requires a cell band", long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = "Aggregate a numeric column in every cell band as COL:OP, where OP is sum, min, max, or mean (repeatable). Requires a cell band. With `--cell-column` and `h3` or `a5`, use `pct_area:pct_cell` to aggregate child-cell area percentages as `sum(value * child area) / parent area`", long_help = None))]
     pub accumulate: Vec<crate::overview::cluster::AccumulateSpec>,
     /// Category counts applied to every cell band; requires a cell band.
     /// Writes `COL:label` columns for the top categories plus `other`, ranked
@@ -2504,7 +2504,6 @@ fn build_pyramid_validated(
     )?;
     drop(scratch);
     diagnostics.extend(report.diagnostics);
-    diagnostics.log_total(|event| matches!(event, crate::Diagnostic::CellIdMissing { .. }));
     report.diagnostics = diagnostics.snapshot();
     Ok(report)
 }
@@ -2546,6 +2545,18 @@ fn check_cell_bands(
                 "band {}: a cell band aggregates a GeoParquet source, not a PMTiles archive",
                 band_label(band)
             )));
+        }
+        let pct = (opts.accumulate.iter())
+            .find(|spec| spec.op == crate::overview::cluster::AccumulateOp::PctCell);
+        if let (Some(system), Some(spec)) = (band.cells, pct) {
+            if !system.has_area() {
+                return Err(PyramidError::Bands(format!(
+                    "band {}: --accumulate-attribute {}:pct_cell needs h3 or a5 cells, not {}",
+                    band_label(band),
+                    spec.column,
+                    system.name()
+                )));
+            }
         }
         let (Some(system), Some(res)) = (band.cells, band.cell_resolution) else {
             continue;
@@ -5434,6 +5445,24 @@ mod tests {
         }
         assert!(validate_bands(&[Band::new("p", "l", 0, 1).with_cell_resolution(3)]).is_err());
 
+        let opts = PyramidOptions::default()
+            .with_cell_column(Some("id".to_string()))
+            .with_accumulate(vec![crate::overview::cluster::AccumulateSpec::new(
+                "pct",
+                crate::overview::cluster::AccumulateOp::PctCell,
+            )]);
+        for system in CellSystem::ALL {
+            let band = Band::new("p", "l", 0, 1).with_cells(system);
+            let checked = check_cell_bands(
+                &[band],
+                &[BandSource::Source],
+                &opts,
+                &crate::diagnostics::Diagnostics::default(),
+            );
+            let takes = matches!(system, CellSystem::H3 | CellSystem::A5);
+            assert_eq!(checked.is_ok(), takes, "{system:?}");
+        }
+
         // A cell under a tile unit wide collapses, whatever the tile's extent.
         let opts = PyramidOptions::default();
         for (spec, extent, warning) in [
@@ -5444,6 +5473,8 @@ mod tests {
             ("0-5:grid@12:p", 256, Some("below z5")),
             ("0-5:grid@12:p", 256, Some("at most 7 for z0")),
             ("1-5:grid@12:p", 4096, None),
+            ("5-8:grid@12:p", 32, Some("below z8")),
+            ("5-8:grid@12:p", 32, Some("at most 9 for z5")),
         ] {
             let diagnostics = crate::diagnostics::Diagnostics::default();
             let band = Band::parse(spec).unwrap();

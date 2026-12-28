@@ -209,8 +209,8 @@ impl CellSystem {
     /// `extent` units. One past it, some are under a unit wide and collapse:
     /// measured in all four systems, five zooms finer at an extent of 4096.
     pub(crate) fn finest_drawn(self, zoom: u8, extent: u32) -> u8 {
-        let finer = extent.max(1).ilog2().saturating_sub(7) as u8;
-        self.resolution(zoom.saturating_add(finer))
+        let finer = extent.max(1).ilog2() as i8 - 7;
+        self.resolution(zoom.saturating_add_signed(finer))
     }
 
     /// The id of the cell at `res` holding `(lon, lat)` degrees, or `None`
@@ -241,6 +241,20 @@ impl CellSystem {
                 Some(leaf.parent(u64::from(res)).0)
             }
             Self::A5 => a5::lonlat_to_cell(a5::LonLat::new(lon, lat), i32::from(res)).ok(),
+        }
+    }
+
+    /// Whether `pct_cell` takes this system's cells.
+    pub(crate) fn has_area(self) -> bool {
+        matches!(self, Self::H3 | Self::A5)
+    }
+
+    /// The cell's area in m², `None` without [`has_area`](Self::has_area).
+    fn area(self, id: u64, res: u8) -> Option<f64> {
+        match self {
+            Self::Grid | Self::S2 => None,
+            Self::H3 => Some(h3o::CellIndex::try_from(id).ok()?.area_m2()),
+            Self::A5 => Some(a5::cell_area(i32::from(res))),
         }
     }
 
@@ -535,6 +549,26 @@ impl CellRollup<'_> {
     }
 }
 
+/// Refuse a `pct_cell` of anything but a table of cells (#945): a feature is
+/// no percentage of a cell.
+pub(super) fn check_pct_cell(
+    accumulate: &[AccumulateSpec],
+    cell_column: Option<&str>,
+) -> Result<(), super::config::ConfigError> {
+    let pct = (accumulate.iter()).find(|spec| spec.op == AccumulateOp::PctCell);
+    match pct {
+        Some(spec) if cell_column.is_none() => Err(super::config::ConfigError::invalid_spec(
+            "--accumulate-attribute",
+            format!(
+                "{}:pct_cell needs --cell-column, which `pyramid` takes: it rolls up a \
+                 table of h3 or a5 cells",
+                spec.column
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Refuse rollups that would name two columns of a cell table (#332): a
 /// table writes one column per spec, named after its source, beside its
 /// own cell id, count, geometry and category columns.
@@ -546,6 +580,7 @@ impl CellRollup<'_> {
 pub(crate) fn check_rollup_columns(
     rollup: CellRollup<'_>,
 ) -> Result<(), super::config::ConfigError> {
+    check_pct_cell(rollup.accumulate, rollup.cell_column)?;
     let mut seen = std::collections::HashSet::new();
     let category_prefix = rollup.categories.map(|c| format!("{c}:"));
     let reserved = [rollup.id_name(), rollup.count_name(), "geometry"];
@@ -1167,12 +1202,15 @@ impl Rows<'_> {
             skipped: 0,
             span: None,
         };
+        let pct_cell = (rollup.accumulate.iter()).any(|s| s.op == AccumulateOp::PctCell);
         for row in off..off + len {
             if self.keep.as_ref().is_some_and(|k| k[row] != Some(true))
                 || self.outside.get(row) == Some(&true)
             {
                 continue;
             }
+            // The area of the row's own cell.
+            let mut area = None;
             let placed = match &self.place {
                 Place::Geometry(_, crs) => geoms[row - off]
                     .as_ref()
@@ -1185,6 +1223,7 @@ impl Rows<'_> {
                     })?
                     .map(|(id, res)| {
                         out.span = widen(out.span, Some((res, res)));
+                        area = pct_cell.then(|| system.area(id, res)).flatten();
                         vec![system.parent(id, res, res.min(resolutions[0]))]
                     }),
             };
@@ -1205,6 +1244,11 @@ impl Rows<'_> {
                     if v.is_valid(row) && !v.value(row).is_nan() {
                         match spec.op {
                             AccumulateOp::Mean => state.add_mean(v.value(row), weight as u64),
+                            AccumulateOp::PctCell => {
+                                if let Some(area) = area {
+                                    state.add(v.value(row) * area);
+                                }
+                            }
                             _ => state.add(v.value(row)),
                         }
                     }
@@ -1423,8 +1467,8 @@ fn aggregate(
         use crate::diagnostics::Diagnostic;
         let (count, total) = (skipped, rows);
         match rollup.cell_column {
-            // Each band has its own input: add them up.
-            Some(_) => diagnostics.record(Diagnostic::CellIdMissing { count, total }),
+            // Each band has its own input.
+            Some(_) => diagnostics.record_each(Diagnostic::CellIdMissing { count, total }),
             None => diagnostics.once(Diagnostic::UnusableGeometry { count, total }),
         }
     }
@@ -1569,9 +1613,15 @@ fn write_table(
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|c| c.count))),
         ];
         for (i, spec) in rollup.accumulate.iter().enumerate() {
-            columns.push(Arc::new(arrow_array::Float64Array::from_iter(
-                rows.iter().map(|c| c.aggs[i].finalize(spec.op)),
-            )));
+            let values = rows.par_iter().zip(&ids).map(|(c, &id)| {
+                let value = c.aggs[i].finalize(spec.op)?;
+                match spec.op {
+                    AccumulateOp::PctCell => Some(value / system.area(id, res)?),
+                    _ => Some(value),
+                }
+            });
+            let values: Vec<Option<f64>> = values.collect();
+            columns.push(Arc::new(arrow_array::Float64Array::from(values)));
         }
         if rollup.categories.is_some() {
             // One pass over the cells' counts, scattered into a column per
@@ -2344,6 +2394,71 @@ mod tests {
             run(&[Some(0), None], &[Some(2.0), Some(6.0)]),
             (0, vec![Some(8.0), None, Some(2.0), Some(6.0)]),
         );
+    }
+
+    /// #945: `pct_cell` is the percentage that the covered area of the cells
+    /// is of their parent's area, not a mean of their percentages.
+    #[test]
+    fn pct_cell_is_the_covered_share_of_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cells.parquet");
+        let pct = [spec("pct_x", AccumulateOp::PctCell)];
+        let rollup = CellRollup {
+            accumulate: &pct,
+            weight_column: None,
+            ..BY_ID
+        };
+        for system in [CellSystem::H3, CellSystem::A5] {
+            let ids: Vec<u64> = (0..80)
+                .map(|i| {
+                    system
+                        .cell(f64::from(i) * 0.4, f64::from(i % 9), 6)
+                        .unwrap()
+                })
+                .collect();
+            let covered = |i: usize| (i % 5 != 0).then_some((i % 7) as f64 * 1e6);
+            let shares = ids.iter().enumerate();
+            let shares = shares.map(|(i, &id)| Some(100.0 * covered(i)? / system.area(id, 6)?));
+            write_table_of(
+                &src,
+                vec![
+                    ("h3_cell", Arc::new(UInt64Array::from(ids.clone()))),
+                    (
+                        "pct_x",
+                        Arc::new(arrow_array::Float64Array::from_iter(shares)),
+                    ),
+                ],
+            );
+            let (rows, _) = roll(&src, system, (0, 9), rollup).unwrap();
+            for (z, rows) in (0..).zip(rows) {
+                let res = system.resolution(z).min(6);
+                let mut want = std::collections::BTreeMap::<String, Option<f64>>::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    let parent = system.parent(id, 6, res);
+                    let share = covered(i).map(|a| 100.0 * a / system.area(parent, res).unwrap());
+                    let sum = want.entry(system.token(parent, res)).or_default();
+                    *sum = match (*sum, share) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (a, b) => a.or(b),
+                    };
+                }
+                assert!(rows.keys().eq(want.keys()));
+                for (got, want) in rows.values().map(|c| c.1[0]).zip(want.values()) {
+                    let close = |(a, b): (f64, f64)| (a - b).abs() <= 1e-9 * b.abs();
+                    assert_eq!(got.is_some(), want.is_some());
+                    assert!(
+                        got.zip(*want).is_none_or(close),
+                        "{system:?} z{z}: {got:?} {want:?}"
+                    );
+                }
+            }
+        }
+        assert!(check_rollup_columns(rollup).is_ok());
+        let of_features = CellRollup {
+            cell_column: None,
+            ..rollup
+        };
+        assert!(check_rollup_columns(of_features).is_err());
     }
 
     /// #945: category counts and their ranking follow the weights, and a row

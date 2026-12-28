@@ -42,7 +42,10 @@ Args:
     accumulate_attributes: Aggregation method for each numeric column,
         `sum`, `min`, `max`, or `mean`. Applies to
         every cell band and requires one. Each column's result is a
-        Float64 column of the same name.
+        Float64 column of the same name. With `cell_column` and
+        `h3` or `a5`, use `{"pct_area": "pct_cell"}` to aggregate
+        child-cell area percentages as
+        `sum(value * child area) / parent area`.
     cluster_categories: Column to count by category in every cell band;
         requires a cell band. Writes `COL:label` count columns for the
         top categories plus `other`, ranked as in `tiles()`.

@@ -26,6 +26,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::AccountingError
 pub tylertoo_core::AccumulateOp::Max
 pub tylertoo_core::AccumulateOp::Mean
 pub tylertoo_core::AccumulateOp::Min
+pub tylertoo_core::AccumulateOp::PctCell
 pub tylertoo_core::AccumulateOp::Sum
 impl tylertoo_core::AccumulateOp
 pub fn tylertoo_core::AccumulateOp::as_str(self) -> &'static str

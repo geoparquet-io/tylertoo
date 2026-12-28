@@ -374,6 +374,44 @@ class TestTablesOfCells:
         numbers = {v for v in skipped[0].values() if isinstance(v, int)}
         assert numbers == {3, 5}, skipped
 
+    def test_rows_without_an_id_are_named_when_none_is_left(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        source = tmp_path / "cells.parquet"
+        pq.write_table(pa.table({"cell": pa.array([None] * 2, pa.uint64())}), source)
+        with pytest.raises(RuntimeError, match="no output rows"):
+            tylertoo.pyramid(
+                [f"0-1:h3:{source}"], str(tmp_path / "o.pmtiles"), cell_column="cell"
+            )
+        assert "skipping 2 of 2 input rows with a null cell id" in caplog.text
+
+    def test_pct_cell_is_the_covered_share_of_the_parent(self, tmp_path: Path) -> None:
+        # A5 cells of one resolution have one area, and four make a parent.
+        source, out = tmp_path / "cells.parquet", tmp_path / "o.pmtiles"
+        ids = ["2652000000000000"]
+        pq.write_table(pa.table({"cell": ids, "pct_x": [60.0]}), source)
+        tylertoo.pyramid(
+            [f"0-1:a5@4:{source}"],
+            str(out),
+            cell_column="cell",
+            accumulate_attributes={"pct_x": "pct_cell"},
+        )
+        tylertoo.decode(str(out), str(tmp_path / "d.parquet"))
+        tiles = pq.read_table(tmp_path / "d.parquet").to_pylist()
+        assert [t["pct_x"] for t in tiles] == pytest.approx([15.0] * len(tiles))
+
+        for band, cell_column in (
+            (f"0-1:s2:{source}", "cell"),
+            (f"0-1:a5:{source}", None),
+        ):
+            with pytest.raises(ValueError, match="pct_x:pct_cell needs"):
+                tylertoo.pyramid(
+                    [band],
+                    str(out),
+                    cell_column=cell_column,
+                    accumulate_attributes={"pct_x": "pct_cell"},
+                )
+
     @pytest.mark.parametrize("band", ["0-4:h3@3", "2-4:h3@3"])
     def test_a_fixed_resolution_is_drawn_at_every_zoom(
         self, tmp_path: Path, band: str

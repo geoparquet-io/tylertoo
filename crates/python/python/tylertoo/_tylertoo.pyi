@@ -158,7 +158,7 @@ def pyramid(
     bands: Sequence[str],
     output: str,
     *,
-    accumulate_attributes: dict[str, Literal["sum", "max", "min", "mean"]]
+    accumulate_attributes: dict[str, Literal["sum", "max", "min", "mean", "pct_cell"]]
     | None = None,
     allow_missing_zooms: bool = False,
     attribution: str | None = None,

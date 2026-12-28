@@ -3408,7 +3408,7 @@ pub fn parse_class_rank(spec: &str) -> Result<ClassRanking, String> {
 }
 
 /// Parse an `--accumulate-attribute` spec: `COL:OP` with OP one of
-/// `sum`, `max`, `min`, `mean` (case-insensitive).
+/// `sum`, `max`, `min`, `mean`, `pct_cell` (case-insensitive).
 ///
 /// # Errors
 ///
@@ -3429,7 +3429,7 @@ pub fn parse_accumulate(spec: &str) -> Result<crate::overview::cluster::Accumula
     let op = AccumulateOp::parse(op.trim()).ok_or_else(|| {
         format!(
             "invalid --accumulate-attribute '{spec}': unknown op {:?} \
-             (expected sum, max, min, or mean)",
+             (expected sum, max, min, mean, or, for a pyramid's cell tables, pct_cell)",
             op.trim()
         )
     })?;
@@ -3892,6 +3892,8 @@ mod ladder_adjustment_tests {
 /// otherwise produce a structurally valid file that is not what was asked for,
 /// which is harder to notice than an error.
 fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError> {
+    // A cluster has no area to be a percentage of.
+    super::cells::check_pct_cell(&options.accumulate, None)?;
     // Aggregation is meaningless without clustering.
     if !options.accumulate.is_empty() && !options.cluster {
         return Err(ConvertError::AccumulateWithoutCluster);
@@ -12171,6 +12173,16 @@ mod tests {
         assert_eq!(s.op, AccumulateOp::Min);
         let s = parse_accumulate("x:max").unwrap();
         assert_eq!(s.op, AccumulateOp::Max);
+
+        let s = parse_accumulate("x:pct_cell").unwrap();
+        assert_eq!(s.op, AccumulateOp::PctCell);
+        let options = ConvertOptions {
+            cluster: true,
+            accumulate: vec![s],
+            ..Default::default()
+        };
+        let err = validate_options(&options).unwrap_err().to_string();
+        assert!(err.contains("pct_cell needs --cell-column"), "{err}");
 
         assert!(parse_accumulate("population").is_err(), "missing op");
         assert!(parse_accumulate(":sum").is_err(), "empty column");

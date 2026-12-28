@@ -77,16 +77,21 @@ pub enum AccumulateOp {
     /// Arithmetic mean of the non-null values (sum + count accumulated
     /// internally; exact per level, never a mean of means).
     Mean,
+    /// Percent of a cell's area, in a pyramid's tables of H3 or A5 cells: a
+    /// parent's is `sum(value * child area) / parent area`.
+    PctCell,
 }
 
 impl AccumulateOp {
-    /// Parse an operator name (case-insensitive): `sum`, `max`, `min`, `mean`.
+    /// Parse an operator name (case-insensitive): `sum`, `max`, `min`, `mean`,
+    /// `pct_cell`.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "sum" => Some(Self::Sum),
             "max" => Some(Self::Max),
             "min" => Some(Self::Min),
             "mean" => Some(Self::Mean),
+            "pct_cell" => Some(Self::PctCell),
             _ => None,
         }
     }
@@ -98,6 +103,7 @@ impl AccumulateOp {
             Self::Max => "max",
             Self::Min => "min",
             Self::Mean => "mean",
+            Self::PctCell => "pct_cell",
         }
     }
 
@@ -441,7 +447,8 @@ impl AggState {
             return None;
         }
         Some(match op {
-            AccumulateOp::Sum => self.sum,
+            // The cell table divides the summed areas by the cell's.
+            AccumulateOp::Sum | AccumulateOp::PctCell => self.sum,
             AccumulateOp::Max => self.max,
             AccumulateOp::Min => self.min,
             AccumulateOp::Mean => self.sum / self.count as f64,
