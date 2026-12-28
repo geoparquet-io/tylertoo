@@ -4,7 +4,7 @@
 //!
 //! Update with `TRYCMD=overwrite cargo test -p tylertoo --test cli_snapshots`,
 //! then review the diff by hand: a wrong capture pins a bug as correct
-//! behavior. See DEVELOPMENT.md, "CLI snapshots".
+//! behavior.
 
 use std::path::{Path, PathBuf};
 

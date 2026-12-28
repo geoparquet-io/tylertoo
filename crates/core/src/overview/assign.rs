@@ -734,16 +734,8 @@ impl From<Vec<AssignFeature>> for FeatureTable {
 /// Thinning / visibility / sort configuration.
 ///
 /// Defaults: point thinning 2, line and polygon thinning off; line visibility
-/// 12, polygon 2; sort descending. Polygon
-/// visibility was retuned 4.0 → 2.0 in the 2026-07-15 coarse-zoom
-/// sweep (#259): write-time RDP already
-/// drops polygons whose simplified exterior falls below the level
-/// tolerance (an effective ~2×GSD area gate on real-world shapes), so
-/// the old 4×GSD eligibility gate was strictly stricter than what
-/// survives writing and starved coarse zooms for no benefit — 4→2
-/// gives 3–5× more coarse-level polygons on the Moldova corpus at
-/// +0.1% file size in that sweep. Collapsed polygons now contribute
-/// placeholder squares, so that sweep does not establish a lower useful gate.
+/// 12, polygon 2; sort descending. Write-time RDP already drops polygons
+/// below about 2×GSD, so a higher polygon gate only empties coarse zooms.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[serde(default, deny_unknown_fields)]
@@ -1380,9 +1372,7 @@ pub fn assign_levels(
 /// admitted to the band is also a *member* of the finer polygon levels down
 /// to canonical. Write-time simplification still applies its 1×GSD
 /// visibility gate there, so sub-visible polygons drop from those finer
-/// levels' output (or collapse per the disposition); per the #259 sweep,
-/// polygons between the 1×GSD write gate and
-/// the 2×GSD assign gate are mostly killed by RDP anyway.
+/// levels' output (or collapse per the disposition).
 #[expect(
     clippy::disallowed_types,
     reason = "#930: the shards of one level's grid write disjoint rows of the levels"
@@ -1479,8 +1469,7 @@ pub fn assign_levels_banded(
 //
 // Cell-winner thinning (above) stops binding once the grid cell is smaller than
 // the typical feature spacing: at mid zooms *every* feature wins its own cell,
-// so counts plateau at ~the whole dataset (Portland roads: ours/tippecanoe ≈
-// 2–3x at z9–z11). Tippecanoe instead applies a
+// so counts plateau at ~the whole dataset. Tippecanoe instead applies a
 // rank-ordered drop-rate per zoom. This stage layers that on top of the
 // cell-winner assignment: it imposes a per-level feature **budget** that decays
 // geometrically toward coarse zooms and drops the lowest-priority survivors
@@ -3248,10 +3237,6 @@ mod tests {
 
     #[test]
     fn default_visibility_gates() {
-        // #259: the default polygon gate is 2.0 — the write-time RDP
-        // collapse already imposes an effective ~2×GSD survival bar, so a
-        // 4×GSD eligibility gate only starved coarse levels. #964 set the line gate to 12;
-        // points are never gated.
         let cfg = AssignConfig::default();
         assert_eq!(cfg.polygon_visibility, 2.0);
         assert_eq!(cfg.line_visibility, 12.0);

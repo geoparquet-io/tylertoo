@@ -1142,18 +1142,8 @@ pub const IN_FLIGHT_BATCHES_AUTO: usize = 0;
 /// on a small box, and matches the historical hard default (#213).
 pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 
-/// Upper clamp for auto-sized in-flight batches.
-///
-/// Re-measured for #648: on 16 threads,
-/// depths 4 through 64 gave the same wall time and peak RSS on Overture
-/// Germany segments and fieldmaps adm4. At the time in-flight depth was
-/// read-ahead only, because the consumer took one batch at a time. Since
-/// #494 half of it is the consumer's compute window
-/// (`pipe::split_in_flight`), so 16 means 8 batches processed at
-/// once, or more past 32 cores (`pass2_window`). The ceiling is also a
-/// memory bound for wide machines. Without it a 128-core box would hold 128
-/// resident batches (`in_flight × read_batch_size` rows). Power users can
-/// still pass a larger explicit value.
+/// Upper clamp for auto-sized in-flight batches. It bounds the resident
+/// batches on a machine with many cores. An explicit value can be larger.
 pub const IN_FLIGHT_BATCHES_MAX: usize = 16;
 
 /// Most batches pass 2 computes at once when it sizes itself (#922): a

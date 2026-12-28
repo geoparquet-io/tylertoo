@@ -25,9 +25,7 @@
 //! byte-compares the *PMTiles* output (a one-step-vs-two-step parity check,
 //! not a thread-count one) — that is an unrelated, narrower guarantee and is
 //! unaffected by this change. The PMTiles archive remains the primary
-//! byte-determinism promise in `AGENTS.md`, `docs/reference/tuning.md`,
-//! `cli.md`, and what #423 asks this test to cover; the
-//! overview-file comparison is additional coverage, not a replacement.
+//! byte-determinism promise; the overview-file comparison is additional coverage, not a replacement.
 
 use std::path::Path;
 use std::process::Command;

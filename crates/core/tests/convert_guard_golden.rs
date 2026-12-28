@@ -354,8 +354,7 @@ fn guarded_build_matches_the_committed_tile_golden() {
 /// disabled.
 ///
 /// So pin both to 1 and re-derive the `defaults` case: same digests, or the
-/// determinism promise in `AGENTS.md` is not true and this
-/// golden cannot be trusted. Thread-count determinism proper is #423's job
+/// determinism promise is not true and this golden cannot be trusted. Thread-count determinism proper is #423's job
 /// (`crates/cli/tests/thread_count_determinism.rs`); this is the narrower
 /// claim this file rests on.
 #[test]

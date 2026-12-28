@@ -215,8 +215,7 @@ const LOG_TARGET: &str = module_path!();
 pub(crate) const DEFAULT_EXTENT: u32 = 4096;
 
 /// Default per-tile edge buffer, in tile pixels: tippecanoe's `-b 5`
-/// (`main.cpp:3193`). Was 8 until the 5 px buffer was measured 1.7-4.8%
-/// smaller with nothing inside the tile changed.
+/// (`main.cpp:3193`).
 pub(crate) const DEFAULT_TILE_BUFFER_PX: u32 = 5;
 
 /// The finest-zoom simplification factor lines get when

@@ -1382,8 +1382,7 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 /// we already assume valid — the *least* likely candidate to have acquired a
 /// crossing. The expensive-to-check case and the low-risk case coincide.
 /// A giant candidate that *did* acquire a crossing is stored in the level
-/// as is, which the overviews spec explicitly permits (geometry validity is
-/// not a conformance requirement, `docs/spec/overviews.md` § "validity") and matches
+/// as is, which the overviews spec explicitly permits and matches
 /// tippecanoe, which never validates simplification output. It does not
 /// reach a tile invalid: every polygon is checked and repaired again in
 /// tile space after quantization (`mvt::tile_polygon`, #748), so this check
