@@ -102,8 +102,8 @@ pub struct MergeReport {
     /// input's header range widened by its own `vector_layers`
     /// minzoom/maxzoom -- not of the zooms that happened to hold tiles. An
     /// input with no usable `vector_layers` still contributes its header.
-    /// The merged PMTiles header's own zoom range can be narrower: since
-    /// #529/#522 it is always the tiles actually copied, which `go-pmtiles
+    /// The merged PMTiles header's own zoom range can be narrower: it is
+    /// always the tiles actually copied, which `go-pmtiles
     /// verify` requires. The merged `vector_layers` advertises the union of
     /// the inputs' layer entries, which matches this whenever every input
     /// carries layer metadata.
@@ -275,9 +275,7 @@ pub fn merge_shards(
     // no tile at the build's deepest zoom, and deriving the merged maximum
     // from the deepest tile actually copied would narrow the range every
     // such shard set declares. Each input that holds tiles contributes its
-    // header range (since #529/#522 its actual tiles, for a tylertoo
-    // archive) widened by its own `vector_layers` (where a tylertoo
-    // archive's wider declaration now lives) -- so an input with no or
+    // header range widened by its own `vector_layers` -- so an input with no or
     // unusable metadata still counts. Every input empty: z0..z0, the
     // writer's own empty-archive answer.
     let (min_zoom, max_zoom) = declared.unwrap_or((0, 0));
@@ -918,11 +916,9 @@ mod tests {
         w.finalize(path).unwrap();
     }
 
-    /// #554 review S2-2: the report's declared union used to come only from
-    /// `vector_layers`, so inputs with tiles but no usable layer metadata
-    /// were dropped -- every such input gave a z0..z0 report, a mix gave one
-    /// too narrow. Each tile-holding input's header (its actual tiles, for a
-    /// tylertoo archive) now always counts.
+    /// #554 review S2-2: each tile-holding input's header always counts in the
+    /// report's declared union, so inputs with tiles but no usable layer
+    /// metadata are not dropped from it.
     #[test]
     fn merge_shards_report_covers_inputs_without_vector_layers() {
         let dir = tempfile::tempdir().unwrap();

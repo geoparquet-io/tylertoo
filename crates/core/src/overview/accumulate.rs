@@ -130,8 +130,7 @@ pub const ACCUMULATE_CELL_GSD: f64 = 32.0;
 
 /// Per-level parameters the accumulator needs.
 ///
-/// `#[non_exhaustive]` since #407 added [`zoom`](Self::zoom): build one with
-/// [`AccumulateLevel::new`].
+/// Build one with [`AccumulateLevel::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct AccumulateLevel {
@@ -399,13 +398,12 @@ impl<R: Copy + Ord + Default> LevelAccumulator<R> {
         } = level;
         // A patch keeps less than one `T` unemitted. At a floored level `T`
         // is up to several times one GSD², so that
-        // truncation would thin sparse patches noticeably (at `--gsd-base
-        // 8192`, ~12% of the z3 area in the #407 probe). There, dither the
+        // truncation would thin sparse patches noticeably. There, dither the
         // residual instead: the patch's last non-carrier contributor also
         // becomes a carrier with probability `residual / T`, decided by the
         // same anchor hash the `--collapse-square` dither uses, so expected
         // placeholder area equals the clamped dropped area. Unfloored levels
-        // keep the plain truncation, byte-identical to before #407.
+        // keep the plain truncation.
         if floored {
             for patch in acc.values() {
                 if let Some(index) = patch.dithered(threshold) {

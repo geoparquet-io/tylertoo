@@ -840,9 +840,7 @@ pub fn decode_directory(data: &[u8]) -> Option<Vec<DirEntry>> {
 /// walks, so a caller comparing the two notions of "clustered" is comparing
 /// like with like.
 ///
-/// Bounded by two independent budgets (#417), mirroring the walk
-/// [`crate::pyramid::BandArchive::open`] used to perform inline before this
-/// was extracted: total expanded entries
+/// Bounded by two independent budgets (#417): total expanded entries
 /// ([`max_expanded_entries`]) and leaf-directory count
 /// ([`MAX_LEAF_DIRECTORIES`]), since one huge leaf and a million tiny ones
 /// are different attacks. Multi-level leaf directories (a leaf pointing at
@@ -1447,9 +1445,8 @@ pub(crate) const VARIABLE_DEPTH_KEY: &str = "tylertoo:variable_depth";
 
 /// Assemble the archive's metadata JSON.
 ///
-/// The structural keys keep their historical layout and order; publication
-/// fields follow them, so an archive without publication metadata is
-/// byte-identical to one written before those fields existed.
+/// The structural keys keep their layout and order; publication fields follow
+/// them.
 fn metadata_json(
     vector_layers: &str,
     tilestats_json: &str,
@@ -1659,7 +1656,7 @@ pub struct StreamingPmtilesWriter {
     /// Debug-only ordering contract (#506): when set, every `add_tile*` call
     /// `debug_assert!`s its tile id is strictly greater than the previous
     /// one. A caller that has arranged to add tiles in ascending PMTiles
-    /// tile-id (Hilbert) order — the export path, after this PR — opts in so
+    /// tile-id (Hilbert) order, as the export path has, opts in so
     /// an ordering regression fails fast in a debug build instead of quietly
     /// shipping a `clustered: false` archive. Never checked in release (the
     /// `clustered` header byte is derived honestly regardless, via
@@ -2713,7 +2710,7 @@ impl StreamingPmtilesWriter {
         // Whether the directory this run is about to write is *actually*
         // clustered — sorting by tile_id (above) does not imply it. Callers
         // add tiles in whatever order they discover them (ascending tile id
-        // for export, since #506; tile-id order for a pyramid merge), and the
+        // for export, tile-id order for a pyramid merge), and the
         // offsets in `self.entries` reflect add order, not tile-id order.
         // Deriving the header flag from those offsets, after the sort, means
         // the flag can never claim more than the bytes on disk actually
@@ -2731,8 +2728,7 @@ impl StreamingPmtilesWriter {
         // directory walks the appends in the order they happened. The
         // predicate stays as the honest fallback for out-of-order callers
         // (and as what `verify_clustered` re-derives from disk), but it
-        // allocates a hash map proportional to the unique-offset count --
-        // measured ~2.4 GB steady at planet scale, at peak RSS -- so it must
+        // allocates a hash map proportional to the unique-offset count, so it must
         // not run when the answer is already known.
         let clustered = self.adds_ascending || self.entries_are_clustered();
 
@@ -3828,9 +3824,7 @@ mod tests {
         assert!(!out.with_extension("pmtiles.partial").exists());
     }
 
-    /// The point of #459, measured: a checkpoint must cost O(directory), not
-    /// O(tile spool). Under the old layout each checkpoint re-copied the whole
-    /// spool, so N checkpoints over a G-byte spool wrote ~N*G bytes.
+    /// A checkpoint must cost O(directory), not O(tile spool) (#459).
     #[test]
     fn tail_checkpoint_io_is_directory_sized_not_spool_sized() {
         let dir = tempfile::tempdir().unwrap();
@@ -3887,11 +3881,6 @@ mod tests {
             "tail checkpoints must be directory-sized, not spool-sized \
              (wrote {tail_ckpt_bytes} over a {spool_bytes}-byte spool)"
         );
-        // Measured on this fixture: a 4,083,340-byte spool costs 18,399,629
-        // bytes of packed checkpoint I/O and 132,263 bytes of tail checkpoint
-        // I/O — 139x less, and the gap widens with every additional gigabyte
-        // of tiles, because only one of the two scales with them.
-        //
         // Same archive content either way.
         assert_eq!(
             read_archive_tiles(&fs::read(&tail_out).unwrap()),
@@ -4009,9 +3998,8 @@ mod tests {
     }
 
     /// #371: the cumulative base is the closed form `(4^z - 1) / 3`
-    /// ([`crate::tile::hilbert_zoom_base`]) instead of `sum(4^i for i in 0..z)`
-    /// with `4u64.pow`, which overflowed u64 at z32. The two must agree
-    /// everywhere the old one was defined.
+    /// ([`crate::tile::hilbert_zoom_base`]). It must agree with `sum(4^i for i
+    /// in 0..z)` wherever that fits in a u64.
     #[test]
     fn tile_id_base_closed_form_matches_the_summation() {
         for z in 0..=MAX_TILE_ID_ZOOM {
@@ -4345,9 +4333,8 @@ mod tests {
     #[test]
     fn decode_varint_rejects_a_non_canonical_tenth_byte() {
         // The tenth byte of a u64 varint carries exactly one payload bit.
-        // Anything above 1 there used to be shifted out of the register,
-        // handing the caller a small, plausible value of the attacker's
-        // choosing instead of the bytes that were actually written.
+        // Anything above 1 there must be refused, not shifted out of the register
+        // into a small, plausible value of the attacker's choosing.
         let mut data = vec![0xFFu8; 9];
         data.push(0x02);
         assert!(
@@ -5543,8 +5530,7 @@ mod tests {
             "Small archive should not have leaf directories"
         );
         // ...but its OFFSET must still point at the (empty) leaf section rather
-        // than being zeroed. This test previously asserted 0, which is what
-        // made every small archive this writer produced fail go-pmtiles:
+        // than being zeroed, which go-pmtiles rejects:
         //
         //     Failed to verify archive, Leaf directories offset=0 must not be 0
         //
@@ -5822,13 +5808,11 @@ mod tests {
     // Clustered header flag honesty
     // -------------------------------------------------------------------------
 
-    /// An export adds tiles zoom-by-zoom in row-major `(x, y)` order, not
-    /// tile-id (Hilbert) order — but the writer used to stamp every archive
-    /// `clustered: true` regardless. Once `self.entries` is sorted by
-    /// `tile_id` for the directory, a row-major add order leaves offsets
-    /// scattered rather than monotonic, so a header claiming `clustered`
-    /// here would be a lie go-pmtiles' `verify` catches ("out-of-order entry
-    /// in clustered archive").
+    /// An export that adds tiles zoom-by-zoom in row-major `(x, y)` order, not
+    /// tile-id (Hilbert) order, leaves offsets scattered rather than monotonic
+    /// once `self.entries` is sorted by `tile_id` for the directory. A header
+    /// claiming `clustered` here would be a lie go-pmtiles' `verify` catches
+    /// ("out-of-order entry in clustered archive").
     #[test]
     fn clustered_false_when_tiles_added_row_major() {
         let mut writer = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
@@ -6015,9 +5999,8 @@ mod tests {
     /// *exact* previously-seen entry offset, not to any offset that merely
     /// falls within bytes already accounted for. An entry pointing into the
     /// middle of an earlier tile — offset 5 landing inside a first tile that
-    /// spans bytes [0, 10) — used to pass `offsets_are_clustered` (it
-    /// satisfied `offset + length <= end`) but must fail here, since no
-    /// reader ever wrote an entry whose offset was exactly 5.
+    /// spans bytes [0, 10) satisfies `offset + length <= end` but must fail
+    /// here, since no writer adds an entry whose offset is exactly 5.
     #[test]
     fn offsets_are_clustered_rejects_backreference_into_tile_middle() {
         assert!(!offsets_are_clustered([(0, 10), (5, 3)]));

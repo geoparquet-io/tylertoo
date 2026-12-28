@@ -27,9 +27,8 @@
 //! with the same fill rule (`FillRule::Positive`: outer rings count +1, holes
 //! -1, a point is filled when its count is above zero), but only for
 //! features the exact check rejects, so a valid polygon keeps its vertices
-//! exactly as quantized instead of being re-traced. The engine is
-//! `i_overlay`'s integer overlay rather than wagyu (`corpus/HOSTILE_GEOMETRY.md`
-//! has the engine comparison).
+//! exactly as quantized instead of being re-traced. The engine is `i_overlay`'s
+//! integer overlay rather than wagyu.
 //!
 //! DIVERGENCE FROM TIPPECANOE: a zero-shoelace ring has no net winding to
 //! normalize for positive fill. Resolve its nonzero fill first, then apply
@@ -1249,7 +1248,7 @@ mod tests {
         assert!(check_polygons(&parts).is_err());
     }
 
-    /// roborev 416: the same grid with every ring starting on a vertical
+    /// The same grid with every ring starting on a vertical
     /// edge. Zero-width boxes still share their x, so the strips must still
     /// be chosen when the sampled boxes are all vertical.
     #[test]
@@ -1285,9 +1284,8 @@ mod tests {
         );
     }
 
-    /// roborev 337: edges spanning many strips met each other in every strip
-    /// they shared. Long, mutually overlapping edges must cost no more than
-    /// the x-only sweep did.
+    /// Edges spanning many strips meet each other in every strip they share.
+    /// Long, mutually overlapping edges must cost no more than an x-only sweep.
     #[test]
     fn long_edges_spanning_every_strip_are_not_compared_per_strip() {
         let parts: Vec<Vec<TileRing>> = (0..1024)
@@ -1303,8 +1301,8 @@ mod tests {
         assert_no_worse_than_the_x_sweep(&parts);
     }
 
-    /// roborev 352: a few long edges among many short ones kept the average
-    /// low and were still compared in every strip they crossed.
+    /// A few long edges among many short ones keep the average low, and must
+    /// still not be compared in every strip they cross.
     #[test]
     fn long_edges_among_short_ones_are_not_compared_per_strip() {
         let mut parts: Vec<Vec<TileRing>> = (0..64)
@@ -1818,11 +1816,10 @@ mod tests {
         rings.iter().map(|r| ring(r)).collect()
     }
 
-    /// Madagascar adm4 feature 7844 at z4 4/10/8, as the default export
-    /// wrote it before #748 was fixed: two parts that share the vertices
-    /// (669, 3653) and (677, 3659) and overlap between them. No edge crosses
-    /// another and neither part's first vertex is inside the other, so the
-    /// old part test (`parts_interact`) let it through.
+    /// Madagascar adm4 feature 7844 at z4 4/10/8 (#748): two parts that share
+    /// the vertices (669, 3653) and (677, 3659) and overlap between them. No
+    /// edge crosses another and neither part's first vertex is inside the
+    /// other.
     fn madagascar_7844() -> Vec<Vec<TileRing>> {
         vec![
             decoded(&[&[(679, 3655), (677, 3659), (669, 3653), (677, 3648)]]),

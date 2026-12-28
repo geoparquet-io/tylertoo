@@ -1,9 +1,7 @@
 //! Junction matching, adversarial RDP and unchanged-geometry costs (#788).
 //!
-//! Replaces the four manual profiling tests in coalesce.rs/simplify.rs.
 //! Uses public entry points: junction cases time the whole coalescing level
 //! with snap, visibility and thinning off; RDP cases include polygon checks.
-//! These are new Criterion series, not continuations of private-kernel counts.
 //!
 //! `cargo bench -p tylertoo-core --bench algorithmic`
 //! `PHASE1_N=1000` selects one synthetic size (also useful with `-- --test`).

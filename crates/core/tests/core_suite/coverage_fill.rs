@@ -139,8 +139,6 @@ fn coverage_fill_closes_coarse_holes_without_overdrawing() {
     let island = drawn_area(&today, 8);
     let today_z4 = drawn_area(&today, 4) / island;
     assert!(
-        // 0.9508 since #870 simplifies in Web Mercator: the lon/lat tolerance
-        // was 1/cos(lat) longer north to south, and left 0.9487.
         today_z4 < 0.96,
         "the defaults should still show the #750 holes at z4: {today_z4:.4}"
     );
@@ -215,9 +213,7 @@ fn coverage_fill_work_stays_bounded_on_scattered_fields() {
         sum(&off, |z| z.valve_passes)
     );
     eprintln!("{counts}");
-    // Measured when the bounds were set: vertices 133,900, shed 9,850,
-    // passes 110 for 72 tiles (79 with the fill off; fitting the fill into
-    // the room left counts its encodes). About 25% headroom.
+    // About 25% headroom over the counts when the bounds were set.
     assert!(polygons > 0, "the fill drew nothing: {counts}");
     assert!(
         vertices <= 170_000,

@@ -42,7 +42,7 @@ use super::read::ReadFlow;
 /// Run `produce` on a scoped thread feeding a bounded channel of depth
 /// `depth`, and `consume` on the calling thread, draining it.
 ///
-/// Ordering and precedence match what the three call sites already relied on:
+/// Ordering and precedence, which every call site relies on:
 ///
 /// - Items arrive in send order (single producer, FIFO channel), so output —
 ///   and therefore row-group boundaries — stay byte-identical to a serial run.
@@ -64,8 +64,7 @@ use super::read::ReadFlow;
 /// a clean stop — `break` or `return Ok(())`, never `?`.** Producer errors take
 /// precedence, so a producer that maps `SendError` into its own error replaces
 /// the consumer's real error with a bogus "channel closed", which is the very
-/// class of masked failure #362 was about. All three call sites do this
-/// correctly; the idiomatic-looking `tx.send(x).map_err(…)?` does not.
+/// class of masked failure #362 was about.
 pub(super) fn scoped_pipe<T, E, R, P, C>(depth: usize, produce: P, consume: C) -> Result<R, E>
 where
     T: Send,
@@ -140,13 +139,10 @@ impl<T> Drop for HelpUntilFinished<'_, '_, T> {
 /// Split a resolved `--in-flight-batches` depth into `(channel depth, compute
 /// window)` for a consumer that drains with [`for_each_window`] (#494).
 ///
-/// Before the window, `in_flight` was the channel depth alone and the
-/// consumer held one more batch in hand, so roughly `in_flight + 1` input
-/// batches were resident. The window takes up to `window` batches *out* of the
-/// channel at once, so giving the channel only the remainder keeps the
-/// resident input at about `in_flight` batches, and the memory model sized
-/// against it unchanged. Both halves are at least 1, so `in_flight` 1 (and 2)
-/// is exactly the old one-batch-at-a-time consumer.
+/// The window takes up to `window` batches *out* of the channel at once, so
+/// giving the channel only the remainder keeps the resident input at about
+/// `in_flight` batches, as the memory model assumes. Both halves are at least
+/// 1, so `in_flight` 1 (and 2) is a one-batch-at-a-time consumer.
 pub(super) fn split_in_flight(in_flight: usize) -> (usize, usize) {
     let window = (in_flight / 2).max(1);
     let depth = in_flight.saturating_sub(window).max(1);
@@ -555,8 +551,7 @@ mod tests {
     }
 
     /// The point of the window: items in one window are processed at the same
-    /// time, not one after another. The pre-#494-follow-up consumer took one
-    /// batch at a time, so its peak concurrency was 1 whatever the pool size.
+    /// time, not one after another.
     #[test]
     fn window_processes_items_concurrently() {
         let pool = rayon::ThreadPoolBuilder::new()

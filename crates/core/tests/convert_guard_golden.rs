@@ -24,7 +24,7 @@
 //!    exactly what a boolean-ops engine change looks like.
 //!
 //! This test closes both gaps: it runs the production chain
-//! (`convert_to_overviews` → `export_pmtiles`, per CLAUDE.md pitfall 6) over a
+//! (`convert_to_overviews` → `export_pmtiles`) over a
 //! clipper-stressing real-data fixture and compares a **per-tile digest of the
 //! decompressed MVT body** against a committed golden. Any coordinate that
 //! moves by one unit in one tile fails it.
@@ -66,7 +66,7 @@
 //! boolean-ops engine mostly dark — the same blind spot in a new place. So
 //! there are two cases:
 //!
-//! * `defaults` — what users actually get, and what the #558 A/B measured.
+//! * `defaults` — what users actually get.
 //! * `ioverlay` — `simple_clip_fastpath: false`, so **every** polygon clip goes
 //!   through `i_overlay`. This is the discriminating one for engine bumps.
 //!

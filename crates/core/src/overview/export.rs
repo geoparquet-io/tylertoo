@@ -20,16 +20,14 @@
 //!    vertex takes part in `O(depth)` clips rather than `O(tiles_spanned)`
 //!    (issue #226) — and *routes* each resulting member to its owning
 //!    partition (see `process_wave`). Sharing one read+decode across a wave
-//!    replaces the old per-partition re-read (issue #228): a level now costs
+//!    (issue #228) makes a level cost
 //!    `ceil(P / PARTITION_WAVE)` band reads, not `P`. The per-tile clips reuse
 //!    the [`clip_geometry_simple`] entry point, MVT-encode via `crate::mvt`,
 //!    and each finished partition's tiles stream immediately to
 //!    [`StreamingPmtilesWriter`]. Tiles are written in ascending PMTiles
 //!    tile-id order per zoom, and levels export in ascending zoom, so the
 //!    whole archive is added in globally ascending tile-id order — the
-//!    archive is genuinely `clustered: true` (#506; before that it was
-//!    row-major `(x, y)` order, an arbitrary historical layout with no such
-//!    guarantee).
+//!    archive is `clustered: true` (#506).
 //!
 //!    A level of several waves is read and clipped once, into a RAM- or
 //!    spill-backed `MemberStore` that its waves drain (#740), and the coarse
@@ -192,7 +190,7 @@ struct PartitionBudget {
     ceiling_wave: usize,
     auto_wave: bool,
     member: Option<MemberPrice>,
-    /// The historical member price for the hard refusal, without valve workspace.
+    /// The member price for the hard refusal, without valve workspace.
     fit_member_bytes: Option<u64>,
     /// The run's profile: the per-level #311 guard sizes under it.
     profile: MemoryProfile,
@@ -206,9 +204,9 @@ use feature_id::{
 };
 pub use feature_id::{FeatureIdColumnProblem, InvalidFeatureIdReason};
 
-/// Log target of every stage submodule: the stages log as `overview::export`,
-/// as they did before #916 split them out, so `RUST_LOG` filters, CLI stderr
-/// and Python logger names do not change.
+/// Log target of every stage submodule: the stages all log as
+/// `overview::export`, so one `RUST_LOG` filter or Python logger name covers
+/// them.
 const LOG_TARGET: &str = module_path!();
 
 /// Default MVT tile extent (matches [`crate::mvt::DEFAULT_EXTENT`]).
@@ -228,18 +226,15 @@ pub(crate) const DEFAULT_LINE_MAX_ZOOM_SIMPLIFY_FACTOR: f64 = 0.25;
 /// One full tile width (`NOMINAL_TILE_PIXELS`): at the cap a tile carries
 /// every feature of its eight neighbours, which is already more than any
 /// renderer reads across a seam. Past it a tile starts duplicating geometry
-/// from tiles it does not even border, and the cost is not just bytes —
-/// membership widening is what makes a feature belong to `O(buffer²)` tiles,
-/// so `--tile-buffer 100000` (buffer ≈ 390 tile widths) put every feature in
-/// every tile and the export went `O(features × tiles)`. tippecanoe's
-/// `--buffer` has no cap; this is a divergence, and a deliberate one, since
-/// there is no output past this value that is not also reachable below it.
+/// from tiles it does not even border, and membership widening makes a feature
+/// belong to `O(buffer²)` tiles. tippecanoe's `--buffer` has no cap; this is a
+/// deliberate divergence, since there is no output past this value that is not
+/// also reachable below it.
 ///
 /// This is the one bound. The sharded path's read-pruning margin (two pivot
 /// tiles, `shard::SHARD_BUFFER_MARGIN_TILES`; nine when the export predicts
 /// valve floors, #768) is wider than this, so the cap satisfies it; the
-/// compile-time check next to that constant keeps it so, and
-/// [`ExportError::TileBufferTooWideForShard`] is no longer raised.
+/// compile-time check next to that constant keeps it so.
 pub const MAX_TILE_BUFFER_PX: u32 = 256;
 
 /// Nominal tile size in pixels — the denominator that makes `tile_buffer` mean
@@ -347,7 +342,7 @@ impl std::str::FromStr for SizeValve {
 /// one are thinned too. [`ValveScope::Zoom`] is that threshold, predicted
 /// from the export scan, in one pass; for points it is one kept share a
 /// zoom, as `--drop-fraction-as-needed` keeps. [`ValveScope::Tile`] fits each tile
-/// alone, as tylertoo did before #768, so the density can jump at a tile
+/// alone, so the density can jump at a tile
 /// edge where one tile needed thinning and its neighbour did not.
 /// [`ValveScope::Smooth`] predicts each tile's need and starts every tile
 /// around it from that threshold faded by `1 / --valve-max-step` a tile, so
@@ -762,7 +757,7 @@ pub struct ExportOptions {
     /// Memory profile for the export (#788), the same values and rule as
     /// [`ConvertOptions::profile`](super::convert::ConvertOptions::profile).
     /// `speed` sets no limit: the member stores stay in RAM and the
-    /// partition wave is the core count. `bounded` keeps export's historical
+    /// partition wave is the core count. `bounded` keeps the smallest
     /// footprint: the stores spill and the wave keeps its memory-safe cap.
     /// `auto` keeps the stores in RAM when they fit the allowance and
     /// narrows the wave to fit it. Under every profile export still refuses
@@ -1270,8 +1265,8 @@ pub enum ExportError {
     #[error("overview reader error: {0}")]
     Reader(#[from] ReaderError),
     /// An export phase's required resident state exceeds its memory grant.
-    /// The display text retains the historical budget diagnostic, without
-    /// the preflight escape hatch: `TYLERTOO_SKIP_MEMORY_PREFLIGHT` covers
+    /// The text does not offer the preflight escape hatch:
+    /// `TYLERTOO_SKIP_MEMORY_PREFLIGHT` covers
     /// the up-front checks only, never this one.
     #[error("io error: {phase} needs {needed} bytes but only {available} bytes are available; use a bigger machine or reduce the input with --bbox/--filter.")]
     #[non_exhaustive]
@@ -1317,11 +1312,9 @@ pub enum ExportError {
 
     /// A level resolves to a zoom above [`crate::tile::MAX_ZOOM`] (#371).
     ///
-    /// Two ways in. The `--gsd` door: an explicit GSD ladder records no `zoom`
-    /// on its levels, so the exporter derives one from the GSD, and that
-    /// derivation used to clamp to `u8::MAX` — a `--gsd 0.000005` exported at
-    /// z255 regardless of `--max-zoom`. And a recorded `zoom` out of range,
-    /// which another writer's overview file can carry.
+    /// Two ways in: an explicit GSD ladder records no `zoom` on its levels, so
+    /// the exporter derives one from the GSD, and another writer's overview
+    /// file can carry a recorded `zoom` out of range.
     /// Either way the level is named along with the zoom it resolves to.
     #[error(
         "overview level {level} (gsd {gsd} m) resolves to zoom {implied} — above the \
@@ -1368,11 +1361,9 @@ pub enum ExportError {
 
     /// `--tile-buffer` is wider than a shard's read-pruning margin (#498).
     ///
-    /// No longer raised since #433: the universal cap
-    /// ([`MAX_TILE_BUFFER_PX`], enforced as
-    /// [`ConfigError::TileBufferTooWide`]) is at most the
-    /// shard margin, so a buffer that would trip this trips that first. Kept
-    /// so code matching on it keeps compiling.
+    /// Never raised: the universal cap ([`MAX_TILE_BUFFER_PX`], enforced as
+    /// [`ConfigError::TileBufferTooWide`]) is at most the shard margin. Kept so
+    /// code matching on it keeps compiling.
     #[error(
         "--tile-buffer {buffer} is too wide for a sharded build: a shard prunes its input to \
          the row groups within {max} tile pixels of its range, so a wider buffer could pull \
@@ -1450,13 +1441,8 @@ pub enum ExportError {
     /// threshold, both pass that check and both resolve here to the same
     /// zoom. Export keys each level's tiles by PMTiles tile id within that
     /// level's own zoom and streams levels ascending (#506); a duplicate
-    /// zoom would write that zoom's tile ids a second time. Before #506 this
-    /// silently clobbered directory entries (both levels used the same
-    /// row-major `(x, y)` key, so the second level's write just overwrote
-    /// the first level's slot in the directory — latent tile-data
-    /// corruption with no error). Since #506 it instead trips the writer's
-    /// ascending-tile-id `debug_assert!` in a debug build. Neither is
-    /// acceptable: reject it here, with a real error, before any scan runs.
+    /// zoom would write that zoom's tile ids a second time. Reject it here,
+    /// with a real error, before any scan runs.
     #[error(
         "overview levels {previous_level} (gsd {previous_gsd} m) and {level} (gsd {gsd} m) \
          both resolve to zoom {zoom}; every level must resolve to a distinct, strictly \
@@ -2161,8 +2147,7 @@ fn export_pmtiles_validated(
     // that the ZOOM each one derives to is distinct — two GSDs close enough
     // to round to the same integer zoom both pass that check. Resolve every
     // level's zoom here and require strict ascent before any scan runs; see
-    // [`ExportError::LevelZoomsNotAscending`] for what a collision used to do
-    // silently (pre-#506) and what it does now if left unrejected.
+    // [`ExportError::LevelZoomsNotAscending`].
     let level_zooms = resolve_level_zooms(&meta, num_levels)?;
     let plane = reader.plane(level_zooms[num_levels - 1], options)?;
     // #498: the zooms this export will actually emit, which is what #380's
@@ -2183,8 +2168,8 @@ fn export_pmtiles_validated(
     // #498: the read-pruning safety bound. A shard's convert prunes input row
     // groups against its tile range widened by at least
     // `SHARD_BUFFER_MARGIN_TILES` pivot tiles; a buffer wider than that margin would let a feature render
-    // into a shard's tile from a row group the shard never read. Since #433
-    // the universal `MAX_TILE_BUFFER_PX` cap (checked in `validate` above) is
+    // into a shard's tile from a row group the shard never read. The
+    // universal `MAX_TILE_BUFFER_PX` cap (checked in `validate` above) is
     // at most that margin, so no buffer that reaches here can breach it; the
     // `const` assertion beside `MAX_SHARD_TILE_BUFFER_PX` keeps that true.
     debug_assert!(options.tile_buffer <= crate::shard::MAX_SHARD_TILE_BUFFER_PX);
@@ -2461,8 +2446,7 @@ fn export_pmtiles_validated(
     );
     let store_ram = usize::try_from(store_grant.bytes()).unwrap_or(usize::MAX);
     // #733: the tile-gzip cache's payload, granted once before any tile is
-    // encoded, in slices of one shard's share of the 8 MiB the Madagascar
-    // repeats were measured to need. A tighter budget gets fewer slices,
+    // encoded, in slices of one shard's share. A tighter budget gets fewer slices,
     // down to one.
     let gzip_grant = budget.fit(
         options.profile,
@@ -2520,10 +2504,9 @@ fn export_pmtiles_validated(
         reader: &reader,
         band: BandRead {
             file: &reader,
-            // shortcut: the read-ahead is sized from the budget as the levels
-            // start and is not charged to it (the old one-thread pipe was not
-            // either); charge a `grant_read_ahead` per band read if a profile
-            // shows the levels' peak RSS growing.
+            // shortcut: the read-ahead is sized from the budget as the levels start and
+            // is not charged to it; charge a `grant_read_ahead` per band read if a
+            // profile shows the levels' peak RSS growing.
             budget: *budget,
             profile: options.profile,
         },

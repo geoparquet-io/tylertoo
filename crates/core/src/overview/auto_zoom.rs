@@ -1993,7 +1993,7 @@ mod tests {
     }
 
     /// S1-a (#573 review): points mixed into polygon data must not drag the
-    /// extent median to zero (which used to fall back to `min_zoom`).
+    /// extent median to zero.
     #[test]
     fn mixed_points_and_polygons_keep_the_polygon_extent_signal() {
         let dir = tempfile::tempdir().unwrap();

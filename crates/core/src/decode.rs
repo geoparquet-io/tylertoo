@@ -914,9 +914,8 @@ const TILE_READ_WINDOW: usize = 1 << 20;
 /// A clustered archive stores tile bodies in the order a pass visits them,
 /// so reading a window at a time costs one positioned read per
 /// [`TILE_READ_WINDOW`] instead of one per tile, and a run of tiles sharing
-/// one body is served from the window too. With one read per tile, a full
-/// decode of a 100 MB, 147k-tile archive ran ~3% slower than reading the
-/// whole file. A body behind the window (a deduplicated tile's
+/// one body is served from the window too. A body behind the window (a
+/// deduplicated tile's
 /// back-reference) or larger than it is read on its own. Memory stays
 /// O(window + one tile).
 struct TileReader<'a, S: ?Sized> {
@@ -2186,7 +2185,7 @@ mod tests {
         }
     }
 
-    /// roborev 344: the parallel walk keeps #462's read-ahead. One reader
+    /// The parallel walk keeps #462's read-ahead. One reader
     /// walks the tiles in order however the chunks and threads fall, so 40
     /// small clustered tiles cost one positioned read, not one window each.
     #[test]
@@ -2307,7 +2306,7 @@ mod tests {
         assert_eq!(split.concat(), whole.concat());
     }
 
-    /// roborev 368: a run of empty tile bodies weighs no bytes, so the tile
+    /// A run of empty tile bodies weighs no bytes, so the tile
     /// count caps a chunk too; one entry for 10,000 empty tiles must not
     /// become one 10,000-tile chunk.
     #[test]

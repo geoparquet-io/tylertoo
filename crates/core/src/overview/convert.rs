@@ -132,11 +132,9 @@ impl LevelPlan {
                 // is named here rather than at export, after a full scan.
                 let mut previous: Option<(usize, f64, i64)> = None;
                 for (i, &g) in gsds.iter().enumerate() {
-                    // #371: a non-finite GSD has no meaningful zoom — `inf`
-                    // inverts to z = -inf, which is below the ceiling, so it
-                    // used to pass validation, convert, and only then fail at
-                    // export with "implies zoom 9223372036854775807". It is a
-                    // nonsense value; say so here, before any work.
+                    // #371: a non-finite GSD has no meaningful zoom: `inf` inverts to z = -inf,
+                    // which is below the ceiling. It is a nonsense value; say so here, before
+                    // any work.
                     if !g.is_finite() || g <= 0.0 {
                         return Err(ConvertError::InvalidLevels(Self::bad_gsd_message(i, g)));
                     }
@@ -1138,8 +1136,8 @@ pub const READ_BATCH_SIZE_MAX: usize = 1_048_576;
 /// uses the cores it is given without the caller having to know the box.
 pub const IN_FLIGHT_BATCHES_AUTO: usize = 0;
 
-/// Lower clamp for auto-sized in-flight batches. Keeps a few cores fed even
-/// on a small box, and matches the historical hard default (#213).
+/// Lower clamp for auto-sized in-flight batches. Keeps a few cores fed even on
+/// a small box.
 pub const IN_FLIGHT_BATCHES_MIN: usize = 4;
 
 /// Upper clamp for auto-sized in-flight batches. It bounds the resident
@@ -1203,16 +1201,11 @@ pub(super) fn resolve_in_flight_batches_with_cores(requested: usize, cores: usiz
 
 /// `bounded`'s worker-pool width on a machine with more cores.
 ///
-/// Measured by sweeping `RAYON_NUM_THREADS` (merged perf/memory-batch build,
-/// quiet host, archives byte-identical at every width). At 40 workers wall is
-/// flat on all 16 cells against 64, and RSS is 9-21% lower (Moldova auto
-/// 3103 -> 2747 MiB, 3.36 -> 3.44 s). Under `bounded` on the #876 build,
-/// 64 workers against 40 cost 13-26% more peak memory for 0-4% speed, so
-/// `bounded` keeps the cap; `auto` and `speed` take every core, since each
-/// extra worker costs them only 15-35 MB.
+/// More workers add memory and little speed. `bounded` keeps the cap; `auto`
+/// and `speed` take every core.
 ///
-/// shortcut: measured on one 64-core aarch64 host; re-sweep on other core
-/// counts and architectures before trusting the knee elsewhere.
+/// shortcut: tuned on one 64-core aarch64 host; re-sweep on other core counts
+/// and architectures before trusting the knee elsewhere.
 pub const WORKER_THREADS_MAX: usize = 40;
 
 /// Workers the global Rayon pool gets under `profile`.
@@ -1349,7 +1342,7 @@ pub(super) fn apply_run_resources(
 /// (see [`resolve_read_workers`]). The library default.
 pub const READ_WORKERS_AUTO: usize = 0;
 
-/// Ceiling on auto-sized reader threads (#494; pass 1 too since #717).
+/// Ceiling on auto-sized reader threads.
 ///
 /// A reader worker is a decompress+decode thread, not an I/O-wait thread: it
 /// competes with the rayon compute pool for cores, and the merge that puts its
@@ -1405,16 +1398,7 @@ pub fn resolve_read_workers(requested: usize) -> usize {
 ///
 /// Pass 2 keeps the quarter rule. Pass 1's consumer (decode and key
 /// extraction) is light, so its read is the bottleneck. It takes HALF the
-/// cores, at least 2 when there are 2, clamped to `READ_WORKERS_MAX`. Swept
-/// with `taskset` (`.788/PROFILE-LOG.md`, z0-8, 2 runs each), pass 1 times:
-///
-/// | cores | readers | Moldova | NZ parcels |
-/// | --- | --- | --- | --- |
-/// | 2 | 1 → 2 | 0.66 → 0.63 s | 3.0 → 2.8 s |
-/// | 4 | 1 → 2 | 0.66 → 0.36 s | 2.3 → 1.5 s |
-/// | 8 | 2 → 4 | 0.36 → 0.23 s | 1.3-1.5 → 1.0-1.2 s |
-///
-/// Pass 2 was flat or faster at the same counts.
+/// cores, at least 2 when there are 2, clamped to `READ_WORKERS_MAX`.
 pub(super) fn resolve_pass_read_workers(pass: ReadPass, requested: usize) -> usize {
     resolve_read_workers_with_cores(pass, requested, run_cores().unwrap_or(1))
 }
@@ -2306,9 +2290,9 @@ pub enum ConvertError {
     /// All but a sliver (≥99%, `ALL_LOST_PERCENT`) of the input cannot be
     /// tiled (#429): the coordinates fall outside the declared CRS's range,
     /// or they are valid lon/lat outside the Web Mercator tiling domain.
-    /// Either way the conversion used to "succeed" into an empty tile
-    /// archive. The threshold is a share rather than 100% so a wrong-CRS file
-    /// carrying a handful of `POINT(0 0)` placeholder rows still fails.
+    /// Either way the conversion would "succeed" into an empty tile archive.
+    /// The threshold is a share rather than 100% so a wrong-CRS file carrying a
+    /// handful of `POINT(0 0)` placeholder rows still fails.
     #[error("{}", all_lost_message(.crs, .out_of_range, .unprojectable, .total, .max_abs))]
     #[non_exhaustive]
     AllFeaturesOutOfRange {
@@ -2907,15 +2891,14 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
         return Err(InvalidOption::ReadWorkers { ceiling }.into());
     }
     // #371: the zoom ceiling is checked FIRST, before the input is opened or
-    // any pass runs — `--max-zoom 33` used to be accepted and spin forever.
+    // any pass runs.
     options.levels.check_zoom_ceiling()?;
     // Q1: a numeric sort key and a categorical class ranking would both drive
-    // `AssignFeature::sort_key`. Formerly also checked by the CLI and the
-    // Python bindings (#779); this is the one copy.
+    // `AssignFeature::sort_key`.
     if options.sort_key.is_some() && options.class_ranking.is_some() {
         return Err(ConvertError::RankingConflict);
     }
-    // #428 (b8fa58a): `ClassRanking::new` refuses a NaN rank, but the fields
+    // #428: `ClassRanking::new` refuses a NaN rank, but the fields
     // are public, so a struct literal could still carry one.
     if let Some(ranking) = &options.class_ranking {
         super::config::check_class_ranking(ranking)?;
@@ -2938,7 +2921,7 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
         "simplify-factor",
         options.simplify.factor.unwrap_or_default(),
     )?;
-    // Below 1 the budget used to clamp silently to 1; refuse it instead.
+    // Refuse a gamma below 1 rather than clamp it silently.
     if options.density.enabled && options.density.gamma < 1.0 {
         return Err(InvalidOption::DropGamma {
             gamma: options.density.gamma,
@@ -2969,9 +2952,9 @@ pub(super) fn validate_options(options: &ConvertOptions) -> Result<(), ConvertEr
     validate_zoom_ceiling(options)?;
     // #513, in the spirit of the #272 spill-dir block below: both plan paths
     // are touched LONG after the expensive work. `--save-plan` is written
-    // only once pass 1 and the assignment are complete, so an unwritable
-    // target used to cost the whole scan and then leave no overview either;
-    // `--plan` is opened after the preflight, which for remote inputs
+    // only once pass 1 and the assignment are complete, so an unwritable target
+    // would cost the whole scan and leave no overview either; `--plan` is
+    // opened after the preflight, which for remote inputs
     // includes pass-0 staging.
     if let Some(path) = &options.plan {
         preflight_plan_readable(path)?;
@@ -3107,10 +3090,8 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
     Ok(())
 }
 
-/// #513: `--save-plan PATH` is written only once pass 1 AND the assignment
-/// are complete — `--save-plan /mnt/scratch/x.plan` onto an unmounted
-/// `/mnt/scratch` used to scan for hours and then die with a bare, pathless
-/// `No such file or directory`, with no overview written either. Probe the
+/// #513: `--save-plan PATH` is written only once pass 1 AND the assignment are
+/// complete, so an unwritable target would cost the whole scan. Probe the
 /// parent directory for real (a `create` + `remove` of a uniquely named
 /// sibling), because "the directory exists" is not "I may write in it".
 ///
@@ -3146,12 +3127,10 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
         ));
     }
     if path.exists() {
-        // #513 follow-up: a writable parent says nothing about an existing
-        // file inside it — `--save-plan` onto a mode-444 (or root-owned)
-        // plan passed this preflight and then died after the whole scan,
-        // which is the exact failure #513 exists to prevent. Probe the file
-        // the way `write_plan_file` will open it, minus `truncate`, so a
-        // preflight that merely observes cannot destroy the old plan.
+        // A writable parent says nothing about an existing file inside it, such as
+        // a mode-444 (or root-owned) plan. Probe the file the way `write_plan_file`
+        // will open it, minus `truncate`, so a preflight that merely observes
+        // cannot destroy the old plan.
         if let Err(e) = std::fs::OpenOptions::new().write(true).open(path) {
             return bad(format!(
                 "--save-plan {} exists and is not writable: {e}",
@@ -3818,9 +3797,7 @@ mod ladder_adjustment_tests {
     }
 
     /// #364: the implication lives in core, so the CLI is not the only caller
-    /// that gets it. The Python bindings previously lost the whole coarsest
-    /// level to the drop default, taking the features the ladder had just
-    /// promoted with it.
+    /// that gets it.
     #[test]
     fn ladder_implies_collapse_to_point() {
         let adjusted = adjusted_for_ladder_and_mode(&with_ladder())
@@ -5190,11 +5167,8 @@ pub(crate) fn reprojection_advice(crs: Crs, max_abs: f64) -> String {
 
 /// One #429 out-of-range feature's row and offending coordinate (#553).
 ///
-/// This is the exemplar a summary points investigators at instead of a bare count.
-/// Root-causing a real out-of-range case used to require a separate DuckDB
-/// query against the input; this is what lets the message name the answer up
-/// front. (#553's own case, a5 grid cells 0.6° past ±180°, is no longer out
-/// of range: the export wraps it, #342.)
+/// This is the exemplar a summary points investigators at instead of a bare
+/// count.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct OutOfRangeExemplar {
@@ -5401,12 +5375,8 @@ pub(super) fn all_lost_error(t: &BboxTallies, total: usize, crs: Crs) -> Option<
 /// suspects plus the #429 losses, folded one kept feature at a time as the
 /// scan produces it.
 ///
-/// Before #543 this was `tally_feature_bboxes`, one serial pass over the
-/// retained `Vec<AssignFeature>` after the scan. The pass-1 table is now
-/// column-major and keeps only what assignment needs
-/// ([`super::assign::FeatureTable`]) — the raw `[f64; 4]` bbox is gone by
-/// then, so the tally moved to where the bbox still exists. Same predicates,
-/// same warnings, same all-lost verdict; only the traversal changed.
+/// It runs in the scan because [`super::assign::FeatureTable`] does not keep
+/// the raw bbox.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct BboxTally {
     antimeridian_suspect: usize,
@@ -5487,8 +5457,7 @@ impl RowOrder {
 
 impl BboxTally {
     /// Fold one kept feature's bbox in. Called **while the bbox is in hand**,
-    /// during the scan (#543): the pass-1 feature table no longer retains
-    /// bboxes, so there is nothing to make a second pass over afterwards.
+    /// during the scan (#543): the pass-1 feature table does not retain bboxes.
     /// `bbox` is in the input's own units, which the ranges and exemplars
     /// speak; `mercator` is the same box as convert uses it.
     pub(super) fn observe(&mut self, bbox: &[f64; 4], mercator: &[f64; 4], crs: Crs, index: usize) {
@@ -5703,8 +5672,7 @@ pub(super) const PASS1_BYTES_PER_ROW: u64 = FeatureTable::MAX_BYTES_PER_ROW;
 
 /// The most level assignment holds beside the table, per row (#930): one level
 /// byte, then one level's winner grid (up to 21) or the density budget's tags
-/// (up to 40). The `assign_scaling` benchmark on points alone measured 22 at
-/// 100M: the level byte and 21 for the budget.
+/// (up to 40).
 pub(super) const ASSIGN_BYTES_PER_ROW: u64 = 40;
 
 /// The realistic whole-job need as a multiple of the pass-1 feature-table
@@ -5747,10 +5715,7 @@ impl Pass1Price {
 
     /// The table path when clusters sum attributes or count categories: the
     /// multiple grows by one, 42 B/row, for each attribute and by two for
-    /// the categories. Measured on 20M points in clumps (#980): 242 B/row with
-    /// two attributes, categories and a saved plan, priced at 273, and 358
-    /// with eight attributes, priced at 441. Points at shared places can cost
-    /// more: 697 in the first of these runs with every location doubled.
+    /// the categories. Points at shared places can cost more (#980).
     pub(super) fn clustered(sums: u32) -> Self {
         Self {
             factor: PASS1_RECOMMENDED_FACTOR + f64::from(sums),
@@ -7652,13 +7617,8 @@ pub(super) fn coalesce_level_chains<'e>(
 /// drop gate). Also returns the level's PRE-simplification chain count — the
 /// streaming engine's `level_row_hint` for the level.
 ///
-/// The two used to come from two separate runs of the whole chain stage: the
-/// hint from a count-only pass in `resolve_winner_tables` (which needs it
-/// before it can plan the levels at all), the table from a second pass in
-/// `build_pass2_coalesce_tables`. On a 1.5M-line fixture the counting pass
-/// alone was 53 s of a 79 s run (#570). Returning both from one run keeps the
-/// hint bit-for-bit what the count-only pass produced — `chains.len()`,
-/// counted BEFORE the simplify drops the table applies.
+/// Both come from one run of the chain stage (#570). The hint is
+/// `chains.len()`, counted BEFORE the simplify drops the table applies.
 pub(super) fn build_level_coalesce_table_and_hint(
     lines: &ExactChains<'_>,
     level: usize,
@@ -8517,9 +8477,8 @@ mod tests {
     }
 
     /// #650: pass 1 scans each geometry where it lies (`geo_traits` over the
-    /// GeoArrow scalar) instead of building a `geo::Geometry` first. The
-    /// in-place scan must give, bit for bit, what the old path gave: convert
-    /// with `try_to_geometry`, then `scan_feature`.
+    /// GeoArrow scalar). The scan must give, bit for bit, what converting with
+    /// `try_to_geometry` and then calling `scan_feature` gives.
     mod scan_feature_traits_props {
         use super::super::{count_vertices, scan_feature, scan_feature_traits, FeatureKind};
         use crate::batch_processor::{visit_geoarrow_array, GeoArrowVisitor};
@@ -9074,9 +9033,8 @@ mod tests {
     /// from the element widths. So capacity slack in that fill — a column
     /// grown by doubling instead of reserved or allocated exactly — fails
     /// here. If it fails, either the fill regressed or the table's columns
-    /// changed and the #543 estimate (its incident cross-check, the preflight
-    /// wording and the memory remedies in `docs/reference/tuning.md`) needs
-    /// recalibrating against the new figure.
+    /// changed and the #543 estimate needs recalibrating against the new
+    /// figure.
     #[test]
     fn pass1_bytes_per_row_matches_the_feature_table() {
         const ROWS: usize = 4_096;
@@ -9443,10 +9401,9 @@ mod tests {
         .is_ok());
     }
 
-    /// #543 review (S2-2): the motivating incident's 1.58B rows. They need
-    /// 154.5 GiB (a 61.8 GiB table × [`PASS1_RECOMMENDED_FACTOR`]) since #930,
-    /// so a 128 GiB box must warn without hard-erroring (the table fits), and
-    /// the 192 GiB one that ran out before must pass quietly.
+    /// #543 review (S2-2): 1.58B rows need 154.5 GiB (a 61.8 GiB table ×
+    /// [`PASS1_RECOMMENDED_FACTOR`]), so a 128 GiB box must warn without
+    /// hard-erroring (the table fits), and a 192 GiB one must pass quietly.
     #[test]
     fn pass1_memory_verdict_for_the_field_incident() {
         let rows = 1_580_000_000u64;
@@ -9725,10 +9682,8 @@ mod tests {
         }
     }
 
-    /// #371: `--max-zoom 33` used to be accepted and then spin at 100% CPU
-    /// with growing RSS, producing an archive whose every tile id is wrong.
-    /// It is rejected at options validation — before the input is opened —
-    /// and the message names both the flag and the limit.
+    /// #371: `--max-zoom 33` is rejected at options validation — before the
+    /// input is opened — and the message names both the flag and the limit.
     #[test]
     fn validate_options_rejects_max_zoom_above_the_ceiling() {
         let opts = ConvertOptions {
@@ -9753,14 +9708,12 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--max-zoom"), "error names the flag: {msg}");
         assert!(msg.contains("30"), "error names the limit: {msg}");
-        // The zoom is named once, by `asked` — the message used to end with a
-        // redundant "(requested z33)".
+        // The zoom is named once, by `asked`.
         assert_eq!(msg.matches("33").count(), 1, "zoom named once: {msg}");
     }
 
-    /// #371: the ceiling applies to `--min-zoom` too, as the docs claim. A z33
-    /// minimum with a default z6 maximum used to be reported as "`min_zoom` must
-    /// be <= `max_zoom`", which says nothing about the real problem.
+    /// #371: the ceiling applies to `--min-zoom` too, as the docs claim, and
+    /// wins over the "`min_zoom` must be <= `max_zoom`" error when both apply.
     #[test]
     fn validate_options_rejects_min_zoom_above_the_ceiling() {
         let opts = ConvertOptions {
@@ -9802,9 +9755,8 @@ mod tests {
     }
 
     /// #371, the `--gsd` door: an explicit GSD ladder records no zoom, so the
-    /// exporter derives one — and that derivation used to clamp to 255, which
-    /// let a fine enough GSD walk straight past `--max-zoom`. The implied zoom
-    /// is checked on the same footing as an explicit one.
+    /// exporter derives one. The implied zoom is checked on the same footing as
+    /// an explicit one.
     #[test]
     fn resolve_rejects_gsd_implying_a_zoom_above_the_ceiling() {
         // 5e-6 m/px implies z ~= log2(40075016.69 / 1024 / 5e-6) ~= 33.
@@ -9829,11 +9781,9 @@ mod tests {
     }
 
     /// #506: `--gsd` levels whose GSDs are distinct but round to the SAME Web
-    /// Mercator zoom (§5.2 inverse) used to convert happily and only blow up
-    /// at export (`ExportError::LevelZoomsNotAscending`) — after a full scan —
-    /// or, before #506, silently clobber that zoom's directory entries.
-    /// `--gsd 20,19` is the smallest reproducer: both round to z11. Rejected
-    /// at options validation, before the input is opened.
+    /// Mercator zoom (§5.2 inverse) are rejected at options validation, before
+    /// the input is opened. `--gsd 20,19` is the smallest reproducer: both
+    /// round to z11.
     #[test]
     fn validate_options_rejects_gsd_levels_colliding_on_one_zoom() {
         let err = validate_options(&ConvertOptions {
@@ -9896,12 +9846,10 @@ mod tests {
 
     /// #371: a non-finite `--gsd` is nonsense and is rejected up front.
     ///
-    /// `inf` used to slip through every gate: it is not NaN and not `<= 0`, and
-    /// it inverts to a zoom of *negative* infinity, which is comfortably below
-    /// the ceiling — so it validated, converted, and only then failed at export
-    /// with "implies zoom 9223372036854775807". Every value that is not a
-    /// finite positive GSD now fails at option validation, before the input is
-    /// opened, naming the level and the requirement.
+    /// `inf` is the subtle one: it is not NaN and not `<= 0`, and it inverts to
+    /// a zoom of *negative* infinity, which is below the ceiling. Every value
+    /// that is not a finite positive GSD fails at option validation, before the
+    /// input is opened, naming the level and the requirement.
     #[test]
     fn non_finite_gsd_is_rejected_at_validation() {
         for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0] {
@@ -9948,9 +9896,7 @@ mod tests {
     }
 
     /// #513: both plan paths are validated at option time, BEFORE anything is
-    /// scanned. `--save-plan` is written only once pass 1 and the assignment
-    /// are done, so a bad target used to cost the whole scan and then leave
-    /// no overview either.
+    /// scanned.
     #[test]
     fn validate_options_preflights_the_plan_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -11194,9 +11140,8 @@ mod tests {
     /// A chain of connected short segments only merges at levels fine enough
     /// to keep them; with a long isolated line holding the coarse levels
     /// open, the capped file's own `coalesced_count` never leaves 1 while the
-    /// full file's does. The export used to read that row-group statistic and
-    /// so withheld the column from the capped coarse tiles only — the capped
-    /// and monolithic coarse archives differed. It now reads the converter's
+    /// full file's does. The export must not withhold the column from the
+    /// capped coarse tiles only, so it reads the converter's
     /// `coalescing.merged` record, which covers every planned level.
     #[test]
     fn level_ceiling_keeps_coalesced_count_publication_in_step() {
@@ -13625,13 +13570,7 @@ mod tests {
         );
     }
 
-    /// #723: pass 1 and pass 2 resolve their auto reader counts
-    /// independently. Profiled on Moldova (632k rows, 13 row groups, z0-14,
-    /// `.788/PROFILE-LOG.md`): pass 1's readers do 0.88 core-s of read against
-    /// 0.76 core-s of consumer work (decode + scan), pass 2's 1.94 against
-    /// 12.4 (decode + simplify + build). Pinned to 4 cores, `--read-workers 2`
-    /// took pass 1 from 0.72-0.75 s to 0.45-0.48 s while pass 2 stayed flat,
-    /// yet auto gives both passes `4 / 4 = 1` reader.
+    /// #723: pass 1 and pass 2 resolve their auto reader counts independently.
     #[test]
     fn pass1_and_pass2_auto_reader_counts_resolve_independently() {
         use super::super::read::ReadPass;

@@ -302,10 +302,6 @@ const FILL: f64 = 0.98;
 /// The drop valve: while the tile is over its limit, keep a proportional
 /// count of members and re-encode, and then as many more as there is room for.
 /// [`order_to_drop`] decides which survive.
-///
-/// Before #745 this was a single pass that never re-measured, and a tile
-/// whose survivors still encoded too big was written over its limit (45 of
-/// 1,286 tiles on the FTW Moldova benchmark).
 pub(super) fn drop_members_to_fit<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],

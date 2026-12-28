@@ -476,18 +476,15 @@ const RSS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 ///
 /// The `[rss] <phase>` boundary logs above ([`log_phase_rss`]) only ever
 /// sample AT phase boundaries. A peak that lives and dies entirely inside one
-/// phase is invisible to them — on a 1.5M-line fixture, the pass-1
-/// line-coalescing buffer (#449) reached 3.8 GiB and released it again 74s
-/// later, all inside the "pass1 scan" phase, and `[rss] convert peak`
-/// reported a number ~3 GiB below the true peak. This sampler polls RSS on
-/// its own thread every [`RSS_SAMPLE_INTERVAL`] and keeps two numbers
-/// boundary sampling cannot produce:
+/// phase is invisible to them. This sampler polls RSS on its own thread every
+/// [`RSS_SAMPLE_INTERVAL`] and keeps two numbers boundary sampling cannot
+/// produce:
 ///
 /// - the TRUE peak RSS across the whole run ([`RssSamplerReport::true_peak_mib`]);
 /// - the max RSS observed while each named phase was current
 ///   ([`RssSamplerReport::phase_peaks_mib`], attributed via [`Self::mark_phase`]).
 ///
-/// Since #627 each tick also reads the process's anonymous memory from
+/// Each tick also reads the process's anonymous memory from
 /// `/proc/self/status` (the kernel's `RssAnon` counter, so the read costs the
 /// same at any process size), so the report carries a sampled anonymous peak per phase
 /// ([`RssSamplerReport::phase_anon_peaks_mib`]) next to the RSS one. At each
@@ -496,11 +493,6 @@ const RSS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// own accounting ([`RssSamplerReport::phase_cgroup`]) — the figures that say
 /// whether a ceiling-riding `MaxRSS` is this process's memory or page cache
 /// charged to its cgroup. See [`super::procmem`].
-///
-/// This promotes the polling loop `peak_rss_during` (in `tests` below, #449)
-/// used to verify the pass-1 line-buffer memory model to 1% — same approach,
-/// generalized with phase attribution so the profiling path can use it too,
-/// not just that one test.
 ///
 /// Besides the background ticks, the sampler also records a sample at every
 /// [`Self::mark_phase`] (credited to the phase that is ending), at
@@ -1568,10 +1560,6 @@ fn pass2_coalesce(
 /// Decoded copies of its row group one in-flight writer encode holds (#545):
 /// the Arrow rows the writer slices off, the WKB chunks it builds from them,
 /// the column writers' pages and the encoded chunks waiting to be appended.
-/// Measured (`.788/PROFILE-LOG.md`, dhat, `bounded` under a 2 GiB budget, 4
-/// encodes): NZ parcels' writer held 54.8 MiB per encode at its peak, 4.8×
-/// a 10,000-row group of [`footer_price`]; Moldova's 17 MiB, 0.84×.
-/// Priced at the worse one.
 const ENCODE_COPIES: u64 = 5;
 
 /// The winner tables: which level each row belongs to, and how many rows each
@@ -1902,10 +1890,8 @@ fn resolve_winner_tables(
     // Point, which never matches the Line bypass) and the pass-1 line
     // scratch; apply the memory guard.
     // Judged on pass 1's whole-input tally, not on what the scratch happens
-    // to hold: over the ceiling, pass 1 has already released the buffer
-    // (#449) and hands `None` — but the totals are exact either way, so this
-    // reaches the same verdict (and logs the same numbers) as it did when
-    // the whole buffer survived to be measured here.
+    // to hold: over the ceiling, pass 1 has already released the buffer (#449)
+    // and hands `None`, but the totals are exact either way.
     let (tally_lines, tally_bytes) = line_tally;
     let coalesce_on =
         coalesce_effective(options, ctx.budget, tally_lines, tally_bytes, diagnostics);
@@ -2517,9 +2503,8 @@ struct PlanState {
     pass1_stage_secs: Pass1StageSecs,
     /// Wall time of the pass-1 SCAN alone — from the first read to the last
     /// feature folded in, stopping before the level assignment (#533). A
-    /// `Duration`, not an `Instant`: the dump used to carry the start instant
-    /// to the end of the run and elapse it there, so `phase_walls.pass1`
-    /// silently swallowed the assignment, pass 2 and `writer.finish()`.
+    /// `Duration`, not an `Instant`, so it cannot be elapsed later and swallow
+    /// the assignment, pass 2 and `writer.finish()`.
     /// Near-zero for a loaded `--plan`, which replaces both stages.
     pass1_wall: Duration,
     /// Wall time of the level assignment (`resolve_winner_tables`): winner
@@ -2836,9 +2821,8 @@ fn run_pass1_and_assign(
     tallies.record(num_features, inputs.crs, diagnostics);
     super::convert::warn_if_unsorted(inputs.source, tallies.row_order, diagnostics);
 
-    // Stage markers (#242): everything between pass 1 and the writer used to
-    // run in total info-level silence — on planet-scale inputs that was tens
-    // of minutes with no output.
+    // Stage markers (#242): on planet-scale inputs the work between pass 1 and
+    // the writer takes long enough to look like a hang without them.
     log::info!("[convert] scan complete: {num_features} feature(s) from {num_rows} row(s)");
     // The pass-1 wall STOPS here, at the end of the scan (#533) — everything
     // after this point belongs to the `assign` phase or to pass 2.
@@ -2974,13 +2958,9 @@ fn load_plan_state(
     // catches the dataset-level case the fingerprint cannot see on its own (a
     // plan whose tables disagree with the inputs it names).
     //
-    // It used to be gated on `Fingerprint::unpruned_total_rows()`, which
-    // returns `None` as soon as ANY part is row-group pruned — so under
-    // `--bbox` / `--filter` the one structural check standing between a
-    // forged (but checksum-valid) plan and an out-of-bounds index in pass 2
-    // simply did not run. The gate is gone: sum `num_rows()` over the row
-    // groups this run SELECTED, which is exactly pass 1's row domain, pruned
-    // or not, and costs nothing (the footers are already parsed).
+    // Sum `num_rows()` over the row groups this run SELECTED, which is exactly
+    // pass 1's row domain, pruned or not, and costs nothing (the footers are
+    // already parsed).
     //
     // A shard reads FEWER rows than the plan on purpose, so the comparison
     // moves: the plan's domain is first checked against the row groups the
@@ -3733,8 +3713,6 @@ fn build_report(inputs: ConvertReportInputs<'_>) -> ConvertReport {
 struct ProfileJsonContext<'a> {
     options: &'a ConvertOptions,
     /// Each phase's own wall window, captured AT the phase boundary (#533).
-    /// These used to be the phases' start `Instant`s, elapsed here — which
-    /// made every one of them run to the end of the conversion.
     pass1_wall: Duration,
     pass1_rows: usize,
     pass1_stage_secs: Pass1StageSecs,
@@ -3814,8 +3792,7 @@ struct ProfileJsonInputs<'a> {
     pass1_stage_secs: Pass1StageSecs,
     /// Wall seconds of the level assignment (`resolve_winner_tables`): winner
     /// resolution, the density budget, carriers and cluster tables. On a
-    /// planet-scale run this is one of the largest phases, and before #533 it
-    /// had no entry at all — it was hidden inside `pass1`.
+    /// planet-scale run this is one of the largest phases.
     assign_wall_secs: f64,
     pass2_wall_secs: f64,
     /// Total OUTPUT rows written across every level (throughput is measured
@@ -3854,22 +3831,17 @@ struct ProfileJsonInputs<'a> {
 /// the `--plan` / `--save-plan` preflights (#513), so every path preflight in
 /// the convert front end runs in one place and in the same shape.
 ///
-/// [`write_profile_json`] only runs once, at the very end of the run — an
+/// [`write_profile_json`] only runs once, at the very end of the run, so an
 /// unwritable path (typo, missing directory, read-only mount, permissions)
-/// was previously reported by a single `log::warn` there, easy to miss in a
-/// multi-hour batch/benchmark run that otherwise exits 0 with its profiling
-/// data silently gone. This probes the same path in the same mode (append)
-/// immediately, so an operator sees the problem before spending the run, not
-/// after. Deliberately does not fail the conversion — a diagnostics-only knob
-/// must never gate production output — but the warning is made hard to miss.
+/// would surface only after the whole run. This probes the same path in the
+/// same mode (append) immediately. Deliberately does not fail the conversion —
+/// a diagnostics-only knob must never gate production output — but the warning
+/// is made hard to miss.
 ///
 /// Probe-and-remove, matching `preflight_save_plan_writable`: an existing
 /// target is opened for append exactly as the dump will open it, and a
 /// MISSING one is probed through a uniquely named *sibling* that is removed
-/// again. An earlier version opened the target itself with `create(true)`,
-/// which left a stray zero-byte dump file behind whenever the run then failed
-/// (or the pipeline never reached the dump at all) — a preflight must observe
-/// the filesystem, not change it.
+/// again: a preflight must observe the filesystem, not change it.
 pub(super) fn preflight_profile_json_path(diagnostics: &crate::diagnostics::Diagnostics) {
     let Some(path) = profile_json_target() else {
         return;
@@ -4887,8 +4859,8 @@ struct Pass1Output {
     /// #928: the streamed assignment; `features` is empty when it is set.
     stream: Option<StreamAssigner>,
     /// Encoded size of the geometry column over the selected row groups, from
-    /// the footers' uncompressed column sizes (#305; footer-derived since
-    /// #717, see [`ConvertSource::selected_column_bytes`]). `geom_bytes /
+    /// the footers' uncompressed column sizes (#305,
+    /// see [`ConvertSource::selected_column_bytes`]). `geom_bytes /
     /// num_rows` is the average encoded-geometry size per input row that
     /// sizes the pass-2 RAM-vs-spill decision and both passes' read-ahead.
     geom_bytes: u64,
@@ -5108,8 +5080,7 @@ const PASS1_CHUNK_ROWS: usize = 1024;
 
 /// Floor on rows per pass-1 scan chunk (#460 review, S3-c). Below roughly
 /// this many rows the fixed per-chunk overhead (slice + `from_arrow_array` +
-/// four `Vec` allocations, measured at ~8x the per-chunk cost of the decode
-/// itself on the geometry-union type) starts to eat the parallel win, so a
+/// four `Vec` allocations) starts to eat the parallel win, so a
 /// tiny `--read-batch-size` gets fewer, fatter chunks rather than one task
 /// per handful of rows. 256 keeps a 512-row batch at 2 chunks (fan-out
 /// preserved) while never going below a chunk the decode can amortize.
@@ -5120,8 +5091,7 @@ const MIN_PASS1_CHUNK_ROWS: usize = 256;
 ///
 /// A fixed [`PASS1_CHUNK_ROWS`] fans a default 8192-row batch into only 8
 /// chunks — fewer than the cores on a typical machine — and silently
-/// disables chunking entirely for `--read-batch-size` below 1024, which is
-/// exactly what `docs/reference/tuning.md` tells users to do to cut memory.
+/// disables chunking entirely for `--read-batch-size` below 1024.
 /// Clamped to [`MIN_PASS1_CHUNK_ROWS`]..=[`PASS1_CHUNK_ROWS`] so neither end
 /// degenerates.
 ///
@@ -5182,8 +5152,8 @@ struct ChunkScan {
     /// THE CHUNK, rebased by the consumer to `chunk_base + i`.
     features: FeatureTable,
     /// The #188/#429 bbox tallies for this chunk's kept features, with
-    /// chunk-local exemplar indices (#543: the feature table no longer keeps
-    /// bboxes, so the tally is folded here, where they still exist).
+    /// chunk-local exemplar indices. Folded here because the feature table does
+    /// not keep bboxes (#543).
     tally: super::convert::BboxTally,
     /// #384 polygon areas, parallel to `features` (empty unless enabled).
     areas: Vec<f32>,
@@ -5249,19 +5219,17 @@ struct ScannedRow {
 }
 
 /// Pass 1's geometry visitor (#650): scan each row where it lies and convert
-/// to a `geo::Geometry` only the rows that keep one. Before #650 pass 1
-/// converted every row, then scanned the copy and dropped it.
+/// to a `geo::Geometry` only the rows that keep one.
 ///
 /// Rows still convert when coalescing is on and the row is a line (it is
 /// weighed for the #449 guard and may be retained). That applies before the
-/// regional-extract gate, which [`scan_chunk`] runs later, so a row outside
-/// the region converts too, as every row did before #650.
+/// regional-extract gate, which [`scan_chunk`] runs later, so a row outside the
+/// region converts too.
 ///
-/// One entry per array slot. `None` is a null or unusable geometry, the two
-/// cases the old path skipped. A row `filter_mask` drops is not scanned and
-/// reads `None` too; [`scan_chunk`] checks the mask first, so it never
-/// counts. Every row is still read, so a value the reader rejects fails the
-/// chunk whether or not the filter keeps it, as before.
+/// One entry per array slot. `None` is a null or unusable geometry. A row
+/// `filter_mask` drops is not scanned and reads `None` too; [`scan_chunk`]
+/// checks the mask first, so it never counts. Every row is still read, so a
+/// value the reader rejects fails the chunk whether or not the filter keeps it.
 struct ScanRows<'m> {
     /// What the batch's geometry is stored in.
     crs: Crs,
@@ -5341,8 +5309,7 @@ impl GeoArrowVisitor for ScanRows<'_> {
                 hit.filter(|_| keep_geom)
             } else if keep_geom {
                 // `scan_feature_traits` is `Some` only where this conversion
-                // is, so this `None` arm never runs; if it did, the row would
-                // be skipped, as the old path skipped it.
+                // is, so this `None` arm never runs; if it did, the row would be skipped.
                 let Some(geom) = g.try_to_geometry() else {
                     out.push(None);
                     continue;
@@ -5376,9 +5343,8 @@ impl GeoArrowVisitor for ScanRows<'_> {
 /// Scan one chunk of a pass-1 batch: scan its geometry slice in place
 /// ([`ScanRows`]), then apply the attribute filter / null-or-invalid-geometry
 /// / regional-bbox gates and bucket each surviving row into a chunk-local
-/// [`AssignFeature`] — the per-row body of the pre-#460 `run_pass1` loop,
-/// unchanged in logic, just scoped to `[0, gcol.len())` instead of a whole
-/// batch so it can run as one rayon task among several.
+/// [`AssignFeature`]. It covers `[0, gcol.len())`, so it can run as one rayon
+/// task among several.
 ///
 /// `diag_row_base` supplies diagnostic row addresses: decode failures and
 /// source losses. Feature-table indices stay chunk-local and are rebased by
@@ -5555,7 +5521,7 @@ fn scan_chunk(
 /// accumulate-column values (Q4), and the entry-zoom ladder column (#364).
 /// Order-dependent — [`GroupInterner`] interns class values in first-seen
 /// order — so this always runs serially over the FULL (unsliced) batch, never
-/// chunked, exactly as the pre-#460 loop did.
+/// chunked.
 ///
 /// Pulled out of [`run_pass1_with_chunk_rows`] rather than inlined: it is a
 /// self-contained step with no other reader of the intermediate state, and
@@ -5648,14 +5614,12 @@ fn extract_pass1_batch_keys(
 /// exact whole-input tally the memory guard is evaluated over, and the
 /// ceiling that stops collection.
 ///
-/// The guard used to run only after pass 1 had finished collecting, so an
-/// input over the ceiling paid for the whole buffer and then threw it away —
-/// 11.9 GiB of peak RSS on germany-segments (19.2M lines) for a run that
-/// emits no chains at all. Here the ceiling is enforced *while* collecting:
+/// The ceiling is enforced *while* collecting, so an input over it never pays
+/// for a whole buffer it would throw away:
 /// [`absorb`](Self::absorb) releases the buffer the moment the running
 /// totals cross it and the scan drops to [`LineCollect::Tally`].
 ///
-/// The verdict is unchanged and stays exact: `lines`/`bytes` count EVERY
+/// The verdict is exact: `lines`/`bytes` count EVERY
 /// line feature, retained or not, so [`tripped`](Self::tripped) — and the
 /// [`super::convert::coalesce_effective`] call that logs it — see the same
 /// totals a fully-collecting pass would have produced, independent of the
@@ -5878,8 +5842,8 @@ fn absorb_junctions(
 /// [`run_pass1`], with the within-batch scan chunk size as an explicit
 /// parameter (production always calls it via [`run_pass1`] with
 /// [`PASS1_CHUNK_ROWS`]; tests use this directly to compare a heavily-chunked
-/// run against `chunk_rows: usize::MAX` — effectively one chunk per batch,
-/// the pre-#460 shape — and assert byte-identical [`Pass1Output`]).
+/// run against `chunk_rows: usize::MAX`, one chunk per batch, and assert
+/// byte-identical [`Pass1Output`]).
 ///
 /// Reader thread ([`super::pipe::scoped_pipe`], depth = pass 2's resolved
 /// in-flight-batches setting; it reads through [`read_in_order`], so with
@@ -5903,8 +5867,7 @@ fn absorb_junctions(
 /// Memory: `O(in_flight × read_batch)` transient plus `O(N)` small
 /// per-feature records. The reader thread can now run up to `in_flight`
 /// batches ([`ConvertOptions::in_flight_batches`]) ahead of the chunked-scan
-/// consumer, up from the pre-#460 `O(read batch)` — pass 1 shares the same
-/// read/compute overlap knob pass 2 already used.
+/// consumer, the same read/compute overlap knob pass 2 uses.
 fn run_pass1_with_chunk_rows(
     ctx: &Pass1Ctx<'_>,
     chunk_rows: usize,
@@ -6014,8 +5977,7 @@ fn run_pass1_with_chunk_rows(
         // Consumer: process batches in read order. Within a batch, the
         // geometry decode + per-row scan/gate fans out over `chunk_rows`-row
         // chunks via rayon (order-preserving `collect`); the order-dependent
-        // columnar extraction below stays serial on the full batch, exactly
-        // as the pre-#460 loop did.
+        // columnar extraction below stays serial on the full batch.
         |rx: Receiver<Pass1ReadMsg>| -> Result<(), ConvertError> {
             let mut held: Vec<StreamChunk> = Vec::new(); // #928: the previous batch
             for msg in rx.iter() {
@@ -7018,7 +6980,7 @@ pub(super) mod tests {
 
     /// Column-by-column [`FeatureTable`] comparison ([`FeatureTable`] has no
     /// `PartialEq` — it isn't needed outside tests). Every column the table
-    /// holds is compared, which since #543 means the derived center and
+    /// holds is compared, which means the derived center and
     /// squared diagonal rather than the raw bbox they came from: those two
     /// ARE what assignment reads, so a difference in either is a difference
     /// the assignment would see.
@@ -7069,8 +7031,7 @@ pub(super) mod tests {
         }
     }
 
-    /// #460: a chunk size of `usize::MAX` (one chunk per batch — the pre-#460
-    /// shape, one big `scan_chunk` call) must produce byte-identical
+    /// #460: a chunk size of `usize::MAX` (one chunk per batch) must produce byte-identical
     /// [`Pass1Output`] to a heavily chunked run (`chunk_rows: 7`, several
     /// chunks per batch, `read_batch_size: 7` too, so chunk AND batch
     /// boundaries both cut across the fixture repeatedly).
@@ -8259,9 +8220,8 @@ pub(super) mod tests {
 
     /// #571 review: stopping the sampler must not wait out a full poll
     /// interval. `finish` (and `Drop`, on an early `?` return) joins the
-    /// thread; a thread parked in a plain `sleep(interval)` held every
-    /// profiled convert and export up to 250 ms past its last phase, time
-    /// that also leaked into the run's own `duration_secs`.
+    /// thread, so a thread parked in a plain sleep would hold every profiled
+    /// convert and export past its last phase.
     #[test]
     fn rss_sampler_stops_without_waiting_out_the_interval() {
         let long = Duration::from_secs(30);
@@ -9278,11 +9238,8 @@ pub(super) mod tests {
 
     /// #745: the placeholder square is one GSD wide whatever
     /// `--simplify-factor` is, as tippecanoe's tiny-polygon size is
-    /// independent of its simplification. A smaller square used to stand in
-    /// for less area (a quarter-size square at 0.25), and factor 0 had none
-    /// at all (#407 skipped the accumulator because `(0 × gsd)²` gave the
-    /// square no size), so lowering the factor to close slivers emptied
-    /// dense areas at middle zooms.
+    /// independent of its simplification. Otherwise lowering the factor to
+    /// close slivers would empty dense areas at middle zooms.
     #[test]
     fn build_carriers_ignore_the_simplify_factor() {
         let at_default = carriers_for_factor(1.0);
@@ -10394,9 +10351,7 @@ pub(super) mod tests {
         assert!(!merged);
     }
 
-    /// A level whose table is missing is an error. It used to fall back to
-    /// rebuilding from the line scratch, which a shard had already given up
-    /// (#546 review: `expect` on a scratch that was not there).
+    /// A level whose table is missing is an error (#546 review).
     #[test]
     fn pass2_refuses_a_missing_chain_table() {
         let planned = emit_levels(&[4, 5, 6]);

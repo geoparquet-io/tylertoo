@@ -1,11 +1,10 @@
 //! A gap-free polygon coverage keeps every polygon at middle zooms at the
 //! default settings (#745, #572).
 //!
-//! Before #745 the density budget thinned polygons like points, so the
-//! Madagascar admin-4 fixture (17,465 polygons that tile the island) kept
-//! 865 of them at z8 and drew about half the island. Tippecanoe keeps all
-//! 17,465 there. This pins the default close to that: every polygon wider
-//! than a pixel has its own feature at z8, and the size valve dropped
+//! The default density budget must not thin polygons (#745). The Madagascar
+//! admin-4 fixture has 17,465 polygons that tile the island, and tippecanoe
+//! keeps all of them at z8. This pins the default close to that: every polygon
+//! wider than a pixel has its own feature at z8, and the size valve dropped
 //! nothing.
 
 use std::collections::HashSet;

@@ -1,18 +1,9 @@
 //! EPSG:3857 input must survive the whole `convert -> export` chain (#519).
 //!
-//! #518 taught `detect_crs_from_kv` to read a GeoPandas-shaped
-//! `{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"EPSG":3857}}`
-//! PROJJSON as Web Mercator instead of lon/lat, so a 3857 file now *converts*.
-//! But the overview writer built its output geometry field from
-//! `GeometryType::new(Default::default())` — no geoarrow extension metadata —
-//! so the overview's own `geo` JSON carried no `crs` key at all. Export then
-//! read the overview as the GeoParquet default (EPSG:4326), fed metre
-//! coordinates to the lon/lat tile grid, and every feature fell outside the
-//! world: a successful, EMPTY archive. That is strictly worse than the loud
-//! pre-#518 error.
-//!
-//! This test is the round trip nobody had: metres in, tiles out, features
-//! where the map says they should be.
+//! The overview must carry its CRS. Without a `crs` key, export reads it as the
+//! GeoParquet default (EPSG:4326), feeds metre coordinates to the lon/lat tile
+//! grid, and writes a successful, EMPTY archive. So: metres in, tiles out,
+//! features where the map says they should be.
 #![expect(
     clippy::disallowed_methods,
     reason = "#779: trusted fixture construction"

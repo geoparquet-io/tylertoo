@@ -1266,12 +1266,7 @@ pub(crate) fn find_native_geometry_leaf_column(
 /// pruning is skipped entirely.
 ///
 /// Delegates to [`crate::quality::classify_crs_identifier`], the single
-/// classifier shared with the legacy "geo" JSON path. It used to be a
-/// verbatim copy of an older substring match that tested `contains("WGS 84")`
-/// BEFORE `contains("3857")` — and EPSG:3857's PROJJSON (what arrow-rs
-/// inlines here) is named "WGS 84 / Pseudo-Mercator", so a Web Mercator file
-/// classified as lon/lat and its meter envelopes were filtered against a
-/// degree bbox: every row group pruned, a successful EMPTY archive (#518).
+/// classifier shared with the legacy "geo" JSON path (#518).
 fn crs_identifier_kind(id: &str) -> Option<Crs> {
     match crate::quality::classify_crs_identifier(id) {
         crate::quality::CrsKind::Wgs84 => Some(Crs::Epsg4326),

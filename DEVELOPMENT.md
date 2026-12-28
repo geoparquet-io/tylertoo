@@ -25,7 +25,7 @@ fixture skip locally and fail in CI. Run the submodule command again when its
 pointer moves.
 
 The pre-commit hook checks only what you staged: Rust formatting and clippy,
-prose, versions, and lockfiles. It also copies `README.md` and
+prose, versions, and lock files. It also copies `README.md` and
 `NOTICE` into the crates.
 
 ## How it works

@@ -290,8 +290,8 @@ impl AssignPath {
 /// stays open to the end of the stream.
 const EXACT_INDEX: f64 = (1u64 << 52) as f64;
 
-/// One live cell or patch: its map slot at peak capacity (measured 57 B for
-/// both) and its due-list entry (measured 35 B), rounded up.
+/// One live cell or patch: its map slot at peak capacity and its due-list
+/// entry, rounded up.
 const MAP_ENTRY_BYTES: u64 = 100;
 
 /// Working maps at most this large never decide a run's memory, so a small
@@ -301,11 +301,9 @@ const SMALL_MAPS: u64 = 64 << 20;
 /// The streamed path's resident bytes per input row, from the scan through
 /// pass 2, for the #543 preflight: `base` (`min_levels`, the kinds when a
 /// plan or coalescing reads them, a `u32` carrier per row when polygons
-/// accumulate, over the 2.1-2.7 B/row measured), the line cells the
-/// eviction is predicted to keep, and an allowance for the patch maps: 2
-/// B/row evicted (measured 0.6-1.2, NZ parcels and NL buildings), 8
-/// unevicted (measured 5.9, NL buildings). The table path keeps the same
-/// patch maps, and its price leaves them out; the allowance keeps them in.
+/// accumulate), the line cells the eviction is predicted to keep, and an
+/// allowance for the patch maps. The table path keeps the same patch maps, and
+/// its price leaves them out; the allowance keeps them in.
 pub(super) fn streamed_bytes_per_row(
     base: u64,
     line_cells: u64,

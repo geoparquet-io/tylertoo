@@ -9,13 +9,11 @@ use std::borrow::Cow;
 /// partition, in the wave's ascending partition order, each in ascending
 /// PMTiles tile-id order.
 ///
-/// This replaces the old per-partition re-read (issue #228): instead of `P`
-/// independent band reads + decodes per level, a wave of `partition_wave`
-/// partitions shares a single read + decode. Byte-identical to the per-partition
-/// path — each partition receives exactly the members with key in its
-/// `[key_lo, key_hi]` window (a tile's clipped geometry is window-independent),
-/// and within-tile `(key, seq)` order is preserved because row-group pruning
-/// keeps kept rows in band order regardless of how wide the read is.
+/// A wave of `partition_wave` partitions shares a single read + decode (issue
+/// #228). Each partition receives exactly the members with key in its `[key_lo,
+/// key_hi]` window (a tile's clipped geometry is window-independent), and
+/// within-tile `(key, seq)` order is preserved because row-group pruning keeps
+/// kept rows in band order regardless of how wide the read is.
 pub(super) fn process_wave(
     ctx: &LevelCtx<'_>,
     wave: &[Partition],
@@ -81,12 +79,9 @@ pub(super) fn collect_wave(
 /// of its partitions, clipped and routed into a one-level [`MemberStore`]
 /// (level index 0) that the wave loop drains one wave at a time.
 ///
-/// PERF (#740): each wave used to read its band again, pruned to the wave's
-/// partitions. Row-group bboxes overlap several waves' partitions, so the
-/// finest level read its band 2.5-3.4 times on NZ parcels (z14, 6 waves)
-/// and 2.4-2.5 times on Moldova at width 8, decoding and clipping every
-/// re-read row again. Holding the read's members in RAM instead would keep
-/// up to 5.6 waves resident (measured on NZ z14) against the wave sizing's
+/// PERF (#740): row-group bboxes overlap several waves' partitions, so a read
+/// per wave would decode and clip the same rows again. Holding the read's
+/// members in RAM would keep several waves resident against the wave sizing's
 /// one, so the store spills unless told otherwise.
 ///
 /// Byte-identical to the per-wave reads: a member's clipped geometry does
@@ -216,8 +211,7 @@ pub(super) fn coarse_levels(plans: &[LevelPlan], member: MemberPrice, limit: u64
 /// for the levels to drain.
 ///
 /// PERF (#870): each level's own read of such a file decodes most of it, to
-/// keep few rows. On segments, 14 such reads made `tiles` 18% slower than on
-/// a level-banded file.
+/// keep few rows.
 pub(super) fn fill_coarse_levels(
     levels: &[ExportLevelCtx<'_>],
     plans: &[LevelPlan],
@@ -598,8 +592,8 @@ impl CollectGroup {
     /// `s` a group is `s / 4` of [`COLLECT_GROUP_ROWS_PER_THREAD`] rows per
     /// pool thread under `s` reader batch byte caps
     /// ([`tylertoo_io::decoded_batch_limit`]). `speed` takes scale 4,
-    /// `bounded` one read batch a group. `auto` starts at scale 1 (the
-    /// group before #876) and [`Self::rescale`]s by what each finished
+    /// `bounded` one read batch a group. `auto` starts at scale 1 and
+    /// [`Self::rescale`]s by what each finished
     /// group measured against the read share of `budget`'s allowance
     /// ([`MemoryPhase::Read`]).
     ///
@@ -610,7 +604,7 @@ impl CollectGroup {
     /// late: a group is measured when it finishes, while the next one is
     /// already gathered and clipping, so a group heavier than the share
     /// is caught after two groups of the size before it were built. The
-    /// first groups are scale 1, as before #876. Each reader's read-ahead
+    /// first groups are scale 1. Each reader's read-ahead
     /// stays at the scale-1 group under `auto` ([`read_band`]).
     ///
     /// shortcut: the share is a query on the band's budget as the levels
@@ -950,13 +944,8 @@ pub(super) fn read_error(e: ConvertError) -> ExportError {
 /// at a time, 4 threads one. Each group holds its batches and their
 /// members until it is merged.
 ///
-/// PERF (#876): 4x the 512 rows (and [`COLLECT_GROUP_SCALE`] byte caps)
-/// of #817, as fewer, larger groups cut the joins and ordered finishes
-/// per row. Swept at 40 threads under a 100 GiB limit, 4 balanced pairs,
-/// output byte-identical in every run: x4 took FTW Brazil MT 21.13 ->
-/// 19.56 s (-7.7%) and NZ parcels -1.8% for +0.25 / +0.35 GB peak RSS;
-/// x8 gained -8.1% / -2.6% for +0.6 / +0.4 GB and x16 -6.9% / -2.2% for
-/// +1.3 / +0.9 GB, so x4. `speed` takes it outright; `auto` grows to it
+/// PERF (#876): fewer, larger groups cut the joins and ordered finishes per
+/// row, for some more memory. `speed` takes it outright; `auto` grows to it
 /// only while the groups' measured members fit its read share.
 pub(super) const COLLECT_GROUP_ROWS_PER_THREAD: usize = 2_048;
 
@@ -1023,11 +1012,9 @@ pub(super) fn collect_chunks(
 /// round trip), in world units. Shared by both pass-2 paths. #535: charged to
 /// `decode`, per chunk (core-seconds).
 ///
-/// PERF (#740): the decode runs over row chunks in the pool. It used to be
-/// one serial pass on the wave's consumer thread, about 28% of that
-/// thread's time on a 64-core Moldova export, while the pool waited for it.
-/// Each chunk decodes a zero-copy slice of the column, and the chunks are
-/// concatenated in row order, so the result is the serial one.
+/// PERF (#740): the decode runs over row chunks in the pool, not on the wave's
+/// consumer thread. Each chunk decodes a zero-copy slice of the column, and the
+/// chunks are concatenated in row order, so the result is the serial one.
 pub(super) fn decode_batch_geometries(
     batch: &RecordBatch,
     geom_idx: usize,
@@ -1925,17 +1912,10 @@ pub(super) fn copy_tile_members(
     // at every pyramid node) is dead weight
     // for the common case of many features that are already small — overview
     // levels are pre-simplified, so a deep-zoom feature carries few vertices and
-    // the plain per-tile clip is cheaper. Routing those through the direct loop
-    // keeps them byte-identical to the pre-#226 path and avoids a regression on
-    // dense corpora, while the giant polygons that actually caused the DNF take
-    // the cascade.
-    // `assume_simple` is the feature's ring simplicity, validated **once** by
-    // the caller and threaded through every clip this feature performs (issue
-    // #237, RC3). The O((n + m) log n) self-intersection sweep that
-    // `clip_polygon` used to run on *every* tile now runs a single time per
-    // feature; a continental
-    // polygon touching thousands of tiles pays it once instead of thousands of
-    // times. The clip output is unchanged — see `clip::clip_geometry_simple`.
+    // the plain per-tile clip is cheaper. `assume_simple` is the feature's ring
+    // simplicity, validated **once** by the caller and threaded through every
+    // clip this feature performs (issue #237), so a polygon touching thousands
+    // of tiles pays the O((n + m) log n) self-intersection sweep once.
     let direct_cost = tile_span(&ranges).saturating_mul(geom.coords_count() as u64);
     if direct_cost <= DIRECT_CLIP_BUDGET {
         feature_tile_members_direct(geom, &bbox, inputs, &ranges, out);
@@ -2055,12 +2035,11 @@ pub(super) fn tile_span(ranges: &BboxTileRanges) -> u64 {
     (x1 + x2) * y
 }
 
-/// The pre-#226 direct path: enumerate every tile the feature bbox covers and
-/// clip the feature's full geometry against each (fast-pathing interior
-/// features). Used for features whose direct cost is under
-/// [`DIRECT_CLIP_BUDGET`]; its output is byte-identical to the historical
-/// export. Appends `(key, geom)` members within `[key_lo, key_hi]` to `out`.
-/// `assume_simple` is the per-feature ring-simplicity hint (issue #237, RC3).
+/// The direct path: enumerate every tile the feature bbox covers and clip the
+/// feature's full geometry against each (fast-pathing interior features). Used
+/// for features whose direct cost is under [`DIRECT_CLIP_BUDGET`]. Appends
+/// `(key, geom)` members within `[key_lo, key_hi]` to `out`. `assume_simple` is
+/// the per-feature ring-simplicity hint (issue #237).
 pub(super) fn feature_tile_members_direct(
     geom: &Geometry<f64>,
     bbox: &TileBounds,
@@ -2152,14 +2131,12 @@ pub(super) fn node_overlaps_ranges(node: TileCoord, zoom: u8, ranges: &BboxTileR
 /// `true` when tile node `(x, y, z)`'s descendant-leaf key range overlaps the
 /// partition key window `[inputs.key_lo, inputs.key_hi]`. Keys are PMTiles tile ids
 /// (#506), so a node's subtree spans an EXACT contiguous interval at `zoom`
-/// — [`crate::tile::node_id_range`] — rather than the conservative,
-/// gap-riddled bounding box the row-major key used to produce. The test is
-/// therefore now precise, not just safe: it never skips a needed tile (the
-/// exact leaf key guard still drops any non-member on top of this), and it no
-/// longer visits branches whose subtree merely bounds, without overlapping,
-/// the window. It is what keeps a giant feature's per-partition work bounded
-/// to the partition's slice instead of re-walking the whole subtree once per
-/// partition it spans. With [`TileTarget::wanted`], the subtree must also
+/// ([`crate::tile::node_id_range`]). The test never skips a needed tile (the
+/// exact leaf key guard still drops any non-member on top of this), and it does
+/// not visit branches outside the window. It is what keeps a giant feature's
+/// per-partition work bounded to the partition's slice instead of re-walking
+/// the whole subtree once per partition it spans. With [`TileTarget::wanted`],
+/// the subtree must also
 /// hold a wanted key (#919).
 #[inline]
 pub(super) fn node_key_overlaps(node: TileCoord, inputs: &TileTarget<'_>) -> bool {

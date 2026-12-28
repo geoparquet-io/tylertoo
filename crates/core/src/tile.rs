@@ -12,11 +12,10 @@ use crate::world::{mercator_lat, mercator_y};
 ///
 /// The exact value is 85.05112877980658…°, which is not representable in
 /// `f64`; this constant is the nearest representable value *below* it. The
-/// direction matters: rounding up (e.g. the `85.05112878` this constant used
-/// to carry) puts the north edge just outside the extent, so `lat ==
-/// MAX_LATITUDE` computes a slightly negative raw tile row and only lands on
-/// y = 0 by way of a saturating cast. Rounding down keeps every clamped
-/// latitude inside `[0, 2^z]`.
+/// direction matters: rounding up puts the north edge just outside the extent,
+/// so `lat == MAX_LATITUDE` computes a slightly negative raw tile row and only
+/// lands on y = 0 by way of a saturating cast. Rounding down keeps every
+/// clamped latitude inside `[0, 2^z]`.
 pub const MAX_LATITUDE: f64 = 85.051_128_779_806_59;
 
 /// Half the Web Mercator world extent in meters: EPSG:3857's x and y range
@@ -252,8 +251,6 @@ pub fn lng_lat_to_tile(lng: f64, lat: f64, zoom: u8) -> TileCoord {
     // Defense in depth for the south edge: at lat = -MAX_LATITUDE the raw row
     // sits infinitesimally below 2^z, and a rounding error in the other
     // direction would floor it to exactly 2^z — one past the last valid row.
-    // With MAX_LATITUDE rounded down this no longer triggers, but the clamp
-    // still guards any future change to the constant's last digits.
     let y = y.min(max_coord);
 
     TileCoord::new(x, y, zoom)
@@ -864,7 +861,7 @@ mod tests {
     /// descendant tile id, exhaustively for all nodes at `z <= 4` and every
     /// deeper target zoom up to `z + 2`: the returned interval's endpoints
     /// equal the min/max of the descendant set, AND every id in between is
-    /// actually a descendant (no gaps) -- the nesting property this PR's
+    /// actually a descendant (no gaps) -- the nesting property the
     /// tile-id-ordered export leans on.
     #[test]
     fn node_id_range_matches_bruteforce_descendants() {
@@ -924,8 +921,8 @@ mod tests {
     /// ranges of ALL `4^zn` nodes at a zoom *exactly tile* the target zoom's
     /// id space — sorted by start, they are gapless, non-overlapping, and
     /// their union is precisely `[base(target_z), base(target_z) + 4^target_z)`.
-    /// A rotation bug (the premise the doc comment used to get wrong) would
-    /// show up as a duplicate or a gap here, not as a wrong endpoint.
+    /// A rotation bug would show up as a duplicate or a gap here, not as a
+    /// wrong endpoint.
     #[test]
     fn node_id_ranges_partition_the_target_zoom_id_space() {
         for zn in 0u8..=6 {

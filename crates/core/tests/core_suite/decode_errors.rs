@@ -552,8 +552,8 @@ fn leaf_flattening_is_capped_before_entries_accumulate() {
     let (_, bytes) = small_archive(&dir);
 
     // Every root pointer aims at the *same* leaf body. Each costs ~5 bytes on
-    // disk and yields a whole leaf's worth of entries, so the walk used to
-    // accumulate without limit. The archive tops out at z5 (1365 addressable
+    // disk and yields a whole leaf's worth of entries, so an unbounded walk
+    // accumulates without limit. The archive tops out at z5 (1365 addressable
     // tile ids), so 4 x 400 is already past what it could address.
     let leaf: Vec<DirEntry> = (0..400)
         .map(|i| DirEntry {
@@ -627,10 +627,9 @@ const EXTENT_ZERO_TILE: &[u8] = &[
     0x78, 0x02, // version 2
 ];
 
-/// #433: a layer declaring `extent = 0` used to decode: every tile-local unit
-/// is `tile_width / extent`, so each coordinate came out as ±inf (or NaN at
-/// the origin) and went straight into the output parquet. Refused, naming
-/// the tile and the layer, before any coordinate is transformed.
+/// #433: with `extent = 0` every tile-local unit is `tile_width / extent`, so
+/// each coordinate would come out as ±inf (or NaN at the origin). Refused,
+/// naming the tile and the layer, before any coordinate is transformed.
 #[test]
 fn a_layer_declaring_extent_zero_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -653,10 +652,8 @@ fn a_layer_declaring_extent_zero_is_rejected() {
     );
 }
 
-/// An inverted zoom range is a caller mistake, not an empty selection: it
-/// fails before the archive is read, and writes nothing (#445 — the check
-/// used to live only in the CLI, so library and Python callers silently got
-/// an empty file).
+/// An inverted zoom range is a caller mistake, not an empty selection: it fails
+/// before the archive is read, and writes nothing (#445).
 #[test]
 fn inverted_zoom_range_is_rejected_before_any_work() {
     let dir = tempfile::tempdir().unwrap();
@@ -727,15 +724,12 @@ fn a_missing_input_names_its_path() {
     assert!(chain.contains("absent.pmtiles"), "{chain}");
 }
 
-/// #462: decode used to `std::fs::read` the whole archive before parsing the
-/// header, so its input buffer was O(archive) however small the tiles it
-/// decoded — a planet-scale PMTiles could not be decoded on an ordinary box.
-/// It now reads the header and directories eagerly and each tile body by
-/// offset, like `ArchiveIndex` (#498).
+/// #462: decode reads the header and directories eagerly and each tile body by
+/// offset, like `ArchiveIndex` (#498), so its input buffer does not grow with
+/// the archive.
 ///
 /// A 1 TiB sparse tail behind a valid archive is bytes no PMTiles section
-/// points at. Decode must not touch them: the old whole-file read could not
-/// even allocate the buffer. Unix only, because NTFS `set_len` reserves real
+/// points at. Decode must not touch them. Unix only, because NTFS `set_len` reserves real
 /// clusters rather than leaving a hole.
 #[cfg(unix)]
 #[test]

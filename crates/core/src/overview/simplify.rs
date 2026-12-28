@@ -103,7 +103,7 @@ const MIN_LINESTRING_POINTS: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum CollapseMode {
-    /// Omit the collapsed feature (the default before #745).
+    /// Omit the collapsed feature.
     Drop,
     /// Replace with a representative point (centroid; spec §7.5).
     Point,
@@ -176,7 +176,7 @@ pub struct SimplifyOptions {
     ///   for that feature.
     ///
     /// Output-changing: coarse-level geometry differs from the non-cascaded
-    /// pipeline. `false` reproduces the pre-#218 output byte-for-byte.
+    /// pipeline.
     #[cfg_attr(feature = "cli", arg(default_value_t = Self::default().cascade, action = clap::ArgAction::SetFalse, long = "no-cascade", help_heading = "Generalization"))]
     #[cfg_attr(feature = "cli", arg(help = "Simplify each level from the source instead of from the next finer level. Slower, but each level stays within its own tolerance of the source", long_help = None))]
     pub cascade: bool,
@@ -301,10 +301,8 @@ pub(crate) fn tile_unit_meters(gsd_meters: f64, zoom: Option<u8>) -> f64 {
 /// interchangeable (#407). The floor binds only when a level's GSD is
 /// under one tile unit, as at a large `--gsd-base`.
 ///
-/// `--simplify-factor` does not size it (#745). It used to (`factor ×
-/// gsd`): a quarter-size square at 0.25 stood in for a quarter of the
-/// area, and at 0 there was no square at all, so lowering the factor to
-/// close slivers emptied dense areas at middle zooms.
+/// `--simplify-factor` does not size it (#745): lowering the factor would
+/// shrink the square and empty dense areas at middle zooms.
 ///
 /// `0.0` only for a non-positive GSD.
 ///
@@ -597,8 +595,7 @@ impl Representation {
 /// which polygonal features are replaced by their representative point
 /// instead of being simplified.
 ///
-/// `#[non_exhaustive]` since #407 added [`zoom`](Self::zoom): build steps
-/// with [`geom`](Self::geom) / [`point`](Self::point) /
+/// Build steps with [`geom`](Self::geom) / [`point`](Self::point) /
 /// [`square`](Self::square) and [`with_zoom`](Self::with_zoom).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -901,9 +898,8 @@ pub(crate) fn simplify_cascade_pinned(
 /// The cascade's per-feature state machine (#218), shared by every fold in
 /// the crate (#541 review): [`simplify_cascade`] (the Serial and in-memory
 /// engines), the pipelined engine's incremental fold, and its #541 prefix
-/// over unmaterialized fine levels. Keeping ONE copy of the step rules is
-/// what keeps those paths byte-identical; they used to be three hand-synced
-/// loops.
+/// over unmaterialized fine levels. Keeping ONE copy of the step rules is what
+/// keeps those paths byte-identical.
 ///
 /// Rules, per [`step`](Self::step):
 /// - a [`Representation::Geometry`] step after a drop stays dropped (dropping
@@ -1363,16 +1359,11 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 ///
 /// # Why (issue #242)
 ///
-/// `geo::algorithm::validation`'s per-ring simplicity test is **O(V²)** in
-/// ring vertex count. A fine-GSD cascade step over a continental admin
-/// polygon hands it a candidate with hundreds of thousands of vertices —
-/// gdb sampling showed a single rayon worker pinned inside
-/// `linestring_has_self_intersection` for the entire "convert wall" (~450 s
-/// per level per feature at 300 K vertices, × every fine level), which is
-/// exactly the export-side pathology capped in `clip.rs`
-/// (`MAX_SELF_INTERSECT_VERTS`, issue #237).
+/// `geo::algorithm::validation`'s per-ring simplicity test is **O(V²)** in ring
+/// vertex count, and a fine-GSD cascade step over a continental admin polygon
+/// hands it a candidate with hundreds of thousands of vertices.
 ///
-/// [`polygon_is_valid`] no longer pays O(V²) on ordinary rings, but the cap
+/// [`polygon_is_valid`] does not pay O(V²) on ordinary rings, but the cap
 /// stays: lifting it would change which candidates are kept, so the output.
 ///
 /// # Why assuming valid is the right default above the cap
@@ -1386,8 +1377,7 @@ const INVALID_RETRY_HALVINGS: u32 = 3;
 /// tippecanoe, which never validates simplification output. It does not
 /// reach a tile invalid: every polygon is checked and repaired again in
 /// tile space after quantization (`mvt::tile_polygon`, #748), so this check
-/// is only a fast path that picks a tolerance needing no repair. Everything
-/// at or below the cap is validated exactly as before.
+/// is only a fast path that picks a tolerance needing no repair.
 const MAX_VALIDATION_VERTS: usize = 2_048;
 
 /// Total vertices across the polygon's exterior and interior rings.
@@ -1435,7 +1425,7 @@ fn count_validity_work(relate: bool) {
 /// `p.is_valid()` (geo 0.33 `Validation for Polygon`), verdict for verdict.
 ///
 /// geo runs its exact segment predicate on every ordered pair of edges in a
-/// ring (O(V²), 22% of convert cycles on FTW Mato Grosso) and a `relate` for
+/// ring (O(V²)) and a `relate` for
 /// each hole against the exterior and against every other hole. Here only
 /// edge pairs whose bounding boxes overlap reach the same predicate, and
 /// `relate` runs only for a hole whose boundary touches the other ring's (see
@@ -1721,7 +1711,7 @@ fn polygon_unchanged(candidate: &Polygon<f64>, original: &Polygon<f64>) -> bool 
 /// - If the exterior collapses (too few points or sub-tolerance area) ⇒
 ///   collapse.
 /// - If RDP introduces an invalid (self-intersecting) polygon:
-///   - `repair` **off** (pre-#218 behavior): retry with a progressively
+///   - `repair` **off**: retry with a progressively
 ///     halved epsilon ([`INVALID_RETRY_HALVINGS`] retries): a smaller
 ///     tolerance keeps more vertices and usually restores validity while
 ///     still shedding sub-tolerance detail. Only when every retry fails is
@@ -1731,16 +1721,12 @@ fn polygon_unchanged(candidate: &Polygon<f64>, original: &Polygon<f64>) -> bool 
 ///     self-crossings are resolved into their valid even-odd interpretation
 ///     ([`repair_polygon_ioverlay`]), with repaired parts re-gated. A
 ///     full-resolution fallback here would poison every coarser cascade step
-///     for the feature, and the epsilon retries were the profiled waste
-///     (4× RDP + `is_valid` on near-full-resolution rings).
+///     for the feature.
 ///
-/// Validation-cost notes (H3(c) profile, lever 3): the candidate skips
-/// `is_valid()` entirely when RDP removed no vertices (identical to the
-/// assumed-valid input), and the original is **never** re-validated — the old
-/// code ran a full-resolution `is_valid()` on the fallback path, which was
-/// ~96% of coarse-level simplification cost. A consequence: an *invalid
-/// source* polygon whose candidates all fail validation is now kept verbatim
-/// (like the canonical level does) instead of being collapsed/dropped.
+/// The candidate skips `is_valid()` entirely when RDP removed no vertices
+/// (identical to the assumed-valid input), and the original is **never**
+/// re-validated. A consequence: an *invalid source* polygon whose candidates
+/// all fail validation is kept verbatim (like the canonical level does).
 ///
 /// Only [`simplify_polygon_impl_checked`] is used outside tests now (#499);
 /// this thin wrapper is kept for the tests below that don't care about the
@@ -2001,7 +1987,7 @@ fn polygon_anchor(poly: &Polygon<f64>) -> Option<Point<f64>> {
 ///
 /// # Why a per-feature hash instead of tippecanoe's accumulator
 ///
-/// (Since #384 the write-time dither below is only half the story: polygons
+/// (The write-time dither below is only half the story: polygons
 /// a level does not carry at all go through a deterministic per-patch
 /// accumulator in `overview::accumulate`, run once on the pass-1 feature
 /// table. The dither remains for members that collapse under the tolerance
@@ -2771,7 +2757,7 @@ mod tests {
         );
 
         // gsd 4 m in EPSG:3857 (meters) with factor 1.0 => tol = 4.0.
-        // cascade off pins the pre-#218 epsilon-retry behavior.
+        // cascade off pins the epsilon-retry behavior.
         let opts = SimplifyOptions {
             cascade: false,
             ..SimplifyOptions::default()

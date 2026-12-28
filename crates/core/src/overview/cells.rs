@@ -671,16 +671,13 @@ impl Cells {
     }
 }
 
-/// Resident bytes per byte the cells are priced at. Measured on 10.1M points
-/// in 927k grid cells with 275 categories (#332): 694 MB resident after the
-/// scan against 308 MB priced plus 37 MB of read-ahead. The gap is the
-/// allocator holding the batches' freed partial maps and the map's
-/// pre-growth tables, and each cell's own small allocations.
+/// Resident bytes per byte the cells are priced at (#332). The gap is the
+/// allocator holding the batches' freed partial maps and the map's pre-growth
+/// tables, and each cell's own small allocations.
 const RSS_PER_PRICED_BYTE: u64 = 2;
 
 /// Resident bytes each pool thread's allocator heap holds while it builds a
-/// batch's partial maps. Measured on 10.1M points (#332): 454 MB resident at
-/// the first batch under 64 threads, 168 MB under 8.
+/// batch's partial maps (#332).
 const THREAD_HEAP_BYTES: u64 = 5 << 20;
 
 /// What the pool's allocator heaps hold while `threads` aggregate batches

@@ -37,8 +37,7 @@
 //!    `line_thinning × GSD` grid cell, best `Priority` wins).
 //!
 //! The canonical level is NEVER coalesced (spec §2.3).
-//! Coalescing is ON by default in the conversion options (maintainer
-//! render review 2026-07-03: defaults should look right), with an opt-out.
+//! Coalescing is ON by default in the conversion options, with an opt-out.
 //!
 //! # DIVERGENCE FROM TIPPECANOE
 //!
@@ -89,7 +88,7 @@ pub const DEFAULT_JUNCTION_ANGLE_DEG: f64 = 60.0;
 /// Above 2,000,000 lines or 1.024 GB of modelled geometry, joining must also
 /// fit the run's memory allowance. `--profile bounded` stops at 2,000,000
 /// lines; `--profile speed` skips the memory check. A user-set limit replaces
-/// this ceiling and skips the memory check. See `docs/reference/tuning.md`.
+/// this ceiling and skips the memory check.
 pub const DEFAULT_COALESCE_MAX_LEVEL_ROWS: usize = 10_000_000;
 
 /// The ceiling a run that names none never goes below, and all it gets under
@@ -114,21 +113,12 @@ pub const BOUNDED_COALESCE_MAX_LEVEL_ROWS: usize = 2_000_000;
 /// averaging more than ~28 vertices per line it trips *before* the row limb:
 /// at the default ceiling, once the input's lines total more than ~285–320
 /// million vertices while numbering under 10M (e.g. 10M lines × 29 vertices,
-/// 5M × 61, 1.25M × 253). Road networks split at intersections sit well under it
-/// (Overture transportation segments average ≈8 vertices, ≈190 B modelled),
-/// but **unsplit** line data does not: OSM ways, rivers and streams,
-/// admin/coastline boundaries, contours, GPS tracks. Such inputs lose
-/// coalescing where the row-only guard used to allow it — the one intended
-/// output change of #449. To restore it, raise `--coalesce-max-level-rows`
-/// (it scales both limbs: 20,000,000 allows 20M lines / 10.24 GB modelled
-/// and skips the default memory check), at
-/// the cost of that much more resident geometry plus the chain-stage peak
-/// on top (`docs/reference/tuning.md`, "Line coalescing").
-///
-/// (The synthetic 37-vertex lines of #569's germany-segments benchmark
-/// proxy, at 648 B modelled per line, would trip the byte limb above ~7.90M
-/// lines, before the 10M row ceiling. Its 6M lines fit both limits.
-/// The proxy is not a typical road segment.)
+/// 5M × 61, 1.25M × 253). Road networks split at intersections sit well under
+/// it, but **unsplit** line data does not: OSM ways, rivers and streams,
+/// admin/coastline boundaries, contours, GPS tracks. To join such inputs, raise
+/// `--coalesce-max-level-rows` (it scales both limbs: 20,000,000 allows 20M
+/// lines / 10.24 GB modelled and skips the default memory check), at the cost
+/// of that much more resident geometry plus the chain-stage peak on top.
 pub(crate) const COALESCE_NOMINAL_BYTES_PER_LINE: u64 = 512;
 
 /// Modelled bytes of one line's `Geometry<f64>` slot in the coalescing
@@ -138,7 +128,7 @@ pub(crate) const COALESCE_NOMINAL_BYTES_PER_LINE: u64 = 512;
 /// guard's verdict decides whether the output is coalesced, so the model must
 /// not move when a `geo` upgrade changes the enum's layout — the same input
 /// and options must produce the same file across tylertoo versions. 56 is the
-/// layout at the time of #449 (the `Polygon` variant, two `Vec`s + tag);
+/// `Polygon` variant's layout (two `Vec`s + tag);
 /// `geometry_slot_model_covers_the_real_slot` fails if a future layout grows
 /// past it, which is the cue to revisit (not silently re-derive) the model.
 pub(crate) const COALESCE_MODEL_SLOT_BYTES: u64 = 56;
@@ -163,10 +153,9 @@ pub(crate) fn collected_line_bytes(g: &Geometry<f64>) -> u64 {
     COALESCE_MODEL_SLOT_BYTES + (g.coords_count() as u64) * COALESCE_MODEL_COORD_BYTES
 }
 
-/// Resident bytes per collected line that [`collected_line_bytes`] leaves
-/// out, measured with dhat on 594,621 Overture segments (#851): the scratch
-/// `Vec`s' growth slack and its `rows`/`sort_keys`/`groups` side vectors,
-/// 162 MiB held against 118 MiB modelled, about 77 B per line.
+/// Resident bytes per collected line that [`collected_line_bytes`] leaves out
+/// (#851): the scratch `Vec`s' growth slack and its `rows`/`sort_keys`/`groups`
+/// side vectors.
 ///
 /// A price, not part of the guard's model: [`collected_line_bytes`] decides
 /// whether a file is coalesced, so it must not move; this only sizes memory.
@@ -174,8 +163,7 @@ pub(crate) const LINE_SCRATCH_UNMODELLED_BYTES_PER_LINE: u64 = 80;
 
 /// Bytes per collected line of the exact-endpoint join every level of the
 /// chain stage shares ([`ExactChains`]): the borrowed inputs, the ranks, and
-/// the joined pieces. Measured 145 B per line alongside
-/// [`LINE_SCRATCH_UNMODELLED_BYTES_PER_LINE`].
+/// the joined pieces.
 pub(crate) const EXACT_JOIN_BYTES_PER_LINE: u64 = 150;
 
 /// What the chain stage holds before any level runs: the line scratch
@@ -190,10 +178,7 @@ pub(crate) fn chain_stage_resident_bytes(lines: usize, modelled: u64) -> u64 {
 /// Modelled transient of one level's chain stage, as a multiple of the
 /// line scratch's modelled bytes ([`collected_line_bytes`]): the joinable
 /// pieces and sorted endpoint incidences, the merged chain runs, and the
-/// simplified table. Measured on 1.5M 7-vertex lines (240 MiB modelled):
-/// ≈310 MiB per concurrently running level, about 1.3×; 2 leaves headroom
-/// for longer merged strokes. Since #851 one level holds about 0.8× on
-/// Overture segments. What every level shares (the scratch and the exact
+/// simplified table. What every level shares (the scratch and the exact
 /// join, [`chain_stage_resident_bytes`]) comes off the budget first.
 pub(crate) const CHAIN_STAGE_TRANSIENT_FACTOR: u64 = 2;
 
@@ -2091,17 +2076,12 @@ mod tests {
 
 /// Golden differential for the chain builder (#570 / #579 review).
 ///
-/// #570 rewrote the chain builder's internals (borrowed coordinate runs, a
-/// sorted incidence list instead of a node `HashMap`, position-indexed
-/// priorities) with the claim that output is unchanged. This pins that claim:
-/// 1500 seeded hostile cases (shared endpoints of degree 2 to 4+, duplicate
-/// and reversed-duplicate lines, zero-length and one-vertex lines, closed
-/// self-touching rings, repeated vertices, `MultiLineStrings`, antimeridian
-/// coordinates, NaN/inf/-0.0, mixed groups and sort keys, shuffled indices,
-/// every junction/snap/budget/gate setting) digest to the value the
-/// pre-#570 builder produced. The same generator was also run for 40,000
-/// cases (up to 20,000 lines each) against the pre-#570 code directly, with
-/// identical results. A change to this digest is an output change.
+/// Pins the chain builder's output (#570): 1500 seeded hostile cases (shared
+/// endpoints of degree 2 to 4+, duplicate and reversed-duplicate lines,
+/// zero-length and one-vertex lines, closed self-touching rings, repeated
+/// vertices, `MultiLineStrings`, antimeridian coordinates, NaN/inf/-0.0, mixed
+/// groups and sort keys, shuffled indices, every junction/snap/budget/gate
+/// setting). A change to this digest is an output change.
 #[cfg(test)]
 mod golden_digest {
     use super::*;
@@ -2675,12 +2655,9 @@ mod chain_stage_cost_tests {
     const SEGMENTS: usize = 10;
 
     /// Bytes per exact piece one level's chain stage may hold at once when
-    /// every piece stays its own chain. Measured 217 B with the chains
-    /// consumed as assembled and thinning ranking in place (249 B before).
+    /// every piece stays its own chain.
     const UNSNAPPED_PEAK_BYTES_PER_PIECE: usize = 230;
 
     /// Bytes per exact-join piece one level's chain stage may hold at once.
-    /// Measured 109 B with flat walks and 24 B incidents (163 B before them,
-    /// 237 B before #851).
     const PEAK_BYTES_PER_PIECE: usize = 115;
 }

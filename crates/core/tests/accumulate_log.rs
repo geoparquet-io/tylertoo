@@ -73,8 +73,8 @@ fn convert_at(factor: f64, gsd_base: f64) {
     let _ = convert_to_overviews(tin.path(), tout.path(), &o).unwrap();
 }
 
-/// #745: the placeholder is one GSD whatever the factor, so factor 0 no
-/// longer switches the accumulator off and no line says so. The floor
+/// #745: the placeholder is one GSD whatever the factor, so factor 0 does not
+/// switch the accumulator off and no line says so. The floor
 /// binds only where a level's GSD is under one tile unit: at
 /// `--gsd-base 8192` (one unit is two GSDs) one line names the floored
 /// zooms; at the default base no line does.

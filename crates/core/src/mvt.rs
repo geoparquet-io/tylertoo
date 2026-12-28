@@ -108,11 +108,9 @@ pub fn command_decode(command: u32) -> (u32, u32) {
 /// - Exterior rings: clockwise in geo coords (positive area after Y-flip)
 /// - Interior rings: counter-clockwise in geo coords (negative after Y-flip)
 ///
-/// (An earlier version used `Direction::Default`, reasoning visually that
-/// "geographic CCW appears CW after the Y-flip" — true on screen, but the
-/// spec's definition is the algebraic sign on the stored coordinates, which
-/// the flip negates. That emitted spec-inverted windings; fixed as part of
-/// issue #112, whose decoder follows the spec sign.)
+/// (Reasoning visually that "geographic CCW appears CW after the Y-flip" gives
+/// the wrong answer: the spec's definition is the algebraic sign on the stored
+/// coordinates, which the flip negates.)
 ///
 /// # Arguments
 /// * `polygon` - The polygon to orient
@@ -498,10 +496,6 @@ fn ring_box(ring: &TileRing) -> (i32, i32, i32, i32) {
 /// the other to inside it at a shared vertex, or one lies in the other's
 /// fill. Touching at a point is not an interaction, and an island inside a
 /// hole is a valid multipolygon, not an overlap.
-///
-/// Until #748 this tested the exteriors' edges and each exterior's first
-/// vertex only, which missed two parts that share two vertices and overlap
-/// between them (Madagascar adm4 feature 7844 at 4/10/8).
 #[cfg(test)]
 fn parts_interact(a: &[TileRing], b: &[TileRing]) -> bool {
     clean_parts_interact(a, b, part_clean(a) && part_clean(b))
@@ -1049,11 +1043,8 @@ fn exact_f32(d: f64) -> Option<f32> {
 /// Deduplication key for a non-string [`PropertyValue`]: the variant it is
 /// written as plus the value's exact bits.
 ///
-/// PERF (#461/#535): the layer's value table used to be keyed on
-/// `format!("{value:?}")`, which allocated and formatted a `String` for every
-/// property of every feature of every tile — float properties went through
-/// `grisu` shortest-roundtrip formatting each time. This keys on the bits
-/// instead: no allocation, no formatting, same dedup.
+/// PERF (#461/#535): keyed on the bits rather than on `format!("{value:?}")`,
+/// so a lookup allocates and formats nothing.
 ///
 /// It reproduces the `Debug`-string equivalence exactly. Distinct variants can
 /// never collide (their `Debug` output carried the variant name, this carries
@@ -2914,9 +2905,9 @@ mod tests {
     }
 
     /// The bit-keyed value dedup must give two values one index exactly
-    /// when they encode to the same `Value`, keyed here, as before #535, on
+    /// when they encode to the same `Value`, keyed here on
     /// its `Debug` string, for every value shape that could plausibly alias:
-    /// the two float widths carrying the same number (one entry, now that a
+    /// the two float widths carrying the same number (one entry, because a
     /// double the float holds exactly is written as that float), signed vs
     /// unsigned integers at the same magnitude, `0.0` against `-0.0`, several
     /// NaN payloads (which the `Debug` key deduplicates together, all
@@ -3939,9 +3930,9 @@ mod tests {
 
 #[cfg(test)]
 mod tile_space_validity_748 {
-    //! Real features that left the encoder invalid in tile coordinates
-    //! before #748: each is encoded through the production entry point,
-    //! decoded, and checked with `geo`'s validator and the GEOS rules of
+    //! Real features that are hard to keep valid in tile coordinates (#748):
+    //! each is encoded through the production entry point, decoded, and checked
+    //! with `geo`'s validator and the GEOS rules of
     //! [`tile_polygon::check_polygons`].
     use geo::Validation;
 

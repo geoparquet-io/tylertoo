@@ -465,9 +465,9 @@ pub(super) fn scan_level(
     Ok(scan)
 }
 
-/// Split a zoom's tiles (ascending key order — since #506, ascending PMTiles
-/// tile id / Hilbert order) into contiguous partitions of at least
-/// `partition_target` members each (the last partition may be smaller).
+/// Split a zoom's tiles (ascending key order, which is PMTiles tile id /
+/// Hilbert order) into contiguous partitions of at least `partition_target`
+/// members each (the last partition may be smaller).
 ///
 /// Because Hilbert order is spatially compact rather than column-striped, a
 /// partition's bbox (recomputed below as the union of its member tiles'

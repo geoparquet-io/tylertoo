@@ -690,11 +690,9 @@ fn classify_band_input_with_diagnostics(
 /// whichever came last. Also rejects any band naming a remote `.pmtiles` archive (#482) — checked
 /// for every band up front, before any band is tiled.
 ///
-/// The remote-archive check is pure string work (no I/O), so doing it here
-/// for all bands is free and catches a late band's bad input before an
-/// expensive earlier band is tiled — `build_pyramid` used to run this check
-/// per band interleaved with tiling, so a later band's error only surfaced
-/// after every band ahead of it had already converted.
+/// The remote-archive check is pure string work (no I/O), so doing it here for
+/// all bands is free and catches a late band's bad input before an expensive
+/// earlier band is tiled.
 ///
 /// Bands naming *different* layers may share zooms (#385): that is
 /// tippecanoe's `-L`, several layers in one tile, and the merge concatenates
@@ -1047,23 +1045,18 @@ fn band_archive_range_fit(band: &Band, declared: (u8, u8), actual: Option<(u8, u
     let (d_lo, d_hi) = declared;
     let overlaps_declared = band.min_zoom <= d_hi && band.max_zoom >= d_lo;
     let Some((a_lo, a_hi)) = actual else {
-        // An empty archive used to short-circuit to `EmptyArchive` before
-        // declared-disjointness was ever considered, which let
-        // `--allow-missing-zooms` wave through a band that shares no zoom
-        // with even what the archive declares -- a range
-        // [`check_band_zoom_range`] promises no flag can make possible.
-        // Disjointness is settled first here instead.
+        // Disjointness is settled before emptiness: `--allow-missing-zooms` must
+        // not wave through an empty archive's band that shares no zoom with even
+        // what the archive declares, a range [`check_band_zoom_range`] promises no
+        // flag can make possible.
         //
-        // With one exception, and it is why the short-circuit looked right:
-        // a zero-tile tylertoo archive finalizes as z0-0 in both its header
+        // With one exception: a zero-tile tylertoo archive finalizes as z0-0 in both its header
         // and its `vector_layers` *whatever* range it was told to declare
         // (`set_declared_min_zoom` only widens from a tile actually written,
         // and there is none), so `(0, 0)` alongside no tiles is the absence
-        // of a declaration, not a claim about z0. #514 issue #2 turns on
-        // exactly that: a band above z0 hard-errored as `Disjoint` with a
-        // message falsely claiming the archive declared z0. Any other range did come from somewhere --
-        // an externally produced archive -- and is a real declaration to be
-        // held to.
+        // of a declaration, not a claim about z0 (#514). Any other range did
+        // come from somewhere -- an externally produced archive -- and is a
+        // real declaration to be held to.
         return if declared == (0, 0) || overlaps_declared {
             RangeFit::EmptyArchive
         } else {
@@ -1142,11 +1135,9 @@ fn check_band_zoom_range(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<RangeFit, PyramidError> {
     let actual = archive.actual_zoom_range()?;
-    // Header widened by the archive's own `vector_layers`: since #529/#522 a
-    // tylertoo archive's header is its actual tiles, so its declaration
-    // (`tiles --min-zoom 0` over tiles at z5-14) lives only in the metadata.
-    // Reading the header alone turned #514's documented `DeclaredButEmpty`
-    // warning into a `Disjoint` hard error for exactly that archive.
+    // Header widened by the archive's own `vector_layers`: a tylertoo archive's
+    // header is its actual tiles, so its declaration (`tiles --min-zoom 0` over
+    // tiles at z5-14) lives only in the metadata (#514).
     let declared = archive.declared_zoom_range(actual.is_some());
     let fit = band_archive_range_fit(band, declared, actual);
     match fit {
@@ -1274,16 +1265,10 @@ fn agree_tile_type(
 ///
 /// Only [`RangeFit::Subrange`] gets the benign "split one archive across
 /// several bands" line, and only at `log::info`: that is the documented
-/// workflow, where the tiles left behind belong to a sibling band. The doc
-/// here used to claim `check_band_zoom_range` had "already ruled out every
-/// case except a genuine subrange", which stopped being true the moment
-/// #514 added the flag-downgraded and declared-but-empty acceptances. A
-/// [`RangeFit::DeclaredButEmpty`] band in particular drops *every* tile its
-/// archive holds and contributes nothing -- the #514 S1 false-accept --
-/// and reporting that as ordinary subrange use is precisely the reassurance
-/// that hid it. Those cases were already warned about, accurately and by
-/// name, when they were classified; saying it again here in weaker words
-/// would only bury the warning.
+/// workflow, where the tiles left behind belong to a sibling band. The other
+/// cases, a [`RangeFit::DeclaredButEmpty`] band above all (it drops *every*
+/// tile its archive holds), were already warned about, by name, when they were
+/// classified. Saying it again here in weaker words would bury the warning.
 fn log_band_skip(band: &Band, skipped: usize, fit: RangeFit) {
     if skipped == 0 || fit != RangeFit::Subrange {
         return;
@@ -1488,7 +1473,7 @@ pub(crate) fn layer_zoom_range(
 /// An archive's *declared* zoom range: its header's range widened by every
 /// `vector_layers` entry's (see [`layer_zoom_range`]).
 ///
-/// Since #529/#522 tylertoo's own writer stamps the header with the tiles
+/// tylertoo's own writer stamps the header with the tiles
 /// actually written, so a declaration wider than the real tiles (#380's
 /// `--min-zoom`, #514's `--allow-missing-zooms` band maximum) survives only
 /// in `vector_layers`. An externally produced archive can still widen its
@@ -1518,9 +1503,7 @@ pub(crate) fn declared_zoom_range(
 ///
 /// Only the header, the directories and the metadata are held while that band
 /// is merged — [`ArchiveIndex`] reads tile bodies by offset as they are
-/// copied. The merge used to `std::fs::read` the whole file instead, which
-/// meant a shared-zoom pyramid held every band's archive resident at once
-/// (#498): fine for a hand-built band, hopeless for a multi-gigabyte one.
+/// copied, so a merge never holds a band's tile data resident (#498).
 /// Tiles are handed out by [`BandArchive::for_each_tile`] one at a time, so a
 /// run-length entry costs one read rather than N.
 struct BandArchive {
@@ -1564,9 +1547,8 @@ impl BandArchive {
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<Self, PyramidError> {
         // Header, directories and metadata — never the tile data. #417's
-        // ceilings on the directory walk live inside [`ArchiveIndex::open`],
-        // so a hostile band archive is refused there, with the same messages
-        // this reader used to produce inline.
+        // ceilings on the directory walk live inside [`ArchiveIndex::open`], so a
+        // hostile band archive is refused there.
         let index = ArchiveIndex::open(path)?;
         let header = index.header();
 
@@ -2241,13 +2223,10 @@ fn build_pyramid_validated(
 
     // #514: validate every pre-tiled Archive band's declared zoom range now,
     // before any Source band below is tiled. The equivalent check inside
-    // `merge_bands_with_options` used to run only after every GeoParquet
-    // band in the build had already been fully converted and exported, so on
-    // a mixed build a typo'd `--band` range on one archive surfaced only
-    // after the other bands' hours of tiling were already sunk.
+    // `merge_bands_with_options` runs only after every GeoParquet band has been
+    // converted and exported, too late for a typo'd `--band` range.
     //
-    // KNOWN DUPLICATED I/O (#527 review): this is not free, and the earlier
-    // "a few hundred bytes" note was wrong. `BandArchive::open` reads the
+    // KNOWN DUPLICATED I/O (#527 review): `BandArchive::open` reads the
     // root directory, walks *every* leaf directory and parses the metadata,
     // so for a deep archive it is megabytes of directory, expanded into an
     // entry per tile run — and `merge_bands_with_options` opens the same
@@ -2257,9 +2236,7 @@ fn build_pyramid_validated(
     // The handle is deliberately dropped rather than threaded into the
     // merge. Keeping it would hold every band's expanded directory resident
     // for the whole tiling phase, and the disjoint-zoom merge path below
-    // opens one band at a time on purpose: holding them all at once is
-    // exactly the residency #498 removed (fine for a hand-built band,
-    // hopeless for a multi-gigabyte one). Paying one extra directory walk
+    // opens one band at a time on purpose (#498). Paying one extra directory walk
     // per Archive band is the cheaper half of that trade — it is bounded by
     // the directories alone, never the tile bodies, and it buys failing
     // before any band is converted or any tile is read.
@@ -4938,7 +4915,7 @@ mod tests {
     /// that does not exist, so tiling it fails immediately with a "convert
     /// failed" error. The Archive band's range is disjoint from its
     /// archive's declared header. If the archive's range were only checked
-    /// at the merge site (the old behavior), `build_pyramid`'s sequential
+    /// at the merge site, `build_pyramid`'s sequential
     /// loop would reach and fail on the Source band first, and the error
     /// returned would be the "convert failed" one. Getting the zoom-range
     /// error instead proves the Archive band was validated up front, before
@@ -5563,8 +5540,8 @@ mod tests {
     /// `declared_min_zoom` mimics what a real per-band export does under
     /// #380 -- a band's coarse zooms may hold no tiles at all, yet the
     /// archive still *declares* the band's full range in its
-    /// `vector_layers[].minzoom` (never in its header, which since
-    /// #529/#522 always reflects the tiles actually written). Pass `None`
+    /// `vector_layers[].minzoom` (never in its header, which always
+    /// reflects the tiles actually written). Pass `None`
     /// when the test has no such gap.
     #[cfg(test)]
     fn write_band_with_payload(
@@ -7969,11 +7946,10 @@ mod tests {
         );
     }
 
-    /// The two-phase merge used to walk its index in `(z, x, y)` order and the
-    /// writer appends tile data in add order, so the directory — sorted by
-    /// tile id, and stamped `clustered` — pointed at non-monotonic offsets.
-    /// Row-major order is not Hilbert order at any zoom ≥ 1; go-pmtiles
-    /// `verify` reported "out-of-order entry in clustered archive". This is
+    /// The writer appends tile data in add order, and row-major `(z, x, y)`
+    /// order is not Hilbert order at any zoom ≥ 1, so a merge must add tiles by
+    /// tile id for the archive to be `clustered` as go-pmtiles `verify` checks
+    /// it. This is
     /// its check: walking the directory, each entry's offset is either one
     /// already seen (a dedup back-reference) or the current running end.
     #[test]
@@ -8213,7 +8189,7 @@ mod tests {
     /// written -- what an externally produced archive might do (both `None`
     /// leaves the header honest).
     ///
-    /// Since #529/#522 `StreamingPmtilesWriter` never widens its own header
+    /// `StreamingPmtilesWriter` never widens its own header
     /// past the tiles it wrote (`go-pmtiles verify` rejects that);
     /// `set_declared_min_zoom`/`set_declared_max_zoom` widen only
     /// `vector_layers` -- see [`write_band_declared_in_metadata`] for that
@@ -8255,7 +8231,7 @@ mod tests {
     /// tiles actually written through the real writer API
     /// (`set_declared_min_zoom`/`set_declared_max_zoom`) -- exactly what a
     /// tylertoo per-band export produces under #380 (`tiles --min-zoom 0`
-    /// over tiles that start deeper). Since #529/#522 the declaration lands
+    /// over tiles that start deeper). The declaration lands
     /// only in `vector_layers`; the header stays the tiles written.
     #[cfg(test)]
     fn write_band_declared_in_metadata(
@@ -8368,9 +8344,7 @@ mod tests {
 
         let src_len = std::fs::metadata(&src).unwrap().len();
         let out_len = std::fs::metadata(&out).unwrap().len();
-        // Measured after the fix: 284 bytes in, 285 out -- 1.00x. The bound is
-        // loose so a directory-encoding change cannot make this flap; anything
-        // like the old 547x is orders of magnitude past it.
+        // The bound is loose so a directory-encoding change cannot make this flap.
         assert!(
             out_len < src_len * 4,
             "merged archive is {out_len} bytes against a {src_len}-byte source \
@@ -8424,8 +8398,8 @@ mod tests {
             &[],
         );
 
-        // Built directly rather than through Band::parse: a quote is a legal
-        // layer name character, it is the *serialization* that used to break.
+        // Built directly rather than through Band::parse: a quote is a legal layer
+        // name character, so serialization must escape it.
         let band = Band {
             input: src.clone(),
             layer: r#"a"b\c"#.to_string(),
@@ -8441,7 +8415,7 @@ mod tests {
         assert_eq!(v["vector_layers"][0]["id"], json!(r#"a"b\c"#), "{meta}");
     }
 
-    /// Tiles at a zoom the band does not declare used to vanish without a word.
+    /// Tiles at a zoom the band does not declare must not vanish without a word.
     /// The likeliest cause is a --minzoom/--maxzoom that disagrees with --band,
     /// so the count has to reach the user.
     #[test]
@@ -8499,14 +8473,10 @@ mod tests {
         assert!(!out.exists(), "nothing should be written on a bad plan");
     }
 
-    /// #514 S2: the false reject. A band that declares a wider range than
-    /// its archive's header (honest here -- the header matches the actual
-    /// tiles exactly) used to hard-error, on the theory that the extra zooms
-    /// would render silently empty. But the band's range fully *covers* the
-    /// archive's actual tiles: nothing real falls outside it, so nothing is
-    /// silently lost. This is now accepted -- no error, and no flag needed --
-    /// because #514 classifies against the archive's actual content, not its
-    /// declared header.
+    /// #514 S2: a band that declares a wider range than its archive's header
+    /// (honest here -- the header matches the actual tiles exactly) is
+    /// accepted, with no error and no flag. The band's range fully *covers* the
+    /// archive's actual tiles, so nothing is silently lost.
     #[test]
     fn band_wider_than_archive_actual_range_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
@@ -8576,12 +8546,10 @@ mod tests {
 
     /// #554 review S2-1: the same #514 case, but for an archive tylertoo
     /// itself produced -- `tiles --min-zoom 0` over tiles at z5-14, used as
-    /// `--band 0-4:a.pmtiles:roads`. Since #529/#522 the writer keeps that
-    /// declaration out of the header (z5-14, the tiles written) and puts it
-    /// only in `vector_layers[].minzoom`. A classifier reading the header
-    /// alone called this `Disjoint` -- a hard error claiming "that archive
-    /// declares z5-14" -- instead of #514's documented `DeclaredButEmpty`
-    /// warning. Built with the real writer API, not a byte patch.
+    /// `--band 0-4:a.pmtiles:roads`. The writer keeps that declaration out of
+    /// the header and puts it only in `vector_layers[].minzoom`, so the
+    /// classifier must read both to give #514's `DeclaredButEmpty` warning and
+    /// not `Disjoint`. Built with the real writer API, not a byte patch.
     #[test]
     fn band_within_vector_layers_declaration_of_a_tylertoo_archive_warns() {
         let dir = tempfile::tempdir().unwrap();
@@ -8739,22 +8707,16 @@ mod tests {
         assert_eq!(report.skipped, 1);
     }
 
-    /// #514 issue #2: a zero-tile archive used to finalize as header z0-0,
-    /// which produced an inconsistent, half-unbypassable classification --
-    /// `Overshoot` (flag-clearable) for a band spanning z0, `Disjoint`
-    /// (always an error, message falsely claiming "that archive holds z0")
-    /// for a band starting above z0. Both are now the same
-    /// [`RangeFit::EmptyArchive`]: a dedicated "holds no tiles" message,
-    /// bypassable with `--allow-missing-zooms` regardless of whether the
-    /// band's range happens to include z0.
+    /// #514: a zero-tile archive is [`RangeFit::EmptyArchive`] whether or not
+    /// the band's range includes z0: a dedicated "holds no tiles" message,
+    /// bypassable with `--allow-missing-zooms`.
     #[test]
     fn empty_archive_is_classified_consistently_and_bypassable() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("empty.pmtiles");
         write_band(&src, "agg", &[], TileBounds::new(-1.0, -1.0, 1.0, 1.0), &[]);
 
-        // A band starting above z0 used to hard-error as `Disjoint`, with no
-        // way to opt past it.
+        // A band starting above z0 can opt past it too.
         let out = dir.path().join("merged.pmtiles");
         let err = merge_bands(
             &[Band::parse(&format!("3-7:{}:agg", src.display())).unwrap()],
@@ -8853,9 +8815,8 @@ mod tests {
         let err = merge_bands(std::slice::from_ref(&band), &out).unwrap_err();
         assert!(err.to_string().contains("z8-10"), "{err}");
 
-        // With the flag: still an error. This is the regression -- it used
-        // to succeed, writing an archive whose only band could never have
-        // contributed a tile.
+        // With the flag: still an error, because the archive's only band could
+        // never have contributed a tile.
         let err = merge_bands_with_options(
             std::slice::from_ref(&band),
             &out,
@@ -8954,11 +8915,9 @@ mod tests {
         crate::archive_index::assert_header_zooms_match_tiles(&out);
     }
 
-    /// A band archive with no usable bounds used to vanish from the merged
-    /// union without a trace -- only a global warning fired, and only when
-    /// EVERY band lacked bounds. Now the report names which band(s) were
-    /// dropped, and the union still reflects every band that did carry
-    /// bounds.
+    /// A band archive with no usable bounds must not vanish from the merged
+    /// union without a trace: the report names which band(s) were dropped, and
+    /// the union still reflects every band that did carry bounds.
     #[test]
     fn band_without_usable_bounds_is_reported() {
         let dir = tempfile::tempdir().unwrap();
@@ -9007,9 +8966,8 @@ mod tests {
         assert!((h.max_lon - 0.0).abs() < 1e-6, "max_lon {}", h.max_lon);
     }
 
-    /// A corrupt `json_metadata_length` used to index the file slice unchecked
-    /// and panic: "range end index 100278 out of range for slice of length
-    /// 300". A library function must not panic on untrusted input.
+    /// A corrupt `json_metadata_length` must not index the file slice unchecked
+    /// and panic. A library function must not panic on untrusted input.
     #[test]
     fn corrupt_metadata_length_errors_instead_of_panicking() {
         let dir = tempfile::tempdir().unwrap();
@@ -9082,7 +9040,7 @@ mod tests {
 
     /// S1-1, the big-leaf half: a root full of pointers at *one* leaf body.
     /// Each pointer costs ~5 bytes on disk and yields a whole leaf's worth of
-    /// entries, so a ~50 KB file used to accumulate entries until the process
+    /// entries, so a ~50 KB file could accumulate entries until the process
     /// died. The entry budget is spent before the entries are kept.
     #[test]
     fn hostile_leaf_flattening_is_capped_in_the_pyramid_reader() {
