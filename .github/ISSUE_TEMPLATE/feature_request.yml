@@ -42,6 +42,24 @@ body:
     validations:
       required: false
 
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      description: >
+        Your best guess. Go one level up when the harm is silent and you
+        confirmed it. A workaround counts only when the error message, the CLI
+        help, or the docs mention it. A run that can't finish on ordinary data
+        is a failure, not a slowdown. Maintainers set the matching label, and
+        agents label the issues they file.
+      options:
+        - "P0: ordinary data fails or comes out wrong, with no documented workaround"
+        - "P1: ordinary data fails or comes out wrong, with a documented workaround"
+        - "P2: slow, fails on a narrow trigger, or gives a weak diagnostic"
+        - "P3: crafted or hostile input, a nit, or cleanup"
+    validations:
+      required: false
+
   - type: textarea
     id: additional
     attributes:

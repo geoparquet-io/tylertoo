@@ -126,8 +126,8 @@ untraced paths unknown.
 - **Measure little.** Start with one representative case. Reuse a recorded
   benchmark when nothing it measures has changed, and say which benchmark
   needs a rerun, and why, before you propose one.
-- **Never push to `main`**, force-push a shared branch, or merge without
-  passing CI.
+- **Never push to `main`**, force-push a shared branch, merge without
+  passing CI, or bypass the pre-commit hook with `--no-verify`.
 
 ## Pitfalls
 

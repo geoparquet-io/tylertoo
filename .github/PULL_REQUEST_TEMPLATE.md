@@ -2,6 +2,8 @@
 
 <!-- What does this change, and why is it needed? -->
 
+<!-- Only if this PR fixes all of the issue. Otherwise, write "Part of #". -->
+
 Closes #
 
 ## Concept owner / sites
