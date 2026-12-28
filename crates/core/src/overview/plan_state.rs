@@ -98,7 +98,7 @@ use tylertoo_io::IpcFileWriter as FileWriter;
 use crate::input_set::{ConvertSource, RowGroupSelection};
 
 use super::assign::FeatureKind;
-use super::cluster::{CategoryCounts, ClusterEntry, ClusterTables};
+use super::cluster::{CategoryCounts, ClusterTable, ClusterTables};
 use super::convert::CoalesceTable;
 use super::convert::{ConvertError, ConvertOptions};
 use super::junction::JunctionNodes;
@@ -802,11 +802,20 @@ pub(super) fn rebase_plan_for_shard(
 
 /// Re-key a row-keyed side table onto the shard's stream, dropping the rows
 /// the shard does not read.
-fn rekey<V>(table: &mut HashMap<usize, V>, runs: &[KeptRun]) {
-    *table = table
-        .drain()
-        .filter_map(|(row, v)| shard_row(runs, row).map(|r| (r, v)))
-        .collect();
+fn rekey(table: &mut ClusterTable, runs: &[KeptRun]) {
+    let mut kept = ClusterTable::default();
+    for (row, e) in table.iter() {
+        // Runs keep the order of the rows.
+        if let Some(row) = shard_row(runs, row) {
+            kept.push(
+                row,
+                e.point_count,
+                e.aggregates.iter().copied(),
+                e.categories,
+            );
+        }
+    }
+    *table = kept;
 }
 
 /// Map a plan-stream row index into the shard's stream, or `None` when the
@@ -1382,8 +1391,8 @@ impl ConvertPlan {
         let stride = self
             .cluster_tables
             .as_ref()
-            .and_then(|t| t.iter().flat_map(|m| m.values()).next())
-            .map_or(0, |e| e.aggregates.len());
+            .and_then(|t| t.iter().flat_map(ClusterTable::iter).next())
+            .map_or(0, |(_, e)| e.aggregates.len());
         let meta = PlanMeta {
             version: self.version,
             fingerprint: self.fingerprint.clone(),
@@ -1406,17 +1415,11 @@ impl ConvertPlan {
             .map_err(|e| super::convert::InvalidOption::save_plan(format!("--save-plan: {e}")))?;
         let schema = Arc::new(plan_schema(meta_json));
 
-        // Cluster tables flattened and sorted by (level, row) so the artifact
-        // is deterministic: the source is a HashMap per level.
-        let mut cluster: Vec<(u32, u64, &ClusterEntry)> = Vec::new();
-        if let Some(tables) = &self.cluster_tables {
-            for (level, table) in tables.iter().enumerate() {
-                for (row, entry) in table {
-                    cluster.push((level as u32, *row as u64, entry));
-                }
-            }
-            cluster.sort_by_key(|&(l, r, _)| (l, r));
-        }
+        // By (level, row).
+        let clusters = || {
+            let tables = self.cluster_tables.iter().flatten().enumerate();
+            tables.flat_map(|(level, t)| t.iter().map(move |(row, e)| (level, row, e)))
+        };
 
         let columns: Vec<arrow_array::ArrayRef> = vec![
             list_col!(UInt8Builder::new(), true, |b: &mut LargeListBuilder<
@@ -1454,8 +1457,8 @@ impl ConvertPlan {
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(l, _, _) in &cluster {
-                        b.values().append_value(l);
+                    for (l, _, _) in clusters() {
+                        b.values().append_value(l as u32);
                     }
                 }
             ),
@@ -1463,8 +1466,8 @@ impl ConvertPlan {
                 UInt64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt64Builder>| {
-                    for &(_, r, _) in &cluster {
-                        b.values().append_value(r);
+                    for (_, r, _) in clusters() {
+                        b.values().append_value(r as u64);
                     }
                 }
             ),
@@ -1472,7 +1475,7 @@ impl ConvertPlan {
                 Int64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Int64Builder>| {
-                    for &(_, _, e) in &cluster {
+                    for (_, _, e) in clusters() {
                         b.values().append_value(e.point_count);
                     }
                 }
@@ -1481,8 +1484,8 @@ impl ConvertPlan {
                 Float64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Float64Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for v in &e.aggregates {
+                    for (_, _, e) in clusters() {
+                        for v in e.aggregates {
                             b.values().append_option(*v);
                         }
                     }
@@ -1492,9 +1495,8 @@ impl ConvertPlan {
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(_, _, e) in &cluster {
-                        b.values()
-                            .append_value(e.categories.as_slice().len() as u32);
+                    for (_, _, e) in clusters() {
+                        b.values().append_value(e.categories.len() as u32);
                     }
                 }
             ),
@@ -1502,8 +1504,8 @@ impl ConvertPlan {
                 UInt32Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<UInt32Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for &(slot, _) in e.categories.as_slice() {
+                    for (_, _, e) in clusters() {
+                        for &(slot, _) in e.categories {
                             b.values().append_value(slot);
                         }
                     }
@@ -1513,8 +1515,8 @@ impl ConvertPlan {
                 Int64Builder::new(),
                 self.cluster_tables.is_some(),
                 |b: &mut LargeListBuilder<Int64Builder>| {
-                    for &(_, _, e) in &cluster {
-                        for &(_, n) in e.categories.as_slice() {
+                    for (_, _, e) in clusters() {
+                        for &(_, n) in e.categories {
                             b.values().append_value(n);
                         }
                     }
@@ -1743,8 +1745,8 @@ impl ConvertPlan {
         // closed: `carriers` is bounded by `meta.num_levels` in
         // `rebuild_carriers`; the coalesce sections are length-matched against
         // each other in `rebuild_chains`; the rows both name are checked
-        // below; the cluster sections are length-matched in
-        // `rebuild_cluster_tables` and only key a `HashMap` by row. Polygon
+        // below; the cluster sections are length-matched and in order in
+        // `rebuild_cluster_tables`, and only looked up by row. Polygon
         // `areas` never reach the artifact — they are consumed into `carriers`
         // before the plan is built.
         if let Some(kinds) = &kinds {
@@ -2083,8 +2085,11 @@ fn rebuild_cluster_tables(
             ),
         ));
     }
+    if !(levels.iter().zip(&rows)).is_sorted_by(|a, b| a < b) {
+        return Err(plan_err(path, "holds cluster entries out of order"));
+    }
     let mut categories = rebuild_cluster_categories(batch, meta, &counts, path)?.into_iter();
-    let mut tables: ClusterTables = vec![HashMap::new(); meta.num_levels];
+    let mut tables: ClusterTables = vec![ClusterTable::default(); meta.num_levels];
     for (i, ((&level, &row), &point_count)) in levels
         .iter()
         .zip(rows.iter())
@@ -2101,16 +2106,11 @@ fn rebuild_cluster_tables(
                 ),
             )
         })?;
-        table.insert(
-            row as usize,
-            ClusterEntry {
-                point_count,
-                // In range: `aggs.len() == levels.len() * stride` exactly,
-                // and `i < levels.len()`.
-                aggregates: aggs[i * stride..(i + 1) * stride].to_vec(),
-                categories: categories.next().unwrap_or_default(),
-            },
-        );
+        let counts = categories.next().unwrap_or_default();
+        // In range: `aggs.len() == levels.len() * stride` exactly, and
+        // `i < levels.len()`.
+        let aggregates = aggs[i * stride..(i + 1) * stride].iter().copied();
+        table.push(row as usize, point_count, aggregates, counts.as_slice());
     }
     Ok(tables)
 }
@@ -2232,6 +2232,7 @@ fn rebuild_chains(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[cfg(feature = "remote")]
     fn remote_plan_roundtrip(rewrite: bool, listed: bool) {
@@ -2465,6 +2466,16 @@ mod tests {
         .unwrap()
     }
 
+    type Cluster<'a> = (usize, i64, &'a [Option<f64>], &'a [(u32, i64)]);
+
+    fn clusters(entries: &[Cluster<'_>]) -> ClusterTable {
+        let mut table = ClusterTable::default();
+        for &(row, count, aggregates, categories) in entries {
+            table.push(row, count, aggregates.iter().copied(), categories);
+        }
+        table
+    }
+
     fn tiny_plan() -> ConvertPlan {
         ConvertPlan {
             version: PLAN_FORMAT_VERSION,
@@ -2486,26 +2497,12 @@ mod tests {
             ]),
             carriers: vec![vec![3, 7].into(), vec![].into(), vec![1].into()],
             cluster_tables: Some(vec![
-                HashMap::from([
-                    (
-                        5,
-                        ClusterEntry {
-                            point_count: 3,
-                            aggregates: vec![Some(1.5), None],
-                            categories: CategoryCounts::from_pairs(vec![(0, 1), (2, 2)]).unwrap(),
-                        },
-                    ),
-                    (
-                        2,
-                        ClusterEntry {
-                            point_count: 7,
-                            aggregates: vec![None, Some(-2.25)],
-                            categories: CategoryCounts::from_pairs(vec![(1, 7)]).unwrap(),
-                        },
-                    ),
+                clusters(&[
+                    (2, 7, &[None, Some(-2.25)], &[(1, 7)]),
+                    (5, 3, &[Some(1.5), None], &[(0, 1), (2, 2)]),
                 ]),
-                HashMap::new(),
-                HashMap::new(),
+                ClusterTable::default(),
+                ClusterTable::default(),
             ]),
             cluster_categories: Some(vec!["a".into(), "b".into(), "other".into()]),
             chains: Some(tiny_chains()),
@@ -2591,6 +2588,87 @@ mod tests {
         assert_eq!(plan, back);
     }
 
+    proptest! {
+        /// #980: any cluster tables come back from a plan as they went in, and
+        /// a shard finds the clusters of its rows, and no others, at the rows'
+        /// new places.
+        #[test]
+        fn cluster_tables_survive_a_plan_and_a_shard(
+            levels in prop::collection::vec(
+                prop::collection::btree_map(
+                    0usize..9,
+                    (
+                        prop::array::uniform2(prop::option::of(-1e9..1e9f64)),
+                        prop::array::uniform3(1i64..5),
+                    ),
+                    0..9,
+                ),
+                3,
+            ),
+            specs in 0usize..=2,
+            with_categories in any::<bool>(),
+            kept in prop::array::uniform3(any::<bool>()),
+        ) {
+            let tables: ClusterTables = levels
+                .iter()
+                .map(|level| {
+                    let mut table = ClusterTable::default();
+                    for (&row, (aggregates, counts)) in level {
+                        let categories = [(0, counts[0]), (1, counts[1]), (2, counts[2])];
+                        table.push(
+                            row,
+                            counts.iter().sum(),
+                            aggregates[..specs].iter().copied(),
+                            if with_categories { &categories } else { &[] },
+                        );
+                    }
+                    table
+                })
+                .collect();
+            let plan = ConvertPlan {
+                cluster_tables: Some(tables),
+                cluster_categories: with_categories
+                    .then(|| vec!["a".into(), "b".into(), "other".into()]),
+                ..tiny_plan()
+            };
+            let f = tempfile::NamedTempFile::new().unwrap();
+            plan.save(f.path()).unwrap();
+            let back = ConvertPlan::load(f.path()).unwrap();
+            prop_assert_eq!(&back, &plan);
+
+            // Row groups of 3 rows each.
+            let mut runs = Vec::new();
+            let mut rows = Vec::new();
+            for group in (0..3).filter(|&g| kept[g]) {
+                let (plan_base, len) = (group * 3, 3);
+                runs.push(KeptRun { plan_base, shard_base: rows.len(), len });
+                rows.extend(plan_base..plan_base + len);
+            }
+            for table in back.cluster_tables.unwrap() {
+                let mut shard = table.clone();
+                rekey(&mut shard, &runs);
+                for (row, &global) in rows.iter().enumerate() {
+                    prop_assert_eq!(shard.get(row), table.get(global));
+                }
+                let moved = rows.iter().filter(|&&g| table.get(g).is_some()).count();
+                prop_assert_eq!(shard.len(), moved);
+            }
+        }
+    }
+
+    /// The tables are searched, so a plan whose rows go back is refused.
+    #[test]
+    fn plan_with_cluster_rows_out_of_order_is_refused() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let mut plan = tiny_plan();
+        let tables = plan.cluster_tables.as_mut().unwrap();
+        let entry: Cluster<'_> = (5, 3, &[None, None], &[(0, 3)]);
+        tables[0] = clusters(&[entry, entry]);
+        plan.save(f.path()).unwrap();
+        let err = load_err(f.path());
+        assert!(err.contains("out of order"), "{err}");
+    }
+
     /// #827 review: a saved plan whose category counts miss an entry's
     /// `point_count` is refused, not written into a file that breaks §12.3.1.
     #[test]
@@ -2598,8 +2676,7 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         let mut plan = tiny_plan();
         let tables = plan.cluster_tables.as_mut().unwrap();
-        tables[0].get_mut(&5).unwrap().categories =
-            CategoryCounts::from_pairs(vec![(0, 1)]).unwrap();
+        tables[0] = clusters(&[(5, 3, &[None, None], &[(0, 1)])]);
         plan.save(f.path()).unwrap();
         let err = load_err(f.path());
         assert!(err.contains("point_count"), "{err}");

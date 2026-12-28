@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field};
 use geo::{Geometry, Point};
 use proptest::prelude::*;
 
-use super::cluster::{AccumulateOp, AccumulateSpec};
+use super::cluster::{AccumulateOp, AccumulateSpec, ClusterTable};
 use super::convert::{
     convert_to_overviews, write_convert_plan, ConvertError, ConvertOptions, LevelPlan,
 };
@@ -225,8 +225,12 @@ fn a_plan_with_a_sum_past_64_bits_is_refused() {
     };
     write_convert_plan(path("in"), &save).unwrap();
     let mut plan = ConvertPlan::load(&path("plan")).unwrap();
-    for entry in (plan.cluster_tables.iter_mut().flatten()).flat_map(|t| t.values_mut()) {
-        entry.aggregates[0] = Some(i64::MAX as f64);
+    for table in plan.cluster_tables.iter_mut().flatten() {
+        let mut past = ClusterTable::default();
+        for (row, e) in table.iter() {
+            past.push(row, e.point_count, [Some(i64::MAX as f64)], e.categories);
+        }
+        *table = past;
     }
     plan.save(&path("plan")).unwrap();
     let replay = ConvertOptions {

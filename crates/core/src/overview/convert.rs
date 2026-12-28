@@ -44,7 +44,7 @@ use super::assign::{
 };
 use super::cluster::{
     build_cluster_tables_summing, verify_sum_invariant, AccumulateSpec, ClusterEntry, ClusterSums,
-    ClusterTables, POINT_COUNT_COLUMN,
+    ClusterTable, ClusterTables, POINT_COUNT_COLUMN,
 };
 use super::coalesce::{
     coalesce_level_lines_with, CoalesceParams, ExactChains, BOUNDED_COALESCE_MAX_LEVEL_ROWS,
@@ -2506,7 +2506,7 @@ pub enum ConvertError {
         bytes_per_row: u64,
         /// Whether that path is the streamed one, not the feature table.
         streamed: bool,
-        /// Whether `--cluster` raised the table path's price.
+        /// Whether what `--cluster` sums up raised the table path's price.
         clustered: bool,
         /// Probed hard cgroup limit.
         limit_bytes: u64,
@@ -4447,8 +4447,8 @@ pub(super) fn refuse_sum_overflow(
             DataType::UInt64 => u64::MAX as f64,
             _ => continue,
         };
-        let mut sums = tables.iter().flat_map(HashMap::values);
-        if sums.any(|e| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
+        let mut entries = tables.iter().flat_map(ClusterTable::iter);
+        if entries.any(|(_, e)| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
             return Err(ConvertError::AccumulateSumOverflow {
                 name: descriptor.data_name(&spec.column),
                 data_type: data_type.to_string(),
@@ -5712,10 +5712,12 @@ impl Pass1Price {
         holds: "the first-pass feature table at its largest",
     };
 
-    /// The table path with `--cluster`: the cluster tables take the run to about
-    /// 275 B/row (1,580 MiB at 5M points, 10,733 MiB at 40M). 7 × 42 = 294.
+    /// The table path with `--cluster` and what it sums up: two attributes and
+    /// the category counts took 40M points to 6,276 MiB, 164 B/row (#980).
+    /// 4 × 42 = 168. Counting the points alone costs no more than
+    /// [`TABLE`](Self::TABLE): 2,427 MiB there, and 2,368 without clusters.
     pub(super) const CLUSTERED: Self = Self {
-        factor: 7.0,
+        factor: 4.0,
         ..Self::TABLE
     };
 
@@ -6959,7 +6961,7 @@ pub(super) fn apply_cluster_columns(
     batch: RecordBatch,
     out_schema: &Schema,
     global_indices: &[usize],
-    table: Option<&HashMap<usize, ClusterEntry>>,
+    table: Option<&ClusterTable>,
     (acc_cols, category_col): (&[usize], Option<usize>),
 ) -> Result<RecordBatch, ConvertError> {
     use arrow_array::Int64Array;
@@ -6972,23 +6974,27 @@ pub(super) fn apply_cluster_columns(
             arrow_cast::cast(&columns[col_idx], out_schema.field(col_idx).data_type())?;
     }
 
+    let mut cursor = 0;
+    let clusters: Vec<Option<ClusterEntry<'_>>> = global_indices
+        .iter()
+        .map(|&g| table.and_then(|t| t.find(g, &mut cursor).map(|slot| t.entry(slot))))
+        .collect();
+
     // Overwrite accumulate columns for clustered rows.
-    if let Some(table) = table {
-        for (s, &col_idx) in acc_cols.iter().enumerate() {
-            let overrides: Vec<Option<f64>> = global_indices
-                .iter()
-                .map(|g| table.get(g).and_then(|e| e.aggregates[s]))
-                .collect();
-            if overrides.iter().any(|o| o.is_some()) {
-                columns[col_idx] = overwrite_numeric_column(&columns[col_idx], &overrides)?;
-            }
+    for (s, &col_idx) in acc_cols.iter().enumerate() {
+        let overrides: Vec<Option<f64>> = clusters
+            .iter()
+            .map(|c| c.and_then(|e| e.aggregates[s]))
+            .collect();
+        if overrides.iter().any(|o| o.is_some()) {
+            columns[col_idx] = overwrite_numeric_column(&columns[col_idx], &overrides)?;
         }
     }
 
     // Append point_count (1 for singletons / non-points / canonical rows).
-    let counts: Vec<i64> = global_indices
+    let counts: Vec<i64> = clusters
         .iter()
-        .map(|g| table.and_then(|t| t.get(g)).map_or(1, |e| e.point_count))
+        .map(|c| c.map_or(1, |e| e.point_count))
         .collect();
     columns.push(Arc::new(Int64Array::from(counts)));
     if let Some(col) = category_col {
@@ -6996,8 +7002,7 @@ pub(super) fn apply_cluster_columns(
             &batch,
             &out_schema.fields()[columns.len()..],
             col,
-            global_indices,
-            table,
+            &clusters,
         );
         columns.extend(slots);
     }
@@ -7011,8 +7016,7 @@ fn category_count_columns(
     batch: &RecordBatch,
     slot_fields: &[Arc<Field>],
     col: usize,
-    global_indices: &[usize],
-    table: Option<&HashMap<usize, ClusterEntry>>,
+    clusters: &[Option<ClusterEntry<'_>>],
 ) -> Vec<Arc<dyn Array>> {
     use arrow_array::builder::Int64Builder;
     use arrow_array::cast::AsArray;
@@ -7040,12 +7044,12 @@ fn category_count_columns(
     // copy of every column (review: 16 B/row/slot on top of the arrays).
     let mut builders: Vec<Int64Builder> = slot_fields
         .iter()
-        .map(|_| Int64Builder::with_capacity(global_indices.len()))
+        .map(|_| Int64Builder::with_capacity(clusters.len()))
         .collect();
     let mut singleton = [(0u32, 1i64)];
-    for (row, g) in global_indices.iter().enumerate() {
-        let counts: &[(u32, i64)] = match table.and_then(|t| t.get(g)) {
-            Some(e) if !e.categories.as_slice().is_empty() => e.categories.as_slice(),
+    for (row, cluster) in clusters.iter().enumerate() {
+        let counts: &[(u32, i64)] = match cluster {
+            Some(e) if !e.categories.is_empty() => e.categories,
             _ => match value_at(row)
                 .and_then(|v| slot_of.get(v).copied())
                 .or(other)

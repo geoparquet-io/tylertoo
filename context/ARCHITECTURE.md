@@ -1127,8 +1127,8 @@ build, on a 192 GiB box; it ran on 360 GiB. The feature table was 64 B/row
 then, and a budget priority table (40 B/feature, gone since #565) and several
 levels' grids came on top. The table is 25–42 B/row now, and the assignment
 adds up to about 40 B/row beside it (#930). The preflight prices the table
-path at 42 B/row × 2.5 (× 7 with `--cluster`, whose tables hold about
-275 B/row) and refuses a run only for the 25 B/row it cannot do
+path at 42 B/row × 2.5 (× 4 when clusters sum attributes or count
+categories, which took about 164 B/row, #980) and refuses a run only for the 25 B/row it cannot do
 without. No run at that scale has checked it.
 
 The acceptance test is `crates/core/tests/shard_merge_parity.rs`: coarse + N

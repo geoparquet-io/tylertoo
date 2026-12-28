@@ -68,8 +68,8 @@ at least one batch. The writer needs up to 4 encodes, pool permitting.
 Export needs at least one partition, which contains whole tiles. These
 floors can exceed a small allowance. Pass-1 preflight uses `Pass1Price` for
 the selected path: `streamed_bytes_per_row` × 1.5 for streamed row tables and
-working maps, or 42 B/row × 2.5 for the table path (× 7 with `--cluster`,
-whose tables hold about 275 B/row). It warns when that estimate
+working maps, or 42 B/row × 2.5 for the table path (× 4 when clusters
+sum attributes or count categories, which took about 164 B/row). It warns when that estimate
 exceeds probed memory. It fails only when what the path cannot run without
 (25 B/row for the table) exceeds a hard
 cgroup limit and no

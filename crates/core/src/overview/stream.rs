@@ -40,7 +40,7 @@ use super::assign::{
     NO_ENTRY_LEVEL,
 };
 use super::assign_stream::{AssignPath, ChunkRef, StreamAssigned, StreamAssigner};
-use super::cluster::ClusterTables;
+use super::cluster::{ClusterTable, ClusterTables};
 use super::coalesce::{
     chain_stage_resident_bytes, collected_line_bytes, CoalesceInput, ExactChains,
     CHAIN_STAGE_TRANSIENT_FACTOR,
@@ -1879,10 +1879,13 @@ fn resolve_winner_tables(
         })
         .unzip();
     let cluster_tables: Option<ClusterTables> = if options.cluster {
-        let acc_feat: Vec<Vec<Option<f64>>> = acc_values
-            .iter()
-            .map(|vals| features.indices().map(|i| vals[i]).collect())
-            .collect();
+        // The columns are by row, which a feature's position is unless a row
+        // was skipped. One column's copy at a time.
+        let by_feature = |vals: Vec<Option<f64>>| match features.len() == vals.len() {
+            true => vals,
+            false => features.indices().map(|i| vals[i]).collect(),
+        };
+        let acc_feat: Vec<Vec<Option<f64>>> = acc_values.into_iter().map(by_feature).collect();
         Some(super::convert::build_verified_cluster_tables(
             features,
             &feat_min_levels,
@@ -1894,7 +1897,6 @@ fn resolve_winner_tables(
     } else {
         None
     };
-    drop(acc_values);
     drop(category_slots);
 
     // Coalescing (Q3): keep the per-row kinds (1 byte/row — line rows bypass
@@ -2371,7 +2373,11 @@ fn preflight_with_memory_limit(
             (selected_row_groups.as_ref(), selected_rows),
         )?;
         let price = match &assign {
-            AssignPath::Table(_) if options.cluster => super::convert::Pass1Price::CLUSTERED,
+            AssignPath::Table(_)
+                if !options.accumulate.is_empty() || options.cluster_categories.is_some() =>
+            {
+                super::convert::Pass1Price::CLUSTERED
+            }
             AssignPath::Table(_) => super::convert::Pass1Price::TABLE,
             AssignPath::Streamed {
                 bytes_per_row,
@@ -3031,8 +3037,8 @@ fn load_plan_state(
         let want = options.accumulate.len();
         if let Some(got) = tables
             .iter()
-            .flat_map(|t| t.values())
-            .map(|e| e.aggregates.len())
+            .flat_map(ClusterTable::iter)
+            .map(|(_, e)| e.aggregates.len())
             .find(|&n| n != want)
         {
             return Err(super::convert::InvalidOption::plan(format!(
@@ -6762,17 +6768,21 @@ pub(super) mod tests {
         .expect("a --bbox extract must never hard-error on an upper-bound row count");
     }
 
-    /// #930: the cluster tables cost several times the feature table, so a
-    /// `--cluster` run is priced higher than the same run without. The limit
-    /// is 2,200 MiB for 20M rows, scaled to the fixture's 10; that run was
-    /// OOM-killed.
+    /// #980: clusters that only count are priced as the plain table, and
+    /// those that sum an attribute higher. The limit is 2,200 MiB for 20M
+    /// rows, scaled to the fixture's 10.
     #[test]
-    fn preflight_prices_clusters_above_the_plain_table() {
+    fn preflight_prices_cluster_sums_above_the_plain_table() {
+        use super::super::cluster::{AccumulateOp, AccumulateSpec};
         use super::super::convert::Pass1MemoryOutcome::{Fits, Warned};
         let (_input, source, options) = preflight_fixture();
         let clustered = ConvertOptions {
             cluster: true,
             ..options.clone()
+        };
+        let summing = ConvertOptions {
+            accumulate: vec![AccumulateSpec::new("rank", AccumulateOp::Sum)],
+            ..clustered.clone()
         };
         let run = |options, bytes| {
             preflight_with_memory_limit(
@@ -6787,10 +6797,11 @@ pub(super) mod tests {
         };
         let limit = (2_200 << 20) / 2_000_000;
         assert_eq!(run(&options, limit).unwrap(), Fits);
-        assert_eq!(run(&clustered, limit).unwrap(), Warned);
-        assert_eq!(run(&clustered, 3 * limit).unwrap(), Fits);
-        let refusal = run(&clustered, 1).unwrap_err().to_string();
-        assert!(refusal.contains("; × 7 ="), "{refusal}");
+        assert_eq!(run(&clustered, limit).unwrap(), Fits);
+        assert_eq!(run(&summing, limit).unwrap(), Warned);
+        assert_eq!(run(&summing, 2 * limit).unwrap(), Fits);
+        let refusal = run(&summing, 1).unwrap_err().to_string();
+        assert!(refusal.contains("; × 4 ="), "{refusal}");
     }
 
     // `Option` because every call site feeds an `Option<MemoryLimit>` parameter.

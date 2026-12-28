@@ -538,7 +538,7 @@ proptest! {
             prop_assert!(finest_table.is_empty(), "canonical level table must be empty");
         }
         for (level, table) in tables.iter().enumerate() {
-            for (&idx, entry) in table {
+            for (idx, entry) in table.iter() {
                 let f = &feats[idx]; // index == position by construction
                 prop_assert_eq!(f.kind, FeatureKind::Point, "only points cluster");
                 prop_assert!(
