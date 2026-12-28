@@ -38,6 +38,9 @@ fn once(layout: Layout) -> FileShape {
 }
 
 fn joined(schema: &SchemaRef, batches: &[RecordBatch]) -> RecordBatch {
+    if batches.is_empty() {
+        return RecordBatch::new_empty(schema.clone());
+    }
     tylertoo_io::concat_delivered(schema, batches).unwrap()
 }
 
