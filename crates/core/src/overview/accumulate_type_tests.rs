@@ -15,6 +15,7 @@ use super::convert::{
     convert_to_overviews, write_convert_plan, ConvertError, ConvertOptions, LevelPlan,
 };
 use super::levels_support::Levels;
+use super::plan_state::ConvertPlan;
 use crate::error::{Classify, ErrorKind};
 
 /// Points close enough to be one cluster at every zoom of [`options`] but the
@@ -208,6 +209,35 @@ fn a_sum_past_64_bits_is_refused() {
     assert_eq!(extreme("high"), [Some(i128::from(i64::MAX))]);
     assert_eq!(extreme("low"), [Some(i128::from(i64::MIN))]);
     assert_eq!(extreme("unsigned"), [Some(i128::from(u64::MAX))]);
+}
+
+/// A plan may hold a sum that no check has seen, from a build before #974.
+#[test]
+fn a_plan_with_a_sum_past_64_bits_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let values = column(&DataType::Int64, &[Some(1); 3]);
+    write(&path("in"), vec![("n", values)]);
+    let sum = options(&[("n", AccumulateOp::Sum)]);
+    let save = ConvertOptions {
+        save_plan: Some(path("plan")),
+        ..sum.clone()
+    };
+    write_convert_plan(path("in"), &save).unwrap();
+    let mut plan = ConvertPlan::load(&path("plan")).unwrap();
+    for entry in (plan.cluster_tables.iter_mut().flatten()).flat_map(|t| t.values_mut()) {
+        entry.aggregates[0] = Some(i64::MAX as f64);
+    }
+    plan.save(&path("plan")).unwrap();
+    let replay = ConvertOptions {
+        plan: Some(path("plan")),
+        ..sum
+    };
+    let err = convert_to_overviews(path("in"), path("out"), &replay).unwrap_err();
+    assert!(
+        matches!(&err, ConvertError::AccumulateSumOverflow { name, .. } if name == "n"),
+        "{err:?}"
+    );
 }
 
 /// An integer type, and nullable values over all of it: of 64 bits, those

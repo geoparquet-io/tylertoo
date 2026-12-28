@@ -2755,7 +2755,7 @@ fn resolve_plan_state(
             load_plan_state(
                 path,
                 fingerprint.expect("captured for --plan"),
-                options,
+                (inputs.descriptor, options),
                 inputs.source,
                 inputs.selected_row_groups,
                 diagnostics,
@@ -2947,7 +2947,7 @@ fn count_kinds(features: &FeatureTable) -> (usize, usize, usize) {
 fn load_plan_state(
     path: &Path,
     current: Fingerprint,
-    options: &ConvertOptions,
+    (descriptor, options): (&crate::resolved_schema::ResolvedSchema, &ConvertOptions),
     source: &ConvertSource,
     selected_row_groups: Option<&RowGroupSelection>,
     diagnostics: &crate::diagnostics::Diagnostics,
@@ -3041,6 +3041,7 @@ fn load_plan_state(
                 path.display(),
             )));
         }
+        super::convert::refuse_sum_overflow(tables, descriptor, options)?;
     }
     if plan.counts.len() != plan.level_specs.len() || plan.finest >= plan.level_specs.len() {
         return Err(super::convert::InvalidOption::plan(format!(

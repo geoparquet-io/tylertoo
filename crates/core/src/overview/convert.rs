@@ -4425,7 +4425,7 @@ pub(super) fn build_verified_cluster_tables(
 }
 
 /// Refuse a sum that its 64-bit column cannot hold (#974).
-fn refuse_sum_overflow(
+pub(super) fn refuse_sum_overflow(
     tables: &ClusterTables,
     descriptor: &crate::resolved_schema::ResolvedSchema,
     options: &ConvertOptions,
