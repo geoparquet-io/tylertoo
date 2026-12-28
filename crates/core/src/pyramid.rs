@@ -453,7 +453,10 @@ pub enum BandSpecError {
         max_zoom: u8,
     },
     /// The `RES` of a `SYSTEM@RES` is not a `u8`.
-    #[error("band {spec:?}: the cell resolution after '@' must be a whole number")]
+    #[error(
+        "band {spec:?}: '@' must be followed by a resolution of the cell system; \
+         an input whose name starts this way needs a path prefix, such as ./h3@4"
+    )]
     #[non_exhaustive]
     BadCellResolution {
         /// The spec.
@@ -788,21 +791,6 @@ fn validate_bands_with_diagnostics(
             }
         }
     }
-    for (band, system, res) in (bands.iter())
-        .filter_map(|b| Some((b, b.cells?, b.cell_resolution?)))
-        .filter(|(b, system, res)| *res > system.finest_drawn(b.min_zoom))
-    {
-        let whole = (band.min_zoom..=band.max_zoom).find(|&z| res <= system.finest_drawn(z));
-        diagnostics.warn(format!(
-            "band {}: {}@{res} cells can be too small to draw {}, and tiles leave out \
-             those that are; use a resolution of at most {} for z{}",
-            band_label(band),
-            system.name(),
-            whole.map_or("at its zooms".to_string(), |z| format!("below z{z}")),
-            system.finest_drawn(band.min_zoom),
-            band.min_zoom,
-        ));
-    }
     // A gap is legal — the caller may not want those zooms — but it is
     // rarely deliberate, and the merged archive cannot express it: the
     // header and `vector_layers` span min..max, so a client honouring
@@ -852,7 +840,9 @@ pub fn parse_bands<S: AsRef<str>>(specs: &[S]) -> Result<Vec<Band>, String> {
         .map(|s| Band::parse(s.as_ref()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    validate_bands(&bands).map_err(|e| e.to_string())?;
+    // The build validates again, and logs what it finds.
+    let silent = crate::diagnostics::Diagnostics::silent();
+    validate_bands_with_diagnostics(&bands, &silent).map_err(|e| e.to_string())?;
     for (spec, band) in specs.iter().zip(&bands) {
         check_band_input_exists(spec.as_ref(), band)?;
     }
@@ -2297,7 +2287,7 @@ fn build_pyramid_validated(
         .collect();
     warn_pairs(&source_involved, diagnostics);
 
-    check_cell_bands(bands, &kinds, opts)?;
+    check_cell_bands(bands, &kinds, opts, diagnostics)?;
 
     // #514: validate every pre-tiled Archive band's declared zoom range now,
     // before any Source band below is tiled. The equivalent check inside
@@ -2425,9 +2415,17 @@ fn build_pyramid_validated(
         let (archive, retained) = match band.cells {
             None => tile(&band.input, range, &opts.convert, export, &mut held)?,
             Some(system) => {
-                // #332: one cell table per zoom, each tiled verbatim at its
-                // own zoom, then stitched into the band's one archive.
-                let tables = (band.min_zoom..=band.max_zoom)
+                // #332: one cell table per zoom, or one for the zooms that
+                // share a fixed resolution, each tiled verbatim at its own
+                // zooms, then stitched into the band's one archive.
+                let (spans, drawn) = match band.cell_resolution {
+                    Some(_) => (vec![range], (band.max_zoom, band.max_zoom)),
+                    None => (
+                        (band.min_zoom..=band.max_zoom).map(|z| (z, z)).collect(),
+                        range,
+                    ),
+                };
+                let tables = (spans.iter())
                     .map(|_| named(".parquet"))
                     .collect::<Result<Vec<_>, _>>()?;
                 let paths: Vec<&Path> = tables.iter().map(|t| &**t).collect();
@@ -2442,7 +2440,7 @@ fn build_pyramid_validated(
                     &source,
                     None,
                     system,
-                    range,
+                    drawn,
                     rollup,
                     &paths,
                     &resources,
@@ -2455,13 +2453,15 @@ fn build_pyramid_validated(
                     .collect::<Result<Vec<_>, _>>()?;
                 cells_lack(band, export, &exports, &held, later, diagnostics)?;
                 let mut zooms = Vec::with_capacity(tables.len());
-                for ((z, table), export) in (band.min_zoom..).zip(&tables).zip(&exports) {
-                    zooms.push((z, tile(table, (z, z), &verbatim, export, &mut held)?));
+                for ((&span, table), export) in spans.iter().zip(&tables).zip(&exports) {
+                    zooms.push((span, tile(table, span, &verbatim, export, &mut held)?));
                 }
                 drop(tables);
                 let parts: Vec<Band> = zooms
                     .iter()
-                    .map(|(z, (a, _))| Band::new(a.to_path_buf(), band.layer.clone(), *z, *z))
+                    .map(|((lo, hi), (a, _))| {
+                        Band::new(a.to_path_buf(), band.layer.clone(), *lo, *hi)
+                    })
                     .collect();
                 let archive = named(".pmtiles")?;
                 diagnostics.extend(merge_bands(&parts, &archive)?.diagnostics);
@@ -2514,6 +2514,7 @@ fn check_cell_bands(
     bands: &[Band],
     kinds: &[BandSource],
     opts: &PyramidOptions,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), PyramidError> {
     // #332: the rollups are a cell band's, and a cell band aggregates a
     // GeoParquet source, never an archive.
@@ -2545,6 +2546,22 @@ fn check_cell_bands(
                 "band {}: a cell band aggregates a GeoParquet source, not a PMTiles archive",
                 band_label(band)
             )));
+        }
+        let (Some(system), Some(res)) = (band.cells, band.cell_resolution) else {
+            continue;
+        };
+        let finest = |zoom| system.finest_drawn(zoom, opts.export.extent);
+        if res > finest(band.min_zoom) {
+            let whole = (band.min_zoom..=band.max_zoom).find(|&z| res <= finest(z));
+            diagnostics.warn(format!(
+                "band {}: {}@{res} cells can be too small to draw {}, and tiles leave out \
+                 those that are; use a resolution of at most {} for z{}",
+                band_label(band),
+                system.name(),
+                whole.map_or("at its zooms".to_string(), |z| format!("below z{z}")),
+                finest(band.min_zoom),
+                band.min_zoom,
+            ));
         }
     }
     Ok(())
@@ -5417,14 +5434,25 @@ mod tests {
         }
         assert!(validate_bands(&[Band::new("p", "l", 0, 1).with_cell_resolution(3)]).is_err());
 
-        // Tiles drop cells more than five zooms finer than they are drawn at.
-        for (spec, warning) in [
-            ("3-5:h3@7:p", None),
-            ("0-5:h3@7:p", Some("below z3")),
-            ("0-1:h3@7:p", Some("at its zooms")),
+        // A cell under a tile unit wide collapses, whatever the tile's extent.
+        let opts = PyramidOptions::default();
+        for (spec, extent, warning) in [
+            ("3-5:h3@7:p", 4096, None),
+            ("0-5:h3@7:p", 4096, Some("at most 5 for z0")),
+            ("0-5:h3@7:p", 4096, Some("below z3")),
+            ("0-1:h3@7:p", 4096, Some("at its zooms")),
+            ("0-5:grid@12:p", 256, Some("below z5")),
+            ("0-5:grid@12:p", 256, Some("at most 7 for z0")),
+            ("1-5:grid@12:p", 4096, None),
         ] {
             let diagnostics = crate::diagnostics::Diagnostics::default();
-            validate_bands_with_diagnostics(&[Band::parse(spec).unwrap()], &diagnostics).unwrap();
+            let band = Band::parse(spec).unwrap();
+            let export = ExportOptions {
+                extent,
+                ..Default::default()
+            };
+            let opts = opts.clone().with_export(export);
+            check_cell_bands(&[band], &[BandSource::Source], &opts, &diagnostics).unwrap();
             let found = diagnostics.snapshot();
             assert_eq!(found.len(), usize::from(warning.is_some()), "{found:?}");
             for (found, want) in found.iter().zip(warning) {

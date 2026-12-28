@@ -205,10 +205,12 @@ impl CellSystem {
         }
     }
 
-    /// The finest resolution whose cells all draw at `zoom`. One past it, some
-    /// are under a tile unit wide and collapse: measured in all four systems.
-    pub(crate) fn finest_drawn(self, zoom: u8) -> u8 {
-        self.resolution(zoom.saturating_add(5))
+    /// The finest resolution whose cells all draw at `zoom` in tiles of
+    /// `extent` units. One past it, some are under a unit wide and collapse:
+    /// measured in all four systems, five zooms finer at an extent of 4096.
+    pub(crate) fn finest_drawn(self, zoom: u8, extent: u32) -> u8 {
+        let finer = extent.max(1).ilog2().saturating_sub(7) as u8;
+        self.resolution(zoom.saturating_add(finer))
     }
 
     /// The id of the cell at `res` holding `(lon, lat)` degrees, or `None`
@@ -863,10 +865,6 @@ pub(crate) fn write_cell_tables(
         cells.bytes(specs, cat_bytes, &[])
     );
     let finest = input_resolution.unwrap_or(u8::MAX);
-    if let Some(res) = rollup.resolution.filter(|&res| res > finest) {
-        let problem = format!("holds cells at resolution {finest}, coarser than the band's @{res}");
-        return Err(bad_ids(rollup, problem));
-    }
     let mut res = rollup.resolution_at(system, max_zoom).min(finest);
     for z in (min_zoom..=max_zoom).rev() {
         let to = rollup.resolution_at(system, z).min(finest);
@@ -1391,6 +1389,16 @@ fn aggregate(
                      cells of one resolution"
                     ),
                 ));
+            }
+            if let (Some((input, _)), Some(res)) = (span, rollup.resolution) {
+                if res > input {
+                    return Err(bad_ids(
+                        rollup,
+                        format!(
+                            "holds cells at resolution {input}, coarser than the band's @{res}"
+                        ),
+                    ));
+                }
             }
             let mut incoming = vec![0usize; SHARDS];
             let mut partial = 0u64;

@@ -200,7 +200,6 @@ render empty. Use [`--work-dir`](cli.md#option-work-dir) to place temporary band
 For cell-table inputs, use [`--cell-column`](cli.md#option-cell-column) to roll rows up by cell ID
 without geometry. If rows represent multiple features, use
 [`--weight-column`](cli.md#option-weight-column) to weight counts, means, and category counts.
-To fix cell resolution across a band, use `SYSTEM@RES`.
 
 ## Memory and speed {#memory}
 

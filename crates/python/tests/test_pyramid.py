@@ -366,8 +366,34 @@ class TestTablesOfCells:
             ids = pa.array([h3_cell(40, [0, 1]), *[None] * nulls], pa.uint64())
             pq.write_table(pa.table({"cell": ids}), tmp_path / f"{name}.parquet")
             bands.append(f"{zooms}:h3:{tmp_path}/{name}.parquet")
-        with pytest.warns(UserWarning, match="skipping 3 of 5 input rows"):
-            tylertoo.pyramid(bands, str(tmp_path / "o.pmtiles"), cell_column="cell")
+        report = tylertoo.pyramid(
+            bands, str(tmp_path / "o.pmtiles"), cell_column="cell"
+        )
+        skipped = [d for d in report["diagnostics"] if "cell_id" in str(d).lower()]
+        assert len(skipped) == 1, report["diagnostics"]
+        numbers = {v for v in skipped[0].values() if isinstance(v, int)}
+        assert numbers == {3, 5}, skipped
+
+    @pytest.mark.parametrize("band", ["0-4:h3@3", "2-4:h3@3"])
+    def test_a_fixed_resolution_is_drawn_at_every_zoom(
+        self, tmp_path: Path, band: str
+    ) -> None:
+        ids = [
+            h3_cell(40, [a, b, c, 0]) for a in (0, 1) for b in (2, 3) for c in (4, 5)
+        ]
+        source, out = tmp_path / "cells.parquet", tmp_path / "o.pmtiles"
+        pq.write_table(pa.table({"cell": ids}), source)
+        tylertoo.pyramid([f"{band}:{source}"], str(out), cell_column="cell")
+        tylertoo.decode(str(out), str(tmp_path / "d.parquet"))
+        tiles = pq.read_table(tmp_path / "d.parquet").to_pylist()
+        want = {
+            f"{h3_cell(40, [a, b, c]):x}"
+            for a in (0, 1)
+            for b in (2, 3)
+            for c in (4, 5)
+        }
+        for zoom in range(int(band[0]), 5):
+            assert {t["cell"] for t in tiles if t["zoom"] == zoom} == want
 
     def test_the_columns_need_a_cell_band(self, tmp_path: Path) -> None:
         for option in ("cell_column", "weight_column"):
