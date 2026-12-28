@@ -485,8 +485,9 @@ unconditionally: it was once gated on an unpruned-footer total, which meant
 `--bbox` / `--filter` turned it off entirely and a forged plan reached an
 out-of-bounds index in pass 2. The remaining sections cannot index out of
 bounds by construction — `carriers` is bounded by the level count and only
-`binary_search`ed, and the coalesce and cluster sections are length-matched
-at rebuild and keyed through a `HashMap`.
+`binary_search`ed, the coalesce section is length-matched at rebuild and
+keyed through a `HashMap`, and the cluster section is length-matched, refused
+if its rows are out of order, and binary-searched.
 
 Loading also verifies the fingerprint (tylertoo version, every
 thinning-relevant option field by field, and each input part's identity) and
@@ -1127,9 +1128,9 @@ build, on a 192 GiB box; it ran on 360 GiB. The feature table was 64 B/row
 then, and a budget priority table (40 B/feature, gone since #565) and several
 levels' grids came on top. The table is 25–42 B/row now, and the assignment
 adds up to about 40 B/row beside it (#930). The preflight prices the table
-path at 42 B/row × 2.5 (× 7 with `--cluster`, whose tables hold about
-275 B/row) and refuses a run only for the 25 B/row it cannot do
-without. No run at that scale has checked it.
+path at 42 B/row × 2.5, plus 42 B/row for each attribute that clusters sum
+and 84 for category counts (#980), and refuses a run only for the 25 B/row
+it cannot do without. No run at that scale has checked it.
 
 The acceptance test is `crates/core/tests/shard_merge_parity.rs`: coarse + N
 shards + one merge vs. a monolithic run, asserting pairwise-disjoint ids,

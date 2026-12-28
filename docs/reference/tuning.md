@@ -204,6 +204,9 @@ Read the estimate in the preflight message. Reduce the selected input with a
 region or filter, use a larger machine, or reuse a compatible [`--plan`](cli.md#option-plan) to
 skip the first scan. A saved plan avoids the feature table, not export memory.
 Wide property schemas add to the working set; exclude properties you do not need.
+When many points share a location, a [`--cluster`](cli.md#option-cluster) build with
+`--accumulate-attribute` or `--cluster-categories` can need several times the estimate.
+To use less, sum fewer attributes or build fewer zooms.
 The default line guard skips joining when its memory check fails. If line
 chaining still uses too much memory, lower
 [`--coalesce-max-level-rows`](cli.md#option-coalesce-max-level-rows) or use
