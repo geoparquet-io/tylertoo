@@ -7,6 +7,8 @@ use crate::overview::level::Crs;
 use crate::overview::levels::renamed_columns;
 use crate::quality::{is_wgs84_projjson, CrsInfo};
 use crate::{GeoParquetReadError, Result};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, GenericListArray, OffsetSizeTrait};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -292,9 +294,26 @@ impl ResolvedSchema {
         batch: arrow_array::RecordBatch,
     ) -> std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError> {
         let batch = self.mark_encoding(batch)?;
+        self.refuse_nulls_inside(&batch)?;
         match (&self.to_lonlat, self.geometry_name()) {
             (Some(t), Some(name)) => t.batch(batch, name),
             _ => Ok(batch),
+        }
+    }
+    /// A decoder reads the buffer under a null vertex, which holds zeros or
+    /// the vertex before it.
+    fn refuse_nulls_inside(
+        &self,
+        batch: &arrow_array::RecordBatch,
+    ) -> std::result::Result<(), arrow_schema::ArrowError> {
+        match self.geometry_name() {
+            Some(name) if batch.column_by_name(name).is_some_and(|c| null_inside(c)) => {
+                Err(arrow_schema::ArrowError::InvalidArgumentError(format!(
+                    "column {name:?} has a null inside a geometry: a point, ring, part or \
+                     coordinate. Remove the null, or the feature that holds it"
+                )))
+            }
+            _ => Ok(()),
         }
     }
     /// `batch` with the extension name [`with_declared_encoding`] added.
@@ -688,8 +707,8 @@ pub(crate) fn is_geoarrow(field: &Field) -> bool {
 /// column's type alone cannot tell a line from a `MultiPoint`.
 ///
 /// # Errors
-/// The column is not stored as declared. WKB and WKT are let through: they say
-/// themselves what they hold.
+/// The column is not stored as declared. WKB and WKT of any length are let
+/// through: they say themselves what they hold.
 fn with_declared_encoding(
     schema: &Schema,
     geo: Option<&Value>,
@@ -701,18 +720,21 @@ fn with_declared_encoding(
     };
     let field = schema.field(index);
     let encoding = geo.and_then(|g| g["columns"][field.name()]["encoding"].as_str());
-    let lists = match encoding {
-        Some("point") => 0,
-        Some("linestring" | "multipoint") => 1,
-        Some("polygon" | "multilinestring") => 2,
-        Some("multipolygon") => 3,
-        _ => return unmarked(),
+    let Some(encoding) = encoding else {
+        return unmarked();
     };
-    if !field.data_type().is_nested() || is_geoarrow(field) {
+    let bytes = matches!(field.data_type(), DataType::FixedSizeBinary(_));
+    if !(bytes || field.data_type().is_nested()) || is_geoarrow(field) {
         return unmarked();
     }
-    let encoding = encoding.unwrap_or_default();
-    if !holds_coordinates(field.data_type(), lists) {
+    let lists = match encoding {
+        "point" => Some(0),
+        "linestring" | "multipoint" => Some(1),
+        "polygon" | "multilinestring" => Some(2),
+        "multipolygon" => Some(3),
+        _ => None,
+    };
+    if !lists.is_some_and(|lists| holds_coordinates(field.data_type(), lists)) {
         return Err(GeoParquetReadError::UnsupportedGeometryType {
             data_type: format!(
                 "the geo metadata gives column {:?} the encoding {encoding:?}, but the file \
@@ -733,6 +755,35 @@ fn with_field(schema: &Schema, index: usize, field: FieldRef) -> Schema {
     let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
     fields[index] = field;
     Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// Whether a value of the native geometry column `array` that is not null
+/// itself holds a null: a part, or a coordinate on the map (not `z` or `m`).
+fn null_inside(array: &dyn Array) -> bool {
+    fn in_list<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> bool {
+        let (first, last) = (list.value_offsets()[0], list.value_offsets()[list.len()]);
+        let values = list
+            .values()
+            .slice(first.as_usize(), (last - first).as_usize());
+        values.null_count() > 0 || null_inside(&values)
+    }
+    match array.data_type() {
+        DataType::List(_) => in_list(array.as_list::<i32>()),
+        DataType::LargeList(_) => in_list(array.as_list::<i64>()),
+        // The axes of a null point are null too.
+        DataType::Struct(_) => array.as_struct().columns().iter().take(2).any(|axis| {
+            axis.null_count() > 0 && (0..array.len()).any(|i| array.is_valid(i) && axis.is_null(i))
+        }),
+        DataType::FixedSizeList(_, _) => {
+            let points = array.as_fixed_size_list();
+            points.values().null_count() > 0
+                && points
+                    .iter()
+                    .flatten()
+                    .any(|point| point.slice(0, point.len().min(2)).null_count() > 0)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `data_type` is `lists` lists deep around the coordinates of

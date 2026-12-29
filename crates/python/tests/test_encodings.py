@@ -257,14 +257,14 @@ _WKB = [shapely.to_wkb(p) for p in _POINTS]
             native("point", _POINTS),
             "WKB",
             None,
-            "",
+            'column "geometry" the encoding "WKB", but the file stores it as',
             id="points declared WKB",
         ),
         pytest.param(
             pa.array(_WKB, pa.binary(21)),
             "WKB",
             None,
-            "",
+            'column "geometry" the encoding "WKB", but the file stores it as',
             id="WKB of a fixed size",
         ),
     ],
@@ -276,4 +276,39 @@ def test_refused_layouts(
     text = pa.array(["a", "b"])
     source = table(geometry, text, text, encoding=encoding, extension=extension)
     with pytest.raises((RuntimeError, ValueError), match=message):
+        convert(source, {})
+
+
+_AT = {"x": 30.0, "y": 40.0}
+_RING = [{"x": x, "y": y} for x, y in [(1, 1), (9, 1), (9, 9), (1, 1)]]
+_HOLES: dict[str, list[Any]] = {
+    "point": [{"x": None, "y": 40.0}, {"x": 30.0, "y": None}],
+    "linestring": [[_AT, None, _AT], [_AT, {"x": 1.0, "y": None}]],
+    "multipoint": [[_AT, None], [{"x": None, "y": 1.0}]],
+    "polygon": [[[*_RING[:2], None, *_RING[2:]]], [_RING, None]],
+    "multilinestring": [[[_AT, None, _AT]], [None, _RING]],
+    "multipolygon": [[[[None, *_RING]]], [[_RING, None]], [None, [_RING]]],
+}
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+@pytest.mark.parametrize(
+    ("encoding", "hole"), [(e, hole) for e, holes in _HOLES.items() for hole in holes]
+)
+def test_a_null_inside_a_geometry_is_refused(
+    encoding: str, hole: Any, annotated: bool
+) -> None:
+    """There is no coordinate to draw. A null geometry is only skipped."""
+    type_ = pa.struct([("x", pa.float64()), ("y", pa.float64())])
+    for _ in range(NATIVE[encoding]):
+        type_ = pa.list_(type_)
+    text = pa.array(["a", "b"])
+    source = table(
+        pa.array([None, hole], type_),
+        text,
+        text,
+        encoding=encoding,
+        extension=f"geoarrow.{encoding}" if annotated else None,
+    )
+    with pytest.raises(RuntimeError, match='column "geometry" has a null inside'):
         convert(source, {})
