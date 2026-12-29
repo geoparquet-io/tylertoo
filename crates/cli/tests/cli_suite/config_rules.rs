@@ -158,6 +158,33 @@ fn a_dropped_column_that_an_option_reads_is_refused_before_the_input_is_read() {
     }
 }
 
+/// No selection drops the geometry, so none is blamed for what it cannot do.
+#[test]
+fn a_selection_does_not_exclude_the_geometry() {
+    let grid = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/streaming/sharding-grid.parquet"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for (selection, filter) in [
+        ("--exclude-all-properties", "geometry is null"),
+        ("--exclude-property=geometry", "GEOMETRY is null"),
+        ("--include-property=id", "geometry is null"),
+    ] {
+        let args = [
+            "tiles",
+            grid,
+            out.to_str().unwrap(),
+            selection,
+            "--filter",
+            filter,
+        ];
+        let (_, stderr) = run_code(&args);
+        assert!(stderr.contains("unsupported type Binary"), "{stderr}");
+    }
+}
+
 /// What one shard cannot do, or a GSD list cannot anchor.
 #[test]
 fn options_that_need_every_tile_or_a_zoom_are_refused_before_the_input_is_read() {
