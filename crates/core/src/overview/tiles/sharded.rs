@@ -30,7 +30,7 @@ use crate::input_set::ConvertSource;
 use crate::merge::{merge_shards, MergeOptions, MergeReport};
 use crate::overview::cells::{check_source_columns, CellBand};
 use crate::overview::layer_column::Layers;
-use crate::overview::plan_state::{Fingerprint, SelectionRule};
+use crate::overview::plan_state::{Fingerprint, SelectionRule, PLAN_FORMAT_VERSION};
 use crate::overview::stream::check_pass1_columns;
 use crate::path_roles::PathRoles;
 use crate::shard::{ShardPlan, ShardRole};
@@ -249,6 +249,8 @@ fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
 #[serde(deny_unknown_fields)]
 struct Build {
     format_version: u32,
+    /// Of the convert plan its jobs share.
+    plan_format_version: u32,
     /// Tells its temporary files from those of a build of the same path on
     /// another machine.
     id: u64,
@@ -395,11 +397,13 @@ impl Build {
             .map_err(|e| refused(dir, format!("cannot read {BUILD}: {e}")))?;
         let damaged = |e: serde_json::Error| refused(dir, format!("{BUILD} is damaged: {e}"));
         let version = serde_json::from_str::<serde_json::Value>(&text).map_err(damaged)?;
-        let version = version["format_version"].as_u64();
-        if version != Some(FORMAT_VERSION.into()) {
+        let is = |field: &str, now: u32| version[field].as_u64() == Some(now.into());
+        if !is("format_version", FORMAT_VERSION) || !is("plan_format_version", PLAN_FORMAT_VERSION)
+        {
             return Err(refused(
                 dir,
-                "another version of tylertoo made it; use that one, or remove the directory",
+                "another version of tylertoo made it; use that one, or remove the directory to \
+                 start over",
             ));
         }
         let build: Self = serde_json::from_str(&text).map_err(damaged)?;
@@ -408,7 +412,8 @@ impl Build {
             return Err(refused(
                 dir,
                 format!(
-                    "tylertoo {} made it, and this is {now}; use that one, or remove the directory",
+                    "tylertoo {} made it, and this is {now}; use that one, or remove the directory to \
+                     start over",
                     build.fingerprint.tylertoo_version
                 ),
             ));
@@ -596,6 +601,7 @@ pub fn prepare(
     };
     let build = Build {
         format_version: FORMAT_VERSION,
+        plan_format_version: PLAN_FORMAT_VERSION,
         id: RandomState::new().build_hasher().finish(),
         manifest,
         input: path,
