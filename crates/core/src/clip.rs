@@ -1044,11 +1044,9 @@ mod tests {
         // both the direct leaf clip and the export cascade's ancestor chain.
         use geo::Contains;
         use geozero::ToGeo;
-        let path = std::path::Path::new("../../tests/fixtures/realdata/tielt-winge-adm4.wkb");
-        if !path.exists() {
-            eprintln!("Skipping: fixture not found");
+        let Some(path) = crate::fixture::realdata("tielt-winge-adm4.wkb") else {
             return;
-        }
+        };
         let geom: Geometry<f64> = geozero::wkb::Wkb(std::fs::read(path).unwrap())
             .to_geo()
             .unwrap();
