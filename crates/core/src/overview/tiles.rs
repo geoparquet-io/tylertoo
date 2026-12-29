@@ -1082,6 +1082,8 @@ pub struct EmptyArchive {
     pub max_zoom: u8,
     /// The convert's own words for why there was nothing to write.
     pub why: String,
+    /// The last zoom each layer that had rows has a level for.
+    pub(crate) last_zooms: std::collections::BTreeMap<String, u8>,
 }
 
 /// What a successful [`convert_to_pmtiles`] run produced.
@@ -1766,6 +1768,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
                         min_zoom: range.pivot_zoom(),
                         max_zoom,
                         why: e.to_string(),
+                        last_zooms: Default::default(),
                     }));
                 }
             }
@@ -1809,6 +1812,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
                         min_zoom,
                         max_zoom,
                         why: e.to_string(),
+                        last_zooms: Default::default(),
                     }));
                 }
             }
@@ -2163,6 +2167,7 @@ fn cells_only_coarse(job: &TilesShard, input_rows: u64) -> EmptyArchive {
             "the pivot z{} leaves the coarse job no feature zoom",
             job.pivot_zoom
         ),
+        last_zooms: Default::default(),
     }
 }
 

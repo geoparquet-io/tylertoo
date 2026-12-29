@@ -471,9 +471,9 @@ impl Case {
             parts.push(at(&name));
             converted.push(matches!(part, TilesOutcome::Converted(_)));
         }
-        let of = |key: &str| self.options[key].as_u64().unwrap() as u8;
+        let min_zoom = self.options["min_zoom"].as_u64().unwrap() as u8;
         let merge = MergeOptions {
-            build_zooms: Some((of("min_zoom"), of("max_zoom"))),
+            build_zooms: Some((min_zoom, BTreeMap::new())),
             ..Default::default()
         };
         merge_shards(&parts, &at("merged"), &merge).unwrap();
