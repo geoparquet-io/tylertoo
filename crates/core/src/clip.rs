@@ -674,6 +674,34 @@ fn clip_polygon(
     }
 }
 
+/// The parts near `bounds` that must be cut as one, ascending: a part that
+/// crosses itself also counts against the parts it lies on. Any other part is
+/// cut alone, since a cut of more parts at once rounds elsewhere.
+fn parts_cut_together(
+    mp: &MultiPolygon<f64>,
+    rects: &[Option<Rect<f64>>],
+    bounds: &TileBounds,
+) -> Vec<usize> {
+    let near = rects.iter().enumerate();
+    let near = near.filter_map(|(i, r)| Some((i, r.filter(|r| intersects_bounds(r, bounds))?)));
+    let near: Vec<(usize, Rect<f64>)> = near.collect();
+    let mut together = Vec::new();
+    for (i, rect) in &near {
+        if polygon_is_simple(&mp.0[*i]) {
+            continue;
+        }
+        let others = near.iter().filter(|(j, r)| j != i && r.intersects(rect));
+        let before = together.len();
+        together.extend(others.map(|(j, _)| *j));
+        if together.len() > before {
+            together.push(*i);
+        }
+    }
+    together.sort_unstable();
+    together.dedup();
+    together
+}
+
 fn clip_multipolygon(
     mp: &MultiPolygon<f64>,
     bounds: &TileBounds,
@@ -699,32 +727,29 @@ fn clip_multipolygon(
         return Some(mp.clone());
     }
 
-    // A part that crosses itself also counts against the parts it lies on, so
-    // those are cut as one.
-    if !assume_simple {
-        let near = mp.0.iter().zip(&part_rects);
-        let near = near.filter_map(|(p, r)| Some((p, r.filter(|r| intersects_bounds(r, bounds))?)));
-        let near: Vec<_> = near.collect();
-        let lies_on_another = |rect: &Rect<f64>| {
-            // Itself is one.
-            near.iter().filter(|(_, r)| r.intersects(rect)).count() > 1
-        };
-        if (near.iter()).any(|(p, r)| !polygon_is_simple(p) && lies_on_another(r)) {
-            let near = MultiPolygon::new(near.into_iter().map(|(p, _)| p.clone()).collect());
-            return match ioverlay_clip::clip_multipolygon_ioverlay(&near, bounds, diagnostics)? {
-                Geometry::MultiPolygon(mp) => Some(mp),
-                Geometry::Polygon(p) => Some(p.into()),
-                other => unreachable!("polygon clip returned {other:?}"),
-            };
-        }
-    }
-
     // Level 2: Per-polygon bbox filter + clip
     // Each polygon is individually tested with its own bounding box before
     // any clipping is attempted. This avoids expensive operations for
     // sub-polygons that are far from the tile.
+    let together = if assume_simple {
+        Vec::new()
+    } else {
+        parts_cut_together(mp, &part_rects, bounds)
+    };
     let mut clipped_polys = Vec::new();
-    for (poly, poly_rect) in mp.0.iter().zip(part_rects) {
+    if !together.is_empty() {
+        let parts = together.iter().map(|&i| mp.0[i].clone()).collect();
+        match ioverlay_clip::clip_multipolygon_ioverlay(&parts, bounds, diagnostics) {
+            Some(Geometry::Polygon(clipped)) => clipped_polys.push(clipped),
+            Some(Geometry::MultiPolygon(pieces)) => clipped_polys.extend(pieces.0),
+            Some(other) => debug_assert!(false, "polygon clip returned {other:?}"),
+            None => {}
+        }
+    }
+    for (i, (poly, poly_rect)) in mp.0.iter().zip(part_rects).enumerate() {
+        if together.binary_search(&i).is_ok() {
+            continue;
+        }
         // Per-polygon bbox filter: each part's rect came from the pass above,
         // which also proved every part finite.
         let poly_rect = match poly_rect {
@@ -1211,11 +1236,14 @@ mod tests {
         };
         let apart = square(7.123_456_789, 1.0, 9.0, 4.0);
         let both = clip(vec![tangled.clone(), apart.clone()]);
-        let each = [clip(vec![tangled.clone()]), clip(vec![apart])];
+        let each = [clip(vec![tangled.clone()]), clip(vec![apart.clone()])];
         assert_eq!(both.0, each.map(|mp| mp.0).concat());
         // Under it, wound the other way, a square loses what the small lobe
         // covers.
-        let under = clip(vec![tangled, square(0.5, 0.5, 6.0, 6.0)]);
+        let below = square(0.5, 0.5, 6.0, 6.0);
+        let under = clip(vec![tangled.clone(), below.clone()]);
+        let all = clip(vec![tangled, apart.clone(), below]);
+        assert_eq!(all.0, [under.0.clone(), clip(vec![apart]).0].concat());
         assert!(
             geo::Area::unsigned_area(&under) < 5.5 * 2.5 - 0.5,
             "{under:?}"
