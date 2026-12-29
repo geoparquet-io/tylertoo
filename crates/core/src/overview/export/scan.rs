@@ -1185,7 +1185,7 @@ fn valve_sample_bytes(
     (opts, zooms): (&ExportOptions, &[u8]),
     tiles: &[valve_predict::SampleAt],
     chosen: SampleRows,
-) -> Result<Vec<Option<MemberBytes>>, ExportError> {
+) -> Result<Vec<Option<MemberCost>>, ExportError> {
     let diagnostics = crate::diagnostics::Diagnostics::default();
     // Read 2: whole rows, only the chosen ones decoded.
     let timers = ExportTimers::default();
@@ -1266,10 +1266,10 @@ fn valve_sample_bytes(
                                 key: t.key,
                                 seq: rows[k],
                                 rank: attrs.rank(k),
+                                bbox: GapBox::of(&g),
                                 geom: g,
                                 props: props.clone(),
                                 id,
-                                bbox: GapBox::NONE,
                                 layer: 0,
                             }));
                         }
@@ -1302,9 +1302,19 @@ fn valve_sample_bytes(
             let n = sample.len() as f64;
             let raw = mvt.data.len() as f64;
             let gz = mvt.data.gzipped(&cache)?.len() as f64;
-            Ok(Some((raw / n, gz / n)))
+            let mut cost = MemberCost {
+                bytes: (raw / n, gz / n),
+                outline_share: mvt.outline_share,
+                areas: valve_predict::areas(&sample, zooms[t.level]),
+                joined: None,
+            };
+            if valve_predict::dissolves(t.count, &cost, opts) {
+                let left = valve::outlines_left(&sample, &tb, opts.extent, &diagnostics);
+                cost.joined = Some(left);
+            }
+            Ok(Some(cost))
         })
         .collect()
 }
 
-pub(super) use valve_predict::MemberBytes;
+pub(super) use valve_predict::MemberCost;
