@@ -218,8 +218,10 @@ fn check_entry(
     let spec = json
         .get("spec")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| stale("no string \"spec\"".into()))?;
-    if spec.split('.').next() != Some("0") {
+        .unwrap_or_default();
+    let version = crate::overview::levels::parse_version(spec)
+        .ok_or_else(|| stale(format!("\"spec\" {spec:?} is not MAJOR.MINOR.PATCH")))?;
+    if version[0] != 0 {
         return Err(BakeError::Footer {
             path: path.to_path_buf(),
             reason: format!(
@@ -367,7 +369,12 @@ fn write_output(
     w.write_all(thrift).map_err(out_io)?;
     w.write_all(&footer_len.to_le_bytes()).map_err(out_io)?;
     w.write_all(MAGIC).map_err(out_io)?;
-    drop(w.into_inner().map_err(|e| out_io(e.into_error()))?);
+    let file = w.into_inner().map_err(|e| out_io(e.into_error()))?;
+    // `output` may replace the only copy of the input. A device cannot sync.
+    if file.metadata().map_err(out_io)?.is_file() {
+        file.sync_all().map_err(out_io)?;
+    }
+    drop(file);
     pending.publish().map_err(out_io)?;
     Ok(written)
 }
@@ -728,6 +735,10 @@ mod tests {
         );
         for bad in [
             "not json".to_owned(),
+            format!(
+                "{{\"spec\":\"0.1\",\"offset\":{},\"length\":{}}}",
+                a.offset, a.length
+            ),
             format!("{{\"offset\":{},\"length\":{}}}", a.offset, a.length),
             "{\"spec\":\"0.1.0\",\"offset\":4}".to_owned(),
             format!(

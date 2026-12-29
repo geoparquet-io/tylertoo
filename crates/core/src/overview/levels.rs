@@ -174,16 +174,21 @@ fn invalid(message: impl Into<String>) -> MetaError {
     MetaError::Invalid(message.into())
 }
 
-/// The version a `geo:overviews` object declares, if this module reads it.
-fn check_version(version: &str) -> Result<(), MetaError> {
-    // Three all-digit parts: the spec allows no pre-release or build suffix.
+/// `MAJOR.MINOR.PATCH`: three all-digit parts, as the spec allows no
+/// pre-release or build suffix.
+pub(crate) fn parse_version(version: &str) -> Option<[u64; 3]> {
     let number = |p: &str| {
         let digits = p.bytes().all(|b| b.is_ascii_digit());
         digits.then(|| p.parse().ok()).flatten()
     };
-    let parsed: Option<Vec<u64>> = version.split('.').map(number).collect();
-    match parsed.as_deref() {
-        Some([0, minor, _]) if *minor >= MIN_MINOR => Ok(()),
+    let parts: Option<Vec<u64>> = version.split('.').map(number).collect();
+    parts?.try_into().ok()
+}
+
+/// The version a `geo:overviews` object declares, if this module reads it.
+fn check_version(version: &str) -> Result<(), MetaError> {
+    match parse_version(version) {
+        Some([0, minor, _]) if minor >= MIN_MINOR => Ok(()),
         Some([0, _, _]) => Err(MetaError::Old(version.to_string())),
         _ => Err(MetaError::Unsupported(version.to_string())),
     }

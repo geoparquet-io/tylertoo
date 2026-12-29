@@ -2309,6 +2309,7 @@ mod tests {
         "description",
         "attribution",
         "report",
+        "bake",
         "force",
         "files-from",
         "shard",
