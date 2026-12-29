@@ -494,6 +494,11 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
             "each job has an overview of its own",
         ),
         (
+            "--bake",
+            options.bake.is_some(),
+            "no job has the whole archive; run `tylertoo bake` on the finished one",
+        ),
+        (
             "--generate-variable-depth-tile-pyramid",
             options.export.variable_depth,
             "no job sees the whole pyramid",

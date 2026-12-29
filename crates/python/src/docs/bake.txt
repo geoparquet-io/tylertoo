@@ -1,0 +1,31 @@
+Bake a PMTiles archive into a copy of a GeoParquet file.
+
+The archive goes between the data and the footer, and the footer gains
+a `geo:pmtiles` entry that points at it. Nothing before the archive
+moves, so Parquet readers (DuckDB, GDAL, `pyarrow`) see the original
+GeoParquet, while `stats()`, `decode()`, and `serve()` read the tiles.
+Strip an existing valid archive before baking another. A stale
+`geo:pmtiles` entry is replaced. The archive is checked before writing.
+An unreadable or truncated archive raises an error and nothing is written.
+The output is overwritten if it exists.
+
+Args:
+    geoparquet: GeoParquet file to copy.
+    archive: PMTiles archive or baked GeoParquet file. If baked, only
+        its embedded archive is copied.
+    output: GeoParquet file to write.
+
+Returns:
+    Where the archive sits in the output (`offset`, `length`), and the
+    output's size.
+
+Raises:
+    ValueError: Not a GeoParquet file, or a file that already holds a
+        baked archive.
+    RuntimeError: Not a readable PMTiles archive, or reading or writing
+        failed.
+
+Example:
+    >>> report = bake("buildings.parquet", "buildings.pmtiles", "baked.parquet")
+    >>> report["archive"]["offset"] > 0
+    True

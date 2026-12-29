@@ -32,6 +32,7 @@ Exit status:
 | [`validate`](#tylertoo-validate) | Check a GeoParquet overview file against the overviews spec |
 | [`export-pmtiles`](#tylertoo-export-pmtiles) | Export a PMTiles archive from an overview GeoParquet file |
 | [`decode`](#tylertoo-decode) | Decode a PMTiles vector-tile archive back to GeoParquet |
+| [`bake`](#tylertoo-bake) | Bake a PMTiles archive into a GeoParquet file, or strip it back out |
 | [`stats`](#tylertoo-stats) | Report per-zoom tile sizes and optional per-layer stats for a PMTiles archive |
 | [`pyramid`](#tylertoo-pyramid) | Build one archive from several inputs, each owning a zoom range |
 | [`merge`](#tylertoo-merge) | Combine PMTiles archives that hold disjoint tiles into one |
@@ -96,6 +97,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-layer-name"></a>`--layer-name <LAYER_NAME>` | `layer_name` | Layer name for the tiles. Defaults to the input's file stem. |
 | <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. `--save-plan` and `--plan` then name a directory with a copy of each layer's rows. |
 | <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output. |
+| <a id="option-bake"></a>`--bake <PATH>` | `bake` | Also write a copy of the input GeoParquet with the PMTiles archive baked in to PATH. Parquet readers see the original file; `serve`, `stats` and `decode` read the tiles. Needs a single local input file. |
 | <a id="option-temp-compression"></a>`--temp-compression <CODEC>` | `temp_compression` | Compression of the temporary intermediate overview: `lz4` uses less CPU, and `zstd` writes a smaller file, for a host short of temp disk or on a slow disk. No effect with --keep-overview, whose file is always ZSTD. Does not change the PMTiles output. Default: `lz4`. Possible values: `lz4`, `zstd`. |
 
 ### Generalization
@@ -274,6 +276,31 @@ A source property named `zoom`, `layer`, `mvt_id`, or `geometry` is an error.
 | `--report <PATH>` | CLI only | Write the JSON decode report to this path. |
 | `-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 
+## `tylertoo bake`
+
+Bake a PMTiles archive into a GeoParquet file, or strip it back out.
+
+The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Parquet readers see the original GeoParquet; `serve`, `stats`, `decode` and `merge` read the tiles. `--strip` gives back the original file.
+
+```text
+tylertoo bake [OPTIONS] --output <OUTPUT> <GEOPARQUET> [ARCHIVE]
+```
+
+### Arguments
+
+| Argument | Description |
+| --- | --- |
+| `<GEOPARQUET>` | GeoParquet file to bake the archive into, or with `--strip`, a baked file. |
+| `<ARCHIVE>` | PMTiles archive to bake. Omit it with `--strip`. |
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. |
+| <a id="option-strip"></a>`--strip` | Give back the original file by removing the baked archive. |
+| `-f`, `--force` | Overwrite the output if it exists. |
+
 ## `tylertoo stats`
 
 Report per-zoom tile sizes and optional per-layer stats for a PMTiles archive
@@ -407,7 +434,7 @@ tylertoo shard-plan [OPTIONS] --output <PATH> --shards <N> [INPUT]
 | Option | Description |
 | --- | --- |
 | `--files-from <PATH>` | Plan for the inputs this manifest lists, one path or URL per line in dataset row order, instead of `INPUT`. Give every job in the fleet the same manifest. |
-| <a id="option-output"></a>`-o`, `--output <PATH>` | Where to write the shard plan. |
+| `-o`, `--output <PATH>` | Where to write the shard plan. |
 | `--shards <N>` | Number of data shards. Run one `tiles --shard i/N` job per shard plus one `--shard coarse` job, then merge the data archives and the coarse archive. |
 | `--pivot <ZOOM>` | Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the coarse job covers lower zooms. Choose a zoom with a few populated tiles per shard. Default: `6`. |
 | `-f`, `--force` | Overwrite an existing plan at `--output`, but never a file the run reads. |
