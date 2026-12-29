@@ -10,6 +10,7 @@ use geoarrow_array::GeoArrowArray;
 use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
 
+mod tile_shapes;
 mod valve_properties;
 
 // The tests write their geometry and boxes in lon/lat: these shadow the
@@ -7019,49 +7020,6 @@ fn export_feature_counts_and_level_absent_from_props() {
             decoded.layers[0].features[0].r#type,
             Some(GeomType::Point as i32)
         );
-    }
-}
-
-#[test]
-fn clipped_features_within_tile_plus_buffer() {
-    // A line spanning a wide longitude range: at a fine-ish zoom it crosses
-    // several tiles and must be clipped into each, with coords bounded by
-    // [-buffer, extent+buffer].
-    // Span ~60° of longitude so at z4 (22.5°/tile) it crosses several tiles.
-    let line = Geometry::LineString(LineString::from(vec![
-        (-100.0, 10.0),
-        (-80.0, 12.0),
-        (-60.0, 8.0),
-        (-40.0, 11.0),
-    ]));
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    write_fixture(
-        tmp.path(),
-        &[(vec![0], vec![line.clone()]), (vec![0], vec![line.clone()])],
-    );
-    let reader = OverviewFile::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1).unwrap();
-
-    let opts = ExportOptions::default();
-    // Level 1 -> zoom 4.
-    let tiles = encode_level_tiles(&feats, 4, &opts).unwrap();
-    assert!(tiles.len() >= 2, "wide line must span multiple tiles");
-    let extent = opts.extent as i32;
-    let slack = extent * opts.tile_buffer as i32 / 256 + 4;
-    for t in &tiles {
-        let decoded = decode_tile(&t.data);
-        for f in &decoded.layers[0].features {
-            for (x, y) in decode_coords(&f.geometry) {
-                assert!(
-                    x >= -slack - extent && x <= extent + slack + extent,
-                    "x {x} outside buffered tile bounds"
-                );
-                assert!(
-                    y >= -slack - extent && y <= extent + slack + extent,
-                    "y {y} outside buffered tile bounds"
-                );
-            }
-        }
     }
 }
 
