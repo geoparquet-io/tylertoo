@@ -784,7 +784,7 @@ pub struct ExportOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {workers_max} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", workers_max = super::convert::WORKER_THREADS_MAX), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {workers_max} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or {ceiling_min} if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", workers_max = super::convert::WORKER_THREADS_MAX, ceiling_min = super::convert::WORKER_THREADS_CEILING_MIN), long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
