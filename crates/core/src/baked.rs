@@ -334,20 +334,54 @@ fn reader(file: &File) -> impl FnMut(u64, &mut [u8]) -> io::Result<()> + '_ {
 /// A byte range of an open file, with its path for errors.
 type Part<'a> = (&'a File, &'a Path, Range<u64>);
 
-fn copy_part((mut src, path, range): Part<'_>, dst: &mut impl Write) -> Result<(), BakeError> {
+/// Copy `part` to `dst`, the file at `output`.
+fn copy_part(
+    (mut src, path, range): Part<'_>,
+    dst: &mut impl Write,
+    output: &Path,
+) -> Result<(), BakeError> {
     let io = |error| BakeError::Io {
         path: path.to_path_buf(),
         error,
     };
     let n = range.end - range.start;
     src.seek(SeekFrom::Start(range.start)).map_err(io)?;
-    if io::copy(&mut src.take(n), dst).map_err(io)? != n {
+    let copied = io::copy(&mut src.take(n), dst).map_err(|error| {
+        // The error does not say which side failed: a source that failed
+        // fails the next read too.
+        let path = if src.read(&mut [0]).is_ok() {
+            output
+        } else {
+            path
+        };
+        BakeError::Io {
+            path: path.to_path_buf(),
+            error,
+        }
+    })?;
+    if copied != n {
         return Err(io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the file shrank while read",
         )));
     }
     Ok(())
+}
+
+/// The permissions of `input` if `output` names that same file.
+fn permissions_in_place(input: &File, output: &Path) -> io::Result<Option<std::fs::Permissions>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let from = input.metadata()?;
+        let same = |to: &std::fs::Metadata| (to.dev(), to.ino()) == (from.dev(), from.ino());
+        Ok((std::fs::metadata(output).ok().filter(same)).map(|_| from.permissions()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (input, output);
+        Ok(None)
+    }
 }
 
 /// Write `data`, then `archive`, then `thrift` and the Parquet trailer, to
@@ -366,13 +400,14 @@ fn write_output(
         path: output.to_path_buf(),
         reason: "the rewritten footer exceeds 4 GiB".into(),
     })?;
-    let (file, pending) = crate::atomic_output::create(output).map_err(out_io)?;
+    let permissions = permissions_in_place(data.0, output).map_err(out_io)?;
+    let (file, pending) = crate::atomic_output::create_as(output, permissions).map_err(out_io)?;
     let mut w = io::BufWriter::with_capacity(1 << 20, file);
     let mut written = data.2.end + thrift.len() as u64 + TRAILER;
-    copy_part(data, &mut w)?;
+    copy_part(data, &mut w, output)?;
     if let Some(archive) = archive {
         written += archive.2.end - archive.2.start;
-        copy_part(archive, &mut w)?;
+        copy_part(archive, &mut w, output)?;
     }
     w.write_all(thrift).map_err(out_io)?;
     w.write_all(&footer_len.to_le_bytes()).map_err(out_io)?;
@@ -814,6 +849,26 @@ mod tests {
         }
         let report = bake(&appended, &tiles, &out).unwrap();
         assert_eq!(locate_baked(&out).unwrap(), Some(report.archive));
+    }
+
+    #[test]
+    fn a_failed_copy_names_the_side_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, [7; 100]).unwrap();
+        std::fs::write(&to, []).unwrap();
+        let readable = || File::open(&from).unwrap();
+        let writable = || File::options().write(true).open(&to).unwrap();
+        for (src, mut dst, failed) in [
+            (writable(), writable(), &from),
+            (readable(), readable(), &to),
+        ] {
+            let err = copy_part((&src, &from, 0..100), &mut dst, &to).unwrap_err();
+            assert!(
+                matches!(&err, BakeError::Io { path, .. } if path == failed),
+                "{err}"
+            );
+        }
     }
 
     /// A rebuild may rename a new archive into place while `bake` runs.
