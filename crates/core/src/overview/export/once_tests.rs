@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use geo::{Geometry, LineString, Point};
+use geo::{CoordsIter, Geometry, LineString, Point};
 use proptest::prelude::*;
 
 use super::super::convert::{convert_to_overviews_shape, ConvertOptions};
@@ -238,7 +238,19 @@ proptest! {
             feature_order: order.parse().unwrap(),
             ..Default::default()
         };
-        let _: Result<_, _> = Overviews::new(&input, &convert, options.extent).check(&options, target);
+        let made = Overviews::new(&input, &convert, options.extent).check(&options, target);
+        if let Err(error) = made {
+            let mut corners = geoms.iter().flatten().flat_map(|g| g.coords_iter());
+            let refused = match error.get(..18).unwrap_or(&error) {
+                // Every zoom is under the range's.
+                "this export would " => range.is_some_and(|(zoom, _)| zoom > min_zoom + more),
+                "no output rows pro" | "nothing left to ti" => {
+                    !corners.any(|c| c.y.abs() < 85.06 && c.x.abs() <= 180.0)
+                }
+                _ => false,
+            };
+            prop_assert!(refused, "{}", error);
+        }
     }
 }
 
