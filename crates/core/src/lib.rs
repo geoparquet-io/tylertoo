@@ -126,6 +126,9 @@ mod dedup;
 mod diagnostics;
 mod environment;
 mod error;
+#[cfg(test)]
+#[path = "../../../tests/support/fixture.rs"]
+mod fixture;
 mod fs_probe;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

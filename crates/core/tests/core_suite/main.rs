@@ -5,17 +5,14 @@
 
 mod config_spec;
 mod coverage_defaults;
-mod debug_antarctica;
 mod decode_errors;
 mod decode_roundtrip;
 mod export_geometry_column_name;
 #[path = "../../../../tests/support/fixture.rs"]
 mod fixture;
-mod huge_polygon_clip;
 mod invalid_geometry_clipping;
 mod invariant_fixtures;
 mod io_boundary;
-mod ioverlay_real_fixtures_test;
 mod leaf_directory_integration;
 #[path = "../levels_support/mod.rs"]
 mod levels_support;

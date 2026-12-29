@@ -5798,25 +5798,19 @@ mod tests {
 
         /// Anonymous HTTPS against a public object (a GitHub release asset,
         /// which serves range requests): the footer must be readable with a
-        /// partial fetch and no credentials. Skips (passing trivially,
-        /// loudly) when the network is unavailable.
+        /// partial fetch and no credentials. Skipped only outside CI, where
+        /// the host cannot be reached at all.
         #[test]
         fn https_public_object_integration() {
             const URL: &str = "https://github.com/geoparquet-io/tylertoo/releases/download/fixtures-v1/fieldmaps-boundaries.parquet";
-            let source = match InputSource::from_str_input(URL) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("SKIP https_public_object_integration (no network?): {e}");
+            if std::env::var_os("CI").is_none() {
+                if let Err(e) = std::net::TcpStream::connect("github.com:443") {
+                    eprintln!("Skipping: github.com cannot be reached: {e}");
                     return;
                 }
-            };
-            let builder = match source.open() {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("SKIP https_public_object_integration (no network?): {e}");
-                    return;
-                }
-            };
+            }
+            let source = InputSource::from_str_input(URL).unwrap();
+            let builder = source.open().unwrap();
             assert!(
                 builder
                     .schema()

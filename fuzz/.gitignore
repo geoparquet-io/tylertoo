@@ -4,6 +4,7 @@ target/
 corpus/*/*
 !corpus/*/seed-*
 artifacts/
+found/
 coverage/
 Cargo.lock
 fuzz-*.log

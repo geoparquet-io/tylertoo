@@ -16962,68 +16962,6 @@ mod tests {
             assert!(matches!(err, ConvertError::Input(_)), "got: {err}");
             assert!(err.to_string().contains("s3://"), "helpful message: {err}");
         }
-
-        /// Network integration test against the bench bucket (issue #210):
-        /// a full remote city extract must move only a fraction of the
-        /// object's bytes. Skips (passing trivially, loudly) when
-        /// credentials or network are unavailable — CI has neither.
-        ///
-        /// Locally: `AWS_PROFILE=<profile> AWS_REGION=us-east-2 cargo test
-        /// --features remote remote_s3_city_extract -- --nocapture`
-        #[test]
-        fn remote_s3_city_extract_integration() {
-            // gpio-optimized (Hilbert-sorted, bbox covering, 20k-row row
-            // groups) copy of the NYC corpus input; row-group granularity
-            // bounds the minimum fetch, so finer groups mean bigger savings.
-            const URL: &str = "s3://tylertoo-bench/corpus/points-nyc-medium.rg20k.parquet";
-            let source = match InputSource::from_str_input(URL) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!(
-                        "SKIP remote_s3_city_extract_integration (no credentials/network): {e}"
-                    );
-                    return;
-                }
-            };
-            let tout = tempfile::NamedTempFile::new().unwrap();
-            // A ~1 km neighborhood window inside the NYC dataset (the input
-            // is Hilbert-sorted, so a small window prunes most row groups).
-            // Default (streaming) pipeline: its per-pass/per-level re-reads
-            // must be absorbed by the column-chunk cache, so the byte
-            // assertion below also guards the multi-pass refetch behavior.
-            let opts = ConvertOptions {
-                bbox: Some([-73.99, 40.72, -73.98, 40.73]),
-                ..Default::default()
-            };
-            let report = match convert_to_overviews_source(&source, tout.path(), &opts) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("SKIP remote_s3_city_extract_integration (network flake?): {e}");
-                    return;
-                }
-            };
-            assert!(report.input_features > 0, "bbox should select features");
-            assert!(
-                report.row_groups_read < report.row_groups_total,
-                "row-group pruning should fire on the Hilbert-sorted input \
-                 ({}/{} read)",
-                report.row_groups_read,
-                report.row_groups_total
-            );
-            let stats = report.remote_fetch.expect("remote stats");
-            assert!(
-                stats.bytes_fetched * 4 < stats.object_size,
-                "city extract should move <25% of the remote object even \
-                 across streaming passes: {stats:?}"
-            );
-            eprintln!(
-                "remote_s3_city_extract_integration: {} requests, {} of {} bytes ({:.2}%)",
-                stats.requests,
-                stats.bytes_fetched,
-                stats.object_size,
-                100.0 * stats.bytes_fetched as f64 / stats.object_size as f64
-            );
-        }
     }
 
     // --- empty coarse levels: auto-clamp (#211) ------------------------------

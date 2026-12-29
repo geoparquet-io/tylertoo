@@ -364,6 +364,26 @@ pub(crate) fn load_projected(
     Ok(mask.into_mercator(crs))
 }
 
+/// Fuzz hook: `bytes` as a `--mask` GeoJSON file, read and projected. Returns
+/// the mask's polygons.
+///
+/// # Errors
+/// As [`load`].
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_mask_geojson(bytes: &[u8]) -> Result<usize, ConfigError> {
+    use geo::CoordsIter;
+    let dir = tempfile::tempdir().map_err(|e| invalid(e.to_string()))?;
+    let path = dir.path().join("mask.geojson");
+    std::fs::write(&path, bytes).map_err(|e| invalid(e.to_string()))?;
+    let mask = read(&MaskSource::Path(path))?;
+    let polygons = mask.polygons.0.len();
+    // One steep edge projects to 65,536 vertices.
+    if mask.polygons.coords_count() <= 100 {
+        mask.into_mercator(Crs::Epsg4326);
+    }
+    Ok(polygons)
+}
+
 /// The mask's bbox as a query, with its copies one world
 /// width west and east (#643). It prunes row groups alongside `--bbox`'s
 /// own query; the two are tested apart, so each keeps its wrapped copies.

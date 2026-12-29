@@ -6,9 +6,10 @@
 //! ([`predict_drop_need`]) under either `--size-valve`; under `merge`, any
 //! other tile's need is predicted from the gaps of its lines and polygons
 //! ([`predict_need`]). The valve converts that gap floor to a target feature
-//! count, then groups by place and similar values. The two are separate
-//! floor maps ([`ValveFloors`]): a point tile reads only drop floors, a tile it merges
-//! only merge floors.
+//! count, then groups by place and similar values. A tile whose outlines
+//! alone are too large has a third need, how small a piece of its polygons
+//! may be ([`predict_piece_need`]). Each has its floor map ([`ValveFloors`]):
+//! a point tile reads only drop floors, a tile it merges the other two.
 //!
 //! The export scan ([`super::scan_all_levels`]) already visits every row's
 //! bbox and every tile it lands in. With `smooth` it also follows each
@@ -43,14 +44,17 @@
 //!    merge floor targets a kept share of `0.8 × f^KEEP_EXP`.
 //!    The need is one above the histogram's `1 − keep`
 //!    quantile. [`super::coalesce_valve::joined_by_floor`] converts it to
-//!    a count to save; gaps do not choose the actual merge groups.
+//!    a count to save; gaps do not choose the actual merge groups. The piece
+//!    floor is the least area whose polygons, joined, leave outlines and
+//!    attributes that fit, by the areas of the sample's polygons.
 //!
 //! The floors ([`floors`]) are each tile's own need and its neighbours'
-//! needs, faded by `1 / --valve-max-step` a ring, one rule for both valves.
-//! Every tile within reach starts from its floor before its first encode,
-//! a tile that would fit on its own too: `merge_to_fit` starts its ladder
-//! at it, and a point tile first keeps the share of its members its drop
-//! floor sets, by rank (`kept_at_floor`). The size ladder after the floor
+//! needs, faded by `1 / --valve-max-step` a ring, one rule for all three.
+//! Every tile within reach starts from its floor before its first encode, a
+//! tile that would fit on its own too: `merge_to_fit` unions the polygons
+//! under its piece floor and starts its ladder at the merge floor, and a point
+//! tile first keeps the share of its members its drop floor sets, by rank
+//! (`kept_at_floor`). The size ladder after the floor
 //! stays the backstop that holds the cap.
 //!
 //! Sharding: everything a tile's need depends on comes from its own
@@ -67,6 +71,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rayon::prelude::*;
 
 use super::coalesce_valve::{box_centre, gap_to_box, GAP_NONE};
+use super::valve::{gzip_outline_share, AIM, DISSOLVE_FROM, TOO_MUCH_OUTLINE};
 use super::{
     advertise, for_each_member_key, key_to_xy, member_tiles_bound, ExportOptions, RowBox,
     SizeValve, ValveScope,
@@ -115,6 +120,45 @@ type Hist = Box<[u32; BUCKETS]>;
 
 /// Raw and gzipped MVT bytes of one member.
 pub(crate) type MemberBytes = (f64, f64);
+
+/// What one member of a tile takes, by a sample of them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MemberCost {
+    pub(crate) bytes: MemberBytes,
+    /// The share of the raw bytes that is outlines.
+    pub(crate) outline_share: f64,
+    /// Its polygons by area ([`areas`]).
+    pub(crate) areas: Areas,
+    /// What joining leaves of its outlines, if they are too large.
+    pub(crate) joined: Option<OutlinesLeft>,
+}
+
+/// What a union of a sample's polygons leaves of the outlines.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutlinesLeft {
+    /// A share `s` of the polygons has `s` to this power of the outlines: half
+    /// if a border costs by its length, less if corners are most of it.
+    pub(crate) power: f64,
+    /// The share left on the coarsest grid.
+    pub(crate) coarser: f64,
+}
+
+/// Polygons by the octave of their area, from one square of 1/4096 of the
+/// tile's side to all of the tile.
+pub(crate) type Areas = [u16; 25];
+
+/// The areas of a sample of a tile's members.
+pub(super) fn areas(sample: &[super::Member], zoom: u8) -> Areas {
+    let mut areas = Areas::default();
+    for area in sample.iter().map(|m| geo::Area::unsigned_area(&m.geom)) {
+        if area > 0.0 {
+            // `as` takes what is smaller than a square for one.
+            let octave = (libm::log2(area) - px2_log2(zoom)) as usize;
+            areas[octave.min(24)] += 1;
+        }
+    }
+    areas
+}
 
 /// The scan state of a tile from its member [`DENSE_FROM`] on; before that a
 /// tile holds only its member count ([`Part::counts`]), so the predictor
@@ -209,14 +253,15 @@ impl Dense {
     }
 }
 
-/// A tile to price with a sample encode: its level, key, and the input rows
-/// of its [`DENSE_FROM`]th member and its last.
+/// A tile to price with a sample encode: its level, key, the input rows
+/// of its [`DENSE_FROM`]th member and its last, and its member count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SampleAt {
     pub(crate) level: usize,
     pub(crate) key: u64,
     pub(crate) row: u64,
     pub(crate) last: u64,
+    pub(crate) count: u64,
 }
 
 /// The predictor's share of the scan: per level, per tile key, the keys
@@ -369,6 +414,17 @@ const HIST_BYTES: u64 = std::mem::size_of::<[u32; BUCKETS]>() as u64;
 fn px2_log2(zoom: u8) -> f64 {
     2.0 * (32.0 - f64::from(zoom) - 12.0)
 }
+/// The least whole number of squared world units not under one squared pixel.
+fn one_px2(zoom: u8) -> u64 {
+    libm::exp2(px2_log2(zoom).max(0.0)) as u64
+}
+
+/// A piece floor that joins nothing one can see: a pixel of 1/512 of a tile's
+/// side.
+fn no_piece(zoom: u8) -> u64 {
+    64 * one_px2(zoom)
+}
+
 /// A tile, `(zoom, x, y)`.
 pub(crate) type Key = (u8, u32, u32);
 
@@ -380,6 +436,9 @@ pub(crate) struct Needs {
     pub(crate) merge: HashMap<Key, u64>,
     /// Drop floors of point tiles, under either valve.
     pub(crate) drop: HashMap<Key, u64>,
+    /// Piece floors of the tiles the merge valve dissolves borders in
+    /// ([`predict_piece_need`]).
+    pub(crate) pieces: HashMap<Key, u64>,
     /// Tiles that could be over a cap but that neither sample priced: most
     /// of their rows reach them by bbox but clip empty there.
     pub(crate) unpriced: usize,
@@ -432,6 +491,9 @@ impl Floors {
 pub(crate) struct ValveFloors {
     pub(crate) merge: Floors,
     pub(crate) drop: Floors,
+    /// The merge valve unions a polygon that shows less than this, in squared
+    /// world units, with one it touches.
+    pub(crate) pieces: Floors,
 }
 
 /// One tile's floors ([`ValveFloors::for_tile`]).
@@ -441,6 +503,8 @@ pub(crate) struct TileFloor {
     pub(crate) merge: u64,
     /// Its drop floor, read when it is a point tile.
     pub(crate) drop: u64,
+    /// Its piece floor, in squares of 1/4096 of its side.
+    pub(crate) pieces: u64,
     /// It was predicted over its cap on its own ([`Floors::own`]).
     pub(crate) own: bool,
 }
@@ -451,22 +515,25 @@ impl ValveFloors {
         TileFloor {
             merge: self.merge.get(key),
             drop: self.drop.get(key),
-            own: self.merge.own.contains(&key) || self.drop.own.contains(&key),
+            pieces: self.pieces.get(key) / one_px2(key.0),
+            own: [&self.merge, &self.drop, &self.pieces]
+                .iter()
+                .any(|floors| floors.own.contains(&key)),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.merge.is_empty() && self.drop.is_empty()
+        self.merge.is_empty() && self.drop.is_empty() && self.pieces.is_empty()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.merge.len() + self.drop.len()
+        self.merge.len() + self.drop.len() + self.pieces.len()
     }
 
     /// Bytes the floors hold through the export ([`FLOOR_ENTRY_BYTES`] a
     /// tile floor).
     pub(crate) fn resident_bytes(&self) -> u64 {
-        self.merge.resident_bytes() + self.drop.resident_bytes()
+        self.merge.resident_bytes() + self.drop.resident_bytes() + self.pieces.resident_bytes()
     }
 }
 
@@ -511,13 +578,13 @@ pub(crate) fn no_op_floor(valve: SizeValve, zoom: u8) -> u64 {
 pub(crate) fn floors(
     need: &HashMap<Key, u64>,
     factor: f64,
-    stop: impl Fn(u8) -> u64,
+    stop: impl Fn(u8, u64) -> u64,
     max_floors: usize,
 ) -> Option<HashMap<Key, u64>> {
     let mut out: HashMap<Key, u64> = HashMap::new();
     for (&(z, x, y), &m) in need {
         let n = 1i64 << z;
-        let stop = stop(z);
+        let stop = stop(z, m);
         let reach = libm::pow(stop.max(1) as f64 / m as f64, 1.0 / (MAX_RINGS + 1) as f64);
         let factor = factor.min(reach);
         for d in 0..=MAX_RINGS {
@@ -959,14 +1026,14 @@ impl Scan {
     /// (its rows clipped empty): the larger one reads 16 times the rows.
     pub(crate) fn candidates(
         &self,
-        bytes: &HashMap<(usize, u64), MemberBytes>,
+        bytes: &HashMap<(usize, u64), MemberCost>,
         opts: &ExportOptions,
     ) -> Vec<SampleAt> {
         let caps = caps(opts);
         self.select(|s, count| {
             bytes
                 .get(&(s.level, s.key))
-                .is_none_or(|&b| fit(count, b, caps) < CANDIDATE_FIT)
+                .is_none_or(|c| fit(count, c.bytes, caps) < CANDIDATE_FIT)
         })
     }
 
@@ -1002,7 +1069,7 @@ impl Scan {
     fn select(&self, keep: impl Fn(&SampleAt, u64) -> bool) -> Vec<SampleAt> {
         let mut out: Vec<SampleAt> = self
             .dense()
-            .map(|(level, key, t, count, _)| (sample_at(level, key, t), count))
+            .map(|(level, key, t, count, _)| (sample_at(level, key, t, count), count))
             .filter(|(s, count)| keep(s, *count))
             .map(|(s, _)| s)
             .collect();
@@ -1018,29 +1085,36 @@ impl Scan {
     pub(crate) fn predict(
         &self,
         zooms: &[u8],
-        bytes: &HashMap<(usize, u64), MemberBytes>,
+        bytes: &HashMap<(usize, u64), MemberCost>,
         opts: &ExportOptions,
     ) -> Needs {
         let caps = caps(opts);
         let mut out = Needs::default();
         for (level, key, t, count, points) in self.dense() {
-            let Some(&b) = bytes.get(&(level, key)) else {
+            let Some(&cost) = bytes.get(&(level, key)) else {
                 out.unpriced += 1;
                 continue;
             };
             let zoom = zooms[level];
             let (map, need) = if points {
-                (&mut out.drop, predict_drop_need(count, b, caps))
+                (&mut out.drop, predict_drop_need(count, cost.bytes, caps))
             } else {
                 let hist = t
                     .hist
                     .as_deref()
                     .expect("dense() keeps a non-point tile by its gaps");
-                (&mut out.merge, predict_need(hist, count, zoom, b, caps))
+                (
+                    &mut out.merge,
+                    predict_need(hist, count, zoom, cost.bytes, caps),
+                )
             };
+            let (x, y) = key_to_xy(key, zoom);
             if let Some(need) = need {
-                let (x, y) = key_to_xy(key, zoom);
                 map.insert((zoom, x, y), need);
+            }
+            if !points {
+                let need = predict_piece_need(count, &cost, zoom, caps);
+                out.pieces.extend(need.map(|need| ((zoom, x, y), need)));
             }
         }
         out
@@ -1057,7 +1131,7 @@ pub(crate) fn valve_floors(
     opts: &ExportOptions,
     max_floors: usize,
 ) -> Option<ValveFloors> {
-    let of = |need: &HashMap<Key, u64>, valve: SizeValve, max_floors: usize| {
+    let of = |need: &HashMap<Key, u64>, stop: &dyn Fn(u8, u64) -> u64, max_floors: usize| {
         let own = need.keys().copied().collect();
         Some(match opts.valve_scope {
             ValveScope::Tile => Floors::default(),
@@ -1074,32 +1148,35 @@ pub(crate) fn valve_floors(
                 }
             }
             ValveScope::Smooth => Floors {
-                tiles: floors(
-                    need,
-                    opts.valve_max_step.recip(),
-                    |z| no_op_floor(valve, z),
-                    max_floors,
-                )?,
+                tiles: floors(need, opts.valve_max_step.recip(), stop, max_floors)?,
                 own,
                 ..Floors::default()
             },
         })
     };
-    let merge = of(&needs.merge, SizeValve::Merge, max_floors)?;
-    let drop = of(
-        &needs.drop,
-        SizeValve::Drop,
-        max_floors.saturating_sub(merge.tiles.len()),
-    )?;
-    Some(ValveFloors { merge, drop })
+    let no_op = |valve| move |zoom, _| no_op_floor(valve, zoom);
+    let merge = of(&needs.merge, &no_op(SizeValve::Merge), max_floors)?;
+    let left = max_floors.saturating_sub(merge.tiles.len());
+    let drop = of(&needs.drop, &no_op(SizeValve::Drop), left)?;
+    let left = left.saturating_sub(drop.tiles.len());
+    let fades = libm::pow(opts.valve_max_step.recip(), (MAX_RINGS + 1) as f64);
+    // A smaller need than one can see fades as far, for polygons as small.
+    let no_piece = |zoom, need: u64| no_piece(zoom).min((need as f64 * fades) as u64);
+    let pieces = of(&needs.pieces, &no_piece, left)?;
+    Some(ValveFloors {
+        merge,
+        drop,
+        pieces,
+    })
 }
 
-fn sample_at(level: usize, key: u64, t: &Dense) -> SampleAt {
+fn sample_at(level: usize, key: u64, t: &Dense, count: u64) -> SampleAt {
     SampleAt {
         level,
         key,
         row: t.span.0,
         last: t.span.1,
+        count,
     }
 }
 
@@ -1141,6 +1218,100 @@ pub(crate) fn predict_need(
     let keep = (0.8 * libm::pow(fit, KEEP_EXP)).min(0.8);
     // The valve's threshold is one above the quantile gap.
     quantile(hist, 1.0 - keep, zoom).map(|g| g.saturating_add(1))
+}
+
+/// The attributes and outlines of a tile, raw and gzipped, in limits.
+fn parts_in_limits(count: u64, cost: &MemberCost, (raw, gz): Caps) -> [(f64, f64); 2] {
+    let of = |limit: Option<usize>, bytes: f64, outlines: f64| {
+        let size = limit.map_or(0.0, |limit| count as f64 * bytes / limit as f64);
+        (size * (1.0 - outlines), size * outlines)
+    };
+    let gz_share = gzip_outline_share(cost.outline_share);
+    [
+        of(raw, cost.bytes.0, cost.outline_share),
+        of(gz, cost.bytes.1, gz_share),
+    ]
+}
+
+/// Whether the merge valve will dissolve borders in a tile of `count` such
+/// members.
+pub(super) fn dissolves(count: u64, cost: &MemberCost, opts: &ExportOptions) -> bool {
+    opts.size_valve == SizeValve::Merge
+        && cost.areas.iter().any(|&n| n > 0)
+        && parts_in_limits(count, cost, caps(opts))
+            .iter()
+            .any(|&(_, outlines)| outlines > DISSOLVE_FROM)
+}
+
+/// One tile's predicted piece floor, or `None` if its borders need not be
+/// dissolved: joining polygons saves all but their outlines, and those fit.
+///
+/// The least floor whose outlines and attributes fit, by the areas of the
+/// sample: polygons under it join into pieces of [`PIECE`] floors, the others
+/// stay. Attributes go with the number of pieces, outlines as [`OutlinesLeft`]
+/// tells.
+pub(crate) fn predict_piece_need(
+    count: u64,
+    cost: &MemberCost,
+    zoom: u8,
+    (raw, gz): Caps,
+) -> Option<u64> {
+    /// The mean piece the polygons under a floor become, in floors.
+    const PIECE: f64 = 2.0;
+    /// The mean area in an octave, by its least.
+    const MEAN: f64 = 1.4;
+    let sizes = parts_in_limits(count, cost, (raw, gz));
+    let left = cost.joined?;
+    let sizes = sizes.map(|(attributes, outlines)| {
+        let coarser = outlines > TOO_MUCH_OUTLINE;
+        (
+            attributes,
+            outlines * if coarser { left.coarser } else { 1.0 },
+        )
+    });
+    // The pieces, and the area of all, with the octaves under `floor` joined.
+    let drawn = |floor: usize| {
+        let (mut pieces, mut joined, mut rest) = (0.0, 0.0, 0.0);
+        for (octave, &n) in cost.areas.iter().enumerate() {
+            let area = f64::from(n) * MEAN * libm::exp2(octave as f64);
+            if octave < floor {
+                joined += area;
+            } else {
+                pieces += f64::from(n);
+                rest += area;
+            }
+        }
+        let piece = PIECE * libm::exp2(floor as f64);
+        (pieces + joined / piece, joined + rest)
+    };
+    let (whole, area) = drawn(0);
+    if whole == 0.0 {
+        return None;
+    }
+    // Polygons overlap little: together they are no larger than the tile,
+    // whatever the sample's are.
+    let too_large = (area / whole * count as f64 / libm::exp2(24.0)).max(1.0);
+    let size = |floor: usize| {
+        let share = drawn(floor).0 / whole;
+        let size = |&(attributes, outlines): &(f64, f64)| {
+            attributes * share + outlines * libm::pow(share, left.power)
+        };
+        sizes.iter().map(size).fold(0.0, f64::max)
+    };
+    let mut before = size(0);
+    if before <= AIM {
+        return None;
+    }
+    for floor in 1..=cost.areas.len() {
+        let now = size(floor);
+        if now <= AIM {
+            let part = ((before - AIM) / (before - now)).clamp(0.0, 1.0);
+            let need = libm::exp2((floor - 1) as f64 + part) / too_large;
+            return Some((need * one_px2(zoom) as f64) as u64).filter(|&n| n > one_px2(zoom));
+        }
+        before = now;
+    }
+    None
 }
 
 /// #768: one point tile's predicted drop floor, under either valve:
@@ -1240,6 +1411,13 @@ mod tests {
         scan
     }
 
+    fn cost(raw: f64, gzip: f64) -> MemberCost {
+        MemberCost {
+            bytes: (raw, gzip),
+            ..Default::default()
+        }
+    }
+
     fn key_of(b: RowBox) -> u64 {
         let mut key = None;
         for_each_member_key(&b, 10, &ExportOptions::default(), |k| key = Some(k));
@@ -1264,23 +1442,71 @@ mod tests {
                 key,
                 // The tile's 1,023rd member.
                 row: 1_122,
-                last: 70_599
+                last: 70_599,
+                count: 70_500,
             }]
         );
         // The far tile, under a thousand members, holds only its count.
         let held = |f: fn(&Part) -> usize| scan.levels[0].iter().map(f).sum::<usize>();
         assert_eq!((held(|p| p.counts.len()), held(|p| p.dense.len())), (2, 1));
         // 70,500 members at 100 bytes raw: 3.4x the 2 MiB cap.
-        let over = HashMap::from([((0, key), (100.0, 20.0))]);
+        let over = HashMap::from([((0, key), cost(100.0, 20.0))]);
         assert_eq!(scan.candidates(&over, &opts), priced);
         assert_eq!(scan.predict(&[10], &over, &opts).len(), 1);
         // At 20 bytes raw and 5 gzipped it is near the cap but fits; at 2 it
         // is not worth a larger sample.
-        let near = HashMap::from([((0, key), (20.0, 5.0))]);
+        let near = HashMap::from([((0, key), cost(20.0, 5.0))]);
         assert_eq!(scan.candidates(&near, &opts), priced);
         assert_eq!(scan.predict(&[10], &near, &opts).len(), 0);
-        let small = HashMap::from([((0, key), (2.0, 0.5))]);
+        let small = HashMap::from([((0, key), cost(2.0, 0.5))]);
         assert!(scan.candidates(&small, &opts).is_empty());
+    }
+
+    /// 4,096 cells that fill a tile, each 64 squares a side, all outline: they
+    /// join if they take more than the limit, into larger pieces the more
+    /// they take, and of a quarter of the world area one zoom further.
+    #[test]
+    fn outlines_over_the_limit_ask_for_pieces_larger_than_the_polygons() {
+        let mut areas = Areas::default();
+        areas[12] = 1023;
+        let cost = MemberCost {
+            bytes: (100.0, 20.0),
+            outline_share: 1.0,
+            areas,
+            joined: Some(OutlinesLeft {
+                power: 0.5,
+                coarser: 0.7,
+            }),
+        };
+        let need = |zoom, limits: f64| {
+            let raw = Some((4096.0 * 100.0 / limits) as usize);
+            predict_piece_need(4096, &cost, zoom, (raw, None))
+        };
+        assert_eq!(need(9, 0.8), None);
+        let cell = 4096 * one_px2(9);
+        let needs = [1.8, 3.0, 6.0, 12.0].map(|limits| need(9, limits).unwrap());
+        assert!(needs[0] > cell && needs[0] < 4 * cell, "{needs:?}");
+        // By this power outlines go with the root of the pieces: half of
+        // them, four times
+        // the area.
+        for pair in needs[1..].windows(2) {
+            let more = pair[1] as f64 / pair[0] as f64;
+            assert!((2.5..6.0).contains(&more), "{needs:?}");
+        }
+        assert_eq!(
+            need(10, 3.0).unwrap().abs_diff(needs[1] / 4) / one_px2(10),
+            0
+        );
+        // Attributes are joined away without a floor.
+        let tags = MemberCost {
+            outline_share: 0.1,
+            joined: None,
+            ..cost
+        };
+        assert_eq!(
+            predict_piece_need(4096, &tags, 9, (Some(100_000), None)),
+            None
+        );
     }
 
     /// A data shard holds every row of the tiles in its range, in the same
@@ -1314,7 +1540,7 @@ mod tests {
             let t = &scan.levels[0][part(key)].dense[&key];
             let s: Vec<_> = scan.priced().into_iter().filter(|s| s.key == key).collect();
             assert_eq!(s.len(), 1);
-            let bytes = HashMap::from([((0, key), (100.0, 20.0))]);
+            let bytes = HashMap::from([((0, key), cost(100.0, 20.0))]);
             (
                 scan.count(0, key),
                 t.hist.clone().expect("the tile's gaps"),
@@ -1348,7 +1574,7 @@ mod tests {
         let zooms = [10u8];
         let rows = dense_points(70_000);
         let key = key_of(rows[0].clone().unwrap());
-        let bytes = HashMap::from([((0, key), (100.0, 20.0))]);
+        let bytes = HashMap::from([((0, key), cost(100.0, 20.0))]);
         let need = |opts: &ExportOptions, threads: usize| {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -1389,7 +1615,7 @@ mod tests {
         let mut rows: Vec<_> = (0..70_000).map(|i| Some(inside(i))).collect();
         rows[5] = dense_points(1).remove(0);
         let key = key_of(inside(0));
-        let bytes = HashMap::from([((0, key), (100.0, 20.0))]);
+        let bytes = HashMap::from([((0, key), cost(100.0, 20.0))]);
         let predict = |opts: &ExportOptions| {
             let mut scan = Scan::new(1);
             feed(&mut scan, &rows, &zooms, opts);
@@ -1411,7 +1637,7 @@ mod tests {
     #[test]
     fn floors_fade_by_the_factor_and_reach_while_they_constrain() {
         let need = HashMap::from([((7, 10, 10), 256u64), ((7, 30, 30), 64), ((8, 0, 0), 5)]);
-        let f = floors(&need, 0.5, |_| 1, usize::MAX).unwrap();
+        let f = floors(&need, 0.5, |_, _| 1, usize::MAX).unwrap();
         assert_eq!(f[&(7, 10, 10)], 256, "a tile starts at its own need");
         assert_eq!(f[&(7, 11, 10)], 128);
         assert_eq!(f[&(7, 9, 9)], 128, "a diagonal neighbour is one ring out");
@@ -1428,7 +1654,7 @@ mod tests {
         let stopped = floors(
             &HashMap::from([((9, 100, 100), 64)]),
             0.5,
-            |_| 8,
+            |_, _| 8,
             usize::MAX,
         )
         .unwrap();
@@ -1442,7 +1668,7 @@ mod tests {
         let far = floors(
             &HashMap::from([((12, 100, 100), 1_000_000)]),
             0.8,
-            |_| 1_000,
+            |_, _| 1_000,
             usize::MAX,
         )
         .unwrap();
@@ -1464,7 +1690,7 @@ mod tests {
             ring(r) / 1_000.0
         );
         // Floors past the memory they may hold are refused, not truncated.
-        assert!(floors(&need, 0.5, |_| 0, 10).is_none());
+        assert!(floors(&need, 0.5, |_, _| 0, 10).is_none());
     }
 
     /// #768: the scopes: `tile` sets none, `zoom` the zoom's largest need

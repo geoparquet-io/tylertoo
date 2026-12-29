@@ -967,69 +967,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Integration Tests (require test fixtures)
-    // -------------------------------------------------------------------------
-
-    // These tests require actual GeoParquet files with covering metadata.
-    // They are marked as #[ignore] and can be run with:
-    // cargo test --package tylertoo-core covering -- --ignored
-
-    #[test]
-    #[ignore = "requires ~/Downloads/adm4_polygons.parquet"]
-    fn test_extract_row_group_bounds_from_file() {
-        // This test requires ~/Downloads/adm4_polygons.parquet
-        let path = std::path::PathBuf::from(
-            std::env::var("HOME").unwrap() + "/Downloads/adm4_polygons.parquet",
-        );
-
-        if !path.exists() {
-            eprintln!("Skipping test: {} not found", path.display());
-            return;
-        }
-
-        let bounds = extract_row_group_bounds(&path).unwrap();
-
-        // adm4_polygons.parquet has 364 row groups
-        assert!(!bounds.is_empty());
-
-        // At least some row groups should have bounds
-        let with_bounds = bounds.iter().filter(|b| b.is_some()).count();
-        assert!(with_bounds > 0, "Expected some row groups to have bounds");
-
-        // Check that bounds are valid WGS84 coordinates
-        for bound in bounds.iter().flatten() {
-            assert!(
-                bound.xmin >= -180.0 && bound.xmin <= 180.0,
-                "Invalid xmin: {}",
-                bound.xmin
-            );
-            assert!(
-                bound.xmax >= -180.0 && bound.xmax <= 180.0,
-                "Invalid xmax: {}",
-                bound.xmax
-            );
-            assert!(
-                bound.ymin >= -90.0 && bound.ymin <= 90.0,
-                "Invalid ymin: {}",
-                bound.ymin
-            );
-            assert!(
-                bound.ymax >= -90.0 && bound.ymax <= 90.0,
-                "Invalid ymax: {}",
-                bound.ymax
-            );
-            assert!(bound.xmin <= bound.xmax, "xmin > xmax");
-            assert!(bound.ymin <= bound.ymax, "ymin > ymax");
-        }
-
-        println!(
-            "Extracted bounds for {}/{} row groups",
-            with_bounds,
-            bounds.len()
-        );
-    }
-
-    // -------------------------------------------------------------------------
     // NaN statistics (#428)
     // -------------------------------------------------------------------------
 

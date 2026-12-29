@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4977995e08b8e5c3ef23cca25fb4101dd782d1ae247bcffb067e6c0214908ce0 # shrinks to features = [(1, 0.3574607222940181, 0.004739519174643046, 0.008362585952308535, 0)], cap = 400
+cc a267cef3241c9fe240d377c6837765c5d3b6a07da6d6601e3027f7c75f122de2 # shrinks to sides = 128, dx = -0.000382204886159763, dy = -0.0002035467282267855

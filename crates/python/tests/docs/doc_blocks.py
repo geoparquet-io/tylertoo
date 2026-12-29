@@ -143,6 +143,25 @@ def missing_lines(expected: str, actual: str) -> list[str]:
     return missing
 
 
+# A row of the `stats` table: zoom, tiles, then five byte columns.
+_ZOOM_ROW = re.compile(r"^ *(\d+) +([\d,]+)((?: +[\d,]+){5})$", re.MULTILINE)
+# Lines whose numbers come from encoded bytes.
+_BYTE_LINE = re.compile(r"^.*(?:\bGiB\b|drawn on a coarser grid).*\n?", re.MULTILINE)
+
+
+def without_bytes(text: str) -> str:
+    """`text` with zooms and counts, but nothing that an encoder change moves."""
+    rows = _ZOOM_ROW.sub(r"z\1: \2 tiles", normalize(text))
+    return _BYTE_LINE.sub("", rows)
+
+
+def zoom_table(text: str) -> list[str]:
+    """Every row of the `stats` table in `text`, byte columns included."""
+    return [
+        " ".join(row.group().split()) for row in _ZOOM_ROW.finditer(normalize(text))
+    ]
+
+
 def stage_input(madagascar: Path, workdir: Path) -> None:
     """Put the input where a reader's `curl -LO` would have left it."""
     shutil.copyfile(madagascar, workdir / MADAGASCAR)

@@ -81,7 +81,6 @@ impl GapBox {
     pub(super) const NONE: Self = Self([i32::MAX, i32::MAX, i32::MIN, i32::MIN]);
 
     /// Of `geom`, placed on the plane.
-    #[cfg(test)]
     pub(super) fn of(geom: &Geometry<f64>) -> Self {
         use geo::BoundingRect;
         geom.bounding_rect().map_or(Self::NONE, |r| {
@@ -434,6 +433,9 @@ pub(super) struct Level {
     pub(super) keep: usize,
     /// Neighbours are unioned, rather than like features joined.
     pub(super) dissolve: bool,
+    /// Unioned further, until each shows about so much, in squared units of
+    /// the tile's grid. Without `dissolve` it does nothing.
+    pub(super) least: u64,
 }
 
 /// Runs of cells held at once, some 16 MB at most: a quarter as many are made.
@@ -605,7 +607,8 @@ impl Alike {
         let keep = level.keep.saturating_sub(groups.len());
         for ((layer, kind), some) in classes {
             let left = (keep * some.len() / all).max(1);
-            if left >= some.len() {
+            let whole = !level.dissolve || level.least == 0;
+            if left >= some.len() && whole {
                 groups.extend(some.into_iter().map(|i| vec![i as usize]));
                 continue;
             }
@@ -613,7 +616,7 @@ impl Alike {
             let mut made = self.made.remove(&of).unwrap_or_default();
             groups.extend(match kind {
                 MergeKind::Polygon if level.dissolve => {
-                    self.unite(&some, left, &mut made, &touching)
+                    self.unite(&some, (left, level.least), &mut made, &touching)
                 }
                 MergeKind::Polygon => self.join(&some, left, &mut made, Some(&touching)),
                 MergeKind::Line => self.join(&some, left, &mut made, None::<&fn() -> T>),
@@ -815,11 +818,12 @@ impl Alike {
     }
 
     /// `some` as `left` groups of neighbours: again and again, the features
-    /// whose loss changes least go into one they touch.
+    /// whose loss changes least go into one they touch. Then so do those that
+    /// show less than `least`, if two are as far apart as most that touch.
     fn unite<T: FnMut(usize, usize) -> bool>(
         &self,
         some: &[u32],
-        left: usize,
+        (left, least): (usize, u64),
         made: &mut Made,
         touching: &(impl Fn() -> T + Sync),
     ) -> Vec<Vec<usize>> {
@@ -830,10 +834,20 @@ impl Alike {
         let mut count = some.iter().filter(|&&i| state.is_left(i)).count();
         made.steps.reserve_exact(count.saturating_sub(left));
         let mut edges = Vec::new();
-        if count > left {
+        if count > left || least > 0 {
             edges.clone_from(&made.edges);
         }
-        while count > left {
+        // How far apart values are is by the tile's own: its median makes
+        // costs of two tiles compare.
+        let cheap = if least > 0 && !edges.is_empty() {
+            let far = |&(a, b): &(u32, u32)| u64::from(self.far(self.values(a), self.values(b)));
+            let mut far: Vec<_> = edges.iter().map(far).collect();
+            let middle = far.len() / 2;
+            least.saturating_mul(1 + *far.select_nth_unstable(middle).1)
+        } else {
+            0
+        };
+        while count > left || cheap > 0 {
             for (a, b) in &mut edges {
                 let of = (state.last(*a), state.last(*b));
                 (*a, *b) = (of.0.min(of.1), of.0.max(of.1));
@@ -863,7 +877,14 @@ impl Alike {
             } else {
                 best.len() / 2
             };
-            let most = most.clamp(1, count - left);
+            let most = if count > left {
+                most.clamp(1, count - left)
+            } else {
+                best.partition_point(|best| best.0 < cheap)
+            };
+            if most == 0 || best.is_empty() {
+                break;
+            }
             let mut grew = vec![false; self.class.len()];
             for (cost, a, b) in best.into_iter().take(most) {
                 if !grew[a as usize] && state.is_left(b) {
@@ -1442,7 +1463,12 @@ mod tests {
         fn groups(&self, keep: usize, dissolve: bool) -> Vec<Vec<usize>> {
             let ordered: Vec<&Member> = self.ms.iter().collect();
             let mut alike = Alike::of(&ordered, &self.units, 4096);
-            alike.groups(Level { keep, dissolve }, || self.touch())
+            let level = Level {
+                keep,
+                dissolve,
+                least: 0,
+            };
+            alike.groups(level, || self.touch())
         }
     }
 
@@ -1540,6 +1566,32 @@ mod tests {
         }
     }
 
+    /// Polygons under the floor join until each piece shows as much, and larger
+    /// ones stay as they are, whatever else is in their tile (#768).
+    #[test]
+    fn a_piece_floor_joins_what_shows_less_and_nothing_else() {
+        let half = |i: usize| match i {
+            // The left half in cells of 64 a side, the right in cells of 512.
+            0..2048 => cell(i % 32, i / 32, 64),
+            _ => cell(4 + (i - 2048) % 4, (i - 2048) / 4, 512),
+        };
+        let tile = Tile::new((0..2048 + 32).map(|i| (half(i), 0, vec![])));
+        let ordered: Vec<&Member> = tile.ms.iter().collect();
+        let level = Level {
+            keep: ordered.len(),
+            dissolve: true,
+            least: 5 * 64 * 64,
+        };
+        let groups = Alike::of(&ordered, &tile.units, 4096).groups(level, || tile.touch());
+        let (small, large): (Vec<_>, Vec<_>) = groups.iter().partition(|g| g[0] < 2048);
+        assert!(small.iter().all(|g| g.len() >= 5), "{small:?}");
+        assert!(small.len() > 2048 / 40, "{}", small.len());
+        assert!(large.iter().filter(|g| g.len() == 1).count() >= 24);
+        let mut all = groups.concat();
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..2080));
+    }
+
     /// Features that all touch each other are each looked at a few times.
     #[test]
     fn a_stack_of_features_is_grouped_in_few_steps() {
@@ -1555,7 +1607,11 @@ mod tests {
         for (dissolve, most) in [(false, 16), (true, 256)] {
             #[expect(clippy::disallowed_types, reason = "#939: counts this test's calls")]
             let asked = std::sync::atomic::AtomicUsize::new(0);
-            let level = Level { keep: 10, dissolve };
+            let level = Level {
+                keep: 10,
+                dissolve,
+                least: 0,
+            };
             let groups = alike.groups(level, || {
                 |_, _| {
                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1680,6 +1736,7 @@ mod tests {
             let level = Level {
                 keep: 200,
                 dissolve: false,
+                least: 0,
             };
             Alike::of(&ordered, &tile.units, 4096).groups(level, || tile.touch())
         };
@@ -1754,7 +1811,14 @@ mod tests {
         let ordered: Vec<&Member> = tile.ms.iter().collect();
         for dissolve in [false, true] {
             let mut alike = Alike::of(&ordered, &tile.units, 4096);
-            let mut groups = |keep| alike.groups(Level { keep, dissolve }, || tile.touch());
+            let mut groups = |keep| {
+                let level = Level {
+                    keep,
+                    dissolve,
+                    least: 0,
+                };
+                alike.groups(level, || tile.touch())
+            };
             let fewer = groups(200);
             let more = groups(500);
             assert!(more.len() >= 500 && more.len() > fewer.len());

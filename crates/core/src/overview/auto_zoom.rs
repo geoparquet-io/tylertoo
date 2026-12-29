@@ -1904,11 +1904,9 @@ mod tests {
         use tylertoo_io::test_support::ArrowWriter;
         use tylertoo_io::KeyValue;
 
-        let src = Path::new("../../tests/fixtures/realdata/open-buildings.parquet");
-        if !src.exists() {
-            eprintln!("skipping: fixture not present");
+        let Some(src) = crate::fixture::realdata("open-buildings.parquet") else {
             return;
-        }
+        };
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("ob-covered.parquet");
 
@@ -2547,11 +2545,9 @@ mod tests {
             ("open-buildings.parquet", BUILDINGS_Z, BUILDINGS_Z),
         ];
         for (name, want, deepened) in fixtures {
-            let path = Path::new("../../tests/fixtures/realdata").join(name);
-            if !path.exists() {
-                eprintln!("skipping {name}: fixture not present");
+            let Some(path) = crate::fixture::realdata(name) else {
                 continue;
-            }
+            };
             let source = ConvertSource::resolve_path(&path).unwrap();
             let evidence = estimate(&source, 0).unwrap();
             eprintln!("{name}: {evidence:?}");
