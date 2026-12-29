@@ -101,7 +101,10 @@ fn unparseable_metadata_warns_and_keeps_tiles_without_empty_shard_zooms() {
         // On the report as well as in the log: each may have lost a credit.
         assert_eq!(
             report.inputs_without_metadata,
-            vec![data.display().to_string(), empty.display().to_string()]
+            vec![
+                data.to_string_lossy().into_owned(),
+                empty.to_string_lossy().into_owned()
+            ]
         );
         let metadata = ArchiveIndex::open(&out).unwrap().metadata_json().unwrap();
         assert_eq!(metadata["name"], "Parks");
@@ -117,7 +120,9 @@ fn unparseable_metadata_warns_and_keeps_tiles_without_empty_shard_zooms() {
         for path in [&data, &empty] {
             let messages: Vec<_> = warnings
                 .iter()
-                .filter(|message| message.starts_with(&format!("{}: metadata", path.display())))
+                .filter(|message| {
+                    message.starts_with(&format!("{}: metadata", path.to_string_lossy()))
+                })
                 .collect();
             assert_eq!(messages.len(), 1, "absent={absent}: {warnings:?}");
             assert!(messages[0].contains("absent or not valid JSON"));

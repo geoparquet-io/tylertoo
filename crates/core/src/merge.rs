@@ -213,7 +213,7 @@ pub fn merge_shards(
                 "{}: holds no tiles; it is excluded from the merged archive's zoom range and \
                  layer declarations (an empty archive's header reads as the writer's z0..z0 \
                  sentinel)",
-                idx.path().display()
+                crate::input::redact_path(idx.path())
             );
         }
     }
@@ -266,7 +266,7 @@ pub fn merge_shards(
             // when a merge takes a hundred shards and the output's extent is
             // visibly wrong.
             None => {
-                let label = idx.path().display().to_string();
+                let label = crate::input::redact_path(idx.path());
                 if *tiles || options.build_zooms.is_none() {
                     log::warn!(
                         "{label}: header carries no usable bounds; it is excluded from the \
@@ -382,7 +382,7 @@ pub fn merge_shards(
     log::info!(
         "[merge] {} input(s) → {}: {tiles_total} tile(s), z{min_zoom}-z{max_zoom}",
         inputs.len(),
-        output.display()
+        crate::input::redact_path(output)
     );
 
     Ok(MergeReport {
@@ -522,7 +522,7 @@ fn read_input_metadata(
     let any_tiles = has_tiles.contains(&true);
     for (idx, &tiles) in indexes.iter().zip(has_tiles) {
         let meta = idx.metadata_json();
-        let label = idx.path().display().to_string();
+        let label = crate::input::redact_path(idx.path());
         match &meta {
             Some(root) => collector
                 .add_json(&label, root)
@@ -570,13 +570,13 @@ fn input_layers(idx: &ArchiveIndex, meta: Option<&Value>) -> (Vec<LayerMeta>, (u
         None => log::warn!(
             "{}: metadata is absent or not valid JSON; its layers are not declared in the \
              merged archive, and no name, description or attribution is inherited from it",
-            idx.path().display()
+            crate::input::redact_path(idx.path())
         ),
         Some(meta) => match meta.get("vector_layers").and_then(Value::as_array) {
             None => log::warn!(
                 "{}: metadata declares no vector_layers; its layers are not declared in the \
                  merged archive",
-                idx.path().display()
+                crate::input::redact_path(idx.path())
             ),
             Some(arr) => {
                 for l in arr {

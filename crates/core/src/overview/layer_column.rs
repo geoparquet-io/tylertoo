@@ -98,7 +98,10 @@ pub enum LayerColumnError {
     #[error(transparent)]
     Input(#[from] InputError),
     /// Writing a staged layer file failed.
-    #[error("failed to stage the rows of layer {layer:?} in {}: {message}", dir.display())]
+    #[error(
+        "failed to stage the rows of layer {layer:?} in {}: {message}",
+        crate::input::redact_path(dir)
+    )]
     #[non_exhaustive]
     Stage {
         /// The layer being written.

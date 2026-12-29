@@ -426,6 +426,13 @@ struct ServeArgs {
     cors: Vec<String>,
 }
 
+/// The command line, for a test to go through its options.
+#[doc(hidden)]
+#[must_use]
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
 /// Run the CLI on `argv` (program name first) and return its exit status,
 /// one of those in [`EXIT_STATUS_HELP`].
 ///
@@ -682,7 +689,7 @@ impl InputSpec {
     fn display(&self) -> String {
         match self {
             InputSpec::Path(p) => redact_query(&p.to_string_lossy()).into_owned(),
-            InputSpec::Manifest(p) => format!("--files-from {}", p.display()),
+            InputSpec::Manifest(p) => format!("--files-from {}", redact_path(p)),
         }
     }
 
@@ -727,7 +734,7 @@ fn resolve_io(
                 "--files-from conflicts with the positional INPUT: got both the \
                  manifest and {:?}; pass only the OUTPUT ({:?})",
                 redact_query(&input.to_string_lossy()),
-                output
+                redact_path(output)
             ),
             (None, _) => {
                 anyhow::bail!("missing OUTPUT (usage: --files-from <PATH> OUTPUT)")
@@ -750,7 +757,7 @@ fn resolve_io_for_planning(
             "--files-from conflicts with the positional INPUT: got both {} and the manifest \
              {}; pass one",
             redact_query(&i.to_string_lossy()),
-            m.display()
+            redact_path(&m)
         ),
         // Unreachable via clap (`required_unless_present`), kept for direct
         // callers/tests.
@@ -1002,7 +1009,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
         args.output.is_none(),
         "--plan-only writes no PMTiles archive, so it takes no OUTPUT: got {}. \
          The plan goes to --save-plan; drop the output path",
-        args.output.as_ref().expect("checked").display()
+        redact_path(args.output.as_ref().expect("checked"))
     );
     let spec = resolve_io_for_planning(args.input.clone(), args.files_from.clone())?;
 
@@ -1042,7 +1049,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
     say!("  input:  {}", spec.display());
     say!(
         "  plan:   {} ({})",
-        save_plan.display(),
+        redact_path(&save_plan),
         HumanBytes(report.plan_bytes)
     );
     say!(
@@ -1114,13 +1121,13 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
     if shard.is_some() {
         say!(
             "  next:   give this plan to every data shard with --plan {}",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     } else if let Some(column) = &options.layer_column {
         say!(
             "  next:   replay this plan in an unsharded run (`tiles --layer-column {column} \
              --plan {}`). For a sharded build, re-run with --shard coarse --shard-plan",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     } else {
         // No cut digest in the fingerprint, so a data shard (which presents
@@ -1131,7 +1138,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
              `overview --plan {0}`). It records no shard plan, so a fleet's data shards \
              refuse it: for a fleet, re-run with --shard coarse --shard-plan <the fleet's \
              shard plan>",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     }
     Ok(())
@@ -1217,7 +1224,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         fn overview_written(&mut self, intermediate: &IntermediateOverview, c: &ConvertReport) {
             say!(
                 "  intermediate overview: {} ({}{})",
-                intermediate.path.display(),
+                redact_path(&intermediate.path),
                 HumanBytes(intermediate.bytes),
                 if intermediate.retained {
                     ", retained"
@@ -1252,7 +1259,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                 say!(
                     "✓ shard {} owns no input rows; wrote an empty archive at {}",
                     info.role,
-                    output.display()
+                    redact_path(&output)
                 );
                 say!(
                     "  z{}..z{} declared, 0 tiles. This is normal for a cut whose data is \
@@ -1273,7 +1280,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                         format_number(info.total_tiles as u64),
                         info.min_zoom,
                         info.max_zoom,
-                        output.display(),
+                        redact_path(&output),
                         info.why
                     );
                     print_diagnostics(&info.diagnostics);
@@ -1283,7 +1290,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                     "✓ coarse job has no features at z{}..z{}; wrote an empty archive at {}",
                     info.min_zoom,
                     info.max_zoom,
-                    output.display()
+                    redact_path(&output)
                 );
                 say!(
                     "  Every feature first appears at or past the pivot z{}, so the data shards \
@@ -1419,8 +1426,8 @@ fn print_layered(report: &tylertoo_core::LayeredReport, input: &str, output: &st
 
 fn write_report(path: &Path, report: &impl serde::Serialize) -> Result<()> {
     tylertoo_core::internal::diagnostics::write_report(path, report)
-        .with_context(|| format!("failed to write report to {}", path.display()))?;
-    say!("  report written to {}", path.display());
+        .with_context(|| format!("failed to write report to {}", redact_path(path)))?;
+    say!("  report written to {}", redact_path(path));
     Ok(())
 }
 
@@ -1481,7 +1488,7 @@ fn run_sharded(
 
 /// The commands that run `prepared` on a Slurm cluster.
 fn print_fleet(prepared: &sharded::Prepared) {
-    let dir = prepared.dir().display().to_string();
+    let dir = redact_path(prepared.dir());
     let last = prepared.cut().shards() - 1;
     say!("✓ Prepared {dir}. Every job reads it, so it must be on shared storage.");
     say!("  On Slurm, with the resources each job needs added to its sbatch:");
@@ -1523,7 +1530,7 @@ fn run_shard_job(args: &ShardJobArgs) -> Result<()> {
         sharded::JobOutcome::Merged(merge, output) => say!(
             "✓ Merged {} archives into {}: {} tiles across z{}..z{}",
             merge.inputs,
-            output.display(),
+            redact_path(&output),
             format_number(merge.tiles_total),
             merge.min_zoom,
             merge.max_zoom
@@ -1603,9 +1610,9 @@ fn run_validate(args: ValidateArgs) -> Result<()> {
     require_single_local_file(&args.file, "validate")?;
 
     let report = validate_file(&args.file)
-        .map_err(|e| anyhow::anyhow!("could not open '{}': {e}", args.file.display()))?;
+        .map_err(|e| anyhow::anyhow!("could not open '{}': {e}", redact_path(&args.file)))?;
 
-    println!("Validating {}", args.file.display());
+    println!("Validating {}", redact_path(&args.file));
     for check in &report.checks {
         let mark = if check.passed { "PASS" } else { "FAIL" };
         println!("  [{mark}] {}: {}", check.name, check.message);
@@ -1661,7 +1668,7 @@ fn require_single_local_file(input: &std::path::Path, subcommand: &str) -> Resul
         "`tylertoo {subcommand}` reads a single local file, but {} is {kind}; \
          multi-partition input (directories, globs, s3://gs:// prefixes, \
          --files-from) is supported by the `overview` and `tiles` subcommands",
-        input.display()
+        redact_path(input)
     );
 }
 
@@ -1695,8 +1702,8 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
 
     say!(
         "Exporting {} → {}",
-        args.input.display(),
-        args.output.display()
+        redact_path(&args.input),
+        redact_path(&args.output)
     );
     let report =
         export_pmtiles(&args.input, &args.output, &opts).map_err(|e| step_failed("export", e))?;
@@ -1803,7 +1810,7 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     say!(
         "✓ Built {} band(s) → {} ({} tiles)",
         bands.len(),
-        args.output.display(),
+        redact_path(&args.output),
         format_number(report.total_tiles as u64)
     );
     if let Some(path) = &args.report {
@@ -1889,15 +1896,15 @@ fn run_shard_plan(args: ShardPlanArgs) -> Result<()> {
             plan.shards(),
         );
     }
-    say!("\n✓ wrote {}", args.output.display());
+    say!("\n✓ wrote {}", redact_path(&args.output));
     say!(
         "\nNext:\n  \
          tylertoo tiles {input_label} coarse.pmtiles --shard coarse --shard-plan {} --save-plan convert.plan\n  \
          tylertoo tiles {input_label} shard-$i.pmtiles --shard $i/{} --shard-plan {} --plan convert.plan\n  \
          tylertoo merge out.pmtiles coarse.pmtiles shard-*.pmtiles",
-        args.output.display(),
+        redact_path(&args.output),
         plan.shards(),
-        args.output.display(),
+        redact_path(&args.output),
     );
     Ok(())
 }
@@ -1936,7 +1943,7 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     say!(
         "Merging {} archive(s) → {}",
         args.inputs.len(),
-        args.output.display()
+        redact_path(&args.output)
     );
     let opts = MergeOptions {
         work_dir: args.work_dir.clone(),
@@ -2012,11 +2019,11 @@ fn run_decode(args: DecodeArgs) -> Result<()> {
 
     say!(
         "Decoding {} → {}",
-        args.input.display(),
-        args.output.display()
+        redact_path(&args.input),
+        redact_path(&args.output)
     );
     let report = decode_pmtiles(&args.input, &args.output, &options)
-        .with_context(|| format!("decode failed for {}", args.input.display()))?;
+        .with_context(|| format!("decode failed for {}", redact_path(&args.input)))?;
 
     match report.zoom_range {
         Some((lo, hi)) => say!("  zooms z{lo}..z{hi}, layers: {}", report.layers.join(", ")),
@@ -2078,7 +2085,7 @@ fn run_stats(args: StatsArgs) -> Result<()> {
         }
     })?;
     let report = compute_stats(&archive, args.largest, args.layers)
-        .map_err(|e| anyhow::anyhow!("stats failed for {}: {e}", args.archive.display()))?;
+        .map_err(|e| anyhow::anyhow!("stats failed for {}: {e}", redact_path(&args.archive)))?;
 
     if args.json {
         let json = serde_json::to_string_pretty(&report)

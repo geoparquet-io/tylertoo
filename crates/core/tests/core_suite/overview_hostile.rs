@@ -680,7 +680,11 @@ fn geometry_collection_parts_reach_the_tiles() {
 fn ordinary_polygon_export_reports_no_unencodable_drops() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/realdata/open-buildings.parquet");
-    assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+    assert!(
+        fixture.exists(),
+        "fixture missing: {}",
+        fixture.to_string_lossy()
+    );
     let tov = tempfile::NamedTempFile::new().unwrap();
     let tout = tempfile::NamedTempFile::new().unwrap();
     let copts = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
@@ -1979,7 +1983,10 @@ fn export_names_an_overview_file_without_geometry() {
     let err = export_pmtiles(tbad.path(), tout.path(), &ExportOptions::default()).unwrap_err();
     assert!(matches!(err, ExportError::Reader(_)), "got: {err:?}");
     let msg = err.to_string();
-    assert!(msg.contains(&tbad.path().display().to_string()), "{msg}");
+    assert!(
+        msg.contains(&tbad.path().to_string_lossy().into_owned()),
+        "{msg}"
+    );
 }
 
 #[test]

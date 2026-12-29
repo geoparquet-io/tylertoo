@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::input::redact_path;
 use tempfile::TempPath;
 
 /// The destination of an in-progress output, plus the sibling it is being
@@ -57,7 +58,7 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
             resolved = std::fs::canonicalize(target).map_err(|e| {
                 io::Error::new(
                     e.kind(),
-                    format!("cannot resolve the symlink {}: {e}", target.display()),
+                    format!("cannot resolve the symlink {}: {e}", redact_path(target)),
                 )
             })?;
             resolved.as_path()
@@ -89,7 +90,7 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} has no file name", target.display()),
+                format!("{} has no file name", redact_path(target)),
             )
         })?
         .to_string_lossy()
@@ -107,11 +108,12 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let temp = builder.tempfile_in(dir).map_err(|e| {
+        let e = temp_error(dir, &e);
         io::Error::new(
             e.kind(),
             format!(
                 "cannot create the temporary output beside {}: {e}",
-                target.display()
+                redact_path(target)
             ),
         )
     })?;
@@ -212,7 +214,7 @@ pub(crate) fn reserve_path(prefix: &str, suffix: &str, dir: Option<&Path>) -> io
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let private = match dir {
-        Some(dir) => builder.tempdir_in(dir)?,
+        Some(dir) => builder.tempdir_in(dir).map_err(|e| temp_error(dir, &e))?,
         None => builder.tempdir()?,
     };
     let path = private.path().join(format!("{prefix}out{suffix}"));
@@ -222,9 +224,16 @@ pub(crate) fn reserve_path(prefix: &str, suffix: &str, dir: Option<&Path>) -> io
     })
 }
 
+/// Why `tempfile` made nothing in `dir`. Its own error ends in the raw path.
+pub(crate) fn temp_error(dir: &Path, e: &io::Error) -> io::Error {
+    let text = e.to_string();
+    let why = text.split(" at path \"").next().unwrap_or(&text);
+    io::Error::new(e.kind(), format!("{why} in {}", redact_path(dir)))
+}
+
 /// An output path that [`check_writable`] found could not be written.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot write {}: {reason}", crate::input::redact_path(.path))]
+#[error("cannot write {}: {reason}", redact_path(.path))]
 #[non_exhaustive]
 pub struct OutputNotWritable {
     /// The output path as given.
@@ -287,27 +296,24 @@ pub fn check_writable(target: &Path) -> Result<(), OutputNotWritable> {
     };
     match std::fs::metadata(dir) {
         Ok(m) if m.is_dir() => {}
-        Ok(_) => return not_writable(target, format!("{} is not a directory", dir.display())),
+        Ok(_) => return not_writable(target, format!("{} is not a directory", redact_path(dir))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return not_writable(
                 target,
-                format!(
-                    "directory {} does not exist",
-                    crate::input::redact_path(dir)
-                ),
+                format!("directory {} does not exist", redact_path(dir)),
             )
         }
         Err(e) => {
             return not_writable(
                 target,
-                format!("cannot access directory {}: {e}", dir.display()),
+                format!("cannot access directory {}: {e}", redact_path(dir)),
             )
         }
     }
     probe_directory(dir).or_else(|e| {
         not_writable(
             target,
-            format!("directory {} is not writable: {e}", dir.display()),
+            format!("directory {} is not writable: {e}", redact_path(dir)),
         )
     })
 }
@@ -406,8 +412,8 @@ impl PendingOutput {
                 e.error.kind(),
                 format!(
                     "cannot publish {} over {}: {}",
-                    e.path.display(),
-                    self.target.display(),
+                    redact_path(&e.path),
+                    redact_path(&self.target),
                     e.error
                 ),
             )

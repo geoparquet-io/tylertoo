@@ -374,7 +374,7 @@ pub enum Error {
 
     /// `error`, at `path`: the archive or output it concerns, for a caller
     /// that holds several.
-    #[error("{}: {error}", path.display())]
+    #[error("{}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     At {
         /// The archive or output.
@@ -440,21 +440,27 @@ impl error::Classify for Error {
 #[non_exhaustive]
 pub enum GeoParquetReadError {
     /// The input path does not exist.
-    #[error("Path does not exist: {}", path.display())]
+    #[error("Path does not exist: {}", crate::input::redact_path(path))]
     #[non_exhaustive]
     PathNotFound {
         /// The path as given.
         path: std::path::PathBuf,
     },
     /// A directory input holds no `.parquet` file.
-    #[error("No .parquet files found in directory: {}", path.display())]
+    #[error(
+        "No .parquet files found in directory: {}",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     NoParquetFiles {
         /// The directory.
         path: std::path::PathBuf,
     },
     /// A directory input could not be listed.
-    #[error("Failed to read directory {}: {error}", path.display())]
+    #[error(
+        "Failed to read directory {}: {error}",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     ReadDirectory {
         /// The directory.
@@ -463,7 +469,7 @@ pub enum GeoParquetReadError {
         error: Box<input::InputError>,
     },
     /// The file could not be opened.
-    #[error("Failed to open {}: {error}", path.display())]
+    #[error("Failed to open {}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Open {
         /// The file.
@@ -472,7 +478,7 @@ pub enum GeoParquetReadError {
         error: std::io::Error,
     },
     /// The file's Parquet footer could not be read.
-    #[error("Failed to read {}: {message}", path.display())]
+    #[error("Failed to read {}: {message}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Footer {
         /// The file.
@@ -633,8 +639,8 @@ pub enum InvalidConfigError {
         "inputs disagree on tile type: {} holds {first_type:?} but {} holds {other_type:?}; \
          merge copies tile bodies verbatim under one header and cannot describe both, so \
          build every input with the same --tile-format",
-        first.display(),
-        other.display()
+        crate::input::redact_path(first),
+        crate::input::redact_path(other)
     )]
     #[non_exhaustive]
     MergeTileTypeMismatch {
@@ -652,8 +658,8 @@ pub enum InvalidConfigError {
         "inputs disagree on tile compression: {} is {first_compression:?} but {} is \
          {other_compression:?}; merge copies tile bodies verbatim, so a mixed set would \
          mislabel every tile of one of them — re-tile the odd one out",
-        first.display(),
-        other.display()
+        crate::input::redact_path(first),
+        crate::input::redact_path(other)
     )]
     #[non_exhaustive]
     MergeCompressionMismatch {
@@ -669,7 +675,7 @@ pub enum InvalidConfigError {
     /// The merge inputs are not vector tile (MVT or MLT) archives.
     #[error(
         "{}: tile type is {tile_type:?}, but merge writes vector tile (MVT or MLT) archives",
-        path.display()
+        crate::input::redact_path(path)
     )]
     #[non_exhaustive]
     MergeNotMvt {
@@ -685,8 +691,8 @@ pub enum InvalidConfigError {
          so check how the shards were cut (a shard listed twice, or one left over from an \
          earlier run, is the usual cause). The same archive named twice means its own \
          directory addresses that id more than once, which no valid PMTiles archive does",
-        first.display(),
-        second.display()
+        crate::input::redact_path(first),
+        crate::input::redact_path(second)
     )]
     #[non_exhaustive]
     MergeOverlap {
@@ -717,7 +723,7 @@ pub enum InvalidConfigError {
         "{}: is a variable-depth archive ({}), whose missing tiles are drawn by a stored \
          ancestor; {operation} cannot combine it with other tiles. Re-tile it without \
          --generate-variable-depth-tile-pyramid",
-        path.display(),
+        crate::input::redact_path(path),
         crate::pmtiles_writer::VARIABLE_DEPTH_KEY
     )]
     #[non_exhaustive]

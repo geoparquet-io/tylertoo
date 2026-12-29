@@ -238,7 +238,7 @@ proptest! {
         for file in std::fs::read_dir(dir.path()).unwrap() {
             let file = file.unwrap().path();
             let bytes = std::fs::read(&file).unwrap();
-            texts.push((file.display().to_string(), String::from_utf8_lossy(&bytes).into()));
+            texts.push((file.to_string_lossy().into_owned(), String::from_utf8_lossy(&bytes).into()));
         }
         for (what, text) in &texts {
             for secret in ["QUERYSECRET", "PASS", "SECRET@", "NEXTSECRET"] {
@@ -265,33 +265,146 @@ proptest! {
     }
 }
 
-/// A command for local files names a URL it is given without its password.
+/// The positionals each command runs with.
+fn positionals(command: &str) -> &'static [&'static str] {
+    match command {
+        "tiles" => &["in.parquet", "out.pmtiles"],
+        "overview" => &["in.parquet", "out.parquet"],
+        "export-pmtiles" => &["levels.parquet", "out.pmtiles"],
+        "decode" => &["a.pmtiles", "out.parquet"],
+        "merge" => &["out.pmtiles", "a.pmtiles", "a.pmtiles"],
+        "pyramid" => &["out.pmtiles"],
+        "validate" | "shard-plan" => &["in.parquet"],
+        "stats" | "serve" => &["a.pmtiles"],
+        "shard-job" => &["build", "coarse"],
+        new => panic!("{new}: give the positionals it runs with"),
+    }
+}
+
+/// What a command or an option needs beside it.
+fn beside(name: &str) -> &'static [&'static str] {
+    match name {
+        "shard-plan" | "--shard-dir" => &["--shards", "2"],
+        "--shard-plan" => &["--shard", "0/2"],
+        _ => &[],
+    }
+}
+
+/// The positionals, then the options, of a command that take a path.
+/// A hidden one is there to be refused.
+fn path_arguments(command: &clap::Command) -> Vec<Result<usize, String>> {
+    let takes_path = |a: &&clap::Arg| {
+        let named = |n: &clap::builder::Str| n.contains("PATH") || n.contains("INPUT");
+        !a.is_hide_set()
+            && a.get_action().takes_values()
+            && (a.get_value_parser().type_id() == std::any::TypeId::of::<std::path::PathBuf>()
+                || a.get_value_names().is_some_and(|n| n.iter().any(named)))
+    };
+    (command.get_arguments().filter(takes_path))
+        .map(|a| match a.get_index() {
+            Some(i) => Ok(i - 1),
+            None => Err(format!("--{}", a.get_long().unwrap())),
+        })
+        .collect()
+}
+
+/// `command` with `url` in each of `at`.
+fn with_url(command: &str, at: &[&Result<usize, String>], url: &str) -> Vec<String> {
+    let has = |a: Result<usize, &str>| {
+        at.iter()
+            .any(|b| b.as_ref().map(|i| *i).map_err(|o| o.as_str()) == a)
+    };
+    let mut args = vec![command];
+    for (i, usual) in positionals(command).iter().enumerate() {
+        let given = has(Ok(i));
+        // A manifest stands for the input.
+        if given || i > 0 || !has(Err("--files-from")) {
+            args.push(if given { url } else { usual });
+        }
+    }
+    args.extend(beside(command));
+    let band = format!("0-4={url}");
+    for option in at.iter().filter_map(|a| a.as_ref().err()) {
+        args.extend(beside(option));
+        args.extend([
+            option.as_str(),
+            if option == "--band" { &band } else { url },
+        ]);
+    }
+    match command {
+        "pyramid" if !has(Err("--band")) => args.extend(["--band", "0-4=a.pmtiles"]),
+        "shard-plan" if !has(Err("--output")) => args.extend(["--output", "out.json"]),
+        _ => {}
+    }
+    args.into_iter().map(String::from).collect()
+}
+
+/// No command names a URL it is given for a path with its password or its
+/// query, alone or for two paths that collide.
 #[test]
-fn a_local_command_does_not_echo_a_password() {
-    let url = "http://bob:PASSSECRET@h/a.pmtiles";
+fn a_url_for_any_path_is_named_without_its_secrets() {
+    let url = "http://bob:PASSSECRET@h/a.pmtiles?sig=QUERYSECRET";
+    let dir = tempfile::tempdir().unwrap();
     let grid = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/streaming/sharding-grid.parquet");
-    let grid = grid.to_str().unwrap();
-    for args in [
-        &["stats", url][..],
-        &["serve", url],
-        &["decode", url, "out.parquet"],
-        &["validate", url],
-        &["merge", "out.pmtiles", url],
-        &["merge", url, "a.pmtiles"],
-        &["tiles", grid, url],
-        &["overview", grid, url],
-        &["tiles", grid, "out.pmtiles", "--mask", url],
-        &["tiles", grid, "out.pmtiles", "--plan", url],
-        &["tiles", grid, "out.pmtiles", "--save-plan", url],
-        &["tiles", grid, "out.pmtiles", "--keep-overview", url],
-        &["tiles", grid, "out.pmtiles", "--spill-dir", url],
-        &["tiles", "--files-from", url, "out.pmtiles"],
-        &["pyramid", "--band", &format!("0-4={url}"), "out.pmtiles"],
+    std::fs::copy(grid, dir.path().join("in.parquet")).unwrap();
+    let run = |args: &[String]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tylertoo"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("RUST_LOG", "debug")
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    for made in [
+        "tiles in.parquet a.pmtiles --max-zoom 2",
+        "overview in.parquet levels.parquet --max-zoom 2",
+        "tiles in.parquet b.pmtiles --max-zoom 7 --shards 2 --shard-dir build --shard-prepare",
     ] {
-        let (ok, out) = run(args);
-        assert!(!ok, "{args:?}: {out}");
-        assert!(out.contains("<redacted>@h"), "{args:?}: {out}");
-        assert!(!out.contains("PASSSECRET"), "{args:?}: {out}");
+        let (ok, out) = run(&made.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(ok, "{made}: {out}");
     }
+
+    let mut faults = Vec::new();
+    let mut checked = 0;
+    let mut cli = tylertoo_cli::command();
+    cli.build();
+    for command in cli
+        .get_subcommands()
+        .filter(|c| !["gen-reference-docs", "help"].contains(&c.get_name()))
+    {
+        let paths = path_arguments(command);
+        assert!(!paths.is_empty(), "{}", command.get_name());
+        for (i, one) in paths.iter().enumerate() {
+            for other in &paths[i..] {
+                let alone = std::ptr::eq(one, other);
+                let at = if alone { vec![one] } else { vec![one, other] };
+                let mut args = with_url(command.get_name(), &at, url);
+                if command
+                    .get_arguments()
+                    .any(|a| a.get_long() == Some("force"))
+                {
+                    args.push("--force".into());
+                }
+                let (ok, out) = run(&args);
+                let named = out.contains("http://<redacted>@h");
+                if ok || out.contains("SECRET") || (alone && !named) {
+                    faults.push(format!("{args:?} ({ok}):\n{out}"));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100, "{checked}");
+    assert!(
+        faults.is_empty(),
+        "{} of {checked}:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
 }

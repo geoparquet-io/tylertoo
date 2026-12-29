@@ -273,7 +273,7 @@ fn export_and_pyramid_surface_the_export_rules() {
         "pyramid",
         output.to_str().unwrap(),
         "--band",
-        &format!("0-2:{}", band.display()),
+        &format!("0-2:{}", band.to_string_lossy()),
         "--tile-buffer",
         "999",
     ]);
@@ -321,7 +321,7 @@ fn every_writer_refuses_a_directory_output() {
     let band = dir.path().join("band.parquet");
     std::fs::write(&band, b"never read").unwrap();
     let out = out_dir.to_str().unwrap();
-    let band_spec = format!("0-2:{}", band.display());
+    let band_spec = format!("0-2:{}", band.to_string_lossy());
     for argv in [
         vec!["tiles", "in.parquet", out],
         vec!["export-pmtiles", "in.parquet", out],

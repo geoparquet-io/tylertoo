@@ -39,7 +39,7 @@ impl OverviewFile {
             if reader.draws_any(k).map_err(super::collect::read_error)? {
                 return Err(ReaderError::Conformance(format!(
                     "{}: level {} says it draws no feature, but draws some",
-                    path.display(),
+                    crate::input::redact_path(path),
                     file.levels[k].index
                 ))
                 .into());
@@ -48,7 +48,7 @@ impl OverviewFile {
         if levels.is_empty() {
             return Err(ReaderError::Conformance(format!(
                 "{}: no level draws anything",
-                path.display()
+                crate::input::redact_path(path)
             ))
             .into());
         }
@@ -117,7 +117,7 @@ impl OverviewFile {
             return Err(ReaderError::Conformance(format!(
                 "{}: an extent of {} is finer than the grid this file's coordinates are \
                  on; make the tiles from the source, with `tiles`, or export at a smaller one",
-                self.path.display(),
+                crate::input::redact_path(&self.path),
                 opts.extent
             ))
             .into());

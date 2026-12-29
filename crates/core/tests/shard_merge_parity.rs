@@ -236,7 +236,7 @@ fn tiles_of(path: &Path) -> BTreeMap<u8, BTreeMap<u64, Vec<u8>>> {
         assert!(
             out.entry(t.z).or_default().insert(t.id, body).is_none(),
             "archive {} lists tile id {} twice",
-            path.display(),
+            path.to_string_lossy(),
             t.id
         );
     }
@@ -399,7 +399,7 @@ fn assert_sharded_build_matches_monolithic(input: &Path, build: Build) {
         "row-group pruning on {}: expected {expect_row_group_pruning}, got {pruned} \
          ({total_groups} row group(s) total). A fixture that stopped pruning would leave the \
          plan re-addressing untested.",
-        input.display()
+        input.to_string_lossy()
     );
 
     // --- Step 1: the coarse job. ---------------------------------------
@@ -935,7 +935,7 @@ fn grid() -> PathBuf {
     assert!(
         input.exists(),
         "missing {}; regenerate it with `uv run python scripts/create_sharding_fixture.py`",
-        input.display()
+        input.to_string_lossy()
     );
     input
 }
@@ -1206,7 +1206,7 @@ fn sharded_build_matches_monolithic_when_shards_prune_row_groups() {
     assert!(
         input.exists(),
         "missing {}; regenerate it with `uv run python scripts/create_sharding_fixture.py`",
-        input.display()
+        input.to_string_lossy()
     );
     for shards in [2usize, 3, 4] {
         assert_sharded_build_matches_monolithic(&input, grid_build(shards, Flavor::NoCoalesce));

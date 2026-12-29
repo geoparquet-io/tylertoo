@@ -40,11 +40,12 @@ impl Case {
     #[track_caller]
     fn assert_output_error(&self, what: &str, msg: &str) {
         assert!(
-            msg.contains(&self.missing_dir.display().to_string()) && msg.contains("does not exist"),
+            msg.contains(&self.missing_dir.to_string_lossy().into_owned())
+                && msg.contains("does not exist"),
             "{what}: expected the missing output directory, got: {msg}"
         );
         assert!(
-            !msg.contains(&self.input.display().to_string()),
+            !msg.contains(&self.input.to_string_lossy().into_owned()),
             "{what}: the input was read before the output was checked: {msg}"
         );
     }

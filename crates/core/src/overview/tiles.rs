@@ -1150,7 +1150,7 @@ pub enum TilesError {
     #[error(
         "failed to create the intermediate overview file in {} (location precedence: \
          --spill-dir, $TMPDIR, the output directory)",
-        dir.display()
+        crate::input::redact_path(dir)
     )]
     #[non_exhaustive]
     IntermediateCreate {

@@ -204,12 +204,18 @@ fn ipc_view(file: File, offset: u64) -> Offset<BufReader<File>> {
 /// plan to a worker must abort with a message naming the flag and the file,
 /// not an arrow-internal index panic.
 fn plan_err(path: &Path, what: &str) -> ConvertError {
-    super::convert::InvalidOption::plan(format!("--plan {}: {what}", path.display()))
+    super::convert::InvalidOption::plan(format!(
+        "--plan {}: {what}",
+        crate::input::redact_path(path)
+    ))
 }
 
 /// The `--save-plan` counterpart of [`plan_err`].
 fn save_plan_err(path: &Path, what: &str) -> ConvertError {
-    super::convert::InvalidOption::save_plan(format!("--save-plan {}: {what}", path.display()))
+    super::convert::InvalidOption::save_plan(format!(
+        "--save-plan {}: {what}",
+        crate::input::redact_path(path)
+    ))
 }
 
 /// Identity of one input part, as of the run that produced the plan.
@@ -576,7 +582,7 @@ pub(super) fn rebase_plan_for_shard(
         }];
     }
     let rg_rows = source.part_row_group_row_counts()?;
-    let named = || path.display().to_string();
+    let named = || crate::input::redact_path(path);
     let mut read: Vec<Vec<usize>> = vec![Vec::new(); rg_rows.len()];
     let mut widened = false;
 

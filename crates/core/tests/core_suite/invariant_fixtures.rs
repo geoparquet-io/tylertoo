@@ -31,7 +31,7 @@ fn invariant_fixture(name: &str) -> PathBuf {
     assert!(
         path.is_file(),
         "missing committed fixture {}",
-        path.display()
+        path.to_string_lossy()
     );
     path
 }
@@ -52,9 +52,9 @@ fn tiles(
         &overview,
         &convert.with_levels(LevelPlan::ZoomRange { min_zoom, max_zoom }),
     )
-    .unwrap_or_else(|e| panic!("convert {}: {e}", input.display()));
+    .unwrap_or_else(|e| panic!("convert {}: {e}", input.to_string_lossy()));
     let exp = export_pmtiles(&overview, &archive, &export)
-        .unwrap_or_else(|e| panic!("export {}: {e}", input.display()));
+        .unwrap_or_else(|e| panic!("export {}: {e}", input.to_string_lossy()));
     (conv, exp)
 }
 
@@ -250,7 +250,7 @@ fn banded_parcels_warn_that_the_input_is_not_sorted() {
         .diagnostics
         .iter()
         .filter(|d| matches!(d, tylertoo_core::Diagnostic::UnsortedInput { .. }))
-        .map(|d| (d.to_string(), input.display().to_string()))
+        .map(|d| (d.to_string(), input.to_string_lossy().into_owned()))
         .collect::<Vec<_>>()
     };
     let banded = unsorted("banded-parcels.parquet");

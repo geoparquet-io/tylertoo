@@ -95,7 +95,7 @@ pub fn path_roles(
 #[non_exhaustive]
 pub enum ShardedError {
     /// The build directory cannot be used.
-    #[error("build directory {}: {what}", dir.display())]
+    #[error("build directory {}: {what}", crate::input::redact_path(dir))]
     #[non_exhaustive]
     Directory {
         /// The directory.
@@ -150,7 +150,11 @@ pub struct ShardFailure {
 impl std::fmt::Display for ShardFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { shard, why, log } = self;
-        write!(f, "shard {shard}: {why} (log: {})", log.display())
+        write!(
+            f,
+            "shard {shard}: {why} (log: {})",
+            crate::input::redact_path(log)
+        )
     }
 }
 
@@ -961,7 +965,7 @@ impl Prepared {
         {
             log::warn!(
                 "[tiles] the archive is finished, but {} was not removed: {e}",
-                self.dir.display()
+                crate::input::redact_path(&self.dir)
             );
         }
     }

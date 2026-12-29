@@ -724,7 +724,7 @@ impl ConvertSource {
     /// Returns an [`InputError`] in the cases [`ConvertSource::from_manifest`] does.
     pub(crate) fn from_manifest_in(manifest: &Path, dir: &Path) -> Result<Self, InputError> {
         let text = std::fs::read_to_string(manifest).map_err(|e| InputError::ManifestRead {
-            path: manifest.display().to_string(),
+            path: crate::input::redact_path(manifest),
             source: e,
         })?;
         let entries: Vec<(String, String)> = manifest_entries(&text)
@@ -732,7 +732,10 @@ impl ConvertSource {
             .map(|(line, entry)| {
                 let local = crate::input::url_scheme(entry).is_none();
                 (
-                    format!("line {line} of manifest {}", manifest.display()),
+                    format!(
+                        "line {line} of manifest {}",
+                        crate::input::redact_path(manifest)
+                    ),
                     if local {
                         dir.join(entry).to_string_lossy().into_owned()
                     } else {
@@ -741,7 +744,7 @@ impl ConvertSource {
                 )
             })
             .collect();
-        Self::from_explicit_list(&manifest.display().to_string(), &entries)
+        Self::from_explicit_list(&crate::input::redact_path(manifest), &entries)
     }
 
     /// Build a source from an explicit ordered list of inputs (local paths
@@ -2267,7 +2270,7 @@ pub(crate) fn list_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, InputError>
     fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), InputError> {
         // #452: name the directory; a bare `InputError::Io` did not.
         let open = |error| InputError::Open {
-            input: dir.display().to_string(),
+            input: crate::input::redact_path(dir),
             error,
         };
         for entry in std::fs::read_dir(dir).map_err(open)? {
@@ -2312,7 +2315,7 @@ pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, InputError> {
         // 0.3.4 so that `into` is the one form that compiles warning-free.
         // #452: and name the path the glob could not read.
         let path = entry.map_err(|e| InputError::Open {
-            input: e.path().display().to_string(),
+            input: crate::input::redact_path(e.path()),
             error: e.into(),
         })?;
         if path.is_file() && path.extension().is_some_and(|ext| ext == "parquet") {
