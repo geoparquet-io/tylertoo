@@ -1142,7 +1142,7 @@ pub(super) fn is_supported_scalar(dt: &DataType) -> bool {
 /// dropping the whole column.
 /// Whether a (possibly dictionary-encoded) type renders as a JSON string,
 /// i.e. can key a JSON object.
-pub(super) fn is_string_type(dt: &DataType) -> bool {
+pub(in crate::overview) fn is_string_type(dt: &DataType) -> bool {
     match dt {
         DataType::Utf8 | DataType::LargeUtf8 => true,
         DataType::Dictionary(_, value) => is_string_type(value),

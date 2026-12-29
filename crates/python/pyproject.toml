@@ -185,6 +185,7 @@ min_confidence = 60
 # Pytest invokes hooks by name; shlex consumes these attributes internally.
 ignore_names = [
     "pytest_configure",
+    "pytest_report_header",
     "pytest_collection_modifyitems",
     "whitespace_split",
     "commenters",

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::BoundingRect;
 use geo::Geometry;
@@ -34,6 +34,7 @@ use geo_traits::{
 
 use crate::input::InputSource;
 use crate::input_set::ConvertSource;
+use crate::resolved_schema::is_geoarrow;
 use serde::Serialize;
 
 use crate::shard::TileRange;
@@ -51,6 +52,7 @@ use super::coalesce::{
     COALESCED_COUNT_COLUMN, COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS,
     DEFAULT_JUNCTION_ANGLE_DEG, DEFAULT_SNAP_GSD_FACTOR,
 };
+use super::export::columns::is_string_type;
 use super::ladder::{
     build_ladder, dense_rank_span, entry_levels, EntryZoomKind, EntryZoomLadder, EntryZoomSpec,
 };
@@ -4076,8 +4078,7 @@ fn auto_rank_candidates(schema: &Schema) -> Vec<(usize, &'static str)> {
 /// `class`, any case, string-typed).
 pub(super) fn is_road_class_candidate(field: &arrow_schema::Field) -> bool {
     let lname = field.name().to_ascii_lowercase();
-    (lname == "road_class" || lname == "class")
-        && matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+    (lname == "road_class" || lname == "class") && is_string_type(field.data_type())
 }
 
 /// Whether `field` is an auto-rank places-confidence candidate
@@ -4430,6 +4431,8 @@ mod property_selection_tests {
             "ROAD_CLASS",
             DataType::LargeUtf8
         )));
+        let words = DataType::Dictionary(DataType::Int32.into(), DataType::Utf8.into());
+        assert!(is_road_class_candidate(&f("class", words)));
         assert!(!is_road_class_candidate(&f("class", DataType::Int64)));
         assert!(!is_road_class_candidate(&f("subclass", DataType::Utf8)));
     }
@@ -6617,11 +6620,6 @@ pub(super) fn source_geometry_schema(
     ))
 }
 
-fn is_geoarrow(field: &Field) -> bool {
-    let name = field.metadata().get("ARROW:extension:name");
-    name.is_some_and(|n| n.starts_with("geoarrow"))
-}
-
 fn is_bytes(field: &Field) -> bool {
     matches!(
         field.data_type(),
@@ -6960,9 +6958,8 @@ pub(super) fn validate_rollup_columns(
             .index_of(name)
             .map_err(|_| problem("is not in the input schema".to_string()))?;
         let dt = schema.field(idx).data_type();
-        // The `GroupInterner` types: a non-string column would count every row
-        // as `other`.
-        if !matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
+        // A column of another type would count every row as `other`.
+        if !is_string_type(dt) {
             return Err(problem(format!("is {dt:?} but must be a string column")));
         }
         let prefix = format!("{name}:");
@@ -6986,6 +6983,16 @@ pub(super) fn validate_rollup_columns(
 pub(super) fn cluster_category_column(schema: &Schema, options: &ConvertOptions) -> Option<usize> {
     let name = options.cluster_categories.as_ref()?;
     schema.index_of(name).ok()
+}
+
+/// `col`, without its dictionary if it has one.
+pub(super) fn undictionaried(col: &dyn Array) -> ArrayRef {
+    match col.data_type() {
+        DataType::Dictionary(_, value) => {
+            arrow_cast::cast(col, value).expect("a dictionary casts to its values' type")
+        }
+        _ => col.slice(0, col.len()),
+    }
 }
 
 /// Whether an Arrow type is accepted by `--accumulate-attribute`.
@@ -7134,8 +7141,8 @@ fn category_count_columns(
         .map(|(slot, f)| (&f.name()[prefix.len()..], slot))
         .collect();
     let other = slot_of.get(super::cluster::OTHER_CATEGORY).copied();
-    let values = batch.column(col);
-    // `validate_cluster_schema` admits only these two types.
+    let values = &undictionaried(batch.column(col));
+    // `validate_cluster_schema` admits strings only.
     let value_at = |row: usize| -> Option<&str> {
         if values.is_null(row) {
             return None;
@@ -7629,6 +7636,8 @@ impl GroupInterner {
         out: &mut Vec<u32>,
     ) {
         use arrow_array::cast::AsArray;
+
+        let col = &undictionaried(col);
 
         macro_rules! intern {
             ($arr:expr) => {{
@@ -8231,6 +8240,7 @@ pub(super) fn extract_class_ranks(
 ) -> Result<Vec<Option<f64>>, ConvertError> {
     use arrow_array::cast::AsArray;
 
+    let col = &undictionaried(col);
     let map: HashMap<&str, f64> = ranking
         .ranks
         .iter()

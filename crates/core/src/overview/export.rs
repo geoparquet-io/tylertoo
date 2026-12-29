@@ -151,7 +151,7 @@ pub(crate) mod valve_predict;
 use tile_data::TileData;
 
 mod collect;
-mod columns;
+pub(super) mod columns;
 mod driver;
 pub(crate) mod drop_order;
 mod encode;
