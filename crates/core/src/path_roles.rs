@@ -155,7 +155,7 @@ impl PathRoles {
             }
             self.check_owned(option, &path)?;
         }
-        for (option, path, _) in &writes {
+        for (option, path, _) in writes {
             self.check_owned(option, path)?;
         }
         Ok(())
@@ -237,6 +237,8 @@ enum Identity {
     #[cfg(unix)]
     Inode(u64, u64),
     #[cfg(not(unix))]
+    File(same_file::Handle),
+    #[cfg(not(unix))]
     Existing(PathBuf),
     /// Not there yet: where it would be.
     Path(PathBuf),
@@ -250,8 +252,17 @@ impl Identity {
             return Self::Inode(m.dev(), m.ino());
         }
         #[cfg(not(unix))]
-        if let Ok(path) = path.canonicalize() {
-            return Self::Existing(path);
+        {
+            if let Some(handle) = std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .and_then(|_| same_file::Handle::from_path(path).ok())
+            {
+                return Self::File(handle);
+            }
+            if let Ok(path) = path.canonicalize() {
+                return Self::Existing(path);
+            }
         }
         Self::Path(resolved(path))
     }
@@ -286,4 +297,42 @@ fn parent_of(path: &Path) -> &Path {
     (path.parent())
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_links_cannot_be_read_and_written_or_written_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let alias = dir.path().join("alias");
+        std::fs::write(&input, b"original").unwrap();
+        std::fs::hard_link(&input, &alias).unwrap();
+
+        for (roles, read) in [
+            (PathRoles::default().reads("INPUT", [&input]), true),
+            (PathRoles::default().writes("--other", [&input]), false),
+        ] {
+            assert!(matches!(
+                roles.writes("--output", [&alias]).check(),
+                Err(ConfigError::PathOverwritten { read: actual, .. }) if actual == read
+            ));
+        }
+    }
+
+    #[test]
+    fn a_checked_output_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&output, b"original").unwrap();
+        std::fs::write(&replacement, b"replacement").unwrap();
+
+        let roles = PathRoles::default().writes("--output", [&output]);
+        roles.check().unwrap();
+        std::fs::rename(replacement, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"replacement");
+    }
 }
