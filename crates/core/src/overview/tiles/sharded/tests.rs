@@ -72,7 +72,9 @@ impl Run {
             whole.len()
         );
         assert_same_declared(&self.at("whole"), &output);
-        assert_tilestats(&output);
+        if !whole.is_empty() {
+            assert_tilestats(&output);
+        }
         assert_eq!(merged.tiles_total, whole.len() as u64);
         assert!(!self.at("out.build").exists());
     }
@@ -104,6 +106,20 @@ fn the_jobs_build_the_unsharded_layered_archive() {
     run.assert_parity();
     // Joined tiles over the cap.
     run.options.export.tile_size_limit = Some(300);
+    run.assert_parity();
+}
+
+/// A build that draws nothing at all declares its layer and columns.
+#[test]
+fn jobs_without_tiles_declare_the_layer() {
+    let mut run = Run::new();
+    let squares: Vec<_> = (0..20_u32)
+        .map(|i| Some(crate::overview::pass2_tests::square(f64::from(i) * 5.0, 41.0, 1e-6).into()))
+        .collect();
+    let crops = std::sync::Arc::new(arrow_array::StringArray::from(vec!["corn"; 20]));
+    let input = run.at("in.parquet");
+    crate::overview::testutil::write_input_with_column(&input, &squares, "crop", crops, Some(10));
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
     run.assert_parity();
 }
 

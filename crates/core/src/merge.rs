@@ -227,7 +227,9 @@ pub fn merge_shards(
         without_metadata: inputs_without_metadata,
         uncounted,
     } = read_input_metadata(&indexes, &has_tiles, &options.metadata)?;
-    if let Some((min, max)) = options.build_zooms {
+    // A build that draws nothing declares z0..z0, sharded or not.
+    let build_zooms = options.build_zooms.filter(|_| has_tiles.contains(&true));
+    if let Some((min, max)) = build_zooms {
         for layer in &mut layers {
             layer.minzoom = layer.minzoom.min(min);
             layer.maxzoom = layer.maxzoom.max(max);
@@ -501,7 +503,7 @@ struct InputMetadata {
 /// produced, on the word of a job that produced nothing. Its publication
 /// values do count, though: an empty shard was exported with the same values
 /// as its siblings, and a merge of nothing but empty shards should still
-/// carry them.
+/// carry them, and declare their layers.
 fn read_input_metadata(
     indexes: &[ArchiveIndex],
     has_tiles: &[bool],
@@ -512,6 +514,7 @@ fn read_input_metadata(
     let mut declared: Option<(u8, u8)> = None;
     let mut without_metadata = Vec::new();
     let mut uncounted = 0;
+    let any_tiles = has_tiles.contains(&true);
     for (idx, &tiles) in indexes.iter().zip(has_tiles) {
         let meta = idx.metadata_json();
         let label = idx.path().display().to_string();
@@ -530,7 +533,7 @@ fn read_input_metadata(
                 without_metadata.push(label);
             }
         }
-        if tiles {
+        if tiles || !any_tiles {
             let (found, zooms) = input_layers(idx, meta.as_ref());
             uncounted += usize::from(found.is_empty());
             layers.extend(found);
