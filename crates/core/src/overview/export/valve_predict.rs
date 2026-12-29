@@ -92,7 +92,7 @@ pub(crate) const PRICE_MEMBERS: usize = 256;
 pub(crate) const SAMPLE_MEMBERS: usize = 4096;
 
 /// Predict a need only for tiles estimated below this fit.
-const PREDICT_BELOW_FIT: f64 = 0.9;
+pub(super) const PREDICT_BELOW_FIT: f64 = 0.9;
 
 /// Sample a tile's own bytes a member when its level's put it below this.
 const CANDIDATE_FIT: f64 = 2.0;
