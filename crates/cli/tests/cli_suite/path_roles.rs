@@ -422,3 +422,47 @@ fn paths_that_share_no_file_are_accepted() {
         assert!(out.status.success(), "{args}\n{}", stderr(&out));
     }
 }
+
+/// Links that never end are no file of the run, and a long chain is followed.
+#[cfg(unix)]
+#[test]
+fn links_are_followed_as_far_as_they_can_be_opened() {
+    use std::os::unix::fs::symlink;
+    let dir = workspace();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("l")).unwrap();
+    symlink("loop/child", at("l/loop")).unwrap();
+    symlink("b/x", at("a")).unwrap();
+    symlink("a/x", at("b")).unwrap();
+    // macOS follows 32.
+    for (first, last) in [("in", "in.parquet"), ("old", "p.pmtiles"), ("new", "gone")] {
+        symlink(last, at(&format!("{first}0"))).unwrap();
+        for i in 1..30 {
+            symlink(format!("{first}{}", i - 1), at(&format!("{first}{i}"))).unwrap();
+        }
+    }
+    let deep = "d/".repeat(10_000) + "out";
+    for (args, code) in [
+        ("tiles in.parquet l/loop/x --force --max-zoom 2", 2),
+        ("overview in.parquet l/loop --force --max-zoom 2", 1),
+        // An archive replaces the link itself.
+        ("tiles in.parquet l/loop --force --max-zoom 2", 0),
+        ("tiles in.parquet a --force --max-zoom 2", 0),
+        (&*format!("tiles in.parquet {deep} --max-zoom 2"), 2),
+        ("tiles in.parquet in29 --force --max-zoom 2", 2),
+        (
+            "tiles in.parquet new29 --report gone --force --max-zoom 2",
+            2,
+        ),
+        ("tiles in.parquet old29 --force --max-zoom 2", 0),
+    ] {
+        let out = run(dir.path(), &words(args));
+        let args = &args[..args.len().min(80)];
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args}\n{:.300}",
+            stderr(&out)
+        );
+    }
+}

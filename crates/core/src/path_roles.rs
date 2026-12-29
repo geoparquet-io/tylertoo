@@ -261,20 +261,25 @@ impl Identity {
 /// the file, its directory nor what a link points to need exist.
 fn resolved(path: &Path) -> PathBuf {
     let mut path = path.to_path_buf();
-    // The kernel follows 40 links at most.
-    for _ in 0..40 {
+    let mut missing = Vec::new();
+    // The kernel follows 40 links at most, over the whole path.
+    let mut links = 0..40;
+    let mut real = loop {
         if let Ok(real) = path.canonicalize() {
-            return real;
+            break real;
         }
-        let Ok(target) = std::fs::read_link(&path) else {
-            break;
-        };
-        path = parent_of(&path).join(target);
-    }
-    match path.file_name() {
-        Some(name) => resolved(parent_of(&path)).join(name),
-        None => std::path::absolute(&path).unwrap_or(path),
-    }
+        let target = std::fs::read_link(&path).ok();
+        if let Some(target) = target.filter(|_| links.next().is_some()) {
+            path = parent_of(&path).join(target);
+        } else if let Some(name) = path.file_name() {
+            missing.push(name.to_owned());
+            path = parent_of(&path).to_path_buf();
+        } else {
+            break std::path::absolute(&path).unwrap_or(path);
+        }
+    };
+    real.extend(missing.iter().rev());
+    real
 }
 
 fn parent_of(path: &Path) -> &Path {
