@@ -117,6 +117,8 @@ mod box_pairs;
 mod clip;
 mod compression;
 mod covering;
+#[cfg(test)]
+mod covering_property_tests;
 mod decode;
 mod dedup;
 mod diagnostics;
