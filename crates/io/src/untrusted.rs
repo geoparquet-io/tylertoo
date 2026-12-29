@@ -1539,10 +1539,13 @@ fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
     // A view's low 32 bits are its value's length. The decoder can leave the
     // view of a real value in a null slot, which casts to no payload.
     let views = |v: &[u128]| {
-        let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0);
-        let valid = |i: usize| nulls.is_none_or(|nulls| nulls.is_valid(start + i));
-        let held = v.iter().enumerate().filter(|(i, _)| valid(*i));
-        held.fold(each(17), |b, (_, v)| b.saturating_add(u64::from(*v as u32)))
+        let len = |v: &u128| u64::from(*v as u32);
+        match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+            None => v.iter().fold(each(17), |b, v| b.saturating_add(len(v))),
+            Some(nulls) => (v.iter().enumerate())
+                .filter(|(i, _)| nulls.is_valid(start + i))
+                .fold(each(17), |b, (_, v)| b.saturating_add(len(v))),
+        }
     };
     let child = |own: u64, values: &dyn arrow_array::Array, from: usize, to: usize| {
         each(own).saturating_add(rows_bytes(values, from, to))
