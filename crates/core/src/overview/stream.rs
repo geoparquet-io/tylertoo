@@ -50,13 +50,14 @@ use super::convert::{
     build_generalization, class_ranking_provenance, cluster_category_column, coalesce_effective,
     coalesce_table_merged, extract_class_ranks, extract_numeric_values, extract_sort_keys,
     overture_road_ranking, resolve_pass_read_workers, resolve_reserved_column_collisions,
-    scan_feature_traits, validate_cluster_schema, validate_coalesce_schema,
+    scan_feature_traits, undictionaried, validate_cluster_schema, validate_coalesce_schema,
     warn_plan_skipped_levels, BboxQuery, BboxTallies, ClassRanking, CoalesceTable, ConvertError,
     ConvertOptions, ConvertReport, GroupInterner, LevelReport, PlanLevelReport, PlanReport,
     SkippedLevelReport, KNOWN_ROAD_CLASSES, ROAD_VOCAB_MIN_DISTINCT,
 };
 use super::disk::GeometrySizes;
 use super::entry::RowLevels;
+use super::export::columns::is_string_type;
 use super::junction::{JunctionNodes, Occurrence};
 use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenance, GSD_TILE_BASE};
 use super::levels::writer::{GroupCap, Layout, LevelsWriter, LevelsWriterOptions};
@@ -4597,7 +4598,7 @@ fn build_rank_plan(
                     name: cr.column.clone(),
                 })?;
         let dt = schema.field(idx).data_type();
-        if !matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
+        if !is_string_type(dt) {
             return Err(ConvertError::ClassRankColumnNotString {
                 name: descriptor.data_name(&cr.column),
                 data_type: format!("{dt:?}"),
@@ -4648,6 +4649,7 @@ fn scan_road_vocab(col: &dyn Array, found: &mut HashSet<&'static str>) {
     if found.len() >= ROAD_VOCAB_MIN_DISTINCT {
         return;
     }
+    let col = &undictionaried(col);
     let vocab: HashSet<&'static str> = KNOWN_ROAD_CLASSES.iter().copied().collect();
 
     macro_rules! scan {
