@@ -6362,7 +6362,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
         ("filter", true, |o, n, _| {
             o.convert.filter = Some(format!("{n} > 5"));
         }),
-        ("filter, excluded", true, |o, n, _| {
+        ("filter, excluded", false, |o, n, _| {
             o.convert.filter = Some(format!("{n} > 5"));
             o.convert.properties.exclude = vec![n.into()];
         }),

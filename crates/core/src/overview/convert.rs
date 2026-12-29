@@ -2875,6 +2875,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::AccumulateWithoutCluster
             | ConvertError::ClusterCategoriesWithoutCluster
             | ConvertError::AutoZoomMinAboveCeiling { .. }
+            | ConvertError::Properties(PropertySelectionError::RequiredByKnob { .. })
             | ConvertError::Filter(super::filter::FilterError::Parse(_)) => ErrorKind::Usage,
             // The box is too small for this input (#543).
             ConvertError::BudgetExceeded { .. } | ConvertError::Pass1MemoryExceeded { .. } => {
@@ -3917,10 +3918,26 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
     if options.cluster_categories.is_some() && !options.cluster {
         return Err(ConvertError::ClusterCategoriesWithoutCluster);
     }
-    Ok(())
     if options.entry_zoom.is_some() && matches!(options.levels, LevelPlan::Gsds(_)) {
         return Err(InvalidOption::LadderNeedsZoomRange.into());
     }
+    check_selection(options)
+}
+
+/// Refuse a selection that drops a column another option reads, as far as the
+/// names alone tell. [`PropertySelection::resolve`] checks the rest against
+/// the input's columns.
+fn check_selection(options: &ConvertOptions) -> Result<(), ConvertError> {
+    let selection = &options.properties;
+    let filtered = filter_columns(options).into_iter();
+    let read = (named_columns(options).into_iter())
+        .chain(filtered.map(|name| (name, "--filter".to_string())));
+    for (name, knob) in read {
+        if !selection.may_keep(&name) {
+            return Err(PropertySelectionError::RequiredByKnob { name, knob }.into());
+        }
+    }
+    Ok(())
 }
 
 /// Columns the tuning knobs read, paired with the knob that reads them —
@@ -3932,6 +3949,26 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
 /// the `name` column. A name the binder cannot resolve is passed through
 /// unchanged, and the binder reports it.
 pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(String, String)> {
+    let mut out = named_columns(options);
+    for c in filter_columns(options) {
+        let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
+        let c =
+            super::filter::resolve_column(schema, &c).map_or(c, |i| schema.field(i).name().clone());
+        out.push((c, "--filter".to_string()));
+    }
+    out
+}
+
+/// The columns `--filter` reads, as it spells them. None for a filter that
+/// does not parse, which the validation reports.
+fn filter_columns(options: &ConvertOptions) -> Vec<String> {
+    let expr = options.filter.as_deref().map(super::filter::parse_filter);
+    expr.and_then(Result::ok)
+        .map_or_else(Vec::new, |expr| expr.column_names().into_iter().collect())
+}
+
+/// [`knob_columns`] before there is a schema, but for the filter's.
+pub(super) fn named_columns(options: &ConvertOptions) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(c) = &options.sort_key {
         out.push((c.clone(), "--sort-key".to_string()));
@@ -3940,29 +3977,17 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         out.push((r.column.clone(), "--class-rank".to_string()));
     }
     if let Some(e) = &options.entry_zoom {
-        out.push((
-            e.column.clone(),
-            "--magnitude-ladder / --entry-zoom".to_string(),
-        ));
+        let option = match e.kind {
+            super::ladder::EntryZoomKind::DenseRank { .. } => "--magnitude-ladder",
+            _ => "--entry-zoom",
+        };
+        out.push((e.column.clone(), option.to_string()));
     }
     for a in &options.accumulate {
         out.push((a.column.clone(), "--accumulate-attribute".to_string()));
     }
     if let Some(c) = &options.cluster_categories {
         out.push((c.clone(), "--cluster-categories".to_string()));
-    }
-    if let Some(f) = &options.filter {
-        // Syntax was validated by `validate_options`; a parse failure here
-        // would already have been reported, so an unparsable filter simply
-        // contributes no required columns.
-        if let Ok(expr) = super::filter::parse_filter(f) {
-            for c in expr.column_names() {
-                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
-                let c = super::filter::resolve_column(schema, &c)
-                    .map_or(c, |i| schema.field(i).name().clone());
-                out.push((c, "--filter".to_string()));
-            }
-        }
     }
     out
 }

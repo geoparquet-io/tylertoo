@@ -931,6 +931,9 @@ impl TilesOptions {
                 return Err(super::convert::InvalidOption::ShardWithoutPlan.into());
             }
         }
+        // The split runs the filter, before a layer drops any column it reads.
+        let filter = convert.filter.take();
+        ConvertOptions::default().with_filter(filter).check()?;
         convert.check()
     }
 

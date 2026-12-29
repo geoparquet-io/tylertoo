@@ -256,9 +256,10 @@ pub(super) fn check_knobs(
     column: &str,
     schema: Option<&arrow_schema::Schema>,
 ) -> Result<(), super::config::ConfigError> {
-    let mut knobs = schema
-        .map(|s| super::convert::knob_columns(convert, s))
-        .unwrap_or_default();
+    let mut knobs = schema.map_or_else(
+        || super::convert::named_columns(convert),
+        |s| super::convert::knob_columns(convert, s),
+    );
     if let super::export::FeatureOrder::Column { name, .. } = &export.feature_order {
         knobs.push((name.clone(), "--feature-order".to_string()));
     }
