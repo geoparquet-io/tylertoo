@@ -410,7 +410,7 @@ pub(super) struct TileMvt {
     /// collections (#431). Content loss; gates the export warning.
     pub(super) unencodable: usize,
     /// Members with coordinates that collapsed at the tile extent — polygon
-    /// rings of zero area, lines of fewer than two points (clip slivers at a
+    /// rings of zero area, lines that round to one point (clip slivers at a
     /// buffered edge). Expected; informational only.
     pub(super) quantized: usize,
     /// Whether the oversized valve fired.

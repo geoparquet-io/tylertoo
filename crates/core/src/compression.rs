@@ -568,7 +568,7 @@ mod tests {
             let (mut x, mut y) = (next(), next());
             let line: Vec<(f64, f64)> = (0..12)
                 .map(|_| {
-                    (x, y) = (x + 0.002 * (next() - 0.5), y + 0.002 * (next() - 0.5));
+                    (x, y) = (x + 0.02 * (next() - 0.5), y + 0.02 * (next() - 0.5));
                     (x, y)
                 })
                 .collect();

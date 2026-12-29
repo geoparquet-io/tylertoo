@@ -1368,7 +1368,7 @@ fn cell(x: f64, y: f64) -> Polygon<f64> {
     Polygon::new(ring.into(), vec![])
 }
 
-/// A polygon of any outline: a square, a cell of a mosaic, a star of up to 60
+/// A polygon of any outline: a square, a cell of a mosaic, a star of up to 29
 /// points, with a hole or not and wound either way, a sliver, one that touches
 /// itself in a point or along its hole, or one that crosses itself.
 fn polygon() -> impl Strategy<Value = Polygon<f64>> {
