@@ -79,6 +79,8 @@ fn main() {
         "validate",
         "stats",
         "serve",
+        "bake",
+        "strip",
         "shard_job",
     ] {
         let mut defaults = command_defaults(name);
@@ -86,6 +88,8 @@ fn main() {
             "validate" => "file",
             "stats" | "serve" => "archive",
             "pyramid" => "bands, output",
+            "bake" => "geoparquet, archive, output",
+            "strip" => "baked, output",
             "shard_job" => "dir, job",
             _ => "input, output",
         };
@@ -113,6 +117,10 @@ fn main() {
             "archive, **kwargs"
         } else if name == "pyramid" {
             "bands, output, **kwargs"
+        } else if name == "bake" {
+            "geoparquet, archive, output"
+        } else if name == "strip" {
+            "baked, output"
         } else if name == "shard_job" {
             "dir, job, **kwargs"
         } else {

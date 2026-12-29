@@ -112,6 +112,7 @@ mod vector_tile {
 
 mod archive_index;
 mod atomic_output;
+mod baked;
 mod batch_processor;
 mod box_pairs;
 mod clip;
@@ -209,6 +210,7 @@ pub use decode::{decode_pmtiles, DecodeError, DecodeOptions, DecodeReport};
 // Shared: option validation, diagnostics, errors and their classifier.
 pub use archive_index::ArchiveError;
 pub use atomic_output::OutputNotWritable;
+pub use baked::{bake, strip, BakeError, BakeReport, BakedArchive};
 pub use compression::Compression;
 pub use diagnostics::{
     AccountingError, CoveringWarning, CrsWarning, Diagnostic, PolygonRepairKind, RangeContext,

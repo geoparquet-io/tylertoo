@@ -331,6 +331,34 @@ pub fn check_writable_in_place(target: &Path) -> Result<(), OutputNotWritable> {
     }
 }
 
+/// A path's identity for "is this the same file?", resolved as far as the
+/// filesystem allows.
+///
+/// The file itself need not exist (the output usually does not), so the
+/// *parent* is canonicalized and the file name re-joined — that collapses
+/// `./out.pmtiles`, `dir/../out.pmtiles` and a symlinked directory to one
+/// key. When even the parent cannot be resolved the literal path is the key,
+/// which is what the comparison did before and is never worse.
+pub fn canonical_key(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            match parent.canonicalize() {
+                Ok(real) => real.join(name),
+                Err(_) => path.to_path_buf(),
+            }
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Separators are ASCII, so the last encoded byte is one only when the last
 /// character is.
 fn ends_with_separator(path: &Path) -> bool {
@@ -852,5 +880,29 @@ mod tests {
             !msg.contains("probe"),
             "the probe name means nothing: {msg}"
         );
+    }
+
+    /// #510 review, S3-7: `merge`'s "input is also the output" guard compared
+    /// raw `PathBuf`s, so `./out.pmtiles` walked straight past it and the run
+    /// overwrote the input it had just read. Spellings of one path must key
+    /// the same.
+    #[test]
+    fn canonical_key_collapses_spellings_of_one_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pmtiles");
+        std::fs::write(&out, b"x").unwrap();
+
+        let dotted = dir.path().join(".").join("out.pmtiles");
+        let round_trip = dir.path().join("sub").join("..").join("out.pmtiles");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(canonical_key(&out), canonical_key(&dotted));
+        assert_eq!(canonical_key(&out), canonical_key(&round_trip));
+
+        // A path that does not exist yet still keys by its canonical parent —
+        // the output usually does not exist when the guard runs.
+        let missing = dir.path().join("new.pmtiles");
+        let missing_dotted = dir.path().join(".").join("new.pmtiles");
+        assert_eq!(canonical_key(&missing), canonical_key(&missing_dotted));
+        assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 }

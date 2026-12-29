@@ -9,6 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanCount};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, Ordering};
+use tylertoo_core::internal::atomic_output::canonical_key;
 use tylertoo_core::internal::error::{Classify, ErrorKind};
 use tylertoo_core::internal::input::redact_query;
 use tylertoo_core::internal::overview::auto_zoom::MaxZoom;
@@ -92,6 +93,13 @@ enum Command {
     ExportPmtiles(Box<ExportPmtilesArgs>),
     /// Decode a PMTiles vector-tile archive back to GeoParquet.
     Decode(DecodeArgs),
+    /// Bake a PMTiles archive into a GeoParquet file, or strip it back out.
+    ///
+    /// The archive goes between the data and the footer, and the footer
+    /// gains a `geo:pmtiles` entry that points at it. Parquet readers see
+    /// the original GeoParquet; `serve`, `stats`, `decode` and `merge` read
+    /// the tiles. `--strip` gives back the original file.
+    Bake(BakeArgs),
     /// Report per-zoom tile sizes and optional per-layer stats for a PMTiles archive.
     Stats(StatsArgs),
     /// Build one archive from several inputs, each owning a zoom range.
@@ -304,6 +312,31 @@ struct DecodeArgs {
     files_from: Option<PathBuf>,
 }
 
+/// Arguments for `tylertoo bake`.
+#[derive(Parser, Debug)]
+struct BakeArgs {
+    /// GeoParquet file to bake the archive into, or with `--strip`, a
+    /// baked file.
+    #[arg(value_name = "GEOPARQUET")]
+    input: PathBuf,
+
+    /// PMTiles archive to bake. Omit it with `--strip`.
+    #[arg(value_name = "ARCHIVE", required_unless_present = "strip")]
+    archive: Option<PathBuf>,
+
+    /// Output GeoParquet file.
+    #[arg(short, long, value_name = "OUTPUT")]
+    output: PathBuf,
+
+    /// Give back the original file by removing the baked archive.
+    #[arg(long, conflicts_with = "archive")]
+    strip: bool,
+
+    /// Overwrite the output if it exists.
+    #[arg(short, long)]
+    force: bool,
+}
+
 /// Arguments for `tylertoo shard-plan`, step 0 of a sharded build.
 ///
 /// Reads Parquet footers only, so planning a large input takes seconds.
@@ -512,6 +545,7 @@ where
         Command::Validate(args) => run_validate(args),
         Command::ExportPmtiles(args) => run_export_pmtiles(*args),
         Command::Decode(args) => run_decode(args),
+        Command::Bake(args) => run_bake(&args),
         Command::Stats(args) => run_stats(args),
         Command::Pyramid(args) => run_pyramid(*args),
         Command::Merge(args) => run_merge(args),
@@ -1186,6 +1220,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     let named: Vec<&Path> = [output.as_path(), spec.path()]
         .into_iter()
         .chain(args.keep_overview.as_deref())
+        .chain(args.bake.as_deref())
         .chain(args.shard_plan.as_deref())
         .chain(args.tuning.plan_paths())
         .collect();
@@ -1195,6 +1230,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     // which on a large input runs for minutes before the export would
     // otherwise refuse a knob; core re-checks inside the facade.
     let mut tiles_options = tiles_options(&args)?;
+    if let Some(bake) = &tiles_options.bake {
+        config::check_output(bake, OutputKind::GeoParquet, args.force)?;
+    }
     resolve_tiles_job(&args, &spec, &mut tiles_options)?;
     let squares = makes_placeholder_squares(&tiles_options.convert);
     let input = tiles_input(&spec);
@@ -1292,6 +1330,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             TilesOutcome::Layered(report) => {
                 let name = output.file_name().unwrap_or_default().to_string_lossy();
                 print_layered(&report, &spec.label(), &name);
+                say_baked(tiles_options.bake.as_deref());
                 if let Some(report_path) = &args.report {
                     write_report(report_path, &*report)?;
                 }
@@ -1365,6 +1404,8 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         }
     }
 
+    say_baked(tiles_options.bake.as_deref());
+
     // The combined report so the one-step run captures both halves the
     // two-step chain would write (`overview --report` + `export-pmtiles
     // --report`). Core owns its shape ({"convert", "export"}).
@@ -1373,6 +1414,12 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn say_baked(bake: Option<&Path>) {
+    if let Some(bake) = bake {
+        say!("✓ Baked the archive into {}", bake.display());
+    }
 }
 
 /// The `tiles --layer-column` summary (#821): a line per layer, then totals.
@@ -1810,34 +1857,6 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     Ok(())
 }
 
-/// A path's identity for "is this the same file?", resolved as far as the
-/// filesystem allows.
-///
-/// The file itself need not exist (the output usually does not), so the
-/// *parent* is canonicalized and the file name re-joined — that collapses
-/// `./out.pmtiles`, `dir/../out.pmtiles` and a symlinked directory to one
-/// key. When even the parent cannot be resolved the literal path is the key,
-/// which is what the comparison did before and is never worse.
-fn canonical_key(path: &Path) -> PathBuf {
-    if let Ok(real) = path.canonicalize() {
-        return real;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            match parent.canonicalize() {
-                Ok(real) => real.join(name),
-                Err(_) => path.to_path_buf(),
-            }
-        }
-        _ => path.to_path_buf(),
-    }
-}
-
 /// `--report` preflight (#452): the report is written when the run ends, so
 /// a bad path would otherwise throw the finished run away. It is rewritten
 /// in place, so an existing report must itself be writable. It must not be
@@ -2033,6 +2052,29 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Run `tylertoo bake`, and `bake --strip`.
+fn run_bake(args: &BakeArgs) -> Result<()> {
+    config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
+    require_single_local_file(&args.input, "bake")?;
+    let report = match &args.archive {
+        Some(archive) if !args.strip => {
+            require_single_local_file(archive, "bake")?;
+            tylertoo_core::bake(&args.input, archive, &args.output)?
+        }
+        _ => tylertoo_core::strip(&args.input, &args.output)?,
+    };
+    let verb = if args.strip { "Stripped" } else { "Baked" };
+    say!(
+        "✓ {verb} {} → {} ({} archive at byte {}, {} written)",
+        args.input.display(),
+        args.output.display(),
+        HumanBytes(report.archive.length),
+        format_number(report.archive.offset),
+        HumanBytes(report.output_bytes)
+    );
+    Ok(())
+}
+
 /// Run `tylertoo decode`: PMTiles → GeoParquet (thin facade over
 /// `tylertoo_core::internal::decode::decode_pmtiles`).
 fn run_decode(args: DecodeArgs) -> Result<()> {
@@ -2108,14 +2150,20 @@ fn run_stats(args: StatsArgs) -> Result<()> {
 
     let archive = ArchiveIndex::open(&args.archive).map_err(|e| {
         // `ArchiveIndex` reports read failures as "Failed to read PMTiles:
-        // ..."; for a file that is not an archive at all, say so plainly.
-        let not_pmtiles = std::fs::File::open(&args.archive)
-            .and_then(|mut f| {
-                let mut magic = [0u8; 7];
-                std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic != *b"PMTiles")
-            })
-            .unwrap_or(args.archive.is_file());
-        if not_pmtiles {
+        // ..."; for a file that is not an archive at all, say so plainly. A
+        // Parquet file may carry one baked in, and the error says why not.
+        let magic = std::fs::File::open(&args.archive).and_then(|mut f| {
+            let mut magic = [0u8; 7];
+            std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic)
+        });
+        let parquet = magic.as_ref().is_ok_and(|m| m[..4] == *b"PAR1");
+        let not_pmtiles = magic.map_or(args.archive.is_file(), |m| m != *b"PMTiles");
+        if parquet {
+            anyhow::anyhow!(
+                "{} is not a PMTiles v3 archive: {e}",
+                args.archive.display()
+            )
+        } else if not_pmtiles {
             anyhow::anyhow!(
                 "{} is not a PMTiles v3 archive (missing the PMTiles magic): {e}",
                 args.archive.display()
@@ -2261,6 +2309,7 @@ mod tests {
         "description",
         "attribution",
         "report",
+        "bake",
         "force",
         "files-from",
         "shard",
@@ -4265,30 +4314,6 @@ mod tests {
             "flags on overview/export-pmtiles not surfaced on `tiles` — add each \
              to TilesArgs, or to the allow-list with a documented reason: {missing:?}"
         );
-    }
-
-    /// #510 review, S3-7: `merge`'s "input is also the output" guard compared
-    /// raw `PathBuf`s, so `./out.pmtiles` walked straight past it and the run
-    /// overwrote the input it had just read. Spellings of one path must key
-    /// the same.
-    #[test]
-    fn canonical_key_collapses_spellings_of_one_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.pmtiles");
-        std::fs::write(&out, b"x").unwrap();
-
-        let dotted = dir.path().join(".").join("out.pmtiles");
-        let round_trip = dir.path().join("sub").join("..").join("out.pmtiles");
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        assert_eq!(canonical_key(&out), canonical_key(&dotted));
-        assert_eq!(canonical_key(&out), canonical_key(&round_trip));
-
-        // A path that does not exist yet still keys by its canonical parent —
-        // the output usually does not exist when the guard runs.
-        let missing = dir.path().join("new.pmtiles");
-        let missing_dotted = dir.path().join(".").join("new.pmtiles");
-        assert_eq!(canonical_key(&missing), canonical_key(&missing_dotted));
-        assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 
     /// #510 review, S3-6: an output path in a directory that does not exist is

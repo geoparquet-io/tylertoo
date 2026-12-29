@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -376,7 +376,7 @@ impl Server {
                 };
                 match ext {
                     "json" => json(&tilejson(a, host.unwrap_or("localhost"))),
-                    "pmtiles" => raw(&a.path, req),
+                    "pmtiles" => raw(a, req),
                     _ => status(404),
                 }
             }
@@ -571,17 +571,16 @@ fn tilejson(a: &Served, host: &str) -> serde_json::Value {
     tj
 }
 
-/// The archive file itself, honouring one `Range: bytes=` span, so a
-/// PMTiles client (pmtiles.io, the `pmtiles` JS library) can read it.
-fn raw(path: &Path, req: &Request) -> Response<Box<dyn Read + Send>> {
-    let (file, version) = match File::open(path).and_then(|f| {
+/// The archive itself, honouring one `Range: bytes=` span, so a PMTiles
+/// client (pmtiles.io, the `pmtiles` JS library) can read it.
+fn raw(a: &Served, req: &Request) -> Response<Box<dyn Read + Send>> {
+    let (file, version) = match File::open(&a.path).and_then(|f| {
         let m = f.metadata()?;
         Ok((f, stamp(&m)))
     }) {
         Ok(v) => v,
         Err(e) => return error(&e),
     };
-    let len = version.0;
     let tag = etag(version);
     let get = |name| request_header(req, name);
     // A client holding offsets from an older version must not get bytes
@@ -590,6 +589,12 @@ fn raw(path: &Path, req: &Request) -> Response<Box<dyn Read + Send>> {
     if get("If-Match").is_some_and(|m| m != "*" && m.split(',').all(|t| t.trim() != tag)) {
         return status(412).with_header(header("ETag", &tag));
     }
+    // The window is the version `a` was opened at; a newer one reloads on
+    // the next request.
+    if version != a.stamp {
+        return status(503).with_header(header("Retry-After", "1"));
+    }
+    let (base, len) = a.index.window();
     let range = get("Range")
         .filter(|_| get("If-Range").is_none_or(|t| t == tag))
         .map(|v| parse_range(v, len));
@@ -605,7 +610,7 @@ fn raw(path: &Path, req: &Request) -> Response<Box<dyn Read + Send>> {
         file: file.take(n),
         version,
     };
-    if let Err(e) = reader.file.get_mut().seek(SeekFrom::Start(start)) {
+    if let Err(e) = reader.file.get_mut().seek(SeekFrom::Start(base + start)) {
         return error(&e);
     }
     let mut headers = vec![
@@ -730,5 +735,39 @@ mod tests {
         assert_eq!(parse_range("items=0-1", 100), Ignore);
         assert_eq!(parse_range("bytes=5-1", 100), Ignore);
         assert_eq!(parse_range("bytes=-0", 100), Ignore);
+    }
+
+    /// A rebuild that lands between the reload check and the read answers 503
+    /// and not the new file cut at the old archive's length.
+    #[test]
+    fn a_rebuild_after_the_reload_check_is_not_cut_at_the_old_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pmtiles");
+        let write = |tiles: u32| {
+            let mut w =
+                crate::pmtiles_writer::StreamingPmtilesWriter::new(crate::Compression::None)
+                    .unwrap();
+            for x in 0..tiles {
+                w.add_tile(5, x, 0, &x.to_le_bytes()).unwrap();
+            }
+            w.finalize(&path).unwrap();
+        };
+        write(2);
+        let mut served = Served {
+            name: "a".into(),
+            index: ArchiveIndex::open(&path).unwrap(),
+            stamp: stamp(&std::fs::metadata(&path).unwrap()),
+            path: path.clone(),
+            broken: false,
+            stats: None,
+        };
+        write(20);
+        let request = || Request::from(tiny_http::TestRequest::new());
+        assert_eq!(raw(&served, &request()).status_code(), StatusCode(503));
+        assert!(served.refresh());
+        let whole = raw(&served, &request());
+        assert_eq!(whole.status_code(), StatusCode(200));
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(whole.data_length(), Some(len));
     }
 }
