@@ -270,6 +270,8 @@ pub(super) struct PublishedNames {
     /// Whether the tile format keeps negative integers exact to -2^53, as
     /// MLT does, and not only to -2^52 ([`exceeds_exact_double`]).
     pub(super) exact_negatives: bool,
+    /// What `--cluster` counts (#992), if it did.
+    pub(super) clusters: Option<Arc<ClusterColumns>>,
 }
 
 impl PublishedNames {
@@ -298,6 +300,7 @@ impl PublishedNames {
             min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
+            clusters: None,
         }
     }
 
@@ -371,6 +374,7 @@ impl PublishedNames {
             min_sizes: None,
             wide_columns: Arc::default(),
             exact_negatives: false,
+            clusters: None,
         };
         names
     }

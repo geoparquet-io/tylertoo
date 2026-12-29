@@ -957,6 +957,8 @@ count:
   that absorb no other point, carry `1`.
 - At the **finest level** of a complete file, every value MUST be `1`.
 
+Exported tiles may show point counts above 1 at the last zoom, though the file's finest level has 1.
+
 ### 12.3 Attribute accumulation (normative when used)
 
 A writer MAY additionally aggregate **numeric** columns across each

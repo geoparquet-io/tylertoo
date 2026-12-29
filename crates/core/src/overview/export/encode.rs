@@ -591,6 +591,8 @@ impl<T: TileFeature + ?Sized> TileFeature for &T {
 pub(super) struct JoinedLayer {
     pub(super) name: String,
     pub(super) order: FeatureOrder,
+    /// What its clusters count, and the `seq` its input's first row has.
+    pub(super) counted: Option<(Arc<ClusterColumns>, u64)>,
 }
 
 /// The valve's export options and optional joint layer mapping. A normal
@@ -604,6 +606,8 @@ pub(super) struct TileEncoding<'a> {
     floors: Option<&'a valve_predict::ValveFloors>,
     /// The valve floors of the tile being encoded.
     pub(super) floor: valve_predict::TileFloor,
+    /// What the clusters of the export's own layer count (#992).
+    pub(super) counted: Option<&'a ClusterColumns>,
 }
 
 impl<'a> TileEncoding<'a> {
@@ -614,6 +618,15 @@ impl<'a> TileEncoding<'a> {
             layers: &[],
             floors: None,
             floor: valve_predict::TileFloor::default(),
+            counted: None,
+        }
+    }
+
+    /// Of the columns `published`, whose clusters stay counted.
+    pub(super) fn counting(self, published: &'a PublishedNames) -> Self {
+        Self {
+            counted: published.clusters.as_deref(),
+            ..self
         }
     }
 
@@ -934,6 +947,7 @@ impl<'a> JoinedTileFitter<'a> {
                 layers.push(JoinedLayer {
                     name: source.options.layer_name.clone(),
                     order: source.options.feature_order.clone(),
+                    counted: columns.published.clusters.clone().map(|c| (c, seq_base)),
                 });
                 let mut next_seq = seq_base;
                 for (bucket, runs) in buckets.iter_mut().zip(collected) {
@@ -1113,6 +1127,7 @@ pub(super) fn encode_in_parallel<M: TileFeature>(members: &[M]) -> bool {
 /// parallel. Tag interning stays serial, in member order, which keeps the
 /// key/value tables and the bytes identical to the serial loop. A smaller
 /// tile encodes and interns each member in turn, with no buffer.
+#[cfg(test)]
 pub(super) fn build_mvt<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
@@ -1129,21 +1144,32 @@ pub(super) fn build_mvt<M: TileFeature>(
 // path; only a joint retry supplies the layers.
 pub(super) fn build_tile_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
-    layers: &[JoinedLayer],
+    (layers, carry): (&[JoinedLayer], &Carry<'_>),
     members: &[M],
     tb: &TileBounds,
     opts: &ExportOptions,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
-    if layers.is_empty() {
-        return build_mvt(cache, members, tb, opts, diagnostics);
-    }
-    build_tile_layers_with(cache, layers, members, opts, |m| {
+    build_tile_layers_with(cache, (layers, carry), members, opts, |m| {
         m.encode(tb, opts.extent, diagnostics)
     })
 }
 
+/// `members` are what is left of the tile whose counts `carry` holds.
 pub(super) fn build_tile_layers_with<M: TileFeature>(
+    cache: &Arc<TileGzipCache>,
+    (layers, carry): (&[JoinedLayer], &Carry<'_>),
+    members: &[M],
+    opts: &ExportOptions,
+    encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
+) -> TileMvt {
+    match carry.carried(members) {
+        None => build_layers(cache, layers, members, opts, encode),
+        Some(carried) => build_layers(cache, layers, &carried, opts, |m| encode(m.member)),
+    }
+}
+
+fn build_layers<M: TileFeature>(
     cache: &Arc<TileGzipCache>,
     layers: &[JoinedLayer],
     members: &[M],
@@ -1611,6 +1637,7 @@ mod tests {
         .map(|(name, order)| JoinedLayer {
             name: name.into(),
             order,
+            counted: None,
         });
         let levels = [0.5, 0.2, 0.9];
         let mut runs = Vec::new();

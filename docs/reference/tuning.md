@@ -159,8 +159,14 @@ for category counts. An integer `sum` is 64-bit, regardless of source width.
 Sums are added as doubles, so adding values past 2^53 can round the result. If the
 rounded sum reaches the 64-bit limit, the run stops and asks you to cast the column to
 DOUBLE.
-The representative keeps its location and other
-attributes. Lines and polygons are not point clusters.
+The representative keeps its location and other attributes. Lines and polygons are not point clusters.
+
+With `--cluster`, points hidden by tile size limits or smooth valve scope pass their `point_count`, accumulated attributes,
+and category counts to a nearby point kept in the same layer. Each tile keeps at least one of its own points per layer that has one,
+even if it exceeds its limit. At each zoom, `point_count` for points inside the tiles sums to the source point count;
+exclude buffer copies of neighbors' points. A point at maximum zoom can have a count above 1; the overview file's finest
+level still has 1. A joined mean is weighted by `point_count` and is approximate if the column has nulls or `point_count` is excluded.
+With `--point-thinning 0`, points omitted by the density budget are counted too.
 
 Line coalescing joins touching lines of the same class. [`--coalesce-snap`](cli.md#option-coalesce-snap)
 controls endpoint snapping; by default, only exactly equal endpoints join.

@@ -31,7 +31,9 @@ pub(super) fn process_wave(
         ctx.gzip_cache,
         buckets,
         ctx.zoom,
-        &TileEncoding::single(ctx.opts).with_floors(ctx.floors),
+        &TileEncoding::single(ctx.opts)
+            .with_floors(ctx.floors)
+            .counting(ctx.published),
         ctx.timers,
         diagnostics,
     )?;

@@ -9,6 +9,7 @@ input is read; an accepted value fails later, on the missing input.
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import struct
@@ -17,12 +18,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import mapbox_vector_tile  # type: ignore[import-untyped]
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 import test_cli
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from pmtiles.reader import MmapSource, Reader, all_tiles
 
 import tylertoo
 
@@ -312,3 +315,83 @@ def test_a_saved_plan_replays_the_clusters(
         tylertoo.overview(source, once, save_plan=plan, **options)
         tylertoo.overview(source, replayed, plan=plan, **options)
         assert Path(once).read_bytes() == Path(replayed).read_bytes()
+
+
+def _counted(path: Path) -> dict[int, dict[str, list[float]]]:
+    """Per zoom, the points and the `v` its tiles' own points stand for."""
+    zooms: dict[int, dict[str, list[float]]] = {}
+    with path.open("rb") as f:
+        for (z, _, _), data in all_tiles(Reader(MmapSource(f)).get_bytes):
+            tile = mapbox_vector_tile.decode(
+                gzip.decompress(data), default_options={"y_coord_down": True}
+            )
+            for name, layer in tile.items():
+                total = zooms.setdefault(z, {}).setdefault(name, [0, 0])
+                for feature in layer["features"]:
+                    x, y = feature["geometry"]["coordinates"]
+                    # The rest are copies, for the neighbour's points to draw whole.
+                    if 0 <= x < layer["extent"] and 0 <= y < layer["extent"]:
+                        total[0] += feature["properties"]["point_count"]
+                        total[1] += feature["properties"]["v"]
+    return zooms
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    rows=st.lists(
+        st.tuples(
+            st.sampled_from([-120.0, 0.0, 10.0]),
+            st.floats(min_value=0, max_value=5),
+            st.integers(-(2**40), 2**40),
+            st.sampled_from(["a", "b", "c"]),
+        ),
+        min_size=1,
+        max_size=200,
+    ),
+    options=st.fixed_dictionaries(
+        {
+            "tile_size_limit": st.one_of(st.none(), st.integers(1, 3000)),
+            "point_thinning": st.sampled_from([0.0, 0.5, 4.0]),
+            "size_valve": st.sampled_from(["merge", "drop"]),
+            "valve_scope": st.sampled_from(["smooth", "tile", "zoom"]),
+        }
+    ),
+    layered=st.booleans(),
+)
+def test_every_zoom_counts_every_point(
+    rows: list[Any], options: dict[str, Any], layered: bool
+) -> None:
+    """No size limit, thinning or layering loses a point from the counts (#992)."""
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+    }
+    table = pa.table(
+        {
+            "geometry": [struct.pack("<BIdd", 1, 1, x + d, d) for x, d, _, _ in rows],
+            "v": pa.array([r[2] for r in rows], pa.int64()),
+            "k": pa.array([r[3] for r in rows], pa.string()),
+        }
+    ).replace_schema_metadata({b"geo": json.dumps(metadata).encode()})
+    want: dict[str, list[float]] = {}
+    for *_, v, k in rows:
+        total = want.setdefault(k if layered else "all", [0, 0])
+        total[0] += 1
+        total[1] += v
+    names: dict[str, Any] = {"layer_column": "k"} if layered else {"layer_name": "all"}
+    with tempfile.TemporaryDirectory() as tmp:
+        source, tiles = Path(tmp) / "in.parquet", Path(tmp) / "out.pmtiles"
+        pq.write_table(table, source)
+        tylertoo.convert(
+            str(source),
+            str(tiles),
+            min_zoom=0,
+            max_zoom=3,
+            cluster=True,
+            accumulate_attributes={"v": "sum"},
+            max_compressed_tile_size=None,
+            **options,
+            **names,
+        )
+        assert _counted(tiles) == dict.fromkeys(range(4), want)

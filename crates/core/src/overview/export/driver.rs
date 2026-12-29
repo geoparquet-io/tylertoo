@@ -388,6 +388,7 @@ pub(super) fn resolve_export_columns(
     let (mut published, mut feature_id) =
         resolve_moved_columns(selected, (schema, geom_idx), clustering, options)?;
     published.exact_negatives = options.tile_format == TileFormat::Mlt;
+    published.clusters = ClusterColumns::of((reader, band), &published)?.map(Arc::new);
     let ruled = published.min_zoom_columns(schema, geom_idx, options)?;
     published.set_min_zooms(reader.meta(), level_zooms, options, &ruled);
     published.withhold_counter_at_canonical(reader.meta(), &options.properties);
@@ -1040,7 +1041,9 @@ pub(super) fn export_level_group(
                                 level.gzip_cache,
                                 buckets,
                                 level.plan.zoom,
-                                &TileEncoding::single(level.options).with_floors(level.floors),
+                                &TileEncoding::single(level.options)
+                                    .with_floors(level.floors)
+                                    .counting(level.published),
                                 (timers, diagnostics),
                                 |part, members, tiles| {
                                     let part = tiles.map(|tiles| {

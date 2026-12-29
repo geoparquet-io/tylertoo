@@ -149,7 +149,7 @@ fn features(max: usize) -> impl Strategy<Value = Vec<AssignFeature>> {
 /// positive thinning factors, finite non-negative visibility gates.
 fn assign_config() -> impl Strategy<Value = AssignConfig> {
     (
-        0.1..64.0f64,
+        prop_oneof![1 => Just(0.0), 4 => 0.1..64.0f64],
         0.1..64.0f64,
         0.1..64.0f64,
         0.0..16.0f64,
