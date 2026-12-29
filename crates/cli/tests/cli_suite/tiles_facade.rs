@@ -889,12 +889,13 @@ fn tiles_left_over_the_cap_are_listed_and_the_warning_explains_the_floor() {
             text.contains(&warning),
             "{valve}: {warning:?} not in\n{text}"
         );
-        // Every tile here holds merged features under merge, none under drop.
+        // Every tile here holds merged features under merge, but for the one
+        // field of z0, which has none to merge with. None under drop.
         let merged = over["merged_tiles"].as_u64().unwrap();
         assert_eq!(
             merged,
             if valve == "merge" {
-                expected.len() as u64
+                expected.len() as u64 - 1
             } else {
                 0
             }

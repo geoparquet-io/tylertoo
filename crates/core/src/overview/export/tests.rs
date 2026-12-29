@@ -8796,7 +8796,7 @@ fn a_capped_tile_keeps_a_feature_that_shows() {
             bbox: GapBox::of(&geom),
             geom,
             props: SharedProps::new(vec![(Arc::from("name"), name)]),
-            id: None,
+            id: Some(seq),
             layer: 0,
         }
     };
@@ -8824,13 +8824,22 @@ fn a_capped_tile_keeps_a_feature_that_shows() {
                 ..Default::default()
             };
             let tb = tile_box(TileCoord::new(512, 511, 10));
-            let encode = |members: &[Member]| {
-                let diagnostics = crate::diagnostics::Diagnostics::default();
-                encode_tile(&test_gzip_cache(), members, &tb, &opts, &diagnostics).features
+            let whole = ExportOptions {
+                tile_size_limit: None,
+                ..opts.clone()
             };
-            assert_eq!(encode(&members[..1]), 0);
-            let shown = encode(&members);
-            assert!(shown > 0, "{size_valve:?} at {cap}, sides of {side}");
+            let encode = |members: &[Member], opts| {
+                let diagnostics = crate::diagnostics::Diagnostics::default();
+                encode_tile(&test_gzip_cache(), members, &tb, opts, &diagnostics)
+            };
+            assert_eq!(encode(&members[..1], &opts).features, 0);
+            let (tile, all) = (encode(&members, &opts), encode(&members, &whole));
+            let of = format!("{size_valve:?} at {cap}, sides of {side}: {:?}", tile.valve);
+            assert!(tile.features > 0, "{of}");
+            assert_eq!(tile.valve.over_limit > 0, tile.data.len() > cap, "{of}");
+            let (merged, left_out) = tile.valve.lost();
+            assert_eq!(tile.features + merged + left_out, all.features, "{of}");
+            assert_eq!(tile.source_ids.len(), tile.features, "{of}");
         }
     }
 }
