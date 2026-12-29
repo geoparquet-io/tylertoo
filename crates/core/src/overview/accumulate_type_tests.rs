@@ -15,6 +15,7 @@ use super::convert::{
     convert_to_overviews, write_convert_plan, ConvertError, ConvertOptions, LevelPlan,
 };
 use super::levels_support::Levels;
+use super::number::Number;
 use super::plan_state::ConvertPlan;
 use crate::error::{Classify, ErrorKind};
 
@@ -227,7 +228,7 @@ fn a_skipped_row_does_not_shift_the_sums() {
     assert_eq!(published(&path("out"), "n")[0].1, [Some(1101)]);
 }
 
-/// A plan may hold a sum that no check has seen, from a build before #974.
+/// A plan may hold a sum that no check has seen.
 #[test]
 fn a_plan_with_a_sum_past_64_bits_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -244,7 +245,12 @@ fn a_plan_with_a_sum_past_64_bits_is_refused() {
     for table in plan.cluster_tables.iter_mut().flatten() {
         let mut past = ClusterTable::default();
         for (row, e) in table.iter() {
-            past.push(row, e.point_count, [Some(i64::MAX as f64)], e.categories);
+            past.push(
+                row,
+                e.point_count,
+                [Some(Number::Float(i64::MAX as f64))],
+                e.categories,
+            );
         }
         *table = past;
     }
@@ -260,21 +266,22 @@ fn a_plan_with_a_sum_past_64_bits_is_refused() {
     );
 }
 
-/// An integer type, and nullable values over all of it: of 64 bits, those
-/// whose sum an `f64` holds exactly.
-fn integers() -> impl Strategy<Value = (DataType, Vec<Option<i64>>)> {
-    let wide = 1_i64 << 47;
+/// An integer type, and nullable values of it: over all its range, or of 64
+/// bits over a part whose sums mostly fit.
+fn integers() -> impl Strategy<Value = (DataType, Vec<Option<i128>>)> {
     prop_oneof![
-        Just((DataType::Int8, i8::MIN.into(), i8::MAX.into())),
+        Just((DataType::Int8, i128::from(i8::MIN), i128::from(i8::MAX))),
         Just((DataType::UInt8, 0, u8::MAX.into())),
         Just((DataType::Int16, i16::MIN.into(), i16::MAX.into())),
         Just((DataType::UInt16, 0, u16::MAX.into())),
         Just((DataType::Int32, i32::MIN.into(), i32::MAX.into())),
         Just((DataType::UInt32, 0, u32::MAX.into())),
-        Just((DataType::Int64, -wide, wide)),
-        Just((DataType::UInt64, 0, wide)),
+        Just((DataType::Int64, -(1 << 58), 1 << 58)),
+        Just((DataType::UInt64, 0, 1 << 59)),
+        Just((DataType::Int64, i64::MIN.into(), i64::MAX.into())),
+        Just((DataType::UInt64, 0, u64::MAX.into())),
     ]
-    .prop_flat_map(|(kind, low, high): (DataType, i64, i64)| {
+    .prop_flat_map(|(kind, low, high)| {
         let value = prop_oneof![
             1 => Just(None),
             4 => (low..=high).prop_map(Some),
@@ -284,40 +291,85 @@ fn integers() -> impl Strategy<Value = (DataType, Vec<Option<i64>>)> {
     })
 }
 
+/// [`column`] of values past an `i64`.
+fn wide_column(kind: &DataType, values: &[Option<i128>]) -> ArrayRef {
+    if *kind == DataType::UInt64 {
+        let values = values.iter().map(|v| v.map(|v| u64::try_from(v).unwrap()));
+        return std::sync::Arc::new(UInt64Array::from_iter(values));
+    }
+    let narrow = |v: Option<i128>| v.map(|v| i64::try_from(v).unwrap());
+    column(
+        kind,
+        &values.iter().copied().map(narrow).collect::<Vec<_>>(),
+    )
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(96))]
 
     /// Any integer column: each level's value is the exact aggregate of the
-    /// source values, in one type at every level.
+    /// source values, in one type at every level, directly and through a plan.
+    /// A sum that leaves the type is refused. A mean is an `f64`.
     #[test]
-    fn integer_aggregates_are_exact_at_every_level((kind, values) in integers()) {
+    fn integer_aggregates_are_exact_at_every_level(
+        (kind, source) in integers(),
+        through_plan in any::<bool>(),
+    ) {
         use AccumulateOp::{Max, Mean, Min, Sum};
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
-        let source: Vec<Option<i128>> = values.iter().map(|v| v.map(i128::from)).collect();
         let some: Vec<i128> = source.iter().flatten().copied().collect();
         let total: i128 = some.iter().sum();
         let aggregate = |op| (!some.is_empty()).then(|| match op {
             Sum => total,
             Max => *some.iter().max().unwrap(),
             Min => *some.iter().min().unwrap(),
-            Mean => (total as f64 / some.len() as f64).round() as i128,
-            _ => unreachable!("not in `ops`"),
+            _ => unreachable!("a mean is compared on its own"),
         });
-        let ops = [("sum", Sum), ("max", Max), ("min", Min), ("mean", Mean)];
-        let columns = ops.map(|(name, _)| (name, column(&kind, &values)));
-        write(&path("in"), columns.to_vec());
-        convert_to_overviews(path("in"), path("out"), &options(&ops)).unwrap();
+        let mut ops = vec![("sum", Sum), ("max", Max), ("min", Min), ("mean", Mean)];
+        let columns = ops.iter().map(|(name, _)| (*name, wide_column(&kind, &source)));
+        write(&path("in"), columns.collect());
+        let convert = |ops: &[_]| {
+            let mut options = options(ops);
+            if through_plan {
+                options.save_plan = Some(path("plan"));
+                write_convert_plan(path("in"), &options)?;
+                (options.plan, options.save_plan) = (options.save_plan, None);
+            }
+            convert_to_overviews(path("in"), path("out"), &options).map(drop)
+        };
+        let fits = match summed(&kind) {
+            DataType::Int64 => i64::try_from(total).is_ok(),
+            _ => u64::try_from(total).is_ok(),
+        };
+        if !fits {
+            let err = convert(&ops).unwrap_err();
+            prop_assert!(matches!(err, ConvertError::AccumulateSumOverflow { .. }), "{err}");
+            ops.remove(0);
+        }
+        convert(&ops).unwrap();
 
         let counts = published(&path("out"), "point_count");
-        prop_assert_eq!(&counts[0].1, &[Some(values.len() as i128)], "one cluster");
+        prop_assert_eq!(&counts[0].1, &[Some(source.len() as i128)], "one cluster");
         for (name, op) in ops {
             let expected = if op == Sum { summed(&kind) } else { kind.clone() };
             let levels = published(&path("out"), name);
             let (finest, coarse) = levels.split_last().unwrap();
             for (found, drawn) in coarse {
                 prop_assert_eq!(found, &expected, "{}", name);
-                prop_assert_eq!(drawn, &[aggregate(op)], "{}", name);
+                if op != Mean {
+                    prop_assert_eq!(drawn, &[aggregate(op)], "{}", name);
+                    continue;
+                }
+                prop_assert_eq!(drawn.len(), 1);
+                prop_assert_eq!(drawn[0].is_some(), !some.is_empty());
+                if let Some(mean) = drawn[0] {
+                    // Half a unit, and what each of the additions rounds off.
+                    let n = some.len() as i128;
+                    let size: i128 = some.iter().map(|v| v.abs()).sum();
+                    let off = (mean * n - total).abs();
+                    prop_assert!(off * 2 <= n + 2 * n * (size >> 52), "{mean}, {total}/{n}");
+                }
             }
             prop_assert_eq!(&finest.0, &expected, "{}", name);
             let (mut drawn, mut source) = (finest.1.clone(), source.clone());

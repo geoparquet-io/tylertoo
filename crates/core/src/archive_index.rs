@@ -38,7 +38,7 @@ use crate::{Error, Result};
 #[non_exhaustive]
 pub enum ArchiveError {
     /// The archive file could not be opened.
-    #[error("failed to open {}: {error}", path.display())]
+    #[error("failed to open {}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Open {
         /// The archive.
@@ -47,7 +47,7 @@ pub enum ArchiveError {
         error: std::io::Error,
     },
     /// The archive file could not be read.
-    #[error("failed to read {}: {error}", path.display())]
+    #[error("failed to read {}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Read {
         /// The archive.
@@ -78,7 +78,7 @@ pub enum ArchiveError {
     #[error(
         "{}: metadata claims {claimed} bytes, which exceeds the {ceiling}-byte \
          ceiling on an archive's internal sections",
-        path.display()
+        crate::input::redact_path(path)
     )]
     #[non_exhaustive]
     MetadataTooLarge {
@@ -90,14 +90,14 @@ pub enum ArchiveError {
         ceiling: u64,
     },
     /// The header's metadata section runs past the end of the file.
-    #[error("metadata past end of {}", path.display())]
+    #[error("metadata past end of {}", crate::input::redact_path(path))]
     #[non_exhaustive]
     MetadataPastEnd {
         /// The archive.
         path: PathBuf,
     },
     /// The metadata section did not decompress within the ceiling.
-    #[error("{}: metadata: {error}", path.display())]
+    #[error("{}: metadata: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Metadata {
         /// The archive.
@@ -107,7 +107,7 @@ pub enum ArchiveError {
     },
     /// A directory entry addresses bytes outside the tile-data section, or
     /// a range outside the file.
-    #[error("tile data past end of {}", path.as_deref().map_or_else(|| "archive".to_owned(), |p| p.display().to_string()))]
+    #[error("tile data past end of {}", path.as_deref().map_or_else(|| "archive".to_owned(), crate::input::redact_path))]
     #[non_exhaustive]
     TileDataPastEnd {
         /// The archive, when the reader knows it.
@@ -961,12 +961,12 @@ pub(crate) fn assert_header_zooms_match_tiles(path: &Path) {
         actual,
         "{}: header zoom range must equal the zooms that actually hold tiles \
          (go-pmtiles verify)",
-        path.display()
+        crate::input::redact_path(path)
     );
     assert!(
         h.min_zoom <= h.center_zoom && h.center_zoom <= h.max_zoom,
         "{}: center_zoom {} outside header z{}..z{}",
-        path.display(),
+        crate::input::redact_path(path),
         h.center_zoom,
         h.min_zoom,
         h.max_zoom

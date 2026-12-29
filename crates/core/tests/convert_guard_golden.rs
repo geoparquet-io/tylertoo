@@ -279,7 +279,7 @@ fn guarded_build_matches_the_committed_tile_golden() {
         panic!(
             "{UPDATE_ENV} set — rewrote {}. Re-run without it to verify, and \
              commit the diff with the change that caused it.",
-            path.display()
+            path.to_string_lossy()
         );
     }
 
@@ -287,7 +287,7 @@ fn guarded_build_matches_the_committed_tile_golden() {
         panic!(
             "no golden at {} ({e}). Create it with:\n  \
              {UPDATE_ENV}=1 cargo test -p tylertoo-core --test convert_guard_golden",
-            path.display()
+            path.to_string_lossy()
         )
     });
 

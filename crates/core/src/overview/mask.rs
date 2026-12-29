@@ -119,7 +119,7 @@ fn read(source: &MaskSource) -> Result<LoadedMask, ConfigError> {
         MaskSource::Path(path) if !path.is_file() => {
             return Err(invalid(format!(
                 "cannot read {}: not a file",
-                path.display()
+                crate::input::redact_path(path)
             )))
         }
         MaskSource::Path(path) if is_geojson(path) => {
@@ -173,15 +173,19 @@ fn is_geojson(path: &Path) -> bool {
 }
 
 fn read_geojson(path: &Path) -> Result<Vec<Geometry<f64>>, ConfigError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| invalid(format!("cannot read {}: {e}", path.display())))?;
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        invalid(format!(
+            "cannot read {}: {e}",
+            crate::input::redact_path(path)
+        ))
+    })?;
     use geozero::ToGeo;
     match geozero::geojson::GeoJson(&text).to_geo() {
         Ok(Geometry::GeometryCollection(gc)) => Ok(gc.0),
         Ok(g) => Ok(vec![g]),
         Err(e) => Err(invalid(format!(
             "{}: no GeoJSON polygon: {e}",
-            path.display()
+            crate::input::redact_path(path)
         ))),
     }
 }
@@ -191,14 +195,24 @@ type ReadMask = (Vec<Geometry<f64>>, Option<Crs>, bool);
 
 fn read_geoparquet(path: &Path) -> Result<ReadMask, ConfigError> {
     use crate::input_set::{ConvertSource, ReadPlan};
-    let fail = |e: &dyn std::fmt::Display| invalid(format!("cannot read {}: {e}", path.display()));
+    let fail = |e: &dyn std::fmt::Display| {
+        invalid(format!(
+            "cannot read {}: {e}",
+            crate::input::redact_path(path)
+        ))
+    };
     let source = ConvertSource::resolve_path(path).map_err(|e| fail(&e))?;
     let descriptor = source.resolved_schema().map_err(|e| fail(&e))?;
     let schema = source.schema().map_err(|e| fail(&e))?;
     let geom_idx = descriptor
         .geometry_name()
         .and_then(|n| schema.index_of(n).ok())
-        .ok_or_else(|| invalid(format!("{} has no geometry column", path.display())))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "{} has no geometry column",
+                crate::input::redact_path(path)
+            ))
+        })?;
     let (crs, crs_assumed) = super::convert::crs_from_resolved(
         descriptor,
         &source.display_name(),
@@ -232,7 +246,7 @@ fn read_geoparquet(path: &Path) -> Result<ReadMask, ConfigError> {
             if g.is_empty() {
                 return Err(invalid(format!(
                     "{} has an empty or non-finite geometry",
-                    path.display()
+                    crate::input::redact_path(path)
                 )));
             }
             geoms.push(g);
@@ -343,8 +357,8 @@ pub(crate) fn load_projected(
     if let (true, MaskSource::Path(path)) = (mask.crs_assumed, source) {
         diagnostics.once(Diagnostic::CrsAssumed {
             count: 1,
-            input: format!("--mask {}", path.display()),
-            root: path.display().to_string(),
+            input: format!("--mask {}", crate::input::redact_path(path)),
+            root: crate::input::redact_path(path),
         });
     }
     Ok(mask.into_mercator(crs))

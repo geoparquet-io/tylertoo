@@ -57,31 +57,35 @@
 //! identical output either way. Statistics min/max are valid bounds even
 //! when writers truncate them, so bound-based pruning stays correct.
 //!
-//! Numeric comparisons are performed in `f64` (through the ranking path's
-//! `extract_numeric_values`); Int64 statistics outside the exact-`f64`
-//! range (|v| >= 2^53) are widened before pruning so rounding can never prune
-//! a matching row group. A NaN — nodata in most float columns, and a value no
-//! comparison can answer — evaluates to UNKNOWN like a null rather than to
+//! Integer columns and integer literals compare exactly; a literal with a
+//! point or an exponent is an `f64`. A NaN — nodata in most float columns, and
+//! a value no comparison can answer — evaluates to UNKNOWN like a null rather than to
 //! TRUE/FALSE, and NaN column statistics are treated as no statistics at all
 //! (#428): they bound nothing, and taking them as bounds would prune row
 //! groups holding matching rows.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
-
 use std::sync::Arc;
 
 use arrow_arith::boolean::{and_kleene, not, or_kleene};
 use arrow_array::cast::AsArray;
-use arrow_array::types::Float64Type;
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, LargeStringArray, RecordBatch, Scalar,
-    StringArray, StringViewArray,
+use arrow_array::types::{
+    ArrowPrimitiveType, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
-use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, LargeStringArray, RecordBatch, Scalar, StringArray,
+    StringViewArray,
+};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_ord::cmp;
 use arrow_schema::{DataType, Schema, TimeUnit};
 use tylertoo_io::Statistics;
 use tylertoo_io::{ParquetMetaData, RowGroupMetaData};
+
+use super::number::{compare_int, is_exact};
 
 /// Errors from parsing or binding a `--filter` expression.
 #[derive(Debug, thiserror::Error)]
@@ -166,8 +170,10 @@ pub enum CmpOp {
 /// A literal value in a filter expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
-    /// A numeric literal (all numerics are `f64`).
+    /// A numeric literal.
     Number(f64),
+    /// An integer literal that an `f64` would round.
+    Integer(i128),
     /// A single-quoted string literal.
     String(String),
     /// `TRUE` / `FALSE`.
@@ -183,6 +189,7 @@ impl Literal {
     fn describe(&self) -> String {
         match self {
             Literal::Number(v) => format!("number {v}"),
+            Literal::Integer(v) => format!("number {v}"),
             Literal::String(s) => format!("string {s:?}"),
             Literal::Bool(b) => format!("boolean {b}"),
             Literal::Timestamp(ns) => format!("timestamp {ns}ns"),
@@ -296,6 +303,7 @@ pub fn parse_filter(src: &str) -> Result<FilterExpr, FilterError> {
 enum Token {
     Ident(String),
     Number(f64),
+    Integer(i128),
     Str(String),
     LParen,
     RParen,
@@ -441,7 +449,10 @@ fn tokenize(src: &str) -> Result<Vec<Token>, FilterError> {
                 let v: f64 = text
                     .parse()
                     .map_err(|_| FilterError::Parse(format!("invalid number literal {text:?}")))?;
-                out.push(Token::Number(v));
+                out.push(match text.parse::<i128>() {
+                    Ok(int) if !is_exact(int) => Token::Integer(int),
+                    _ => Token::Number(v),
+                });
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
@@ -677,6 +688,10 @@ impl Parser {
                 self.pos += 1;
                 Ok(Literal::Number(v))
             }
+            Some(Token::Integer(v)) => {
+                self.pos += 1;
+                Ok(Literal::Integer(v))
+            }
             Some(Token::Str(s)) => {
                 self.pos += 1;
                 Ok(Literal::String(s))
@@ -707,7 +722,11 @@ impl Parser {
 /// The evaluation type class of a filter column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColKind {
-    Num,
+    /// Parquet statistics hold an unsigned value's bits as a signed integer.
+    Int {
+        unsigned: bool,
+    },
+    Float,
     Str,
     Bool,
     /// Timestamp column of the given Arrow unit. Timezone metadata is
@@ -719,7 +738,7 @@ enum ColKind {
 impl ColKind {
     fn name(self) -> &'static str {
         match self {
-            ColKind::Num => "numeric",
+            ColKind::Int { .. } | ColKind::Float => "numeric",
             ColKind::Str => "string",
             ColKind::Bool => "boolean",
             ColKind::Ts(_) => "timestamp",
@@ -729,16 +748,10 @@ impl ColKind {
 
 fn column_kind(dt: &DataType) -> Option<ColKind> {
     match dt {
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float32
-        | DataType::Float64 => Some(ColKind::Num),
+        dt if dt.is_integer() => Some(ColKind::Int {
+            unsigned: dt.is_unsigned_integer(),
+        }),
+        DataType::Float32 | DataType::Float64 => Some(ColKind::Float),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(ColKind::Str),
         DataType::Boolean => Some(ColKind::Bool),
         DataType::Timestamp(unit, _) => Some(ColKind::Ts(*unit)),
@@ -871,7 +884,8 @@ impl BoundFilter {
         {
             let parts = col.path().parts();
             if parts.len() == 1 {
-                chunk_idx.insert(parts[0].as_str(), i);
+                // The first of a repeated name, as `resolve_column` binds it.
+                chunk_idx.entry(parts[0].as_str()).or_insert(i);
             }
         }
         (0..metadata.num_row_groups())
@@ -928,11 +942,9 @@ fn bind_expr(
         let name = moved.as_deref().unwrap_or(name);
         // A filter naming a reserved-renamed input column (#288) follows the
         // rename for schema resolution; pushdown keeps the file-side name.
-        let (schema_name, parquet_name) = match super::convert::rename_of(renames, name) {
-            Some((old, new)) => (new.clone(), old.clone()),
-            None => (name.to_string(), name.to_string()),
-        };
-        let Some(idx) = resolve_column(schema, &schema_name) else {
+        let renamed = super::convert::rename_of(renames, name);
+        let schema_name = renamed.map_or(name, |(_, new)| new);
+        let Some(idx) = resolve_column(schema, schema_name) else {
             let available = data_column_names(schema);
             return Err(FilterError::UnknownColumn {
                 name: name.to_string(),
@@ -949,7 +961,9 @@ fn bind_expr(
         columns.push(idx);
         Ok(BoundCol {
             idx,
-            parquet_name,
+            parquet_name: renamed
+                .map_or(schema.field(idx).name(), |(old, _)| old)
+                .clone(),
             kind,
         })
     };
@@ -959,7 +973,7 @@ fn bind_expr(
     // (so a malformed date errors here, at bind time, not per batch).
     let coerce_literal = |col: &BoundCol, lit: &Literal| -> Result<Literal, FilterError> {
         match (col.kind, lit) {
-            (ColKind::Num, Literal::Number(_))
+            (ColKind::Int { .. } | ColKind::Float, Literal::Number(_) | Literal::Integer(_))
             | (ColKind::Str, Literal::String(_))
             | (ColKind::Bool, Literal::Bool(_)) => Ok(lit.clone()),
             (ColKind::Ts(_), Literal::String(s)) => {
@@ -1068,12 +1082,10 @@ fn bind_expr(
 // Evaluation (per-batch, three-valued)
 // ---------------------------------------------------------------------------
 //
-// Comparisons run on arrow-ord's kernels and the Kleene connectives on
-// arrow-arith's, so a batch is evaluated column-at-a-time. Two shims keep
-// the SQL reading the kernels' total order would change: a numeric column
-// is read as `extract_numeric_values` reads it (NaN → null, UNKNOWN per #428),
-// and signed zeros are folded to +0.0 on both sides (`-0.0 = 0` holds, as
-// in IEEE and every SQL engine, where arrow-ord orders -0.0 below 0.0).
+// String and boolean comparisons run on arrow-ord's kernels and the Kleene
+// connectives on arrow-arith's, so a batch is evaluated column-at-a-time.
+// Numbers and timestamps are compared here instead: the kernels take one type
+// on both sides, order -0.0 below 0.0, and rank NaN.
 
 /// The kernel result, or all-UNKNOWN if the kernel rejects the operand
 /// types (unreachable after bind-time type checking).
@@ -1094,28 +1106,72 @@ fn kernel(
     result.unwrap_or_else(|_| BooleanArray::new_null(len))
 }
 
-/// A numeric column as f64 for comparison, read as `extract_numeric_values`
-/// reads it (each value `as f64`; NaN is null, UNKNOWN per #428), with
-/// -0.0 folded to +0.0. Cast and masked column-at-a-time.
-fn num_operand(col: &dyn Array) -> Float64Array {
-    let Ok(cast) = arrow_cast::cast(col, &DataType::Float64) else {
-        // Bind-time type checking admits only castable numeric columns.
-        return Float64Array::new_null(col.len());
-    };
-    let a = cast.as_primitive::<Float64Type>();
-    if !matches!(col.data_type(), DataType::Float32 | DataType::Float64) {
-        // An integer never casts to NaN or -0.0.
-        return a.clone();
+/// How `int` orders against a numeric literal.
+fn int_cmp_literal(int: i128, lit: &Literal) -> Option<Ordering> {
+    match lit {
+        Literal::Number(v) => Some(compare_int(int, *v)),
+        Literal::Integer(v) => Some(int.cmp(v)),
+        _ => None,
     }
-    let values: ScalarBuffer<f64> = a.values().iter().map(|v| v + 0.0).collect();
-    let not_nan = NullBuffer::new(BooleanBuffer::collect_bool(a.len(), |i| {
-        !a.value(i).is_nan()
-    }));
-    Float64Array::new(values, NullBuffer::union(a.nulls(), Some(&not_nan)))
 }
 
-fn num_scalar(lit: f64) -> Scalar<Float64Array> {
-    Float64Array::new_scalar(lit + 0.0)
+/// How `float` orders against a numeric literal; `None` for a NaN.
+fn float_cmp_literal(float: f64, lit: &Literal) -> Option<Ordering> {
+    match lit {
+        Literal::Number(v) => float.partial_cmp(v),
+        Literal::Integer(v) if !float.is_nan() => Some(compare_int(*v, float).reverse()),
+        _ => None,
+    }
+}
+
+/// `keep` of each integer or timestamp of `col`; null for a null.
+fn test_ints(col: &dyn Array, keep: impl Fn(i128) -> bool) -> BooleanArray {
+    fn test<T: ArrowPrimitiveType<Native: Into<i128>>>(
+        col: &dyn Array,
+        keep: impl Fn(i128) -> bool,
+    ) -> BooleanArray {
+        BooleanArray::from_unary(col.as_primitive::<T>(), |v| keep(v.into()))
+    }
+    use TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+    match col.data_type() {
+        DataType::Int8 => test::<Int8Type>(col, keep),
+        DataType::Int16 => test::<Int16Type>(col, keep),
+        DataType::Int32 => test::<Int32Type>(col, keep),
+        DataType::Int64 => test::<Int64Type>(col, keep),
+        DataType::UInt8 => test::<UInt8Type>(col, keep),
+        DataType::UInt16 => test::<UInt16Type>(col, keep),
+        DataType::UInt32 => test::<UInt32Type>(col, keep),
+        DataType::UInt64 => test::<UInt64Type>(col, keep),
+        DataType::Timestamp(Second, _) => test::<TimestampSecondType>(col, keep),
+        DataType::Timestamp(Millisecond, _) => test::<TimestampMillisecondType>(col, keep),
+        DataType::Timestamp(Microsecond, _) => test::<TimestampMicrosecondType>(col, keep),
+        DataType::Timestamp(Nanosecond, _) => test::<TimestampNanosecondType>(col, keep),
+        // Bind-time type checking makes this unreachable.
+        _ => BooleanArray::new_null(col.len()),
+    }
+}
+
+/// Whether each value of a numeric column holds `v op lit` for any of `lits`.
+/// UNKNOWN for a null and for a NaN (#428).
+fn test_numbers(col: &dyn Array, op: CmpOp, lits: &[Literal]) -> BooleanArray {
+    if col.data_type().is_integer() {
+        return test_ints(col, |v| {
+            let mut orders = lits.iter().filter_map(|lit| int_cmp_literal(v, lit));
+            orders.any(|ord| ord_holds(ord, op))
+        });
+    }
+    let Ok(floats) = arrow_cast::cast(col, &DataType::Float64) else {
+        // Bind-time type checking admits only castable numeric columns.
+        return BooleanArray::new_null(col.len());
+    };
+    let floats = floats.as_primitive::<Float64Type>();
+    let holds = BooleanBuffer::collect_bool(floats.len(), |i| {
+        let mut orders = (lits.iter()).filter_map(|lit| float_cmp_literal(floats.value(i), lit));
+        orders.any(|ord| ord_holds(ord, op))
+    });
+    let numbers = BooleanBuffer::collect_bool(floats.len(), |i| !floats.value(i).is_nan());
+    let nulls = NullBuffer::union(floats.nulls(), Some(&NullBuffer::new(numbers)));
+    BooleanArray::new(holds, nulls)
 }
 
 /// A string literal typed to match `col` (or its dictionary's values), so
@@ -1135,40 +1191,11 @@ fn str_scalar(col: &dyn Array, lit: &str) -> Option<Scalar<ArrayRef>> {
     Some(Scalar::new(array))
 }
 
-/// Per-row raw `i64` values of a timestamp column (any unit), `None` for
-/// nulls or a non-timestamp array (unreachable after bind-time checking).
-fn ts_values(col: &dyn Array) -> Vec<Option<i64>> {
-    use arrow_array::types::{
-        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-        TimestampSecondType,
-    };
-    let n = col.len();
-    fn read<T: arrow_array::ArrowPrimitiveType<Native = i64>>(
-        col: &dyn Array,
-        n: usize,
-    ) -> Vec<Option<i64>> {
-        let a = col.as_primitive::<T>();
-        (0..n)
-            .map(|i| (!a.is_null(i)).then(|| a.value(i)))
-            .collect()
-    }
-    match col.data_type() {
-        DataType::Timestamp(TimeUnit::Second, _) => read::<TimestampSecondType>(col, n),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => read::<TimestampMillisecondType>(col, n),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => read::<TimestampMicrosecondType>(col, n),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => read::<TimestampNanosecondType>(col, n),
-        _ => vec![None; n],
-    }
-}
-
 /// Timestamps compare in `i128` epoch nanoseconds, so a literal is never
 /// rounded into the column's unit.
 fn ts_cmp(col: &dyn Array, unit: TimeUnit, pred: impl Fn(i128) -> bool) -> BooleanArray {
     let f = ts_factor(unit);
-    ts_values(col)
-        .into_iter()
-        .map(|v| v.map(|v| pred(i128::from(v) * f)))
-        .collect()
+    test_ints(col, |v| pred(v * f))
 }
 
 fn like_kernel(
@@ -1186,8 +1213,8 @@ fn like_kernel(
     }
 }
 
-fn ord_holds(ord: std::cmp::Ordering, op: CmpOp) -> bool {
-    use std::cmp::Ordering::{Equal, Greater, Less};
+fn ord_holds(ord: Ordering, op: CmpOp) -> bool {
+    use Ordering::{Equal, Greater, Less};
     match op {
         CmpOp::Eq => ord == Equal,
         CmpOp::Ne => ord != Equal,
@@ -1216,8 +1243,8 @@ fn eval_expr(expr: &BoundExpr, batch: &RecordBatch, proj: &dyn Fn(usize) -> usiz
         BoundExpr::Compare { col, op, value } => {
             let arr = batch.column(proj(col.idx));
             match (col.kind, value) {
-                (ColKind::Num, Literal::Number(lit)) => {
-                    kernel(*op, &num_operand(arr.as_ref()), &num_scalar(*lit), rows)
+                (ColKind::Int { .. } | ColKind::Float, lit) => {
+                    test_numbers(arr, *op, std::slice::from_ref(lit))
                 }
                 (ColKind::Str, Literal::String(lit)) => match str_scalar(arr.as_ref(), lit) {
                     Some(lit) => kernel(*op, arr, &lit, rows),
@@ -1241,16 +1268,7 @@ fn eval_expr(expr: &BoundExpr, batch: &RecordBatch, proj: &dyn Fn(usize) -> usiz
         } => {
             let arr = batch.column(proj(col.idx));
             let member = match col.kind {
-                ColKind::Num => {
-                    let lhs = num_operand(arr.as_ref());
-                    any_eq(
-                        &lhs,
-                        values.iter().filter_map(|l| match l {
-                            Literal::Number(v) => Some(num_scalar(*v)),
-                            _ => None,
-                        }),
-                    )
-                }
+                ColKind::Int { .. } | ColKind::Float => test_numbers(arr, CmpOp::Eq, values),
                 ColKind::Str => {
                     let lits: Option<Vec<_>> = values
                         .iter()
@@ -1324,48 +1342,51 @@ fn eval_expr(expr: &BoundExpr, batch: &RecordBatch, proj: &dyn Fn(usize) -> usiz
 // Row-group statistics pushdown
 // ---------------------------------------------------------------------------
 
-/// Widen an `i64` statistic to a conservative `f64` bound: outside the exact
-/// range (|v| >= 2^53) rounding-to-nearest could tighten the interval, so the
-/// bound is pushed outward by 2 ulp-equivalents before pruning.
-fn widen_i64(v: i64, is_min: bool) -> f64 {
-    const EXACT: u64 = 1 << 53;
-    let f = v as f64;
-    if v.unsigned_abs() < EXACT {
-        f
-    } else if is_min {
-        f - 2.0 * f.abs() * f64::EPSILON
-    } else {
-        f + 2.0 * f.abs() * f64::EPSILON
-    }
-}
-
-/// `(min, max)` of a numeric column chunk as `f64` bounds, when available.
+/// How the least and the greatest value of a numeric column chunk order
+/// against `lit`; `None` when the statistics bound nothing.
 ///
-/// A NaN bound reads as *no* bound (#428): every comparison against it is
-/// false, so [`range_can_match`] would answer "cannot match" and prune a
-/// row group whose other rows do match. arrow-rs leaves NaN out of the
-/// statistics it writes, but a file written elsewhere can carry one.
-fn num_bounds(stats: &Statistics) -> Option<(f64, f64)> {
-    let finite = |(min, max): (f64, f64)| (!min.is_nan() && !max.is_nan()).then_some((min, max));
-    let bounds = match stats {
-        Statistics::Int32(s) => Some((*s.min_opt()? as f64, *s.max_opt()? as f64)),
-        Statistics::Int64(s) => Some((
-            widen_i64(*s.min_opt()?, true),
-            widen_i64(*s.max_opt()?, false),
-        )),
-        Statistics::Float(s) => Some((*s.min_opt()? as f64, *s.max_opt()? as f64)),
-        Statistics::Double(s) => Some((*s.min_opt()?, *s.max_opt()?)),
-        _ => None,
+/// A NaN bound is one such (#428): arrow-rs leaves NaN out of the statistics it
+/// writes, but a file written elsewhere can carry one.
+fn number_bounds(
+    stats: &Statistics,
+    unsigned: bool,
+    lit: &Literal,
+) -> Option<(Ordering, Ordering)> {
+    let ints = |min: i128, max: i128| {
+        // Inverted: a writer that compared unsigned values as signed ones.
+        let ordered = min <= max;
+        let orders = int_cmp_literal(min, lit).zip(int_cmp_literal(max, lit));
+        orders.filter(|_| ordered)
     };
-    bounds.and_then(finite)
+    let floats = |min, max| float_cmp_literal(min, lit).zip(float_cmp_literal(max, lit));
+    match stats {
+        Statistics::Int32(s) => {
+            let int = |v: i32| match unsigned {
+                true => i128::from(v.cast_unsigned()),
+                false => v.into(),
+            };
+            ints(int(*s.min_opt()?), int(*s.max_opt()?))
+        }
+        Statistics::Int64(s) => {
+            let int = |v: i64| match unsigned {
+                true => i128::from(v.cast_unsigned()),
+                false => v.into(),
+            };
+            ints(int(*s.min_opt()?), int(*s.max_opt()?))
+        }
+        Statistics::Float(s) => floats((*s.min_opt()?).into(), (*s.max_opt()?).into()),
+        Statistics::Double(s) => floats(*s.min_opt()?, *s.max_opt()?),
+        _ => None,
+    }
 }
 
 /// `(min, max)` of a string column chunk, when available and valid UTF-8.
 /// Writer truncation keeps these valid bounds (a truncated max is adjusted
-/// upward), so bound-based pruning stays conservative.
+/// upward), so bound-based pruning stays conservative. The deprecated
+/// statistics fields order bytes as signed, so they bound nothing.
 fn str_bounds(stats: &Statistics) -> Option<(&str, &str)> {
     match stats {
-        Statistics::ByteArray(s) => Some((
+        Statistics::ByteArray(s) if !stats.is_min_max_deprecated() => Some((
             std::str::from_utf8(s.min_opt()?.data()).ok()?,
             std::str::from_utf8(s.max_opt()?.data()).ok()?,
         )),
@@ -1380,15 +1401,14 @@ fn bool_bounds(stats: &Statistics) -> Option<(bool, bool)> {
     }
 }
 
-/// Could `min <= v <= max` hold for some v satisfying `v op lit`?
-fn range_can_match<T: PartialOrd>(min: T, max: T, op: CmpOp, lit: T) -> bool {
+/// Could `v op lit` hold for some v from the least value to the greatest,
+/// given how those two order against `lit`?
+fn range_can_match((min, max): (Ordering, Ordering), op: CmpOp) -> bool {
     match op {
-        CmpOp::Eq => min <= lit && lit <= max,
-        CmpOp::Ne => !(min == max && min == lit),
-        CmpOp::Lt => min < lit,
-        CmpOp::Le => min <= lit,
-        CmpOp::Gt => max > lit,
-        CmpOp::Ge => max >= lit,
+        CmpOp::Eq => min.is_le() && max.is_ge(),
+        CmpOp::Ne => !(min.is_eq() && max.is_eq()),
+        CmpOp::Lt | CmpOp::Le => ord_holds(min, op),
+        CmpOp::Gt | CmpOp::Ge => ord_holds(max, op),
     }
 }
 
@@ -1436,33 +1456,28 @@ fn rg_can_match(expr: &BoundExpr, rg: &RowGroupMetaData, chunk_idx: &HashMap<&st
         let Some(stats) = stats_for(col) else {
             return true;
         };
-        match lit {
-            Literal::Number(l) => match num_bounds(stats) {
-                Some((min, max)) => range_can_match(min, max, op, *l),
-                None => true,
-            },
-            Literal::String(l) => match str_bounds(stats) {
-                Some((min, max)) => range_can_match(min, max, op, l.as_str()),
-                None => true,
-            },
-            Literal::Bool(l) => match bool_bounds(stats) {
-                Some((min, max)) => range_can_match(&min, &max, op, l),
-                None => true,
-            },
+        let bounds = match (col.kind, lit) {
+            (ColKind::Int { unsigned }, _) => number_bounds(stats, unsigned, lit),
+            (ColKind::Float, _) => number_bounds(stats, false, lit),
+            (ColKind::Str, Literal::String(l)) => {
+                str_bounds(stats).map(|(min, max)| (min.cmp(l.as_str()), max.cmp(l.as_str())))
+            }
+            (ColKind::Bool, Literal::Bool(l)) => {
+                bool_bounds(stats).map(|(min, max)| (min.cmp(l), max.cmp(l)))
+            }
             // Timestamp stats are physical Int64 in the column's own unit
             // (INT96 legacy chunks expose no stats and stay conservative);
             // widen both sides to i128 epoch nanos for an exact comparison.
-            Literal::Timestamp(l) => match (col.kind, stats) {
-                (ColKind::Ts(unit), Statistics::Int64(s)) => match (s.min_opt(), s.max_opt()) {
-                    (Some(min), Some(max)) => {
-                        let f = ts_factor(unit);
-                        range_can_match(&(*min as i128 * f), &(*max as i128 * f), op, &(*l as i128))
-                    }
-                    _ => true,
-                },
-                _ => true,
+            (ColKind::Ts(unit), Literal::Timestamp(l)) => match stats {
+                Statistics::Int64(s) => s.min_opt().zip(s.max_opt()).map(|(min, max)| {
+                    let order = |v: i64| (i128::from(v) * ts_factor(unit)).cmp(&i128::from(*l));
+                    (order(*min), order(*max))
+                }),
+                _ => None,
             },
-        }
+            _ => None,
+        };
+        bounds.is_none_or(|bounds| range_can_match(bounds, op))
     };
 
     match expr {
@@ -1574,38 +1589,18 @@ mod tests {
     fn nan_numeric_statistics_never_prune() {
         use tylertoo_io::Statistics;
 
-        let nan = Statistics::double(Some(f64::NAN), Some(f64::NAN), None, Some(0), false);
-        assert_eq!(
-            num_bounds(&nan),
-            None,
-            "unusable (NaN) statistics must read as absent, never as a bound"
-        );
-
-        // A half-NaN interval is just as unusable.
-        let half = Statistics::double(Some(f64::NAN), Some(10.0), None, Some(0), false);
-        assert_eq!(num_bounds(&half), None);
+        let bounds = |min, max| {
+            let stats = Statistics::double(Some(min), Some(max), None, Some(0), false);
+            number_bounds(&stats, false, &Literal::Number(1.0))
+        };
+        // Unusable (NaN) statistics, or half of them, read as absent.
+        assert_eq!(bounds(f64::NAN, f64::NAN), None);
+        assert_eq!(bounds(f64::NAN, 10.0), None);
 
         // Control: ±inf IS a bound, and a finite interval is unaffected.
-        assert_eq!(
-            num_bounds(&Statistics::double(
-                Some(f64::NEG_INFINITY),
-                Some(10.0),
-                None,
-                Some(0),
-                false
-            )),
-            Some((f64::NEG_INFINITY, 10.0))
-        );
-        assert_eq!(
-            num_bounds(&Statistics::double(
-                Some(-1.0),
-                Some(10.0),
-                None,
-                Some(0),
-                false
-            )),
-            Some((-1.0, 10.0))
-        );
+        let around = Some((Ordering::Less, Ordering::Greater));
+        assert_eq!(bounds(f64::NEG_INFINITY, 10.0), around);
+        assert_eq!(bounds(-1.0, 10.0), around);
     }
 
     // ---- parser ----------------------------------------------------------
@@ -2089,74 +2084,6 @@ mod tests {
 
         assert_eq!(eval("b != false"), vec![t, f, u, t, f, u]);
         assert_eq!(eval("b IN (false)"), vec![f, t, u, f, t, u]);
-    }
-
-    /// `num_operand` casts column-at-a-time; it must read every numeric type
-    /// exactly as `extract_numeric_values` (the pass-1 reader) does, apart
-    /// from folding -0.0 to +0.0.
-    #[test]
-    fn num_operand_reads_columns_like_extract_numeric_values() {
-        use super::super::convert::extract_numeric_values;
-        use arrow_array::{
-            Float32Array, Int16Array, Int32Array, Int64Array, Int8Array, UInt16Array, UInt32Array,
-            UInt64Array, UInt8Array,
-        };
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int8Array::from(vec![
-                Some(i8::MIN),
-                None,
-                Some(0),
-                Some(i8::MAX),
-            ])),
-            Arc::new(Int16Array::from(vec![
-                Some(i16::MIN),
-                None,
-                Some(-1),
-                Some(i16::MAX),
-            ])),
-            Arc::new(Int32Array::from(vec![
-                Some(i32::MIN),
-                None,
-                Some(7),
-                Some(i32::MAX),
-            ])),
-            Arc::new(Int64Array::from(vec![
-                Some(i64::MIN),
-                None,
-                Some((1 << 53) + 1),
-                Some(i64::MAX),
-            ])),
-            Arc::new(UInt8Array::from(vec![Some(0), None, Some(u8::MAX)])),
-            Arc::new(UInt16Array::from(vec![Some(0), None, Some(u16::MAX)])),
-            Arc::new(UInt32Array::from(vec![Some(0), None, Some(u32::MAX)])),
-            Arc::new(UInt64Array::from(vec![Some(0), None, Some(u64::MAX)])),
-            Arc::new(Float32Array::from(vec![
-                Some(-0.0),
-                Some(f32::NAN),
-                None,
-                Some(f32::INFINITY),
-                Some(f32::MIN_POSITIVE),
-                Some(0.1),
-            ])),
-            Arc::new(Float64Array::from(vec![
-                Some(-0.0),
-                Some(f64::NAN),
-                None,
-                Some(f64::NEG_INFINITY),
-                Some(f64::MAX),
-                Some(0.1),
-            ])),
-        ];
-        for col in &columns {
-            let want: Vec<Option<f64>> = extract_numeric_values(col.as_ref())
-                .into_iter()
-                .map(|v| v.map(|v| v + 0.0))
-                .collect();
-            let got: Vec<Option<f64>> = num_operand(col.as_ref()).iter().collect();
-            let bits =
-                |v: &[Option<f64>]| v.iter().map(|x| x.map(f64::to_bits)).collect::<Vec<_>>();
-            assert_eq!(bits(&got), bits(&want), "{:?}", col.data_type());
-        }
     }
 
     #[test]
@@ -2691,22 +2618,5 @@ mod tests {
         assert_eq!(sel("time >= '2025-01-01'"), vec![1]);
         assert_eq!(sel("time < '2025-01-01'"), vec![0]);
         assert_eq!(sel("time IS NULL"), vec![2]);
-    }
-
-    #[test]
-    fn widen_i64_is_conservative_beyond_2p53() {
-        let big = (1i64 << 53) + 1;
-        assert!(widen_i64(big, true) < big as f64);
-        assert!(widen_i64(big, false) > big as f64);
-        assert_eq!(widen_i64(42, true), 42.0);
-        assert_eq!(widen_i64(-42, false), -42.0);
-    }
-
-    /// #894: a footer statistic of `i64::MIN` overflowed `abs()` (the nightly
-    /// `parquet_footer` crash).
-    #[test]
-    fn widen_i64_takes_i64_min() {
-        assert!(widen_i64(i64::MIN, true) < i64::MIN as f64);
-        assert!(widen_i64(i64::MIN, false) > i64::MIN as f64);
     }
 }

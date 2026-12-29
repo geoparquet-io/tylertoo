@@ -323,7 +323,7 @@ fn load_corpus() -> (Vec<Fixture>, BTreeMap<String, CorpusSkip>) {
         let Ok(rd) = fs::read_dir(&dir) else {
             panic!(
                 "{} missing — run `git submodule update --init`",
-                dir.display()
+                dir.to_string_lossy()
             );
         };
         for e in rd {

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use geo::BoundingRect;
 use geo::Geometry;
@@ -34,6 +34,7 @@ use geo_traits::{
 
 use crate::input::InputSource;
 use crate::input_set::ConvertSource;
+use crate::resolved_schema::is_geoarrow;
 use serde::Serialize;
 
 use crate::shard::TileRange;
@@ -51,6 +52,7 @@ use super::coalesce::{
     COALESCED_COUNT_COLUMN, COALESCE_NOMINAL_BYTES_PER_LINE, DEFAULT_COALESCE_MAX_LEVEL_ROWS,
     DEFAULT_JUNCTION_ANGLE_DEG, DEFAULT_SNAP_GSD_FACTOR,
 };
+use super::export::columns::is_string_type;
 use super::ladder::{
     build_ladder, dense_rank_span, entry_levels, EntryZoomKind, EntryZoomLadder, EntryZoomSpec,
 };
@@ -62,6 +64,7 @@ use super::level::{
 };
 use super::levels::LEVEL_COLUMN;
 use super::memory_limit::{MemoryLimit, MemoryLimitSource};
+use super::number::Number;
 use super::properties::{PropertySelection, PropertySelectionError};
 use super::read::ReadPass;
 use super::simplify::{
@@ -681,6 +684,8 @@ pub struct ConvertOptions {
     /// keep it. A set count also caps the core count the read workers,
     /// in-flight batches and partition wave are sized from. Changes speed
     /// and peak memory only.
+    /// The run caps your count at four times the cores, or 256 if greater,
+    /// and warns when lowering it.
     ///
     /// [`WORKER_THREADS_MAX`]: WORKER_THREADS_MAX
     /// [`resolve_worker_threads`]: resolve_worker_threads
@@ -688,7 +693,7 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or {WORKER_THREADS_CEILING_MIN} if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
     /// figure (the smaller of the cgroup headroom and `MemAvailable`).
@@ -1221,14 +1226,25 @@ pub const WORKER_THREADS_MAX: usize = 40;
 /// (`available_parallelism`, which honours affinity and a cgroup CPU
 /// quota). The CLI, the Python module and the core entry points size the
 /// pool with it ([`init_worker_pool`]). A count the caller chose also caps
-/// the widths sized from the core count (`run_cores`).
+/// the widths sized from the core count (`run_cores`), and is itself capped
+/// at four times the cores, or 256 if that is more.
 pub fn resolve_worker_threads(profile: MemoryProfile, workers: Option<usize>) -> usize {
-    chosen_worker_threads(workers).unwrap_or_else(|| {
-        default_worker_threads(
-            profile,
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-        )
-    })
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    chosen_worker_threads(workers).map_or_else(
+        || default_worker_threads(profile, cores),
+        |chosen| chosen.min(worker_threads_ceiling(cores)),
+    )
+}
+
+/// The least [`worker_threads_ceiling`], however few the cores.
+pub(super) const WORKER_THREADS_CEILING_MIN: usize = 256;
+
+/// The most workers a caller gets on `cores` cores.
+///
+/// An idle Rayon worker looks for work in every other's queue, so a pool costs
+/// the square of its width.
+pub(super) fn worker_threads_ceiling(cores: usize) -> usize {
+    cores.saturating_mul(4).max(WORKER_THREADS_CEILING_MIN)
 }
 
 /// The worker count the caller chose: `workers`, else a positive
@@ -1279,10 +1295,14 @@ pub fn init_worker_pool(
     profile: MemoryProfile,
     workers: Option<usize>,
 ) -> Result<(), rayon::ThreadPoolBuildError> {
+    let threads = resolve_worker_threads(profile, workers);
     rayon::ThreadPoolBuilder::new()
-        .num_threads(resolve_worker_threads(profile, workers))
+        .num_threads(threads)
         .build_global()?;
     if let Some(chosen) = chosen_worker_threads(workers) {
+        if chosen > threads {
+            log::warn!("{chosen} workers is far more than this machine's cores; using {threads}");
+        }
         let _ = EXPLICIT_WORKERS.set(chosen);
     }
     Ok(())
@@ -1453,6 +1473,21 @@ impl ConvertOptions {
     #[doc(hidden)]
     pub fn validate(&self) -> Result<super::config::ValidatedConfig<'_, Self>, ConvertError> {
         super::config::validate_convert(self)
+    }
+
+    /// What these options have a run read and write, but for its input and
+    /// output.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn path_roles(&self) -> crate::path_roles::PathRoles {
+        let mask = match &self.mask {
+            Some(super::mask::MaskSource::Path(path)) => Some(path),
+            _ => None,
+        };
+        crate::path_roles::PathRoles::default()
+            .reads("--mask", mask)
+            .reads("--plan", self.plan.as_ref())
+            .writes("--save-plan", self.save_plan.as_ref())
     }
 
     pub(super) fn check_finite_numbers(&self) -> Result<(), ConvertError> {
@@ -2444,8 +2479,8 @@ pub enum ConvertError {
     },
     /// A cluster's sum is past the 64-bit integers.
     #[error(
-        "the sum of accumulate-attribute column {name:?} over a cluster is at or past the \
-         limit of {data_type}; cast the column to DOUBLE"
+        "the sum of accumulate-attribute column {name:?} over a cluster is past the \
+         limits of {data_type}; cast the column to DOUBLE"
     )]
     #[non_exhaustive]
     AccumulateSumOverflow {
@@ -2671,11 +2706,18 @@ pub enum InvalidOption {
     AutoMaxZoomNeedsZoomRange,
     /// Representation bands with an explicit GSD ladder.
     #[error(
-        "representation bands require a zoom-range level plan \
+        "--representation requires a zoom-range level plan \
          (--min-zoom/--max-zoom); an explicit --gsd plan carries no \
          per-level zooms to band on"
     )]
     BandsNeedZoomRange,
+    /// An entry-zoom ladder with an explicit GSD ladder.
+    #[error(
+        "--entry-zoom and --magnitude-ladder require a zoom-range level plan \
+         (--min-zoom/--max-zoom); an explicit --gsd plan has no zoom for a feature \
+         to enter at"
+    )]
+    LadderNeedsZoomRange,
     /// A representation band whose low zoom is past its high zoom.
     #[error("representation band {} must satisfy LO <= HI", band_spec(band))]
     #[non_exhaustive]
@@ -2686,7 +2728,7 @@ pub enum InvalidOption {
     /// A representation band outside the level plan.
     #[error(
         "representation band {} lies outside the level plan \
-         ({plan_min}-{plan_max})",
+         ({plan_min}-{plan_max}, from --min-zoom and --max-zoom)",
         band_spec(band)
     )]
     #[non_exhaustive]
@@ -2841,6 +2883,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::AccumulateWithoutCluster
             | ConvertError::ClusterCategoriesWithoutCluster
             | ConvertError::AutoZoomMinAboveCeiling { .. }
+            | ConvertError::Properties(PropertySelectionError::RequiredByKnob { .. })
             | ConvertError::Filter(super::filter::FilterError::Parse(_)) => ErrorKind::Usage,
             // The box is too small for this input (#543).
             ConvertError::BudgetExceeded { .. } | ConvertError::Pass1MemoryExceeded { .. } => {
@@ -3089,11 +3132,14 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
     if path.is_dir() {
         return Err(InvalidOption::plan(format!(
             "--plan {} is a directory, not a convert plan file",
-            path.display()
+            crate::input::redact_path(path)
         )));
     }
     let mut file = std::fs::File::open(path).map_err(|e| {
-        InvalidOption::plan(format!("--plan {} cannot be read: {e}", path.display()))
+        InvalidOption::plan(format!(
+            "--plan {} cannot be read: {e}",
+            crate::input::redact_path(path)
+        ))
     })?;
     // The 8 magic bytes alone are enough to say "that is not a plan" before
     // anything expensive happens; the checksum in the other 8 header bytes,
@@ -3106,7 +3152,7 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
         return Err(InvalidOption::plan(format!(
             "--plan {} is not a tylertoo convert plan (bad magic bytes). Plans written \
              by an older tylertoo must be re-created with --save-plan.",
-            path.display()
+            crate::input::redact_path(path)
         )));
     }
     // The last magic byte is the format version. Matching on the PREFIX and
@@ -3119,7 +3165,7 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
         return Err(InvalidOption::plan(format!(
             "--plan {} is a tylertoo convert plan in format v{version}, but this tylertoo \
              reads v{}. Re-create it with --save-plan.",
-            path.display(),
+            crate::input::redact_path(path),
             super::plan_state::PLAN_FORMAT_VERSION_BYTE,
         )));
     }
@@ -3140,7 +3186,7 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
     if path.is_dir() {
         return bad(format!(
             "--save-plan {} is a directory; give the plan a file path",
-            path.display()
+            crate::input::redact_path(path)
         ));
     }
     // `Path::parent` yields `Some("")` for a bare file name: that is `.`.
@@ -3151,15 +3197,15 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
     if !parent.is_dir() {
         return bad(format!(
             "--save-plan {}: its parent directory {} does not exist",
-            path.display(),
-            parent.display(),
+            crate::input::redact_path(path),
+            crate::input::redact_path(parent),
         ));
     }
     if let Err(e) = crate::atomic_output::probe_directory(parent) {
         return bad(format!(
             "--save-plan {}: its parent directory {} is not writable: {e}",
-            path.display(),
-            parent.display(),
+            crate::input::redact_path(path),
+            crate::input::redact_path(parent),
         ));
     }
     if path.exists() {
@@ -3170,12 +3216,12 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
         if let Err(e) = std::fs::OpenOptions::new().write(true).open(path) {
             return bad(format!(
                 "--save-plan {} exists and is not writable: {e}",
-                path.display(),
+                crate::input::redact_path(path),
             ));
         }
         log::info!(
             "[convert] --save-plan {} already exists and will be overwritten",
-            path.display()
+            crate::input::redact_path(path)
         );
     }
     Ok(())
@@ -3518,6 +3564,7 @@ pub(super) fn write_convert_plan_recorded(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<PlanReport, ConvertError> {
     options.validate()?;
+    options.path_roles().source(source).check()?;
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run
@@ -3882,6 +3929,25 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
     if options.cluster_categories.is_some() && !options.cluster {
         return Err(ConvertError::ClusterCategoriesWithoutCluster);
     }
+    if options.entry_zoom.is_some() && matches!(options.levels, LevelPlan::Gsds(_)) {
+        return Err(InvalidOption::LadderNeedsZoomRange.into());
+    }
+    check_selection(options)
+}
+
+/// Refuse a selection that drops a column another option reads, as far as the
+/// names alone tell. [`PropertySelection::resolve`] checks the rest against
+/// the input's columns.
+fn check_selection(options: &ConvertOptions) -> Result<(), ConvertError> {
+    let selection = &options.properties;
+    let filtered = filter_columns(options).into_iter();
+    let read = (named_columns(options).into_iter())
+        .chain(filtered.map(|name| (name, "--filter".to_string())));
+    for (name, knob) in read {
+        if !selection.may_keep(&name) {
+            return Err(PropertySelectionError::RequiredByKnob { name, knob }.into());
+        }
+    }
     Ok(())
 }
 
@@ -3894,6 +3960,26 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
 /// the `name` column. A name the binder cannot resolve is passed through
 /// unchanged, and the binder reports it.
 pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(String, String)> {
+    let mut out = named_columns(options);
+    for c in filter_columns(options) {
+        let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
+        let c =
+            super::filter::resolve_column(schema, &c).map_or(c, |i| schema.field(i).name().clone());
+        out.push((c, "--filter".to_string()));
+    }
+    out
+}
+
+/// The columns `--filter` reads, as it spells them. None for a filter that
+/// does not parse, which the validation reports.
+fn filter_columns(options: &ConvertOptions) -> Vec<String> {
+    let expr = options.filter.as_deref().map(super::filter::parse_filter);
+    expr.and_then(Result::ok)
+        .map_or_else(Vec::new, |expr| expr.column_names().into_iter().collect())
+}
+
+/// [`knob_columns`] before there is a schema, but for the filter's.
+pub(super) fn named_columns(options: &ConvertOptions) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(c) = &options.sort_key {
         out.push((c.clone(), "--sort-key".to_string()));
@@ -3902,29 +3988,17 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         out.push((r.column.clone(), "--class-rank".to_string()));
     }
     if let Some(e) = &options.entry_zoom {
-        out.push((
-            e.column.clone(),
-            "--magnitude-ladder / --entry-zoom".to_string(),
-        ));
+        let option = match e.kind {
+            super::ladder::EntryZoomKind::DenseRank { .. } => "--magnitude-ladder",
+            _ => "--entry-zoom",
+        };
+        out.push((e.column.clone(), option.to_string()));
     }
     for a in &options.accumulate {
         out.push((a.column.clone(), "--accumulate-attribute".to_string()));
     }
     if let Some(c) = &options.cluster_categories {
         out.push((c.clone(), "--cluster-categories".to_string()));
-    }
-    if let Some(f) = &options.filter {
-        // Syntax was validated by `validate_options`; a parse failure here
-        // would already have been reported, so an unparsable filter simply
-        // contributes no required columns.
-        if let Ok(expr) = super::filter::parse_filter(f) {
-            for c in expr.column_names() {
-                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
-                let c = super::filter::resolve_column(schema, &c)
-                    .map_or(c, |i| schema.field(i).name().clone());
-                out.push((c, "--filter".to_string()));
-            }
-        }
     }
     out
 }
@@ -4013,8 +4087,7 @@ fn auto_rank_candidates(schema: &Schema) -> Vec<(usize, &'static str)> {
 /// `class`, any case, string-typed).
 pub(super) fn is_road_class_candidate(field: &arrow_schema::Field) -> bool {
     let lname = field.name().to_ascii_lowercase();
-    (lname == "road_class" || lname == "class")
-        && matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+    (lname == "road_class" || lname == "class") && is_string_type(field.data_type())
 }
 
 /// Whether `field` is an auto-rank places-confidence candidate
@@ -4367,6 +4440,8 @@ mod property_selection_tests {
             "ROAD_CLASS",
             DataType::LargeUtf8
         )));
+        let words = DataType::Dictionary(DataType::Int32.into(), DataType::Utf8.into());
+        assert!(is_road_class_candidate(&f("class", words)));
         assert!(!is_road_class_candidate(&f("class", DataType::Int64)));
         assert!(!is_road_class_candidate(&f("subclass", DataType::Utf8)));
     }
@@ -4447,7 +4522,7 @@ pub(super) fn build_verified_cluster_tables(
     features: &FeatureTable,
     min_levels: &[u8],
     level_gsds: &[f64],
-    acc_values: &[Vec<Option<f64>>],
+    acc_values: &[Vec<Option<Number>>],
     categories: Option<&[u32]>,
     (descriptor, options): (&crate::resolved_schema::ResolvedSchema, &ConvertOptions),
 ) -> Result<ClusterTables, ConvertError> {
@@ -4487,14 +4562,16 @@ pub(super) fn refuse_sum_overflow(
         }
         let field = descriptor.schema().field_with_name(&spec.column)?;
         let data_type = spec.op.output_type(field.data_type());
-        // 2^63 or 2^64, as `f64`. A sum that rounds to it may be past the type.
-        let limit = match data_type {
-            DataType::Int64 => i64::MAX as f64,
-            DataType::UInt64 => u64::MAX as f64,
-            _ => continue,
+        // A sum past 64 bits is a float, and rounds to 2^63 or 2^64 at the least.
+        let past = |sum: Number| match (&data_type, sum) {
+            (DataType::Int64, Number::Float(v)) => v.abs() >= i64::MAX as f64,
+            (DataType::Int64, Number::UInt(v)) => i64::try_from(v).is_err(),
+            (DataType::UInt64, Number::Float(v)) => v.abs() >= u64::MAX as f64,
+            (DataType::UInt64, Number::Int(v)) => v < 0,
+            _ => false,
         };
         let mut entries = tables.iter().flat_map(ClusterTable::iter);
-        if entries.any(|(_, e)| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
+        if entries.any(|(_, e)| e.aggregates[s].is_some_and(past)) {
             return Err(ConvertError::AccumulateSumOverflow {
                 name: descriptor.data_name(&spec.column),
                 data_type: data_type.to_string(),
@@ -4565,7 +4642,7 @@ pub(super) fn rolling_stage_window(
                 log::info!(
                     "[convert] staging remote input in rolling windows: the full staging \
                      ({staged} B) would not fit the {free} B free in {}",
-                    dir.display()
+                    crate::input::redact_path(dir)
                 );
                 rolling_window_bytes()
             })
@@ -4674,6 +4751,9 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
+    (options.path_roles().source(source))
+        .writes("OUTPUT", [output_path])
+        .check()?;
     // Before the normalization, which may open the input.
     crate::atomic_output::check_writable(output_path)?;
     let options = &normalize_convert_options(source, options, diagnostics)?;
@@ -6397,8 +6477,7 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 }
 
 /// Extract an optional f64 **sort key** per row from a numeric Arrow column:
-/// [`extract_numeric_values`] with ±inf filed under "missing key" as well
-/// (#428).
+/// [`extract_numbers`] with ±inf filed under "missing key" as well (#428).
 ///
 /// A NaN must never reach the ranking comparator: [`super::assign::Priority`]
 /// answers "does not beat" in BOTH directions for one, which is not a strict
@@ -6414,73 +6493,78 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 ///
 /// The entry-zoom ladder reads its column through here too: a non-finite
 /// rung is not a rung. The **accumulate** columns do not — they aggregate
-/// rather than rank, so they take [`extract_numeric_values`] and keep ±inf;
+/// rather than rank, so they take [`extract_numbers`] and keep ±inf;
 /// dropping it there would contradict the canonical level, which carries the
 /// source value verbatim.
 pub(super) fn extract_sort_keys(col: &dyn Array) -> Vec<Option<f64>> {
-    extract_numeric(col, true)
+    let keys = extract_numbers(col).into_iter();
+    keys.map(|k| k.map(Number::as_f64).filter(|k| k.is_finite()))
+        .collect()
 }
 
-/// Extract an optional f64 value per row from a numeric Arrow column.
+/// The rank of each `--sort-key` value, as [`extract_sort_keys`] gives it: the
+/// value itself, or its place among the distinct values when an `f64` would
+/// round one of them.
+pub(super) fn rank_keys(keys: Vec<Option<Number>>) -> Vec<Option<f64>> {
+    let finite = |k: &Number| k.as_f64().is_finite();
+    let rounds = |k: &Number| k.int().is_some_and(|k| !super::number::is_exact(k));
+    if !keys.iter().flatten().any(rounds) {
+        let keys = keys.into_iter();
+        return keys.map(|k| k.filter(finite).map(Number::as_f64)).collect();
+    }
+    let mut distinct: Vec<Number> = keys.iter().flatten().copied().filter(finite).collect();
+    distinct.sort_unstable_by(|a, b| a.compare(*b));
+    distinct.dedup_by(|a, b| a.compare(*b).is_eq());
+    let rank = |k: Number| distinct.partition_point(|d| d.compare(k).is_lt()) as f64;
+    let keys = keys.into_iter();
+    keys.map(|k| k.filter(finite).map(rank)).collect()
+}
+
+/// Extract an optional value per row from a numeric Arrow column.
 /// Non-numeric columns, null values and NaNs yield `None`.
 ///
 /// NaN is not a value any comparison can answer — it is how plenty of sources
 /// spell nodata in a float column — so it reads as *absent*, the same call
 /// the tile-order [`OrderKey`](super::export) makes. ±inf is kept: it is
-/// perfectly comparable, so the `--filter` path and the `--accumulate`
-/// aggregates that read columns through here neither drop matching rows nor
-/// disagree with the canonical level's verbatim value. The ranking family
+/// perfectly comparable, so the `--accumulate` aggregates that read columns
+/// through here do not disagree with the canonical level's verbatim value. The ranking family
 /// narrows this further; see [`extract_sort_keys`].
-pub(super) fn extract_numeric_values(col: &dyn Array) -> Vec<Option<f64>> {
-    extract_numeric(col, false)
-}
-
-/// Shared body of [`extract_numeric_values`] and [`extract_sort_keys`]: one
-/// pass over the column, with `finite_only` choosing how wide the "absent"
-/// bucket is (NaN alone, or NaN and ±inf).
-fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
+pub(super) fn extract_numbers(col: &dyn Array) -> Vec<Option<Number>> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
         Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
         UInt32Type, UInt64Type, UInt8Type,
     };
-    use arrow_schema::DataType;
 
-    let n = col.len();
-    macro_rules! collect_prim {
-        ($ty:ty) => {{
-            let a = col.as_primitive::<$ty>();
-            (0..n)
-                .map(|i| {
-                    if a.is_null(i) {
-                        return None;
-                    }
-                    let v = a.value(i) as f64;
-                    // Neither test can fail for the integer types; free
-                    // there, and the one place a float column's nodata is
-                    // caught.
-                    let usable = if finite_only {
-                        v.is_finite()
-                    } else {
-                        !v.is_nan()
-                    };
-                    usable.then_some(v)
-                })
-                .collect()
-        }};
+    macro_rules! values {
+        ($ty:ty, $number:expr) => {
+            col.as_primitive::<$ty>().iter().map($number).collect()
+        };
+    }
+    macro_rules! ints {
+        ($ty:ty, $variant:path) => {
+            values!($ty, |v| v.map(|v| $variant(v.into())))
+        };
+    }
+    macro_rules! floats {
+        ($ty:ty) => {
+            values!($ty, |v| v
+                .filter(|v| !v.is_nan())
+                .map(|v| Number::Float(v.into())))
+        };
     }
     match col.data_type() {
-        DataType::Int8 => collect_prim!(Int8Type),
-        DataType::Int16 => collect_prim!(Int16Type),
-        DataType::Int32 => collect_prim!(Int32Type),
-        DataType::Int64 => collect_prim!(Int64Type),
-        DataType::UInt8 => collect_prim!(UInt8Type),
-        DataType::UInt16 => collect_prim!(UInt16Type),
-        DataType::UInt32 => collect_prim!(UInt32Type),
-        DataType::UInt64 => collect_prim!(UInt64Type),
-        DataType::Float32 => collect_prim!(Float32Type),
-        DataType::Float64 => collect_prim!(Float64Type),
-        _ => vec![None; n],
+        DataType::Int8 => ints!(Int8Type, Number::Int),
+        DataType::Int16 => ints!(Int16Type, Number::Int),
+        DataType::Int32 => ints!(Int32Type, Number::Int),
+        DataType::Int64 => ints!(Int64Type, Number::Int),
+        DataType::UInt8 => ints!(UInt8Type, Number::UInt),
+        DataType::UInt16 => ints!(UInt16Type, Number::UInt),
+        DataType::UInt32 => ints!(UInt32Type, Number::UInt),
+        DataType::UInt64 => ints!(UInt64Type, Number::UInt),
+        DataType::Float32 => floats!(Float32Type),
+        DataType::Float64 => floats!(Float64Type),
+        _ => vec![None; col.len()],
     }
 }
 
@@ -6549,11 +6633,6 @@ pub(super) fn source_geometry_schema(
     Ok(Schema::new(
         fields.collect::<Result<Vec<_>, ConvertError>>()?,
     ))
-}
-
-fn is_geoarrow(field: &Field) -> bool {
-    let name = field.metadata().get("ARROW:extension:name");
-    name.is_some_and(|n| n.starts_with("geoarrow"))
 }
 
 fn is_bytes(field: &Field) -> bool {
@@ -6894,9 +6973,8 @@ pub(super) fn validate_rollup_columns(
             .index_of(name)
             .map_err(|_| problem("is not in the input schema".to_string()))?;
         let dt = schema.field(idx).data_type();
-        // The `GroupInterner` types: a non-string column would count every row
-        // as `other`.
-        if !matches!(dt, DataType::Utf8 | DataType::LargeUtf8) {
+        // A column of another type would count every row as `other`.
+        if !is_string_type(dt) {
             return Err(problem(format!("is {dt:?} but must be a string column")));
         }
         let prefix = format!("{name}:");
@@ -6920,6 +6998,16 @@ pub(super) fn validate_rollup_columns(
 pub(super) fn cluster_category_column(schema: &Schema, options: &ConvertOptions) -> Option<usize> {
     let name = options.cluster_categories.as_ref()?;
     schema.index_of(name).ok()
+}
+
+/// `col`, without its dictionary if it has one.
+pub(super) fn undictionaried(col: &dyn Array) -> ArrayRef {
+    match col.data_type() {
+        DataType::Dictionary(_, value) => {
+            arrow_cast::cast(col, value).expect("a dictionary casts to its values' type")
+        }
+        _ => col.slice(0, col.len()),
+    }
 }
 
 /// Whether an Arrow type is accepted by `--accumulate-attribute`.
@@ -6990,8 +7078,8 @@ pub(super) fn append_point_count_field(
 ///
 /// Singleton rows (absent from the table) keep every source value; only
 /// non-singleton winners have `point_count > 1` and rewritten aggregates.
-/// Aggregates are computed in `f64`; written in the column's `out_schema`
-/// type (integer columns round to nearest — relevant for `mean`).
+/// Aggregates are written in the column's `out_schema` type (integer columns
+/// round to nearest — relevant for `mean`).
 ///
 /// `category_col` is the `--cluster-categories` source column (#827): the
 /// count columns trailing `point_count` in `out_schema` are filled from a
@@ -7022,7 +7110,7 @@ pub(super) fn apply_cluster_columns(
 
     // Overwrite accumulate columns for clustered rows.
     for (s, &col_idx) in acc_cols.iter().enumerate() {
-        let overrides: Vec<Option<f64>> = clusters
+        let overrides: Vec<Option<Number>> = clusters
             .iter()
             .map(|c| c.and_then(|e| e.aggregates[s]))
             .collect();
@@ -7068,8 +7156,8 @@ fn category_count_columns(
         .map(|(slot, f)| (&f.name()[prefix.len()..], slot))
         .collect();
     let other = slot_of.get(super::cluster::OTHER_CATEGORY).copied();
-    let values = batch.column(col);
-    // `validate_cluster_schema` admits only these two types.
+    let values = &undictionaried(batch.column(col));
+    // `validate_cluster_schema` admits strings only.
     let value_at = |row: usize| -> Option<&str> {
         if values.is_null(row) {
             return None;
@@ -7117,11 +7205,11 @@ fn category_count_columns(
 }
 
 /// Rebuild a numeric column with per-row override values (`None` keeps the
-/// original value, including its nullness). Aggregates arrive as `f64`;
-/// integer columns round to nearest.
+/// original value, including its nullness). An integer column takes an integer
+/// as it is and a float rounded to nearest.
 fn overwrite_numeric_column(
     col: &Arc<dyn Array>,
-    overrides: &[Option<f64>],
+    overrides: &[Option<Number>],
 ) -> Result<Arc<dyn Array>, ConvertError> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
@@ -7148,17 +7236,25 @@ fn overwrite_numeric_column(
             Ok(Arc::new(rebuilt))
         }};
     }
+    macro_rules! int {
+        ($native:ty) => {
+            |v: Number| match v.int() {
+                Some(v) => v.clamp(<$native>::MIN.into(), <$native>::MAX.into()) as $native,
+                None => v.as_f64().round() as $native,
+            }
+        };
+    }
     match col.data_type() {
-        DataType::Int8 => rebuild!(Int8Type, |v: f64| v.round() as i8),
-        DataType::Int16 => rebuild!(Int16Type, |v: f64| v.round() as i16),
-        DataType::Int32 => rebuild!(Int32Type, |v: f64| v.round() as i32),
-        DataType::Int64 => rebuild!(Int64Type, |v: f64| v.round() as i64),
-        DataType::UInt8 => rebuild!(UInt8Type, |v: f64| v.round() as u8),
-        DataType::UInt16 => rebuild!(UInt16Type, |v: f64| v.round() as u16),
-        DataType::UInt32 => rebuild!(UInt32Type, |v: f64| v.round() as u32),
-        DataType::UInt64 => rebuild!(UInt64Type, |v: f64| v.round() as u64),
-        DataType::Float32 => rebuild!(Float32Type, |v: f64| v as f32),
-        DataType::Float64 => rebuild!(Float64Type, |v: f64| v),
+        DataType::Int8 => rebuild!(Int8Type, int!(i8)),
+        DataType::Int16 => rebuild!(Int16Type, int!(i16)),
+        DataType::Int32 => rebuild!(Int32Type, int!(i32)),
+        DataType::Int64 => rebuild!(Int64Type, int!(i64)),
+        DataType::UInt8 => rebuild!(UInt8Type, int!(u8)),
+        DataType::UInt16 => rebuild!(UInt16Type, int!(u16)),
+        DataType::UInt32 => rebuild!(UInt32Type, int!(u32)),
+        DataType::UInt64 => rebuild!(UInt64Type, int!(u64)),
+        DataType::Float32 => rebuild!(Float32Type, |v: Number| v.as_f64() as f32),
+        DataType::Float64 => rebuild!(Float64Type, Number::as_f64),
         other => Err(ConvertError::AccumulateColumnNotNumeric {
             name: "<accumulate column>".to_string(),
             data_type: format!("{other:?}"),
@@ -7563,6 +7659,8 @@ impl GroupInterner {
         out: &mut Vec<u32>,
     ) {
         use arrow_array::cast::AsArray;
+
+        let col = &undictionaried(col);
 
         macro_rules! intern {
             ($arr:expr) => {{
@@ -8165,6 +8263,7 @@ pub(super) fn extract_class_ranks(
 ) -> Result<Vec<Option<f64>>, ConvertError> {
     use arrow_array::cast::AsArray;
 
+    let col = &undictionaried(col);
     let map: HashMap<&str, f64> = ranking
         .ranks
         .iter()
@@ -8428,12 +8527,10 @@ mod tests {
         assert_eq!(t.wrapped_exemplars[0].value, -181.5, "the west edge");
     }
 
-    /// The filter path reads the same columns but must NOT lose ±inf: it is a
-    /// perfectly comparable value there, and dropping it would be a silent
-    /// data loss of its own. Only NaN — which no comparison can answer — is
-    /// read as "no value" (UNKNOWN under the filter's Kleene logic).
+    /// The accumulate path reads the same columns but must NOT lose ±inf, a
+    /// real summand. Only NaN is read as "no value".
     #[test]
-    fn extract_numeric_values_keeps_infinities_but_not_nan() {
+    fn extract_numbers_keeps_infinities_but_not_nan() {
         use arrow_array::Float64Array;
 
         let col = Float64Array::from(vec![
@@ -8444,12 +8541,12 @@ mod tests {
             None,
         ]);
         assert_eq!(
-            extract_numeric_values(&col),
+            extract_numbers(&col),
             vec![
-                Some(1.0),
+                Some(Number::Float(1.0)),
                 None,
-                Some(f64::INFINITY),
-                Some(f64::NEG_INFINITY),
+                Some(Number::Float(f64::INFINITY)),
+                Some(Number::Float(f64::NEG_INFINITY)),
                 None
             ]
         );
@@ -13515,6 +13612,9 @@ mod tests {
         // #876: the `workers` option wins over everything.
         assert_eq!(resolve_worker_threads(Bounded, Some(3)), 3);
         assert_eq!(resolve_worker_threads(Speed, Some(200)), 200);
+        for (cores, most) in [(1, 256), (64, 256), (100, 400)] {
+            assert_eq!(worker_threads_ceiling(cores), most);
+        }
     }
 
     /// #876: a chosen worker count caps the cores every core-derived width

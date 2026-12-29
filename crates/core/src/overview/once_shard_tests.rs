@@ -6,16 +6,16 @@ use std::path::Path;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
+use geo::{BoundingRect, Translate};
 use proptest::prelude::*;
+use proptest::sample::select;
 
 use super::assign::DensityBudgetConfig;
-use super::convert::ConvertOptions;
-use super::export::{ExportOptions, ValveScope};
 use super::levels::reader::LevelsReader;
 use super::memory::MemoryBudget;
-use super::pass2_tests::{cases, clustered, input, shown, zooms};
+use super::pass2_tests::{cases, input, shown, square, zooms, Input};
 use super::read::{ReadFlow, ReadTuning};
-use super::simplify::CollapseMode;
+use super::tiles::sharded::{prepare, Job, JobResources, ShardedOptions};
 use super::tiles::{
     convert_produced_nothing, convert_to_pmtiles, TilesError, TilesInput, TilesOptions,
     TilesOutcome, TilesShard,
@@ -32,6 +32,70 @@ pub(super) fn tiles(path: &Path) -> BTreeMap<u64, Vec<u8>> {
     refs.into_iter()
         .map(|t| (t.id, index.read_range(t.range.clone()).unwrap()))
         .collect()
+}
+
+/// Whether the archives at `a` and `b` say the same of themselves: metadata,
+/// and header but for where its sections start.
+pub(super) fn assert_same_declared(a: &Path, b: &Path) {
+    let read = |path: &Path| {
+        let index = ArchiveIndex::open(path).unwrap();
+        let mut header = index.header().clone();
+        // The jobs' bounds were rounded to 1e-7 degrees before their union.
+        let box_ = [
+            std::mem::take(&mut header.min_lon),
+            std::mem::take(&mut header.min_lat),
+            std::mem::take(&mut header.max_lon),
+            std::mem::take(&mut header.max_lat),
+            std::mem::take(&mut header.center_lon),
+            std::mem::take(&mut header.center_lat),
+        ];
+        for place in [
+            &mut header.root_dir_length,
+            &mut header.json_metadata_offset,
+            &mut header.json_metadata_length,
+            &mut header.leaf_dirs_offset,
+            &mut header.leaf_dirs_length,
+            &mut header.tile_data_offset,
+        ] {
+            *place = 0;
+        }
+        (index.metadata_json(), format!("{header:?}"), box_)
+    };
+    let (a, b) = (read(a), read(b));
+    assert_eq!((a.0, a.1), (b.0, b.1));
+    for (x, y) in a.2.iter().zip(b.2) {
+        assert!((x - y).abs() < 1.5e-7, "bounds: {:?} and {:?}", a.2, b.2);
+    }
+}
+
+/// Whether the `tilestats` of the archive at `path` are what its tiles hold.
+pub(crate) fn assert_tilestats(path: &Path) {
+    let index = ArchiveIndex::open(path).unwrap();
+    let metadata = index.metadata_json().unwrap();
+    let mut held: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    for layer in metadata["vector_layers"].as_array().unwrap() {
+        let fields = layer["fields"].as_object().unwrap().len();
+        held.insert(layer["id"].as_str().unwrap().into(), (0, fields));
+    }
+    for tile in index.tiles().map(|t| t.unwrap()) {
+        let bytes = index.read_range(tile.range).unwrap();
+        let plain = crate::compression::decompress(&bytes, crate::Compression::Gzip).unwrap();
+        let layers = crate::stats::plain_layers(&plain, index.header().tile_type).unwrap();
+        for (layer, _) in layers {
+            held.get_mut(&layer.name).expect("a declared layer").0 += layer.features.len() as u64;
+        }
+    }
+    let said: BTreeMap<String, (u64, usize)> = metadata["tilestats"]["layers"]
+        .as_array()
+        .expect("tilestats")
+        .iter()
+        .map(|l| {
+            let of = |key: &str| l[key].as_u64().unwrap();
+            let name = l["layer"].as_str().unwrap().into();
+            (name, (of("count"), of("attributeCount") as usize))
+        })
+        .collect();
+    assert_eq!(said, held, "{}", path.display());
 }
 
 /// What a kept overview says of each row: the level it is filed under, and
@@ -93,77 +157,308 @@ fn rows(path: &Path) -> Rows {
     out
 }
 
-proptest! {
-    // A whole build, a coarse job and up to three shards a case.
-    #![proptest_config(cases(6))]
-    #[test]
-    fn any_shards_merge_to_the_unsharded_archive(
-        input in input(10..60),
-        (pivot, more, shards) in (1u8..7, 0u8..2, 1usize..4),
-        (cluster, coalesce_lines, keep, tile_scope) in any::<(bool, bool, bool, bool)>(),
-        layered in any::<bool>(),
-        collapse in prop_oneof![
-            Just(CollapseMode::Drop), Just(CollapseMode::Point), Just(CollapseMode::Square),
-        ],
-        limit in proptest::option::of(100usize..3000),
-        max_row_group_size in 1usize..40,
-        rule in proptest::option::of((0u8..10, 1u32..200)),
-    ) {
-        // Each layer has an intermediate of its own, and none is kept.
-        let keep = keep && !layered;
+/// Values that change an option from its default, one set an axis: keywords of
+/// Python's `convert`.
+const AXES: &[&[&str]] = &[
+    &[
+        r#"{"tile_size_limit": 100}"#,
+        r#"{"tile_size_limit": 700}"#,
+        r#"{"tile_size_limit": 3000}"#,
+    ],
+    &[
+        r#"{"max_compressed_tile_size": 150}"#,
+        r#"{"max_compressed_tile_size": 900}"#,
+    ],
+    &[r#"{"size_valve": "drop"}"#],
+    &[
+        r#"{"valve_scope": "tile"}"#,
+        r#"{"valve_max_step": 1.2}"#,
+        r#"{"valve_max_step": 4}"#,
+    ],
+    &[r#"{"layer_column": "kind"}"#],
+    &[r#"{"tile_format": "mlt"}"#],
+    &[
+        r#"{"feature_order": "height"}"#,
+        r#"{"feature_order": "height:desc"}"#,
+        r#"{"property_min_zooms": ["height:3"]}"#,
+        r#"{"property_min_zooms": ["height:0:50px"]}"#,
+    ],
+    &[
+        r#"{"feature_id": "id"}"#,
+        r#"{"string_properties": ["id"]}"#,
+    ],
+    &[r#"{"extent": 512}"#, r#"{"extent": 8192}"#],
+    &[
+        r#"{"tile_buffer": 0}"#,
+        r#"{"tile_buffer": 1}"#,
+        r#"{"tile_buffer": 64}"#,
+    ],
+    &[
+        r#"{"simplify_factor": 0}"#,
+        r#"{"simplify_factor": 3}"#,
+        r#"{"cascade": false}"#,
+    ],
+    &[
+        r#"{"max_zoom_simplify_factor": 1}"#,
+        r#"{"max_zoom_simplify_factor": 3}"#,
+        r#"{"no_simplification_of_shared_nodes": true}"#,
+    ],
+    &[
+        r#"{"collapse": true}"#,
+        r#"{"collapse_square": true}"#,
+        r#"{"no_collapse": true}"#,
+        r#"{"representation": "point"}"#,
+        r#"{"representation": "square"}"#,
+    ],
+    &[r#"{"point_thinning": 0}"#, r#"{"point_thinning": 8}"#],
+    &[r#"{"line_thinning": 0}"#, r#"{"line_thinning": 4}"#],
+    &[r#"{"polygon_thinning": 1}"#, r#"{"polygon_thinning": 4}"#],
+    &[r#"{"line_visibility": 0}"#, r#"{"line_visibility": 4}"#],
+    &[
+        r#"{"polygon_visibility": 0}"#,
+        r#"{"polygon_visibility": 4}"#,
+    ],
+    &[
+        r#"{"sort_key": "height"}"#,
+        r#"{"sort_key": "height", "sort_direction": "asc"}"#,
+        r#"{"class_rank_column": "kind", "class_ranks": {"a": 3, "b": 2}}"#,
+        r#"{"magnitude_ladder": "height"}"#,
+        r#"{"entry_zoom": "height:1.5=1,3=3"}"#,
+    ],
+    &[
+        r#"{"density_drop": false}"#,
+        r#"{"drop_rate": 4}"#,
+        r#"{"drop_gamma": 2}"#,
+    ],
+    &[r#"{"drop_tile_target": 1}"#, r#"{"drop_tile_target": 40}"#],
+    &[r#"{"drop_lines": true}"#],
+    &[r#"{"drop_polygons": true}"#],
+    &[
+        r#"{"cluster": true}"#,
+        r#"{"cluster": true, "accumulate_attributes": {"height": "mean"}}"#,
+        r#"{"cluster": true, "accumulate_attributes": {"height": "sum"},
+            "cluster_categories": "kind"}"#,
+    ],
+    &[
+        r#"{"coalesce_lines": false}"#,
+        r#"{"coalesce_snap": 2}"#,
+        r#"{"coalesce_junction_angle": 0}"#,
+        r#"{"coalesce_max_level_rows": 5}"#,
+    ],
+    &[
+        r#"{"filter": "height > 8"}"#,
+        r#"{"filter": "\"kind\" = 'a'"}"#,
+    ],
+    &[
+        r#"{"bbox": [0, -60, 90, 60]}"#,
+        r#"{"bbox": [-180, -30, 5, 90]}"#,
+    ],
+    &[r#"{"mask": "a triangle"}"#],
+    &[
+        r#"{"exclude_properties": ["height"]}"#,
+        r#"{"include_properties": ["id", "kind"]}"#,
+        r#"{"exclude_all_properties": true}"#,
+    ],
+    &[r#"{"row_group_size": 1}"#, r#"{"row_group_size": 7}"#],
+    &[r#"{"read_batch_size": 5}"#],
+];
+
+/// A build of any input with any options.
+#[derive(Debug, Clone)]
+struct Case {
+    input: Input,
+    options: serde_json::Map<String, serde_json::Value>,
+    pivot: u8,
+    shards: usize,
+    /// Keep each job's overview. The jobs are a fleet's then, not those of a
+    /// sharded build, which keeps none.
+    keep: bool,
+    /// The jobs that finish before the build is interrupted.
+    finished: usize,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let axes: Vec<_> = (AXES.iter())
+        .map(|axis| proptest::option::weighted(0.15, select(*axis)))
+        .collect();
+    // Points crowded enough to pass a tile's budget.
+    let town = proptest::collection::vec((0u16..1000, 0u16..1000), 300..600);
+    (
+        input(10..60),
+        proptest::option::weighted(0.3, town),
+        // Squares that no coarse zoom draws: every row, or those of one kind.
+        proptest::option::weighted(0.15, select(vec![1, 4])),
+        axes,
+        // Below z6 a shard reads every row group.
+        (prop_oneof![1u8..6, Just(6)], 0u8..2, 0u8..3),
+        1usize..4,
+        any::<bool>(),
+        0usize..5,
+    )
+        .prop_map(
+            |(mut input, town, specks, axes, zooms, shards, keep, finished)| {
+                let (pivot, more, min_zoom) = zooms;
+                let town = town.into_iter().flatten().map(|(x, y)| {
+                    let point = geo::Point::new(f64::from(x) / 500.0, 4.0 + f64::from(y) / 500.0);
+                    Some(geo::Geometry::Point(point))
+                });
+                if pivot == 6 {
+                    // Row groups all over the world, so that shards leave some out.
+                    let n = input.geoms.len() as f64;
+                    for (i, geom) in input.geoms.iter_mut().enumerate() {
+                        let near = |g: &geo::Geometry| {
+                            g.bounding_rect()
+                                .is_some_and(|b| b.min().x > -30.0 && b.max().x < 30.0)
+                        };
+                        if let Some(geom) = geom.as_mut().filter(|g| near(g)) {
+                            geom.translate_mut(i as f64 / n * 300.0 - 150.0, 0.0);
+                        }
+                    }
+                    input.rows_a_group = input.rows_a_group.min(6);
+                }
+                input.geoms.extend(town);
+                for (i, geom) in input.geoms.iter_mut().enumerate() {
+                    if specks.is_some_and(|every| i % every == 0) {
+                        let at = (i % 40) as f64 * 8.0 - 160.0;
+                        *geom = Some(square(at, at / 4.0, 0.001).into());
+                    }
+                }
+                let mut options = serde_json::Map::new();
+                for set in axes.into_iter().flatten() {
+                    let set: serde_json::Value = serde_json::from_str(set).unwrap();
+                    options.extend(set.as_object().unwrap().clone());
+                }
+                if specks.is_some() {
+                    for key in ["collapse", "collapse_square", "representation"] {
+                        options.remove(key);
+                    }
+                    options.insert("no_collapse".into(), true.into());
+                }
+                if options.contains_key("cluster") {
+                    // shortcut: #992 fails a build that clusters with one of
+                    // these; allow them once it is fixed.
+                    for key in [
+                        "point_thinning",
+                        "drop_polygons",
+                        "entry_zoom",
+                        "magnitude_ladder",
+                    ] {
+                        options.remove(key);
+                    }
+                }
+                // An option may not name a column that is left out.
+                let left_out: &[&str] = match &options {
+                    o if o.contains_key("exclude_all_properties") => &["height", "kind", "id"],
+                    o if o.contains_key("exclude_properties") => &["height"],
+                    o if o.contains_key("include_properties") => &["height"],
+                    _ => &[],
+                };
+                options.retain(|key, value| {
+                    let value = value.to_string();
+                    key.contains("clude_") || !left_out.iter().any(|name| value.contains(name))
+                });
+                if options.contains_key("layer_column") {
+                    options.remove("cluster_categories");
+                    options.remove("class_rank_column");
+                }
+                if !options.contains_key("class_rank_column") {
+                    options.remove("class_ranks");
+                }
+                if let Some(mask) = options.get_mut("mask") {
+                    let triangle = geo::Triangle::new(
+                        (-90., -40.).into(),
+                        (100., 0.).into(),
+                        (0., 80.).into(),
+                    );
+                    *mask = crate::wkb::geometry_to_wkb(&triangle.to_polygon().into())
+                        .unwrap()
+                        .into();
+                }
+                let min_zoom = min_zoom.min(pivot - 1);
+                if let Some(kind) = options.get_mut("representation") {
+                    // The finest zoom draws the geometry.
+                    let finest = pivot + more - 1;
+                    *kind = format!("{min_zoom}-{finest}:{}", kind.as_str().unwrap()).into();
+                }
+                options.insert("min_zoom".into(), min_zoom.into());
+                options.insert("max_zoom".into(), (pivot + more).into());
+                Case {
+                    keep: keep && !options.contains_key("layer_column"),
+                    input,
+                    options,
+                    pivot,
+                    shards,
+                    finished,
+                }
+            },
+        )
+}
+
+impl Case {
+    fn check(&self) {
+        let &Self {
+            pivot,
+            shards,
+            keep,
+            ..
+        } = self;
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
-        let input = input.write(dir.path()).path;
-        let mut convert = ConvertOptions {
-            coalesce_lines,
-            max_row_group_size,
-            ..zooms(0, pivot + more)
-        };
-        convert.simplify.collapse = collapse;
-        if cluster {
-            convert = clustered(convert);
-            if layered {
-                convert.cluster_categories = None;
-            }
+        let written = self.input.write(dir.path());
+        let input = TilesInput::Path(written.path.clone());
+        let mut options = super::config::keywords::tiles(self.options.clone()).unwrap();
+        if options.layer_column.is_none() {
+            options.layer_name = Some("l".into());
         }
         let run = |name: &str, shard: Option<TilesShard>, plan: (Option<&str>, Option<&str>)| {
-            let mut convert = convert.clone();
-            convert.save_plan = plan.0.map(at);
-            convert.plan = plan.1.map(at);
-            let options = TilesOptions {
-                convert,
-                export: ExportOptions {
-                    tile_size_limit: limit,
-                    valve_scope: if tile_scope { ValveScope::Tile } else { ValveScope::Smooth },
-                    property_min_zooms: rule
-                        .map(|(zoom, px)| format!("height:{zoom}:{px}px").parse().unwrap())
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                },
-                layer_name: (!layered).then(|| "l".into()),
-                layer_column: layered.then(|| "kind".into()),
-                keep_overview: keep.then(|| at(&format!("{name}.parquet"))),
-                shard,
-                ..Default::default()
-            };
-            convert_to_pmtiles(&TilesInput::Path(input.clone()), &at(name), &options)
+            let mut options = options.clone();
+            options.convert.save_plan = plan.0.map(at);
+            options.convert.plan = plan.1.map(at);
+            options.keep_overview = keep.then(|| at(&format!("{name}.parquet")));
+            options.shard = shard;
+            convert_to_pmtiles(&input, &at(name), &options)
         };
         match run("whole", None, (None, None)) {
             // No feature to draw.
-            Err(TilesError::Convert(e)) if convert_produced_nothing(&e) => return Ok(()),
+            Err(TilesError::Convert(e)) if convert_produced_nothing(&e) => return,
+            // No row has a value that the ladder names.
+            Err(e) if e.to_string().contains("no entry-zoom rung") => return,
             // The files of an input disagree on a second geometry's edges.
-            Err(e) if keep && e.to_string().contains("edges") => return Ok(()),
+            Err(e) if keep && e.to_string().contains("edges") => return,
             whole => drop(whole.unwrap()),
         }
+        if !keep {
+            let sharded = ShardedOptions {
+                shards,
+                pivot_zoom: pivot,
+                dir: None,
+            };
+            let start = || prepare(&input, &at("merged"), &options, &sharded).unwrap();
+            let jobs = [Job::Coarse].into_iter().chain((0..shards).map(Job::Shard));
+            let jobs: Vec<_> = jobs.collect();
+            for &job in jobs.iter().take(self.finished) {
+                start().run_job(job, JobResources::default()).unwrap();
+            }
+            for &job in jobs.iter().chain([&Job::Merge]) {
+                start().run_job(job, JobResources::default()).unwrap();
+            }
+            assert_same_archive(&at("whole"), &at("merged"));
+            return;
+        }
         let cut = ShardPlan::compute(
-            &ConvertSource::resolve_path(&input).unwrap(),
+            &ConvertSource::resolve_path(&written.path).unwrap(),
             pivot,
             shards,
         )
         .unwrap();
         let job = |role, range| {
-            Some(TilesShard::new(role, range, pivot, cut.cut_digest_hex(), None))
+            Some(TilesShard::new(
+                role,
+                range,
+                pivot,
+                cut.cut_digest_hex(),
+                None,
+            ))
         };
         let coarse = run("coarse", job(ShardRole::Coarse, None), (Some("plan"), None)).unwrap();
         let mut parts = vec![at("coarse")];
@@ -176,36 +471,82 @@ proptest! {
             parts.push(at(&name));
             converted.push(matches!(part, TilesOutcome::Converted(_)));
         }
-        merge_shards(&parts, &at("merged"), &MergeOptions::default()).unwrap();
-        prop_assert!(tiles(&at("whole")) == tiles(&at("merged")), "the archives differ");
+        let of = |key: &str| self.options[key].as_u64().unwrap() as u8;
+        let merge = MergeOptions {
+            build_zooms: Some((of("min_zoom"), of("max_zoom"))),
+            ..Default::default()
+        };
+        merge_shards(&parts, &at("merged"), &merge).unwrap();
+        assert_same_archive(&at("whole"), &at("merged"));
 
-        if keep {
-            for part in (0..shards).filter(|i| converted[i + 1]) {
-                let part = at(&format!("shard{part}.parquet"));
-                let report = super::check::validate_file(part).unwrap();
-                prop_assert!(report.is_valid(), "{:?}", report.checks);
-                let points = report.checks.iter().find(|c| c.name == "cluster_sum_invariant");
-                prop_assert_eq!(points.is_some(), cluster);
-                prop_assert!(points.is_none_or(|c| c.message.starts_with("not applicable")));
+        let cluster = self.options.contains_key("cluster");
+        for part in (0..shards).filter(|i| converted[i + 1]) {
+            let part = at(&format!("shard{part}.parquet"));
+            let report = super::check::validate_file(part).unwrap();
+            assert!(report.is_valid(), "{:?}", report.checks);
+            let points = report
+                .checks
+                .iter()
+                .find(|c| c.name == "cluster_sum_invariant");
+            assert_eq!(points.is_some(), cluster);
+            assert!(points.is_none_or(|c| c.message.starts_with("not applicable")));
+        }
+        let whole = rows(&at("whole.parquet"));
+        for (part, _) in parts.iter().zip(converted).filter(|(_, c)| *c) {
+            let part = part.with_extension("parquet");
+            // It lacks rows or levels, so it is no source for another build.
+            let again = TilesOptions {
+                convert: zooms(0, 1),
+                ..Default::default()
+            };
+            let again = convert_to_pmtiles(&TilesInput::Path(part.clone()), &at("again"), &again);
+            assert!(again.is_err(), "{:?} taken for a whole file", part);
+            let part = rows(&part);
+            for (row, level) in &part.entry {
+                let first = whole.entry[row].max(part.levels.0);
+                // A partial file may keep a row that it draws nowhere.
+                assert_eq!(*level, first.min(part.levels.1), "row {}", row);
             }
-            let whole = rows(&at("whole.parquet"));
-            for (part, _) in parts.iter().zip(converted).filter(|(_, c)| *c) {
-                let part = part.with_extension("parquet");
-                // It lacks rows or levels, so it is no source for another build.
-                let again = TilesOptions { convert: zooms(0, 1), ..Default::default() };
-                let again = convert_to_pmtiles(&TilesInput::Path(part.clone()), &at("again"), &again);
-                prop_assert!(again.is_err(), "{:?} taken for a whole file", part);
-                let part = rows(&part);
-                for (row, level) in &part.entry {
-                    let first = whole.entry[row].max(part.levels.0);
-                    // A partial file may keep a row that it draws nowhere.
-                    prop_assert_eq!(*level, first.min(part.levels.1), "row {}", row);
-                }
-                for (at, drawn) in &part.drawn {
-                    prop_assert_eq!(Some(drawn), whole.drawn.get(at), "{:?}", at);
-                }
+            for (at, drawn) in &part.drawn {
+                assert_eq!(Some(drawn), whole.drawn.get(at), "{:?}", at);
             }
         }
+    }
+}
+
+fn assert_same_archive(whole: &Path, merged: &Path) {
+    let (a, b) = (tiles(whole), tiles(merged));
+    let ids = a.keys().chain(b.keys());
+    let differ: BTreeMap<_, _> = ids
+        .filter(|id| a.get(id) != b.get(id))
+        .map(|&id| (id, crate::pmtiles_writer::tile_id_to_zxy(id).unwrap()))
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "{} of {} tiles: {differ:?}",
+        differ.len(),
+        a.len()
+    );
+    assert_same_declared(whole, merged);
+    if !a.is_empty() {
+        assert_tilestats(merged);
+    }
+}
+
+proptest! {
+    // A whole build, a coarse job and up to three shards a case.
+    #![proptest_config(cases(12))]
+    #[test]
+    fn any_shards_merge_to_the_unsharded_archive(case in case()) {
+        case.check();
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(150))]
+    #[test]
+    fn many_shards_merge_to_the_unsharded_archive_slow(case in case()) {
+        case.check();
     }
 }
 

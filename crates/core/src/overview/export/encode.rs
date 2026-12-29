@@ -1,4 +1,5 @@
 use super::*;
+use crate::overview::number::Number;
 use crate::tile_trace::Stage;
 
 /// Within-tile feature order (#361).
@@ -78,9 +79,9 @@ impl std::str::FromStr for FeatureOrder {
 
 /// A member's sort key for [`FeatureOrder::Column`].
 ///
-/// Numeric property variants collapse to one `f64` class so a column read as
-/// `Int` in one batch and `Double` in another does not split into two
-/// incomparable groups. `Missing` sorts first (painted underneath): a feature
+/// Numeric property variants collapse to one class, compared by value, so a
+/// column read as `Int` in one batch and `Double` in another does not split
+/// into two incomparable groups. `Missing` sorts first (painted underneath): a feature
 /// the style cannot rank should not be promoted above ones it can.
 ///
 /// The variant order *is* the class order — `Missing` < `Number` < `Text` —
@@ -93,7 +94,7 @@ impl std::str::FromStr for FeatureOrder {
 /// `Missing`, which is what it is: a value the style cannot rank.
 pub(super) enum OrderKey<'a> {
     Missing,
-    Number(f64),
+    Number(Number),
     Text(&'a str),
 }
 
@@ -106,8 +107,8 @@ impl<'a> OrderKey<'a> {
             PropertyRef::String(s) => Self::Text(s),
             PropertyRef::Float(f) => Self::number(f as f64),
             PropertyRef::Double(d) => Self::number(d),
-            PropertyRef::Int(i) => Self::number(i as f64),
-            PropertyRef::UInt(u) => Self::number(u as f64),
+            PropertyRef::Int(i) => Self::Number(Number::Int(i)),
+            PropertyRef::UInt(u) => Self::Number(Number::UInt(u)),
             PropertyRef::Bool(b) => Self::number(b as u8 as f64),
         }
     }
@@ -118,13 +119,12 @@ impl<'a> OrderKey<'a> {
         if v.is_nan() {
             Self::Missing
         } else {
-            Self::Number(v)
+            Self::Number(Number::Float(v))
         }
     }
 
     /// A total order, so `sort_by` is well-defined: classes rank
-    /// `Missing` < `Number` < `Text`, numbers by value (`total_cmp`, which is
-    /// total by construction and needs no NaN case given the invariant above),
+    /// `Missing` < `Number` < `Text`, numbers by value (`-0.0` below `0.0`),
     /// text lexicographically. Equal keys are left to the caller's stable sort,
     /// which resolves them by input order.
     pub(super) fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -133,7 +133,9 @@ impl<'a> OrderKey<'a> {
             (Self::Missing, Self::Missing) => Ordering::Equal,
             (Self::Missing, _) => Ordering::Less,
             (_, Self::Missing) => Ordering::Greater,
-            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Number(a), Self::Number(b)) => {
+                (a.compare(*b)).then_with(|| a.as_f64().total_cmp(&b.as_f64()))
+            }
             (Self::Number(_), Self::Text(_)) => Ordering::Less,
             (Self::Text(_), Self::Number(_)) => Ordering::Greater,
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
@@ -410,7 +412,7 @@ pub(super) struct TileMvt {
     /// collections (#431). Content loss; gates the export warning.
     pub(super) unencodable: usize,
     /// Members with coordinates that collapsed at the tile extent — polygon
-    /// rings of zero area, lines of fewer than two points (clip slivers at a
+    /// rings of zero area, lines that round to one point (clip slivers at a
     /// buffered edge). Expected; informational only.
     pub(super) quantized: usize,
     /// Whether the oversized valve fired.
@@ -424,7 +426,7 @@ pub(super) struct TileMvt {
 
 /// What the size valve did to one tile (#745), for the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ValveTally {
+pub(crate) struct ValveTally {
     /// Members merged into another member.
     pub(super) merged: usize,
     /// Members dropped: by the drop valve, or by the merge valve's fallback
@@ -442,7 +444,7 @@ pub(super) struct ValveTally {
     /// Tiles the valve left over the limit: 0 or 1 per tile, summed (#814).
     pub(super) over_limit: usize,
     /// The over-cap tile's lone survivor absorbed another source feature.
-    pub(super) over_limit_merged: bool,
+    pub(crate) over_limit_merged: bool,
     /// Of the merged and dropped members, those the tile's grid shows nothing
     /// of, so no tile would have had them. Less than none where a coarser grid
     /// shows nothing of others.
@@ -455,6 +457,37 @@ impl ValveTally {
         let undrawn = self.undrawn.clamp(0, self.merged as isize);
         let left_out = self.dropped as isize - (self.undrawn - undrawn);
         (self.merged - undrawn as usize, left_out.max(0) as usize)
+    }
+
+    /// Whether the valve wrote other than the tile's members at its extent.
+    pub(super) fn changed(&self) -> bool {
+        self.merged + self.dropped + self.dropped_merged > 0 || self.reduced_extent.is_some()
+    }
+
+    /// Record what `valve` did to a tile of `zoom` that a run writes.
+    pub(crate) fn record(&self, valve: SizeValve, zoom: u8, to: &crate::diagnostics::Diagnostics) {
+        use crate::diagnostics::Diagnostic;
+        let (merged, left_out) = self.lost();
+        to.record(Diagnostic::FeaturesReduced {
+            count: merged + left_out,
+            valve,
+            merged,
+        });
+        to.record(Diagnostic::Merged { count: self.merged });
+        to.record(Diagnostic::ValveDropped {
+            count: self.dropped,
+        });
+        to.record(Diagnostic::MergedDropped {
+            count: self.dropped_merged,
+            sources: self.dropped_merged_sources,
+        });
+        if let Some(min_extent) = self.reduced_extent {
+            to.record(Diagnostic::ExtentReduced {
+                count: 1,
+                zoom,
+                min_extent,
+            });
+        }
     }
 }
 
@@ -692,8 +725,9 @@ pub(crate) struct JointMembers {
     /// over the source there: a shard may not hold it at all (#839).
     pub(super) tile_counts: BTreeMap<u64, usize>,
     pub(super) member_bytes: Option<u64>,
-    /// Features a tile lost to the valves: those joined, and those left out.
-    pub(crate) reduced: BTreeMap<u64, (usize, usize)>,
+    /// What the source's own valve did to a tile, if anything. It counts
+    /// unless the join refits the tile.
+    pub(crate) reduced: BTreeMap<u64, ValveTally>,
 }
 
 /// A merge's retained overview plans. Footers, columns, CRS and zoom ladders
@@ -847,7 +881,7 @@ impl<'a> JoinedTileFitter<'a> {
     }
 
     /// Fit one wave of joins. The merge releases its replacements before
-    /// requesting another wave. Only valve counts from replay are published.
+    /// requesting another wave.
     pub(crate) fn fit_joined_tiles(
         &self,
         zoom: u8,
@@ -879,6 +913,7 @@ impl<'a> JoinedTileFitter<'a> {
             self.tile_wave(tiles, opts),
             usize::MAX,
         );
+        let tile_type = opts.tile_format.tile_type();
         let mut replacements = BTreeMap::new();
         for wave in plan.waves() {
             let mut buckets: Vec<Vec<Run>> = (0..wave.len()).map(|_| Vec::new()).collect();
@@ -959,25 +994,21 @@ impl<'a> JoinedTileFitter<'a> {
                 &timers,
                 replay,
             )?;
-            for tile in encoded.into_iter().flatten() {
-                let (merged, left_out) = tile.valve.lost();
-                diagnostics.record(crate::diagnostics::Diagnostic::FeaturesReduced {
-                    count: merged + left_out,
-                    valve: opts.size_valve,
-                    merged,
-                });
-                diagnostics.record(crate::diagnostics::Diagnostic::Merged {
-                    count: tile.valve.merged,
-                });
-                diagnostics.record(crate::diagnostics::Diagnostic::ValveDropped {
-                    count: tile.valve.dropped,
-                });
+            let encoded: Vec<_> = encoded
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|tile| (layer_features(&tile.data, tile_type), tile))
+                .collect();
+            for (features, tile) in encoded {
                 replacements.insert(
                     tile_key(tile.x, tile.y, zoom),
                     JoinedTile {
                         data: tile.data,
                         raw_len: tile.raw_len,
-                        merged: tile.valve.over_limit_merged,
+                        features,
+                        valve: tile.valve,
                         #[cfg(test)]
                         _live: joined_tile_probe::LiveTile::new(),
                     },
@@ -1067,11 +1098,33 @@ pub(super) fn joined_tiles_within<'a>(
         .collect()
 }
 
+/// The features of each layer in a tile.
+pub(crate) type LayerFeatures = BTreeMap<String, i64>;
+
+/// The [`LayerFeatures`] of a gzipped tile, `None` if it does not decode. An
+/// empty body holds no layer.
+pub(crate) fn layer_features(
+    data: &[u8],
+    tile_type: crate::pmtiles_writer::TileType,
+) -> Option<LayerFeatures> {
+    let mut features = LayerFeatures::new();
+    if !data.is_empty() {
+        let cap = crate::compression::MAX_TILE_BYTES;
+        let plain = crate::compression::decompress_capped(data, Compression::Gzip, cap).ok()?;
+        for (layer, _) in crate::stats::plain_layers(&plain, tile_type).ok()? {
+            *features.entry(layer.name).or_default() += layer.features.len() as i64;
+        }
+    }
+    Some(features)
+}
+
 /// A fitted join, already gzipped by the parallel export encoder.
 pub(crate) struct JoinedTile {
     pub data: Vec<u8>,
     pub raw_len: usize,
-    pub merged: bool,
+    pub valve: ValveTally,
+    /// What [`layer_features`] says of `data`.
+    pub features: Option<LayerFeatures>,
     #[cfg(test)]
     _live: joined_tile_probe::LiveTile,
 }
@@ -1378,6 +1431,7 @@ mod tests {
 
     use super::super::tests::*;
     use super::*;
+    use proptest::prelude::*;
 
     // ========================================================================
     // Within-tile feature order (#361)
@@ -1557,6 +1611,41 @@ mod tests {
                 .all(|s| level_of(*s).is_nan()),
             "NaN sorts with the unrankable features, underneath"
         );
+    }
+
+    proptest! {
+        /// Integers past 2^53, signed or not, draw in the order of their
+        /// values, and equal ones in input order.
+        #[test]
+        fn integers_draw_in_exact_order(
+            values in prop::collection::vec(
+                prop_oneof![
+                    (0i64..4).prop_map(|d| PropertyValue::Int((1 << 60) + d)),
+                    (0u64..4).prop_map(|d| PropertyValue::UInt((1 << 60) + d)),
+                    (0u64..4).prop_map(|d| PropertyValue::UInt(u64::MAX - d)),
+                    (0i64..4).prop_map(|d| PropertyValue::Int(i64::MIN + d)),
+                ],
+                1..20,
+            ),
+            descending in any::<bool>(),
+        ) {
+            let exact = |v: &PropertyValue| match v {
+                PropertyValue::Int(v) => i128::from(*v),
+                PropertyValue::UInt(v) => i128::from(*v),
+                other => panic!("{other:?}"),
+            };
+            let mut wanted: Vec<(i128, u64)> = values.iter().map(exact).zip(0..).collect();
+            wanted.sort_by_key(|&(v, seq)| (if descending { -v } else { v }, seq));
+            let members = (values.into_iter().zip(0..))
+                .map(|(v, seq)| Member {
+                    props: SharedProps::new(vec![("level".into(), v)]),
+                    ..ordered_member(seq, 0.0)
+                })
+                .collect();
+            let order = FeatureOrder::Column { name: "level".into(), descending };
+            let wanted: Vec<u64> = wanted.into_iter().map(|(_, seq)| seq).collect();
+            prop_assert_eq!(paint_order(members, &order), wanted);
+        }
     }
 
     /// Ordering is per tile: a sort must never move a member across tile keys,

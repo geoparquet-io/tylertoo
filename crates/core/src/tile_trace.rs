@@ -528,7 +528,8 @@ impl Session {
             Ok(file) => file,
             Err(e) => {
                 diagnostics.warn(format!(
-                    "[tile-trace] {ENV}={path:?} cannot be opened ({e}); the export runs untraced"
+                    "[tile-trace] {ENV}={:?} cannot be opened ({e}); the export runs untraced",
+                    crate::input::redact_path(&path)
                 ));
                 return None;
             }

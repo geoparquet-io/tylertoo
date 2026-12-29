@@ -680,7 +680,11 @@ fn geometry_collection_parts_reach_the_tiles() {
 fn ordinary_polygon_export_reports_no_unencodable_drops() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/realdata/open-buildings.parquet");
-    assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+    assert!(
+        fixture.exists(),
+        "fixture missing: {}",
+        fixture.to_string_lossy()
+    );
     let tov = tempfile::NamedTempFile::new().unwrap();
     let tout = tempfile::NamedTempFile::new().unwrap();
     let copts = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
@@ -1611,9 +1615,9 @@ fn entry_zoom_ladder_is_recorded_in_the_footer() {
 }
 
 /// Provenance names only a ladder that placed something. No block when no
-/// ladder was requested, when a `--gsd` plan leaves it nothing to anchor to,
-/// or when the column holds no finite value to match (all NaN), whether the
-/// rungs are derived or written by hand.
+/// ladder was requested, or when the column holds no finite value to match
+/// (all NaN), whether the rungs are derived or written by hand. A `--gsd` plan
+/// leaves a ladder nothing to anchor to, and is refused.
 #[test]
 fn entry_zoom_provenance_is_absent_when_no_ladder_applies() {
     use tylertoo_core::internal::overview::ladder::{EntryZoomKind, EntryZoomSpec};
@@ -1622,18 +1626,12 @@ fn entry_zoom_provenance_is_absent_when_no_ladder_applies() {
     let laddered_gsd_plan = opts()
         .with_entry_zoom(ladder(EntryZoomKind::DenseRank { step: 1 }))
         .with_levels(LevelPlan::Gsds(vec![20_000.0, 5_000.0, 1_000.0]));
-    // On the banded input.
-    for o in [opts(), laddered_gsd_plan.clone()] {
-        let tin = tempfile::NamedTempFile::new().unwrap();
-        let tout = tempfile::NamedTempFile::new().unwrap();
-        write_banded_input(tin.path(), 4);
-        assert_eq!(
-            footer_entry_zoom(&o, tin.path(), tout.path()),
-            None,
-            "levels={:?}",
-            o.levels
-        );
-    }
+    let tin = tempfile::NamedTempFile::new().unwrap();
+    let tout = tempfile::NamedTempFile::new().unwrap();
+    write_banded_input(tin.path(), 4);
+    assert_eq!(footer_entry_zoom(&opts(), tin.path(), tout.path()), None);
+    let refused = convert_to_overviews(tin.path(), tout.path(), &laddered_gsd_plan).unwrap_err();
+    assert!(refused.to_string().contains("--gsd"), "{refused}");
     // On a ladder column with no finite value.
     for kind in [
         EntryZoomKind::DenseRank { step: 1 },
@@ -1985,7 +1983,10 @@ fn export_names_an_overview_file_without_geometry() {
     let err = export_pmtiles(tbad.path(), tout.path(), &ExportOptions::default()).unwrap_err();
     assert!(matches!(err, ExportError::Reader(_)), "got: {err:?}");
     let msg = err.to_string();
-    assert!(msg.contains(&tbad.path().display().to_string()), "{msg}");
+    assert!(
+        msg.contains(&tbad.path().to_string_lossy().into_owned()),
+        "{msg}"
+    );
 }
 
 #[test]

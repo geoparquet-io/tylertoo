@@ -139,7 +139,7 @@ fn missing_output_directory_is_refused_before_the_input_is_read() {
     let missing_dir = dir.path().join("no-such-dir");
     let input = dir.path().join("missing-input.parquet");
     let archive = dir.path().join("missing-input.pmtiles");
-    let band = format!("0-2:{}", input.display());
+    let band = format!("0-2:{}", input.to_string_lossy());
     let pmtiles = missing_dir.join("out.pmtiles");
     let parquet = missing_dir.join("out.parquet");
     let plan = missing_dir.join("plan.json");
@@ -166,7 +166,7 @@ fn missing_output_directory_is_refused_before_the_input_is_read() {
         let (ok, stderr) = run(args);
         assert!(!ok, "{args:?}: must fail");
         assert!(
-            stderr.contains(&missing_dir.display().to_string())
+            stderr.contains(&missing_dir.to_string_lossy().into_owned())
                 && stderr.contains("does not exist"),
             "{args:?}: must name the missing output directory, got:\n{stderr}"
         );

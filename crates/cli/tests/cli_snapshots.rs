@@ -54,7 +54,7 @@ fn sandbox_inputs_match_their_source_fixture() {
         assert!(
             actual == expected,
             "{copy} differs from {}; copy it again",
-            source.display()
+            source.to_string_lossy()
         );
     }
 }

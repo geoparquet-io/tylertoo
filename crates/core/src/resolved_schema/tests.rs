@@ -532,3 +532,94 @@ fn a_transform_carries_every_earlier_name() {
         .collect();
     assert_eq!(carried, [("Extent_", "Extent"), ("extent__", "extent")]);
 }
+
+/// GeoParquet 1.1: the `geo` key alone names a native encoding, and the column
+/// holds it as that many lists around a struct of coordinates.
+#[test]
+fn a_declared_native_encoding_marks_its_column() {
+    use crate::Error;
+    let struct_of = |names: &[&str], leaf: DataType| {
+        let axis = |n: &&str| Field::new(*n, leaf.clone(), false);
+        DataType::Struct(names.iter().map(axis).collect())
+    };
+    let xy = struct_of(&["x", "y"], DataType::Float64);
+    let nest = |mut inner: DataType, lists: usize, large: bool| {
+        for _ in 0..lists {
+            let item = Arc::new(Field::new("item", inner, true));
+            let list = if large {
+                DataType::LargeList
+            } else {
+                DataType::List
+            };
+            inner = list(item);
+        }
+        inner
+    };
+    let resolve = |encoding: &str, stored: DataType, primary: &str| {
+        let geo = serde_json::json!({
+            "version": "1.1.0", "primary_column": primary,
+            "columns": {"g": {"encoding": encoding}, "h": {"encoding": "WKB"}}
+        });
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("g", stored, true),
+                Field::new("h", DataType::Binary, true),
+            ],
+            [("geo".to_string(), geo.to_string())].into(),
+        );
+        ResolvedSchema::resolve(&schema)
+    };
+    let marked = |resolved: &ResolvedSchema| {
+        let field = resolved.schema().field(0);
+        field.metadata().get(EXTENSION_NAME).cloned()
+    };
+    for (encoding, lists) in [
+        ("point", 0),
+        ("linestring", 1),
+        ("multipoint", 1),
+        ("polygon", 2),
+        ("multilinestring", 2),
+        ("multipolygon", 3),
+    ] {
+        let name = Some(format!("geoarrow.{encoding}"));
+        let xyz = struct_of(&["x", "y", "z"], DataType::Float64);
+        for coordinates in [xy.clone(), xyz] {
+            for large in [false, true] {
+                let stored = nest(coordinates.clone(), lists, large);
+                assert_eq!(marked(&resolve(encoding, stored, "g").unwrap()), name);
+            }
+        }
+        let wrong = [
+            nest(xy.clone(), lists + 1, false),
+            nest(struct_of(&["y", "x"], DataType::Float64), lists, false),
+            nest(struct_of(&["x", "y"], DataType::Float32), lists, false),
+        ];
+        for stored in wrong {
+            let error = resolve(encoding, stored.clone(), "g").unwrap_err();
+            assert!(matches!(error, Error::GeoParquetRead(_)), "{error:?}");
+            assert!(error.to_string().contains(encoding), "{error}");
+            // Another column than the primary is not read.
+            assert_eq!(marked(&resolve(encoding, stored, "h").unwrap()), None);
+        }
+        // WKB and WKT say themselves what they hold.
+        for stored in [DataType::Binary, DataType::Utf8] {
+            assert_eq!(marked(&resolve(encoding, stored, "g").unwrap()), None);
+        }
+    }
+    for stored in [xy, DataType::FixedSizeBinary(21)] {
+        let error = resolve("WKB", stored, "g").unwrap_err();
+        assert!(error.to_string().contains("\"WKB\""), "{error}");
+    }
+}
+
+/// Interleaved points: a null row and a null `z` are no hole, a null `y` is.
+#[test]
+fn a_null_row_or_height_is_no_null_inside() {
+    use arrow_array::{types::Float64Type, FixedSizeListArray};
+    let row = |y, z| Some(vec![Some(1.0), y, z]);
+    let inside = |rows: Vec<Option<Vec<Option<f64>>>>| {
+        null_inside(&FixedSizeListArray::from_iter_primitive::<Float64Type, _, _>(rows, 3))
+    };
+    assert!(!inside(vec![None, row(Some(2.0), None)]));
+    assert!(inside(vec![None, row(None, Some(3.0))]));
+}

@@ -853,6 +853,13 @@ impl Diagnostics {
         }
     }
 
+    /// Record what `silent` gathered.
+    pub(crate) fn record_all(&self, silent: &Self) {
+        for event in silent.snapshot() {
+            self.record(event);
+        }
+    }
+
     /// Track a loss by source row; a source drawn in any tile is never lost.
     ///
     /// # Errors

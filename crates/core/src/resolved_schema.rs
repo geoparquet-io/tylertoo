@@ -7,7 +7,9 @@ use crate::overview::level::Crs;
 use crate::overview::levels::renamed_columns;
 use crate::quality::{is_wgs84_projjson, CrsInfo};
 use crate::{GeoParquetReadError, Result};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, GenericListArray, OffsetSizeTrait};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,6 +19,8 @@ use tylertoo_io::ParquetMetaData;
 
 /// Canonical name for newly created geometry columns and the legacy name fallback.
 pub const DEFAULT_GEOMETRY_COLUMN: &str = "geometry";
+
+const EXTENSION_NAME: &str = "ARROW:extension:name";
 
 #[derive(Debug, Clone)]
 struct SchemaFacts {
@@ -152,6 +156,7 @@ impl ResolvedSchema {
             .flatten();
         let properties =
             property_indices(schema, geometry_index, &geometry_columns, covering.as_ref());
+        let schema = with_declared_encoding(schema, geo.as_ref(), geometry_index)?;
         let mut result = Self {
             facts: SchemaFacts {
                 geometry_index,
@@ -161,11 +166,11 @@ impl ResolvedSchema {
                 crs,
                 version,
                 properties,
-                renames: renamed_columns(schema),
+                renames: renamed_columns(&schema),
                 covering,
                 geo_json,
             },
-            schema: Arc::new(schema.clone()),
+            schema: Arc::new(schema),
             bounds: Vec::new(),
             diagnostics: diagnostics.snapshot(),
             auto_zoom_covering: Err(CoveringWarning::NoFooterStatistics),
@@ -281,14 +286,49 @@ impl ResolvedSchema {
         out.bounds = out.read_bounds(metadata);
         out
     }
-    /// `batch` from this part with its geometry in [`Self::crs`]: reprojected
-    /// when the part declares another CRS, untouched otherwise.
-    pub(crate) fn in_working_crs(
+    /// `batch` as this part's file holds it, with the fields of
+    /// [`Self::schema`] and its geometry in [`Self::crs`]: reprojected when
+    /// the part declares another CRS.
+    pub(crate) fn as_resolved(
         &self,
         batch: arrow_array::RecordBatch,
     ) -> std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError> {
+        let batch = self.mark_encoding(batch)?;
+        self.refuse_nulls_inside(&batch)?;
         match (&self.to_lonlat, self.geometry_name()) {
             (Some(t), Some(name)) => t.batch(batch, name),
+            _ => Ok(batch),
+        }
+    }
+    /// A decoder reads the buffer under a null vertex, which holds zeros or
+    /// the vertex before it.
+    fn refuse_nulls_inside(
+        &self,
+        batch: &arrow_array::RecordBatch,
+    ) -> std::result::Result<(), arrow_schema::ArrowError> {
+        match self.geometry_name() {
+            Some(name) if batch.column_by_name(name).is_some_and(|c| null_inside(c)) => {
+                Err(arrow_schema::ArrowError::InvalidArgumentError(format!(
+                    "column {name:?} has a null inside a geometry: a point, ring, part or \
+                     coordinate. Remove the null, or the feature that holds it"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+    /// `batch` with the extension name [`with_declared_encoding`] added.
+    fn mark_encoding(
+        &self,
+        batch: arrow_array::RecordBatch,
+    ) -> std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError> {
+        let Some(marked) = self.geometry_index().map(|i| &self.schema.fields()[i]) else {
+            return Ok(batch);
+        };
+        let schema = batch.schema();
+        match schema.column_with_name(marked.name()) {
+            Some((i, field)) if is_geoarrow(marked) && !is_geoarrow(field) => {
+                batch.with_schema(Arc::new(with_field(&schema, i, marked.clone())))
+            }
             _ => Ok(batch),
         }
     }
@@ -333,6 +373,10 @@ impl ResolvedSchema {
     }
     /// Full Arrow schema used to resolve this descriptor.
     pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    /// [`Self::schema`], to share.
+    pub(crate) fn schema_ref(&self) -> &SchemaRef {
         &self.schema
     }
 
@@ -383,7 +427,7 @@ impl ResolvedSchema {
     ///   f32 covering simply keeps the exact geometry path;
     /// - all four paths select distinct leaves.
     ///
-    /// Name matching is case-insensitive, like
+    /// Names match exactly, as in
     /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
     fn f64_covering_shape(&self) -> std::result::Result<(usize, [String; 4]), CoveringWarning> {
         if self.to_lonlat.is_some() {
@@ -401,14 +445,14 @@ impl ResolvedSchema {
             return Err(CoveringWarning::UnsupportedPath);
         }
         let root = &paths[0][0];
-        if paths.iter().any(|p| !p[0].eq_ignore_ascii_case(root)) {
+        if paths.iter().any(|p| p[0] != *root) {
             return Err(CoveringWarning::UnsupportedPath);
         }
         let (idx, field) = schema
             .fields()
             .iter()
             .enumerate()
-            .find(|(_, f)| f.name().eq_ignore_ascii_case(root))
+            .find(|(_, f)| f.name() == root)
             .ok_or(CoveringWarning::MissingColumn)?;
         let DataType::Struct(children) = field.data_type() else {
             return Err(CoveringWarning::UnsupportedPath);
@@ -417,20 +461,14 @@ impl ResolvedSchema {
         for (slot, p) in names.iter_mut().zip(paths) {
             let child = children
                 .iter()
-                .find(|c| c.name().eq_ignore_ascii_case(&p[1]))
+                .find(|c| *c.name() == p[1])
                 .ok_or(CoveringWarning::MissingColumn)?;
             if *child.data_type() != DataType::Float64 {
                 return Err(CoveringWarning::NotFloat64);
             }
             *slot = child.name().clone();
         }
-        if names
-            .iter()
-            .map(|n| n.to_ascii_lowercase())
-            .collect::<HashSet<_>>()
-            .len()
-            != 4
-        {
+        if names.iter().collect::<HashSet<_>>().len() != 4 {
             return Err(CoveringWarning::DuplicateColumns);
         }
         Ok((idx, names))
@@ -646,9 +684,7 @@ fn geometry_columns(
         .fields()
         .iter()
         .filter(|f| {
-            f.metadata()
-                .get("ARROW:extension:name")
-                .is_some_and(|n| n.starts_with("geoarrow"))
+            is_geoarrow(f)
                 || geo
                     .and_then(|g| g.get("columns"))
                     .and_then(|c| c.get(f.name()))
@@ -658,6 +694,116 @@ fn geometry_columns(
         })
         .map(|f| f.name().clone())
         .collect()
+}
+
+/// Whether `field` says itself which geometry encoding it holds.
+pub(crate) fn is_geoarrow(field: &Field) -> bool {
+    let name = field.metadata().get(EXTENSION_NAME);
+    name.is_some_and(|n| n.starts_with("geoarrow"))
+}
+
+/// `schema` with the `GeoArrow` extension name on column `primary` when only
+/// the `geo` key gives it a native encoding of GeoParquet 1.1: a reader of the
+/// column's type alone cannot tell a line from a `MultiPoint`.
+///
+/// # Errors
+/// The column is not stored as declared. WKB and WKT of any length are let
+/// through: they say themselves what they hold.
+fn with_declared_encoding(
+    schema: &Schema,
+    geo: Option<&Value>,
+    primary: Option<usize>,
+) -> Result<Schema> {
+    let unmarked = || Ok(schema.clone());
+    let Some(index) = primary else {
+        return unmarked();
+    };
+    let field = schema.field(index);
+    let encoding = geo.and_then(|g| g["columns"][field.name()]["encoding"].as_str());
+    let Some(encoding) = encoding else {
+        return unmarked();
+    };
+    let bytes = matches!(field.data_type(), DataType::FixedSizeBinary(_));
+    if !(bytes || field.data_type().is_nested()) || is_geoarrow(field) {
+        return unmarked();
+    }
+    let lists = match encoding {
+        "point" => Some(0),
+        "linestring" | "multipoint" => Some(1),
+        "polygon" | "multilinestring" => Some(2),
+        "multipolygon" => Some(3),
+        _ => None,
+    };
+    if !lists.is_some_and(|lists| holds_coordinates(field.data_type(), lists)) {
+        return Err(GeoParquetReadError::UnsupportedGeometryType {
+            data_type: format!(
+                "the geo metadata gives column {:?} the encoding {encoding:?}, but the file \
+                 stores it as {}. Rewrite the file with `gpio convert`",
+                field.name(),
+                field.data_type()
+            ),
+        }
+        .into());
+    }
+    let mut metadata = field.metadata().clone();
+    metadata.insert(EXTENSION_NAME.into(), format!("geoarrow.{encoding}"));
+    let marked = field.clone().with_metadata(metadata);
+    Ok(with_field(schema, index, Arc::new(marked)))
+}
+
+fn with_field(schema: &Schema, index: usize, field: FieldRef) -> Schema {
+    let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
+    fields[index] = field;
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// Whether a value of the native geometry column `array` that is not null
+/// itself holds a null: a part, or a coordinate on the map (not `z` or `m`).
+fn null_inside(array: &dyn Array) -> bool {
+    fn in_list<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> bool {
+        let (first, last) = (list.value_offsets()[0], list.value_offsets()[list.len()]);
+        let values = list
+            .values()
+            .slice(first.as_usize(), (last - first).as_usize());
+        values.null_count() > 0 || null_inside(&values)
+    }
+    match array.data_type() {
+        DataType::List(_) => in_list(array.as_list::<i32>()),
+        DataType::LargeList(_) => in_list(array.as_list::<i64>()),
+        // The axes of a null point are null too.
+        DataType::Struct(_) => array.as_struct().columns().iter().take(2).any(|axis| {
+            axis.null_count() > 0 && (0..array.len()).any(|i| array.is_valid(i) && axis.is_null(i))
+        }),
+        DataType::FixedSizeList(_, _) => {
+            let points = array.as_fixed_size_list();
+            points.values().null_count() > 0
+                && points
+                    .iter()
+                    .flatten()
+                    .any(|point| point.slice(0, point.len().min(2)).null_count() > 0)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `data_type` is `lists` lists deep around the coordinates of
+/// GeoParquet 1.1: a struct of doubles that starts with `x` and `y`.
+fn holds_coordinates(data_type: &DataType, lists: usize) -> bool {
+    match data_type {
+        DataType::List(f) | DataType::LargeList(f) if lists > 0 => {
+            holds_coordinates(f.data_type(), lists - 1)
+        }
+        DataType::Struct(axes) => {
+            let names: Vec<&str> = axes.iter().map(|f| f.name().as_str()).collect();
+            lists == 0
+                && matches!(
+                    names[..],
+                    ["x", "y"] | ["x", "y", "z" | "m"] | ["x", "y", "z", "m"]
+                )
+                && axes.iter().all(|f| *f.data_type() == DataType::Float64)
+        }
+        _ => false,
+    }
 }
 
 fn property_indices(

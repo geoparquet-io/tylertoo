@@ -44,6 +44,12 @@
 # merge) through the CLI, ~22s alone. The file's other tests stay in
 # `quick`.
 #
+# `option_pairs::all_option_pairs_work_or_are_refused` runs `tiles` for every
+# pair of its options, ~14 CPU-minutes. A sample of them stays in `quick`.
+#
+# `many_*_slow` are the many-case twins of property tests that `quick` runs
+# with a few cases.
+#
 # `valve_work_per_pass_is_bounded_slow_1m` is an ignored, manual million-
 # parcel valve diagnostic. Keep it in both slow filters even when explicitly
 # enabling ignored tests, so quick runs do not pick it up.
@@ -74,11 +80,13 @@ not (
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
   | test(/^overview::layer_column::shard_tests::(merge|drop)_valve_(smooth|tile)_scope$/)
+  | test(/::many_.*_slow$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(any_block_of_tiles_is_thinned_without_steps)
   | test(valve_encode_peak_live_bytes_matches_price)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
+  | test(=option_pairs::all_option_pairs_work_or_are_refused)
 )
 """
 
@@ -105,11 +113,13 @@ filter = """
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
   | test(/^overview::layer_column::shard_tests::(merge|drop)_valve_(smooth|tile)_scope$/)
+  | test(/::many_.*_slow$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
   | test(any_block_of_tiles_is_thinned_without_steps)
   | test(valve_encode_peak_live_bytes_matches_price)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
+  | test(=option_pairs::all_option_pairs_work_or_are_refused)
 """
 slow-timeout = { period = "120s", terminate-after = 15 }
 
@@ -130,8 +140,9 @@ slow-timeout = { period = "120s", terminate-after = 6 }
 
 [profile.properties]
 # The pipeline properties alone, for the nightly run with a large
-# PROPTEST_CASES (fuzz.yml).
+# PROPTEST_CASES (fuzz.yml), which makes their many-case twins the same.
 default-filter = """
 package(tylertoo-core) & test(/^overview::(route_tests|once_shard_tests|pass2_tests|export::once_tests|export::tests::valve_properties)::/)
+  - test(/::many_.*_slow$/)
 """
 slow-timeout = { period = "10m", terminate-after = 9 }

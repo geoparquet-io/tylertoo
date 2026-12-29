@@ -30,8 +30,9 @@ use crate::input_set::ConvertSource;
 use crate::merge::{merge_shards, MergeOptions, MergeReport};
 use crate::overview::cells::{check_source_columns, CellBand};
 use crate::overview::layer_column::Layers;
-use crate::overview::plan_state::{Fingerprint, SelectionRule};
+use crate::overview::plan_state::{Fingerprint, SelectionRule, PLAN_FORMAT_VERSION};
 use crate::overview::stream::check_pass1_columns;
+use crate::path_roles::PathRoles;
 use crate::shard::{ShardPlan, ShardRole};
 
 const BUILD: &str = "build.json";
@@ -59,12 +60,42 @@ pub struct ShardedOptions {
     pub dir: Option<PathBuf>,
 }
 
+impl ShardedOptions {
+    /// The build directory of a build of `output`.
+    fn dir_of(&self, output: &Path) -> PathBuf {
+        self.dir.clone().unwrap_or_else(|| {
+            let mut dir = output.as_os_str().to_owned();
+            dir.push(".build");
+            dir.into()
+        })
+    }
+}
+
+/// What a sharded build reads and writes: [`TilesOptions::path_roles`], and
+/// its directory, which it removes at the end.
+#[must_use]
+pub fn path_roles(
+    input: &TilesInput,
+    output: &Path,
+    options: &TilesOptions,
+    sharded: &ShardedOptions,
+) -> PathRoles {
+    let option = if sharded.dir.is_some() {
+        "--shard-dir"
+    } else {
+        "--shards"
+    };
+    options
+        .path_roles(input, Some(output))
+        .owns(option, &sharded.dir_of(output), |_| true)
+}
+
 /// Why a sharded build did not finish.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShardedError {
     /// The build directory cannot be used.
-    #[error("build directory {}: {what}", dir.display())]
+    #[error("build directory {}: {what}", crate::input::redact_path(dir))]
     #[non_exhaustive]
     Directory {
         /// The directory.
@@ -119,7 +150,11 @@ pub struct ShardFailure {
 impl std::fmt::Display for ShardFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { shard, why, log } = self;
-        write!(f, "shard {shard}: {why} (log: {})", log.display())
+        write!(
+            f,
+            "shard {shard}: {why} (log: {})",
+            crate::input::redact_path(log)
+        )
     }
 }
 
@@ -214,6 +249,8 @@ fn added_up(jobs: &[JobReport]) -> Vec<Diagnostic> {
 #[serde(deny_unknown_fields)]
 struct Build {
     format_version: u32,
+    /// Of the convert plan its jobs share.
+    plan_format_version: u32,
     /// Tells its temporary files from those of a build of the same path on
     /// another machine.
     id: u64,
@@ -326,6 +363,15 @@ fn changed(then: &Fingerprint, now: &Fingerprint) -> Option<String> {
 }
 
 impl Build {
+    /// The zooms it was asked for, those of cells included.
+    fn zooms(&self) -> Option<(u8, u8)> {
+        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.options.convert.levels else {
+            return None;
+        };
+        let cells = self.cell_bands.iter().map(|band| band.min_zoom);
+        Some((cells.fold(min_zoom, u8::min), max_zoom))
+    }
+
     fn input(&self) -> TilesInput {
         match &self.manifest {
             Some(dir) => TilesInput::ManifestIn {
@@ -351,11 +397,13 @@ impl Build {
             .map_err(|e| refused(dir, format!("cannot read {BUILD}: {e}")))?;
         let damaged = |e: serde_json::Error| refused(dir, format!("{BUILD} is damaged: {e}"));
         let version = serde_json::from_str::<serde_json::Value>(&text).map_err(damaged)?;
-        let version = version["format_version"].as_u64();
-        if version != Some(FORMAT_VERSION.into()) {
+        let is = |field: &str, now: u32| version[field].as_u64() == Some(now.into());
+        if !is("format_version", FORMAT_VERSION) || !is("plan_format_version", PLAN_FORMAT_VERSION)
+        {
             return Err(refused(
                 dir,
-                "another version of tylertoo made it; use that one, or remove the directory",
+                "another version of tylertoo made it; use that one, or remove the directory to \
+                 start over",
             ));
         }
         let build: Self = serde_json::from_str(&text).map_err(damaged)?;
@@ -364,7 +412,8 @@ impl Build {
             return Err(refused(
                 dir,
                 format!(
-                    "tylertoo {} made it, and this is {now}; use that one, or remove the directory",
+                    "tylertoo {} made it, and this is {now}; use that one, or remove the directory to \
+                     start over",
                     build.fingerprint.tylertoo_version
                 ),
             ));
@@ -444,6 +493,12 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
             "the shards split a range of zooms",
         ),
         (
+            "--valve-scope zoom",
+            options.export.valve_scope == crate::ValveScope::Zoom,
+            "it takes each zoom's largest predicted need over the whole input, which no shard \
+             sees; use smooth or tile (--preset tippecanoe sets zoom)",
+        ),
+        (
             "an INPUT URL with a query",
             matches!(input, TilesInput::Path(p) if {
                 let input = p.to_string_lossy();
@@ -457,6 +512,24 @@ fn check_conflicts(options: &TilesOptions, input: &TilesInput) -> Result<(), Con
         Some((option, _, reason)) => Err(ConfigError::ShardsConflict { option, reason }),
         None => Ok(()),
     }
+}
+
+/// Refuse a pivot that leaves the coarse job or the data shards no zoom, or
+/// cuts through a cell band. `--max-zoom auto` is checked once it is settled.
+fn check_pivot(options: &TilesOptions, pivot: u8) -> Result<(), ConfigError> {
+    let convert = &options.convert;
+    let LevelPlan::ZoomRange { min_zoom, max_zoom } = convert.levels else {
+        return Ok(());
+    };
+    let cells = options.cell_bands.iter().map(|band| band.min_zoom);
+    let min_zoom = cells.fold(min_zoom, u8::min);
+    if pivot <= min_zoom {
+        return Err(ConfigError::PivotAtMinZoom { pivot, min_zoom });
+    }
+    if pivot > max_zoom && !convert.auto_max_zoom {
+        return Err(ConfigError::PivotPastMaxZoom { pivot, max_zoom });
+    }
+    options.check_cells_end_above(pivot)
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -485,24 +558,10 @@ pub fn prepare(
     crate::atomic_output::check_writable(output)?;
     let mut options = options.settled().into_owned();
     options.validate()?;
-    let dir = sharded.dir.clone().unwrap_or_else(|| {
-        let mut dir = output.as_os_str().to_owned();
-        dir.push(".build");
-        dir.into()
-    });
-    let dir = absolute(&dir);
+    check_pivot(&options, sharded.pivot_zoom)?;
+    path_roles(input, output, &options, sharded).check()?;
+    let dir = absolute(&sharded.dir_of(output));
     let output = absolute(output);
-    // Neither need exist yet, but what holds it must.
-    let real = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-    let real_dir = dir.canonicalize().ok().or_else(|| real(&dir));
-    if let (Some(real_dir), Some(output)) = (real_dir, real(&output)) {
-        if output.starts_with(real_dir) {
-            return Err(refused(
-                &dir,
-                "the output is it or is inside it, and the build removes it at the end",
-            ));
-        }
-    }
     if options.layer_column.is_none() && options.layer_name.is_none() {
         options.layer_name = Some(input.derive_layer_name());
     }
@@ -542,6 +601,7 @@ pub fn prepare(
     };
     let build = Build {
         format_version: FORMAT_VERSION,
+        plan_format_version: PLAN_FORMAT_VERSION,
         id: RandomState::new().build_hasher().finish(),
         manifest,
         input: path,
@@ -620,25 +680,7 @@ impl Prepared {
 
     /// Refuse now what a job of the build would refuse later.
     fn check_jobs(&self) -> Result<(), TilesError> {
-        let LevelPlan::ZoomRange { min_zoom, max_zoom } = self.build.options.convert.levels else {
-            return Ok(());
-        };
-        let cells = self.build.cell_bands.iter().map(|band| band.min_zoom);
-        let min_zoom = cells.fold(min_zoom, u8::min);
-        if self.cut.pivot_zoom <= min_zoom {
-            return Err(ConfigError::PivotAtMinZoom {
-                pivot: self.cut.pivot_zoom,
-                min_zoom,
-            }
-            .into());
-        }
-        if self.cut.pivot_zoom > max_zoom {
-            return Err(ConfigError::PivotPastMaxZoom {
-                pivot: self.cut.pivot_zoom,
-                max_zoom,
-            }
-            .into());
-        }
+        check_pivot(&self.build.options(), self.cut.pivot_zoom)?;
         for job in [Job::Coarse, Job::Shard(0)] {
             let mut options = self.options(job)?;
             if options.layer_column.is_none() {
@@ -910,6 +952,7 @@ impl Prepared {
             &MergeOptions {
                 work_dir: Some(work),
                 metadata: self.build.options.export.metadata.clone(),
+                build_zooms: self.build.zooms(),
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;
@@ -928,7 +971,7 @@ impl Prepared {
         {
             log::warn!(
                 "[tiles] the archive is finished, but {} was not removed: {e}",
-                self.dir.display()
+                crate::input::redact_path(&self.dir)
             );
         }
     }

@@ -51,7 +51,7 @@ pub(crate) fn realdata(name: &str) -> Option<PathBuf> {
                 "{} {why}\n  Fetch the fixtures with:\n    \
                  gh release download {FIXTURE_RELEASE} \
                  --dir tests/fixtures/realdata/ --clobber",
-                path.display(),
+                path.to_string_lossy(),
             );
             assert!(
                 std::env::var_os("CI").is_none(),
@@ -73,7 +73,7 @@ pub(crate) fn realdata(name: &str) -> Option<PathBuf> {
 pub(crate) fn golden(name: &str) -> PathBuf {
     let path = workspace_root().join("tests/fixtures/golden").join(name);
     usability(&path).unwrap_or_else(|why| {
-        panic!("golden fixture {} {why}", path.display());
+        panic!("golden fixture {} {why}", path.to_string_lossy());
     });
     path
 }
@@ -96,7 +96,7 @@ pub(crate) fn guard(name: &str) -> PathBuf {
         panic!(
             "guard fixture {} {why}\n  It is committed as a plain git blob; \
              restore it with:\n    git checkout -- tests/fixtures/guard/",
-            path.display(),
+            path.to_string_lossy(),
         );
     }
     path

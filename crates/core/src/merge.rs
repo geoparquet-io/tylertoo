@@ -62,6 +62,7 @@ use serde_json::Value;
 use crate::archive_index::{ArchiveIndex, MergedTiles};
 use crate::compression::Compression;
 use crate::dedup::TileHasher;
+use crate::path_roles::PathRoles;
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
 use crate::pmtiles_writer::{tile_id_to_zxy, StreamingPmtilesWriter, TileType, WriteError};
 use crate::pyramid::{declared_zoom_range, layer_zoom_range, set_merged_layers, LayerMeta};
@@ -83,6 +84,10 @@ pub struct MergeOptions {
     /// ([`MergeReport::metadata_conflicts`]), and every input's attribution
     /// credit is kept, joined with `" | "`.
     pub metadata: TilesetMetadata,
+    /// The zooms of the build whose jobs wrote the inputs. Every layer
+    /// declares them, as in an unsharded build, and an input without tiles is
+    /// expected. `None` declares what the inputs with tiles do.
+    pub build_zooms: Option<(u8, u8)>,
 }
 
 /// What a [`merge_shards`] run produced.
@@ -98,7 +103,8 @@ pub struct MergeReport {
     /// shards must yield the same per-zoom counts as tiling the whole input
     /// in one pass.
     pub per_zoom_tile_counts: BTreeMap<u8, u64>,
-    /// The union of the tile-holding inputs' *declared* zoom ranges -- each
+    /// The union of [`MergeOptions::build_zooms`] and the tile-holding inputs'
+    /// *declared* zoom ranges -- each
     /// input's header range widened by its own `vector_layers`
     /// minzoom/maxzoom -- not of the zooms that happened to hold tiles. An
     /// input with no usable `vector_layers` still contributes its header.
@@ -169,6 +175,10 @@ pub fn merge_shards(
     if inputs.is_empty() {
         return Err(InvalidConfigError::MergeNoInputs.into());
     }
+    PathRoles::default()
+        .reads("INPUT", inputs)
+        .archive("OUTPUT", output)
+        .check()?;
     // #452: the archive is created only at finalize, after every tile.
     crate::atomic_output::check_writable(output)?;
 
@@ -198,12 +208,12 @@ pub fn merge_shards(
     for idx in &indexes {
         let tiles = idx.tile_id_range().map_err(|e| at(idx, e))?.is_some();
         has_tiles.push(tiles);
-        if !tiles {
+        if !tiles && options.build_zooms.is_none() {
             log::warn!(
                 "{}: holds no tiles; it is excluded from the merged archive's zoom range and \
                  layer declarations (an empty archive's header reads as the writer's z0..z0 \
                  sentinel)",
-                idx.path().display()
+                crate::input::redact_path(idx.path())
             );
         }
     }
@@ -217,11 +227,20 @@ pub fn merge_shards(
     // checked again when the archive is assembled.)
     let InputMetadata {
         mut layers,
-        declared,
+        mut declared,
         publication,
         without_metadata: inputs_without_metadata,
         uncounted,
     } = read_input_metadata(&indexes, &has_tiles, &options.metadata)?;
+    // A build that draws nothing declares z0..z0, sharded or not.
+    let build_zooms = options.build_zooms.filter(|_| has_tiles.contains(&true));
+    if let Some((min, max)) = build_zooms {
+        for layer in &mut layers {
+            layer.minzoom = layer.minzoom.min(min);
+            layer.maxzoom = layer.maxzoom.max(max);
+        }
+        declared = declared.map(|(a, b)| (a.min(min), b.max(max)));
+    }
 
     let mut writer = match &options.work_dir {
         Some(dir) => StreamingPmtilesWriter::with_temp_dir(tile_compression, dir.clone()),
@@ -237,7 +256,7 @@ pub fn merge_shards(
 
     let mut inputs_without_bounds = Vec::new();
     let mut union: Option<TileBounds> = None;
-    for idx in &indexes {
+    for (idx, tiles) in indexes.iter().zip(&has_tiles) {
         match idx.bounds() {
             Some(b) => match union.as_mut() {
                 Some(u) => u.expand(&b),
@@ -247,11 +266,13 @@ pub fn merge_shards(
             // when a merge takes a hundred shards and the output's extent is
             // visibly wrong.
             None => {
-                let label = idx.path().display().to_string();
-                log::warn!(
-                    "{label}: header carries no usable bounds; it is excluded from the merged \
-                     archive's bounds"
-                );
+                let label = crate::input::redact_path(idx.path());
+                if *tiles || options.build_zooms.is_none() {
+                    log::warn!(
+                        "{label}: header carries no usable bounds; it is excluded from the \
+                         merged archive's bounds"
+                    );
+                }
                 inputs_without_bounds.push(label);
             }
         }
@@ -291,6 +312,7 @@ pub fn merge_shards(
             &mut writer,
             layers,
             uncounted,
+            Some(&Default::default()),
             &crate::diagnostics::Diagnostics::default(),
         );
     }
@@ -360,7 +382,7 @@ pub fn merge_shards(
     log::info!(
         "[merge] {} input(s) → {}: {tiles_total} tile(s), z{min_zoom}-z{max_zoom}",
         inputs.len(),
-        output.display()
+        crate::input::redact_path(output)
     );
 
     Ok(MergeReport {
@@ -486,7 +508,7 @@ struct InputMetadata {
 /// produced, on the word of a job that produced nothing. Its publication
 /// values do count, though: an empty shard was exported with the same values
 /// as its siblings, and a merge of nothing but empty shards should still
-/// carry them.
+/// carry them, and declare their layers.
 fn read_input_metadata(
     indexes: &[ArchiveIndex],
     has_tiles: &[bool],
@@ -497,9 +519,10 @@ fn read_input_metadata(
     let mut declared: Option<(u8, u8)> = None;
     let mut without_metadata = Vec::new();
     let mut uncounted = 0;
+    let any_tiles = has_tiles.contains(&true);
     for (idx, &tiles) in indexes.iter().zip(has_tiles) {
         let meta = idx.metadata_json();
-        let label = idx.path().display().to_string();
+        let label = crate::input::redact_path(idx.path());
         match &meta {
             Some(root) => collector
                 .add_json(&label, root)
@@ -515,7 +538,7 @@ fn read_input_metadata(
                 without_metadata.push(label);
             }
         }
-        if tiles {
+        if tiles || !any_tiles {
             let (found, zooms) = input_layers(idx, meta.as_ref());
             uncounted += usize::from(found.is_empty());
             layers.extend(found);
@@ -547,13 +570,13 @@ fn input_layers(idx: &ArchiveIndex, meta: Option<&Value>) -> (Vec<LayerMeta>, (u
         None => log::warn!(
             "{}: metadata is absent or not valid JSON; its layers are not declared in the \
              merged archive, and no name, description or attribution is inherited from it",
-            idx.path().display()
+            crate::input::redact_path(idx.path())
         ),
         Some(meta) => match meta.get("vector_layers").and_then(Value::as_array) {
             None => log::warn!(
                 "{}: metadata declares no vector_layers; its layers are not declared in the \
                  merged archive",
-                idx.path().display()
+                crate::input::redact_path(idx.path())
             ),
             Some(arr) => {
                 for l in arr {
@@ -1411,6 +1434,7 @@ mod tests {
             &MergeOptions {
                 work_dir: Some(work_dir.clone()),
                 metadata: TilesetMetadata::new().with_name("Parks"),
+                ..Default::default()
             },
         )
         .unwrap();

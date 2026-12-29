@@ -76,13 +76,13 @@ fn one_command_builds_the_unsharded_archive() {
 
 /// Prepare a build of the manifest `entry` in `from`, and run its jobs elsewhere.
 fn run_manifest_build(dir: &Path, entry: &Path, from: tempfile::TempDir) {
-    std::fs::write(dir.join("list"), entry.display().to_string()).unwrap();
+    std::fs::write(dir.join("list"), entry.to_string_lossy().into_owned()).unwrap();
     let (list, out) = (dir.join("list"), dir.join("out"));
     let prepare = format!(
         "tiles --files-from {} {} --layer-name in --max-zoom 5 --shards 2 --pivot 3 \
          --shard-prepare",
-        list.display(),
-        out.display()
+        list.to_string_lossy(),
+        out.to_string_lossy()
     );
     ok(from.path(), &prepare);
     if entry.is_absolute() {
@@ -92,7 +92,7 @@ fn run_manifest_build(dir: &Path, entry: &Path, from: tempfile::TempDir) {
     for job in ["coarse", "0", "1", "merge"] {
         ok(
             elsewhere.path(),
-            &format!("shard-job {}.build {job}", out.display()),
+            &format!("shard-job {}.build {job}", out.to_string_lossy()),
         );
         if job == "coarse" && entry.is_absolute() {
             // The same build, whatever the directory.
@@ -167,7 +167,11 @@ echo 17
 "#;
     std::fs::write(at("bin/sbatch"), sbatch).unwrap();
     std::fs::set_permissions(at("bin/sbatch"), PermissionsExt::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", at("bin").display(), std::env::var("PATH").unwrap());
+    let path = format!(
+        "{}:{}",
+        at("bin").to_string_lossy(),
+        std::env::var("PATH").unwrap()
+    );
     let ran = Command::new("bash")
         .args(["-e", "-c", &commands.join("\n")])
         .env("PATH", path)

@@ -284,40 +284,48 @@ pub fn encode_multi_point(points: &MultiPoint, bounds: &TileBounds, extent: u32)
 
 /// Encode a LineString geometry to MVT geometry commands.
 pub fn encode_linestring(line: &LineString, bounds: &TileBounds, extent: u32) -> Vec<u32> {
-    if line.0.len() < 2 {
-        return vec![];
-    }
     let proj = TileProjector::new(bounds, extent);
-    let mut geometry = Vec::with_capacity(3 + (line.0.len() - 1) * 2);
+    let mut geometry = Vec::with_capacity(2 + line.0.len() * 2);
     append_linestring(line, &proj, &mut (0i32, 0i32), &mut geometry);
     geometry
 }
 
 /// Append one line's MoveTo/LineTo run to `geometry`, advancing `cursor`.
+///
+/// Vertices that round to the one before are dropped, as tippecanoe's
+/// `remove_noop` drops them: MVT 2.1 (4.3.3.2) forbids a `LineTo` of (0, 0). A
+/// line with one place left appends nothing.
 fn append_linestring(
     line: &LineString,
     proj: &TileProjector,
     cursor: &mut (i32, i32),
     geometry: &mut Vec<u32>,
 ) {
-    // First point: MoveTo
-    let first = &line.0[0];
-    let (x, y) = proj.round(first.x, first.y);
-    geometry.push(command_encode(CMD_MOVE_TO, 1));
-    geometry.push(zigzag_encode(x - cursor.0));
-    geometry.push(zigzag_encode(y - cursor.1));
-    *cursor = (x, y);
-
-    // Remaining points: LineTo
-    if line.0.len() > 1 {
-        geometry.push(command_encode(CMD_LINE_TO, (line.0.len() - 1) as u32));
-        for coord in line.0.iter().skip(1) {
-            let (x, y) = proj.round(coord.x, coord.y);
-            geometry.push(zigzag_encode(x - cursor.0));
-            geometry.push(zigzag_encode(y - cursor.1));
-            *cursor = (x, y);
+    let mut vertices = line.0.iter().map(|c| proj.round(c.x, c.y));
+    let Some(first) = vertices.next() else {
+        return;
+    };
+    let start = geometry.len();
+    geometry.extend([
+        command_encode(CMD_MOVE_TO, 1),
+        zigzag_encode(first.0 - cursor.0),
+        zigzag_encode(first.1 - cursor.1),
+        0,
+    ]);
+    let (mut last, mut count) = (first, 0);
+    for vertex in vertices {
+        if vertex != last {
+            geometry.push(zigzag_encode(vertex.0 - last.0));
+            geometry.push(zigzag_encode(vertex.1 - last.1));
+            (last, count) = (vertex, count + 1);
         }
     }
+    if count == 0 {
+        geometry.truncate(start);
+        return;
+    }
+    geometry[start + 3] = command_encode(CMD_LINE_TO, count);
+    *cursor = last;
 }
 
 /// Encode a MultiLineString geometry to MVT geometry commands.
@@ -331,9 +339,6 @@ pub fn encode_multi_linestring(
     let mut cursor = (0i32, 0i32);
 
     for line in &lines.0 {
-        if line.0.len() < 2 {
-            continue;
-        }
         append_linestring(line, &proj, &mut cursor, &mut geometry);
     }
 
@@ -1075,6 +1080,11 @@ pub(crate) enum EncodedFeatureGeometry {
 }
 
 impl EncodedFeatureGeometry {
+    /// Whether the tile draws anything of the feature.
+    pub(crate) fn shows(&self) -> bool {
+        matches!(self, Self::Parts(_))
+    }
+
     /// Encode `geometry` for a tile. Pure: it reads only its arguments.
     ///
     /// A `GeometryCollection` is split with [`flatten_geometry_collection`]
@@ -1125,11 +1135,7 @@ impl EncodedFeatureGeometry {
         let proj = TileProjector::new(bounds, extent);
         let mut polys: Vec<Vec<TileRing>> = Vec::new();
         let (mut lines, mut cursor) = (Vec::new(), (0i32, 0i32));
-        let mut line = |l: &LineString| {
-            if l.0.len() >= 2 {
-                append_linestring(l, &proj, &mut cursor, &mut lines);
-            }
-        };
+        let mut line = |l: &LineString| append_linestring(l, &proj, &mut cursor, &mut lines);
         let mut has_coords = false;
         for g in members {
             has_coords |= g.coords_count() > 0;
@@ -1218,7 +1224,7 @@ impl LayerBuilder {
     /// Number of [`Self::add_feature`] calls whose input **had** coordinates
     /// but produced no MVT feature because it cannot be represented at this
     /// tile's extent: a polygon whose rings collapse to zero area, a line
-    /// with fewer than two points (a clip sliver at a buffered tile edge is
+    /// that rounds to one place (a clip sliver at a buffered tile edge is
     /// the routine case). Expected on ordinary data; informational, not a
     /// warning.
     pub fn quantized_features(&self) -> usize {

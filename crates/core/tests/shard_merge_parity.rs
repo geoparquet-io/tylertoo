@@ -23,10 +23,14 @@
 //!   clipping and emission at a seam.
 //! * **`sharding-grid.parquet`** (1,440 synthetic polygons over the whole
 //!   world in 20 row groups *with* covering statistics, z0–z7, pivot z6,
-//!   N = 2, 3 and 4) — here every shard prunes, so the shared convert plan's
+//!   N = 3) — here every shard prunes, so the shared convert plan's
 //!   row-indexed winner table has to be re-addressed onto a narrower row
-//!   stream. That is the step where an off-by-one row group produces an
-//!   archive that is complete, plausible and quietly wrong at every level.
+//!   stream.
+//!
+//! Each build here has its coarse job level-capped, its size valve firing past
+//! the pivot, or line chains to coalesce.
+//! `any_shards_merge_to_the_unsharded_archive` in the crate's unit tests covers
+//! the other builds, over generated input and options.
 //!
 //! Both are deliberately not `#[ignore]`d: this is the acceptance test for the
 //! whole feature, and a sharded build that is not proven identical is not a
@@ -48,7 +52,6 @@ use tylertoo_core::internal::overview::convert::{
 use tylertoo_core::internal::overview::export::{
     export_pmtiles, ExportOptions, SizeValve, ValveScope,
 };
-use tylertoo_core::internal::overview::simplify::{CollapseMode, SimplifyOptions};
 use tylertoo_core::internal::shard::{ShardPlan, TileRange};
 
 #[path = "../../../tests/support/fixture.rs"]
@@ -110,10 +113,9 @@ fn capped(build: Build) -> Build {
 
 /// The conversion knob set under test.
 ///
-/// `rebase_plan_for_shard` moves FOUR row-indexed sections onto the shard's
-/// narrower stream — the winner table, the geometry kinds, the per-level
-/// carriers and the cluster tables — and each one is its own opportunity for
-/// an off-by-one. A single flavor would leave three of them dark.
+/// `rebase_plan_for_shard` moves several row-indexed sections onto the shard's
+/// narrower stream, the winner table and the cluster tables among them, and
+/// each one is its own opportunity for an off-by-one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flavor {
     /// Coalescing off, everything else default: the winner table and the
@@ -125,10 +127,6 @@ enum Flavor {
     /// present and empty, and the re-addressing has to accept that rather
     /// than assert the section absent.
     Defaults,
-    /// `--collapse-square`, which turns on the tiny-polygon accumulator: the
-    /// plan then carries per-level CARRIER row lists, which are re-keyed by
-    /// the same run map.
-    Carriers,
     /// `--cluster --accumulate-attribute`, on a point input: the plan carries
     /// per-level CLUSTER TABLES keyed by source row, which the re-addressing
     /// has to re-key (and drop the keys this shard does not read).
@@ -171,11 +169,6 @@ fn convert_options(build: Build) -> ConvertOptions {
         Flavor::Defaults => ConvertOptions::default()
             .with_levels(levels)
             .with_read_workers(read_workers),
-        Flavor::Carriers => ConvertOptions::default()
-            .with_levels(levels)
-            .with_read_workers(read_workers)
-            .with_coalesce_lines(false)
-            .with_simplify(SimplifyOptions::default().with_collapse(CollapseMode::Square)),
         Flavor::ClusteredPoints => ConvertOptions::default()
             .with_levels(levels)
             .with_read_workers(read_workers)
@@ -236,7 +229,7 @@ fn tiles_of(path: &Path) -> BTreeMap<u8, BTreeMap<u64, Vec<u8>>> {
         assert!(
             out.entry(t.z).or_default().insert(t.id, body).is_none(),
             "archive {} lists tile id {} twice",
-            path.display(),
+            path.to_string_lossy(),
             t.id
         );
     }
@@ -399,7 +392,7 @@ fn assert_sharded_build_matches_monolithic(input: &Path, build: Build) {
         "row-group pruning on {}: expected {expect_row_group_pruning}, got {pruned} \
          ({total_groups} row group(s) total). A fixture that stopped pruning would leave the \
          plan re-addressing untested.",
-        input.display()
+        input.to_string_lossy()
     );
 
     // --- Step 1: the coarse job. ---------------------------------------
@@ -677,11 +670,8 @@ fn assert_floors_change_tiles_past_the_pivot(
 /// sentinel — is still wrong for every consumer. Checked against the
 /// monolithic archive, which is the definition of right.
 ///
-/// NOTE what is deliberately NOT asserted: the two FILES are not equal byte
-/// for byte. The merged one is assembled from N archives, so its directory
-/// layout, its dedup accounting and its tile ORDER within a zoom differ, and
-/// (today) it carries no tilestats. Tile bodies are identical; the container is
-/// not.
+/// The two files are not equal byte for byte: the merged one stores its tiles
+/// in another order, with another directory layout.
 fn assert_archive_metadata_matches(mono: &Path, merged: &Path, shards: usize) {
     let (want_h, got_h) = (
         ArchiveIndex::open(mono)
@@ -720,30 +710,11 @@ fn assert_archive_metadata_matches(mono: &Path, merged: &Path, shards: usize) {
         }
         (w, g) => panic!("N={shards}: bounds presence differs: monolithic {w:?}, merged {g:?}"),
     }
-    let layers = |p: &Path| -> Vec<(String, u64, u64)> {
-        let meta = ArchiveIndex::open(p)
-            .expect("open")
-            .metadata_json()
-            .expect("metadata is JSON");
-        let mut out: Vec<(String, u64, u64)> = meta["vector_layers"]
-            .as_array()
-            .expect("vector_layers")
-            .iter()
-            .map(|l| {
-                (
-                    l["id"].as_str().expect("layer id").to_string(),
-                    l["minzoom"].as_u64().expect("minzoom"),
-                    l["maxzoom"].as_u64().expect("maxzoom"),
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    };
+    let metadata = |p: &Path| ArchiveIndex::open(p).expect("open").metadata_json();
     assert_eq!(
-        layers(merged),
-        layers(mono),
-        "N={shards}: the merged archive must declare the monolithic layers and zoom spans"
+        metadata(merged),
+        metadata(mono),
+        "N={shards}: the merged archive must carry the monolithic metadata"
     );
 }
 
@@ -935,7 +906,7 @@ fn grid() -> PathBuf {
     assert!(
         input.exists(),
         "missing {}; regenerate it with `uv run python scripts/create_sharding_fixture.py`",
-        input.display()
+        input.to_string_lossy()
     );
     input
 }
@@ -955,25 +926,6 @@ fn grid_build(shards: usize, flavor: Flavor) -> Build {
         tile_cap: None,
         feature_order: None,
     }
-}
-
-/// Two shards: the smallest fleet with a seam in it.
-#[test]
-fn sharded_build_matches_monolithic_with_two_shards() {
-    let Some((input, build)) = madagascar(2) else {
-        return;
-    };
-    assert_sharded_build_matches_monolithic(&input, build);
-}
-
-/// Three shards: two seams, and at least one shard with a neighbour on both
-/// sides — the case a two-shard test cannot reach.
-#[test]
-fn sharded_build_matches_monolithic_with_three_shards() {
-    let Some((input, build)) = madagascar(3) else {
-        return;
-    };
-    assert_sharded_build_matches_monolithic(&input, build);
 }
 
 /// #768: with the merge valve firing past the pivot, every data shard
@@ -1187,67 +1139,6 @@ fn level_capped_coarse_job_matches_monolithic_with_three_shards() {
 #[test]
 fn level_capped_coarse_job_matches_monolithic_when_shards_prune() {
     assert_sharded_build_matches_monolithic(&grid(), capped(grid_build(3, Flavor::Defaults)));
-}
-
-/// The **pruning** half of the oracle: a world-spanning grid whose 20 row
-/// groups carry GeoParquet 1.1 covering statistics.
-///
-/// Here every shard reads a strict subset of the input, so the convert plan's
-/// row-indexed winner table no longer lines up with the stream the shard sees
-/// and has to be re-addressed onto it. That re-addressing is the single most
-/// delicate step in a sharded build — get it wrong by one row group and every
-/// feature after the gap enters at the wrong level, producing an archive that
-/// is plausible, complete, and quietly wrong. Byte parity against the
-/// monolithic export is what catches it.
-#[test]
-fn sharded_build_matches_monolithic_when_shards_prune_row_groups() {
-    let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/streaming/sharding-grid.parquet");
-    assert!(
-        input.exists(),
-        "missing {}; regenerate it with `uv run python scripts/create_sharding_fixture.py`",
-        input.display()
-    );
-    for shards in [2usize, 3, 4] {
-        assert_sharded_build_matches_monolithic(&input, grid_build(shards, Flavor::NoCoalesce));
-    }
-}
-
-/// The same pruning build with **every knob left at its default** — which
-/// means `coalesce_lines` ON, the way an operator actually runs it.
-///
-/// A polygon dataset produces no chains, so the plan's coalesce section is
-/// present and EMPTY, and the re-addressing must accept that.
-#[test]
-fn sharded_build_matches_monolithic_under_default_options() {
-    assert_sharded_build_matches_monolithic(&grid(), grid_build(3, Flavor::Defaults));
-}
-
-/// `--collapse-square` puts CARRIER rows in the plan: per level, the rows of
-/// polygons too small to survive there that must still be emitted as a
-/// placeholder square. They are row-indexed, so a shard has to re-key them
-/// and drop the ones it does not read — the same run map as the winner table,
-/// but a different code path over it.
-#[test]
-fn sharded_build_matches_monolithic_with_tiny_polygon_carriers() {
-    assert_sharded_build_matches_monolithic(&grid(), grid_build(3, Flavor::Carriers));
-}
-
-/// `--cluster` + `--accumulate-attribute` on points puts CLUSTER TABLES in
-/// the plan: a per-level map from source row to `(point_count, aggregates)`.
-/// The re-addressing re-keys that map, and a key belonging to a row the shard
-/// does not read is dropped.
-///
-/// This is the last of the four row-indexed sections, and the only one whose
-/// entries are sparse — so an off-by-one here does not shift everything by a
-/// row (loud), it silently attaches the wrong `point_count` to the wrong
-/// winner (quiet, and visible only in the tile bytes).
-#[test]
-fn sharded_build_matches_monolithic_with_clustered_points() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let input = dir.path().join("points.parquet");
-    write_point_grid(&input);
-    assert_sharded_build_matches_monolithic(&input, grid_build(3, Flavor::ClusteredPoints));
 }
 
 /// #845: the level-capped coarse job's finest level is a clustered one, so the

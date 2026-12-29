@@ -176,8 +176,8 @@ impl PartMeta {
     fn new(resolved: crate::resolved_schema::ResolvedSchema, reader: ReaderMetadata) -> Self {
         let parquet = reader.metadata();
         PartMeta {
+            schema: resolved.schema_ref().clone(),
             resolved: Arc::new(resolved),
-            schema: reader.schema().clone(),
             num_rows: parquet.file_metadata().num_rows(),
             decoded_bytes: parquet.memory_size() as u64,
             row_group_rows: parquet
@@ -645,6 +645,25 @@ impl ConvertSource {
         )))
     }
 
+    /// The local path `input` spells, or `None` for a remote URL.
+    pub(crate) fn local_path(input: &Path) -> Option<PathBuf> {
+        let Some((scheme, spelled)) = input.to_str().and_then(|s| Some((url_scheme(s)?, s))) else {
+            return Some(input.to_path_buf());
+        };
+        (scheme.eq_ignore_ascii_case("file")).then(|| spelled[scheme.len() + 3..].into())
+    }
+
+    /// The local files that [`Self::resolve_path`] would find for a directory
+    /// or a glob. None if they cannot be listed, which the run itself reports.
+    pub(crate) fn local_files(input: &Path) -> Vec<PathBuf> {
+        match input.to_str() {
+            Some(s) if url_scheme(s).is_some() || input.is_file() => Vec::new(),
+            _ if input.is_dir() => list_parquet_files(input).unwrap_or_default(),
+            Some(s) if has_glob_meta(s) => expand_glob(s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// `Single` for one file, `Multi` for several, a clear error for none.
     fn from_local_files(input: &str, files: Vec<PathBuf>) -> Result<Self, InputError> {
         Self::from_parts(input, files.into_iter().map(InputSource::Local).collect())
@@ -705,7 +724,7 @@ impl ConvertSource {
     /// Returns an [`InputError`] in the cases [`ConvertSource::from_manifest`] does.
     pub(crate) fn from_manifest_in(manifest: &Path, dir: &Path) -> Result<Self, InputError> {
         let text = std::fs::read_to_string(manifest).map_err(|e| InputError::ManifestRead {
-            path: manifest.display().to_string(),
+            path: crate::input::redact_path(manifest),
             source: e,
         })?;
         let entries: Vec<(String, String)> = manifest_entries(&text)
@@ -713,7 +732,10 @@ impl ConvertSource {
             .map(|(line, entry)| {
                 let local = crate::input::url_scheme(entry).is_none();
                 (
-                    format!("line {line} of manifest {}", manifest.display()),
+                    format!(
+                        "line {line} of manifest {}",
+                        crate::input::redact_path(manifest)
+                    ),
                     if local {
                         dir.join(entry).to_string_lossy().into_owned()
                     } else {
@@ -722,7 +744,7 @@ impl ConvertSource {
                 )
             })
             .collect();
-        Self::from_explicit_list(&manifest.display().to_string(), &entries)
+        Self::from_explicit_list(&crate::input::redact_path(manifest), &entries)
     }
 
     /// Build a source from an explicit ordered list of inputs (local paths
@@ -2097,7 +2119,7 @@ impl Iterator for SourceStream<'_> {
                         };
                         return Some(
                             self.resolved[self.part_idx]
-                                .in_working_crs(batch)
+                                .as_resolved(batch)
                                 .map_err(InputError::Arrow),
                         );
                     }
@@ -2248,7 +2270,7 @@ pub(crate) fn list_parquet_files(dir: &Path) -> Result<Vec<PathBuf>, InputError>
     fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), InputError> {
         // #452: name the directory; a bare `InputError::Io` did not.
         let open = |error| InputError::Open {
-            input: dir.display().to_string(),
+            input: crate::input::redact_path(dir),
             error,
         };
         for entry in std::fs::read_dir(dir).map_err(open)? {
@@ -2293,7 +2315,7 @@ pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, InputError> {
         // 0.3.4 so that `into` is the one form that compiles warning-free.
         // #452: and name the path the glob could not read.
         let path = entry.map_err(|e| InputError::Open {
-            input: e.path().display().to_string(),
+            input: crate::input::redact_path(e.path()),
             error: e.into(),
         })?;
         if path.is_file() && path.extension().is_some_and(|ext| ext == "parquet") {

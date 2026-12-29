@@ -282,6 +282,16 @@ impl PropertySelection {
         !self.exclude.iter().any(|n| n == name)
     }
 
+    /// Whether the selection may keep the column an option calls `name`, before
+    /// there is a schema: `--filter` ignores case, an overview has the
+    /// data's `level` as `level_`, and a selection never drops the geometry.
+    pub(crate) fn may_keep(&self, name: &str) -> bool {
+        self.keeps(name)
+            || name.to_ascii_lowercase().contains("geom")
+            || (self.include.iter().flatten())
+                .any(|n| (n.trim_matches('_')).eq_ignore_ascii_case(name.trim_matches('_')))
+    }
+
     #[doc(hidden)]
     /// Resolve the selection against `schema` into the sorted root-column
     /// indices to keep: the geometry column plus every kept property.

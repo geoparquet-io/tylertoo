@@ -191,6 +191,10 @@ pub enum DecodeError {
     #[error("I/O error")]
     Io(#[from] std::io::Error),
 
+    /// A path refused before any work.
+    #[error(transparent)]
+    Config(#[from] crate::overview::config::ConfigError),
+
     /// The output cannot be written (#452: checked before the archive is
     /// read).
     #[error(transparent)]
@@ -290,6 +294,7 @@ impl crate::error::Classify for DecodeError {
             | DecodeError::NotVectorTiles(_)
             | DecodeError::ReservedColumn(_) => ErrorKind::Input,
             DecodeError::Archive(e) => e.kind(),
+            DecodeError::Config(e) => e.kind(),
             _ => ErrorKind::Runtime,
         }
     }
@@ -312,6 +317,10 @@ pub fn decode_pmtiles(
 ) -> Result<DecodeReport, DecodeError> {
     options.validate()?;
     let start = Instant::now();
+    crate::path_roles::PathRoles::default()
+        .reads("INPUT", [input_path.as_ref()])
+        .writes("OUTPUT", [output_path.as_ref()])
+        .check()?;
     // #452: the output is created only after Pass A has decoded every tile.
     crate::atomic_output::check_writable(output_path.as_ref())?;
     let input_path = input_path.as_ref();
@@ -323,7 +332,7 @@ pub fn decode_pmtiles(
     let src = FileBytes::open(input_path).map_err(|e| {
         std::io::Error::new(
             e.kind(),
-            format!("cannot read {}: {e}", input_path.display()),
+            format!("cannot read {}: {e}", crate::input::redact_path(input_path)),
         )
     })?;
     let head_len = usize::try_from(src.total_len()).map_or(HEADER_BYTES, |l| l.min(HEADER_BYTES));
