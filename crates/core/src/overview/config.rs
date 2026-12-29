@@ -1385,8 +1385,21 @@ pub(super) fn validate_convert(
     options: &super::convert::ConvertOptions,
 ) -> Result<ValidatedConfig<'_, super::convert::ConvertOptions>, super::convert::ConvertError> {
     options.check()?;
+    Ok(convert_config(options))
+}
+
+pub(super) fn validate_projected_convert(
+    options: &super::convert::ConvertOptions,
+) -> Result<ValidatedConfig<'_, super::convert::ConvertOptions>, super::convert::ConvertError> {
+    options.check_projected()?;
+    Ok(convert_config(options))
+}
+
+fn convert_config(
+    options: &super::convert::ConvertOptions,
+) -> ValidatedConfig<'_, super::convert::ConvertOptions> {
     apply_run_resources(options.profile, options.workers, options.memory_limit);
-    Ok(ValidatedConfig::new(options))
+    ValidatedConfig::new(options)
 }
 
 /// Validate export options before they can reach the export engine.

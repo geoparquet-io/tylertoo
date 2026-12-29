@@ -1510,6 +1510,11 @@ impl ConvertOptions {
     }
 
     pub(crate) fn check(&self) -> Result<(), ConvertError> {
+        self.check_projected()?;
+        check_selection(self)
+    }
+
+    pub(super) fn check_projected(&self) -> Result<(), ConvertError> {
         super::config::check_run_resources(self.workers, self.memory_limit)?;
         validate_options(self)?;
         self.levels.resolve(self.gsd_base)?;
@@ -3590,7 +3595,8 @@ pub(super) fn write_convert_plan_recorded(
                 .to_owned(),
         );
     }
-    super::stream::write_plan_streaming(source, &options.validate()?, diagnostics)
+    let validated = super::config::validate_projected_convert(options)?;
+    super::stream::write_plan_streaming(source, &validated, diagnostics)
 }
 
 /// Convert a GeoParquet input into a multi-resolution overview file.
@@ -3932,7 +3938,7 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
     if options.entry_zoom.is_some() && matches!(options.levels, LevelPlan::Gsds(_)) {
         return Err(InvalidOption::LadderNeedsZoomRange.into());
     }
-    check_selection(options)
+    Ok(())
 }
 
 /// Refuse a selection that drops a column another option reads, as far as the
@@ -4689,7 +4695,7 @@ pub(super) fn normalize_convert_options(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<ConvertOptions, ConvertError> {
     // Knob sanity (H4), shared by both pipelines.
-    validate_options(options)?;
+    options.check()?;
     // Before the `auto` estimate, whose staged sample lands in the same spill.
     place_staging(source, options);
     // #444: `--max-zoom auto` estimates over this same source, before the
@@ -4697,11 +4703,10 @@ pub(super) fn normalize_convert_options(
     // geometry, which the selection may drop).
     let resolved = super::auto_zoom::resolve_auto_max_zoom(source, options)?;
     let named = with_file_names(source, resolved.as_ref().unwrap_or(options))?;
-    let options = &named;
     // #386: narrow the source to the requested property columns before any
     // schema index is derived, so both pipelines see the projected layout.
-    apply_property_selection(source, options, diagnostics)?;
-    Ok(adjusted_for_ladder_and_mode(options).unwrap_or(named))
+    apply_property_selection(source, &named, diagnostics)?;
+    Ok(adjusted_for_ladder_and_mode(&named).unwrap_or(named))
 }
 
 pub(crate) fn convert_to_overviews_source_shape(
@@ -4757,7 +4762,7 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     // Before the normalization, which may open the input.
     crate::atomic_output::check_writable(output_path)?;
     let options = &normalize_convert_options(source, options, diagnostics)?;
-    let validated = options.validate()?;
+    let validated = super::config::validate_projected_convert(options)?;
     convert_to_overviews_validated(source, output_path, &validated, shape, diagnostics, archive)
 }
 

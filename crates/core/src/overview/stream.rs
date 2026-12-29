@@ -2566,7 +2566,7 @@ fn run_front_half(
     // profile-derived knobs): what pass 1, the assignment and the plan's
     // fingerprint all see.
     let options = &preflight.options;
-    let config = options.validate()?;
+    let config = super::config::validate_projected_convert(options)?;
     #[cfg(test)]
     let mut memory = super::source::eager_input()
         .then(|| {

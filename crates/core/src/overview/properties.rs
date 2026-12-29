@@ -386,11 +386,14 @@ impl PropertySelection {
             }
         }
         for (name, knob) in required {
-            if name != geom_name && has(name) && !self.keeps(name) {
-                return Err(PropertySelectionError::RequiredByKnob {
-                    name: data_name(name),
-                    knob: knob.clone(),
-                });
+            if let Some(index) = super::filter::resolve_column(schema, name) {
+                let name = names[index];
+                if index != geom_idx && !self.keeps(name) {
+                    return Err(PropertySelectionError::RequiredByKnob {
+                        name: data_name(name),
+                        knob: knob.clone(),
+                    });
+                }
             }
         }
 

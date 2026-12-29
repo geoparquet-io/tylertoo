@@ -475,15 +475,31 @@ def _extent(shape: Any) -> float:
     return max((math.hypot(b[2] - b[0], b[3] - b[1]) for b in boxes), default=0)
 
 
+def _line_can_snap_away(line: Any, tolerance: float) -> bool:
+    """A retained RDP chord can land entirely on one grid node."""
+    start, end = line.coords[0], line.coords[-1]
+    return (
+        tolerance > 0
+        and start != end
+        and all(
+            math.floor(a + 0.5) == math.floor(b + 0.5)
+            for a, b in zip(start, end, strict=True)
+        )
+        and _extent(line) >= tolerance
+        and line.hausdorff_distance(sg.LineString([start, end])) <= tolerance
+    )
+
+
 def check_part(
     parts: list[Any],
     drawn: list[tuple[Any, Any]],
     *,
     dimension: int,
     size: int,
-    near: float,
+    tolerance: float,
 ) -> None:
-    """What `drawn` holds, pieces and their tiles, is `parts` to `near` units."""
+    """Compare drawn pieces to the source, allowing simplification and snapping."""
+    near = ROUNDING + tolerance
     source = _merged(parts)
     copies = [affinity.translate(part, k * size) for k in (-1, 0, 1) for part in parts]
     whole = _merged(copies)
@@ -493,7 +509,12 @@ def check_part(
     assert stray.is_empty, f"{source.wkt[:400]}: drawn at {stray.wkt[:400]}"
     # What touches the date line is drawn on either side of it, and a point on
     # the last latitude counts as outside the world.
-    wanted = whole.intersection(sg.box(1, 1, size - 1, size - 1))
+    required = whole
+    if dimension == 1 and tolerance > 0:
+        required = _merged(
+            [part for part in copies if not _line_can_snap_away(part, tolerance)]
+        )
+    wanted = required.intersection(sg.box(1, 1, size - 1, size - 1))
     if dimension == 2:
         wanted = wanted.buffer(-1)
     inside = _merged([piece.intersection(tile) for piece, tile in drawn])
@@ -524,9 +545,11 @@ def check_geometry(archive: Archive, source: Source, options: dict[str, Any]) ->
     for fid, geometry in zip(source.ids, source.geometries, strict=True):
         shape = to_units(geometry or sg.Point(), size)
         for dimension, parts in _by_dimension(shape).items():
-            near = ROUNDING + factors[dimension] * GSD * unit
+            tolerance = factors[dimension] * GSD * unit
             pieces = drawn[fid, dimension]
-            check_part(parts, pieces, dimension=dimension, size=size, near=near)
+            check_part(
+                parts, pieces, dimension=dimension, size=size, tolerance=tolerance
+            )
 
 
 def check_tiles(archive: Archive, options: dict[str, Any]) -> None:
@@ -709,6 +732,32 @@ def test_fixed_bugs(bug: str, monkeypatch: pytest.MonkeyPatch) -> None:
     else:
         options["layer_name"] = "l"
     build_and_check(Source(2, ids, shapes, rows, 1000), options)
+
+
+def test_nearly_closed_line_can_snap_to_one_point() -> None:
+    shapes = [
+        sg.Point(100, 100),
+        sg.MultiLineString(
+            [[(1.75, 2048), (0, 2046.25), (0.75, 2050), (1.5, 2047.75)]]
+        ),
+    ]
+    source = Source(
+        0,
+        [0, 1],
+        [to_lonlat(shape, 0) for shape in shapes],
+        [dict.fromkeys(_TYPES)] * 2,
+        1,
+    )
+    options = {
+        "min_zoom": 0,
+        "layer_name": "l",
+        "tile_buffer": 5,
+        "extent": 4096,
+        "tile_size_limit": 0,
+        "max_compressed_tile_size": 0,
+    }
+    for factor in (0.0, 1.0):
+        build_and_check(source, options | {"max_zoom_simplify_factor": factor})
 
 
 # Each job is a process.
