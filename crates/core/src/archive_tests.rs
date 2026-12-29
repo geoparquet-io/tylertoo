@@ -582,29 +582,3 @@ proptest! {
         check_variable_depth(&input, zooms, cap);
     }
 }
-
-proptest! {
-    #![proptest_config(cases(1500))]
-    #[test]
-    fn many_archives_hold_the_tiles_they_were_given_slow(model in model()) {
-        model.check();
-    }
-}
-
-proptest! {
-    #![proptest_config(cases(400))]
-    #[test]
-    fn many_pyramids_hold_the_tiles_of_their_bands_slow(sources in sources()) {
-        sources.check();
-    }
-}
-
-proptest! {
-    #![proptest_config(cases(300))]
-    #[test]
-    fn many_stopped_tiles_hold_the_finest_tiles_under_them_slow(
-        (input, zooms, cap) in depths(),
-    ) {
-        check_variable_depth(&input, zooms, cap);
-    }
-}

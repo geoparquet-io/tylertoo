@@ -15,8 +15,9 @@
 # retired mutation workflow pattern. A job that broke before it fuzzed (an
 # install step, a lost runner) goes to an issue of its own.
 #
-# The `properties` job runs the pipeline properties (route, shard, layout,
-# pass 2, valve, and the Python ones) on fresh seeds and files its own issue.
+# The `properties` job runs the pipeline properties (archive, route, shard,
+# layout, pass 2, valve, and the Python ones) on fresh seeds, and every pair of
+# `tiles` options. It files its own issue.
 #
 # A crash uploads fuzz/artifacts/<target>/ (the reproducer input) as a job
 # artifact. Minimize it with `cargo +nightly fuzz tmin <target> <artifact>`
@@ -296,6 +297,8 @@ jobs:
           cargo nt --locked --cargo-profile ci --profile properties --no-fail-fast -E "not $block" || failed=1
           # Each of its cases is 5 builds of a block of tiles.
           PROPTEST_CASES=100 cargo nt --locked --cargo-profile ci --profile properties -E "$block" || failed=1
+          cargo nt --locked --cargo-profile ci --profile properties --ignore-default-filter --run-ignored only \
+            -E 'test(=option_pairs::all_option_pairs_work_or_are_refused)' || failed=1
           exit "$failed"
 
       - name: Python properties

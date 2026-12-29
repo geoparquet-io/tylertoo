@@ -542,14 +542,6 @@ proptest! {
     }
 }
 
-proptest! {
-    #![proptest_config(cases(150))]
-    #[test]
-    fn many_shards_merge_to_the_unsharded_archive_slow(case in case()) {
-        case.check();
-    }
-}
-
 /// The points a zoom keeps come from its busiest tile (#947), which no shard
 /// sees whole: the plan carries them.
 #[test]
