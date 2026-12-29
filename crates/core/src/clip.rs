@@ -32,9 +32,12 @@
 
 use geo::algorithm::line_intersection::line_intersection;
 use geo::{
-    BoundingRect, Coord, Geometry, Intersects, Line, LineString, MultiLineString, MultiPolygon,
-    Point, Polygon, Rect,
+    BoundingRect, Coord, Geometry, Line, LineString, MultiLineString, MultiPolygon, Point, Polygon,
+    Rect,
 };
+
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
 
 use crate::ioverlay_clip;
 use crate::sutherland_hodgman;
@@ -685,21 +688,40 @@ fn parts_cut_together(
     let near = rects.iter().enumerate();
     let near = near.filter_map(|(i, r)| Some((i, r.filter(|r| intersects_bounds(r, bounds))?)));
     let near: Vec<(usize, Rect<f64>)> = near.collect();
-    let mut together = Vec::new();
-    for (i, rect) in &near {
-        if polygon_is_simple(&mp.0[*i]) {
-            continue;
-        }
-        let others = near.iter().filter(|(j, r)| j != i && r.intersects(rect));
-        let before = together.len();
-        together.extend(others.map(|(j, _)| *j));
-        if together.len() > before {
-            together.push(*i);
-        }
+    let tangled = near.iter().filter(|(i, _)| !polygon_is_simple(&mp.0[*i]));
+    let tangled: Vec<(usize, Rect<f64>)> = tangled.copied().collect();
+    if tangled.is_empty() {
+        return Vec::new();
     }
-    together.sort_unstable();
-    together.dedup();
-    together
+    let tree = |parts: &[(usize, Rect<f64>)]| {
+        let boxes = parts.iter().map(|&(i, r)| {
+            let corners = Rectangle::from_corners(r.min().x_y(), r.max().x_y());
+            GeomWithData::new(corners, i)
+        });
+        RTree::bulk_load(boxes.collect())
+    };
+    let (all, crossed) = (tree(&near), tree(&tangled));
+    // One other part is enough, so a query stops at its second hit at most.
+    let lies_on = |tree: &RTree<GeomWithData<Rectangle<(f64, f64)>, usize>>,
+                   (i, r): (usize, Rect<f64>)| {
+        let envelope = AABB::from_corners(r.min().x_y(), r.max().x_y());
+        tree.locate_in_envelope_intersecting(&envelope).any(|part| {
+            #[cfg(test)]
+            OVERLAP_TESTS.with(|n| n.set(n.get() + 1));
+            part.data != i
+        })
+    };
+    let together = near.iter().filter(|&&part| {
+        let itself = tangled.binary_search_by_key(&part.0, |t| t.0).is_ok();
+        lies_on(if itself { &all } else { &crossed }, part)
+    });
+    together.map(|(i, _)| *i).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Overlapping parts [`parts_cut_together`] looked at.
+    static OVERLAP_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn clip_multipolygon(
@@ -1221,6 +1243,62 @@ mod tests {
 
     /// A part that crosses itself changes how the parts it lies on are cut, and
     /// no other: a cut of more parts at once rounds elsewhere.
+    #[test]
+    fn parts_on_one_another_are_paired_in_linear_work() {
+        let bow = |i: usize| {
+            let (at, side) = ((i % 7) as f64, 100.0 + (i % 50) as f64);
+            Polygon::new(
+                LineString::from(vec![
+                    (at, 0.0),
+                    (at + side, side),
+                    (at + side, 0.0),
+                    (at, 0.7 * side),
+                    (at, 0.0),
+                ]),
+                vec![],
+            )
+        };
+        let n = 2_000;
+        let mp = MultiPolygon::new((0..n).map(bow).collect());
+        let (_, _, rects) = multipolygon_rect_all_rings(&mp).unwrap();
+        let bounds = TileBounds::new(0.0, 0.0, 500.0, 500.0);
+        let before = OVERLAP_TESTS.with(std::cell::Cell::get);
+        let together = parts_cut_together(&mp, &rects, &bounds);
+        assert_eq!(together, (0..n).collect::<Vec<_>>());
+        let tests = OVERLAP_TESTS.with(std::cell::Cell::get) - before;
+        assert!(tests <= 2 * n, "{tests} looks at {n} parts");
+    }
+
+    proptest::proptest! {
+        /// Against every pair: a part is cut with others if one of the two
+        /// that overlap crosses itself.
+        #[test]
+        fn the_parts_cut_together_are_those_a_tangled_one_lies_on(
+            parts in proptest::collection::vec((0i32..30, 0i32..30, 1i32..8, proptest::bool::ANY), 1..25),
+        ) {
+            let polygon = |&(x, y, side, tangled): &(i32, i32, i32, bool)| {
+                let at = |dx: i32, dy: i32| (f64::from(x + dx), f64::from(y + dy));
+                let (a, b, c, d) = (at(0, 0), at(side, 0), at(side, side), at(0, side));
+                let ring = if tangled { vec![a, c, b, d, a] } else { vec![a, b, c, d, a] };
+                Polygon::new(LineString::from(ring), vec![])
+            };
+            let mp = MultiPolygon::new(parts.iter().map(polygon).collect());
+            let (_, _, rects) = multipolygon_rect_all_rings(&mp).unwrap();
+            let bounds = TileBounds::new(0.0, 0.0, 20.0, 20.0);
+            let near = |&(x, y, ..): &(i32, i32, i32, bool)| x <= 20 && y <= 20;
+            let meet = |a: &(i32, i32, i32, bool), b: &(i32, i32, i32, bool)| {
+                a.0 <= b.0 + b.2 && b.0 <= a.0 + a.2 && a.1 <= b.1 + b.2 && b.1 <= a.1 + a.2
+            };
+            let expected: Vec<usize> = (0..parts.len())
+                .filter(|&i| near(&parts[i]) && (0..parts.len()).any(|j| {
+                    let (a, b) = (&parts[i], &parts[j]);
+                    i != j && near(b) && (a.3 || b.3) && meet(a, b)
+                }))
+                .collect();
+            proptest::prop_assert_eq!(parts_cut_together(&mp, &rects, &bounds), expected);
+        }
+    }
+
     #[test]
     fn a_tangled_part_leaves_parts_apart_as_they_are() {
         let ring = vec![(1.0, 1.0), (5.0, 5.0), (5.0, 1.0), (1.0, 4.0), (1.0, 1.0)];
