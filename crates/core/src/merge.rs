@@ -84,10 +84,11 @@ pub struct MergeOptions {
     /// ([`MergeReport::metadata_conflicts`]), and every input's attribution
     /// credit is kept, joined with `" | "`.
     pub metadata: TilesetMetadata,
-    /// The zooms of the build whose jobs wrote the inputs. Every layer
-    /// declares them, as in an unsharded build, and an input without tiles is
-    /// expected. `None` declares what the inputs with tiles do.
-    pub build_zooms: Option<(u8, u8)>,
+    /// Of the build whose jobs wrote the inputs, the first zoom it was asked
+    /// for, and the last that a layer of a layered build has a level for. The
+    /// layers declare them, as in an unsharded build, and an input without
+    /// tiles is expected. `None` declares what the inputs with tiles do.
+    pub build_zooms: Option<(u8, BTreeMap<String, u8>)>,
 }
 
 /// What a [`merge_shards`] run produced.
@@ -233,13 +234,14 @@ pub fn merge_shards(
         uncounted,
     } = read_input_metadata(&indexes, &has_tiles, &options.metadata)?;
     // A build that draws nothing declares z0..z0, sharded or not.
-    let build_zooms = options.build_zooms.filter(|_| has_tiles.contains(&true));
-    if let Some((min, max)) = build_zooms {
+    let build_zooms = options.build_zooms.as_ref();
+    if let Some((min, last)) = build_zooms.filter(|_| has_tiles.contains(&true)) {
         for layer in &mut layers {
-            layer.minzoom = layer.minzoom.min(min);
+            let max = last.get(&layer.id).copied().unwrap_or(0);
+            layer.minzoom = layer.minzoom.min(*min);
             layer.maxzoom = layer.maxzoom.max(max);
+            declared = declared.map(|(a, b)| (a.min(*min), b.max(max)));
         }
-        declared = declared.map(|(a, b)| (a.min(min), b.max(max)));
     }
 
     let mut writer = match &options.work_dir {

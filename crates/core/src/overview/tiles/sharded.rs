@@ -8,7 +8,7 @@
 //! writes its archive, then its report: one that has both is finished, and a
 //! rerun goes on from there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Read;
@@ -210,6 +210,10 @@ pub struct JobReport {
     pub duration_secs: f64,
     /// Its warnings and counters.
     pub diagnostics: Vec<Diagnostic>,
+    /// The last zoom each layer of a layered build that had rows has a level
+    /// for: an archive of one layer declares the last with a tile.
+    #[serde(default)]
+    pub(crate) last_zooms: BTreeMap<String, u8>,
 }
 
 /// What [`build`] did.
@@ -533,7 +537,7 @@ fn check_pivot(options: &TilesOptions, pivot: u8) -> Result<(), ConfigError> {
 }
 
 fn absolute(path: &Path) -> PathBuf {
-    if crate::input::url_scheme(&path.to_string_lossy()).is_some() {
+    if path.to_string_lossy().contains("://") {
         return path.to_path_buf();
     }
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -886,14 +890,14 @@ impl Prepared {
         // A shard's plan refuses other input, in words about options that
         // nobody gave.
         let outcome = outcome.map_err(|e| self.check_input().err().unwrap_or(e))?;
-        let (tiles, diagnostics) = match outcome {
+        let (tiles, diagnostics, last_zooms) = match outcome {
             TilesOutcome::Converted(r) => {
                 let mut all = r.convert.diagnostics;
                 all.extend(r.export.diagnostics);
-                (r.export.total_tiles, all)
+                (r.export.total_tiles, all, BTreeMap::new())
             }
             TilesOutcome::EmptyShard(e) | TilesOutcome::EmptyCoarse(e) => {
-                (e.total_tiles, e.diagnostics)
+                (e.total_tiles, e.diagnostics, e.last_zooms)
             }
             TilesOutcome::Layered(r) => {
                 let mut all = r.diagnostics;
@@ -901,7 +905,7 @@ impl Prepared {
                     all.extend(layer.report.convert.diagnostics);
                     all.extend(layer.report.export.diagnostics);
                 }
-                (r.total_tiles, all)
+                (r.total_tiles, all, r.last_zooms)
             }
         };
         // The whole build would have kept them, and thinned other features.
@@ -921,6 +925,7 @@ impl Prepared {
             tiles,
             duration_secs: start.elapsed().as_secs_f64(),
             diagnostics,
+            last_zooms,
         };
         let text = serde_json::to_string(&report)
             .map_err(|e| refused(&self.dir, format!("cannot write {job}.json: {e}")))?;
@@ -946,17 +951,22 @@ impl Prepared {
         }
         let parts: Vec<_> = self.jobs().map(|job| self.archive(job)).collect();
         let work = self.work_dir(Job::Merge, &self.dir)?;
+        let jobs: Vec<_> = self.jobs().filter_map(|job| self.report(job)).collect();
+        let mut last_zooms = BTreeMap::new();
+        for (layer, &last) in jobs.iter().flat_map(|job| &job.last_zooms) {
+            let zoom = last_zooms.entry(layer.clone()).or_insert(last);
+            *zoom = last.max(*zoom);
+        }
         let merged = merge_shards(
             &parts,
             &self.build.output,
             &MergeOptions {
                 work_dir: Some(work),
                 metadata: self.build.options.export.metadata.clone(),
-                build_zooms: self.build.zooms(),
+                build_zooms: self.build.zooms().map(|(first, _)| (first, last_zooms)),
             },
         )
         .map_err(|e| TilesError::MergeShards(Box::new(e)))?;
-        let jobs: Vec<_> = self.jobs().filter_map(|job| self.report(job)).collect();
         Diagnostics::log_reduced(jobs.iter().flat_map(|job| &job.diagnostics));
         // NFS keeps a removed file, and so its directory, while it is open.
         drop(held);

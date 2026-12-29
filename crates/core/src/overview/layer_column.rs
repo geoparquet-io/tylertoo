@@ -168,6 +168,9 @@ pub struct LayeredReport {
     pub filtered_rows: u64,
     /// Distinct tiles in the merged archive.
     pub total_tiles: usize,
+    /// The last zoom each layer that had rows has a level for.
+    #[serde(skip)]
+    pub(crate) last_zooms: BTreeMap<String, u8>,
     /// A multipart input's schema warnings (each layer reads a copy of the
     /// first part's footer), those of each layer in `empty_layers`, then the
     /// merge's own.
@@ -1029,6 +1032,7 @@ pub(super) fn convert_by_layer(
         empty_layers: tiled.empty_layers,
         filtered_rows: layers.filtered_rows,
         total_tiles: merged.total_tiles,
+        last_zooms: tiled.last_zooms,
         diagnostics: layers
             .diagnostics
             .into_iter()
@@ -1067,6 +1071,7 @@ fn empty_job(
             max
         },
         why: "no layer draws a tile here".into(),
+        last_zooms: tiled.last_zooms.clone(),
     };
     super::export::write_undrawn_archive(
         output,
@@ -1095,6 +1100,8 @@ struct Tiled {
     empty_layers: Vec<String>,
     /// The extent of the rows in the empty layers that had some.
     undrawn: Option<TileBounds>,
+    /// The last zoom each layer that had rows has a level for.
+    last_zooms: BTreeMap<String, u8>,
     /// Rows the layers read.
     input_rows: u64,
     joint_sources: Vec<Vec<super::export::JointSource>>,
@@ -1120,6 +1127,7 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
         reports: Vec::new(),
         empty_layers: Vec::new(),
         undrawn: None,
+        last_zooms: BTreeMap::new(),
         input_rows: 0,
         joint_sources: Vec::new(),
         overviews: Vec::new(),
@@ -1185,6 +1193,8 @@ fn tile_layers(layers: &mut Layers, options: &TilesOptions) -> Result<Tiled, Til
             Err(e) => return Err(in_layer(e)),
         };
         tiled.input_rows += report.convert.input_rows as u64;
+        let last = report.export.max_zoom;
+        tiled.last_zooms.insert(layer.name.clone(), last);
         if report.export.total_tiles == 0 {
             if options.shard.is_none() {
                 log::warn!("[tiles] layer {:?} wrote no tiles; left out", layer.name);
