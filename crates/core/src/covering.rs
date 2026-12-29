@@ -76,31 +76,6 @@ impl CoveringSpec {
             ymax_path,
         }
     }
-
-    /// Convert a column path to a dotted string for matching against Parquet column paths.
-    fn path_to_string(path: &[String]) -> String {
-        path.join(".")
-    }
-
-    /// Get the dotted xmin column path.
-    pub fn xmin_column(&self) -> String {
-        Self::path_to_string(&self.xmin_path)
-    }
-
-    /// Get the dotted ymin column path.
-    pub fn ymin_column(&self) -> String {
-        Self::path_to_string(&self.ymin_path)
-    }
-
-    /// Get the dotted xmax column path.
-    pub fn xmax_column(&self) -> String {
-        Self::path_to_string(&self.xmax_path)
-    }
-
-    /// Get the dotted ymax column path.
-    pub fn ymax_column(&self) -> String {
-        Self::path_to_string(&self.ymax_path)
-    }
 }
 
 /// Bounding box for a single row group.
@@ -817,21 +792,6 @@ mod tests {
                 .expect("geom_shape declares a covering");
             assert_eq!(spec.xmin_path, vec!["g", "xmin"]);
         }
-    }
-
-    #[test]
-    fn test_covering_spec_column_paths() {
-        let spec = CoveringSpec::new(
-            vec!["bbox".to_string(), "xmin".to_string()],
-            vec!["bbox".to_string(), "ymin".to_string()],
-            vec!["bbox".to_string(), "xmax".to_string()],
-            vec!["bbox".to_string(), "ymax".to_string()],
-        );
-
-        assert_eq!(spec.xmin_column(), "bbox.xmin");
-        assert_eq!(spec.ymin_column(), "bbox.ymin");
-        assert_eq!(spec.xmax_column(), "bbox.xmax");
-        assert_eq!(spec.ymax_column(), "bbox.ymax");
     }
 
     // -------------------------------------------------------------------------
