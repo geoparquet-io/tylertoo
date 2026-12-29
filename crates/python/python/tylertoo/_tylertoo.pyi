@@ -440,6 +440,7 @@ def convert(
     accumulate_attributes: dict[str, Literal["sum", "max", "min", "mean"]]
     | None = None,
     attribution: str | None = None,
+    bake: str | os.PathLike[str] | None = None,
     bands: Sequence[str] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     cascade: bool = True,
@@ -538,6 +539,7 @@ def convert(
     accumulate_attributes: dict[str, Literal["sum", "max", "min", "mean"]]
     | None = None,
     attribution: str | None = None,
+    bake: str | os.PathLike[str] | None = None,
     bands: Sequence[str] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     cascade: bool = True,
