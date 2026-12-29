@@ -48,7 +48,7 @@ use super::coalesce::{
 use super::config::ValidatedConfig;
 use super::convert::{
     build_generalization, class_ranking_provenance, cluster_category_column, coalesce_effective,
-    coalesce_table_merged, extract_class_ranks, extract_numeric_values, extract_sort_keys,
+    coalesce_table_merged, extract_class_ranks, extract_numbers, extract_sort_keys,
     overture_road_ranking, resolve_pass_read_workers, resolve_reserved_column_collisions,
     scan_feature_traits, validate_cluster_schema, validate_coalesce_schema,
     warn_plan_skipped_levels, BboxQuery, BboxTallies, ClassRanking, CoalesceTable, ConvertError,
@@ -62,6 +62,7 @@ use super::level::{ClusterCategories, Crs, EntryZoomProvenance, RankingProvenanc
 use super::levels::writer::{GroupCap, Layout, LevelsWriter, LevelsWriterOptions};
 use super::levels::FileLevel;
 use super::memory::{Grant, MemoryBudget, MemoryPhase, Price, PriceBasis};
+use super::number::Number;
 use super::pass2::{ClusterColumns, RowLevel, RowPass};
 use super::pipe::{scoped_pipe, split_in_flight, WindowStats};
 use super::plan_state::{ConvertPlan, Fingerprint, PlanTotals, SelectionRule};
@@ -91,12 +92,12 @@ struct ScanCollection {
 }
 
 struct Pass1Keys<'a> {
-    explicit_keys: &'a mut Vec<Option<f64>>,
+    explicit_keys: &'a mut Vec<Option<Number>>,
     confidence_keys: &'a mut Vec<Option<f64>>,
     explicit_interner: &'a mut GroupInterner,
     explicit_groups: &'a mut Vec<u32>,
     acc_cols: &'a [usize],
-    acc_values: &'a mut [Vec<Option<f64>>],
+    acc_values: &'a mut [Vec<Option<Number>>],
     ladder_values: &'a mut Vec<Option<f64>>,
     /// `--cluster-categories` (#827).
     category: Option<&'a mut RowCategories>,
@@ -176,7 +177,7 @@ fn push_held(
 
 struct AssignmentInputs<'a> {
     features: &'a mut FeatureTable,
-    acc_values: Vec<Vec<Option<f64>>>,
+    acc_values: Vec<Vec<Option<Number>>>,
     categories: Option<RowCategories>,
     areas: Vec<f32>,
     coalesce_scratch: Option<CoalesceScratch>,
@@ -1355,7 +1356,7 @@ type ResolvedRanking = (
 /// in-memory path.
 fn resolve_ranking_tier(
     plan: RankPlan,
-    explicit_keys: Vec<Option<f64>>,
+    explicit_keys: Vec<Option<Number>>,
     confidence_keys: Vec<Option<f64>>,
     explicit_groups: Vec<u32>,
     collect_lines: bool,
@@ -1383,7 +1384,7 @@ fn resolve_ranking_tier(
         RankPlan::ExplicitSort { name, .. } => {
             log::info!("overview ranking: explicit numeric sort-key column {name:?}");
             (
-                Some(explicit_keys),
+                Some(super::convert::rank_keys(explicit_keys)),
                 RankingProvenance {
                     mode: "explicit-sort-key".to_string(),
                     column: Some(name),
@@ -1401,7 +1402,7 @@ fn resolve_ranking_tier(
                 ranking.unknown_rank
             );
             (
-                Some(explicit_keys),
+                Some(super::convert::rank_keys(explicit_keys)),
                 class_ranking_provenance("class-ranking", &ranking),
                 collect_lines.then_some(explicit_groups),
             )
@@ -1867,11 +1868,11 @@ fn resolve_winner_tables(
     let cluster_tables: Option<ClusterTables> = if options.cluster {
         // The columns are by row, which a feature's position is unless a row
         // was skipped. One column's copy at a time.
-        let by_feature = |vals: Vec<Option<f64>>| match features.len() == vals.len() {
+        let by_feature = |vals: Vec<Option<Number>>| match features.len() == vals.len() {
             true => vals,
             false => features.indices().map(|i| vals[i]).collect(),
         };
-        let acc_feat: Vec<Vec<Option<f64>>> = acc_values.into_iter().map(by_feature).collect();
+        let acc_feat: Vec<Vec<Option<Number>>> = acc_values.into_iter().map(by_feature).collect();
         Some(super::convert::build_verified_cluster_tables(
             features,
             &feat_min_levels,
@@ -4805,7 +4806,7 @@ struct Pass1Output {
     /// ladder placed a feature.
     entry_zoom: Option<EntryZoomProvenance>,
     /// Per-accumulate-spec source values (Q4), parallel to `acc_cols`.
-    acc_values: Vec<Vec<Option<f64>>>,
+    acc_values: Vec<Vec<Option<Number>>>,
     /// `--cluster-categories` values (#827), when the option is on.
     categories: Option<RowCategories>,
     /// Line geometries + groups for coalescing (Q3); `None` unless enabled
@@ -5517,11 +5518,12 @@ fn extract_pass1_batch_keys(
     match plan {
         RankPlan::ExplicitSort { .. } | RankPlan::ExplicitClass { .. } if !retain_keys => {}
         RankPlan::ExplicitSort { idx, .. } => {
-            explicit_keys.extend(extract_sort_keys(batch.column(proj(*idx)).as_ref()));
+            explicit_keys.extend(extract_numbers(batch.column(proj(*idx)).as_ref()));
         }
         RankPlan::ExplicitClass { idx, ranking } => {
             let col = batch.column(proj(*idx));
-            explicit_keys.extend(extract_class_ranks(col.as_ref(), ranking)?);
+            let ranks = extract_class_ranks(col.as_ref(), ranking)?.into_iter();
+            explicit_keys.extend(ranks.map(|r| r.map(Number::Float)));
             if collect_lines {
                 explicit_interner.extend(col.as_ref(), explicit_groups);
             }
@@ -5546,10 +5548,10 @@ fn extract_pass1_batch_keys(
     }
 
     // Accumulate columns (Q4): per-spec source values, in row order.
-    // `extract_numeric_values`, not `extract_sort_keys` — aggregating is not
+    // `extract_numbers`, not `extract_sort_keys` — aggregating is not
     // ranking, so ±inf is a summand and only NaN is skipped (#428).
     for (s, &idx) in acc_cols.iter().enumerate() {
-        acc_values[s].extend(extract_numeric_values(batch.column(proj(idx)).as_ref()));
+        acc_values[s].extend(extract_numbers(batch.column(proj(idx)).as_ref()));
     }
     if let Some(c) = category {
         c.values.extend_kept(
@@ -5905,9 +5907,9 @@ fn run_pass1_with_chunk_rows(
     let (mut occ, mut chunk_occ) = (Vec::new(), Vec::new());
     let (mut num_rows, mut skipped_rows) = (0usize, 0usize);
     let mut point_count = 0usize;
-    let mut explicit_keys: Vec<Option<f64>> = Vec::new();
+    let mut explicit_keys: Vec<Option<Number>> = Vec::new();
     let mut confidence_keys: Vec<Option<f64>> = Vec::new();
-    let mut acc_values: Vec<Vec<Option<f64>>> = vec![Vec::new(); acc_cols.len()];
+    let mut acc_values: Vec<Vec<Option<Number>>> = vec![Vec::new(); acc_cols.len()];
     // Entry-zoom ladder column values (#364), row-indexed.
     let mut ladder_values: Vec<Option<f64>> = Vec::new();
     // Coalescing (Q3): line rows + geometries, and — for an explicit class

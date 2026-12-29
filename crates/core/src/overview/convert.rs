@@ -62,6 +62,7 @@ use super::level::{
 };
 use super::levels::LEVEL_COLUMN;
 use super::memory_limit::{MemoryLimit, MemoryLimitSource};
+use super::number::Number;
 use super::properties::{PropertySelection, PropertySelectionError};
 use super::read::ReadPass;
 use super::simplify::{
@@ -2444,8 +2445,8 @@ pub enum ConvertError {
     },
     /// A cluster's sum is past the 64-bit integers.
     #[error(
-        "the sum of accumulate-attribute column {name:?} over a cluster is at or past the \
-         limit of {data_type}; cast the column to DOUBLE"
+        "the sum of accumulate-attribute column {name:?} over a cluster is past the \
+         limits of {data_type}; cast the column to DOUBLE"
     )]
     #[non_exhaustive]
     AccumulateSumOverflow {
@@ -4447,7 +4448,7 @@ pub(super) fn build_verified_cluster_tables(
     features: &FeatureTable,
     min_levels: &[u8],
     level_gsds: &[f64],
-    acc_values: &[Vec<Option<f64>>],
+    acc_values: &[Vec<Option<Number>>],
     categories: Option<&[u32]>,
     (descriptor, options): (&crate::resolved_schema::ResolvedSchema, &ConvertOptions),
 ) -> Result<ClusterTables, ConvertError> {
@@ -4487,14 +4488,16 @@ pub(super) fn refuse_sum_overflow(
         }
         let field = descriptor.schema().field_with_name(&spec.column)?;
         let data_type = spec.op.output_type(field.data_type());
-        // 2^63 or 2^64, as `f64`. A sum that rounds to it may be past the type.
-        let limit = match data_type {
-            DataType::Int64 => i64::MAX as f64,
-            DataType::UInt64 => u64::MAX as f64,
-            _ => continue,
+        // A sum past 64 bits is a float, and rounds to 2^63 or 2^64 at the least.
+        let past = |sum: Number| match (&data_type, sum) {
+            (DataType::Int64, Number::Float(v)) => v.abs() >= i64::MAX as f64,
+            (DataType::Int64, Number::UInt(v)) => i64::try_from(v).is_err(),
+            (DataType::UInt64, Number::Float(v)) => v.abs() >= u64::MAX as f64,
+            (DataType::UInt64, Number::Int(v)) => v < 0,
+            _ => false,
         };
         let mut entries = tables.iter().flat_map(ClusterTable::iter);
-        if entries.any(|(_, e)| e.aggregates[s].is_some_and(|v| v.abs() >= limit)) {
+        if entries.any(|(_, e)| e.aggregates[s].is_some_and(past)) {
             return Err(ConvertError::AccumulateSumOverflow {
                 name: descriptor.data_name(&spec.column),
                 data_type: data_type.to_string(),
@@ -6397,8 +6400,7 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 }
 
 /// Extract an optional f64 **sort key** per row from a numeric Arrow column:
-/// [`extract_numeric_values`] with ±inf filed under "missing key" as well
-/// (#428).
+/// [`extract_numbers`] with ±inf filed under "missing key" as well (#428).
 ///
 /// A NaN must never reach the ranking comparator: [`super::assign::Priority`]
 /// answers "does not beat" in BOTH directions for one, which is not a strict
@@ -6414,73 +6416,78 @@ pub(super) fn count_vertices(g: &Geometry<f64>) -> usize {
 ///
 /// The entry-zoom ladder reads its column through here too: a non-finite
 /// rung is not a rung. The **accumulate** columns do not — they aggregate
-/// rather than rank, so they take [`extract_numeric_values`] and keep ±inf;
+/// rather than rank, so they take [`extract_numbers`] and keep ±inf;
 /// dropping it there would contradict the canonical level, which carries the
 /// source value verbatim.
 pub(super) fn extract_sort_keys(col: &dyn Array) -> Vec<Option<f64>> {
-    extract_numeric(col, true)
+    let keys = extract_numbers(col).into_iter();
+    keys.map(|k| k.map(Number::as_f64).filter(|k| k.is_finite()))
+        .collect()
 }
 
-/// Extract an optional f64 value per row from a numeric Arrow column.
+/// The rank of each `--sort-key` value, as [`extract_sort_keys`] gives it: the
+/// value itself, or its place among the distinct values when an `f64` would
+/// round one of them.
+pub(super) fn rank_keys(keys: Vec<Option<Number>>) -> Vec<Option<f64>> {
+    let finite = |k: &Number| k.as_f64().is_finite();
+    let rounds = |k: &Number| k.int().is_some_and(|k| !super::number::is_exact(k));
+    if !keys.iter().flatten().any(rounds) {
+        let keys = keys.into_iter();
+        return keys.map(|k| k.filter(finite).map(Number::as_f64)).collect();
+    }
+    let mut distinct: Vec<Number> = keys.iter().flatten().copied().filter(finite).collect();
+    distinct.sort_unstable_by(|a, b| a.compare(*b));
+    distinct.dedup_by(|a, b| a.compare(*b).is_eq());
+    let rank = |k: Number| distinct.partition_point(|d| d.compare(k).is_lt()) as f64;
+    let keys = keys.into_iter();
+    keys.map(|k| k.filter(finite).map(rank)).collect()
+}
+
+/// Extract an optional value per row from a numeric Arrow column.
 /// Non-numeric columns, null values and NaNs yield `None`.
 ///
 /// NaN is not a value any comparison can answer — it is how plenty of sources
 /// spell nodata in a float column — so it reads as *absent*, the same call
 /// the tile-order [`OrderKey`](super::export) makes. ±inf is kept: it is
-/// perfectly comparable, so the `--filter` path and the `--accumulate`
-/// aggregates that read columns through here neither drop matching rows nor
-/// disagree with the canonical level's verbatim value. The ranking family
+/// perfectly comparable, so the `--accumulate` aggregates that read columns
+/// through here do not disagree with the canonical level's verbatim value. The ranking family
 /// narrows this further; see [`extract_sort_keys`].
-pub(super) fn extract_numeric_values(col: &dyn Array) -> Vec<Option<f64>> {
-    extract_numeric(col, false)
-}
-
-/// Shared body of [`extract_numeric_values`] and [`extract_sort_keys`]: one
-/// pass over the column, with `finite_only` choosing how wide the "absent"
-/// bucket is (NaN alone, or NaN and ±inf).
-fn extract_numeric(col: &dyn Array, finite_only: bool) -> Vec<Option<f64>> {
+pub(super) fn extract_numbers(col: &dyn Array) -> Vec<Option<Number>> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
         Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
         UInt32Type, UInt64Type, UInt8Type,
     };
-    use arrow_schema::DataType;
 
-    let n = col.len();
-    macro_rules! collect_prim {
-        ($ty:ty) => {{
-            let a = col.as_primitive::<$ty>();
-            (0..n)
-                .map(|i| {
-                    if a.is_null(i) {
-                        return None;
-                    }
-                    let v = a.value(i) as f64;
-                    // Neither test can fail for the integer types; free
-                    // there, and the one place a float column's nodata is
-                    // caught.
-                    let usable = if finite_only {
-                        v.is_finite()
-                    } else {
-                        !v.is_nan()
-                    };
-                    usable.then_some(v)
-                })
-                .collect()
-        }};
+    macro_rules! values {
+        ($ty:ty, $number:expr) => {
+            col.as_primitive::<$ty>().iter().map($number).collect()
+        };
+    }
+    macro_rules! ints {
+        ($ty:ty, $variant:path) => {
+            values!($ty, |v| v.map(|v| $variant(v.into())))
+        };
+    }
+    macro_rules! floats {
+        ($ty:ty) => {
+            values!($ty, |v| v
+                .filter(|v| !v.is_nan())
+                .map(|v| Number::Float(v.into())))
+        };
     }
     match col.data_type() {
-        DataType::Int8 => collect_prim!(Int8Type),
-        DataType::Int16 => collect_prim!(Int16Type),
-        DataType::Int32 => collect_prim!(Int32Type),
-        DataType::Int64 => collect_prim!(Int64Type),
-        DataType::UInt8 => collect_prim!(UInt8Type),
-        DataType::UInt16 => collect_prim!(UInt16Type),
-        DataType::UInt32 => collect_prim!(UInt32Type),
-        DataType::UInt64 => collect_prim!(UInt64Type),
-        DataType::Float32 => collect_prim!(Float32Type),
-        DataType::Float64 => collect_prim!(Float64Type),
-        _ => vec![None; n],
+        DataType::Int8 => ints!(Int8Type, Number::Int),
+        DataType::Int16 => ints!(Int16Type, Number::Int),
+        DataType::Int32 => ints!(Int32Type, Number::Int),
+        DataType::Int64 => ints!(Int64Type, Number::Int),
+        DataType::UInt8 => ints!(UInt8Type, Number::UInt),
+        DataType::UInt16 => ints!(UInt16Type, Number::UInt),
+        DataType::UInt32 => ints!(UInt32Type, Number::UInt),
+        DataType::UInt64 => ints!(UInt64Type, Number::UInt),
+        DataType::Float32 => floats!(Float32Type),
+        DataType::Float64 => floats!(Float64Type),
+        _ => vec![None; col.len()],
     }
 }
 
@@ -6990,8 +6997,8 @@ pub(super) fn append_point_count_field(
 ///
 /// Singleton rows (absent from the table) keep every source value; only
 /// non-singleton winners have `point_count > 1` and rewritten aggregates.
-/// Aggregates are computed in `f64`; written in the column's `out_schema`
-/// type (integer columns round to nearest — relevant for `mean`).
+/// Aggregates are written in the column's `out_schema` type (integer columns
+/// round to nearest — relevant for `mean`).
 ///
 /// `category_col` is the `--cluster-categories` source column (#827): the
 /// count columns trailing `point_count` in `out_schema` are filled from a
@@ -7022,7 +7029,7 @@ pub(super) fn apply_cluster_columns(
 
     // Overwrite accumulate columns for clustered rows.
     for (s, &col_idx) in acc_cols.iter().enumerate() {
-        let overrides: Vec<Option<f64>> = clusters
+        let overrides: Vec<Option<Number>> = clusters
             .iter()
             .map(|c| c.and_then(|e| e.aggregates[s]))
             .collect();
@@ -7117,11 +7124,11 @@ fn category_count_columns(
 }
 
 /// Rebuild a numeric column with per-row override values (`None` keeps the
-/// original value, including its nullness). Aggregates arrive as `f64`;
-/// integer columns round to nearest.
+/// original value, including its nullness). An integer column takes an integer
+/// as it is and a float rounded to nearest.
 fn overwrite_numeric_column(
     col: &Arc<dyn Array>,
-    overrides: &[Option<f64>],
+    overrides: &[Option<Number>],
 ) -> Result<Arc<dyn Array>, ConvertError> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{
@@ -7148,17 +7155,25 @@ fn overwrite_numeric_column(
             Ok(Arc::new(rebuilt))
         }};
     }
+    macro_rules! int {
+        ($native:ty) => {
+            |v: Number| match v.int() {
+                Some(v) => v.clamp(<$native>::MIN.into(), <$native>::MAX.into()) as $native,
+                None => v.as_f64().round() as $native,
+            }
+        };
+    }
     match col.data_type() {
-        DataType::Int8 => rebuild!(Int8Type, |v: f64| v.round() as i8),
-        DataType::Int16 => rebuild!(Int16Type, |v: f64| v.round() as i16),
-        DataType::Int32 => rebuild!(Int32Type, |v: f64| v.round() as i32),
-        DataType::Int64 => rebuild!(Int64Type, |v: f64| v.round() as i64),
-        DataType::UInt8 => rebuild!(UInt8Type, |v: f64| v.round() as u8),
-        DataType::UInt16 => rebuild!(UInt16Type, |v: f64| v.round() as u16),
-        DataType::UInt32 => rebuild!(UInt32Type, |v: f64| v.round() as u32),
-        DataType::UInt64 => rebuild!(UInt64Type, |v: f64| v.round() as u64),
-        DataType::Float32 => rebuild!(Float32Type, |v: f64| v as f32),
-        DataType::Float64 => rebuild!(Float64Type, |v: f64| v),
+        DataType::Int8 => rebuild!(Int8Type, int!(i8)),
+        DataType::Int16 => rebuild!(Int16Type, int!(i16)),
+        DataType::Int32 => rebuild!(Int32Type, int!(i32)),
+        DataType::Int64 => rebuild!(Int64Type, int!(i64)),
+        DataType::UInt8 => rebuild!(UInt8Type, int!(u8)),
+        DataType::UInt16 => rebuild!(UInt16Type, int!(u16)),
+        DataType::UInt32 => rebuild!(UInt32Type, int!(u32)),
+        DataType::UInt64 => rebuild!(UInt64Type, int!(u64)),
+        DataType::Float32 => rebuild!(Float32Type, |v: Number| v.as_f64() as f32),
+        DataType::Float64 => rebuild!(Float64Type, Number::as_f64),
         other => Err(ConvertError::AccumulateColumnNotNumeric {
             name: "<accumulate column>".to_string(),
             data_type: format!("{other:?}"),
@@ -8428,12 +8443,10 @@ mod tests {
         assert_eq!(t.wrapped_exemplars[0].value, -181.5, "the west edge");
     }
 
-    /// The filter path reads the same columns but must NOT lose ±inf: it is a
-    /// perfectly comparable value there, and dropping it would be a silent
-    /// data loss of its own. Only NaN — which no comparison can answer — is
-    /// read as "no value" (UNKNOWN under the filter's Kleene logic).
+    /// The accumulate path reads the same columns but must NOT lose ±inf, a
+    /// real summand. Only NaN is read as "no value".
     #[test]
-    fn extract_numeric_values_keeps_infinities_but_not_nan() {
+    fn extract_numbers_keeps_infinities_but_not_nan() {
         use arrow_array::Float64Array;
 
         let col = Float64Array::from(vec![
@@ -8444,12 +8457,12 @@ mod tests {
             None,
         ]);
         assert_eq!(
-            extract_numeric_values(&col),
+            extract_numbers(&col),
             vec![
-                Some(1.0),
+                Some(Number::Float(1.0)),
                 None,
-                Some(f64::INFINITY),
-                Some(f64::NEG_INFINITY),
+                Some(Number::Float(f64::INFINITY)),
+                Some(Number::Float(f64::NEG_INFINITY)),
                 None
             ]
         );
