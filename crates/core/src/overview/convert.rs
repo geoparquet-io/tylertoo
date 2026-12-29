@@ -1221,14 +1221,22 @@ pub const WORKER_THREADS_MAX: usize = 40;
 /// (`available_parallelism`, which honours affinity and a cgroup CPU
 /// quota). The CLI, the Python module and the core entry points size the
 /// pool with it ([`init_worker_pool`]). A count the caller chose also caps
-/// the widths sized from the core count (`run_cores`).
+/// the widths sized from the core count (`run_cores`), and is itself capped
+/// at four times the cores, or 256 if that is more.
 pub fn resolve_worker_threads(profile: MemoryProfile, workers: Option<usize>) -> usize {
-    chosen_worker_threads(workers).unwrap_or_else(|| {
-        default_worker_threads(
-            profile,
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-        )
-    })
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    chosen_worker_threads(workers).map_or_else(
+        || default_worker_threads(profile, cores),
+        |chosen| chosen.min(worker_threads_ceiling(cores)),
+    )
+}
+
+/// The most workers a caller gets on `cores` cores.
+///
+/// An idle Rayon worker looks for work in every other's queue, so a pool costs
+/// the square of its width.
+pub(super) fn worker_threads_ceiling(cores: usize) -> usize {
+    cores.saturating_mul(4).max(256)
 }
 
 /// The worker count the caller chose: `workers`, else a positive
@@ -1279,10 +1287,14 @@ pub fn init_worker_pool(
     profile: MemoryProfile,
     workers: Option<usize>,
 ) -> Result<(), rayon::ThreadPoolBuildError> {
+    let threads = resolve_worker_threads(profile, workers);
     rayon::ThreadPoolBuilder::new()
-        .num_threads(resolve_worker_threads(profile, workers))
+        .num_threads(threads)
         .build_global()?;
     if let Some(chosen) = chosen_worker_threads(workers) {
+        if chosen > threads {
+            log::warn!("{chosen} workers is far more than this machine's cores; using {threads}");
+        }
         let _ = EXPLICIT_WORKERS.set(chosen);
     }
     Ok(())
@@ -1453,6 +1465,21 @@ impl ConvertOptions {
     #[doc(hidden)]
     pub fn validate(&self) -> Result<super::config::ValidatedConfig<'_, Self>, ConvertError> {
         super::config::validate_convert(self)
+    }
+
+    /// What these options have a run read and write, but for its input and
+    /// output.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn path_roles(&self) -> crate::path_roles::PathRoles {
+        let mask = match &self.mask {
+            Some(super::mask::MaskSource::Path(path)) => Some(path),
+            _ => None,
+        };
+        crate::path_roles::PathRoles::default()
+            .reads("--mask", mask)
+            .reads("--plan", self.plan.as_ref())
+            .writes("--save-plan", self.save_plan.as_ref())
     }
 
     pub(super) fn check_finite_numbers(&self) -> Result<(), ConvertError> {
@@ -2671,11 +2698,18 @@ pub enum InvalidOption {
     AutoMaxZoomNeedsZoomRange,
     /// Representation bands with an explicit GSD ladder.
     #[error(
-        "representation bands require a zoom-range level plan \
+        "--representation requires a zoom-range level plan \
          (--min-zoom/--max-zoom); an explicit --gsd plan carries no \
          per-level zooms to band on"
     )]
     BandsNeedZoomRange,
+    /// An entry-zoom ladder with an explicit GSD ladder.
+    #[error(
+        "--entry-zoom and --magnitude-ladder require a zoom-range level plan \
+         (--min-zoom/--max-zoom); an explicit --gsd plan has no zoom for a feature \
+         to enter at"
+    )]
+    LadderNeedsZoomRange,
     /// A representation band whose low zoom is past its high zoom.
     #[error("representation band {} must satisfy LO <= HI", band_spec(band))]
     #[non_exhaustive]
@@ -2686,7 +2720,7 @@ pub enum InvalidOption {
     /// A representation band outside the level plan.
     #[error(
         "representation band {} lies outside the level plan \
-         ({plan_min}-{plan_max})",
+         ({plan_min}-{plan_max}, from --min-zoom and --max-zoom)",
         band_spec(band)
     )]
     #[non_exhaustive]
@@ -2841,6 +2875,7 @@ impl crate::error::Classify for ConvertError {
             | ConvertError::AccumulateWithoutCluster
             | ConvertError::ClusterCategoriesWithoutCluster
             | ConvertError::AutoZoomMinAboveCeiling { .. }
+            | ConvertError::Properties(PropertySelectionError::RequiredByKnob { .. })
             | ConvertError::Filter(super::filter::FilterError::Parse(_)) => ErrorKind::Usage,
             // The box is too small for this input (#543).
             ConvertError::BudgetExceeded { .. } | ConvertError::Pass1MemoryExceeded { .. } => {
@@ -3518,6 +3553,7 @@ pub(super) fn write_convert_plan_recorded(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<PlanReport, ConvertError> {
     options.validate()?;
+    options.path_roles().source(source).check()?;
     source.record_diagnostics(diagnostics);
 
     // The plan IS the output: without a target there is nothing for this run
@@ -3882,6 +3918,25 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
     if options.cluster_categories.is_some() && !options.cluster {
         return Err(ConvertError::ClusterCategoriesWithoutCluster);
     }
+    if options.entry_zoom.is_some() && matches!(options.levels, LevelPlan::Gsds(_)) {
+        return Err(InvalidOption::LadderNeedsZoomRange.into());
+    }
+    check_selection(options)
+}
+
+/// Refuse a selection that drops a column another option reads, as far as the
+/// names alone tell. [`PropertySelection::resolve`] checks the rest against
+/// the input's columns.
+fn check_selection(options: &ConvertOptions) -> Result<(), ConvertError> {
+    let selection = &options.properties;
+    let filtered = filter_columns(options).into_iter();
+    let read = (named_columns(options).into_iter())
+        .chain(filtered.map(|name| (name, "--filter".to_string())));
+    for (name, knob) in read {
+        if !selection.may_keep(&name) {
+            return Err(PropertySelectionError::RequiredByKnob { name, knob }.into());
+        }
+    }
     Ok(())
 }
 
@@ -3894,6 +3949,26 @@ fn check_mode_combinations(options: &ConvertOptions) -> Result<(), ConvertError>
 /// the `name` column. A name the binder cannot resolve is passed through
 /// unchanged, and the binder reports it.
 pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(String, String)> {
+    let mut out = named_columns(options);
+    for c in filter_columns(options) {
+        let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
+        let c =
+            super::filter::resolve_column(schema, &c).map_or(c, |i| schema.field(i).name().clone());
+        out.push((c, "--filter".to_string()));
+    }
+    out
+}
+
+/// The columns `--filter` reads, as it spells them. None for a filter that
+/// does not parse, which the validation reports.
+fn filter_columns(options: &ConvertOptions) -> Vec<String> {
+    let expr = options.filter.as_deref().map(super::filter::parse_filter);
+    expr.and_then(Result::ok)
+        .map_or_else(Vec::new, |expr| expr.column_names().into_iter().collect())
+}
+
+/// [`knob_columns`] before there is a schema, but for the filter's.
+pub(super) fn named_columns(options: &ConvertOptions) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(c) = &options.sort_key {
         out.push((c.clone(), "--sort-key".to_string()));
@@ -3902,29 +3977,17 @@ pub(super) fn knob_columns(options: &ConvertOptions, schema: &Schema) -> Vec<(St
         out.push((r.column.clone(), "--class-rank".to_string()));
     }
     if let Some(e) = &options.entry_zoom {
-        out.push((
-            e.column.clone(),
-            "--magnitude-ladder / --entry-zoom".to_string(),
-        ));
+        let option = match e.kind {
+            super::ladder::EntryZoomKind::DenseRank { .. } => "--magnitude-ladder",
+            _ => "--entry-zoom",
+        };
+        out.push((e.column.clone(), option.to_string()));
     }
     for a in &options.accumulate {
         out.push((a.column.clone(), "--accumulate-attribute".to_string()));
     }
     if let Some(c) = &options.cluster_categories {
         out.push((c.clone(), "--cluster-categories".to_string()));
-    }
-    if let Some(f) = &options.filter {
-        // Syntax was validated by `validate_options`; a parse failure here
-        // would already have been reported, so an unparsable filter simply
-        // contributes no required columns.
-        if let Ok(expr) = super::filter::parse_filter(f) {
-            for c in expr.column_names() {
-                let c = crate::resolved_schema::file_name(schema, &c).unwrap_or(c);
-                let c = super::filter::resolve_column(schema, &c)
-                    .map_or(c, |i| schema.field(i).name().clone());
-                out.push((c, "--filter".to_string()));
-            }
-        }
     }
     out
 }
@@ -4674,6 +4737,9 @@ pub(crate) fn convert_to_overviews_source_diagnostics(
     archive: (Option<&Path>, Option<&mut super::export::ScanTally>),
 ) -> Result<ConvertReport, ConvertError> {
     options.validate()?;
+    (options.path_roles().source(source))
+        .writes("OUTPUT", [output_path])
+        .check()?;
     // Before the normalization, which may open the input.
     crate::atomic_output::check_writable(output_path)?;
     let options = &normalize_convert_options(source, options, diagnostics)?;
@@ -13515,6 +13581,9 @@ mod tests {
         // #876: the `workers` option wins over everything.
         assert_eq!(resolve_worker_threads(Bounded, Some(3)), 3);
         assert_eq!(resolve_worker_threads(Speed, Some(200)), 200);
+        for (cores, most) in [(1, 256), (64, 256), (100, 400)] {
+            assert_eq!(worker_threads_ceiling(cores), most);
+        }
     }
 
     /// #876: a chosen worker count caps the cores every core-derived width

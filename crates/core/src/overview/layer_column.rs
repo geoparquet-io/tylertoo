@@ -39,7 +39,7 @@ use crate::input_set::{ConvertSource, ReadPlan};
 use crate::pyramid::{Band, BandMergeOptions};
 
 mod plan_dir;
-pub(super) use plan_dir::remove;
+pub(super) use plan_dir::{is_ours as is_plan_entry, remove};
 
 /// The layer a null or blank value goes to.
 pub const UNKNOWN_LAYER: &str = "_unknown";
@@ -256,9 +256,10 @@ pub(super) fn check_knobs(
     column: &str,
     schema: Option<&arrow_schema::Schema>,
 ) -> Result<(), super::config::ConfigError> {
-    let mut knobs = schema
-        .map(|s| super::convert::knob_columns(convert, s))
-        .unwrap_or_default();
+    let mut knobs = schema.map_or_else(
+        || super::convert::named_columns(convert),
+        |s| super::convert::knob_columns(convert, s),
+    );
     if let super::export::FeatureOrder::Column { name, .. } = &export.feature_order {
         knobs.push((name.clone(), "--feature-order".to_string()));
     }
@@ -769,9 +770,6 @@ impl Layers {
             .map(|dir| plan_dir::fingerprint(source, &whole, column, &dir).map(|run| (dir, run)))
             .transpose()?;
 
-        if let Some((plan, _)) = &plan {
-            plan.check_output(output)?;
-        }
         let dir = super::tiles::intermediate_dir(options, output);
         let (staged, filtered_rows) = match &mut plan {
             Some((plan_dir::PlanDir::Load(from), run)) => plan_dir::load(from, run)?,
