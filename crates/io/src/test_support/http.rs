@@ -2,7 +2,23 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A server of [`serve_object`].
+#[derive(Debug, Clone)]
+pub struct ObjectServer {
+    /// `http://127.0.0.1:PORT`.
+    pub base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl ObjectServer {
+    /// The request line and headers of each request so far.
+    pub fn requests(&self) -> Vec<String> {
+        let requests = self.requests.lock();
+        requests.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
 
 /// Serve one byte blob with Range support, as a no-network object store.
 ///
@@ -22,23 +38,53 @@ use std::sync::Arc;
 ///
 /// Panics if no localhost port can be bound.
 pub fn serve_bytes_over_http(body: Vec<u8>, required_query: Option<&str>) -> String {
+    serve_object(body, required_query, None).base
+}
+
+/// [`serve_bytes_over_http`], keeping each request. With `redirect`, it
+/// answers with a `302` there in place of the object.
+///
+/// # Panics
+///
+/// Panics if no localhost port can be bound.
+pub fn serve_object(
+    body: Vec<u8>,
+    required_query: Option<&str>,
+    redirect: Option<String>,
+) -> ObjectServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let body = Arc::new(body);
     let required: Option<Arc<str>> = required_query.map(Arc::from);
+    let server = ObjectServer {
+        base: format!("http://{addr}"),
+        requests: Arc::default(),
+    };
+    let requests = Arc::clone(&server.requests);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let body = Arc::clone(&body);
             let required = required.clone();
-            std::thread::spawn(move || serve_connection(stream, &body, required.as_deref()));
+            let redirect = redirect.clone();
+            let requests = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                let (required, redirect) = (required.as_deref(), redirect.as_deref());
+                serve_connection(stream, &body, required, redirect, &requests);
+            });
         }
     });
-    format!("http://{addr}")
+    server
 }
 
 /// One connection, which may carry several keep-alive requests.
-fn serve_connection(mut stream: std::net::TcpStream, body: &[u8], required: Option<&str>) {
+fn serve_connection(
+    mut stream: std::net::TcpStream,
+    body: &[u8],
+    required: Option<&str>,
+    redirect: Option<&str>,
+    requests: &Mutex<Vec<String>>,
+) {
     let Ok(peer) = stream.try_clone() else { return };
     let mut reader = BufReader::new(peer);
     loop {
@@ -53,7 +99,11 @@ fn serve_connection(mut stream: std::net::TcpStream, body: &[u8], required: Opti
             break;
         }
         let query = parts.next().and_then(|t| t.split_once('?')).map(|(_, q)| q);
-        let range = read_range_header(&mut reader, body.len() as u64);
+        let headers = read_headers(&mut reader);
+        let range = range_header(&headers, body.len() as u64);
+        (requests.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{request_line}{headers}"));
         let response = if required.is_some_and(|r| query != Some(r) || method == "HEAD") {
             let echo = format!(
                 "<Error><Code>SignatureDoesNotMatch</Code>\
@@ -65,6 +115,9 @@ fn serve_connection(mut stream: std::net::TcpStream, body: &[u8], required: Opti
                 echo.len()
             )
             .into_bytes()
+        } else if let Some(location) = redirect {
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes()
         } else {
             respond(&method, range, body)
         };
@@ -75,14 +128,21 @@ fn serve_connection(mut stream: std::net::TcpStream, body: &[u8], required: Opti
     }
 }
 
-/// Consume the request headers, returning the (clamped, inclusive) `Range`.
-fn read_range_header(reader: &mut impl BufRead, size: u64) -> Option<(u64, u64)> {
-    let mut range = None;
+fn read_headers(reader: &mut impl BufRead) -> String {
+    let mut headers = String::new();
     loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" || header == "\n" {
-            return range;
+        let from = headers.len();
+        let read = reader.read_line(&mut headers).unwrap_or(0);
+        if read == 0 || matches!(&headers[from..], "\r\n" | "\n") {
+            return headers;
         }
+    }
+}
+
+/// The (clamped, inclusive) `Range`.
+fn range_header(headers: &str, size: u64) -> Option<(u64, u64)> {
+    let mut range = None;
+    for header in headers.lines() {
         let lower = header.to_ascii_lowercase();
         let Some(spec) = lower
             .strip_prefix("range:")
@@ -102,6 +162,7 @@ fn read_range_header(reader: &mut impl BufRead, size: u64) -> Option<(u64, u64)>
             (start, end.min(size.saturating_sub(1)))
         });
     }
+    range
 }
 
 fn respond(method: &str, range: Option<(u64, u64)>, body: &[u8]) -> Vec<u8> {

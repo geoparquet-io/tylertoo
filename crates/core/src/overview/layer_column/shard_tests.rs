@@ -500,6 +500,6 @@ fn a_bad_plan_directory_is_refused() {
     ] {
         std::fs::create_dir_all(fleet.at("coarse.plan")).unwrap();
         let e = refusal(fleet.run("coarse.plan/layers.json", &options));
-        assert!(e.contains("one of the plan's files"), "{e}");
+        assert!(e.contains("OUTPUT") && e.contains("plan"), "{e}");
     }
 }

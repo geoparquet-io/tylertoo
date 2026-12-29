@@ -150,7 +150,7 @@ pub(super) fn checkpoint_if_due(
     log::info!(target: LOG_TARGET,
         "[export] checkpoint written: zooms {}..={zoom} salvageable at {} ({:.2}s)",
         ckpt.coarsest_zoom,
-        writer.salvage_path().unwrap_or(ckpt.output_path).display(),
+        crate::input::redact_path(writer.salvage_path().unwrap_or(ckpt.output_path)),
         dur.as_secs_f64(),
     );
     Ok(())
@@ -1917,7 +1917,7 @@ pub(super) struct LevelTally {
     /// those tiles hold merged features (#873).
     pub(super) over_limit_largest: Vec<crate::stats::LargestTile>,
     pub(super) over_limit_merged: usize,
-    pub(super) reduced: Vec<(u64, (usize, usize))>,
+    pub(super) reduced: Vec<(u64, ValveTally)>,
     /// The tiles that have members but draw none of them.
     pub(super) undrawn: Vec<u64>,
 }
@@ -1980,9 +1980,13 @@ pub(super) fn write_tile(
     tally.encode_quantized += t.encode_quantized;
     tally.valve.merged += t.valve.merged;
     tally.valve.dropped += t.valve.dropped;
-    let lost = t.valve.lost();
-    if lost != (0, 0) {
-        tally.reduced.push((tile_key(t.x, t.y, zoom), lost));
+    if t.valve.changed() {
+        let drawn = |_: &u32| t.feature_count > 0;
+        let valve = ValveTally {
+            reduced_extent: t.valve.reduced_extent.filter(drawn),
+            ..t.valve
+        };
+        tally.reduced.push((tile_key(t.x, t.y, zoom), valve));
     }
     tally.valve.dropped_merged += t.valve.dropped_merged;
     tally.valve.dropped_merged_sources += t.valve.dropped_merged_sources;

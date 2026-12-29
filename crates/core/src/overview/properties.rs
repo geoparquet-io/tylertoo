@@ -282,6 +282,16 @@ impl PropertySelection {
         !self.exclude.iter().any(|n| n == name)
     }
 
+    /// Whether the selection may keep the column an option calls `name`, before
+    /// there is a schema: an overview has the data's `level` as `level_`,
+    /// and a selection never drops the geometry.
+    pub(crate) fn may_keep(&self, name: &str) -> bool {
+        self.keeps(name)
+            || name.to_ascii_lowercase().contains("geom")
+            || (self.include.iter().flatten())
+                .any(|n| (n.trim_matches('_')).eq_ignore_ascii_case(name.trim_matches('_')))
+    }
+
     #[doc(hidden)]
     /// Resolve the selection against `schema` into the sorted root-column
     /// indices to keep: the geometry column plus every kept property.
@@ -370,16 +380,20 @@ impl PropertySelection {
                 ));
             } else if !has(name) {
                 warn(format!(
-                    "excluded property {name:?} is not a column of the input; nothing to drop"
+                    "excluded property {:?} is not a column of the input; nothing to drop",
+                    crate::input::redact_query(name)
                 ));
             }
         }
         for (name, knob) in required {
-            if name != geom_name && has(name) && !self.keeps(name) {
-                return Err(PropertySelectionError::RequiredByKnob {
-                    name: data_name(name),
-                    knob: knob.clone(),
-                });
+            if let Some(index) = super::filter::resolve_column(schema, name) {
+                let name = names[index];
+                if index != geom_idx && !self.keeps(name) {
+                    return Err(PropertySelectionError::RequiredByKnob {
+                        name: data_name(name),
+                        knob: knob.clone(),
+                    });
+                }
             }
         }
 

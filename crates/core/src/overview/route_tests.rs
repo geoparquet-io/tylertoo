@@ -157,6 +157,57 @@ impl Run {
     }
 }
 
+#[test]
+fn sorting_a_reserved_column_does_not_read_its_excluded_neighbor() {
+    use arrow_array::Float64Array;
+    use arrow_schema::{DataType, Field};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.parquet");
+    super::testutil::write_input_columns(
+        &source,
+        &[Some(geo::Point::new(1.0, 1.0).into())],
+        true,
+        ["extent", "extent_"]
+            .into_iter()
+            .map(|name| {
+                (
+                    Field::new(name, DataType::Float64, false),
+                    Arc::new(Float64Array::from(vec![1.0])) as _,
+                )
+            })
+            .collect(),
+    );
+    let mut options = TilesOptions {
+        convert: zooms(0, 0),
+        ..Default::default()
+    };
+    options.convert.sort_key = Some("extent".into());
+    options.convert.properties.exclude = vec!["extent_".into()];
+    let build = |options: &TilesOptions| {
+        convert_to_pmtiles(
+            &TilesInput::Path(source.clone()),
+            &dir.path().join("out.pmtiles"),
+            options,
+        )
+    };
+    assert!(matches!(
+        build(&options).unwrap(),
+        TilesOutcome::Converted(_)
+    ));
+
+    options.convert.properties.exclude = vec!["extent".into()];
+    for spelling in ["extent", "EXTENT"] {
+        options.convert.sort_key = Some(spelling.into());
+        let error = build(&options).unwrap_err().to_string();
+        assert!(
+            error.contains("property \"extent\" is excluded but --sort-key"),
+            "{error}"
+        );
+    }
+}
+
 proptest! {
     // Four builds a case.
     #![proptest_config(cases(4))]

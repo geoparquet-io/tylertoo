@@ -380,7 +380,7 @@ impl RowPass<'_> {
             }
             let rows = (drawn.iter().zip(&input_rows))
                 .filter(|(d, _)| !d.levels[j].0.is_empty())
-                .map(|(d, &row)| (d.levels[j].2, row));
+                .map(|(d, &row)| (&d.packed[d.levels[j].0.clone()], d.levels[j].2, row));
             (b.finish(), sizing.and_then(|s| s.fan(j, rows)))
         })
         .into_iter()

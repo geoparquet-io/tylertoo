@@ -16,7 +16,13 @@ fn help_numbers_match_their_owners() {
     ];
     let cases: &[(&str, &[f64])] = &[
         ("point_thinning", &[assign::CLUSTER_POINT_THINNING_DEFAULT]),
-        ("workers", &[convert::WORKER_THREADS_MAX as f64]),
+        (
+            "workers",
+            &[
+                convert::WORKER_THREADS_MAX as f64,
+                convert::WORKER_THREADS_CEILING_MIN as f64,
+            ],
+        ),
         ("read_workers", &[convert::READ_WORKERS_MAX as f64]),
         ("tile_buffer", &[export::MAX_TILE_BUFFER_PX as f64]),
         (

@@ -105,6 +105,7 @@ impl !core::panic::unwind_safe::UnwindSafe for tylertoo_core::ArchiveError
 #[non_exhaustive] pub tylertoo_core::BakeError::AlreadyBaked
 pub tylertoo_core::BakeError::AlreadyBaked::path: std::path::PathBuf
 pub tylertoo_core::BakeError::Archive(tylertoo_core::Error)
+pub tylertoo_core::BakeError::Config(tylertoo_core::ConfigError)
 #[non_exhaustive] pub tylertoo_core::BakeError::Footer
 pub tylertoo_core::BakeError::Footer::path: std::path::PathBuf
 pub tylertoo_core::BakeError::Footer::reason: alloc::string::String
@@ -123,6 +124,8 @@ pub tylertoo_core::BakeError::StaleEntry::path: std::path::PathBuf
 pub tylertoo_core::BakeError::StaleEntry::reason: alloc::string::String
 impl core::convert::From<tylertoo_core::BakeError> for tylertoo_core::TilesError
 pub fn tylertoo_core::TilesError::from(tylertoo_core::BakeError) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::BakeError
+pub fn tylertoo_core::BakeError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::Error> for tylertoo_core::BakeError
 pub fn tylertoo_core::BakeError::from(tylertoo_core::Error) -> Self
 impl core::convert::From<tylertoo_core::OutputNotWritable> for tylertoo_core::BakeError
@@ -320,9 +323,6 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::Compression
 #[non_exhaustive] pub enum tylertoo_core::ConfigError
 #[non_exhaustive] pub tylertoo_core::ConfigError::BakeNeedsLocalFile
 pub tylertoo_core::ConfigError::BakeNeedsLocalFile::input: std::path::PathBuf
-#[non_exhaustive] pub tylertoo_core::ConfigError::BakeOverwrites
-pub tylertoo_core::ConfigError::BakeOverwrites::other: std::path::PathBuf
-pub tylertoo_core::ConfigError::BakeOverwrites::path: std::path::PathBuf
 pub tylertoo_core::ConfigError::BakeSharded
 #[non_exhaustive] pub tylertoo_core::ConfigError::BandWithZoomOption
 pub tylertoo_core::ConfigError::BandWithZoomOption::option: &'static str
@@ -388,6 +388,17 @@ pub tylertoo_core::ConfigError::OutputExists::path: std::path::PathBuf
 #[non_exhaustive] pub tylertoo_core::ConfigError::OutputIsDirectory
 pub tylertoo_core::ConfigError::OutputIsDirectory::kind: tylertoo_core::OutputKind
 pub tylertoo_core::ConfigError::OutputIsDirectory::path: std::path::PathBuf
+#[non_exhaustive] pub tylertoo_core::ConfigError::PathInDirectory
+pub tylertoo_core::ConfigError::PathInDirectory::dir: alloc::boxed::Box<std::path::Path>
+pub tylertoo_core::ConfigError::PathInDirectory::option: &'static str
+pub tylertoo_core::ConfigError::PathInDirectory::owner: &'static str
+pub tylertoo_core::ConfigError::PathInDirectory::path: alloc::boxed::Box<std::path::Path>
+#[non_exhaustive] pub tylertoo_core::ConfigError::PathOverwritten
+pub tylertoo_core::ConfigError::PathOverwritten::option: &'static str
+pub tylertoo_core::ConfigError::PathOverwritten::other: &'static str
+pub tylertoo_core::ConfigError::PathOverwritten::other_path: alloc::boxed::Box<std::path::Path>
+pub tylertoo_core::ConfigError::PathOverwritten::path: alloc::boxed::Box<std::path::Path>
+pub tylertoo_core::ConfigError::PathOverwritten::read: bool
 #[non_exhaustive] pub tylertoo_core::ConfigError::PivotAtMinZoom
 pub tylertoo_core::ConfigError::PivotAtMinZoom::min_zoom: u8
 pub tylertoo_core::ConfigError::PivotAtMinZoom::pivot: u8
@@ -416,8 +427,14 @@ pub tylertoo_core::ConfigError::TileBufferTooWide::max: u32
 pub tylertoo_core::ConfigError::TileRangeWithShard
 #[non_exhaustive] pub tylertoo_core::ConfigError::VariableDepthConflict
 pub tylertoo_core::ConfigError::VariableDepthConflict::conflict: alloc::string::String
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::BakeError
+pub fn tylertoo_core::BakeError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::ConvertError
 pub fn tylertoo_core::ConvertError::from(tylertoo_core::ConfigError) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::DecodeError
+pub fn tylertoo_core::DecodeError::from(tylertoo_core::ConfigError) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::Error
+pub fn tylertoo_core::Error::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::ExportError
 pub fn tylertoo_core::ExportError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::PyramidError
@@ -644,6 +661,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::CrsWarning
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::CrsWarning
 #[non_exhaustive] pub enum tylertoo_core::DecodeError
 pub tylertoo_core::DecodeError::Archive(tylertoo_core::Error)
+pub tylertoo_core::DecodeError::Config(tylertoo_core::ConfigError)
 #[non_exhaustive] pub tylertoo_core::DecodeError::Decompress
 pub tylertoo_core::DecodeError::Decompress::length: u64
 pub tylertoo_core::DecodeError::Decompress::offset: u64
@@ -676,6 +694,8 @@ pub tylertoo_core::DecodeError::TileDecompress::z: u8
 pub tylertoo_core::DecodeError::Write(alloc::string::String)
 impl core::convert::From<core::io::error::Error> for tylertoo_core::DecodeError
 pub fn tylertoo_core::DecodeError::from(core::io::error::Error) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::DecodeError
+pub fn tylertoo_core::DecodeError::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::Error> for tylertoo_core::DecodeError
 pub fn tylertoo_core::DecodeError::from(tylertoo_core::Error) -> Self
 impl core::convert::From<tylertoo_core::OutputNotWritable> for tylertoo_core::DecodeError
@@ -904,6 +924,7 @@ pub tylertoo_core::Error::Archive(tylertoo_core::ArchiveError)
 #[non_exhaustive] pub tylertoo_core::Error::At
 pub tylertoo_core::Error::At::error: alloc::boxed::Box<tylertoo_core::Error>
 pub tylertoo_core::Error::At::path: std::path::PathBuf
+pub tylertoo_core::Error::Config(tylertoo_core::ConfigError)
 pub tylertoo_core::Error::GeoParquetRead(tylertoo_core::GeoParquetReadError)
 pub tylertoo_core::Error::InvalidConfig(tylertoo_core::InvalidConfigError)
 pub tylertoo_core::Error::Io(core::io::error::Error)
@@ -915,6 +936,8 @@ impl core::convert::From<tylertoo_core::AccountingError> for tylertoo_core::Erro
 pub fn tylertoo_core::Error::from(tylertoo_core::AccountingError) -> Self
 impl core::convert::From<tylertoo_core::ArchiveError> for tylertoo_core::Error
 pub fn tylertoo_core::Error::from(tylertoo_core::ArchiveError) -> Self
+impl core::convert::From<tylertoo_core::ConfigError> for tylertoo_core::Error
+pub fn tylertoo_core::Error::from(tylertoo_core::ConfigError) -> Self
 impl core::convert::From<tylertoo_core::Error> for tylertoo_core::BakeError
 pub fn tylertoo_core::BakeError::from(tylertoo_core::Error) -> Self
 impl core::convert::From<tylertoo_core::Error> for tylertoo_core::ConvertError
@@ -1427,6 +1450,7 @@ pub tylertoo_core::InvalidOption::DropGamma::gamma: f64
 pub tylertoo_core::InvalidOption::EntryZoomColumnMissing::column: alloc::string::String
 #[non_exhaustive] pub tylertoo_core::InvalidOption::EntryZoomLadder
 pub tylertoo_core::InvalidOption::EntryZoomLadder::message: alloc::string::String
+pub tylertoo_core::InvalidOption::LadderNeedsZoomRange
 #[non_exhaustive] pub tylertoo_core::InvalidOption::Negative
 pub tylertoo_core::InvalidOption::Negative::option: &'static str
 pub tylertoo_core::InvalidOption::Negative::value: f64

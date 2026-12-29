@@ -29,7 +29,7 @@ fn convert_bytes(input: &Path, out: &Path, options: &ConvertOptions) -> Vec<u8> 
     let report = convert_to_overviews(input, out, options).unwrap_or_else(|e| {
         panic!(
             "convert {} (profile={:?}, in_flight={}): {e}",
-            input.display(),
+            input.to_string_lossy(),
             options.profile,
             options.in_flight_batches
         )
@@ -37,13 +37,13 @@ fn convert_bytes(input: &Path, out: &Path, options: &ConvertOptions) -> Vec<u8> 
     assert!(
         !report.levels.is_empty(),
         "{}: a conversion with no levels proves nothing",
-        input.display()
+        input.to_string_lossy()
     );
     let bytes = std::fs::read(out).expect("read overview output");
     assert!(
         bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"),
         "{}: output is not a Parquet file",
-        input.display()
+        input.to_string_lossy()
     );
     bytes
 }

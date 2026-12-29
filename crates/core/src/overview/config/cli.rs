@@ -302,12 +302,6 @@ impl<const FULL: bool> FromArgMatches for ConvertArgs<FULL> {
 }
 
 impl<const FULL: bool> ConvertArgs<FULL> {
-    pub fn plan_paths(&self) -> impl Iterator<Item = &std::path::Path> {
-        self.save_plan
-            .as_deref()
-            .into_iter()
-            .chain(self.plan.as_deref())
-    }
     /// Build core options from the explicitly supplied flags.
     ///
     ///
@@ -347,7 +341,7 @@ impl<const FULL: bool> ConvertArgs<FULL> {
         if self.syntax.magnitude_ladder.is_some() || self.syntax.entry_zoom.is_some() {
             options.entry_zoom = super::entry_zoom(
                 self.syntax.magnitude_ladder.as_deref(),
-                self.syntax.ladder_step,
+                (self.syntax.magnitude_ladder.is_some()).then_some(self.syntax.ladder_step),
                 self.syntax.entry_zoom.as_deref(),
             )?;
         }
@@ -554,7 +548,7 @@ pub struct PyramidArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
     #[command(flatten)]
@@ -593,7 +587,7 @@ pub struct ExportPmtilesArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 
@@ -609,6 +603,7 @@ pub struct OverviewArgs {
     /// `gs://` prefix, or omit it with `--files-from`.
     ///
     /// Quote a presigned or SAS URL; logs and saved plans redact its query.
+    /// The run refuses URLs with a user name or password.
     /// Directory and prefix walks skip names starting with `.` or `_`;
     /// `key=value` partition keys do not become columns.
     ///
@@ -668,7 +663,7 @@ pub struct OverviewArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 
@@ -682,6 +677,7 @@ pub struct TilesArgs {
     /// `gs://` prefix, or omit it with `--files-from`.
     ///
     /// Quote a presigned or SAS URL; logs and saved plans redact its query.
+    /// The run refuses URLs with a user name or password.
     /// Directory and prefix walks skip names starting with `.` or `_`;
     /// `key=value` partition keys do not become columns.
     ///
@@ -839,7 +835,7 @@ pub struct TilesArgs {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 

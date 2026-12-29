@@ -54,6 +54,7 @@ use std::collections::HashMap;
 #[cfg(doc)]
 use super::assign::AssignFeature;
 use super::assign::{AssignConfig, CellKey, FeatureKind, FeatureTable, LevelCells, Representation};
+use super::number::Number;
 use arrow_schema::DataType;
 use foldhash::fast::FixedState;
 use hashbrown::hash_table::HashTable;
@@ -146,7 +147,7 @@ pub struct ClusterEntry<'a> {
     pub point_count: i64,
     /// Finalized aggregate per [`AccumulateSpec`], parallel to the spec list.
     /// `None` = no non-null contributor; the winner's own (null) value stands.
-    pub aggregates: &'a [Option<f64>],
+    pub aggregates: &'a [Option<Number>],
     /// Members per `--cluster-categories` slot (#827), as
     /// [`CategoryCounts::as_slice`] gives them; empty when the option is off.
     /// They sum to `point_count` when it is on.
@@ -284,7 +285,7 @@ pub(crate) fn rank_categories(
 pub struct ClusterSums<'a> {
     /// Per [`AccumulateSpec`], the per-feature source values (parallel to
     /// `features`; `None` = null).
-    pub values: &'a [Vec<Option<f64>>],
+    pub values: &'a [Vec<Option<Number>>],
     /// The operators, parallel to `values`.
     pub ops: &'a [AccumulateOp],
     /// Per feature, its `--cluster-categories` slot (#827), or `None` when
@@ -301,7 +302,7 @@ pub struct ClusterTable {
     rows: Vec<usize>,
     point_counts: Vec<i64>,
     /// As many a cluster as there are specs.
-    aggregates: Vec<Option<f64>>,
+    aggregates: Vec<Option<Number>>,
     /// Where each cluster's `categories` end; none past the last that has any.
     category_ends: Vec<usize>,
     categories: Vec<(u32, i64)>,
@@ -313,7 +314,7 @@ impl ClusterTable {
         &mut self,
         row: usize,
         point_count: i64,
-        aggregates: impl IntoIterator<Item = Option<f64>>,
+        aggregates: impl IntoIterator<Item = Option<Number>>,
         categories: &[(u32, i64)],
     ) {
         debug_assert!(self.rows.last().is_none_or(|&last| last <= row));
@@ -483,7 +484,7 @@ pub fn build_cluster_tables(
     min_levels: &[u8],
     level_gsds: &[f64],
     config: &AssignConfig,
-    values: &[Vec<Option<f64>>],
+    values: &[Vec<Option<Number>>],
     ops: &[AccumulateOp],
 ) -> ClusterTables {
     build_cluster_tables_summing(
@@ -526,6 +527,8 @@ pub fn build_cluster_tables_summing(
     }
     let config = &config;
 
+    let exact = specs_past_f64(sums);
+
     // Non-canonical levels only: at the finest level every point is present,
     // every cluster is a singleton, and rows pass through verbatim.
     let coarse = level_gsds
@@ -548,6 +551,7 @@ pub fn build_cluster_tables_summing(
             cell_size,
             |p| usize::from(min_levels[p]) <= level,
             sums,
+            &exact,
         );
     }
     if unthinned && tables.iter().all(ClusterTable::is_empty) {
@@ -561,12 +565,28 @@ pub fn build_cluster_tables_summing(
     tables
 }
 
+/// Per spec, whether it adds up or picks integers that `f64` may round.
+fn specs_past_f64(sums: ClusterSums<'_>) -> Vec<bool> {
+    let largest = |(values, op): (&Vec<Option<Number>>, &AccumulateOp)| {
+        let ints = values.iter().flatten().filter_map(|v| v.int());
+        let sizes = ints.map(i128::unsigned_abs);
+        match op {
+            AccumulateOp::Sum => sizes.sum(),
+            AccumulateOp::Max | AccumulateOp::Min => sizes.max().unwrap_or(0),
+            AccumulateOp::Mean | AccumulateOp::PctCell => 0,
+        }
+    };
+    let specs = sums.values.iter().zip(sums.ops);
+    specs.map(|spec| largest(spec) > 1 << 53).collect()
+}
+
 /// The table of one level, whose rows are the points that are `present`.
 fn level_table(
     cells: &LevelCells<'_>,
     cell_size: f64,
     present: impl Fn(usize) -> bool,
     sums: ClusterSums<'_>,
+    exact: &[bool],
 ) -> ClusterTable {
     let features = cells.features;
     let points = || (0..features.len()).filter(|&p| features.kind(p) == FeatureKind::Point);
@@ -602,7 +622,7 @@ fn level_table(
     // point (#980), so a present row that absorbs none costs nothing. The
     // winner counts at its own position, whichever comes first, so a sum of
     // floats has one order.
-    let mut clusters = LevelClusters::new(sums);
+    let mut clusters = LevelClusters::new(sums, exact);
     for pos in points() {
         let winner = if present(pos) {
             pos
@@ -631,18 +651,24 @@ struct LevelClusters<'a> {
     point_counts: Vec<i64>,
     /// One an operator and slot.
     states: Vec<AggState>,
+    /// The specs whose aggregate is taken from `ints`.
+    exact: &'a [bool],
+    /// Parallel to `states`; empty when no spec is `exact`.
+    ints: Vec<i128>,
     /// Empty when the option is off.
     categories: Vec<CategoryCounts>,
 }
 
 impl<'a> LevelClusters<'a> {
-    fn new(sums: ClusterSums<'a>) -> Self {
+    fn new(sums: ClusterSums<'a>, exact: &'a [bool]) -> Self {
         Self {
             sums,
             slots: HashMap::default(),
             winners: Vec::new(),
             point_counts: Vec::new(),
             states: Vec::new(),
+            exact,
+            ints: Vec::new(),
             categories: Vec::new(),
         }
     }
@@ -655,6 +681,13 @@ impl<'a> LevelClusters<'a> {
         self.point_counts.push(0);
         self.states
             .extend(self.sums.ops.iter().map(|_| AggState::new()));
+        if self.exact.contains(&true) {
+            self.ints.extend(self.sums.ops.iter().map(|op| match op {
+                AccumulateOp::Max => i128::MIN,
+                AccumulateOp::Min => i128::MAX,
+                _ => 0,
+            }));
+        }
         if self.sums.categories.is_some() {
             self.categories.push(CategoryCounts::default());
         }
@@ -668,9 +701,16 @@ impl<'a> LevelClusters<'a> {
         self.point_counts[slot] += 1;
         let specs = self.sums.ops.len();
         let states = &mut self.states[slot * specs..(slot + 1) * specs];
-        for (state, values) in states.iter_mut().zip(self.sums.values) {
-            if let Some(v) = values[pos] {
-                state.add(v);
+        for (s, (state, values)) in states.iter_mut().zip(self.sums.values).enumerate() {
+            let Some(v) = values[pos] else { continue };
+            state.add(v.as_f64());
+            if let Some(v) = v.int().filter(|_| self.exact[s]) {
+                let int = &mut self.ints[slot * specs + s];
+                *int = match self.sums.ops[s] {
+                    AccumulateOp::Max => v.max(*int),
+                    AccumulateOp::Min => v.min(*int),
+                    _ => v + *int,
+                };
             }
         }
         if let Some(slots) = self.sums.categories {
@@ -685,6 +725,8 @@ impl<'a> LevelClusters<'a> {
             winners,
             point_counts,
             states,
+            exact,
+            ints,
             categories,
         } = self;
         drop(slots);
@@ -693,11 +735,18 @@ impl<'a> LevelClusters<'a> {
         let specs = sums.ops.len();
         let mut table = ClusterTable::default();
         for slot in order {
-            let states = &states[slot * specs..(slot + 1) * specs];
+            let aggregate = |s: usize| {
+                let at = slot * specs + s;
+                let rounded = states[at].finalize(sums.ops[s])?;
+                Some(match exact[s] {
+                    true => Number::from_int(ints[at]),
+                    false => Number::Float(rounded),
+                })
+            };
             table.push(
                 features.index(winners[slot]),
                 point_counts[slot],
-                states.iter().zip(sums.ops).map(|(s, &op)| s.finalize(op)),
+                (0..specs).map(aggregate),
                 categories.get(slot).map_or(&[], CategoryCounts::as_slice),
             );
         }
@@ -897,6 +946,10 @@ mod tests {
     }
     use super::*;
 
+    fn floats<const N: usize>(values: [Option<f64>; N]) -> Vec<Option<Number>> {
+        values.map(|v| v.map(Number::Float)).to_vec()
+    }
+
     /// [`nearest_present`] through a freshly built index, as
     /// [`level_table`] calls it.
     fn nearest_present_indexed(
@@ -1014,7 +1067,7 @@ mod tests {
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels = assignment.min_levels;
 
-        let vals = vec![vec![Some(10.0), Some(30.0), None, Some(20.0)]; 4];
+        let vals = vec![floats([Some(10.0), Some(30.0), None, Some(20.0)]); 4];
         let ops = [
             AccumulateOp::Sum,
             AccumulateOp::Max,
@@ -1028,7 +1081,7 @@ mod tests {
         assert_eq!(entry.point_count, 4);
         assert_eq!(
             entry.aggregates,
-            vec![Some(60.0), Some(30.0), Some(10.0), Some(20.0)]
+            floats([Some(60.0), Some(30.0), Some(10.0), Some(20.0)])
         );
     }
 
@@ -1041,7 +1094,7 @@ mod tests {
     /// `{1.0, +inf}` reporting `1.0` up top and `inf` at the bottom).
     ///
     /// The NaN is filed under `None` upstream, by
-    /// `convert::extract_numeric_values`; this pins what the aggregation then
+    /// `convert::extract_numbers`; this pins what the aggregation then
     /// makes of `{None, 1.0, +inf}`.
     #[test]
     fn nan_is_skipped_but_infinity_aggregates() {
@@ -1054,8 +1107,8 @@ mod tests {
         // Specs 0..3 read the source column {NaN, 1.0, +inf} as the extractor
         // hands it over; spec 4 is an all-finite {NaN, 1.0, 3.0} whose mean
         // pins the contributor COUNT, which `inf / n` cannot distinguish.
-        let mut vals = vec![vec![None, Some(1.0), Some(f64::INFINITY)]; 4];
-        vals.push(vec![None, Some(1.0), Some(3.0)]);
+        let mut vals = vec![floats([None, Some(1.0), Some(f64::INFINITY)]); 4];
+        vals.push(floats([None, Some(1.0), Some(3.0)]));
         let ops = [
             AccumulateOp::Sum,
             AccumulateOp::Max,
@@ -1073,13 +1126,13 @@ mod tests {
         );
         assert_eq!(
             entry.aggregates,
-            vec![
+            floats([
                 Some(f64::INFINITY), // sum: 1.0 + inf, the NaN contributes nothing
                 Some(f64::INFINITY), // max
                 Some(1.0),           // min: inf loses to the real value
                 Some(f64::INFINITY), // mean
                 Some(2.0),           // mean over 2 contributors, not 4/3 over 3
-            ],
+            ]),
             "the NaN is not a contributor (count = 2), the infinity is"
         );
     }
@@ -1128,7 +1181,7 @@ mod tests {
         let assignment = assign_levels(&table(&feats), &gsds, &cfg);
         let min_levels = assignment.min_levels;
 
-        let vals = vec![vec![Some(0.0), Some(0.0), Some(0.0), Some(8.0)]];
+        let vals = vec![floats([Some(0.0), Some(0.0), Some(0.0), Some(8.0)])];
         let tables = build_cluster_tables(
             &table(&feats),
             &min_levels,
@@ -1141,7 +1194,7 @@ mod tests {
         // Level 0: a single 4-point cluster with the exact source mean 2.0.
         let e0 = tables[0].get(0).expect("feature 0 wins level 0");
         assert_eq!(e0.point_count, 4);
-        assert_eq!(e0.aggregates, [Some(2.0)]);
+        assert_eq!(e0.aggregates, floats([Some(2.0)]));
 
         // Level 1: clump A collapses to one 3-point cluster (mean 0); the
         // clump-B point is its own singleton (absent from the table).
@@ -1152,7 +1205,7 @@ mod tests {
             .map(|(_, e)| e)
             .find(|e| e.point_count == 3)
             .expect("3-point cluster at level 1");
-        assert_eq!(e1.aggregates, [Some(0.0)]);
+        assert_eq!(e1.aggregates, floats([Some(0.0)]));
     }
 
     /// Per-level absorption: a feature absorbed at level 0 is a winner at
@@ -1375,13 +1428,13 @@ mod tests {
             point(3, 1020.0, 20.0),
         ];
         let min_levels = [0u8, 1, 1, 0, 1];
-        let vals: Vec<Option<f64>> = vec![
+        let vals = floats([
             Some(1.0),
             Some(10.0),
             Some(100.0),
             Some(1000.0),
             Some(10000.0),
-        ];
+        ]);
         let build = || {
             build_cluster_tables(
                 &table(&feats),
@@ -1797,8 +1850,8 @@ mod tests {
                 members
                     .iter()
                     .filter_map(|&m| values[m])
-                    .for_each(|v| state.add(v));
-                state.finalize(op)
+                    .for_each(|v| state.add(v.as_f64()));
+                state.finalize(op).map(Number::Float)
             });
             let mut counts = CategoryCounts::default();
             if let Some(slots) = sums.categories {
@@ -1857,7 +1910,7 @@ mod tests {
                 .collect();
             let features = table(&feats);
             let min_levels: Vec<u8> = rows.iter().map(|r| r.2).collect();
-            let values = vec![rows.iter().map(|r| r.4).collect::<Vec<_>>(); ops.len()];
+            let values = vec![rows.iter().map(|r| r.4.map(Number::Float)).collect::<Vec<_>>(); ops.len()];
             let slots: Vec<u32> = rows.iter().map(|r| r.5).collect();
             let sums = ClusterSums {
                 values: &values,
@@ -1879,7 +1932,7 @@ mod tests {
                 let want = reference_table(&features, &present, &config, gsd * factor, sums);
                 prop_assert_eq!(&tables[level], &want);
                 let bits = |t: &ClusterTable| -> Vec<_> {
-                    t.aggregates.iter().map(|a| a.map(f64::to_bits)).collect()
+                    t.aggregates.iter().map(|a| a.map(|a| a.as_f64().to_bits())).collect()
                 };
                 prop_assert_eq!(bits(&tables[level]), bits(&want));
 

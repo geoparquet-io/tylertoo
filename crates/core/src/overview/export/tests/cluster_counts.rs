@@ -253,6 +253,65 @@ fn capped(bytes: usize) -> ExportOptions {
     }
 }
 
+#[test]
+fn capped_cluster_counts_with_an_invisible_first_member() {
+    let tb = tile_box(TileCoord::new(512, 511, 10));
+    let hidden = geo::Polygon::new(
+        LineString::from(vec![
+            (0.05, 0.1),
+            (0.25, 0.1),
+            (0.25, 0.100_001),
+            (0.05, 0.1),
+        ]),
+        vec![],
+    );
+    let members = [
+        Geometry::from(hidden),
+        geo::Point::new(0.05, 0.2).into(),
+        geo::Point::new(0.1, 0.2).into(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(seq, geometry)| {
+        let geom = placed(&geometry);
+        let props = if seq == 0 {
+            vec![]
+        } else {
+            vec![(Arc::from("point_count"), PropertyValue::Int(1))]
+        };
+        Member {
+            key: tile_key(512, 511, 10),
+            seq: seq as u64,
+            rank: point_rank(seq as u64),
+            bbox: GapBox::of(&geom),
+            geom,
+            props: SharedProps::new(props),
+            id: None,
+            layer: 0,
+        }
+    })
+    .collect::<Vec<_>>();
+    let columns = ClusterColumns {
+        count: "point_count".into(),
+        aggregates: vec![("point_count".into(), AccumulateOp::Sum)],
+    };
+    let opts = capped(1);
+    let mut encoding = TileEncoding::single(&opts);
+    encoding.counted = Some(&columns);
+    let diagnostics = crate::diagnostics::Diagnostics::silent();
+    assert_eq!(order_to_drop(&members)[0], 0);
+    assert!(!members[0].encode(&tb, opts.extent, &diagnostics).shows());
+    let tile = drop_to_fit(&test_gzip_cache(), &members, &tb, &encoding, &diagnostics);
+    assert_eq!(tile.features, 1);
+    assert_eq!(tile.valve.over_limit, 1);
+    assert!(tile.valve.passes <= valve::MAX_DROP_PASSES);
+    let decoded = crate::vector_tile::Tile::decode(tile.data.as_slice()).unwrap();
+    let layer = &decoded.layers[0];
+    let tags = &layer.features[0].tags;
+    assert_eq!(layer.keys[tags[0] as usize], "point_count");
+    assert_eq!(number(&layer.values[tags[1] as usize]), 2.0);
+}
+
 /// `n` points around a few places, some of them on tile edges.
 fn towns(n: usize) -> Vec<Point> {
     let place = |i: usize| [(0.0, 0.0), (45.0, 40.0), (-120.0, -30.0)][i % 3];

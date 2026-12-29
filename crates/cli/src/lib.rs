@@ -9,9 +9,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanCount};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, Ordering};
-use tylertoo_core::internal::atomic_output::canonical_key;
 use tylertoo_core::internal::error::{Classify, ErrorKind};
-use tylertoo_core::internal::input::redact_query;
+use tylertoo_core::internal::input::{redact_path, redact_query};
 use tylertoo_core::internal::overview::auto_zoom::MaxZoom;
 use tylertoo_core::internal::overview::config::cli::{
     export_options, overview_options, pyramid_options, tiles_export_defaults, tiles_options,
@@ -20,6 +19,7 @@ use tylertoo_core::internal::overview::config::cli::{
 
 use tylertoo_core::internal::overview::config::{self, OutputKind};
 use tylertoo_core::internal::overview::tiles::{self, sharded, TilesOptions};
+use tylertoo_core::internal::path_roles::PathRoles;
 use tylertoo_core::MemoryProfile;
 use tylertoo_core::TilesetMetadata as TilesetMetadataArgs;
 
@@ -242,7 +242,7 @@ pub struct MergeArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 }
@@ -302,7 +302,7 @@ struct DecodeArgs {
     #[arg(long, value_name = "PATH")]
     report: Option<PathBuf>,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never a file the run reads.
     #[arg(short, long)]
     force: bool,
 
@@ -324,7 +324,7 @@ struct BakeArgs {
     #[arg(value_name = "ARCHIVE", required_unless_present = "strip")]
     archive: Option<PathBuf>,
 
-    /// Output GeoParquet file.
+    /// Output GeoParquet file. With `--force` it may be the input itself.
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
 
@@ -332,7 +332,7 @@ struct BakeArgs {
     #[arg(long, conflicts_with = "archive")]
     strip: bool,
 
-    /// Overwrite the output if it exists.
+    /// Overwrite the output if it exists, but never ARCHIVE.
     #[arg(short, long)]
     force: bool,
 }
@@ -368,7 +368,7 @@ pub struct ShardPlanArgs {
     #[arg(long, value_name = "ZOOM", default_value_t = tiles::sharded::DEFAULT_PIVOT)]
     pub pivot: u8,
 
-    /// Overwrite an existing plan at `--output`.
+    /// Overwrite an existing plan at `--output`, but never a file the run reads.
     #[arg(short, long)]
     pub force: bool,
 }
@@ -458,6 +458,13 @@ struct ServeArgs {
     cors: Vec<String>,
 }
 
+/// The command line, for a test to go through its options.
+#[doc(hidden)]
+#[must_use]
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
 /// Run the CLI on `argv` (program name first) and return its exit status,
 /// one of those in [`EXIT_STATUS_HELP`].
 ///
@@ -502,9 +509,10 @@ where
     // Backward-compatible bare invocation: `tylertoo input.parquet out.pmtiles`
     // is rewritten to `tylertoo tiles input.parquet out.pmtiles` when the first
     // positional token is not a known subcommand (and not --help/--version).
-    let cli = match Cli::try_parse_from(rewrite_bare_args(argv)) {
+    let argv = rewrite_bare_args(argv);
+    let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
-        Err(e) => return clap_exit(&e),
+        Err(e) => return clap_exit(&e, &argv),
     };
 
     // Set the allocator policy before starting workers or pipeline work. The
@@ -521,10 +529,11 @@ where
             let mut command = Cli::command();
             command.build();
             if let Some(tiles) = command.find_subcommand_mut("tiles") {
-                return clap_exit(&tiles.error(
+                let e = tiles.error(
                     clap::error::ErrorKind::ArgumentConflict,
                     "--quiet and --verbose cannot be used together",
-                ));
+                );
+                return clap_exit(&e, &argv);
             }
         }
     }
@@ -570,23 +579,51 @@ where
         // #779: an option core refused before any work is a usage error,
         // like clap's: exit 2, the message alone (it names no failed step).
         Err(e) if exit_status(error_kind(&e)) == 2 => {
-            eprintln!("Error: {e:#}");
+            eprintln!("Error: {}", hide_secrets(&format!("{e:#}"), &argv));
             2
         }
         // What a `main` returning this `Err` prints: the chain, `Caused by:`.
         Err(e) => {
             use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "Error: {e:?}");
+            let shown = hide_secrets(&format!("{e:?}"), &argv);
+            let _ = writeln!(std::io::stderr(), "Error: {shown}");
             1
         }
     }
 }
 
 /// Print a clap error (or `--help`/`--version`) as `Error::exit` does,
-/// returning its status instead of exiting.
-fn clap_exit(e: &clap::Error) -> u8 {
-    let _ = e.print();
+/// returning its status instead of exiting. A URL among `argv` that it repeats
+/// is redacted, which costs the colors.
+fn clap_exit(e: &clap::Error, argv: &[std::ffi::OsString]) -> u8 {
+    let plain = e.render().to_string();
+    let shown = hide_secrets(&plain, argv);
+    if shown == plain {
+        let _ = e.print();
+    } else {
+        eprint!("{shown}");
+    }
     u8::try_from(e.exit_code()).unwrap_or(2)
+}
+
+/// `text` with each URL in `argv` as [`redact_query`] shows it, and without
+/// what that hides where an option's parser cut the URL up.
+fn hide_secrets(text: &str, argv: &[std::ffi::OsString]) -> String {
+    let mut text = text.to_owned();
+    for arg in argv {
+        let arg = arg.to_string_lossy();
+        let Some(at) = arg.find("://") else { continue };
+        let shown = redact_query(&arg);
+        text = text.replace(&arg[at..], &shown[at..]);
+        for piece in arg[at..].split(|c| ":/?#&=@,".contains(c)) {
+            // shortcut: a piece of a cut-up URL under 4 bytes stays, as it
+            // would match other words; quote-aware if one ever matters.
+            if piece.len() >= 4 && !shown.contains(piece) {
+                text = text.replace(piece, "<redacted>");
+            }
+        }
+    }
+    text
 }
 
 /// The kind core gives the first of its errors in `e`'s chain (#438), or
@@ -715,7 +752,7 @@ impl InputSpec {
     fn display(&self) -> String {
         match self {
             InputSpec::Path(p) => redact_query(&p.to_string_lossy()).into_owned(),
-            InputSpec::Manifest(p) => format!("--files-from {}", p.display()),
+            InputSpec::Manifest(p) => format!("--files-from {}", redact_path(p)),
         }
     }
 
@@ -760,7 +797,7 @@ fn resolve_io(
                 "--files-from conflicts with the positional INPUT: got both the \
                  manifest and {:?}; pass only the OUTPUT ({:?})",
                 redact_query(&input.to_string_lossy()),
-                output
+                redact_path(output)
             ),
             (None, _) => {
                 anyhow::bail!("missing OUTPUT (usage: --files-from <PATH> OUTPUT)")
@@ -783,7 +820,7 @@ fn resolve_io_for_planning(
             "--files-from conflicts with the positional INPUT: got both {} and the manifest \
              {}; pass one",
             redact_query(&i.to_string_lossy()),
-            m.display()
+            redact_path(&m)
         ),
         // Unreachable via clap (`required_unless_present`), kept for direct
         // callers/tests.
@@ -1035,7 +1072,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
         args.output.is_none(),
         "--plan-only writes no PMTiles archive, so it takes no OUTPUT: got {}. \
          The plan goes to --save-plan; drop the output path",
-        args.output.as_ref().expect("checked").display()
+        redact_path(args.output.as_ref().expect("checked"))
     );
     let spec = resolve_io_for_planning(args.input.clone(), args.files_from.clone())?;
 
@@ -1075,7 +1112,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
     say!("  input:  {}", spec.display());
     say!(
         "  plan:   {} ({})",
-        save_plan.display(),
+        redact_path(&save_plan),
         HumanBytes(report.plan_bytes)
     );
     say!(
@@ -1147,13 +1184,13 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
     if shard.is_some() {
         say!(
             "  next:   give this plan to every data shard with --plan {}",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     } else if let Some(column) = &options.layer_column {
         say!(
             "  next:   replay this plan in an unsharded run (`tiles --layer-column {column} \
              --plan {}`). For a sharded build, re-run with --shard coarse --shard-plan",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     } else {
         // No cut digest in the fingerprint, so a data shard (which presents
@@ -1164,7 +1201,7 @@ fn run_plan_only(args: TilesArgs) -> Result<()> {
              `overview --plan {0}`). It records no shard plan, so a fleet's data shards \
              refuse it: for a fleet, re-run with --shard coarse --shard-plan <the fleet's \
              shard plan>",
-            save_plan.display()
+            redact_path(&save_plan)
         );
     }
     Ok(())
@@ -1216,28 +1253,31 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         args.files_from.clone(),
     )?;
 
+    let mut tiles_options = tiles_options(&args)?;
+    let input = tiles_input(&spec);
+    let sharded = args.shards.map(|shards| sharded::ShardedOptions {
+        shards,
+        pivot_zoom: args.pivot,
+        dir: args.shard_dir.clone(),
+    });
+    let roles = match &sharded {
+        Some(sharded) => sharded::path_roles(&input, &output, &tiles_options, sharded),
+        None => tiles_options.path_roles(&input, Some(&output)),
+    }
+    .reads("--shard-plan", args.shard_plan.as_ref());
+    check_paths(roles, args.report.as_deref())?;
     config::check_output(&output, OutputKind::Pmtiles, args.force)?;
-    let named: Vec<&Path> = [output.as_path(), spec.path()]
-        .into_iter()
-        .chain(args.keep_overview.as_deref())
-        .chain(args.bake.as_deref())
-        .chain(args.shard_plan.as_deref())
-        .chain(args.tuning.plan_paths())
-        .collect();
-    preflight_report(args.report.as_deref(), &named)?;
 
     // #433/#779: the whole configuration is checked before the convert,
     // which on a large input runs for minutes before the export would
     // otherwise refuse a knob; core re-checks inside the facade.
-    let mut tiles_options = tiles_options(&args)?;
     if let Some(bake) = &tiles_options.bake {
         config::check_output(bake, OutputKind::GeoParquet, args.force)?;
     }
     resolve_tiles_job(&args, &spec, &mut tiles_options)?;
     let squares = makes_placeholder_squares(&tiles_options.convert);
-    let input = tiles_input(&spec);
-    if let Some(shards) = args.shards {
-        return run_sharded(&args, shards, &input, &output, &tiles_options);
+    if let Some(sharded) = sharded {
+        return run_sharded(&args, &sharded, &input, &output, &tiles_options);
     }
 
     // #314: the disk cost of the one-shot facade must not be silent — name
@@ -1250,7 +1290,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         fn overview_written(&mut self, intermediate: &IntermediateOverview, c: &ConvertReport) {
             say!(
                 "  intermediate overview: {} ({}{})",
-                intermediate.path.display(),
+                redact_path(&intermediate.path),
                 HumanBytes(intermediate.bytes),
                 if intermediate.retained {
                     ", retained"
@@ -1285,7 +1325,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                 say!(
                     "✓ shard {} owns no input rows; wrote an empty archive at {}",
                     info.role,
-                    output.display()
+                    redact_path(&output)
                 );
                 say!(
                     "  z{}..z{} declared, 0 tiles. This is normal for a cut whose data is \
@@ -1306,7 +1346,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                         format_number(info.total_tiles as u64),
                         info.min_zoom,
                         info.max_zoom,
-                        output.display(),
+                        redact_path(&output),
                         info.why
                     );
                     print_diagnostics(&info.diagnostics);
@@ -1316,7 +1356,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
                     "✓ coarse job has no features at z{}..z{}; wrote an empty archive at {}",
                     info.min_zoom,
                     info.max_zoom,
-                    output.display()
+                    redact_path(&output)
                 );
                 say!(
                     "  Every feature first appears at or past the pivot z{}, so the data shards \
@@ -1418,7 +1458,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
 
 fn say_baked(bake: Option<&Path>) {
     if let Some(bake) = bake {
-        say!("✓ Baked the archive into {}", bake.display());
+        say!("✓ Baked the archive into {}", redact_path(bake));
     }
 }
 
@@ -1461,8 +1501,8 @@ fn print_layered(report: &tylertoo_core::LayeredReport, input: &str, output: &st
 
 fn write_report(path: &Path, report: &impl serde::Serialize) -> Result<()> {
     tylertoo_core::internal::diagnostics::write_report(path, report)
-        .with_context(|| format!("failed to write report to {}", path.display()))?;
-    say!("  report written to {}", path.display());
+        .with_context(|| format!("failed to write report to {}", redact_path(path)))?;
+    say!("  report written to {}", redact_path(path));
     Ok(())
 }
 
@@ -1478,17 +1518,12 @@ fn print_diagnostics<'a>(
 /// `tiles --shards N` (#548).
 fn run_sharded(
     args: &TilesArgs,
-    shards: usize,
+    sharded: &sharded::ShardedOptions,
     input: &tiles::TilesInput,
     output: &Path,
     options: &TilesOptions,
 ) -> Result<()> {
-    let sharded = sharded::ShardedOptions {
-        shards,
-        pivot_zoom: args.pivot,
-        dir: args.shard_dir.clone(),
-    };
-    let prepared = sharded::prepare(input, output, options, &sharded)?;
+    let prepared = sharded::prepare(input, output, options, sharded)?;
     if args.shard_prepare {
         print_fleet(&prepared);
         return Ok(());
@@ -1511,8 +1546,9 @@ fn run_sharded(
     };
     let report = sharded::build(prepared, &program, &mut Printer)?;
     say!(
-        "✓ Built {} from {shards} data shard(s): {} tiles across z{}..z{} in {:.2}s",
+        "✓ Built {} from {} data shard(s): {} tiles across z{}..z{} in {:.2}s",
         output.file_name().unwrap_or_default().to_string_lossy(),
+        sharded.shards,
         format_number(report.merge.tiles_total),
         report.merge.min_zoom,
         report.merge.max_zoom,
@@ -1527,7 +1563,7 @@ fn run_sharded(
 
 /// The commands that run `prepared` on a Slurm cluster.
 fn print_fleet(prepared: &sharded::Prepared) {
-    let dir = prepared.dir().display().to_string();
+    let dir = redact_path(prepared.dir());
     let last = prepared.cut().shards() - 1;
     say!("✓ Prepared {dir}. Every job reads it, so it must be on shared storage.");
     say!("  On Slurm, with the resources each job needs added to its sbatch:");
@@ -1569,7 +1605,7 @@ fn run_shard_job(args: &ShardJobArgs) -> Result<()> {
         sharded::JobOutcome::Merged(merge, output) => say!(
             "✓ Merged {} archives into {}: {} tiles across z{}..z{}",
             merge.inputs,
-            output.display(),
+            redact_path(&output),
             format_number(merge.tiles_total),
             merge.min_zoom,
             merge.max_zoom
@@ -1589,14 +1625,11 @@ fn run_overview(args: OverviewArgs) -> Result<()> {
     // #427: refuse an existing output (without --force) before any work. The
     // overview itself is written to a sibling and renamed over OUTPUT at the
     // end, so an interrupted run leaves a previous file intact either way.
-    config::check_output(&output, OutputKind::GeoParquet, args.force)?;
-    let named: Vec<&Path> = [output.as_path(), spec.path()]
-        .into_iter()
-        .chain(args.tuning.plan_paths())
-        .collect();
-    preflight_report(args.report.as_deref(), &named)?;
-
     let options = overview_options(&args)?;
+    let roles = (options.path_roles().input(&tiles_input(&spec))).writes("OUTPUT", [&output]);
+    check_paths(roles, args.report.as_deref())?;
+    config::check_output(&output, OutputKind::GeoParquet, args.force)?;
+
     // #779: every rule that needs no input. `--max-zoom auto` is estimated
     // by the conversion over its own source (#444, #788).
     options.validate()?;
@@ -1652,9 +1685,9 @@ fn run_validate(args: ValidateArgs) -> Result<()> {
     require_single_local_file(&args.file, "validate")?;
 
     let report = validate_file(&args.file)
-        .map_err(|e| anyhow::anyhow!("could not open '{}': {e}", args.file.display()))?;
+        .map_err(|e| anyhow::anyhow!("could not open '{}': {e}", redact_path(&args.file)))?;
 
-    println!("Validating {}", args.file.display());
+    println!("Validating {}", redact_path(&args.file));
     for check in &report.checks {
         let mark = if check.passed { "PASS" } else { "FAIL" };
         println!("  [{mark}] {}: {}", check.name, check.message);
@@ -1710,7 +1743,7 @@ fn require_single_local_file(input: &std::path::Path, subcommand: &str) -> Resul
         "`tylertoo {subcommand}` reads a single local file, but {} is {kind}; \
          multi-partition input (directories, globs, s3://gs:// prefixes, \
          --files-from) is supported by the `overview` and `tiles` subcommands",
-        input.display()
+        redact_path(input)
     );
 }
 
@@ -1732,8 +1765,11 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
 
     // #427: refuse an existing output (without --force) and a bad option
     // before the input is even looked at. The option rules are core's.
+    let roles = PathRoles::default()
+        .reads("INPUT", [&args.input])
+        .archive("OUTPUT", &args.output);
+    check_paths(roles, args.report.as_deref())?;
     config::check_output(&args.output, OutputKind::Pmtiles, args.force)?;
-    preflight_report(args.report.as_deref(), &[&args.output, &args.input])?;
     let opts = export_options(&args)?;
     opts.validate()?;
     reject_files_from(args.files_from.as_ref(), "export-pmtiles")?;
@@ -1741,8 +1777,8 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
 
     say!(
         "Exporting {} → {}",
-        args.input.display(),
-        args.output.display()
+        redact_path(&args.input),
+        redact_path(&args.output)
     );
     let report =
         export_pmtiles(&args.input, &args.output, &opts).map_err(|e| step_failed("export", e))?;
@@ -1814,20 +1850,21 @@ fn run_export_pmtiles(args: ExportPmtilesArgs) -> Result<()> {
 /// Run `tylertoo pyramid`: merge per-band PMTiles archives into one (thin
 /// facade over `tylertoo_core::internal::pyramid::merge_bands`).
 fn run_pyramid(args: PyramidArgs) -> Result<()> {
-    use tylertoo_core::internal::pyramid::{build_pyramid, parse_bands};
-
-    // #452: the archive is created only after every band is tiled.
-    config::check_output(&args.output, OutputKind::Pmtiles, args.force)?;
-    preflight_report(args.report.as_deref(), &[&args.output])?;
-
-    // #779: the option rules, before any band is tiled.
-    let opts = pyramid_options(&args)?;
-    opts.validate()?;
+    use tylertoo_core::internal::pyramid::{build_pyramid, parse_bands, path_roles};
 
     // Spec parsing, band-set validation and the band-input existence check
     // (with its stripped-`=LAYER` hint) all live in core (#445).
     let bands = parse_bands(&args.bands)
-        .map_err(|message| config::ConfigError::invalid_spec("--band", message))?;
+        .map_err(|message| config::ConfigError::invalid_spec("--band", message));
+    let named = bands.as_deref().unwrap_or_default();
+    check_paths(path_roles(named, &args.output), args.report.as_deref())?;
+    // #452: the archive is created only after every band is tiled.
+    config::check_output(&args.output, OutputKind::Pmtiles, args.force)?;
+
+    // #779: the option rules, before any band is tiled.
+    let opts = pyramid_options(&args)?;
+    opts.validate()?;
+    let bands = bands?;
 
     let report =
         build_pyramid(&bands, &args.output, &opts).map_err(|e| step_failed("pyramid build", e))?;
@@ -1848,7 +1885,7 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     say!(
         "✓ Built {} band(s) → {} ({} tiles)",
         bands.len(),
-        args.output.display(),
+        redact_path(&args.output),
         format_number(report.total_tiles as u64)
     );
     if let Some(path) = &args.report {
@@ -1857,27 +1894,16 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     Ok(())
 }
 
-/// `--report` preflight (#452): the report is written when the run ends, so
-/// a bad path would otherwise throw the finished run away. It is rewritten
-/// in place, so an existing report must itself be writable. It must not be
-/// any of `others` (the paths the command line names for the run to write
-/// or read): written last, it would replace the finished output, or the
-/// source data, with JSON. Only those paths are compared, not the files a
-/// directory, glob or `--files-from` input expands to.
-fn preflight_report(report: Option<&Path>, others: &[&Path]) -> Result<()> {
-    let Some(path) = report else {
-        return Ok(());
-    };
-    let key = canonical_key(path);
-    if let Some(other) = others.iter().find(|o| canonical_key(o) == key) {
-        anyhow::bail!(
-            "--report {} is the same file as {}; the report would overwrite it",
-            path.display(),
-            other.display()
-        );
+/// Core's rule over the paths of a run, with this CLI's `--report` among them.
+/// The report is written in place when the run ends, so a bad path is refused
+/// here rather than there (#452).
+fn check_paths(roles: PathRoles, report: Option<&Path>) -> Result<()> {
+    roles.writes("--report", report).check()?;
+    if let Some(path) = report {
+        tylertoo_core::internal::atomic_output::check_writable_in_place(path)
+            .map_err(|e| anyhow::anyhow!("--report: {e}"))?;
     }
-    tylertoo_core::internal::atomic_output::check_writable_in_place(path)
-        .map_err(|e| anyhow::anyhow!("--report: {e}"))
+    Ok(())
 }
 
 /// Run `tylertoo merge`: several disjoint PMTiles archives → one (thin facade
@@ -1893,6 +1919,8 @@ fn run_shard_plan(args: ShardPlanArgs) -> Result<()> {
     let spec = resolve_io_for_planning(args.input, args.files_from)?;
     // Every job of a fleet must be given the SAME shard plan, so replacing
     // one mid-build silently re-cuts the tile space: --force to overwrite.
+    let roles = PathRoles::of(&tiles_input(&spec)).writes("--output", [&args.output]);
+    check_paths(roles, None)?;
     config::check_output(&args.output, OutputKind::ShardPlan, args.force)?;
 
     let source = resolve_convert_source(&spec)?;
@@ -1943,15 +1971,15 @@ fn run_shard_plan(args: ShardPlanArgs) -> Result<()> {
             plan.shards(),
         );
     }
-    say!("\n✓ wrote {}", args.output.display());
+    say!("\n✓ wrote {}", redact_path(&args.output));
     say!(
         "\nNext:\n  \
          tylertoo tiles {input_label} coarse.pmtiles --shard coarse --shard-plan {} --save-plan convert.plan\n  \
          tylertoo tiles {input_label} shard-$i.pmtiles --shard $i/{} --shard-plan {} --plan convert.plan\n  \
          tylertoo merge out.pmtiles coarse.pmtiles shard-*.pmtiles",
-        args.output.display(),
+        redact_path(&args.output),
         plan.shards(),
-        args.output.display(),
+        redact_path(&args.output),
     );
     Ok(())
 }
@@ -1964,34 +1992,18 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     // not exist, or an output whose parent is missing or read-only, would
     // otherwise surface only at the end. This mirrors `--work-dir`, which
     // fails fast because the writer creates its spool file up front.
+    let roles = PathRoles::default()
+        .reads("INPUT", &args.inputs)
+        .archive("OUTPUT", &args.output);
+    check_paths(roles, args.report.as_deref())?;
     config::check_output(&args.output, OutputKind::Pmtiles, args.force)?;
-    let written_or_read: Vec<&Path> = std::iter::once(args.output.as_path())
-        .chain(args.inputs.iter().map(PathBuf::as_path))
-        .collect();
-    preflight_report(args.report.as_deref(), &written_or_read)?;
 
     // Name a missing input here rather than letting the reader fail later
     // with a bare "No such file or directory" and no path. Every input is a
     // local archive read by offset, so `exists()` has a useful answer for all
     // of them — unlike `pyramid`'s bands, which may be globs or URLs.
-    //
-    // The input/output comparison is on canonical paths: `merge out.pmtiles
-    // ./out.pmtiles shard.pmtiles` walked straight past a `PathBuf` equality
-    // test. All the reads complete before `finalize` creates the output, so
-    // the merge itself would have succeeded — and silently destroyed the
-    // input it had just consumed, which is worse than a failed merge.
-    let out_key = canonical_key(&args.output);
-    for input in &args.inputs {
-        if !input.exists() {
-            anyhow::bail!("input archive not found: {}", input.display());
-        }
-        if canonical_key(input) == out_key {
-            anyhow::bail!(
-                "{} is both an input and the output; the merge would read it and then \
-                 overwrite it, destroying the input",
-                input.display()
-            );
-        }
+    if let Some(input) = args.inputs.iter().find(|input| !input.exists()) {
+        anyhow::bail!("input archive not found: {}", redact_path(input));
     }
 
     if args.inputs.len() < 2 {
@@ -2006,11 +2018,12 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     say!(
         "Merging {} archive(s) → {}",
         args.inputs.len(),
-        args.output.display()
+        redact_path(&args.output)
     );
     let opts = MergeOptions {
         work_dir: args.work_dir.clone(),
         metadata: args.publication.clone(),
+        build_zooms: None,
     };
     let report =
         merge_shards(&args.inputs, &args.output, &opts).map_err(|e| step_failed("merge", e))?;
@@ -2054,6 +2067,10 @@ fn run_merge(args: MergeArgs) -> Result<()> {
 
 /// Run `tylertoo bake`, and `bake --strip`.
 fn run_bake(args: &BakeArgs) -> Result<()> {
+    let roles = PathRoles::default()
+        .reads("ARCHIVE", &args.archive)
+        .writes("--output", [&args.output]);
+    check_paths(roles, None)?;
     config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
     require_single_local_file(&args.input, "bake")?;
     let report = match &args.archive {
@@ -2066,8 +2083,8 @@ fn run_bake(args: &BakeArgs) -> Result<()> {
     let verb = if args.strip { "Stripped" } else { "Baked" };
     say!(
         "✓ {verb} {} → {} ({} archive at byte {}, {} written)",
-        args.input.display(),
-        args.output.display(),
+        redact_path(&args.input),
+        redact_path(&args.output),
         HumanBytes(report.archive.length),
         format_number(report.archive.offset),
         HumanBytes(report.output_bytes)
@@ -2081,8 +2098,11 @@ fn run_decode(args: DecodeArgs) -> Result<()> {
     use tylertoo_core::internal::decode::{decode_pmtiles, DecodeOptions};
 
     // #427: refuse an existing output (without --force) before any work.
+    let roles = PathRoles::default()
+        .reads("INPUT", [&args.input])
+        .writes("OUTPUT", [&args.output]);
+    check_paths(roles, args.report.as_deref())?;
     config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
-    preflight_report(args.report.as_deref(), &[&args.output, &args.input])?;
     reject_files_from(args.files_from.as_ref(), "decode")?;
     require_single_local_file(&args.input, "decode")?;
 
@@ -2101,11 +2121,11 @@ fn run_decode(args: DecodeArgs) -> Result<()> {
 
     say!(
         "Decoding {} → {}",
-        args.input.display(),
-        args.output.display()
+        redact_path(&args.input),
+        redact_path(&args.output)
     );
     let report = decode_pmtiles(&args.input, &args.output, &options)
-        .with_context(|| format!("decode failed for {}", args.input.display()))?;
+        .with_context(|| format!("decode failed for {}", redact_path(&args.input)))?;
 
     match report.zoom_range {
         Some((lo, hi)) => say!("  zooms z{lo}..z{hi}, layers: {}", report.layers.join(", ")),
@@ -2161,19 +2181,19 @@ fn run_stats(args: StatsArgs) -> Result<()> {
         if parquet {
             anyhow::anyhow!(
                 "{} is not a PMTiles v3 archive: {e}",
-                args.archive.display()
+                redact_path(&args.archive)
             )
         } else if not_pmtiles {
             anyhow::anyhow!(
                 "{} is not a PMTiles v3 archive (missing the PMTiles magic): {e}",
-                args.archive.display()
+                redact_path(&args.archive)
             )
         } else {
-            anyhow::anyhow!("could not open {}: {e}", args.archive.display())
+            anyhow::anyhow!("could not open {}: {e}", redact_path(&args.archive))
         }
     })?;
     let report = compute_stats(&archive, args.largest, args.layers)
-        .map_err(|e| anyhow::anyhow!("stats failed for {}: {e}", args.archive.display()))?;
+        .map_err(|e| anyhow::anyhow!("stats failed for {}: {e}", redact_path(&args.archive)))?;
 
     if args.json {
         let json = serde_json::to_string_pretty(&report)
@@ -3237,6 +3257,11 @@ mod tests {
                 &["--no-simple-clip-fastpath"][..],
                 "--no-simple-clip-fastpath",
             ),
+            (
+                &["--max-zoom-simplify-factor", "2"][..],
+                "--max-zoom-simplify-factor",
+            ),
+            (&["--temp-compression", "zstd"][..], "--temp-compression"),
             (&["--tile-buffer", "4"][..], "--tile-buffer"),
             (&["--partition-wave", "4"][..], "--partition-wave"),
             (&["--feature-order", "pop:desc"][..], "--feature-order"),
@@ -3248,6 +3273,7 @@ mod tests {
             ),
             (&["--report", "r.json"][..], "--report"),
             (&["--keep-overview", "o.parquet"][..], "--keep-overview"),
+            (&["--bake", "b.parquet"][..], "--bake"),
             (&["--tile-range", "21..40"][..], "--tile-range"),
             (&["--force"][..], "--force"),
         ] {

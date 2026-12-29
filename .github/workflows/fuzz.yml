@@ -1,4 +1,5 @@
-# Nightly Fuzz — cargo-fuzz (libFuzzer) on the untrusted-bytes parsers.
+# Nightly Fuzz — cargo-fuzz (libFuzzer) on the untrusted-bytes parsers, and
+# the pipeline properties with many more cases than a pull request runs.
 #
 # Purpose: every reader in tylertoo-core that consumes third-party bytes gets
 # five minutes of libFuzzer each, every night, seeded from
@@ -11,7 +12,12 @@
 # here touches the per-PR build. One matrix job per target keeps a crash in
 # one parser from hiding the others' results; the `notify` job then opens or
 # updates a single pinned `fuzz` issue when any target failed, following the
-# retired mutation workflow pattern.
+# retired mutation workflow pattern. A job that broke before it fuzzed (an
+# install step, a lost runner) goes to an issue of its own.
+#
+# The `properties` job runs the pipeline properties (archive, route, shard,
+# layout, pass 2, valve, and the Python ones) on fresh seeds, and every pair of
+# `tiles` options. It files its own issue.
 #
 # A crash uploads fuzz/artifacts/<target>/ (the reproducer input) as a job
 # artifact. Minimize it with `cargo +nightly fuzz tmin <target> <artifact>`
@@ -80,6 +86,7 @@ jobs:
           - world_geometry
           - decompress
           - cli_args
+          - mask_geojson
           # Re-enabled by #779 F5 (#683, #684, #687, #690).
           - overview_file
           - plan_file
@@ -139,15 +146,35 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      # What earlier nights found, minimised by them. A new entry a night,
+      # since a cache entry cannot be written twice.
+      - name: Restore the found corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/found/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Build ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          mkdir -p "found/$TARGET"
+          cargo "+$NIGHTLY" fuzz build "$TARGET" \
+            ${FEATURES:+--features "$FEATURES"} \
+            --target x86_64-unknown-linux-gnu
+        working-directory: fuzz
+
+      # `notify` tells a crash from an infrastructure failure by this name.
       - name: Fuzz ${{ matrix.target }}
         id: fuzz
         env:
           TARGET: ${{ matrix.target }}
           FEATURES: ${{ matrix.features }}
           MAX_TOTAL_TIME: ${{ inputs.max_total_time || '300' }}
-        # The corpus dir is the committed seeds plus whatever this run
-        # discovers; it is not persisted between runs (a seed worth keeping
-        # is committed by hand). -timeout bounds one input, so a single slow
+        # libFuzzer writes what it discovers to the first directory and only
+        # reads the committed seeds. -timeout bounds one input, so a single slow
         # case is a reported timeout rather than a job that never ends.
         # --target is explicit because the prebuilt cargo-fuzz from
         # install-action is musl-linked and defaults to the triple it was
@@ -156,11 +183,36 @@ jobs:
         run: |
           cargo "+$NIGHTLY" fuzz run "$TARGET" \
             ${FEATURES:+--features "$FEATURES"} \
-            --target x86_64-unknown-linux-gnu -- \
+            --target x86_64-unknown-linux-gnu \
+            "found/$TARGET" "corpus/$TARGET" -- \
             -max_total_time="$MAX_TOTAL_TIME" \
             -timeout=60 \
             -rss_limit_mb=2048
         working-directory: fuzz
+
+      # Without this the corpus grows every night. A crash keeps last
+      # night's corpus.
+      - name: Minimise the found corpus
+        id: cmin
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          TARGET: ${{ matrix.target }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          cargo "+$NIGHTLY" fuzz cmin "$TARGET" \
+            ${FEATURES:+--features "$FEATURES"} \
+            --target x86_64-unknown-linux-gnu \
+            "found/$TARGET"
+          du -sh "found/$TARGET"
+        working-directory: fuzz
+
+      - name: Save the found corpus
+        if: steps.cmin.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/found/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload crash artifacts
         if: failure() && steps.fuzz.outcome == 'failure'
@@ -191,6 +243,107 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  properties:
+    name: Pipeline properties (many cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      issues: write
+    env:
+      # A failure prints and saves its shrunk case; this seed replays the run.
+      PROPTEST_RNG_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The binding's properties read tests/fixtures/realdata.
+      - name: Download test fixtures
+        run: gh release download fixtures-v1 --dir tests/fixtures/realdata/ --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Verify test fixtures
+        run: scripts/ci/verify_fixtures.sh tests/fixtures/realdata
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-nextest
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      # PROPTEST_CASES overrides every property's own count, so only the
+      # `properties` nextest profile may see it.
+      - name: Rust properties
+        env:
+          PROPTEST_CASES: "500"
+        run: |
+          echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED PROPTEST_CASES=$PROPTEST_CASES" | tee -a "$GITHUB_STEP_SUMMARY"
+          block='test(any_block_of_tiles_holds_what_the_valve_promises)'
+          failed=0
+          cargo nt --locked --cargo-profile ci --profile properties --no-fail-fast -E "not $block" || failed=1
+          # Each of its cases is 5 builds of a block of tiles.
+          PROPTEST_CASES=100 cargo nt --locked --cargo-profile ci --profile properties -E "$block" || failed=1
+          cargo nt --locked --cargo-profile ci --profile properties --ignore-default-filter --run-ignored only \
+            -E 'test(=option_pairs::all_option_pairs_work_or_are_refused)' || failed=1
+          exit "$failed"
+
+      - name: Python properties
+        if: ${{ !cancelled() }}
+        working-directory: crates/python
+        env:
+          HYPOTHESIS_PROFILE: nightly
+        run: |
+          echo "hypothesis seed: $GITHUB_RUN_ID" | tee -a "$GITHUB_STEP_SUMMARY"
+          uv sync --locked
+          uv run --no-sync pytest tests/test_random_tiles.py tests/test_encodings.py -v \
+            --hypothesis-seed="$GITHUB_RUN_ID"
+
+      - name: Upload the regression files
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: property-regressions
+          path: |
+            crates/core/proptest-regressions/**
+            crates/python/.hypothesis/examples/**
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Report a failing property
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_TITLE: Nightly pipeline properties failed
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          body="Impact: P2. A property of the pipeline failed on a new input, or its nightly job broke, so an input may give wrong tiles.
+
+          Run: $RUN_URL (seed $GITHUB_RUN_ID)
+
+          The log shows the shrunk case. To replay a Rust one, copy its file from the \`property-regressions\` artifact to \`crates/core/proptest-regressions\` and run the test; commit that line with the fix. To replay a Python one, run it with \`HYPOTHESIS_PROFILE=nightly\` and \`--hypothesis-seed=$GITHUB_RUN_ID\`."
+          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
+            --jq "map(select(.title == \"$ISSUE_TITLE\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$ISSUE_TITLE" --label bug,P2 --body "$body"
+          fi
+
   notify:
     name: Open or update the fuzz issue
     runs-on: ubuntu-latest
@@ -203,28 +356,55 @@ jobs:
       actions: read
     steps:
       - name: Open or update the fuzz issue
-        # Ported from the retired weekly mutation workflow. Any failing target — a crash, a
-        # timeout, an OOM, or a build failure — gets one pinned `fuzz` issue
-        # that is updated, not duplicated, on every failing run.
+        # Ported from the retired weekly mutation workflow. Any target that
+        # fails while it fuzzes — a crash, a timeout, an OOM — gets one pinned
+        # `fuzz` issue that is updated, not duplicated, on every failing run.
+        # A job that failed at any other step, or whose runner was lost, has
+        # found nothing: it goes to the infrastructure issue.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          jobs=$(gh run view "$GITHUB_RUN_ID" --json jobs --jq '
+            [.jobs[] | select(.conclusion == "failure" and (.name | startswith("Fuzz ")))
+             | . as $job | {
+                 target: (.name | ltrimstr("Fuzz ")),
+                 step: ([.steps[]? | select(.conclusion == "failure") | .name][0] // "runner lost"),
+                 crashed: any(.steps[]?; .name == $job.name and .conclusion == "failure")
+               }]')
+          FAILED=$(jq -r '[.[] | select(.crashed) | .target] | join(", ")' <<< "$jobs")
+          BROKEN=$(jq -r '[.[] | select(.crashed | not) | "\(.target) (\(.step))"] | join(", ")' <<< "$jobs")
+
+          if [ -n "$BROKEN" ]; then
+            gh label create ci-infrastructure \
+              --description "A scheduled job broke before it tested anything" \
+              --color FBCA04 2>/dev/null || true
+            title="Nightly fuzz jobs broke before fuzzing"
+            text=$(printf '%s\n\n%s\n\nRun: %s\n' \
+              "Impact: P3. These targets were not fuzzed that night; no input crashed them." \
+              "Targets, and the step that failed: $BROKEN" "$RUN_URL")
+            open=$(gh issue list --label ci-infrastructure --state open --json number,title \
+              --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "$text"
+            else
+              gh issue create --title "$title" --label ci-infrastructure,P3 --body "$text"
+            fi
+          fi
+          if [ -z "$FAILED" ]; then
+            exit 0
+          fi
+
           # Make sure the label exists (no-op if it already does).
           gh label create fuzz \
             --description "Automated nightly fuzz run failures" \
             --color B60205 2>/dev/null || true
 
-          # Name the targets that failed so the issue is actionable without
-          # opening the run.
-          FAILED=$(gh run view "$GITHUB_RUN_ID" --json jobs \
-            --jq '[.jobs[] | select(.conclusion == "failure" and (.name | startswith("Fuzz "))) | .name | ltrimstr("Fuzz ")] | join(", ")')
-
           TITLE="Nightly fuzz run is failing"
           BODY="The scheduled cargo-fuzz run found a failing target.
 
-          Failing targets: ${FAILED:-(see the run)}
+          Failing targets: $FAILED
 
           Run: $RUN_URL
 
@@ -258,7 +438,7 @@ jobs:
           if [ -n "$EXISTING" ]; then
             echo "Updating existing issue #$EXISTING"
             gh issue edit "$EXISTING" --body "$BODY"
-            gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL (targets: ${FAILED:-see the run})"
+            gh issue comment "$EXISTING" --body "Still failing as of $RUN_URL (targets: $FAILED)"
           else
             echo "Opening new issue"
             NEW_URL=$(gh issue create --title "$TITLE" --label fuzz --body "$BODY")

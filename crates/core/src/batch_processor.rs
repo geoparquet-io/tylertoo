@@ -843,13 +843,11 @@ mod tests {
     /// Test that `resolve_parquet_files` handles single files correctly.
     #[test]
     fn test_resolve_parquet_files_single_file() {
-        let fixture = Path::new("../../tests/fixtures/realdata/open-buildings.parquet");
-        if !fixture.exists() {
-            eprintln!("Skipping: fixture not found");
+        let Some(fixture) = crate::fixture::realdata("open-buildings.parquet") else {
             return;
-        }
+        };
 
-        let files = resolve_parquet_files(fixture).expect("Should resolve file");
+        let files = resolve_parquet_files(&fixture).expect("Should resolve file");
         assert_eq!(files.len(), 1, "Should return single file");
         assert_eq!(files[0], fixture, "Should return the input file path");
     }
@@ -878,17 +876,15 @@ mod tests {
     /// returns a deterministic (sorted) order.
     #[test]
     fn test_resolve_parquet_files_directory_recursive() {
-        let fixture = Path::new("../../tests/fixtures/realdata/open-buildings.parquet");
-        if !fixture.exists() {
-            eprintln!("Skipping: fixture not found");
+        let Some(fixture) = crate::fixture::realdata("open-buildings.parquet") else {
             return;
-        }
+        };
 
         let temp_dir = tempfile::tempdir().expect("Should create temp dir");
         let sub = temp_dir.path().join("sub");
         std::fs::create_dir(&sub).expect("Should create subdir");
-        std::fs::copy(fixture, temp_dir.path().join("b.parquet")).unwrap();
-        std::fs::copy(fixture, sub.join("a.parquet")).unwrap();
+        std::fs::copy(&fixture, temp_dir.path().join("b.parquet")).unwrap();
+        std::fs::copy(&fixture, sub.join("a.parquet")).unwrap();
         // Non-parquet files are ignored.
         std::fs::write(temp_dir.path().join("readme.txt"), "hi").unwrap();
 

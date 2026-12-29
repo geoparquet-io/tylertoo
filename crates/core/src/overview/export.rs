@@ -152,7 +152,7 @@ use tile_data::TileData;
 
 mod carry;
 mod collect;
-mod columns;
+pub(super) mod columns;
 mod driver;
 pub(crate) mod drop_order;
 mod encode;
@@ -175,9 +175,10 @@ use self::{
     run::*, scan::*, store::*, valve::*,
 };
 pub(crate) use self::{
-    columns::webmerc_to_lnglat, encode::JoinedTile, encode::JoinedTileFitter, encode::JointMembers,
-    encode::JointSource, scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing,
-    valve::point_rank, valve::valve_predicts, valve::MAX_DROP_PASSES,
+    columns::webmerc_to_lnglat, encode::layer_features, encode::JoinedTile,
+    encode::JoinedTileFitter, encode::JointMembers, encode::JointSource, encode::LayerFeatures,
+    scan::lnglat_bbox, tally::DrawnRows, tally::ScanTally, tally::Sizing, valve::point_rank,
+    valve::valve_predicts, valve::MAX_DROP_PASSES,
 };
 pub use self::{
     encode::FeatureOrder, plan::resolve_partition_wave, plan::PARTITION_WAVE_AUTO,
@@ -775,6 +776,8 @@ pub struct ExportOptions {
     /// keep it. A set count also caps the core count the read workers,
     /// in-flight batches and partition wave are sized from. Changes speed
     /// and peak memory only.
+    /// The run caps your count at four times the cores, or 256 if greater,
+    /// and warns when lowering it.
     ///
     /// [`WORKER_THREADS_MAX`]: super::convert::WORKER_THREADS_MAX
     /// [`resolve_worker_threads`]: super::convert::resolve_worker_threads
@@ -782,7 +785,7 @@ pub struct ExportOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {workers_max} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", workers_max = super::convert::WORKER_THREADS_MAX), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {workers_max} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or {ceiling_min} if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>", workers_max = super::convert::WORKER_THREADS_MAX, ceiling_min = super::convert::WORKER_THREADS_CEILING_MIN), long_help = None))]
     #[cfg_attr(feature = "cli", arg(group = "export_only"))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
@@ -1003,14 +1006,15 @@ impl ExportOptions {
             && self.valve_max_step != Self::default().valve_max_step
         {
             return Err(ConfigError::OptionIgnored {
-                option: "valve_max_step",
+                option: "--valve-max-step / valve_max_step",
                 command: "a --valve-scope tile or zoom export",
-                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth",
+                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth \
+                         (--preset tippecanoe sets zoom)",
             });
         }
         if self.tile_format == TileFormat::Mvt && self.mlt_profile != MltProfile::default() {
             return Err(ConfigError::OptionIgnored {
-                option: "mlt_profile",
+                option: "--mlt-profile / mlt_profile",
                 command: "an MVT export",
                 reason: "it sets how MLT tiles are encoded; pass --tile-format mlt",
             });
@@ -1040,15 +1044,8 @@ impl ExportOptions {
                 max: MAX_TILE_BUFFER_PX,
             });
         }
-        if self.valve_scope == ValveScope::Zoom && self.tile_range.is_some() {
-            // A zoom's largest need comes from tiles a shard never reads.
-            return Err(ConfigError::InvalidSpec {
-                option: "--valve-scope / valve_scope",
-                message: "--valve-scope zoom takes each zoom's largest predicted need over the \
-                          whole input, which a shard (--tile-range) cannot see; use smooth or \
-                          tile (--preset tippecanoe sets zoom)"
-                    .into(),
-            });
+        if self.tile_range.is_some() {
+            check_shard_valve_scope(self.valve_scope, "--tile-range")?;
         }
         // #427: fail fast on a bad spill dir, the convert side's rule.
         super::config::check_spill_dir(self.spill_dir.as_deref())?;
@@ -1057,6 +1054,22 @@ impl ExportOptions {
         // otherwise fail only when the first checkpoint is assembled.
         check_metadata_size(&self.metadata)
     }
+}
+
+/// A zoom's largest need comes from tiles that a shard, which `option` makes
+/// of the run, never reads.
+pub(super) fn check_shard_valve_scope(scope: ValveScope, option: &str) -> Result<(), ConfigError> {
+    if scope != ValveScope::Zoom {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidSpec {
+        option: "--valve-scope / valve_scope",
+        message: format!(
+            "--valve-scope zoom takes each zoom's largest predicted need over the whole input, \
+             which a shard ({option}) cannot see; use smooth or tile (--preset tippecanoe sets \
+             zoom)"
+        ),
+    })
 }
 
 /// [`TilesetMetadata`] too large for any archive's metadata.
@@ -1094,7 +1107,7 @@ pub struct ZoomReport {
     pub encode_dropped_features: usize,
     /// Tile members at this zoom whose geometry had coordinates but collapsed
     /// at the tile extent and so produced no MVT feature (#431): polygon rings
-    /// of zero area, lines of fewer than two points — typically a clip sliver
+    /// of zero area, lines that round to one point — typically a clip sliver
     /// at a buffered tile edge. Expected on ordinary data; informational, and
     /// never a warning.
     pub encode_quantized_features: usize,
@@ -1123,10 +1136,10 @@ pub struct ZoomReport {
     /// How many of `over_limit_tiles` hold merged features (#873).
     #[serde(skip)]
     over_limit_merged: usize,
-    /// Features each tile lost to the valve: its id, those joined, and those
-    /// left out. For a merge of layers, which may replace the tile (#939).
+    /// The tiles the valve changed, and how. For a merge of layers, which may
+    /// replace the tile (#939).
     #[serde(skip)]
-    reduced: Vec<(u64, (usize, usize))>,
+    reduced: Vec<(u64, encode::ValveTally)>,
     #[serde(skip)]
     undrawn: Vec<u64>,
     /// #873 tiles at this zoom that the merge valve drew on a coarser grid
@@ -1140,6 +1153,20 @@ pub struct ZoomReport {
     /// The source features those dropped merged features carried, also
     /// counted in `valve_dropped_features`.
     pub dropped_merged_sources: usize,
+}
+
+impl ZoomReport {
+    /// Take the [`Self::reduced`] tiles that were written. A merge never
+    /// meets the others, so they stay.
+    fn take_written_reduced(&mut self) -> Vec<(u64, encode::ValveTally)> {
+        let undrawn: BTreeSet<u64> = self.undrawn.iter().copied().collect();
+        let written = |(id, _): &(u64, _)| !undrawn.contains(id);
+        let (written, unwritten) = std::mem::take(&mut self.reduced)
+            .into_iter()
+            .partition(written);
+        self.reduced = unwritten;
+        written
+    }
 }
 
 /// Result of an export, `Serialize` for the `--report` JSON.
@@ -1903,8 +1930,31 @@ pub fn write_empty_archive(
     metadata: &TilesetMetadata,
     tile_format: TileFormat,
 ) -> Result<(), ExportError> {
+    write_undrawn_archive(
+        output,
+        layer_name,
+        (min_zoom, max_zoom),
+        metadata,
+        tile_format,
+        None,
+    )
+}
+
+/// [`write_empty_archive`] for a job that had rows, whose extent is `bounds`,
+/// but drew none of them.
+pub(crate) fn write_undrawn_archive(
+    output: &Path,
+    layer_name: &str,
+    (min_zoom, max_zoom): (u8, u8),
+    metadata: &TilesetMetadata,
+    tile_format: TileFormat,
+    bounds: Option<&TileBounds>,
+) -> Result<(), ExportError> {
     check_metadata_size(metadata)?;
     let mut writer = open_writer(output, layer_name, metadata, min_zoom, tile_format)?;
+    if let Some(bounds) = bounds {
+        writer.set_bounds(bounds);
+    }
     writer.set_declared_max_zoom(max_zoom);
     writer.finalize(output)?;
     Ok(())
@@ -2089,6 +2139,10 @@ fn export_pmtiles_validated(
     preflight_profile_json_path(diagnostics);
     // #433: the knobs that need no file (`extent`, `tile_buffer`) are checked
     // before any I/O, so a bad value fails here rather than after the open.
+    crate::path_roles::PathRoles::default()
+        .reads("INPUT", [input_path.as_ref()])
+        .archive("OUTPUT", output_path.as_ref())
+        .check()?;
     // #452: and the output, before the input is opened.
     crate::atomic_output::check_writable(output_path.as_ref())?;
     let start = Instant::now();
@@ -2684,7 +2738,7 @@ fn export_pmtiles_validated(
     let reduced = zooms
         .iter_mut()
         .filter(|zoom| shared_zooms.contains(&zoom.zoom))
-        .flat_map(|zoom| std::mem::take(&mut zoom.reduced))
+        .flat_map(ZoomReport::take_written_reduced)
         .collect();
     // Move the existing scan counts, retaining only zooms the join can
     // retry. No additional overview scan or count-map copy is needed.
@@ -2718,7 +2772,7 @@ fn export_pmtiles_validated(
             start,
         )
         .with_variable_depth(probed)
-        .with_diagnostics((options.size_valve, shared_zooms), diagnostics)?,
+        .with_diagnostics(options.size_valve, diagnostics)?,
         #[cfg(test)]
         level_groups,
         #[cfg(test)]
@@ -2737,7 +2791,7 @@ fn export_pmtiles_validated(
 impl ExportReport {
     fn with_diagnostics(
         mut self,
-        (valve, shared): (SizeValve, &[u8]),
+        valve: SizeValve,
         sink: &crate::diagnostics::Diagnostics,
     ) -> Result<Self, ExportError> {
         use crate::diagnostics::Diagnostic;
@@ -2748,34 +2802,13 @@ impl ExportReport {
             count: self.encode_quantized_features,
         });
         // At a shared zoom the merge counts, once it knows the tile it writes.
-        for z in self.zooms.iter().filter(|z| !shared.contains(&z.zoom)) {
-            let merged = z.reduced.iter().map(|lost| lost.1 .0).sum();
-            let left_out: usize = z.reduced.iter().map(|lost| lost.1 .1).sum();
-            sink.record(Diagnostic::FeaturesReduced {
-                count: merged + left_out,
-                valve,
-                merged,
-            });
-        }
-        sink.record(Diagnostic::Merged {
-            count: self.merged_features,
-        });
-        sink.record(Diagnostic::ValveDropped {
-            count: self.valve_dropped_features,
-        });
-        sink.record(Diagnostic::MergedDropped {
-            count: self.zooms.iter().map(|z| z.dropped_merged_features).sum(),
-            sources: self.zooms.iter().map(|z| z.dropped_merged_sources).sum(),
-        });
+        let valves = crate::diagnostics::Diagnostics::silent();
         for z in &self.zooms {
-            if let Some(min_extent) = z.min_reduced_extent {
-                sink.record(Diagnostic::ExtentReduced {
-                    count: z.reduced_extent_tiles,
-                    zoom: z.zoom,
-                    min_extent,
-                });
+            for (_, tally) in &z.reduced {
+                tally.record(valve, z.zoom, &valves);
             }
         }
+        sink.record_all(&valves);
         let mut largest = Vec::new();
         let tiles = self.zooms.iter().flat_map(|z| &z.over_limit_largest);
         crate::stats::keep_largest(&mut largest, tiles.copied());
@@ -2795,8 +2828,6 @@ impl ExportReport {
         self.source_losses = sink.source_losses()?;
         self.encode_dropped_features = sink.count(&Diagnostic::EncodeDropped { count: 0 });
         self.encode_quantized_features = sink.count(&Diagnostic::EncodeQuantized { count: 0 });
-        self.merged_features = sink.count(&Diagnostic::Merged { count: 0 });
-        self.valve_dropped_features = sink.count(&Diagnostic::ValveDropped { count: 0 });
         self.over_limit_tiles = sink.count(&Diagnostic::TilesOverLimit {
             count: 0,
             largest: Vec::new(),

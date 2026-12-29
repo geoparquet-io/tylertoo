@@ -164,6 +164,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "mask_geojson"
+path = "fuzz_targets/mask_geojson.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone workspace: this crate is deliberately NOT a member of the root
 # workspace, so it never affects `cargo build/check/test --workspace` or the
 # per-PR CI wall time. Run it explicitly with `cargo fuzz` (see README.md).

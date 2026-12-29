@@ -11,6 +11,7 @@ use super::plane::lonlat::{boxed, buffer_deg, placed, plane};
 use super::*;
 
 mod cluster_counts;
+mod tile_shapes;
 mod valve_properties;
 
 // The tests write their geometry and boxes in lon/lat: these shadow the
@@ -35,7 +36,7 @@ fn size_bboxes(
 ) -> (Option<TileBounds>, HashMap<u64, usize>) {
     let bboxes: Vec<_> = bboxes
         .iter()
-        .map(|b| b.map(|b| boxed(b.lng_min, b.lat_min, b.lng_max, b.lat_max)))
+        .map(|b| b.map(|b| boxed(b.lng_min, b.lat_min, b.lng_max, b.lat_max).into()))
         .collect();
     super::size_bboxes(&bboxes, zoom, opts, counts)
 }
@@ -4051,7 +4052,7 @@ fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
         .collect();
     let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (id, b) in (0..).zip(&boxes) {
-        for_each_member_key(b, zoom, &opts, |key| {
+        for_each_member_key(&(*b).into(), zoom, &opts, |key| {
             members.entry(key).or_default().push(id)
         });
     }
@@ -4071,7 +4072,7 @@ fn sampling_unsorted_rows_tests_each_row_against_its_own_tiles() {
     let before = SAMPLE_TILE_TESTS.with(std::cell::Cell::get);
     let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get);
     for (ids, boxes) in ids.chunks(100).zip(boxes.chunks(100)) {
-        taken.take(ids, |k| Ok(Some(boxes[k]))).unwrap();
+        taken.take(ids, |k| Ok(Some(boxes[k].into()))).unwrap();
     }
     // Once each, not once a batch.
     let opened = SAMPLE_TILES_OPENED.with(std::cell::Cell::get) - opened;
@@ -4117,7 +4118,7 @@ proptest::proptest! {
         // Tiles that the rows reach, and some they may not.
         let mut keys = std::collections::BTreeSet::new();
         for b in boxes.iter().flatten() {
-            for_each_member_key(b, zoom, &opts, |key| {
+            for_each_member_key(&(*b).into(), zoom, &opts, |key| {
                 if keys.len() < 200 {
                     keys.insert(key);
                 }
@@ -4138,7 +4139,7 @@ proptest::proptest! {
         let serve: Vec<_> = picks.iter().map(|p| p.2).enumerate().collect();
         let mut rows = MemberRows::new(&tiles, &serve, (&opts, zoom));
         for (ids, boxes) in ids.chunks(batch).zip(boxes.chunks(batch)) {
-            rows.take(ids, |k| Ok(boxes[k])).unwrap();
+            rows.take(ids, |k| Ok(boxes[k].map(Into::into))).unwrap();
             let wants = tiles.iter().zip(&serve).zip(&rows.found).any(|((t, &(_, limit)), found)| {
                 found.len() < limit && *ids.last().unwrap() < t.last
             });
@@ -4147,7 +4148,7 @@ proptest::proptest! {
         for ((t, &(_, limit)), found) in tiles.iter().zip(&serve).zip(rows.found) {
             let own: Vec<u64> = (ids.iter().zip(&boxes))
                 .filter(|&(id, _)| (t.row..=t.last).contains(id))
-                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b, zoom, &opts, t.key)))
+                .filter(|(_, b)| b.is_some_and(|b| is_member_key(&b.into(), zoom, &opts, t.key)))
                 .map(|(&id, _)| id)
                 .take(limit)
                 .collect();
@@ -4338,6 +4339,7 @@ fn the_cascade_prunes_a_subtree_without_a_wanted_tile() {
             diagnostics: &d,
             source: &geom,
             wanted,
+            by_part: false,
         };
         node_key_overlaps(node, &target)
     };
@@ -4389,7 +4391,7 @@ fn many_sparse_tiles_beside_a_small_dense_state_do_not_shed() {
                 -170.0 + f64::from(i % 1000) * 0.03,
                 -60.0 + f64::from(i / 1000) * 0.03,
             );
-            Some(boxed(x, y, x, y))
+            Some(boxed(x, y, x, y).into())
         })
         .collect();
     p.batch(0, &sparse, &rows, &zooms, &opts);
@@ -6363,7 +6365,7 @@ fn an_option_ignores_case_on_an_overview_as_on_its_source() {
         ("filter", true, |o, n, _| {
             o.convert.filter = Some(format!("{n} > 5"));
         }),
-        ("filter, excluded", true, |o, n, _| {
+        ("filter, excluded", false, |o, n, _| {
             o.convert.filter = Some(format!("{n} > 5"));
             o.convert.properties.exclude = vec![n.into()];
         }),
@@ -7019,49 +7021,6 @@ fn export_feature_counts_and_level_absent_from_props() {
             decoded.layers[0].features[0].r#type,
             Some(GeomType::Point as i32)
         );
-    }
-}
-
-#[test]
-fn clipped_features_within_tile_plus_buffer() {
-    // A line spanning a wide longitude range: at a fine-ish zoom it crosses
-    // several tiles and must be clipped into each, with coords bounded by
-    // [-buffer, extent+buffer].
-    // Span ~60° of longitude so at z4 (22.5°/tile) it crosses several tiles.
-    let line = Geometry::LineString(LineString::from(vec![
-        (-100.0, 10.0),
-        (-80.0, 12.0),
-        (-60.0, 8.0),
-        (-40.0, 11.0),
-    ]));
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    write_fixture(
-        tmp.path(),
-        &[(vec![0], vec![line.clone()]), (vec![0], vec![line.clone()])],
-    );
-    let reader = OverviewFile::open(tmp.path()).unwrap();
-    let feats = read_level_features(&reader, 1).unwrap();
-
-    let opts = ExportOptions::default();
-    // Level 1 -> zoom 4.
-    let tiles = encode_level_tiles(&feats, 4, &opts).unwrap();
-    assert!(tiles.len() >= 2, "wide line must span multiple tiles");
-    let extent = opts.extent as i32;
-    let slack = extent * opts.tile_buffer as i32 / 256 + 4;
-    for t in &tiles {
-        let decoded = decode_tile(&t.data);
-        for f in &decoded.layers[0].features {
-            for (x, y) in decode_coords(&f.geometry) {
-                assert!(
-                    x >= -slack - extent && x <= extent + slack + extent,
-                    "x {x} outside buffered tile bounds"
-                );
-                assert!(
-                    y >= -slack - extent && y <= extent + slack + extent,
-                    "y {y} outside buffered tile bounds"
-                );
-            }
-        }
     }
 }
 
@@ -7890,30 +7849,31 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     let zooms = [10u8];
     // East of the dense tile (540, 483): 12,544 points on a 0.0012 by
     // 0.001 degree grid, each with a partner 1e-5 degrees after it.
-    let pairs: Vec<Option<TileBounds>> = (0..25_088u32)
+    let pairs: Vec<Option<RowBox>> = (0..25_088u32)
         .map(|i| {
             let (cell, partner) = (i / 2, i % 2);
             let x = 10.2 + f64::from(cell % 112) * 0.0012 + f64::from(partner) * 1e-5;
             let y = 10.0 + f64::from(cell / 112) * 0.001;
-            Some(boxed(x, y, x, y))
+            Some(boxed(x, y, x, y).into())
         })
         .collect();
     // West, in (539, 483): 2,000 points that fit on their own.
-    let sparse: Vec<Option<TileBounds>> = (0..2_000u32)
+    let sparse: Vec<Option<RowBox>> = (0..2_000u32)
         .map(|i| {
             let (x, y) = (
                 9.6 + f64::from(i % 50) * 0.004,
                 10.0 + f64::from(i / 50) * 0.002,
             );
-            Some(boxed(x, y, x, y))
+            Some(boxed(x, y, x, y).into())
         })
         .collect();
     let dense = valve_predict::dense_points(70_000);
-    let members = |rows: &[Option<TileBounds>]| -> Vec<Member> {
+    let members = |rows: &[Option<RowBox>]| -> Vec<Member> {
         rows.iter()
+            .flatten()
             .enumerate()
             .map(|(i, r)| Member {
-                geom: Geometry::Point(Point::new(r.unwrap().lng_min, r.unwrap().lat_min)),
+                geom: Geometry::Point(Point::new(r.all.lng_min, r.all.lat_min)),
                 ..point_member(0.0, 0.0, i as u64)
             })
             .collect()
@@ -8018,12 +7978,12 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     // `tile` sets no floors: the plain drop valve thins it by rank.
     let alone = encode(&on_pairs, &opts, None, b);
     assert!(alone.valve.dropped > 0, "{:?}", alone.valve);
+    let tb = tile_box(TileCoord::new(541, 483, 10));
     let plain = drop_members_to_fit(
         &test_gzip_cache(),
         &on_pairs,
-        &tile_box(TileCoord::new(541, 483, 10)),
         (&TileEncoding::single(&opts), &Carry::default()),
-        &crate::diagnostics::Diagnostics::default(),
+        |m| m.encode(&tb, opts.extent, &Default::default()),
     );
     assert_eq!(alone.data, plain.data);
 }
@@ -8820,6 +8780,69 @@ fn packed_pieces_on_a_tile_border_encode_the_same() {
         )],
         400,
     );
+}
+
+/// The size valve leaves something to see of a tile that shows anything: not a
+/// large shape alone that the grid shows nothing of, nor small ones on a grid
+/// too coarse for them. A tile that shows nothing is not written.
+#[test]
+fn a_capped_tile_keeps_a_feature_that_shows() {
+    let member = |seq: u64, geom: Geometry<f64>| {
+        let geom = placed(&geom);
+        let name = PropertyValue::String(seq.to_string().repeat(200));
+        Member {
+            key: tile_key(512, 511, 10),
+            seq,
+            rank: point_rank(seq),
+            bbox: GapBox::of(&geom),
+            geom,
+            props: SharedProps::new(vec![(Arc::from("name"), name)]),
+            id: Some(seq),
+            layer: 0,
+        }
+    };
+    let ends = [(0.05, 0.1), (0.25, 0.1), (0.25, 0.100_001), (0.05, 0.1)];
+    let hidden = geo::Polygon::new(LineString::from(ends.to_vec()), vec![]);
+    // A unit of the grid is 0.000_086 degrees.
+    for side in [0.0, 0.000_2, 0.000_4, 0.01] {
+        let others = (1..4).map(|i| {
+            let x = i as f64 * 0.03 + 0.000_01;
+            let point = Geometry::Point(Point::new(x, 0.2));
+            let square = rect_polygon(x, 0.2, x + side, 0.2 + side);
+            member(i, if side > 0.0 { square } else { point })
+        });
+        let members: Vec<_> = [member(0, hidden.clone().into())]
+            .into_iter()
+            .chain(others)
+            .collect();
+        for (size_valve, cap) in [SizeValve::Drop, SizeValve::Merge]
+            .into_iter()
+            .flat_map(|valve| [10, 100, 200, 300, 500].map(|cap| (valve, cap)))
+        {
+            let opts = ExportOptions {
+                size_valve,
+                tile_size_limit: Some(cap),
+                ..Default::default()
+            };
+            let tb = tile_box(TileCoord::new(512, 511, 10));
+            let whole = ExportOptions {
+                tile_size_limit: None,
+                ..opts.clone()
+            };
+            let encode = |members: &[Member], opts| {
+                let diagnostics = crate::diagnostics::Diagnostics::default();
+                encode_tile(&test_gzip_cache(), members, &tb, opts, &diagnostics)
+            };
+            assert_eq!(encode(&members[..1], &opts).features, 0);
+            let (tile, all) = (encode(&members, &opts), encode(&members, &whole));
+            let of = format!("{size_valve:?} at {cap}, sides of {side}: {:?}", tile.valve);
+            assert!(tile.features > 0, "{of}");
+            assert_eq!(tile.valve.over_limit > 0, tile.data.len() > cap, "{of}");
+            let (merged, left_out) = tile.valve.lost();
+            assert_eq!(tile.features + merged + left_out, all.features, "{of}");
+            assert_eq!(tile.source_ids.len(), tile.features, "{of}");
+        }
+    }
 }
 
 /// The encoded tiles of `members` at z10, under a cap that merges.

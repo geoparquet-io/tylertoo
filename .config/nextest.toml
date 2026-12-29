@@ -44,14 +44,6 @@
 # merge) through the CLI, ~22s alone. The file's other tests stay in
 # `quick`.
 #
-# `test(large_polygon_regression)` also lives in the exclusion: it's a
-# manual, `--release`-only regression test documented in
-# `tests/fixtures/realdata/README.md` against a 1.8GB fixture that isn't
-# tracked in the repo, not a binary that exists in the tree today. Excluding
-# it here (rather than via a one-off `-E` flag in ci.yml) means the day it
-# reappears, `quick`/CI's Test job silently keep skipping it instead of
-# needing a matching CI edit.
-#
 # `valve_work_per_pass_is_bounded_slow_1m` is an ignored, manual million-
 # parcel valve diagnostic. Keep it in both slow filters even when explicitly
 # enabling ignored tests, so quick runs do not pick it up.
@@ -81,9 +73,10 @@ not (
   | binary(oversized_row)
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
+  | test(/^overview::layer_column::shard_tests::(merge|drop)_valve_(smooth|tile)_scope$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
+  | test(any_block_of_tiles_holds_what_the_valve_promises)
   | test(valve_encode_peak_live_bytes_matches_price)
-  | test(large_polygon_regression)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
 )
@@ -111,9 +104,10 @@ filter = """
   | binary(oversized_row)
   | test(=pmtiles_clustered::header_clustered_flag_matches_the_actual_entry_layout)
   | test(=leaf_directory_integration::test_real_data_conversion_keeps_the_root_directory_small)
+  | test(/^overview::layer_column::shard_tests::(merge|drop)_valve_(smooth|tile)_scope$/)
   | test(valve_work_per_pass_is_bounded_slow_1m)
+  | test(any_block_of_tiles_holds_what_the_valve_promises)
   | test(valve_encode_peak_live_bytes_matches_price)
-  | test(large_polygon_regression)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
 """
@@ -133,3 +127,11 @@ default-filter = "all()"
 # The slow suite's own tests run up to ~7 minutes each (#524); give real
 # hangs a generous but finite ceiling rather than none at all.
 slow-timeout = { period = "120s", terminate-after = 6 }
+
+[profile.properties]
+# The pipeline properties alone, for the nightly run with a large
+# PROPTEST_CASES (fuzz.yml).
+default-filter = """
+package(tylertoo-core) & test(/^(archive_tests|overview::(route_tests|once_shard_tests|pass2_tests|export::once_tests|export::tests::valve_properties))::/)
+"""
+slow-timeout = { period = "10m", terminate-after = 9 }

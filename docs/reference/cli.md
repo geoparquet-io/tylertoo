@@ -60,7 +60,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 
 | Argument | Description |
 | --- | --- |
-| `<INPUT>` | Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or `gs://` prefix, or omit it with `--files-from`. Quote a presigned or SAS URL; logs and saved plans redact its query. Directory and prefix walks skip names starting with `.` or `_`; `key=value` partition keys do not become columns. EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are reprojected to EPSG:4326 as they are read when they name an EPSG code (PROJJSON `id`, `EPSG:n` string, or Parquet `srid:n`) with a usable proj4 definition. A directory, list, or `--files-from` input can mix these CRSs. EPSG:3857 parts are reprojected to EPSG:4326 when mixed with other CRSs. An all-EPSG:3857 input is read directly. Unsupported CRSs are refused; the error points to `gpio convert reproject` to reproject the input first. Reprojection uses no grid shifts. A datum change uses the definition's proj4 `towgs84` Helmert parameters, so results can differ from PROJ/pyproj by metres (around 100 m at the edge of EPSG:27700's area). Same-datum projections, such as UTM and ETRS89 LAEA (EPSG:3035), match to under a centimetre. |
+| `<INPUT>` | Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or `gs://` prefix, or omit it with `--files-from`. Quote a presigned or SAS URL; logs and saved plans redact its query. The run refuses URLs with a user name or password. Directory and prefix walks skip names starting with `.` or `_`; `key=value` partition keys do not become columns. EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are reprojected to EPSG:4326 as they are read when they name an EPSG code (PROJJSON `id`, `EPSG:n` string, or Parquet `srid:n`) with a usable proj4 definition. A directory, list, or `--files-from` input can mix these CRSs. EPSG:3857 parts are reprojected to EPSG:4326 when mixed with other CRSs. An all-EPSG:3857 input is read directly. Unsupported CRSs are refused; the error points to `gpio convert reproject` to reproject the input first. Reprojection uses no grid shifts. A datum change uses the definition's proj4 `towgs84` Helmert parameters, so results can differ from PROJ/pyproj by metres (around 100 m at the edge of EPSG:27700's area). Same-datum projections, such as UTM and ETRS89 LAEA (EPSG:3035), match to under a centimetre. |
 | `<OUTPUT>` | Output PMTiles file. Omit it with `--plan-only`, which writes no archive. |
 
 ### Options
@@ -93,7 +93,7 @@ tylertoo tiles [OPTIONS] [INPUT] [OUTPUT]
 | <a id="option-property-min-zoom"></a>`--property-min-zoom <NAME:ZOOM[:SIZEpx]>` | `property_min_zooms` | Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` names large buildings, and every building from zoom 14. SIZE is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property. |
 | <a id="option-report"></a>`--report <PATH>` | CLI only | Write a JSON report with `convert` and `export` sections, matching the reports of `overview` and `export-pmtiles`. |
 | <a id="option-verbose"></a>`-v`, `--verbose` | CLI only | Print per-level and per-zoom breakdowns. |
-| <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists. |
+| <a id="option-force"></a>`-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 | <a id="option-layer-name"></a>`--layer-name <LAYER_NAME>` | `layer_name` | Layer name for the tiles. Defaults to the input's file stem. |
 | <a id="option-layer-column"></a>`--layer-column <COLUMN>` | `layer_column` | Put each feature in the layer named by its value in COLUMN, and null or blank values in `_unknown`. The column is not written as a property. Each layer has its own overview. The size caps apply to the joined tile, with one size valve across source layers. Tiles still over a cap are kept with a warning and counted in the report. `--save-plan` and `--plan` then name a directory with a copy of each layer's rows. |
 | <a id="option-keep-overview"></a>`--keep-overview <PATH>` | `keep_overview` | Save the overview GeoParquet to PATH: each feature once, with its source geometry and its geometry at every zoom. Does not change the PMTiles output. |
@@ -133,7 +133,7 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 
 | Argument | Description |
 | --- | --- |
-| `<INPUT>` | Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or `gs://` prefix, or omit it with `--files-from`. Quote a presigned or SAS URL; logs and saved plans redact its query. Directory and prefix walks skip names starting with `.` or `_`; `key=value` partition keys do not become columns. EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are reprojected to EPSG:4326 as they are read when they name an EPSG code (PROJJSON `id`, `EPSG:n` string, or Parquet `srid:n`) with a usable proj4 definition. A directory, list, or `--files-from` input can mix these CRSs. EPSG:3857 parts are reprojected to EPSG:4326 when mixed with other CRSs. An all-EPSG:3857 input is read directly. Unsupported CRSs are refused; the error points to `gpio convert reproject` to reproject the input first. Reprojection uses no grid shifts. A datum change uses the definition's proj4 `towgs84` Helmert parameters, so results can differ from PROJ/pyproj by metres (around 100 m at the edge of EPSG:27700's area). Same-datum projections, such as UTM and ETRS89 LAEA (EPSG:3035), match to under a centimetre. |
+| `<INPUT>` | Input GeoParquet. Pass a file, directory, glob, URL, or `s3://` or `gs://` prefix, or omit it with `--files-from`. Quote a presigned or SAS URL; logs and saved plans redact its query. The run refuses URLs with a user name or password. Directory and prefix walks skip names starting with `.` or `_`; `key=value` partition keys do not become columns. EPSG:4326 and EPSG:3857 input is read directly. Other CRSs are reprojected to EPSG:4326 as they are read when they name an EPSG code (PROJJSON `id`, `EPSG:n` string, or Parquet `srid:n`) with a usable proj4 definition. A directory, list, or `--files-from` input can mix these CRSs. EPSG:3857 parts are reprojected to EPSG:4326 when mixed with other CRSs. An all-EPSG:3857 input is read directly. Unsupported CRSs are refused; the error points to `gpio convert reproject` to reproject the input first. Reprojection uses no grid shifts. A datum change uses the definition's proj4 `towgs84` Helmert parameters, so results can differ from PROJ/pyproj by metres (around 100 m at the edge of EPSG:27700's area). Same-datum projections, such as UTM and ETRS89 LAEA (EPSG:3035), match to under a centimetre. |
 | `<OUTPUT>` | Output overview GeoParquet file. |
 
 ### Options
@@ -145,7 +145,7 @@ tylertoo overview [OPTIONS] [INPUT] [OUTPUT]
 | `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum (finest) Web Mercator zoom, or `auto` to choose it from a sample of the input. `auto` goes to z10 or deeper, up to z16, so that coordinates and shapes are drawn accurately. Deeper zooms can multiply the archive size; `auto:14` caps the choice at z14. Ignored with `--gsd`. Default: `6`. |
 | `--gsd <GSDS>` | `gsds` | Comma-separated ground sample distances (GSDs) in meters, each smaller than the last. Overrides `--min-zoom` and `--max-zoom`. |
 | `--report <PATH>` | CLI only | Write the JSON conversion report to this path. |
-| `-f`, `--force` | CLI only | Overwrite the output if it exists. |
+| `-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 
 Also accepts all [shared conversion options](#shared-conversion-options).
 
@@ -210,7 +210,7 @@ tylertoo export-pmtiles [OPTIONS] <INPUT> <OUTPUT>
 | `--property-min-zoom <NAME:ZOOM[:SIZEpx]>` | `property_min_zooms` | Leave a property out of the tiles below ZOOM (repeatable). With SIZE, features at least that large keep it: `name:14:32px` names large buildings, and every building from zoom 14. SIZE is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property. |
 | <a id="option-preset"></a>`--preset <tippecanoe>` | `preset` | Start from another tool's export defaults instead of tylertoo's; options you pass still override them. `tippecanoe` sets its tile buffer, size caps, size valve, one valve threshold per zoom (`--valve-scope zoom`) and max-zoom simplification: <https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset>. Possible values: `tippecanoe`. |
 | `--report <PATH>` | CLI only | Write the JSON export report, with per-zoom tile and feature counts, to this path. |
-| `-f`, `--force` | CLI only | Overwrite the output if it exists. |
+| `-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 
 ### Generalization
 
@@ -225,7 +225,7 @@ tylertoo export-pmtiles [OPTIONS] <INPUT> <OUTPUT>
 | --- | --- | --- |
 | <a id="option-spill-dir"></a>`--spill-dir <PATH>` | `spill_dir` | Directory for the export's spill file, used when buffered tiles exceed the memory budget. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
 | <a id="option-profile"></a>`--profile <PROFILE>` | `profile` | Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a build without mimalloc uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
-| <a id="option-workers"></a>`--workers <N>` | `workers` | Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
+| <a id="option-workers"></a>`--workers <N>` | `workers` | Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
 | <a id="option-memory-limit"></a>`--memory-limit <SIZE>` | `memory_limit` | Memory the run may use, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
 
 ## `tylertoo decode`
@@ -274,7 +274,7 @@ A source property named `zoom`, `layer`, `mvt_id`, or `geometry` is an error.
 | `--max-zoom <MAX_ZOOM>` | `max_zoom` | Maximum zoom level to decode. |
 | <a id="option-layer"></a>`--layer <NAME>` | `layer` | Only decode features from this MVT layer. |
 | `--report <PATH>` | CLI only | Write the JSON decode report to this path. |
-| `-f`, `--force` | CLI only | Overwrite the output if it exists. |
+| `-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 
 ## `tylertoo bake`
 
@@ -297,9 +297,9 @@ tylertoo bake [OPTIONS] --output <OUTPUT> <GEOPARQUET> [ARCHIVE]
 
 | Option | Description |
 | --- | --- |
-| <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. |
+| <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. With `--force` it may be the input itself. |
 | <a id="option-strip"></a>`--strip` | Give back the original file by removing the baked archive. |
-| `-f`, `--force` | Overwrite the output if it exists. |
+| `-f`, `--force` | Overwrite the output if it exists, but never ARCHIVE. |
 
 ## `tylertoo stats`
 
@@ -365,7 +365,7 @@ tylertoo pyramid [OPTIONS] --band <LO-HI:[SYSTEM:]INPUT[:LAYER]> <OUTPUT>
 | `--exclude-property <NAME>` | `exclude_properties` | Drop these properties from the tiles (repeatable). `--include-property` overrides it. |
 | `--exclude-all-properties` | `exclude_all_properties` | Drop every property, writing geometry-only tiles. `--include-property` overrides it. |
 | `--report <PATH>` | CLI only | Write the JSON pyramid report, with per-band tile counts, to this path. |
-| `-f`, `--force` | CLI only | Overwrite the output if it exists. |
+| `-f`, `--force` | CLI only | Overwrite the output if it exists, but never a file the run reads. |
 | <a id="option-work-dir"></a>`--work-dir <DIR>` | `work_dir` | Directory for temporary per-band files, deleted after the build. Defaults to the system temp directory. |
 | <a id="option-allow-missing-zooms"></a>`--allow-missing-zooms` | `allow_missing_zooms` | Accept a pre-tiled band with fewer zooms than declared. Missing zooms render empty; use only for a sparse pyramid. |
 | <a id="option-accumulate-attribute"></a>`--accumulate-attribute <COL:OP>` | `accumulate_attributes` | Aggregate a numeric column in every cell band as COL:OP, where OP is sum, min, max, or mean (repeatable). Requires a cell band. With `--cell-column` and `h3` or `a5`, use `pct_area:pct_cell` to aggregate child-cell area percentages as `sum(value * child area) / parent area`. |
@@ -411,7 +411,7 @@ tylertoo merge [OPTIONS] <OUTPUT> <INPUT>...
 | `--attribution <TEXT>` | Attribution text or HTML stored in the archive metadata. |
 | `--work-dir <DIR>` | Directory for the spool file that holds tile data until the archive is complete. Defaults to the system temp directory. |
 | `--report <PATH>` | Write the JSON merge report, with per-zoom tile counts, to this path. |
-| `-f`, `--force` | Overwrite the output if it exists. |
+| `-f`, `--force` | Overwrite the output if it exists, but never a file the run reads. |
 
 ## `tylertoo shard-plan`
 
@@ -437,7 +437,7 @@ tylertoo shard-plan [OPTIONS] --output <PATH> --shards <N> [INPUT]
 | `-o`, `--output <PATH>` | Where to write the shard plan. |
 | `--shards <N>` | Number of data shards. Run one `tiles --shard i/N` job per shard plus one `--shard coarse` job, then merge the data archives and the coarse archive. |
 | `--pivot <ZOOM>` | Pivot zoom: data shards cover this zoom through `tiles --max-zoom`; the coarse job covers lower zooms. Choose a zoom with a few populated tiles per shard. Default: `6`. |
-| `-f`, `--force` | Overwrite an existing plan at `--output`. |
+| `-f`, `--force` | Overwrite an existing plan at `--output`, but never a file the run reads. |
 
 ## `tylertoo shard-job`
 
@@ -530,9 +530,9 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | <a id="option-sort-direction"></a>`--sort-direction <SORT_DIRECTION>` | `sort_direction` | Whether the larger (`desc`) or the smaller (`asc`) `--sort-key` value wins a cell. Default: `desc`. Possible values: `desc`, `asc`. |
 | <a id="option-sort-key"></a>`--sort-key <COL>` | `sort_key` | Numeric column used to choose each thinning cell's winning feature. Conflicts with `--class-rank`. |
 | <a id="option-no-auto-rank"></a>`--no-auto-rank` | `no_auto_rank` | Turn off automatic ranking for known schemas (Overture roads `class`/`road_class`, Overture places `confidence`). |
-| <a id="option-magnitude-ladder"></a>`--magnitude-ladder <COL>` | `magnitude_ladder` | Rank `COL` values from highest to lowest, assigning entry zooms from `--min-zoom` in `--ladder-step` increments. Features appear at their entry zoom and finer zooms, exempt from thinning. |
+| <a id="option-magnitude-ladder"></a>`--magnitude-ladder <COL>` | `magnitude_ladder` | Rank `COL` values from highest to lowest, assigning entry zooms from `--min-zoom` in `--ladder-step` increments. Features appear at their entry zoom and finer zooms, exempt from thinning. Not with `--gsd`. |
 | <a id="option-ladder-step"></a>`--ladder-step <N>` | `ladder_step` | Zooms between consecutive `--magnitude-ladder` rungs. Default: `1`. |
-| <a id="option-entry-zoom"></a>`--entry-zoom <SPEC>` | `entry_zoom` | Assign entry zooms: `COLUMN:VALUE=ZOOM,VALUE=ZOOM,...`, for example `density:5000=4,1000=6`. Unlisted values use the normal visibility gate. |
+| <a id="option-entry-zoom"></a>`--entry-zoom <SPEC>` | `entry_zoom` | Assign entry zooms: `COLUMN:VALUE=ZOOM,VALUE=ZOOM,...`, for example `density:5000=4,1000=6`. Unlisted values use the normal visibility gate. Not with `--gsd`. |
 | <a id="option-class-rank"></a>`--class-rank <SPEC>` | `class_rank_column`, `class_ranks`, `class_rank_unknown` | Rank categorical classes for cell winners: `COLUMN:VALUE=RANK,...`, where higher wins. Unlisted values rank below listed ones and above nulls. |
 
 ### Generalization
@@ -573,7 +573,7 @@ These options apply to both `tylertoo tiles` and `tylertoo overview`.
 | --- | --- | --- |
 | <a id="option-read-batch-size"></a>`--read-batch-size <ROWS>` | `read_batch_size` | Rows per Arrow read batch, in the range 1..=1048576. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `8192`. |
 | `--profile <PROFILE>` | `profile` | Memory profile: `speed` holds everything in RAM, `bounded` spills to disk and holds the least, and `auto` sizes every buffer to the machine and spills when it must. The default mimalloc build also purges freed pages immediately under `bounded` (at a speed cost); a build without mimalloc uses the system allocator. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. Possible values: `auto`, `speed`, `bounded`. |
-| `--workers <N>` | `workers` | Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
+| `--workers <N>` | `workers` | Worker threads for the whole run. Default: every core under `auto` and `speed`, at most 40 under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
 | `--memory-limit <SIZE>` | `memory_limit` | Memory the run may use, in place of the detected available memory (cgroup limit or `MemAvailable`); overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. |
 | <a id="option-in-flight-batches"></a>`--in-flight-batches <N\|auto>` | `in_flight_batches` | Read batches in flight at once, or `auto` to size it to the cores. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |
 | <a id="option-read-workers"></a>`--read-workers <N\|auto>` | `read_workers` | Reader threads for both passes, or `auto` to size each pass to the core count, up to 4. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>. Default: `auto`. |

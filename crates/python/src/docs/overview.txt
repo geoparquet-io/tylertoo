@@ -33,17 +33,18 @@ Args:
         larger base keeps more detail.
     sort_key: Numeric column used to choose each cell's winner.
     magnitude_ladder: Column whose values set each feature's first
-        zoom, largest first.
-    ladder_step: Zooms between `magnitude_ladder` values.
+        zoom, largest first. Not with `gsds`.
+    ladder_step: Zooms between `magnitude_ladder` values. Requires
+        `magnitude_ladder`.
     entry_zoom: First zoom for listed values of a column, as
         `"COLUMN:VALUE=ZOOM,VALUE=ZOOM"`, such as
         `"density:5000=4,1000=6"`. Unlisted values use the normal
-        visibility gate. Not with `magnitude_ladder`.
+        visibility gate. Not with `magnitude_ladder` or `gsds`.
     sort_direction: Whether larger or smaller `sort_key` values win.
     class_rank_column: String column ranked by `class_ranks`.
     class_ranks: Finite priority per class; higher values win.
     class_rank_unknown: Priority of unlisted classes, or `None` to
-        rank them last.
+        rank them last. Requires `class_rank_column` and `class_ranks`.
     no_auto_rank: Skip automatic ranking of Overture roads and
         places.
     preset: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default),
@@ -166,6 +167,8 @@ Args:
         most {const:WORKER_THREADS_MAX} under `"bounded"`. `0` is an error. The pool is
         process-wide, so the first call in a process sets it and later
         calls keep it.
+        The run caps your count at four times the cores, or {const:WORKER_THREADS_CEILING_MIN} if greater,
+        and warns when lowering it.
     memory_limit: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory)
         in bytes, used in place of the detected
         available memory (cgroup limit or `MemAvailable`). It overrides

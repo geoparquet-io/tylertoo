@@ -51,7 +51,7 @@ impl LevelsReader {
     /// The file cannot be opened, is no overview, is of an older format, or
     /// its footer contradicts itself.
     pub(in crate::overview) fn open(path: &Path) -> Result<Self, ReaderError> {
-        let shown = || path.display().to_string();
+        let shown = || crate::input::redact_path(path);
         let file = File::open(path).map_err(|error| ReaderError::Open {
             path: shown(),
             error,

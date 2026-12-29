@@ -56,31 +56,6 @@ impl PlanDir {
         save.or_else(|| convert.plan.clone().map(Self::Load))
     }
 
-    /// Refuse an output that is one of the plan's own files.
-    pub(super) fn check_output(&self, output: &Path) -> Result<(), TilesError> {
-        let (flag, dir) = match self {
-            Self::Save(dir) | Self::Saving(dir, _) => ("save-plan", dir),
-            Self::Load(dir) => ("plan", dir),
-        };
-        let parent = output.parent().map(|p| match p.as_os_str().is_empty() {
-            true => Path::new("."),
-            false => p,
-        });
-        let inside = match (
-            parent.map(std::fs::canonicalize),
-            std::fs::canonicalize(dir),
-        ) {
-            (Some(Ok(parent)), Ok(dir)) => parent == dir,
-            _ => false,
-        };
-        match output.file_name() {
-            Some(name) if inside && is_ours(&name.to_string_lossy()) => {
-                Err(refused(flag, dir, "the output is one of the plan's files"))
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// `convert` with layer `i`'s own plan in place of the directory.
     pub(super) fn plan_layer(&self, i: usize, convert: &mut ConvertOptions) {
         match self {
@@ -96,7 +71,7 @@ fn file(dir: &Path, i: usize, extension: &str) -> PathBuf {
 }
 
 fn refused(flag: &str, dir: &Path, what: impl std::fmt::Display) -> TilesError {
-    let message = format!("--{flag} {}: {what}", dir.display());
+    let message = format!("--{flag} {}: {what}", crate::input::redact_path(dir));
     TilesError::Convert(if flag == "plan" {
         InvalidOption::plan(message)
     } else {
@@ -122,7 +97,7 @@ pub(super) fn fingerprint(
 }
 
 /// Whether a run of this module wrote the entry `name`.
-fn is_ours(name: &str) -> bool {
+pub(in crate::overview) fn is_ours(name: &str) -> bool {
     let numbered = |rest: &str| {
         let (i, extension) = rest.split_once('.').unwrap_or((rest, ""));
         i.len() == 3
@@ -170,7 +145,8 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::Te
     }
     let mut work = tempfile::Builder::new();
     work.prefix(TEMP_PREFIX);
-    work.tempdir_in(dir).map_err(|e| bad(e.to_string()))
+    work.tempdir_in(dir)
+        .map_err(|e| bad(crate::atomic_output::temp_error(dir, &e).to_string()))
 }
 
 /// The entries of `dir`, the index first.

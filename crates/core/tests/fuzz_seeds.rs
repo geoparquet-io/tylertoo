@@ -21,7 +21,7 @@ fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
         .join("../../fuzz/corpus")
         .join(target);
     let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.to_string_lossy()))
         .map(|e| e.unwrap().path())
         .filter(|p| {
             p.file_name()
@@ -148,7 +148,8 @@ fn decode_archive_seeds() {
 fn archive_index_seeds() {
     replay(
         "archive_index",
-        &[],
+        // A nightly timeout: 305 bytes that once took over a minute.
+        &["seed-timeout-directory.pmtiles"],
         tylertoo_core::internal::fuzz::fuzz_archive_index,
     );
 }
@@ -311,6 +312,19 @@ fn shard_plan_seeds() {
         "shard_plan",
         &[],
         tylertoo_core::internal::fuzz::fuzz_shard_plan,
+    );
+}
+
+#[test]
+fn mask_geojson_seeds() {
+    replay(
+        "mask_geojson",
+        &[
+            "seed-hostile-line.geojson",
+            "seed-hostile-nesting.geojson",
+            "seed-hostile-short-position.geojson",
+        ],
+        tylertoo_core::internal::overview::fuzz_mask_geojson,
     );
 }
 

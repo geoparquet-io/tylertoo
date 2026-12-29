@@ -30,6 +30,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::input::redact_query;
+
 use super::convert::{
     apply_run_resources, parse_class_rank, parse_entry_zoom, parse_representation_spec,
     ClassRanking, RepresentationBand,
@@ -83,7 +85,10 @@ impl std::fmt::Display for OutputKind {
 pub enum ConfigError {
     /// The output path is an existing directory (#427, #551). The final
     /// rename can never replace one, `--force` or not.
-    #[error("{} is a directory; the output must be a {kind} file path", path.display())]
+    #[error(
+        "{} is a directory; the output must be a {kind} file path",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     OutputIsDirectory {
         /// The output path.
@@ -92,7 +97,7 @@ pub enum ConfigError {
         kind: OutputKind,
     },
     /// The output exists and overwriting it was not asked for (#427, #551).
-    #[error("{} exists (use --force to overwrite){}", path.display(), if matches!(kind, OutputKind::ShardPlan) { ". Every job of a fleet must be given the SAME shard plan, so replacing one mid-build silently re-cuts the tile space." } else { "" })]
+    #[error("{} exists (use --force to overwrite){}", crate::input::redact_path(path), if matches!(kind, OutputKind::ShardPlan) { ". Every job of a fleet must be given the SAME shard plan, so replacing one mid-build silently re-cuts the tile space." } else { "" })]
     #[non_exhaustive]
     OutputExists {
         /// What the existing output represents.
@@ -100,17 +105,59 @@ pub enum ConfigError {
         /// The output path.
         path: PathBuf,
     },
+    /// The run would write over a file that it reads, or write one file
+    /// twice. No option permits it.
+    #[error(
+        "{option} {} is the same file as {other} {}: {}. Give {option} another path",
+        crate::input::redact_path(path),
+        crate::input::redact_path(other_path),
+        if *read { "the run reads it, and would overwrite it" } else { "one would overwrite the other" }
+    )]
+    #[non_exhaustive]
+    PathOverwritten {
+        /// The option that names the file to write.
+        option: &'static str,
+        /// Its path.
+        path: Box<std::path::Path>,
+        /// The other option.
+        other: &'static str,
+        /// Its path to the same file.
+        other_path: Box<std::path::Path>,
+        /// Whether `other` is read.
+        read: bool,
+    },
+    /// A file is in a directory whose files the run replaces or removes.
+    #[error(
+        "{option} {} is among the files of {owner} {}, which the run replaces or removes. Give \
+         {option} another path",
+        crate::input::redact_path(path),
+        crate::input::redact_path(dir)
+    )]
+    #[non_exhaustive]
+    PathInDirectory {
+        /// The option that names the file.
+        option: &'static str,
+        /// Its path.
+        path: Box<std::path::Path>,
+        /// The option that names the directory.
+        owner: &'static str,
+        /// The directory.
+        dir: Box<std::path::Path>,
+    },
     /// The output cannot be created (#452): a missing or read-only directory.
     #[error(transparent)]
     Output(#[from] crate::atomic_output::OutputNotWritable),
     /// `--spill-dir` is not an existing directory (#272, #427). The spill is
     /// opened lazily, so an unusable directory would otherwise surface only
     /// deep into the run.
-    #[error("spill-dir {} is not an existing directory", .0.display())]
+    #[error("spill-dir {} is not an existing directory", crate::input::redact_path(.0))]
     SpillDirNotDirectory(PathBuf),
     /// `--spill-dir` exists but does not accept new files (a read-only
     /// directory): found by creating and removing a probe file.
-    #[error("spill-dir {} is not writable: {reason}", dir.display())]
+    #[error(
+        "spill-dir {} is not writable: {reason}",
+        crate::input::redact_path(dir)
+    )]
     #[non_exhaustive]
     SpillDirNotWritable {
         /// The spill directory.
@@ -174,11 +221,17 @@ pub enum ConfigError {
     },
     /// A class ranking's column was given without its ranks, or the reverse
     /// (the Python `class_rank_column` / `class_ranks` pair).
-    #[error("class_rank_column and class_ranks must be supplied together")]
+    #[error(
+        "class_rank_column and class_ranks must be supplied together, and class_rank_unknown only \
+             with them"
+    )]
     ClassRankIncomplete,
     /// A class ranking was given both as a `--class-rank` spec and as its
     /// structured parts.
-    #[error("class_rank and class_rank_column/class_ranks spell the same ranking; supply one")]
+    #[error(
+        "class_rank and class_rank_column/class_ranks/class_rank_unknown spell the same ranking; \
+         supply one"
+    )]
     ClassRankSpelledTwice,
     /// A spec string (`--entry-zoom`, `--class-rank`, `--representation`,
     /// `--accumulate-attribute`) did not parse. The message names the flag
@@ -282,33 +335,24 @@ pub enum ConfigError {
     #[error(
         "--bake copies the input file, so it needs a single local GeoParquet file; {} is not \
          one. Tile it, then run `tylertoo bake` on a local copy",
-        input.display()
+        crate::input::redact_path(input)
     )]
     #[non_exhaustive]
     BakeNeedsLocalFile {
         /// The input.
         input: PathBuf,
     },
-    /// `--bake` names a file the run reads or writes.
-    #[error(
-        "--bake {} is the same file as {}; the baked copy would overwrite it",
-        path.display(),
-        other.display()
-    )]
-    #[non_exhaustive]
-    BakeOverwrites {
-        /// The bake target.
-        path: PathBuf,
-        /// The input, or the run's other output.
-        other: PathBuf,
-    },
     /// `--bake` on a shard job: a shard's archive holds part of the tiles.
     #[error(
-        "--bake needs the whole archive; bake the merged archive with `tylertoo bake` instead"
+        "--bake cannot be combined with --shard: it needs the whole archive; bake the merged \
+         one with `tylertoo bake`"
     )]
     BakeSharded,
     /// `--keep-overview` names a directory that does not exist (#433).
-    #[error("--keep-overview directory {} does not exist", dir.display())]
+    #[error(
+        "--keep-overview directory {} does not exist",
+        crate::input::redact_path(dir)
+    )]
     #[non_exhaustive]
     KeepOverviewDirMissing {
         /// The missing parent directory.
@@ -407,7 +451,9 @@ pub enum ConfigError {
     /// shards split those zooms by tile range, and a cell can straddle two
     /// shards.
     #[error(
-        "cell band {band} reaches the shard plan's pivot z{pivot}: data shards own z{pivot}          and finer by tile range, and a cell can straddle two shards. End the cell band          below z{pivot}, or cut the shard plan with a pivot above z{max_zoom}"
+        "cell band {band} reaches the shard plan's pivot z{pivot}: data shards own z{pivot} \
+         and finer by tile range, and a cell can straddle two shards. End the cell band \
+         below z{pivot}, or cut the shard plan with a pivot above z{max_zoom}"
     )]
     #[non_exhaustive]
     CellBandPastPivot {
@@ -487,7 +533,7 @@ pub enum ConfigError {
     #[error("{option} has no effect on {command}: {reason}")]
     #[non_exhaustive]
     OptionIgnored {
-        /// The option, as a Rust field path.
+        /// The option.
         option: &'static str,
         /// The command or entry point that ignores it.
         command: &'static str,
@@ -650,7 +696,7 @@ pub fn check_work_dir(work_dir: Option<&Path>) -> Result<(), ConfigError> {
             option: "--work-dir / work_dir",
             message: format!(
                 "--work-dir / work_dir {} cannot be used: {error}",
-                dir.display()
+                crate::input::redact_path(dir)
             ),
         })?;
     }
@@ -681,23 +727,34 @@ pub fn collapse_mode(
 }
 
 /// The entry-zoom ladder (#364): derived from a column's values
-/// (`--magnitude-ladder`, every `ladder_step` zooms), or spelled out as
+/// (`--magnitude-ladder`, every `ladder_step` zooms, by default
+/// [`DEFAULT_LADDER_STEP`]), or spelled out as
 /// `COLUMN:VALUE=ZOOM,...` (`--entry-zoom`).
 ///
 /// # Errors
 ///
 /// [`ConfigError::EntryZoomConflict`] when both are given, or
-/// [`ConfigError::InvalidSpec`] for a malformed `--entry-zoom`.
+/// [`ConfigError::InvalidSpec`] for a malformed `--entry-zoom` or a
+/// `ladder_step` without its ladder.
 pub fn entry_zoom(
     magnitude_ladder: Option<&str>,
-    ladder_step: u8,
+    ladder_step: Option<u8>,
     entry_zoom: Option<&str>,
 ) -> Result<Option<EntryZoomSpec>, ConfigError> {
+    if ladder_step.is_some() && magnitude_ladder.is_none() {
+        return Err(ConfigError::InvalidSpec {
+            option: "--ladder-step",
+            message: "--ladder-step spaces the rungs of --magnitude-ladder, which is not set"
+                .into(),
+        });
+    }
     match (magnitude_ladder, entry_zoom) {
         (Some(_), Some(_)) => Err(ConfigError::EntryZoomConflict),
         (Some(column), None) => Ok(Some(EntryZoomSpec {
             column: column.to_string(),
-            kind: EntryZoomKind::DenseRank { step: ladder_step },
+            kind: EntryZoomKind::DenseRank {
+                step: ladder_step.unwrap_or(DEFAULT_LADDER_STEP),
+            },
         })),
         (None, Some(spec)) => {
             parse_entry_zoom(spec)
@@ -733,9 +790,10 @@ pub fn class_ranking(
     };
     match (spec, column, ranks) {
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(ConfigError::ClassRankSpelledTwice),
+        (Some(_), None, None) if unknown_rank.is_some() => Err(ConfigError::ClassRankSpelledTwice),
         (Some(spec), None, None) => parse_class_rank(spec).map(Some).map_err(invalid),
-        (None, None, None) => Ok(None),
-        (None, Some(_), None) | (None, None, Some(_)) => Err(ConfigError::ClassRankIncomplete),
+        (None, None, None) if unknown_rank.is_none() => Ok(None),
+        (None, _, None) | (None, None, Some(_)) => Err(ConfigError::ClassRankIncomplete),
         (None, Some(column), Some(ranks)) => {
             ClassRanking::new(column, ranks.into_iter().collect(), unknown_rank)
                 .map(Some)
@@ -793,9 +851,12 @@ pub(crate) fn apply_bands(
     };
     let (mut features, mut cells) = (Vec::new(), Vec::new());
     for spec in specs {
-        let (range, kind) = spec.split_once(':').ok_or_else(|| {
+        // A URL is no kind, and cut up below it could not be redacted.
+        let parts = spec.split_once(':').filter(|_| !spec.contains("://"));
+        let (range, kind) = parts.ok_or_else(|| {
             invalid(format!(
-                "{spec:?} must be LO-HI:KIND, such as 0-7:a5 or 8-14:geom"
+                "{:?} must be LO-HI:KIND, such as 0-7:a5 or 8-14:geom",
+                redact_query(spec)
             ))
         })?;
         let (lo, hi) = range.split_once('-').unwrap_or((range, range));
@@ -816,7 +877,8 @@ pub(crate) fn apply_bands(
                 Some(system) => cells.push(CellBand::new(lo, hi, system)),
                 None => {
                     return Err(invalid(format!(
-                        "unknown kind {other:?} in {spec:?} (expected geom, point, square,                          grid, h3, s2 or a5)"
+                        "unknown kind {other:?} in {spec:?} (expected geom, point, square, \
+                         grid, h3, s2 or a5)"
                     )))
                 }
             },
@@ -1021,17 +1083,17 @@ mod tests {
     /// #364: a ladder from a column or spelled out, never both.
     #[test]
     fn entry_zoom_takes_one_spelling() {
-        assert!(entry_zoom(None, 1, None).unwrap().is_none());
-        let ladder = entry_zoom(Some("pop"), 2, None).unwrap().unwrap();
+        assert!(entry_zoom(None, None, None).unwrap().is_none());
+        let ladder = entry_zoom(Some("pop"), Some(2), None).unwrap().unwrap();
         assert_eq!(ladder.column, "pop");
         assert!(matches!(ladder.kind, EntryZoomKind::DenseRank { step: 2 }));
-        let explicit = entry_zoom(None, 1, Some("d:5000=4,1000=6"))
+        let explicit = entry_zoom(None, None, Some("d:5000=4,1000=6"))
             .unwrap()
             .unwrap();
         assert_eq!(explicit.column, "d");
-        let err = entry_zoom(Some("pop"), 1, Some("d:1=4")).unwrap_err();
+        let err = entry_zoom(Some("pop"), None, Some("d:1=4")).unwrap_err();
         assert!(matches!(err, ConfigError::EntryZoomConflict));
-        let err = entry_zoom(None, 1, Some("nonsense")).unwrap_err();
+        let err = entry_zoom(None, None, Some("nonsense")).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1323,8 +1385,21 @@ pub(super) fn validate_convert(
     options: &super::convert::ConvertOptions,
 ) -> Result<ValidatedConfig<'_, super::convert::ConvertOptions>, super::convert::ConvertError> {
     options.check()?;
+    Ok(convert_config(options))
+}
+
+pub(super) fn validate_projected_convert(
+    options: &super::convert::ConvertOptions,
+) -> Result<ValidatedConfig<'_, super::convert::ConvertOptions>, super::convert::ConvertError> {
+    options.check_projected()?;
+    Ok(convert_config(options))
+}
+
+fn convert_config(
+    options: &super::convert::ConvertOptions,
+) -> ValidatedConfig<'_, super::convert::ConvertOptions> {
     apply_run_resources(options.profile, options.workers, options.memory_limit);
-    Ok(ValidatedConfig::new(options))
+    ValidatedConfig::new(options)
 }
 
 /// Validate export options before they can reach the export engine.

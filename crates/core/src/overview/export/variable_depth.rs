@@ -25,15 +25,16 @@ use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
-    export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
-    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key,
-    BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
-    ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
-    PartitionBudget, PublishedNames, ResolvedFeatureId, Run, StreamingPmtilesWriter, TileMvt,
-    TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    export_level_groups, feature_tile_pieces, file::OverviewFile, for_each_member_key,
+    group_schedule, key_to_xy, plan_level, plan_levels, size_bboxes, sort_tile_for_encode,
+    tile_box, tile_fit, tile_key, BandRead, CheckpointCtx, EncodedTile, ExportError,
+    ExportLevelCtx, ExportOptions, ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx,
+    LevelMemory, LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId, RowBox,
+    Run, StreamingPmtilesWriter, TileMvt, TilePiece, TileRuns, ZoomReport, DEFAULT_EXTENT,
+    DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
-use crate::tile::{TileBounds, TileCoord};
+use crate::tile::{hilbert_zoom_base, TileCoord};
 
 /// The refusals that need no file: the export options alone.
 ///
@@ -189,7 +190,7 @@ pub(crate) trait RowRelease: Sync + Send {
     fn release_zooms(
         &self,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
     ) -> Result<Vec<u8>, ExportError>;
 }
 
@@ -282,7 +283,7 @@ impl RowRelease for EntryRungs {
     fn release_zooms(
         &self,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
     ) -> Result<Vec<u8>, ExportError> {
         let values = read_column(batch, &self.column[0], &arrow_schema::DataType::Float64)?;
         let values = values
@@ -347,7 +348,7 @@ impl StopPolicy {
 
 /// Sizes a set of rows at a zoom, as the scan does: one member per tile each
 /// row's buffered bbox reaches.
-fn tile_keys(bboxes: &[Option<TileBounds>], zoom: u8, opts: &ExportOptions) -> HashMap<u64, usize> {
+fn tile_keys(bboxes: &[Option<RowBox>], zoom: u8, opts: &ExportOptions) -> HashMap<u64, usize> {
     size_bboxes(bboxes, zoom, opts, true).1
 }
 
@@ -365,7 +366,7 @@ const RUN_ROWS: usize = 4096;
 /// Rows come in spatial order, so most consecutive members share a tile at
 /// a coarse zoom and fold into one run instead of one hash update each.
 fn member_runs(
-    bboxes: &[TileBounds],
+    bboxes: &[RowBox],
     zooms: &[u8],
     opts: &ExportOptions,
 ) -> Vec<Vec<Vec<(u64, usize)>>> {
@@ -428,7 +429,7 @@ pub(super) struct VdScan {
     canonical_points: Vec<HashMap<u64, usize>>,
     /// The canonical band's bboxes until `finish` sizes them, and whether
     /// each is a point's when the band may be mixed.
-    canonical_rows: Vec<TileBounds>,
+    canonical_rows: Vec<RowBox>,
     canonical_is_point: Vec<bool>,
     /// Each mixed band's point rows at its own zoom.
     level_points: Vec<HashMap<u64, usize>>,
@@ -503,7 +504,7 @@ impl VdScan {
         &mut self,
         j: usize,
         batch: &RecordBatch,
-        bboxes: &[Option<TileBounds>],
+        bboxes: &[Option<RowBox>],
         is_point: impl Fn() -> Vec<bool>,
         opts: &ExportOptions,
     ) -> Result<(), ExportError> {
@@ -513,17 +514,17 @@ impl VdScan {
         let canonical = j == self.canonical;
         let mixed = self.kinds[j] == Kinds::Mixed;
         let flags = if mixed { is_point() } else { Vec::new() };
-        let points = |flags: &[bool]| -> Vec<Option<TileBounds>> {
+        let points = |flags: &[bool]| -> Vec<Option<RowBox>> {
             bboxes
                 .iter()
                 .zip(flags)
-                .map(|(b, &p)| if p { *b } else { None })
+                .map(|(b, &p)| b.clone().filter(|_| p))
                 .collect()
         };
         if canonical {
             // Sized at every coarser zoom in `finish`, in one pass: per
             // batch, the fork-join costs more than the sizing.
-            self.canonical_rows.extend(bboxes.iter().flatten());
+            self.canonical_rows.extend(bboxes.iter().flatten().cloned());
             if mixed {
                 let drawn = bboxes.iter().zip(&flags).filter(|(b, _)| b.is_some());
                 self.canonical_is_point.extend(drawn.map(|(_, &p)| p));
@@ -536,11 +537,11 @@ impl VdScan {
                 // the row there, as convert clamps it.
                 let released = release.release_zooms(batch, bboxes)?;
                 for &zoom in &self.zooms[self.first_probed..self.canonical] {
-                    let early: Vec<Option<TileBounds>> = released
+                    let early: Vec<Option<RowBox>> = released
                         .iter()
                         .zip(bboxes)
                         .filter(|&(&r, _)| r > zoom)
-                        .map(|(_, b)| *b)
+                        .map(|(_, b)| b.clone())
                         .collect();
                     if !early.is_empty() {
                         self.bad
@@ -563,11 +564,11 @@ impl VdScan {
                 .as_any()
                 .downcast_ref::<arrow_array::Int64Array>()
                 .expect("cast to Int64");
-            let clustered: Vec<Option<TileBounds>> = bboxes
+            let clustered: Vec<Option<RowBox>> = bboxes
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| counts.is_valid(*i) && counts.value(*i) > 1)
-                .map(|(_, b)| *b)
+                .map(|(_, b)| b.clone())
                 .collect();
             if !clustered.is_empty() {
                 self.bad.extend(
@@ -597,7 +598,7 @@ impl VdScan {
             };
             if canonical_kinds == Kinds::Mixed {
                 let points = rows.iter().zip(&is_point).filter(|(_, &p)| p);
-                let points: Vec<TileBounds> = points.map(|(b, _)| *b).collect();
+                let points: Vec<RowBox> = points.map(|(b, _)| b.clone()).collect();
                 add_runs(
                     &mut self.canonical_points[first..],
                     member_runs(&points, coarser, opts),
@@ -811,6 +812,7 @@ impl VdPlan {
                 let mut state = ProbeLevel {
                     probe: p,
                     canonical: self.canonical,
+                    finest: self.zooms[self.canonical],
                     zoom,
                     opts,
                     candidates,
@@ -856,6 +858,7 @@ impl VdPlan {
 struct ProbeLevel<'a> {
     probe: Probe<'a>,
     canonical: usize,
+    finest: u8,
     zoom: u8,
     opts: ExportOptions,
     candidates: BTreeMap<u64, usize>,
@@ -898,7 +901,13 @@ impl ProbeLevel<'_> {
             .into_iter()
             .flatten()
             .collect();
-        probe_wave(runs, &ctx, &mut self.level, diagnostics)?;
+        probe_wave(
+            runs,
+            &ctx,
+            (self.finest, p.options),
+            &mut self.level,
+            diagnostics,
+        )?;
         Ok(self)
     }
 }
@@ -915,10 +924,11 @@ pub(super) struct Probed {
 }
 
 /// Probe one wave's tiles from their canonical `runs`, adding the ones
-/// that stop to `level`.
+/// that stop to `level`. `finest` is the canonical level's zoom and options.
 fn probe_wave(
     runs: Vec<Run>,
     ctx: &LevelCtx<'_>,
+    finest: (u8, &ExportOptions),
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
@@ -935,13 +945,11 @@ fn probe_wave(
             let _encode = ExportTimers::scope(&ctx.timers.encode);
             let mut tile = members.unpack(tile)?;
             sort_tile_for_encode(&mut tile, &opts.feature_order);
-            Ok(
-                probe_tile(ctx.gzip_cache, &tile, zoom, opts)?.map(|(mvt, events)| {
-                    // The accounting below needs no geometry: free it here.
-                    let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
-                    (i, tile, mvt, events)
-                }),
-            )
+            Ok(probe_tile(ctx, &tile, finest)?.map(|(mvt, events)| {
+                // The accounting below needs no geometry: free it here.
+                let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
+                (i, tile, mvt, events)
+            }))
         })
         .filter_map(Result::transpose)
         .collect::<Result<_, ExportError>>()?;
@@ -990,15 +998,16 @@ fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
 }
 
 /// A stopped tile's encode: `None` unless every member of `tile` encodes,
-/// at `opts.extent`, into a tile within both caps. Never the valve: a tile
-/// that needs it is not a stop. Its encode events are returned for the
+/// at `opts.extent`, into a tile within both caps that draws each feature the
+/// `finest` tiles under it do. Never the valve: a tile that needs it is not a
+/// stop. Its encode events are returned for the
 /// caller to keep only if the tile is chosen.
 fn probe_tile(
-    gzip_cache: &Arc<TileGzipCache>,
+    ctx: &LevelCtx<'_>,
     tile: &[Member],
-    zoom: u8,
-    opts: &ExportOptions,
+    finest: (u8, &ExportOptions),
 ) -> Result<Option<(TileMvt, Vec<crate::diagnostics::Diagnostic>)>, ExportError> {
+    let (zoom, opts) = (ctx.zoom, ctx.opts);
     let (x, y) = key_to_xy(tile[0].key, zoom);
     let tb = tile_box(TileCoord::new(x, y, zoom));
     let staged = crate::diagnostics::Diagnostics::silent();
@@ -1006,7 +1015,7 @@ fn probe_tile(
     // costs only the members that fill the cap, and is never compressed.
     let raw_cap = probe_raw_cap(opts);
     let Some(mut mvt) = build_mvt_within(
-        gzip_cache,
+        ctx.gzip_cache,
         tile,
         opts,
         |m| crate::mvt::EncodedFeatureGeometry::encode(&m.geom, &tb, opts.extent, &staged),
@@ -1017,7 +1026,39 @@ fn probe_tile(
     if mvt.features == 0 || mvt.data.len() > raw_cap || tile_fit(&mut mvt, opts)? < 1.0 {
         return Ok(None);
     }
+    let lost = |m: &Member| {
+        let quiet = crate::diagnostics::Diagnostics::silent();
+        !crate::mvt::EncodedFeatureGeometry::encode(&m.geom, &tb, opts.extent, &quiet).shows()
+            && shows_cut(&m.geom, (tile[0].key, zoom), finest)
+    };
+    if mvt.quantized > 0 && tile.iter().any(lost) {
+        return Ok(None);
+    }
     Ok(Some((mvt, staged.snapshot())))
+}
+
+/// Whether a tile of the zoom and options `finest` under tile `key` draws
+/// `geom`, of which `key` draws nothing on the same grid: only where the finest
+/// tile's edge cuts it, as a cut gives it vertices that round elsewhere.
+fn shows_cut(
+    geom: &geo::Geometry<f64>,
+    (key, zoom): (u64, u8),
+    (finest, opts): (u8, &ExportOptions),
+) -> bool {
+    let quiet = crate::diagnostics::Diagnostics::silent();
+    let depth = 2 * u32::from(finest - zoom);
+    let first = hilbert_zoom_base(finest) + ((key - hilbert_zoom_base(zoom)) << depth);
+    let last = first + ((1 << depth) - 1);
+    feature_tile_pieces((geom, geom), finest, opts, first, last, None, &quiet)
+        .iter()
+        .any(|(key, piece)| {
+            let TilePiece::Clipped(piece) = piece else {
+                return false;
+            };
+            let (x, y) = key_to_xy(*key, finest);
+            let tb = tile_box(TileCoord::new(x, y, finest));
+            crate::mvt::EncodedFeatureGeometry::encode(piece, &tb, opts.extent, &quiet).shows()
+        })
 }
 
 impl Frontier {
@@ -1243,26 +1284,25 @@ mod tests {
     /// `tile_keys` counts, world-edge copies and null rows included.
     #[test]
     fn member_runs_match_tile_keys() {
-        use super::super::plane::lonlat::boxed;
-        use crate::tile::TileBounds;
+        use super::super::{plane::lonlat::boxed, RowBox};
         // Small boxes at every zoom, wide ones only where they span few tiles
         // (a 30° box spans ~10^6 tiles at z14).
         let check = |widths: &[f64], zooms: std::ops::RangeInclusive<u8>| {
-            let bboxes: Vec<Option<TileBounds>> = (0..4000)
+            let bboxes: Vec<Option<RowBox>> = (0..4000)
                 .map(|i| {
                     let f = f64::from(i);
                     (i % 97 != 0).then(|| {
                         let lng = -180.0 + (f * 0.3591) % 360.0;
                         let lat = -89.0 + (f * 0.1781) % 178.0;
                         let w = widths[i as usize % widths.len()];
-                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0))
+                        boxed(lng, lat, (lng + w).min(180.0), (lat + w).min(90.0)).into()
                     })
                 })
                 .collect();
             let opts = ExportOptions::default();
             let zooms: Vec<u8> = zooms.collect();
             let mut fused = vec![std::collections::HashMap::new(); zooms.len()];
-            let rows: Vec<TileBounds> = bboxes.iter().flatten().copied().collect();
+            let rows: Vec<RowBox> = bboxes.iter().flatten().cloned().collect();
             super::add_runs(&mut fused, super::member_runs(&rows, &zooms, &opts));
             for (k, &z) in zooms.iter().enumerate() {
                 assert_eq!(fused[k], super::tile_keys(&bboxes, z, &opts), "z{z}");
@@ -1728,7 +1768,9 @@ mod tests {
             column: ["v".to_string()],
             ladder: super::EntryZoomLadder::explicit(vec![(5.0, 4)]).unwrap(),
         };
-        let bboxes = [Some(crate::tile::TileBounds::new(0.0, 0.0, 1.0, 1.0))];
+        let bboxes = [Some(
+            crate::tile::TileBounds::new(0.0, 0.0, 1.0, 1.0).into(),
+        )];
         let missing =
             RecordBatch::try_from_iter([("w", Arc::new(Int64Array::from(vec![5])) as ArrayRef)])
                 .unwrap();
@@ -1982,6 +2024,37 @@ mod tests {
         convert.density.enabled = false;
         convert.assign.point_thinning = 0.0;
         overview_v(dir, &geoms, &v, max_zoom, convert)
+    }
+
+    /// A sliver that its tile rounds to nothing may show where a finest tile
+    /// cuts it: no tile stops above that one. One that shows nowhere stops none.
+    #[test]
+    fn a_tile_does_not_stop_above_a_feature_it_would_lose() {
+        let ring = |ends: [(f64, f64); 3]| {
+            Geometry::Polygon(geo::Polygon::new(ends.to_vec().into(), vec![]))
+        };
+        let cut = ring([(-1.0, -2.0), (1.0, -1.7), (1.0, -1.692_895_269_064_348_8)]);
+        let hidden = ring([(20.0, 20.0), (20.001, 20.0), (20.0, 20.001)]);
+        for (sliver, shows) in [(cut, true), (hidden, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let geoms = [sliver, pt(18.0, 8.0)];
+            let ov = overview_v(
+                dir.path(),
+                &geoms,
+                &[0.0, 1.0],
+                2,
+                ConvertOptions::default(),
+            );
+            let out = dir.path().join("all.pmtiles");
+            export_pmtiles(&ov, &out, &ExportOptions::default()).unwrap();
+            let all = read_tiles(&out).into_iter().filter(|((z, ..), _)| *z == 2);
+            let (_, tiles) = export_vd(&ov, ExportOptions::default());
+            assert_contract(&tiles, 2);
+            for (at, tile) in all.filter(|(_, tile)| shows && features(tile) > 0) {
+                assert_eq!(tiles.get(&at), Some(&tile), "{at:?}");
+            }
+            assert_eq!(stopped(&tiles, 2).is_empty(), shows);
+        }
     }
 
     fn raw_cap(bytes: usize) -> ExportOptions {

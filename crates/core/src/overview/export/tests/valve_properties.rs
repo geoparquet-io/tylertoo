@@ -516,7 +516,7 @@ fn check(case: &Case, reached: &Reached) -> Result<(), TestCaseError> {
 #[test]
 fn any_tile_is_fitted_and_accounted_for() {
     let config = ProptestConfig {
-        failure_persistence: None,
+        source_file: Some(file!()),
         ..super::super::super::pass2_tests::cases(80)
     };
     // Fixed cases reach every outcome, whatever the random ones do.
@@ -556,7 +556,7 @@ fn any_layered_build_tells_what_its_tiles_lost() {
     use geo::MapCoords;
 
     let config = ProptestConfig {
-        failure_persistence: None,
+        source_file: Some(file!()),
         max_shrink_time: 60_000,
         ..super::super::super::pass2_tests::cases(12)
     };
@@ -825,4 +825,442 @@ fn dropping_thins_every_run_of_rows() {
             "{kind}: {longest:?}"
         );
     }
+}
+
+/// Towns of even cells over a block of 3 x 3 tiles of [`BLOCK`]'s zoom, 96
+/// cells a side of a tile, each cell with one feature.
+#[derive(Clone, Debug)]
+struct Towns {
+    /// Left, top, width and height, in cells.
+    towns: Vec<(usize, usize, usize, usize)>,
+    /// 0 points, 1 lines, 2 polygons that touch.
+    kind: u8,
+    /// Cells a side of the squares that share an attribute value.
+    region: usize,
+    /// Rows from the top of each tile with jagged borders; the rest are plain.
+    /// So a tile's first members need not cost what the others do.
+    jagged: i64,
+    drop: bool,
+    scope: ValveScope,
+    step: f64,
+    /// The limit, in bytes. A tile of under 1,023 members, which the scan does
+    /// not predict, fits it.
+    limit: usize,
+    gzip: bool,
+    /// How the same build is split: rows in a row group, members in a
+    /// partition, and where two shards of the block part.
+    split: (usize, usize, u64),
+}
+
+/// The first tile of the block. It crosses a corner of four tiles of the zoom
+/// above, so that shards part inside it.
+const BLOCK: (u32, u32, u8) = (300, 210, 9);
+
+fn towns() -> impl Strategy<Value = Towns> {
+    let town = (0usize..200, 0usize..200, 30usize..130, 30usize..130);
+    let scope = prop_oneof![
+        3 => Just(ValveScope::Smooth),
+        1 => Just(ValveScope::Tile),
+        1 => Just(ValveScope::Zoom),
+    ];
+    (
+        proptest::collection::vec(town, 1..4),
+        (
+            prop::sample::select(vec![0u8, 1, 2, 2, 2]),
+            prop::sample::select(vec![8usize, 32, 256]),
+            prop::sample::select(vec![24i64, 48, 96, 96]),
+        ),
+        (
+            proptest::bool::weighted(0.4),
+            scope,
+            prop::sample::select(vec![1.25, 2.0]),
+        ),
+        (70_000usize..140_000, any::<bool>()),
+        (100usize..3_000, 200usize..5_000, 1u64..9),
+    )
+        .prop_map(
+            |(towns, (kind, region, jagged), (drop, scope, step), (limit, gzip), split)| Towns {
+                towns,
+                kind,
+                region,
+                jagged,
+                drop,
+                scope,
+                step,
+                limit,
+                gzip,
+                split,
+            },
+        )
+}
+
+/// The side of a cell between two of its corners, without the last: a jagged
+/// line, the same from both ends, so that a border costs by its length.
+fn border(from: (i64, i64), to: (i64, i64), jagged: i64) -> Vec<(f64, f64)> {
+    let ((x0, y0), (x1, y1)) = (from.min(to), from.max(to));
+    if y0.min(y1) % 96 >= jagged {
+        return vec![(from.0 as f64, from.1 as f64)];
+    }
+    let off = |i: i64| ((x0 * 7 + y0 * 13 + (x1 - x0) * 5 + i * 11) % 9 - 4) as f64 / 30.0;
+    let mut line: Vec<_> = (0..4)
+        .map(|i| {
+            let (along, off) = (i as f64 / 4.0, if i == 0 { 0.0 } else { off(i) });
+            let (dx, dy) = ((x1 - x0) as f64, (y1 - y0) as f64);
+            (
+                x0 as f64 + along * dx + off * dy,
+                y0 as f64 + along * dy + off * dx,
+            )
+        })
+        .collect();
+    if from > to {
+        line.push((x1 as f64, y1 as f64));
+        line.reverse();
+        line.pop();
+    }
+    line
+}
+
+impl Towns {
+    fn cells(&self) -> std::collections::BTreeSet<(usize, usize)> {
+        let of = |&(x, y, w, h): &(usize, usize, usize, usize)| {
+            let rows = y..(y + h).min(288);
+            rows.flat_map(move |row| (x..(x + w).min(288)).map(move |column| (row, column)))
+        };
+        self.towns.iter().flat_map(of).collect()
+    }
+
+    fn write(&self, path: &Path) {
+        let world = f64::from(1u32 << BLOCK.2) * 96.0;
+        let at = |x: f64, y: f64| {
+            let x = (f64::from(BLOCK.0) * 96.0 + x) / world;
+            let y = (f64::from(BLOCK.1) * 96.0 + y) / world;
+            let lat = libm::atan(libm::sinh(std::f64::consts::PI * (1.0 - 2.0 * y)));
+            geo::coord! { x: x * 360.0 - 180.0, y: lat.to_degrees() }
+        };
+        let cells = self.cells();
+        let geoms = cells.iter().map(|&(y, x)| {
+            let (x, y) = (x as f64, y as f64);
+            let geom: Geometry<f64> = match self.kind {
+                0 => Point::from(at(x + 0.5, y + 0.5)).into(),
+                1 => LineString::new(vec![at(x + 0.2, y + 0.5), at(x + 0.8, y + 0.6)]).into(),
+                _ => {
+                    // Laid as bricks, two halves a cell: none meet at a corner
+                    // alone, which a union would gain nothing by.
+                    let (x, y) = (2 * x as i64 + y as i64 % 2, y as i64);
+                    let corners = [(0, 0), (0, 1), (1, 1), (2, 1), (2, 0), (1, 0), (0, 0)];
+                    let corners = corners.map(|(dx, dy)| (x + dx, y + dy));
+                    let sides = corners
+                        .windows(2)
+                        .flat_map(|ends| border(ends[0], ends[1], self.jagged));
+                    let mut ring: Vec<_> = sides.map(|(x, y)| at(x / 2.0, y)).collect();
+                    ring.push(ring[0]);
+                    geo::Polygon::new(ring.into(), vec![]).into()
+                }
+            };
+            Some(geom)
+        });
+        let geoms = geoms.collect::<Vec<_>>();
+        let kinds: arrow_array::StringArray = cells
+            .iter()
+            .map(|(y, x)| {
+                Some(format!(
+                    "kind {}",
+                    (y / self.region * 7 + x / self.region) % 5
+                ))
+            })
+            .collect();
+        crate::overview::testutil::write_input_with_column(
+            path,
+            &geoms,
+            "kind",
+            Arc::new(kinds),
+            None,
+        );
+    }
+}
+
+/// The features of each tile of a build.
+type Block = BTreeMap<(u8, u32, u32), Vec<Shown>>;
+
+/// The share of its limit that each tile fills.
+fn fills(
+    tiles: &BTreeMap<u64, Vec<u8>>,
+    limit: usize,
+    gzip: Option<usize>,
+) -> BTreeMap<(u8, u32, u32), f64> {
+    let fill = |(&id, gzipped): (&u64, &Vec<u8>)| {
+        let tile = crate::compression::decompress(gzipped, Compression::Gzip).unwrap();
+        let of = |size: usize, limit: usize| size as f64 / limit as f64;
+        let gzip = gzip.map_or(0.0, |limit| of(gzipped.len(), limit));
+        let at = crate::pmtiles_writer::tile_id_to_zxy(id).unwrap();
+        (at, of(tile.len(), limit).max(gzip))
+    };
+    tiles.iter().map(fill).collect()
+}
+
+fn check_towns(case: &Towns, reached: &[Cell<usize>; 3]) -> Result<(), TestCaseError> {
+    use crate::overview::{convert::convert_to_overviews, once_shard_tests::tiles, pass2_tests};
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    case.write(&at("in"));
+    let convert = |name: &str, max_row_group_size| {
+        let options = crate::overview::convert::ConvertOptions {
+            max_row_group_size,
+            ..pass2_tests::zooms(BLOCK.2, BLOCK.2 + 1).verbatim()
+        };
+        convert_to_overviews(at("in"), at(name), &options).unwrap();
+    };
+    convert("overview", 100_000);
+    let capped = ExportOptions {
+        layer_name: "l".into(),
+        feature_id: Some("id".into()),
+        size_valve: match case.drop {
+            true => SizeValve::Drop,
+            false => SizeValve::Merge,
+        },
+        valve_scope: case.scope,
+        valve_max_step: match case.scope {
+            ValveScope::Smooth => case.step,
+            _ => ExportOptions::default().valve_max_step,
+        },
+        tile_size_limit: Some(case.limit),
+        compressed_tile_size_limit: case.gzip.then_some(case.limit / 3),
+        max_zoom_simplify_factor: Some(0.0),
+        ..Default::default()
+    };
+    let build = |file: &str, options: &ExportOptions, target| {
+        let report = export_pmtiles_with_partition_target(at(file), at("out"), options, target);
+        (report.unwrap(), tiles(&at("out")))
+    };
+    let (all, whole) = build("overview", &capped.clone().verbatim(), 100_000);
+    let (report, fitted) = build("overview", &capped, 100_000);
+
+    let decode = |tiles: &BTreeMap<u64, Vec<u8>>| -> (Block, usize) {
+        let mut over = 0;
+        let block = tiles.iter().map(|(&id, gzipped)| {
+            let tile = crate::compression::decompress(gzipped, Compression::Gzip).unwrap();
+            let gzip = capped.compressed_tile_size_limit;
+            over += usize::from(
+                tile.len() > case.limit || gzip.is_some_and(|limit| gzipped.len() > limit),
+            );
+            let (z, x, y) = crate::pmtiles_writer::tile_id_to_zxy(id).unwrap();
+            ((z, x, y), Shown::all(&tile))
+        });
+        (block.collect(), over)
+    };
+    let fills = fills(&fitted, case.limit, capped.compressed_tile_size_limit);
+    let ((whole, _), (fitted, over)) = (decode(&whole), decode(&fitted));
+    prop_assert_eq!(over, report.over_limit_tiles);
+    // All but the outlines of lines, which none of them may lose, can go.
+    prop_assert!(over == 0 || case.kind == 1 && !case.drop);
+
+    let ids = |shown: &[Shown]| shown.iter().map(|f| f.id.unwrap()).collect::<BTreeSet<_>>();
+    let lost = report.merged_features + report.valve_dropped_features;
+    // Of a clip's slivers the grid shows nothing, but they join too.
+    prop_assert_eq!(
+        report.total_tile_features + lost + report.encode_quantized_features,
+        all.total_tile_features + all.encode_quantized_features
+    );
+    prop_assert!(whole.keys().eq(fitted.keys()), "a tile is gone");
+    let points = case.kind == 0;
+    prop_assert!(case.drop || points || report.valve_dropped_features == 0);
+    for (at, before) in &whole {
+        let after = &fitted[at];
+        let (was, is) = (ids(before), ids(after));
+        prop_assert_eq!(is.len(), after.len(), "one is drawn twice in {:?}", at);
+        prop_assert!(is.is_subset(&was), "{:?}", at);
+        // Without a limit nothing that shows goes when one zooms in.
+        if at.0 == BLOCK.2 {
+            let children =
+                (0..4).filter_map(|i| whole.get(&(at.0 + 1, at.1 * 2 + i % 2, at.2 * 2 + i / 2)));
+            let below: BTreeSet<_> = children.flat_map(|child| ids(child)).collect();
+            let inside = |f: &&Shown| {
+                let on = 1..f.extent as i32;
+                let corners = decode_coords(&f.geometry);
+                corners
+                    .iter()
+                    .any(|(x, y)| on.contains(x) && on.contains(y))
+            };
+            let mut shows = before.iter().filter(inside).map(|f| f.id.unwrap());
+            prop_assert!(
+                shows.all(|id| below.contains(&id)),
+                "{:?} shows more than its children",
+                at
+            );
+        }
+        // No patch of the tile, an eighth of it a side, goes blank.
+        let patches = |shown: &[Shown]| {
+            let mut patches = [0usize; 64];
+            for f in shown {
+                let corners = decode_coords(&f.geometry);
+                let (x, y) = corners[0];
+                let of = |v: i32| (v * 8).div_euclid(f.extent as i32);
+                if (0..8).contains(&of(x)) && (0..8).contains(&of(y)) {
+                    patches[(of(y) * 8 + of(x)) as usize] += 1;
+                }
+            }
+            patches
+        };
+        if case.kind == 2 && !case.drop {
+            prop_assert!(
+                within(&pixels(before.iter()), &pixels(after.iter()), 4),
+                "{:?} has a hole",
+                at
+            );
+        } else {
+            let share = after.len() as f64 / before.len() as f64;
+            // Dropping keeps one of every `2 / share` rows of the input, and a
+            // patch is of 12 runs of rows.
+            // Like lines go from the last of their sixteenth of the tile on, so
+            // a patch that holds none whole may lose what it has.
+            let full = (12 >> (at.0 - BLOCK.2)) * (12 >> (at.0 - BLOCK.2));
+            for (was, is) in patches(before).into_iter().zip(patches(after)) {
+                prop_assert!(
+                    is > 0 || was as f64 * share < 24.0 || case.kind == 1 && was < full / 2,
+                    "{:?}: none of {} is left, but {} of the tile",
+                    at,
+                    was,
+                    share
+                );
+            }
+        }
+    }
+
+    // Of points, a tile is thinned at most so much harder than the one beside
+    // it. One predicted to nearly fit sets no floor, and its own valve fills it
+    // again. A sample prices a tile, so allow a tenth. Lines and polygons have
+    // no floor that shows (#768).
+    let unforeseen = 1.0 / (valve_predict::PREDICT_BELOW_FIT * valve::FULL);
+    let most = match (case.kind, case.scope) {
+        (0, ValveScope::Smooth) => 1.1 * case.step.max(unforeseen),
+        (0, ValveScope::Zoom) => 1.1 * unforeseen,
+        _ => f64::INFINITY,
+    };
+    let parts = |shown: &[Shown]| -> f64 {
+        let parts = |f: &Shown| crate::mvt::parts(&f.geometry).len() as f64;
+        shown.iter().map(parts).sum()
+    };
+    let thinned = |at: &(u8, u32, u32)| {
+        let before = whole.get(at).filter(|before| before.len() >= 200)?;
+        // One piece or four is chance.
+        Some(parts(before) / parts(&fitted[at]).max(4.0))
+    };
+    let mut uneven = false;
+    for at in whole.keys() {
+        for beside in [(at.0, at.1 + 1, at.2), (at.0, at.1, at.2 + 1)] {
+            if let (Some(a), Some(b)) = (thinned(at), thinned(&beside)) {
+                uneven |= a != b;
+                prop_assert!(
+                    a.max(b) <= most * a.min(b),
+                    "{:?} is thinned {} times, {:?} {} times",
+                    at,
+                    a,
+                    beside,
+                    b
+                );
+            }
+        }
+    }
+
+    // Nothing but its own size holds back the tile thinned most, so of polygons
+    // it is well filled.
+    for z in [BLOCK.2, BLOCK.2 + 1] {
+        let at = whole.keys().filter(|at| at.0 == z);
+        let of = |at| thinned(at).map(|by| (by, at));
+        let Some((by, at)) = at.filter_map(of).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+            continue;
+        };
+        let fill = fills[at];
+        prop_assert!(
+            by == 1.0 || case.kind != 2 || fill >= 0.7,
+            "{:?} is thinned {} times and fills {} of its limit",
+            at,
+            by,
+            fill
+        );
+    }
+
+    // Neither rows in a group nor shards show.
+    convert("grouped", case.split.0);
+    let (_, again) = build("grouped", &capped, case.split.1);
+    prop_assert!(decode(&again).0 == fitted, "the row groups show");
+    if case.scope != ValveScope::Zoom {
+        let base = crate::tile::hilbert_zoom_base(BLOCK.2);
+        let cut = whole.keys().filter(|at| at.0 == BLOCK.2).count() as u64;
+        let of_block = tiles(&at("out")).into_keys().take(cut as usize);
+        let cut = of_block.collect::<Vec<_>>()[(case.split.2 % cut) as usize];
+        let last = crate::tile::hilbert_zoom_base(BLOCK.2 + 1) - 1;
+        let mut shards = BTreeMap::new();
+        for (lo, hi) in [(base, cut), (cut + 1, last)] {
+            let shard = ExportOptions {
+                tile_range: Some(crate::shard::TileRange::new(BLOCK.2, lo, hi).unwrap()),
+                ..capped.clone()
+            };
+            shards.extend(build("grouped", &shard, case.split.1).1);
+        }
+        prop_assert!(decode(&shards).0 == fitted, "the shards show");
+    }
+    let came = [
+        report.merged_features > 0,
+        report.valve_dropped_features > 0,
+        uneven,
+    ];
+    reached
+        .iter()
+        .zip(came)
+        .for_each(|(counter, came)| note(counter, came));
+    Ok(())
+}
+
+/// Whatever the shape of the towns they share, tiles fit, fill their limit,
+/// blank nothing and tell what they lost, however the rows are split. Tiles of
+/// points beside each other are thinned about alike too.
+#[test]
+fn any_block_of_tiles_holds_what_the_valve_promises() {
+    let config = ProptestConfig {
+        source_file: Some(file!()),
+        ..super::super::super::pass2_tests::cases(1)
+    };
+    let reached = Default::default();
+    // Two tiles, one just over its limit, which the scan takes to fit; and rows
+    // that all lose the same three cells at the rim of a tile.
+    for (town, kind, drop, scope, limit) in [
+        ((88, 94, 104, 81), 0, false, ValveScope::Zoom, 128_495),
+        ((103, 80, 80, 72), 2, true, ValveScope::Smooth, 105_507),
+    ] {
+        let town = Towns {
+            towns: vec![town],
+            kind,
+            region: 8,
+            jagged: 96,
+            drop,
+            scope,
+            step: 1.25,
+            limit,
+            gzip: false,
+            split: (100, 200, 1),
+        };
+        check_towns(&town, &reached).unwrap();
+    }
+    // One town over four tiles, most of it in one.
+    for (kind, drop) in [(0, false), (1, true), (2, false)] {
+        let town = Towns {
+            towns: vec![(84, 84, 110, 110)],
+            kind,
+            region: 32,
+            jagged: if kind == 2 { 48 } else { 96 },
+            drop,
+            scope: ValveScope::Smooth,
+            step: 1.25,
+            limit: 24_000,
+            gzip: false,
+            split: (700, 900, 4),
+        };
+        check_towns(&town, &reached).unwrap();
+    }
+    let ran = TestRunner::new(config).run(&towns(), |case| check_towns(&case, &reached));
+    ran.unwrap_or_else(|e| panic!("{e}"));
+    assert!(reached.iter().all(|came| came.get() > 0), "{reached:?}");
 }

@@ -29,6 +29,8 @@ mod entry;
 pub mod export;
 pub mod filter;
 #[cfg(test)]
+mod filter_property_tests;
+#[cfg(test)]
 mod hostile;
 mod junction;
 pub mod ladder;
@@ -41,17 +43,21 @@ mod levels_support;
 pub mod mask;
 mod memory;
 mod memory_limit;
+pub mod number;
 pub use memory_limit::memory_limit_in_force;
 #[cfg(test)]
 mod min_zoom_tests;
 #[cfg(test)]
-mod once_shard_tests;
+pub(crate) mod once_shard_tests;
 mod pass2;
 #[cfg(test)]
-mod pass2_tests;
+pub(crate) mod pass2_tests;
 mod pipe;
 mod plan_state;
 mod read;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use mask::fuzz_mask_geojson;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use plan_state::fuzz_convert_plan;

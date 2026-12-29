@@ -39,7 +39,7 @@ impl OverviewFile {
             if reader.draws_any(k).map_err(super::collect::read_error)? {
                 return Err(ReaderError::Conformance(format!(
                     "{}: level {} says it draws no feature, but draws some",
-                    path.display(),
+                    crate::input::redact_path(path),
                     file.levels[k].index
                 ))
                 .into());
@@ -48,7 +48,7 @@ impl OverviewFile {
         if levels.is_empty() {
             return Err(ReaderError::Conformance(format!(
                 "{}: no level draws anything",
-                path.display()
+                crate::input::redact_path(path)
             ))
             .into());
         }
@@ -117,7 +117,7 @@ impl OverviewFile {
             return Err(ReaderError::Conformance(format!(
                 "{}: an extent of {} is finer than the grid this file's coordinates are \
                  on; make the tiles from the source, with `tiles`, or export at a smaller one",
-                self.path.display(),
+                crate::input::redact_path(&self.path),
                 opts.extent
             ))
             .into());
@@ -403,13 +403,14 @@ pub(super) fn packed_tile_members(
 const BOX_ROWS: usize = 1024;
 
 /// Each row's box, over every vertex as a covering's is, of `columns` one
-/// after the other, written over `out`.
+/// after the other, written over `out`: to be sized at the zoom or coarser.
 pub(super) fn packed_boxes(
     columns: &[&dyn arrow_array::Array],
-    plane: FilePlane,
-    out: &mut Vec<Option<TileBounds>>,
+    at_zoom: (FilePlane, u8),
+    out: &mut Vec<Option<RowBox>>,
 ) -> Result<(), ExportError> {
     let rows = columns.iter().map(|c| c.len()).sum();
+    out.clear();
     out.resize(rows, None);
     let mut rest = out.as_mut_slice();
     let mut tasks = Vec::new();
@@ -422,7 +423,7 @@ pub(super) fn packed_boxes(
     }
     tasks.into_par_iter().try_for_each(|(packed, at, boxes)| {
         for (i, bbox) in (at..).zip(boxes) {
-            *bbox = packed_box(packed.value(i), plane)?.map(|(bbox, _)| bbox);
+            *bbox = row_box(packed.value(i), at_zoom)?;
         }
         Ok(())
     })
@@ -432,9 +433,18 @@ pub(super) fn packed_boxes(
 pub(super) fn packed_box_at(
     column: &dyn arrow_array::Array,
     i: usize,
-    plane: FilePlane,
-) -> Result<Option<TileBounds>, ExportError> {
-    Ok(packed_box(column.as_binary::<i32>().value(i), plane)?.map(|(bbox, _)| bbox))
+    at_zoom: (FilePlane, u8),
+) -> Result<Option<RowBox>, ExportError> {
+    row_box(column.as_binary::<i32>().value(i), at_zoom)
+}
+
+/// The box of a packed geometry to be sized at `zoom` or coarser.
+fn row_box(bytes: &[u8], (plane, zoom): (FilePlane, u8)) -> Result<Option<RowBox>, ExportError> {
+    let Some((all, _)) = packed_box(bytes, plane)? else {
+        return Ok(None);
+    };
+    let row = RowBox::of_packed(bytes, all, (plane, zoom));
+    row.map(Some).map_err(damaged)
 }
 
 /// Which rows are a point or multipoint. Their bytes are checked by

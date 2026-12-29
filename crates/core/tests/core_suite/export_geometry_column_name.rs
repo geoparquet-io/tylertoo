@@ -217,6 +217,51 @@ fn export_finds_a_shape_geometry_column() {
 }
 
 #[test]
+fn tiles_filter_keeps_a_primary_wkt_column_when_properties_are_excluded() {
+    use tylertoo_core::internal::overview::properties::PropertySelection;
+    use tylertoo_core::{convert_to_pmtiles, ConvertOptions, LevelPlan, TilesInput, TilesOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.parquet");
+    let archive = dir.path().join("out.pmtiles");
+    let geometry = Field::new("footprint", DataType::Utf8, true)
+        .with_metadata([("ARROW:extension:name".into(), "geoarrow.wkt".into())].into());
+    let schema = Arc::new(Schema::new(vec![
+        geometry,
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("POINT (10 50)"), None])),
+            Arc::new(StringArray::from(vec!["keep", "drop"])),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&input).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let options = |filter| {
+        let mut convert = ConvertOptions::default().with_levels(LevelPlan::ZoomRange {
+            min_zoom: 0,
+            max_zoom: 0,
+        });
+        convert.filter = Some(filter);
+        convert.properties = PropertySelection::default().with_exclude_all(true);
+        TilesOptions::default().with_convert(convert)
+    };
+    let input = TilesInput::Path(input);
+    let error =
+        convert_to_pmtiles(&input, &archive, &options("label IS NOT NULL".into())).unwrap_err();
+    assert!(error.to_string().contains("--filter"), "{error}");
+    assert!(!archive.exists());
+    convert_to_pmtiles(&input, &archive, &options("footprint IS NOT NULL".into())).unwrap();
+    assert!(archive.exists());
+}
+
+#[test]
 fn export_finds_a_geometry_column_with_a_custom_name() {
     round_trip("footprint", None);
 }

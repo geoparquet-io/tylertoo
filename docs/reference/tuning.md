@@ -156,9 +156,8 @@ before choosing a profile to reduce bytes.
 [`--cluster`](cli.md#option-cluster) combines points within a thinning cell and adds `point_count`.
 Use [`--accumulate-attribute`](cli.md#option-accumulate-attribute) for numeric aggregates and [`--cluster-categories`](cli.md#option-cluster-categories)
 for category counts. An integer `sum` is 64-bit, regardless of source width.
-Sums are added as doubles, so adding values past 2^53 can round the result. If the
-rounded sum reaches the 64-bit limit, the run stops and asks you to cast the column to
-DOUBLE.
+Integer sums are added exactly; if a sum does not fit its 64-bit type, the run
+stops during overview creation and asks you to cast the column to DOUBLE.
 The representative keeps its location and other attributes. Lines and polygons are not point clusters.
 
 With `--cluster`, points hidden by tile size limits or smooth valve scope pass their `point_count`, accumulated attributes,
@@ -167,6 +166,7 @@ even if it exceeds its limit. At each zoom, `point_count` for points inside the 
 plus one for each polygon drawn as a point;
 exclude buffer copies of neighbors' points. A point at maximum zoom can have a count above 1; the overview file's finest
 level still has 1. A joined mean is weighted by `point_count` and is approximate if the column has nulls or `point_count` is excluded.
+If an integer sum exceeds its 64-bit type when joined during export, it is written as a double.
 With `--point-thinning 0`, points omitted by the density budget are counted too.
 
 Line coalescing joins touching lines of the same class. [`--coalesce-snap`](cli.md#option-coalesce-snap)
@@ -285,7 +285,11 @@ checkpoint before retrying if you need it.
 Use [`--bbox`](cli.md#option-bbox) for a longitude/latitude region, [`--mask`](cli.md#option-mask) for an intersecting
 polygon region, and [`--filter`](cli.md#option-filter) for property predicates. They combine with
 AND. Bounding-box and property statistics can skip row groups before reading
-their data. Prepare spatially sorted input as in the
+their data. If a feature crosses the antimeridian and covers more than 270
+degrees of longitude, split it at the antimeridian into separate rows, one
+per side, before you build, because `--bbox` or `--mask` can otherwise skip
+its row group and leave it out without a warning. Prepare spatially sorted
+input as in the
 [Madagascar tutorial](../tutorials/madagascar.md#2-preview-one-region).
 
 When the box starts with a negative longitude, write `--bbox=` with an

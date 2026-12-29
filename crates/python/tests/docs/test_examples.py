@@ -23,6 +23,8 @@ from doc_blocks import (
     missing_lines,
     rendered_source,
     stage_input,
+    without_bytes,
+    zoom_table,
 )
 
 EXAMPLES = sorted(p for p in EXAMPLES_DIR.glob("*/") if p.is_dir())
@@ -102,8 +104,26 @@ def test_step_output_matches_tutorial(
     shown = expected_output(tutorial, step)
     if shown is None:
         pytest.skip(f"{step.name} shows no output block")
-    missing = missing_lines(shown, step_outputs[step])
+    printed = step_outputs[step]
+    if example.name in NIGHTLY:
+        # A country's tile sizes move with any change to the encoder or valve.
+        shown, printed = without_bytes(shown), without_bytes(printed)
+    missing = missing_lines(shown, printed)
     assert not missing, (
         f"{example.name}/README.md shows output that {step.name} did not "
         f"print:\n" + "\n".join(missing) + f"\n\nActual output:\n{step_outputs[step]}"
     )
+
+
+def test_brazil_shards_make_the_archive_one_build_makes(
+    step_outputs: dict[Path, str],
+) -> None:
+    """The sharded archive has the single archive's tiles and sizes at every zoom."""
+    example = EXAMPLES_DIR / "brazil-fields"
+    if not _runs(example):
+        pytest.skip("brazil-fields runs nightly; set TYLERTOO_DOCS_NIGHTLY=1")
+    single, sharded = (
+        zoom_table(step_outputs[step]) for step in example_steps(example)
+    )
+    assert [row.split()[0] for row in single] == [str(z) for z in range(15)]
+    assert sharded == single

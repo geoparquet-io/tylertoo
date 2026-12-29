@@ -238,8 +238,8 @@ fn pyramid_writes_mlt_bands_and_takes_a_memory_profile() {
     let dir = tempfile::tempdir().unwrap();
     let pyramid = |name: &str, extra: &[&str]| {
         let out = dir.path().join(name);
-        let lo = format!("0-4:{}:low", input.display());
-        let hi = format!("5-8:{}:high", input.display());
+        let lo = format!("0-4:{}:low", input.to_string_lossy());
+        let hi = format!("5-8:{}:high", input.to_string_lossy());
         let mut args = vec![
             "pyramid",
             out.to_str().unwrap(),
@@ -268,7 +268,10 @@ fn pyramid_writes_mlt_bands_and_takes_a_memory_profile() {
     assert_eq!(pyramid("speed.pmtiles", &["--profile", "speed"]), auto);
 
     // A pre-tiled MVT band is refused under --tile-format mlt.
-    let band = format!("0-4:{}:low", dir.path().join("auto.pmtiles").display());
+    let band = format!(
+        "0-4:{}:low",
+        dir.path().join("auto.pmtiles").to_string_lossy()
+    );
     let out = tylertoo(&[
         "pyramid",
         dir.path().join("x.pmtiles").to_str().unwrap(),

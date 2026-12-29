@@ -13,7 +13,7 @@
 #              archive-wide invariants (feature_accounting, decay,
 #              property_accounting) always take "*". For monotone the zoom
 #              is the COARSER of the pair that rose.
-#   invariant  tile_size, polygon_valid, feature_accounting, monotone,
+#   invariant  tile_size, polygon_valid, mvt_commands, feature_accounting, monotone,
 #              decay, property_accounting
 #   issue      the OPEN issue tracking the failure; e2e.yml fails on a row
 #              whose issue is closed

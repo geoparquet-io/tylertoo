@@ -130,6 +130,93 @@ fn tiles_surfaces_every_core_rule() {
     }
 }
 
+/// A column that the selection drops, or the layers route by, and another
+/// option reads: refused alike whichever option it is, on both sides.
+#[test]
+fn a_dropped_column_that_an_option_reads_is_refused_before_the_input_is_read() {
+    let readers: [&[&str]; 10] = [
+        &["--sort-key", "v"],
+        &["--class-rank", "v:a=1"],
+        &["--magnitude-ladder", "v"],
+        &["--entry-zoom", "v:1=2"],
+        &["--accumulate-attribute", "v:sum", "--cluster"],
+        &["--cluster-categories", "v", "--cluster"],
+        &["--feature-order", "v:desc"],
+        &["--feature-id", "v"],
+        &["--string-property", "v"],
+        &["--property-min-zoom", "v:3"],
+    ];
+    for reader in readers {
+        for selection in [["--exclude-property", "v"], ["--include-property", "w"]] {
+            tiles_refuses(&[&selection[..], reader].concat(), reader[0]);
+        }
+        tiles_refuses(&[&["--layer-column", "v"][..], reader].concat(), reader[0]);
+    }
+}
+
+/// No selection drops the geometry, so none is blamed for what it cannot do.
+#[test]
+fn a_selection_does_not_exclude_the_geometry() {
+    let grid = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/streaming/sharding-grid.parquet"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for (selection, filter) in [
+        ("--exclude-all-properties", "geometry is null"),
+        ("--exclude-property=geometry", "GEOMETRY is null"),
+        ("--include-property=id", "geometry is null"),
+    ] {
+        let args = [
+            "tiles",
+            grid,
+            out.to_str().unwrap(),
+            selection,
+            "--filter",
+            filter,
+        ];
+        let (_, stderr) = run_code(&args);
+        assert!(stderr.contains("unsupported type Binary"), "{stderr}");
+    }
+}
+
+/// What one shard cannot do, or a GSD list cannot anchor.
+#[test]
+fn options_that_need_every_tile_or_a_zoom_are_refused_before_the_input_is_read() {
+    for flags in [
+        ["--preset", "tippecanoe", "--shards", "2"],
+        ["--valve-scope", "zoom", "--shards", "2"],
+    ] {
+        tiles_refuses(
+            &flags,
+            "--shards cannot be combined with --valve-scope zoom",
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("never-read.parquet");
+    let out = dir.path().join("out");
+    for command in ["tiles", "overview"] {
+        for ladder in [["--entry-zoom", "v:1=2"], ["--magnitude-ladder", "v"]] {
+            let args = [command, missing.to_str().unwrap(), out.to_str().unwrap()];
+            let args = [&args[..], &["--gsd", "5000,1000"], &ladder].concat();
+            let (code, stderr) = run_code(&args);
+            assert_refused(code, &stderr, ladder[0], command);
+            assert!(stderr.contains("--gsd"), "{stderr}");
+        }
+    }
+    for (zooms, named) in [
+        (["--min-zoom", "3", "--max-zoom", "6"], "--pivot 3"),
+        (["--min-zoom", "0", "--max-zoom", "2"], "--pivot 3"),
+        (["--band", "0-3:h3", "--band", "4-6:geom"], "band 0-3:h3"),
+    ] {
+        let args = ["tiles", missing.to_str().unwrap(), out.to_str().unwrap()];
+        let shards = ["--shards", "2", "--pivot", "3"];
+        let (code, stderr) = run_code(&[&args[..], &zooms, &shards].concat());
+        assert_refused(code, &stderr, named, "a pivot");
+    }
+}
+
 /// #840: the options that chose the level-banded file are refused by name,
 /// with a value, without one and before any input is read.
 #[test]
@@ -209,7 +296,7 @@ fn export_and_pyramid_surface_the_export_rules() {
         "pyramid",
         output.to_str().unwrap(),
         "--band",
-        &format!("0-2:{}", band.display()),
+        &format!("0-2:{}", band.to_string_lossy()),
         "--tile-buffer",
         "999",
     ]);
@@ -257,7 +344,7 @@ fn every_writer_refuses_a_directory_output() {
     let band = dir.path().join("band.parquet");
     std::fs::write(&band, b"never read").unwrap();
     let out = out_dir.to_str().unwrap();
-    let band_spec = format!("0-2:{}", band.display());
+    let band_spec = format!("0-2:{}", band.to_string_lossy());
     for argv in [
         vec!["tiles", "in.parquet", out],
         vec!["export-pmtiles", "in.parquet", out],

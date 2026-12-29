@@ -58,6 +58,7 @@ use tylertoo_core::internal::overview::coalesce::{
     coalesce_level_lines, CoalesceInput, CoalesceParams,
 };
 use tylertoo_core::internal::overview::level::GSD_TILE_BASE;
+use tylertoo_core::internal::overview::number::Number;
 
 /// Array-of-structs fixture → the column-major table the engine takes (#543).
 fn table(feats: &[AssignFeature]) -> FeatureTable {
@@ -515,10 +516,10 @@ proptest! {
         let min_levels = out.min_levels;
 
         // Per-spec value columns, parallel to features (cycled from the pool).
-        let values: Vec<Vec<Option<f64>>> = (0..ops.len())
+        let values: Vec<Vec<Option<Number>>> = (0..ops.len())
             .map(|s| {
                 (0..feats.len())
-                    .map(|i| seed_values.get((s * feats.len() + i) % seed_values.len().max(1)).copied().flatten())
+                    .map(|i| seed_values.get((s * feats.len() + i) % seed_values.len().max(1)).copied().flatten().map(Number::Float))
                     .collect()
             })
             .collect();

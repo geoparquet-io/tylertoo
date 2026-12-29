@@ -22,6 +22,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::input::redact_path;
 use crate::pmtiles_writer::{Header, HEADER_BYTES};
 
 /// The footer key of a baked archive.
@@ -58,7 +59,7 @@ pub struct BakeReport {
 #[non_exhaustive]
 pub enum BakeError {
     /// A file could not be opened, read or written.
-    #[error("{}: {error}", path.display())]
+    #[error("{}: {error}", redact_path(path))]
     #[non_exhaustive]
     Io {
         /// The file.
@@ -69,15 +70,18 @@ pub enum BakeError {
     /// The output cannot be written (checked before any input is read).
     #[error(transparent)]
     Output(#[from] crate::atomic_output::OutputNotWritable),
+    /// The output is the archive to bake.
+    #[error(transparent)]
+    Config(#[from] crate::overview::config::ConfigError),
     /// The file is not Parquet: it lacks the `PAR1` magic at either end.
-    #[error("{} is not a Parquet file", path.display())]
+    #[error("{} is not a Parquet file", redact_path(path))]
     #[non_exhaustive]
     NotParquet {
         /// The file.
         path: PathBuf,
     },
     /// The file's footer is malformed.
-    #[error("{}: {reason}", path.display())]
+    #[error("{}: {reason}", redact_path(path))]
     #[non_exhaustive]
     Footer {
         /// The file.
@@ -88,7 +92,7 @@ pub enum BakeError {
     /// The file is Parquet but not GeoParquet: its footer has no `geo` key.
     #[error(
         "{} has no \"geo\" footer metadata, which a baked file needs; rewrite it with gpio",
-        path.display()
+        redact_path(path)
     )]
     #[non_exhaustive]
     NotGeoParquet {
@@ -98,7 +102,7 @@ pub enum BakeError {
     /// The file already holds a baked archive.
     #[error(
         "{} already holds a baked PMTiles archive; strip it first with `tylertoo bake --strip`",
-        path.display()
+        redact_path(path)
     )]
     #[non_exhaustive]
     AlreadyBaked {
@@ -106,7 +110,10 @@ pub enum BakeError {
         path: PathBuf,
     },
     /// The file holds no baked archive.
-    #[error("{} holds no baked PMTiles archive (no \"{BAKED_KEY}\" footer entry)", path.display())]
+    #[error(
+        "{} holds no baked PMTiles archive (no \"{BAKED_KEY}\" footer entry)",
+        redact_path(path)
+    )]
     #[non_exhaustive]
     NotBaked {
         /// The file.
@@ -118,7 +125,7 @@ pub enum BakeError {
     #[error(
         "{}: the \"{BAKED_KEY}\" footer entry does not point at a PMTiles archive ({reason}); \
          the file was probably rewritten after it was baked",
-        path.display()
+        redact_path(path)
     )]
     #[non_exhaustive]
     StaleEntry {
@@ -141,6 +148,7 @@ impl crate::error::Classify for BakeError {
         match self {
             BakeError::Io { .. } | BakeError::Output(_) => ErrorKind::Runtime,
             BakeError::Archive(e) => e.kind(),
+            BakeError::Config(e) => e.kind(),
             _ => ErrorKind::Input,
         }
     }
@@ -326,20 +334,54 @@ fn reader(file: &File) -> impl FnMut(u64, &mut [u8]) -> io::Result<()> + '_ {
 /// A byte range of an open file, with its path for errors.
 type Part<'a> = (&'a File, &'a Path, Range<u64>);
 
-fn copy_part((mut src, path, range): Part<'_>, dst: &mut impl Write) -> Result<(), BakeError> {
+/// Copy `part` to `dst`, the file at `output`.
+fn copy_part(
+    (mut src, path, range): Part<'_>,
+    dst: &mut impl Write,
+    output: &Path,
+) -> Result<(), BakeError> {
     let io = |error| BakeError::Io {
         path: path.to_path_buf(),
         error,
     };
     let n = range.end - range.start;
     src.seek(SeekFrom::Start(range.start)).map_err(io)?;
-    if io::copy(&mut src.take(n), dst).map_err(io)? != n {
+    let copied = io::copy(&mut src.take(n), dst).map_err(|error| {
+        // The error does not say which side failed: a source that failed
+        // fails the next read too.
+        let path = if src.read(&mut [0]).is_ok() {
+            output
+        } else {
+            path
+        };
+        BakeError::Io {
+            path: path.to_path_buf(),
+            error,
+        }
+    })?;
+    if copied != n {
         return Err(io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the file shrank while read",
         )));
     }
     Ok(())
+}
+
+/// The permissions of `input` if `output` names that same file.
+fn permissions_in_place(input: &File, output: &Path) -> io::Result<Option<std::fs::Permissions>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let from = input.metadata()?;
+        let same = |to: &std::fs::Metadata| (to.dev(), to.ino()) == (from.dev(), from.ino());
+        Ok((std::fs::metadata(output).ok().filter(same)).map(|_| from.permissions()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (input, output);
+        Ok(None)
+    }
 }
 
 /// Write `data`, then `archive`, then `thrift` and the Parquet trailer, to
@@ -358,13 +400,14 @@ fn write_output(
         path: output.to_path_buf(),
         reason: "the rewritten footer exceeds 4 GiB".into(),
     })?;
-    let (file, pending) = crate::atomic_output::create(output).map_err(out_io)?;
+    let permissions = permissions_in_place(data.0, output).map_err(out_io)?;
+    let (file, pending) = crate::atomic_output::create_as(output, permissions).map_err(out_io)?;
     let mut w = io::BufWriter::with_capacity(1 << 20, file);
     let mut written = data.2.end + thrift.len() as u64 + TRAILER;
-    copy_part(data, &mut w)?;
+    copy_part(data, &mut w, output)?;
     if let Some(archive) = archive {
         written += archive.2.end - archive.2.start;
-        copy_part(archive, &mut w)?;
+        copy_part(archive, &mut w, output)?;
     }
     w.write_all(thrift).map_err(out_io)?;
     w.write_all(&footer_len.to_le_bytes()).map_err(out_io)?;
@@ -415,11 +458,12 @@ pub(crate) fn check_input(path: &Path) -> Result<(), BakeError> {
 /// then the archive, then the input's footer with a `geo:pmtiles` entry
 /// appended. A stale `geo:pmtiles` entry (one that points at no archive) is
 /// replaced. `archive` may be a baked file: only the archive in it is copied.
+/// `output` may be `geoparquet` itself, which [`strip`] gives back.
 ///
 /// # Errors
 ///
-/// Returns an error if `output` cannot be written, if `geoparquet` is not
-/// GeoParquet or already holds a baked archive, or if `archive` is not a
+/// Returns an error if `output` cannot be written or is `archive`, if
+/// `geoparquet` is not GeoParquet or already holds a baked archive, or if `archive` is not a
 /// readable PMTiles v3 archive.
 ///
 /// # Example
@@ -435,6 +479,11 @@ pub fn bake(
     output: impl AsRef<Path>,
 ) -> Result<BakeReport, BakeError> {
     let (geoparquet, archive, output) = (geoparquet.as_ref(), archive.as_ref(), output.as_ref());
+    // `geoparquet` is not here: a bake into its own input loses nothing.
+    crate::path_roles::PathRoles::default()
+        .reads("ARCHIVE", [archive])
+        .writes("--output", [output])
+        .check()?;
     crate::atomic_output::check_writable(output)?;
     let index = crate::archive_index::ArchiveIndex::open(archive)?;
     bake_index(geoparquet, &index, output)
@@ -453,7 +502,7 @@ fn bake_index(
     check_sections(index.header(), archive_len).map_err(|reason| {
         crate::Error::from(crate::ArchiveError::Header(format!(
             "{}: {reason}",
-            archive.display()
+            redact_path(archive)
         )))
     })?;
     let (src, footer, kv) = open_unbaked(geoparquet)?;
@@ -800,6 +849,26 @@ mod tests {
         }
         let report = bake(&appended, &tiles, &out).unwrap();
         assert_eq!(locate_baked(&out).unwrap(), Some(report.archive));
+    }
+
+    #[test]
+    fn a_failed_copy_names_the_side_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, [7; 100]).unwrap();
+        std::fs::write(&to, []).unwrap();
+        let readable = || File::open(&from).unwrap();
+        let writable = || File::options().write(true).open(&to).unwrap();
+        for (src, mut dst, failed) in [
+            (writable(), writable(), &from),
+            (readable(), readable(), &to),
+        ] {
+            let err = copy_part((&src, &from, 0..100), &mut dst, &to).unwrap_err();
+            assert!(
+                matches!(&err, BakeError::Io { path, .. } if path == failed),
+                "{err}"
+            );
+        }
     }
 
     /// A rebuild may rename a new archive into place while `bake` runs.

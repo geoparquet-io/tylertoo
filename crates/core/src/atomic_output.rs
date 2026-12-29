@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::input::redact_path;
 use tempfile::TempPath;
 
 /// The destination of an in-progress output, plus the sibling it is being
@@ -51,13 +52,22 @@ pub(crate) struct PendingOutput {
 /// `/dev/full`, a FIFO) is opened and written directly, since a rename could
 /// never replace it and there is no previous output to protect.
 pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
+    create_as(target, None)
+}
+
+/// [`create`], where a new file has exactly `permissions` (Unix only) from
+/// before it holds any data. `None` leaves them to the umask.
+pub(crate) fn create_as(
+    target: &Path,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<(File, PendingOutput)> {
     let resolved;
     let target = match std::fs::symlink_metadata(target) {
         Ok(m) if m.file_type().is_symlink() => {
             resolved = std::fs::canonicalize(target).map_err(|e| {
                 io::Error::new(
                     e.kind(),
-                    format!("cannot resolve the symlink {}: {e}", target.display()),
+                    format!("cannot resolve the symlink {}: {e}", redact_path(target)),
                 )
             })?;
             resolved.as_path()
@@ -89,7 +99,7 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} has no file name", target.display()),
+                format!("{} has no file name", redact_path(target)),
             )
         })?
         .to_string_lossy()
@@ -104,18 +114,27 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let open = || std::fs::Permissions::from_mode(0o666);
+        builder.permissions(permissions.clone().unwrap_or_else(open));
     }
     let temp = builder.tempfile_in(dir).map_err(|e| {
+        let e = temp_error(dir, &e);
         io::Error::new(
             e.kind(),
             format!(
                 "cannot create the temporary output beside {}: {e}",
-                target.display()
+                redact_path(target)
             ),
         )
     })?;
     let (file, temp) = temp.into_parts();
+    // The umask may have cleared some of the bits.
+    #[cfg(unix)]
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    #[cfg(not(unix))]
+    drop(permissions);
     Ok((
         file,
         PendingOutput {
@@ -212,7 +231,7 @@ pub(crate) fn reserve_path(prefix: &str, suffix: &str, dir: Option<&Path>) -> io
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let private = match dir {
-        Some(dir) => builder.tempdir_in(dir)?,
+        Some(dir) => builder.tempdir_in(dir).map_err(|e| temp_error(dir, &e))?,
         None => builder.tempdir()?,
     };
     let path = private.path().join(format!("{prefix}out{suffix}"));
@@ -222,9 +241,16 @@ pub(crate) fn reserve_path(prefix: &str, suffix: &str, dir: Option<&Path>) -> io
     })
 }
 
+/// Why `tempfile` made nothing in `dir`. Its own error ends in the raw path.
+pub(crate) fn temp_error(dir: &Path, e: &io::Error) -> io::Error {
+    let text = e.to_string();
+    let why = text.split(" at path \"").next().unwrap_or(&text);
+    io::Error::new(e.kind(), format!("{why} in {}", redact_path(dir)))
+}
+
 /// An output path that [`check_writable`] found could not be written.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot write {}: {reason}", .path.display())]
+#[error("cannot write {}: {reason}", redact_path(.path))]
 #[non_exhaustive]
 pub struct OutputNotWritable {
     /// The output path as given.
@@ -287,24 +313,24 @@ pub fn check_writable(target: &Path) -> Result<(), OutputNotWritable> {
     };
     match std::fs::metadata(dir) {
         Ok(m) if m.is_dir() => {}
-        Ok(_) => return not_writable(target, format!("{} is not a directory", dir.display())),
+        Ok(_) => return not_writable(target, format!("{} is not a directory", redact_path(dir))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return not_writable(
                 target,
-                format!("directory {} does not exist", dir.display()),
+                format!("directory {} does not exist", redact_path(dir)),
             )
         }
         Err(e) => {
             return not_writable(
                 target,
-                format!("cannot access directory {}: {e}", dir.display()),
+                format!("cannot access directory {}: {e}", redact_path(dir)),
             )
         }
     }
     probe_directory(dir).or_else(|e| {
         not_writable(
             target,
-            format!("directory {} is not writable: {e}", dir.display()),
+            format!("directory {} is not writable: {e}", redact_path(dir)),
         )
     })
 }
@@ -328,34 +354,6 @@ pub fn check_writable_in_place(target: &Path) -> Result<(), OutputNotWritable> {
     match std::fs::OpenOptions::new().write(true).open(target) {
         Ok(_) => Ok(()),
         Err(e) => not_writable(target, format!("the existing file is not writable: {e}")),
-    }
-}
-
-/// A path's identity for "is this the same file?", resolved as far as the
-/// filesystem allows.
-///
-/// The file itself need not exist (the output usually does not), so the
-/// *parent* is canonicalized and the file name re-joined — that collapses
-/// `./out.pmtiles`, `dir/../out.pmtiles` and a symlinked directory to one
-/// key. When even the parent cannot be resolved the literal path is the key,
-/// which is what the comparison did before and is never worse.
-pub fn canonical_key(path: &Path) -> PathBuf {
-    if let Ok(real) = path.canonicalize() {
-        return real;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            match parent.canonicalize() {
-                Ok(real) => real.join(name),
-                Err(_) => path.to_path_buf(),
-            }
-        }
-        _ => path.to_path_buf(),
     }
 }
 
@@ -431,8 +429,8 @@ impl PendingOutput {
                 e.error.kind(),
                 format!(
                     "cannot publish {} over {}: {}",
-                    e.path.display(),
-                    self.target.display(),
+                    redact_path(&e.path),
+                    redact_path(&self.target),
                     e.error
                 ),
             )
@@ -880,29 +878,5 @@ mod tests {
             !msg.contains("probe"),
             "the probe name means nothing: {msg}"
         );
-    }
-
-    /// #510 review, S3-7: `merge`'s "input is also the output" guard compared
-    /// raw `PathBuf`s, so `./out.pmtiles` walked straight past it and the run
-    /// overwrote the input it had just read. Spellings of one path must key
-    /// the same.
-    #[test]
-    fn canonical_key_collapses_spellings_of_one_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.pmtiles");
-        std::fs::write(&out, b"x").unwrap();
-
-        let dotted = dir.path().join(".").join("out.pmtiles");
-        let round_trip = dir.path().join("sub").join("..").join("out.pmtiles");
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        assert_eq!(canonical_key(&out), canonical_key(&dotted));
-        assert_eq!(canonical_key(&out), canonical_key(&round_trip));
-
-        // A path that does not exist yet still keys by its canonical parent —
-        // the output usually does not exist when the guard runs.
-        let missing = dir.path().join("new.pmtiles");
-        let missing_dotted = dir.path().join(".").join("new.pmtiles");
-        assert_eq!(canonical_key(&missing), canonical_key(&missing_dotted));
-        assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 }

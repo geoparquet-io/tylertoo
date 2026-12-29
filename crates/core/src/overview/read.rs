@@ -1532,6 +1532,88 @@ mod read_tests {
         (counts, ids, offsets)
     }
 
+    /// Whether this process is the child that runs test `name` alone, with the
+    /// byte ceiling scaled to 16 KiB; the first call runs that child.
+    #[cfg(feature = "testing")]
+    fn in_a_child_with_byte_limit(name: &str) -> bool {
+        const CHILD: &str = "TYLERTOO_858_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let (_, module) = module_path!().split_once("::").expect("crate::module path");
+        let name = format!("{module}::{name}");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .env("TYLERTOO_BYTE_ARRAY_LIMIT_BYTES", "16384")
+            .output()
+            .expect("re-run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{name} failed in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    /// Any table of lists, structs, narrow dictionaries and nulls, in any row
+    /// groups: two to four workers deliver the batches of one, at the byte
+    /// ceiling and at a small one (#857, #858).
+    #[cfg(feature = "testing")]
+    #[test]
+    fn any_table_reads_alike_on_any_number_of_workers() {
+        use proptest::prelude::*;
+        in_a_child_with_byte_limit("any_table_reads_alike_on_any_number_of_workers");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.parquet");
+        proptest!(ProptestConfig::with_cases(64), |(
+            seed: u64,
+            groups in prop::collection::vec(prop::collection::vec(1usize..90, 1..4), 1..8),
+            batch_size in prop::sample::select(vec![7usize, 64, 1024]),
+        )| {
+            let table = tylertoo_io::test_support::random_table(seed, &groups.concat());
+            let out = File::create(&path).unwrap();
+            let mut w = ArrowWriter::try_new(out, table[0].schema(), None).unwrap();
+            let mut rest = table.iter();
+            for group in &groups {
+                rest.by_ref().take(group.len()).for_each(|b| w.write(b).unwrap());
+                w.flush().unwrap();
+            }
+            w.close().unwrap();
+            let source = ConvertSource::resolve(path.to_str().unwrap()).unwrap();
+            let read = |workers| {
+                let mut batches = Vec::new();
+                let mut rows = 0;
+                let tuning = ReadTuning {
+                    budget: MemoryBudget::with_available(Some(256 << 30)),
+                    batch_size,
+                    workers,
+                    avg_geom_bytes: Some(8),
+                    footer: None,
+                    profile: MemoryProfile::Auto,
+                };
+                read_in_order(&source, None, None, tuning, |batch, offset, _| {
+                    assert_eq!(offset, rows, "the row a batch starts at");
+                    rows += batch.num_rows();
+                    batches.push(batch);
+                    Ok(ReadFlow::Continue)
+                })
+                .unwrap();
+                batches
+            };
+            let one = read(1);
+            let rows: usize = one.iter().map(RecordBatch::num_rows).sum();
+            prop_assert_eq!(rows, groups.iter().flatten().sum::<usize>());
+            let sizes = |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
+            for workers in 2..=4 {
+                let got = read(workers);
+                prop_assert_eq!(sizes(&got), sizes(&one), "{} workers: {}", workers, table[0].schema());
+                prop_assert!(got == one, "{workers} workers");
+            }
+        });
+    }
+
     /// #858: the contract once the byte bound cuts batches before the batch
     /// size. List-heavy rows (25 Int64 values each, 1,000-row groups) decode
     /// one row at a time and cost 447 bytes, so the 16 KiB scaled ceiling cuts
@@ -1542,23 +1624,7 @@ mod read_tests {
     #[test]
     fn parallel_reads_reproduce_byte_cut_batches() {
         use arrow_array::builder::{Int64Builder, ListBuilder};
-        const CHILD: &str = "TYLERTOO_858_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let (_, module) = module_path!().split_once("::").expect("crate::module path");
-            let name = format!("{module}::parallel_reads_reproduce_byte_cut_batches");
-            let out =
-                std::process::Command::new(std::env::current_exe().expect("test binary path"))
-                    .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
-                    .env(CHILD, "1")
-                    .env("TYLERTOO_BYTE_ARRAY_LIMIT_BYTES", "16384")
-                    .output()
-                    .expect("re-run the test binary");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "{name} failed in its own process:\n{stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !in_a_child_with_byte_limit("parallel_reads_reproduce_byte_cut_batches") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

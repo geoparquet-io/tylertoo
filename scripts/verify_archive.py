@@ -41,6 +41,9 @@ properties that must hold across the whole archive, not just its framing:
                        tile coordinates (decoded y-down, as a client draws
                        it); the first invalid tile and feature are printed
                        (#748)
+  mvt_commands         every feature's command stream as MVT 2.1 (4.3) has it:
+                       no LineTo of (0, 0), no line of one point, every ring
+                       closed, of three vertices or more and with an area
   feature_accounting   (c) input features = distinct features at the finest
                        zoom + disjoint source losses `--report` exposes. Needs
                        source-unique MVT ids (--ids, i.e. the archive was
@@ -153,6 +156,7 @@ DEFAULT_COMPRESSED_CAP = 500 * 1024
 INVARIANTS = (
     "tile_size",
     "polygon_valid",
+    "mvt_commands",
     "feature_accounting",
     "monotone",
     "variable_depth",
@@ -160,7 +164,7 @@ INVARIANTS = (
     "property_accounting",
 )
 # Invariants with a per-zoom verdict; the rest are archive-wide (zoom "*").
-PER_ZOOM_INVARIANTS = frozenset({"tile_size", "polygon_valid", "monotone"})
+PER_ZOOM_INVARIANTS = frozenset({"tile_size", "polygon_valid", "mvt_commands", "monotone"})
 
 # Placeholder-square decay (#749). Under the dither, a square standing in for
 # a polygon of area A at a level of side s survives with probability A / s^2,
@@ -325,6 +329,7 @@ def decode_features(
         if not encoded.HasField("id"):
             feature.pop("id", None)
     if info is not None:
+        info["encoded"] = encoded_layer.features
         info["extent"] = decoded[layer].get("extent", NORMAL_EXTENT)
     for i, feature in enumerate(features):
         geom = feature.get("geometry")
@@ -337,6 +342,54 @@ def decode_features(
             continue
         check_feature(z, x, y, i, feature)
     return features
+
+
+# MVT 2.1 geometry types and commands (4.3).
+POINT, LINESTRING, POLYGON = 1, 2, 3
+MOVE_TO, LINE_TO, CLOSE_PATH = 1, 2, 7
+
+
+def command_fault(gtype: int, commands) -> str | None:
+    """What MVT 2.1 (4.3) forbids in one feature's command stream, or None.
+    Decoders forgive all of it, so nothing that reads coordinates sees it."""
+    if gtype not in (POINT, LINESTRING, POLYGON):
+        return f"unknown geometry type {gtype}"
+    words = iter(commands)
+    path: list[tuple[int, int]] = []
+    x = y = 0
+    last = None
+    follows = {
+        POINT: {None: MOVE_TO},
+        LINESTRING: {None: MOVE_TO, MOVE_TO: LINE_TO, LINE_TO: MOVE_TO},
+        POLYGON: {None: MOVE_TO, MOVE_TO: LINE_TO, LINE_TO: CLOSE_PATH, CLOSE_PATH: MOVE_TO},
+    }[gtype]
+    for word in words:
+        command, count = word & 7, word >> 3
+        if follows.get(last) != command:
+            return f"command {command} after {last}"
+        if count == 0 or (count > 1 and command != LINE_TO and gtype != POINT):
+            return f"command {command} with a count of {count}"
+        last = command
+        if command == CLOSE_PATH:
+            if len(path) < 3 or path[0] == path[-1]:
+                return f"a ring of {len(path)} vertices, first {path[0]}, last {path[-1]}"
+            area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(path, path[1:] + path[:1]))
+            if area == 0:
+                return "a ring without area"
+            continue
+        if command == MOVE_TO:
+            path = []
+        for _ in range(count):
+            dx, dy = next(words, None), next(words, None)
+            if dx is None or dy is None:
+                return "the commands are cut short"
+            if command == LINE_TO and dx == 0 and dy == 0:
+                return "a LineTo of (0, 0)"
+            x += (dx >> 1) ^ -(dx & 1)
+            y += (dy >> 1) ^ -(dy & 1)
+            path.append((x, y))
+    end = {POINT: MOVE_TO, LINESTRING: LINE_TO, POLYGON: CLOSE_PATH}[gtype]
+    return None if last == end else f"the commands end on {last}"
 
 
 def decode_tile(z: int, x: int, y: int, raw: bytes, layer: str) -> int:
@@ -391,6 +444,8 @@ class ZoomScan:
     polygons: int = 0
     invalid: int = 0
     invalid_exemplars: list = field(default_factory=list)
+    bad_commands: int = 0
+    bad_command_exemplars: list = field(default_factory=list)
     squares: int = 0  # (square, tile) pairs
     square_ids: set = field(default_factory=set)
     large_ids: set = field(default_factory=set)  # an instance exceeds placeholder size
@@ -414,6 +469,9 @@ class ZoomScan:
         self.invalid += other.invalid
         room = INVALID_EXEMPLARS - len(self.invalid_exemplars)
         self.invalid_exemplars.extend(other.invalid_exemplars[: max(room, 0)])
+        self.bad_commands += other.bad_commands
+        room = INVALID_EXEMPLARS - len(self.bad_command_exemplars)
+        self.bad_command_exemplars.extend(other.bad_command_exemplars[: max(room, 0)])
         self.squares += other.squares
         self.square_ids |= other.square_ids
         self.large_ids |= other.large_ids
@@ -472,6 +530,14 @@ def scan_chunk(args) -> dict[int, ZoomScan]:
         stopped = info["extent"] > NORMAL_EXTENT
         s.features += len(features)
         for i, feat in enumerate(features):
+            encoded = info["encoded"][i]
+            fault = command_fault(encoded.type, encoded.geometry)
+            if fault:
+                s.bad_commands += 1
+                if len(s.bad_command_exemplars) < INVALID_EXEMPLARS:
+                    s.bad_command_exemplars.append(
+                        f"tile {z}/{x}/{y} feature {i} (id {feat.get('id')}): {fault}"
+                    )
             s.keys.update((feat.get("properties") or {}).keys())
             if ids:
                 fid = feat.get("id")
@@ -713,6 +779,13 @@ def evaluate(
         if s.invalid:
             detail += "; e.g. " + "; ".join(s.invalid_exemplars)
         out.append(Outcome("polygon_valid", z, s.invalid == 0, detail))
+
+    for z in zooms:
+        s = scans[z]
+        detail = f"{s.bad_commands} / {s.features} features break the MVT command rules"
+        if s.bad_commands:
+            detail += "; e.g. " + "; ".join(s.bad_command_exemplars)
+        out.append(Outcome("mvt_commands", z, s.bad_commands == 0, detail))
 
     exp = (report or {}).get("export") or {}
     conv = (report or {}).get("convert") or {}

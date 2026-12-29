@@ -1200,11 +1200,13 @@ mod tests {
 
     /// Box pairs compared in `work`, on one worker so that its count is whole.
     fn compared_in(work: impl FnOnce() + Send) -> u64 {
-        one_worker(|| {
-            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
-            work();
-            crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get())
-        })
+        one_worker(|| compared_in_place(work))
+    }
+
+    fn compared_in_place(work: impl FnOnce()) -> u64 {
+        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.set(0));
+        work();
+        crate::box_pairs::SWEEP_CANDIDATES.with(|c| c.get())
     }
 
     /// #772: a merged feature spans the tile, so an x-only sweep paired each
@@ -1262,6 +1264,92 @@ mod tests {
             compared < 16 * edges,
             "{compared} box comparisons for {edges} edges"
         );
+    }
+
+    /// What is counted while a feature of `parts` is made valid: the rings,
+    /// edges and pairs of parts looked at, and the boxes compared.
+    fn work_of(parts: &[Vec<TileRing>]) -> (usize, u64) {
+        let run = || {
+            drop(finalize(super::super::resolve_part_overlaps(
+                parts.to_vec(),
+            )))
+        };
+        let (_, counts) = crate::valve_counter::measure(run);
+        one_worker(|| {
+            let counters = [&LOCATE_STEPS, &BIND_TESTS, &CHECKS];
+            counters
+                .iter()
+                .for_each(|counter| counter.with(|c| c.set(0)));
+            let compared = compared_in_place(run);
+            let looked_at = counters.map(|counter| counter.with(std::cell::Cell::get));
+            (
+                counts.parts_interact + looked_at.iter().sum::<usize>(),
+                compared,
+            )
+        })
+    }
+
+    /// Of `n` rings or, where there is one, corners.
+    fn costly_shape(shape: u8, n: i32, (wide, high): (i32, i32)) -> Vec<Vec<TileRing>> {
+        match shape {
+            // One huge ring: a coast, up and down by turns.
+            0 => {
+                let mut coast = vec![(0, -9 * high), (n * wide, -9 * high)];
+                coast.extend((0..n).rev().map(|i| (i * wide, high * (i * 7 % 5))));
+                vec![vec![ring(&coast)]]
+            }
+            // Shells, each around all before it.
+            1 => (0..n)
+                .map(|i| vec![square(-i * wide, -i * high, i * wide + 9, i * high + 9)])
+                .collect(),
+            // The same shape again and again, moved a little.
+            2 => (0..n)
+                .map(|i| i * 7919 % 97)
+                .map(|i| vec![square(i * wide, i, i * wide + 200 * high, i + 200)])
+                .collect(),
+            // A strip that crosses itself at every turn.
+            3 => {
+                let there = (0..n).map(|i| (i * wide, high * (i % 2) * 4));
+                let back = (0..n).rev().map(|i| (i * wide, high * ((i + 1) % 2) * 4));
+                vec![vec![ring(&there.chain(back).collect::<Vec<_>>())]]
+            }
+            // Beads on a line, which the ring is at twice between any two.
+            _ => {
+                let bead = |i: i32, side: i32| (i * wide, side * high * (i % 2));
+                let there = (0..n).map(|i| bead(i, 1));
+                let back = (0..n).rev().map(|i| bead(i, -1));
+                vec![vec![ring(&there.chain(back).collect::<Vec<_>>())]]
+            }
+        }
+    }
+
+    /// Twice the rings or corners take about twice the work, whatever their
+    /// proportions (#685, #908). Only the boxes of rings that all meet are
+    /// compared pair by pair.
+    #[test]
+    fn work_doubles_with_the_input() {
+        use proptest::prelude::*;
+        let config = ProptestConfig {
+            source_file: Some(file!()),
+            ..ProptestConfig::with_cases(20)
+        };
+        let ran = proptest::test_runner::TestRunner::new(config).run(
+            &(0u8..5, 200i32..1_000, (1i32..6, 1i32..50)),
+            |(shape, n, proportions)| {
+                let [half, whole] = [n, 2 * n].map(|n| costly_shape(shape, n, proportions));
+                let rings: u64 = whole.iter().map(|part| part.len() as u64).sum();
+                let ((looked, compared), (looks, compares)) = (work_of(&half), work_of(&whole));
+                // Two workers may look at a pair both, before either joins it.
+                prop_assert!(looks <= 3 * looked, "{looked} to {looks} steps");
+                let pairs = if rings > 1 { rings * rings / 2 } else { 0 };
+                prop_assert!(
+                    2 * compares <= 5 * compared + 2 * pairs,
+                    "{compared} to {compares} boxes"
+                );
+                Ok(())
+            },
+        );
+        ran.unwrap_or_else(|e| panic!("{e}"));
     }
 
     fn assert_no_worse_than_the_x_sweep(parts: &[Vec<TileRing>]) {

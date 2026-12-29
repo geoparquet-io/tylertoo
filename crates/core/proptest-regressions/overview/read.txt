@@ -4,4 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc a267cef3241c9fe240d377c6837765c5d3b6a07da6d6601e3027f7c75f122de2 # shrinks to sides = 128, dx = -0.000382204886159763, dy = -0.0002035467282267855
+cc 0eb71a5df6ddb8fc2f278d7a1ccdf33f9c01fee600e514cb4b66653a84e57995 # shrinks to seed = 4509222399311802681, groups = [[50], [46, 15, 11], [44], [44], [11, 69]], batch_size = 1024

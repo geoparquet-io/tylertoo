@@ -39,8 +39,8 @@ use crate::overview::convert::{
     convert_to_overviews_for_archive, ConvertError, ConvertOptions, LevelPlan,
 };
 use crate::overview::export::{
-    drop_order::DropOrder, point_rank, ExportError, ExportOptions, FeatureOrder, JoinedTile,
-    JoinedTileFitter, JointSource,
+    drop_order::DropOrder, layer_features, point_rank, ExportError, ExportOptions, FeatureOrder,
+    JoinedTile, JoinedTileFitter, JointSource, LayerFeatures,
 };
 use crate::overview::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
@@ -70,7 +70,7 @@ pub enum PyramidError {
     #[error(
         "{}: directory lists tile id {id} after {prev}; a PMTiles directory \
          must address tiles in ascending id order",
-        path.display()
+        crate::input::redact_path(path)
     )]
     #[non_exhaustive]
     OutOfOrder {
@@ -295,17 +295,8 @@ impl Band {
     /// none can be derived from the input.
     pub fn parse(spec: &str) -> Result<Self, BandSpecError> {
         use BandSpecError as E;
-        // An error names the spec, minus a URL input's query (#820).
-        // Everything from the first `?` after `://` goes, malformed spec or not.
-        let owned = || {
-            let query = spec
-                .find("://")
-                .and_then(|i| spec[i..].find('?').map(|q| i + q));
-            match query {
-                Some(q) => format!("{}?<redacted>", &spec[..q]),
-                None => spec.to_string(),
-            }
-        };
+        // An error names the spec, minus a URL input's secrets (#820).
+        let owned = || redact_query(spec).into_owned();
         let (sep, at) = band_separator(spec).ok_or_else(|| E::NoZoomRange { spec: owned() })?;
         let (range, rest) = spec.split_at(at);
         let rest = &rest[sep.len_utf8()..];
@@ -711,7 +702,7 @@ fn classify_band_input_with_diagnostics(
                 diagnostics.warn(format!(
                     "cannot read band input {}: {e}; treating it as a source to \
                      tile, which will fail if it is actually a PMTiles archive",
-                    path.display()
+                    crate::input::redact_path(path)
                 ));
             }
             BandSource::Source
@@ -854,14 +845,17 @@ fn check_band_input_exists(spec: &str, band: &Band) -> Result<(), String> {
     if deferred || band.input.exists() {
         return Ok(());
     }
-    let mut msg = format!("band input not found: {}", band.input.display());
+    let mut msg = format!(
+        "band input not found: {}",
+        crate::input::redact_path(&band.input)
+    );
     // A bare Hive partition dir spec like `0-13=admin:country_code=BR` (no
     // trailing filename) silently parses as INPUT=admin:country_code,
     // LAYER=BR: the trailing `=BR` looked like an explicit layer, so it was
     // stripped from the path. If that is what happened here, say so — a bare
     // "not found" gives no hint that a layer was ever peeled off.
     if let Some(suffix) = stripped_equals_layer_suffix(spec, &band.layer) {
-        let candidate = format!("{}{suffix}", band.input.display());
+        let candidate = format!("{}{suffix}", crate::input::redact_path(&band.input));
         if Path::new(&candidate).exists() {
             msg.push_str(&format!(
                 "\n  hint: {candidate:?} exists — the trailing {suffix:?} was \
@@ -1201,7 +1195,7 @@ fn check_band_zoom_range(
              vector_layers), entirely outside the band's range; there is no zoom this band \
              could write",
             band.layer,
-            band.input.display(),
+            crate::input::redact_path(&band.input),
             zoom_span(band.min_zoom, band.max_zoom),
             zoom_span(declared.0, declared.1),
         ))),
@@ -1212,7 +1206,7 @@ fn check_band_zoom_range(
                      contribute nothing (allowed by --allow-missing-zooms)",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                 ));
                 Ok(fit)
             } else {
@@ -1222,7 +1216,7 @@ fn check_band_zoom_range(
                      a deliberately sparse pyramid",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                 )))
             }
         }
@@ -1232,7 +1226,7 @@ fn check_band_zoom_range(
                  in its header/vector_layers); this band will contribute nothing",
                 band.layer,
                 zoom_span(band.min_zoom, band.max_zoom),
-                band.input.display(),
+                crate::input::redact_path(&band.input),
                 zoom_span(declared.0, declared.1),
             ));
             Ok(fit)
@@ -1248,7 +1242,7 @@ fn check_band_zoom_range(
                      silently dropped (allowed by --allow-missing-zooms)",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                     zoom_span(a_lo, a_hi),
                 ));
                 Ok(fit)
@@ -1259,7 +1253,7 @@ fn check_band_zoom_range(
                      PyramidOptions::allow_missing_zooms) for a deliberately sparse pyramid",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                     zoom_span(a_lo, a_hi),
                 )))
             }
@@ -1331,7 +1325,7 @@ fn log_band_skip(band: &Band, skipped: usize, fit: RangeFit) {
         "band {:?} ({}): dropped {skipped} tile(s) outside its declared subrange \
          z{}-{}; the archive holds a wider range and this band uses only part of it",
         band.layer,
-        band.input.display(),
+        crate::input::redact_path(&band.input),
         band.min_zoom,
         band.max_zoom
     );
@@ -1354,7 +1348,7 @@ fn check_shared_zoom_layer_labels(
                  share zooms the archive's layer must match its label so tiles do not \
                  carry two layers of one name",
                 band.layer,
-                band.input.display(),
+                crate::input::redact_path(&band.input),
                 archive.layer_ids,
                 band.layer
             )));
@@ -1504,7 +1498,7 @@ pub(crate) fn layer_zoom_range(
                 diagnostics.warn(format!(
                     "{}: vector_layers[{id:?}].{key} = {v} is not a zoom; using the header's \
                      z{fallback}",
-                    path.display()
+                    crate::input::redact_path(path)
                 ));
                 fallback
             }
@@ -1516,7 +1510,7 @@ pub(crate) fn layer_zoom_range(
         diagnostics.warn(format!(
             "{}: vector_layers[{id:?}] declares minzoom {lo} > maxzoom {hi}; using the \
              header's {}",
-            path.display(),
+            crate::input::redact_path(path),
             zoom_span(fallback.0, fallback.1)
         ));
         return fallback;
@@ -1612,7 +1606,7 @@ impl BandArchive {
             return Err(PyramidError::BandMismatch(format!(
                 "{}: tile compression is {:?}, but a merged pyramid is written as gzip; \
                  re-tile this band with gzip tiles",
-                path.display(),
+                crate::input::redact_path(path),
                 header.tile_compression
             )));
         }
@@ -1622,7 +1616,7 @@ impl BandArchive {
         if !matches!(header.tile_type, TileType::Mvt | TileType::Mlt) {
             return Err(PyramidError::BandMismatch(format!(
                 "{}: tile type is {:?}, but a pyramid band must hold MVT or MLT tiles",
-                path.display(),
+                crate::input::redact_path(path),
                 header.tile_type
             )));
         }
@@ -1646,12 +1640,17 @@ impl BandArchive {
             diagnostics,
         )?;
 
+        // An archive without tiles writes no count.
+        let empty = index
+            .tile_id_range()
+            .map_err(|e| PyramidError::from(Error::at(path, e)))?
+            .is_none();
         Ok(BandArchive {
             index,
             fields: parsed.fields,
             layer_ids: parsed.ids,
             layer_zooms: parsed.zooms,
-            feature_count: parsed.count,
+            feature_count: if empty { Some(0) } else { parsed.count },
         })
     }
 
@@ -1788,7 +1787,7 @@ fn parse_layers(
             diagnostics.warn(format!(
                 "{}: metadata is not valid JSON ({e}); merged layer will declare no fields, \
                  and no name, description or attribution is inherited from it",
-                path.display()
+                crate::input::redact_path(path)
             ));
             return Ok(ParsedLayers {
                 fields: json!({}),
@@ -1809,7 +1808,7 @@ fn parse_layers(
             diagnostics.warn(format!(
                 "{}: no vector_layers entry named {label:?}; using {:?} instead \
                  ({} field(s) may not match this band's actual layer)",
-                path.display(),
+                crate::input::redact_path(path),
                 first.get("id").and_then(Value::as_str).unwrap_or("?"),
                 first
                     .get("fields")
@@ -2197,6 +2196,16 @@ impl PyramidOptions {
     }
 }
 
+/// What a pyramid of `bands` reads and writes.
+#[must_use]
+pub fn path_roles(bands: &[Band], output: &Path) -> crate::path_roles::PathRoles {
+    let roles = crate::path_roles::PathRoles::default().archive("OUTPUT", output);
+    bands.iter().fold(roles, |roles, band| {
+        let input = crate::TilesInput::Path(band.input.clone());
+        roles.input_of("--band", &input)
+    })
+}
+
 /// Build a pyramid in one shot: tile every GeoParquet band into its own zoom
 /// range, then merge the results with any already-tiled bands (#345).
 ///
@@ -2243,6 +2252,7 @@ fn build_pyramid_validated(
     // tiling below where a late band's bad input would only surface after
     // every earlier band had already converted.
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     // #452: the archive is created only after every band is tiled and
     // merged; an unwritable output must not cost all of that first.
     crate::atomic_output::check_writable(output)?;
@@ -2334,7 +2344,7 @@ fn build_pyramid_validated(
                 band.min_zoom,
                 band.max_zoom,
                 band.layer,
-                band.input.display(),
+                crate::input::redact_path(&band.input),
             );
             tiled.push(band.clone());
             joint_sources.push(Vec::new());
@@ -2490,6 +2500,7 @@ fn build_pyramid_validated(
         &opts.export,
         &joint_sources,
         &shared_zooms,
+        None,
     )?;
     drop(scratch);
     diagnostics.extend(report.diagnostics);
@@ -3165,24 +3176,61 @@ struct MergeAppend<'a> {
     shared_zooms: &'a [u8],
     retry: JoinedTileRetry<'a>,
     diagnostics: &'a crate::diagnostics::Diagnostics,
+    /// What the valves did to the tiles that are written, of all bands.
+    valves: crate::diagnostics::Diagnostics,
+    /// Features the joins gained or lost against the bands' own counts;
+    /// `None` once a tile could not be counted.
+    recounted: Option<LayerFeatures>,
     /// The joined tile; one buffer reused across a serial merge, so bounded
     /// runs do not re-fault a fresh allocation per tile.
     buf: Vec<u8>,
 }
 
 impl MergeAppend<'_> {
+    /// The features `tile`'s bands wrote to it, before a refit.
+    fn part_features(&self, tile: &MergeTileGroup) -> Option<LayerFeatures> {
+        let mut all = LayerFeatures::new();
+        for part in &tile.raw {
+            for (layer, n) in layer_features(part, self.tile_type)? {
+                *all.entry(layer).or_default() += n;
+            }
+        }
+        Some(all)
+    }
+
+    /// Count a tile that holds `after` in place of its bands' `before`.
+    fn recount(&mut self, before: Option<LayerFeatures>, after: Option<LayerFeatures>) {
+        self.recounted =
+            self.recounted
+                .take()
+                .zip(before)
+                .zip(after)
+                .map(|((mut sum, before), after)| {
+                    let before = before.into_iter().map(|(layer, n)| (layer, -n));
+                    for (layer, n) in before.chain(after) {
+                        *sum.entry(layer).or_default() += n;
+                    }
+                    sum
+                });
+    }
+
     /// Combine a run's joins on `pool`, in tile-id order so errors are
     /// returned by tile id, not worker completion order. A join the retry
-    /// will replace is skipped. Without a pool (bounded) nothing is combined
+    /// will replace is only counted. Without a pool (bounded) nothing is combined
     /// here: `append` combines each join into its reused buffer.
     fn combine_run(
         &self,
         pool: Option<&rayon::ThreadPool>,
         run: &[MergeTileGroup],
-    ) -> Vec<Option<Result<JoinedBytes, PyramidError>>> {
+    ) -> Vec<Option<Prepared>> {
         let combine = |tile: &MergeTileGroup| {
-            (tile.raw.len() > 1 && !self.retry.will_replace(tile.coord.z, tile.id))
-                .then(|| tile.combine(self.bands))
+            (tile.raw.len() > 1).then(|| {
+                if self.retry.will_replace(tile.coord.z, tile.id) {
+                    Prepared::Replaced(self.part_features(tile))
+                } else {
+                    Prepared::Joined(tile.combine(self.bands))
+                }
+            })
         };
         pool.map_or_else(Vec::new, |pool| {
             pool.install(|| run.par_iter().map(combine).collect())
@@ -3196,18 +3244,14 @@ impl MergeAppend<'_> {
         &mut self,
         writer: &mut StreamingPmtilesWriter,
         tile: MergeTileGroup,
-        combined: Option<Result<JoinedBytes, PyramidError>>,
+        prepared: Option<Prepared>,
     ) -> Result<bool, PyramidError> {
         let (coord, refs, joint) = (tile.coord, tile.refs.as_slice(), self.joint);
         if let Some((export, sources)) = joint {
             if !self.retry.will_replace(coord.z, tile.id) {
                 for source in refs.iter().flat_map(|(bi, _)| &sources[*bi]) {
-                    if let Some((merged, dropped)) = source.members.reduced.get(&tile.id) {
-                        self.diagnostics.record(Diagnostic::FeaturesReduced {
-                            count: merged + dropped,
-                            valve: export.size_valve,
-                            merged: *merged,
-                        });
+                    if let Some(valve) = source.members.reduced.get(&tile.id) {
+                        valve.record(export.size_valve, coord.z, &self.valves);
                     }
                 }
             }
@@ -3230,20 +3274,29 @@ impl MergeAppend<'_> {
         }
         // Over-cap source joins are refitted one wave at a time, in id order.
         self.retry.start_chunk(coord.z, tile.id, self.diagnostics)?;
-        if let Some(fitted) = self.retry.replacements.remove(&tile.id) {
+        if let Some(mut fitted) = self.retry.replacements.remove(&tile.id) {
+            let before = match prepared {
+                Some(Prepared::Replaced(features)) => features,
+                _ => self.part_features(&tile),
+            };
+            self.recount(before, fitted.features.take());
+            let export = joint.expect("a refitted join has caps").0;
+            fitted
+                .valve
+                .record(export.size_valve, coord.z, &self.valves);
             return append_fitted_tile(writer, coord, fitted, joint, self.diagnostics);
         }
         // A gzip trailer is only a hint: retry serially with the original cap
         // for trailing data, corrupt trailers and the original error messages.
-        let gz = match combined {
-            Some(Ok((buf, gz))) => {
+        let gz = match prepared {
+            Some(Prepared::Joined(Ok((buf, gz)))) => {
                 self.buf = buf;
                 gz
             }
-            Some(Err(_)) | None => {
-                combine_joined_tile(&tile.raw, refs, coord, self.bands, false, &mut self.buf)?
-            }
+            _ => combine_joined_tile(&tile.raw, refs, coord, self.bands, false, &mut self.buf)?,
         };
+        let over = joint.is_some_and(|(e, _)| joined_over_limit(self.buf.len(), gz.len(), e));
+        let before = over.then(|| gz.clone());
         let gz = cap_joined_tile(
             &mut self.buf,
             gz,
@@ -3253,9 +3306,20 @@ impl MergeAppend<'_> {
             joint,
             self.diagnostics,
         )?;
+        if let Some(before) = before.filter(|before| *before != gz) {
+            let features = |gz: &[u8]| layer_features(gz, self.tile_type);
+            self.recount(features(&before), features(&gz));
+        }
         append_compressed_tile(writer, coord, &gz, self.buf.len())?;
         Ok(true)
     }
+}
+
+/// What a parallel run made of a tile that several bands wrote.
+enum Prepared {
+    Joined(Result<JoinedBytes, PyramidError>),
+    /// The features its bands wrote, for a tile the retry replaces.
+    Replaced(Option<LayerFeatures>),
 }
 
 fn gather_merge_tile(
@@ -3285,8 +3349,8 @@ fn gather_merge_tile(
                 return Err(PyramidError::BandMismatch(format!(
                     "tile {z}/{x}/{y} claimed twice for layer {:?} (bands {} and {})",
                     band.layer,
-                    bands[*prev].input.display(),
-                    band.input.display()
+                    crate::input::redact_path(&bands[*prev].input),
+                    crate::input::redact_path(&band.input)
                 )));
             }
             group.push((bi, range));
@@ -3369,11 +3433,13 @@ pub fn merge_bands_with_options(
 ) -> Result<PyramidReport, PyramidError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     crate::atomic_output::check_writable(output)?;
-    merge_prepared_bands(bands, output, options, diagnostics, None, &[])
+    merge_prepared_bands(bands, output, options, diagnostics, None, &[], None)
 }
 
-/// Shared owner for joined-tile caps, used by both layered facades.
+/// Shared owner for joined-tile caps, used by both layered facades. `undrawn`
+/// is the extent of the rows in layers left out for want of a tile.
 pub(crate) fn merge_bands_with_sources(
     bands: &[Band],
     output: &Path,
@@ -3381,6 +3447,7 @@ pub(crate) fn merge_bands_with_sources(
     export: &ExportOptions,
     sources: &[Vec<JointSource>],
     report_zooms: &[u8],
+    undrawn: Option<TileBounds>,
 ) -> Result<PyramidReport, PyramidError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
@@ -3392,6 +3459,7 @@ pub(crate) fn merge_bands_with_sources(
         diagnostics,
         Some((export, sources)),
         report_zooms,
+        undrawn,
     )
 }
 
@@ -3509,7 +3577,7 @@ fn append_fitted_tile(
             tile.raw_len,
             tile.data.len(),
             coord,
-            tile.merged,
+            tile.valve.over_limit_merged,
             export,
             diagnostics,
         );
@@ -4051,6 +4119,7 @@ fn merge_prepared_bands(
     diagnostics: &crate::diagnostics::Diagnostics,
     joint: Option<(&ExportOptions, &[Vec<JointSource>])>,
     report_zooms: &[u8],
+    undrawn: Option<TileBounds>,
 ) -> Result<PyramidReport, PyramidError> {
     let allow_missing_zooms = options.allow_missing_zooms;
     // The single call site for this warning: a direct library caller of this
@@ -4103,7 +4172,7 @@ fn merge_prepared_bands(
     let mut layers: Vec<LayerMeta> = Vec::new();
     let mut per_band = Vec::new();
     let mut skipped_total = 0usize;
-    let mut union: Option<TileBounds> = None;
+    let mut union = undrawn;
     let mut bands_without_bounds: Vec<String> = Vec::new();
     let mut tile_type = None;
 
@@ -4150,6 +4219,8 @@ fn merge_prepared_bands(
             shared_zooms: &shared_zooms,
             retry: JoinedTileRetry::new(bands, &archives, joint, options.profile, diagnostics)?,
             diagnostics,
+            valves: crate::diagnostics::Diagnostics::silent(),
+            recounted: Some(LayerFeatures::new()),
             buf: Vec::new(),
         };
         // One cached (range, bytes) per band, for the same reason
@@ -4223,6 +4294,7 @@ fn merge_prepared_bands(
         // An earlier queued decode failure must precede a later directory/read failure.
         flush(&mut run)?;
         gathered?;
+        diagnostics.record_all(&append.valves);
         log::info!(
             "[pyramid] {} tile id(s) shared by several layers were merged; {} tile(s) copied as-is",
             combined,
@@ -4240,6 +4312,7 @@ fn merge_prepared_bands(
             per_band,
             MergeTally {
                 skipped_total,
+                recounted: append.recounted,
                 bands_without_bounds,
                 total_tiles: total,
                 publication,
@@ -4325,6 +4398,7 @@ fn merge_prepared_bands(
         per_band,
         MergeTally {
             skipped_total,
+            recounted: Some(LayerFeatures::new()),
             bands_without_bounds,
             total_tiles,
             publication,
@@ -4404,6 +4478,8 @@ fn field_type_str(v: &Value) -> String {
 /// count down.
 struct MergeTally {
     skipped_total: usize,
+    /// [`MergeAppend::recounted`].
+    recounted: Option<LayerFeatures>,
     bands_without_bounds: Vec<String>,
     total_tiles: usize,
     publication: Resolved,
@@ -4444,11 +4520,13 @@ pub(crate) fn tilestats_count(metadata: &Value, layer: &str) -> Option<u64> {
 }
 
 /// Write the merged `vector_layers` and `tilestats` of `layers`, for
-/// `pyramid` and `merge` alike.
+/// `pyramid` and `merge` alike. A layer holds what its inputs counted and
+/// what `recounted` adds; `None` writes no `tilestats`.
 pub(crate) fn set_merged_layers(
     writer: &mut StreamingPmtilesWriter,
     layers: Vec<LayerMeta>,
     skipped_total: usize,
+    recounted: Option<&LayerFeatures>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) {
     // Several bands may share a layer name (the aggregate bands do). Collapse
@@ -4459,6 +4537,12 @@ pub(crate) fn set_merged_layers(
         let sum = counts.entry(l.id.clone()).or_insert(Some(0));
         // Untrusted metadata: an overflowing sum writes no tilestats.
         *sum = sum.zip(l.feature_count).and_then(|(a, b)| a.checked_add(b));
+    }
+    for (layer, sum) in &mut counts {
+        let more = recounted.map(|r| r.get(layer).copied().unwrap_or(0));
+        *sum = sum
+            .zip(more)
+            .and_then(|(n, more)| n.checked_add_signed(more));
     }
     let vector_layers = vector_layers_json(layers, diagnostics);
     if let Some(stats) = layer_stats(&vector_layers, &counts, skipped_total) {
@@ -4487,7 +4571,13 @@ fn finish_merge(
         ),
     }
 
-    set_merged_layers(&mut writer, layers, tally.skipped_total, diagnostics);
+    set_merged_layers(
+        &mut writer,
+        layers,
+        tally.skipped_total,
+        tally.recounted.as_ref(),
+        diagnostics,
+    );
     writer.finalize(output).map_err(|e| Error::at(output, e))?;
 
     let sink = diagnostics;
@@ -4732,6 +4822,8 @@ mod tests {
             format!("9-5: {url}:a"),
             format!("9-5:\u{2003}{url}:a"),
             format!("0-5{url}"),
+            "9-5:http://bob:SECRET@h/a".into(),
+            "0-5http://bob:SECRET@h/a".into(),
         ] {
             let err = parse_bands(&[spec]).unwrap_err();
             assert!(
@@ -5882,6 +5974,33 @@ mod tests {
         }
     }
 
+    /// A band whose features all round to nothing writes no count, and holds
+    /// no feature: the other bands' counts still say all there is.
+    #[test]
+    fn a_band_without_tiles_leaves_the_tilestats_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let drawn = dir.path().join("a.pmtiles");
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("a");
+        w.set_layer_stats(vec![("a".to_string(), 3, 0)]);
+        w.add_tile(2, 0, 0, &layer_tile("a")).unwrap();
+        w.finalize(&drawn).unwrap();
+        let empty = dir.path().join("b.pmtiles");
+        write_band_tiles(&empty, "b", &[]);
+        let output = dir.path().join("out.pmtiles");
+        let bands = [Band::new(drawn, "a", 2, 2), Band::new(empty, "b", 0, 0)];
+        let sparse = BandMergeOptions {
+            allow_missing_zooms: true,
+            ..Default::default()
+        };
+        merge_bands_with_options(&bands, &output, &sparse).unwrap();
+        let index = ArchiveIndex::open(&output).unwrap();
+        let json = compression::decompress(index.metadata_raw(), Compression::Gzip).unwrap();
+        let metadata: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(tilestats_count(&metadata, "a"), Some(3), "{metadata}");
+        assert_eq!(tilestats_count(&metadata, "b"), Some(0), "{metadata}");
+    }
+
     #[test]
     fn joined_fitting_merge_preserves_single_band_compressed_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -6369,6 +6488,7 @@ mod tests {
                 })
                 .collect(),
             0,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         );
         for (id, buf) in &expected {
@@ -6801,6 +6921,7 @@ mod tests {
             &export,
             &sources,
             &[0],
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, PyramidError::TileDecompress { .. }));
@@ -6997,6 +7118,7 @@ mod tests {
             &export,
             &sources,
             &[0],
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7714,9 +7836,8 @@ mod tests {
     }
 
     /// Two bands whose z0 tiles each fit a 100-byte raw cap alone; the join
-    /// does not, and the joint valve's extent fallback quantizes every
-    /// feature away.
-    fn emptied_join(feature_id: Option<&str>) -> (tempfile::TempDir, PyramidReport) {
+    /// does not, and no feature shows on the joint valve's coarsest grid.
+    fn coarse_join(feature_id: Option<&str>) -> (tempfile::TempDir, PyramidReport) {
         let dir = tempfile::tempdir().unwrap();
         let bands = ["a", "b"].map(|name| {
             let input = dir.path().join(format!("{name}.parquet"));
@@ -7824,7 +7945,7 @@ mod tests {
 
     #[test]
     fn joined_retry_skips_combining_a_replaced_tile() {
-        let (dir, _) = emptied_join(None);
+        let (dir, _) = coarse_join(None);
         let combined = COMBINED_INPUTS.lock().unwrap().clone();
         // Two bands, joined once by the screen to measure it; the merge does
         // not combine it again only to throw it away.
@@ -7941,16 +8062,18 @@ mod tests {
     }
 
     #[test]
-    fn joined_valve_that_empties_a_tile_writes_no_tile() {
-        let (dir, report) = emptied_join(None);
-        // #814: an emptied tile is omitted, never written as a zero-byte body.
-        assert!(!decoded_tiles(&dir.path().join("out.pmtiles")).contains_key(&0));
-        assert_eq!(report.total_tiles, 0, "an omitted tile is not counted");
+    fn joined_valve_keeps_a_feature_that_shows() {
+        let (dir, report) = coarse_join(None);
+        let raw = &decoded_tiles(&dir.path().join("out.pmtiles"))[&0];
+        assert!(raw.len() <= 100, "{}", raw.len());
+        let tile = crate::vector_tile::Tile::decode(raw.as_slice()).unwrap();
+        assert!(tile.layers.iter().any(|l| !l.features.is_empty()));
+        assert_eq!(report.total_tiles, 1);
     }
 
     #[test]
     fn joined_valve_warns_that_source_losses_miss_its_drops() {
-        let (_, report) = emptied_join(Some("id"));
+        let (_, report) = coarse_join(Some("id"));
         assert!(report.diagnostics.iter().any(|d| matches!(
             d,
             crate::diagnostics::Diagnostic::Advisory { message, .. }

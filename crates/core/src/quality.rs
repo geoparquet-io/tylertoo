@@ -1018,13 +1018,11 @@ mod tests {
 
     #[test]
     fn test_extract_crs_wgs84_file() {
-        let fixture = Path::new("../../tests/fixtures/realdata/open-buildings.parquet");
-        if !fixture.exists() {
-            eprintln!("Skipping: fixture not found");
+        let Some(fixture) = crate::fixture::realdata("open-buildings.parquet") else {
             return;
-        }
+        };
 
-        let crs_info = extract_crs(fixture, &crate::diagnostics::Diagnostics::default())
+        let crs_info = extract_crs(&fixture, &crate::diagnostics::Diagnostics::default())
             .expect("Should extract CRS");
         assert!(
             crs_info.is_wgs84,
@@ -1035,13 +1033,11 @@ mod tests {
 
     #[test]
     fn test_validate_wgs84_passes_for_wgs84_file() {
-        let fixture = Path::new("../../tests/fixtures/realdata/open-buildings.parquet");
-        if !fixture.exists() {
-            eprintln!("Skipping: fixture not found");
+        let Some(fixture) = crate::fixture::realdata("open-buildings.parquet") else {
             return;
-        }
+        };
 
-        let result = validate_wgs84(fixture);
+        let result = validate_wgs84(&fixture);
         assert!(
             result.is_ok(),
             "WGS84 file should pass validation: {:?}",

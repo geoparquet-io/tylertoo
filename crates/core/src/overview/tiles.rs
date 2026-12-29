@@ -38,9 +38,9 @@ use super::convert::{
 use super::export::{write_empty_archive, ExportError, ExportOptions, ExportReport, FeatureOrder};
 use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
-use crate::atomic_output::canonical_key;
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
+use crate::path_roles::PathRoles;
 use crate::shard::{ShardRole, TileRange};
 
 /// The CLI's finest zoom where automatic zoom selection does not apply.
@@ -530,6 +530,34 @@ impl TilesOptions {
         super::config::validate_tiles(self)
     }
 
+    /// What a run of `input` to `output` (`None`: a plan-only run) reads and
+    /// writes under these options.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn path_roles(&self, input: &TilesInput, output: Option<&Path>) -> PathRoles {
+        let convert = &self.convert;
+        let bound = self.shard.as_ref().and_then(|job| job.binding.as_ref());
+        let mut roles =
+            (convert.path_roles().input(input)).reads("--shard-plan", bound.map(|b| &b.path));
+        // A layered run's plan is a directory (#839).
+        if self.layer_column.is_some() {
+            for (option, dir) in [
+                ("--save-plan", &convert.save_plan),
+                ("--plan", &convert.plan),
+            ] {
+                if let Some(dir) = dir {
+                    roles = roles.owns(option, dir, super::layer_column::is_plan_entry);
+                }
+            }
+        }
+        if let Some(output) = output {
+            roles = (roles.archive("OUTPUT", output))
+                .writes("--keep-overview", self.keep_overview.as_ref())
+                .writes("--bake", self.bake.as_ref());
+        }
+        roles
+    }
+
     pub(crate) fn check(&self) -> Result<(), TilesError> {
         self.validate_for(Run::Tiles)
     }
@@ -561,50 +589,98 @@ impl TilesOptions {
     /// allowlist of convert options, so a plan-only run writes the plan the
     /// full coarse job writes with them.
     pub fn ignored_by_plan_only(&self, defaults: &ExportOptions) -> Vec<&'static str> {
-        let e = &self.export;
-        let m = &e.metadata;
+        // Every field is named, so that a new option has to be placed.
+        let TilesOptions {
+            convert: _,
+            layer_name,
+            layer_column: _,
+            keep_overview,
+            bake,
+            temp_compression,
+            shard: _,
+            cell_bands: _,
+            export:
+                ExportOptions {
+                    tile_buffer,
+                    extent,
+                    tile_size_limit,
+                    compressed_tile_size_limit,
+                    size_valve,
+                    valve_scope,
+                    valve_max_step,
+                    tile_format,
+                    mlt_profile,
+                    variable_depth,
+                    simple_clip_fastpath,
+                    max_zoom_simplify_factor,
+                    partition_wave,
+                    feature_order,
+                    tile_range,
+                    feature_id,
+                    string_properties,
+                    property_min_zooms,
+                    metadata:
+                        crate::TilesetMetadata {
+                            name,
+                            description,
+                            attribution,
+                        },
+                    // A convert option too, which a plan does hold.
+                    shared_nodes: _,
+                    // The facade's own ([`FACADE_OWNED_EXPORT_FIELDS`]).
+                    layer_name: _,
+                    min_zoom: _,
+                    properties: _,
+                    zoom_ceiling: _,
+                    spill_dir: _,
+                    profile: _,
+                    workers: _,
+                    memory_limit: _,
+                    top_zoom: _,
+                },
+        } = self;
+        let d = defaults;
         [
-            ("--layer-name", self.layer_name.is_some()),
-            ("--name", m.name.is_some()),
-            ("--description", m.description.is_some()),
-            ("--attribution", m.attribution.is_some()),
-            (
-                "--max-tile-size",
-                e.tile_size_limit != defaults.tile_size_limit,
-            ),
+            ("--layer-name", layer_name.is_some()),
+            ("--name", name.is_some()),
+            ("--description", description.is_some()),
+            ("--attribution", attribution.is_some()),
+            ("--max-tile-size", *tile_size_limit != d.tile_size_limit),
             (
                 "--max-compressed-tile-size",
-                e.compressed_tile_size_limit != defaults.compressed_tile_size_limit,
+                *compressed_tile_size_limit != d.compressed_tile_size_limit,
             ),
-            ("--size-valve", e.size_valve != defaults.size_valve),
-            ("--valve-scope", e.valve_scope != defaults.valve_scope),
-            (
-                "--valve-max-step",
-                e.valve_max_step != defaults.valve_max_step,
-            ),
-            ("--tile-format", e.tile_format != defaults.tile_format),
-            ("--mlt-profile", e.mlt_profile != defaults.mlt_profile),
+            ("--size-valve", *size_valve != d.size_valve),
+            ("--valve-scope", *valve_scope != d.valve_scope),
+            ("--valve-max-step", *valve_max_step != d.valve_max_step),
+            ("--tile-format", *tile_format != d.tile_format),
+            ("--mlt-profile", *mlt_profile != d.mlt_profile),
             (
                 "--generate-variable-depth-tile-pyramid",
-                e.variable_depth != defaults.variable_depth,
+                *variable_depth != d.variable_depth,
             ),
             (
                 "--no-simple-clip-fastpath",
-                e.simple_clip_fastpath != defaults.simple_clip_fastpath,
+                *simple_clip_fastpath != d.simple_clip_fastpath,
             ),
-            ("--tile-buffer", e.tile_buffer != defaults.tile_buffer),
-            ("--extent", e.extent != defaults.extent),
             (
-                "--partition-wave",
-                e.partition_wave != defaults.partition_wave,
+                "--max-zoom-simplify-factor",
+                *max_zoom_simplify_factor != d.max_zoom_simplify_factor,
             ),
-            ("--feature-order", e.feature_order != defaults.feature_order),
-            ("--feature-id", e.feature_id.is_some()),
-            ("--string-property", !e.string_properties.is_empty()),
-            ("--property-min-zoom", !e.property_min_zooms.is_empty()),
-            ("--keep-overview", self.keep_overview.is_some()),
-            ("--bake", self.bake.is_some()),
-            ("--tile-range", e.tile_range.is_some()),
+            ("--tile-buffer", *tile_buffer != d.tile_buffer),
+            ("--extent", *extent != d.extent),
+            ("--partition-wave", *partition_wave != d.partition_wave),
+            ("--feature-order", *feature_order != d.feature_order),
+            ("--feature-id", feature_id.is_some()),
+            ("--string-property", !string_properties.is_empty()),
+            ("--property-min-zoom", !property_min_zooms.is_empty()),
+            (
+                "--temp-compression",
+                *temp_compression != TilesOptions::default().temp_compression,
+            ),
+            ("--keep-overview", keep_overview.is_some()),
+            ("--bake", bake.is_some()),
+            ("--tile-range", tile_range.is_some()),
         ]
         .into_iter()
         .filter_map(|(flag, set)| set.then_some(flag))
@@ -640,6 +716,9 @@ impl TilesOptions {
             }
             if self.export.tile_range.is_some() {
                 return Err(ConfigError::TileRangeWithShard.into());
+            }
+            if job.range.is_some() {
+                super::export::check_shard_valve_scope(self.export.valve_scope, "--shard")?;
             }
             if job.range.is_some() && run == Run::PlanOnly {
                 return Err(ConfigError::PlanOnlyDataShard.into());
@@ -832,20 +911,19 @@ impl TilesOptions {
             });
         }
         super::cells::check_rollup_columns(self.cell_rollup())?;
-        if let Some(job) = &self.shard {
-            if let Some(b) = self
-                .cell_bands
-                .iter()
-                .find(|b| b.max_zoom >= job.pivot_zoom)
-            {
-                return Err(ConfigError::CellBandPastPivot {
-                    band: b.to_string(),
-                    max_zoom: b.max_zoom,
-                    pivot: job.pivot_zoom,
-                });
-            }
+        (self.shard.as_ref()).map_or(Ok(()), |job| self.check_cells_end_above(job.pivot_zoom))
+    }
+
+    /// Refuse a cell band that reaches the zooms the data shards split.
+    fn check_cells_end_above(&self, pivot: u8) -> Result<(), ConfigError> {
+        match self.cell_bands.iter().find(|b| b.max_zoom >= pivot) {
+            Some(b) => Err(ConfigError::CellBandPastPivot {
+                band: b.to_string(),
+                max_zoom: b.max_zoom,
+                pivot,
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// [`ConvertOptions::check`] for a [`TilesOptions::layer_column`] run,
@@ -866,6 +944,9 @@ impl TilesOptions {
                 return Err(super::convert::InvalidOption::ShardWithoutPlan.into());
             }
         }
+        // The split runs the filter, before a layer drops any column it reads.
+        let filter = convert.filter.take();
+        ConvertOptions::default().with_filter(filter).check()?;
         convert.check()
     }
 
@@ -1015,6 +1096,9 @@ pub struct EmptyArchive {
     pub max_zoom: u8,
     /// The convert's own words for why there was nothing to write.
     pub why: String,
+    /// The last zoom each layer that had rows has a level for.
+    #[serde(skip)]
+    pub(crate) last_zooms: std::collections::BTreeMap<String, u8>,
 }
 
 /// What a successful [`convert_to_pmtiles`] run produced.
@@ -1083,7 +1167,7 @@ pub enum TilesError {
     #[error(
         "failed to create the intermediate overview file in {} (location precedence: \
          --spill-dir, $TMPDIR, the output directory)",
-        dir.display()
+        crate::input::redact_path(dir)
     )]
     #[non_exhaustive]
     IntermediateCreate {
@@ -1256,6 +1340,7 @@ fn check_kept_columns(
 pub fn write_plan(input: &TilesInput, options: &TilesOptions) -> Result<PlanReport, TilesError> {
     let options = options.settled();
     options.validate_for(Run::PlanOnly)?;
+    options.path_roles(input, None).check()?;
     // #332: the plan is the feature zooms'; cells keep no plan state.
     let source = input.source().map_err(TilesError::Convert)?;
     let options = with_first_names(&source, &options)?;
@@ -1459,15 +1544,7 @@ pub fn convert_to_pmtiles_observed(
     options: &TilesOptions,
     observer: &mut dyn TilesObserver,
 ) -> Result<TilesOutcome, TilesError> {
-    let bake = options
-        .bake
-        .as_deref()
-        .map(|target| bake_source(input, output, target, options).map(|source| (source, target)))
-        .transpose()?;
     let outcome = convert_to_pmtiles_unsummed(input, output, options, observer)?;
-    if let Some((source, target)) = bake {
-        crate::baked::bake(source, output, target)?;
-    }
     let (layers, own) = match &outcome {
         TilesOutcome::Converted(report) => (&[][..], &report.export.diagnostics),
         TilesOutcome::EmptyShard(info) | TilesOutcome::EmptyCoarse(info) => {
@@ -1482,41 +1559,14 @@ pub fn convert_to_pmtiles_observed(
 
 /// The GeoParquet file a [`TilesOptions::bake`] copy is made from. Whatever
 /// would fail the bake is refused here, before the tiling.
-fn bake_source<'a>(
-    input: &'a TilesInput,
-    output: &Path,
-    target: &Path,
-    options: &TilesOptions,
-) -> Result<&'a Path, TilesError> {
-    let refuse = |input: &Path| ConfigError::BakeNeedsLocalFile {
-        input: input.to_path_buf(),
+fn bake_source<'a>(input: &'a TilesInput, target: &Path) -> Result<&'a Path, TilesError> {
+    let (path, one) = match input {
+        TilesInput::Path(p) => (p, ConvertSource::may_be_one_local_file(p)),
+        TilesInput::Manifest(p) | TilesInput::ManifestIn { manifest: p, .. } => (p, false),
     };
-    let path = match input {
-        TilesInput::Path(p)
-            if p.is_file() && crate::input::url_scheme(&p.to_string_lossy()).is_none() =>
-        {
-            p.as_path()
-        }
-        TilesInput::Path(p)
-        | TilesInput::Manifest(p)
-        | TilesInput::ManifestIn { manifest: p, .. } => return Err(refuse(p).into()),
-    };
-    let key = canonical_key(target);
-    let mask = match &options.convert.mask {
-        Some(super::mask::MaskSource::Path(mask)) => Some(mask.as_path()),
-        _ => None,
-    };
-    let other = [path, output]
-        .into_iter()
-        .chain(options.keep_overview.as_deref())
-        .chain(options.convert.save_plan.as_deref())
-        .chain(options.convert.plan.as_deref())
-        .chain(mask)
-        .find(|other| canonical_key(other) == key);
-    if let Some(other) = other {
-        return Err(ConfigError::BakeOverwrites {
-            path: target.to_path_buf(),
-            other: other.to_path_buf(),
+    if !one {
+        return Err(ConfigError::BakeNeedsLocalFile {
+            input: path.clone(),
         }
         .into());
     }
@@ -1535,6 +1585,10 @@ fn convert_to_pmtiles_unsummed(
 ) -> Result<TilesOutcome, TilesError> {
     let options = &*options.settled();
     let config = options.validate()?;
+    options.path_roles(input, Some(output)).check()?;
+    let bake = (options.bake.as_deref())
+        .map(|target| Ok::<_, TilesError>((bake_source(input, target)?, target)))
+        .transpose()?;
     let policy = options.convert.row_group_size_policy;
     if options.keep_overview.is_none() && policy != super::writer::RowGroupSizePolicy::default() {
         log::info!(
@@ -1542,14 +1596,18 @@ fn convert_to_pmtiles_unsummed(
             policy.as_str()
         );
     }
-    if options.layer_column.is_some() {
+    let outcome = if options.layer_column.is_some() {
         super::layer_column::convert_by_layer(input, output, options)
     } else if !options.cell_bands.is_empty() {
         convert_with_cells(input, || input.source(), output, options, observer)
     } else {
         let run = crate::diagnostics::Diagnostics::default();
         convert_to_pmtiles_validated(input, || input.source(), output, &config, observer, &run)
+    }?;
+    if let Some((source, target)) = bake {
+        crate::baked::bake(source, output, target)?;
     }
+    Ok(outcome)
 }
 
 /// The facade over `open`'s source (the test seam: [`TilesInput::source`]
@@ -1754,6 +1812,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
                         min_zoom: range.pivot_zoom(),
                         max_zoom,
                         why: e.to_string(),
+                        last_zooms: Default::default(),
                     }));
                 }
             }
@@ -1797,6 +1856,7 @@ pub(super) fn convert_to_pmtiles_retaining_overview(
                         min_zoom,
                         max_zoom,
                         why: e.to_string(),
+                        last_zooms: Default::default(),
                     }));
                 }
             }
@@ -2151,6 +2211,7 @@ fn cells_only_coarse(job: &TilesShard, input_rows: u64) -> EmptyArchive {
             "the pivot z{} leaves the coarse job no feature zoom",
             job.pivot_zoom
         ),
+        last_zooms: Default::default(),
     }
 }
 
@@ -2338,7 +2399,7 @@ fn warn_band_gaps(options: &TilesOptions, diagnostics: &crate::diagnostics::Diag
 /// it noticed: `NoData` when no level has a winner, `AllLevelsEmpty` when
 /// every declared level turned out empty at write time. Both mean "zero rows
 /// reached the output", which for a data shard is not an error at all.
-pub(super) fn convert_produced_nothing(e: &ConvertError) -> bool {
+pub(crate) fn convert_produced_nothing(e: &ConvertError) -> bool {
     matches!(
         e,
         ConvertError::NoData | ConvertError::Writer(WriterError::AllLevelsEmpty { .. })
@@ -4477,7 +4538,7 @@ mod tests {
             (convert.auto_max_zoom, max_zoom)
         };
         assert_eq!(zoom(&|_| ()), (true, 16));
-        let entry = super::super::config::entry_zoom(None, 1, Some("v:0=4,1=12")).unwrap();
+        let entry = super::super::config::entry_zoom(None, None, Some("v:0=4,1=12")).unwrap();
         assert_eq!(
             zoom(&|o| o.convert.entry_zoom.clone_from(&entry)),
             (false, 14)
@@ -4699,6 +4760,14 @@ mod tests {
         ] {
             let err = banded(specs).unwrap_err().to_string();
             assert!(err.contains(needle), "{specs:?}: {err}");
+        }
+        for before in ["0-3:", "0-3:h4:", "zz-3:h4:", "9-3:", "zz"] {
+            let spec = format!("{before}https://bob:SECRET@h/x?sig=SECRET");
+            let err = banded(&[&spec]).unwrap_err().to_string();
+            assert!(
+                err.contains("<redacted") && !err.contains("SECRET"),
+                "{err}"
+            );
         }
         let mut options = TilesOptions::default();
         let err = super::super::config::apply_bands(

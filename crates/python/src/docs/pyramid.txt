@@ -3,7 +3,7 @@ Build one PMTiles archive from per-zoom-band inputs.
 Each band names a zoom range, an input, and an MVT layer. Bands of
 different layers may share zooms, giving several layers per tile;
 bands of one layer must not overlap. The output is overwritten if
-it exists.
+it exists; the call fails if the output is also an input.
 
 Args:
     bands: Band specs as `"LO-HI:[SYSTEM:]INPUT[:LAYER]"`,

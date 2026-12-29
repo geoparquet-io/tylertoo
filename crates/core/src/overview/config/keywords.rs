@@ -190,14 +190,12 @@ pub fn convert(
         base.simplify.collapse = collapse_mode(collapse, square, no_collapse)?;
     }
     let ladder: Option<String> = take(&mut values, "magnitude_ladder")?;
-    let step = values
-        .remove("ladder_step")
+    let step: Option<u8> = (values.remove("ladder_step"))
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| error("ladder_step", e))?
-        .unwrap_or(super::DEFAULT_LADDER_STEP);
+        .map_err(|e| error("ladder_step", e))?;
     let entry: Option<String> = take(&mut values, "entry_zoom")?;
-    if ladder.is_some() || entry.is_some() {
+    if ladder.is_some() || step.is_some() || entry.is_some() {
         base.entry_zoom = entry_zoom(ladder.as_deref(), step, entry.as_deref())?;
     }
     let spec: Option<String> = take(&mut values, "class_rank")?;
@@ -624,7 +622,7 @@ pub struct ConvertSyntax {
     pub verbatim: bool,
     /// Rank `COL` values from highest to lowest, assigning entry zooms
     /// from `--min-zoom` in `--ladder-step` increments. Features appear at
-    /// their entry zoom and finer zooms, exempt from thinning.
+    /// their entry zoom and finer zooms, exempt from thinning. Not with `--gsd`.
     #[cfg_attr(
         feature = "cli",
         arg(long, value_name = "COL", help_heading = "Ranking")
@@ -641,6 +639,7 @@ pub struct ConvertSyntax {
     pub ladder_step: u8,
     /// Assign entry zooms: `COLUMN:VALUE=ZOOM,VALUE=ZOOM,...`, for example
     /// `density:5000=4,1000=6`. Unlisted values use the normal visibility gate.
+    /// Not with `--gsd`.
     // Exclusive with --magnitude-ladder: core's rule
     // (`config::entry_zoom`), not clap's, so Python refuses it alike (#779).
     #[cfg_attr(
@@ -724,6 +723,7 @@ pub fn doc_constant(name: &str) -> Option<String> {
         "AUTO_MAX_ZOOM_CEILING" => auto_zoom::AUTO_MAX_ZOOM_CEILING.to_string(),
         "MAX_CLUSTER_CATEGORIES" => cluster::MAX_CLUSTER_CATEGORIES.to_string(),
         "WORKER_THREADS_MAX" => convert::WORKER_THREADS_MAX.to_string(),
+        "WORKER_THREADS_CEILING_MIN" => convert::WORKER_THREADS_CEILING_MIN.to_string(),
         "READ_WORKERS_MAX" => convert::READ_WORKERS_MAX.to_string(),
         "MAX_EXACT_DOUBLE_INTEGER" => crate::tile_format::MAX_EXACT_DOUBLE_INTEGER.to_string(),
         "U32_BITS" => u32::BITS.to_string(),

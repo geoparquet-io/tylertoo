@@ -1,7 +1,7 @@
 use super::*;
 use crate::overview::cells::CellSystem;
 use crate::overview::layer_column::shard_tests::write_world;
-use crate::overview::once_shard_tests::tiles;
+use crate::overview::once_shard_tests::{assert_same_declared, assert_tilestats, tiles};
 use crate::overview::pass2_tests::zooms;
 use crate::overview::tiles::convert_to_pmtiles;
 use crate::MemoryProfile;
@@ -71,6 +71,10 @@ impl Run {
             differ.len(),
             whole.len()
         );
+        assert_same_declared(&self.at("whole"), &output);
+        if !whole.is_empty() {
+            assert_tilestats(&output);
+        }
         assert_eq!(merged.tiles_total, whole.len() as u64);
         assert!(!self.at("out.build").exists());
     }
@@ -100,6 +104,120 @@ fn the_jobs_build_the_unsharded_layered_archive() {
     let mut run = Run::new();
     run.options.layer_column = Some("crop".into());
     run.assert_parity();
+    // Joined tiles over the cap.
+    run.options.export.tile_size_limit = Some(300);
+    run.assert_parity();
+}
+
+/// What the plan keeps of single rows, tiny polygons merged into one square and
+/// points merged into one, still names them in a shard that leaves rows out.
+#[test]
+fn merged_rows_stay_with_their_rows_in_a_shard() {
+    use crate::overview::simplify::CollapseMode;
+    for points in [false, true] {
+        let mut run = Run::new();
+        // Clumps of eight all over the world, a row group each.
+        let geoms: Vec<_> = (0..320_u32)
+            .map(|i| {
+                let clump = f64::from(i / 8);
+                let (x, y) = (clump * 8.0 - 156.0 + f64::from(i % 8) * 0.003, 41.0);
+                Some(if points {
+                    geo::Point::new(x, y).into()
+                } else {
+                    crate::overview::pass2_tests::square(x, y, 0.001).into()
+                })
+            })
+            .collect();
+        let crops = (0..320).map(|i| Some(format!("crop {i}")));
+        let crops = std::sync::Arc::new(crops.collect::<arrow_array::StringArray>());
+        let input = run.at("in.parquet");
+        crate::overview::testutil::write_input_with_column(&input, &geoms, "crop", crops, Some(8));
+        run.options.convert.simplify.collapse = CollapseMode::Point;
+        run.options.convert.cluster = points;
+        run.assert_parity();
+    }
+}
+
+/// The bounds hold a layer's rows in the shards that draw none of them.
+#[test]
+fn a_layer_undrawn_in_a_shard_leaves_the_bounds() {
+    use crate::overview::pass2_tests::square;
+    let mut run = Run::new();
+    let squares: Vec<_> = (0..40_u32)
+        .map(|i| {
+            let half = if i == 0 { 0.001 } else { 1e-6 };
+            Some(square(f64::from(i) * 8.0 - 156.0, -30.0, half).into())
+        })
+        .collect();
+    let crops = std::sync::Arc::new(arrow_array::StringArray::from(vec!["corn"; 40]));
+    let input = run.at("in.parquet");
+    crate::overview::testutil::write_input_with_column(&input, &squares, "crop", crops, Some(10));
+    run.options.convert = zooms(5, 8);
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
+    run.options.layer_column = Some("crop".into());
+    run.assert_parity();
+}
+
+/// A build that draws nothing at all declares its layer and columns.
+#[test]
+fn jobs_without_tiles_declare_the_layer() {
+    let mut run = Run::new();
+    let squares: Vec<_> = (0..20_u32)
+        .map(|i| Some(crate::overview::pass2_tests::square(f64::from(i) * 5.0, 41.0, 1e-6).into()))
+        .collect();
+    let crops = std::sync::Arc::new(arrow_array::StringArray::from(vec!["corn"; 20]));
+    let input = run.at("in.parquet");
+    crate::overview::testutil::write_input_with_column(&input, &squares, "crop", crops, Some(10));
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
+    run.assert_parity();
+}
+
+/// The last zoom it declares has a tile: past that, a viewer asks for tiles that
+/// are not there and draws nothing.
+#[test]
+fn a_last_zoom_without_tiles_is_not_declared() {
+    let mut run = Run::new();
+    // The coarse zooms draw them as points, the last as they are: not at all.
+    let specks: Vec<_> = (0..60_u32)
+        .map(|i| {
+            let x = f64::from(i) * 5.0 - 150.0;
+            Some(crate::overview::pass2_tests::square(x + 0.001, 41.0, 1e-7).into())
+        })
+        .collect();
+    crate::overview::testutil::write_input(&run.at("in.parquet"), &specks, false, None);
+    run.options.convert = zooms(0, 7);
+    run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Point;
+    run.options.convert.assign.polygon_visibility = 0.0;
+    run.assert_parity();
+    let archive = crate::archive_index::ArchiveIndex::open(&run.at("out")).unwrap();
+    assert_eq!(
+        archive.metadata_json().unwrap()["vector_layers"][0]["maxzoom"],
+        6
+    );
+}
+
+/// The build declares the zooms it was asked for, though its coarse job, or a
+/// layer of it, draws nothing.
+#[test]
+fn a_coarse_job_without_tiles_leaves_the_declared_zooms() {
+    use crate::overview::testutil::write_input_with_column;
+    for layered in [false, true] {
+        let mut run = Run::new();
+        let squares: Vec<_> = (0..60_u32)
+            .map(|i| {
+                let half = if layered && i % 2 == 0 { 0.5 } else { 0.000_25 };
+                let x = f64::from(i) * 5.0 - 150.0;
+                Some(crate::overview::pass2_tests::square(x, 41.0, half).into())
+            })
+            .collect();
+        let crops = (0..60).map(|i| Some(["wide", "specks"][i % 2]));
+        let crops = std::sync::Arc::new(crops.collect::<arrow_array::StringArray>());
+        write_input_with_column(&run.at("in.parquet"), &squares, "crop", crops, Some(10));
+        run.options.convert = zooms(0, 12);
+        run.options.convert.simplify.collapse = crate::overview::simplify::CollapseMode::Drop;
+        run.options.layer_column = layered.then(|| "crop".into());
+        run.assert_parity();
+    }
 }
 
 #[test]
@@ -356,6 +474,10 @@ fn a_damaged_build_is_refused() {
     };
     let version = of("\"format_version\": 1", "\"format_version\": 2");
     assert!(version.contains("another version"), "{version}");
+    let field = "\"plan_format_version\": ";
+    let older = of(field, &format!("{field}1"));
+    assert!(older.contains("another version"), "{older}");
+    assert!(directory_refusal(run.prepare()).contains("to start over"));
     assert!(of("\"output\"", "\"outputs\"").contains("damaged"));
     assert!(of("{", "[").contains("damaged"));
     let made = format!("\"tylertoo_version\": \"{}\"", env!("CARGO_PKG_VERSION"));
@@ -625,13 +747,20 @@ fn a_directory_with_other_files_or_the_output_is_refused() {
     assert!(e.contains(".tylertoo-overview-x"), "{e}");
     std::fs::remove_dir(&other).unwrap();
     let inside = dir.join("shard-0001.pmtiles");
-    let e = directory_refusal(prepare(&run.input(), &inside, &run.options, &sharded));
-    assert!(e.contains("the output is it or is inside it"), "{e}");
+    let refused = |output: &Path| {
+        let e = prepare(&run.input(), output, &run.options, &sharded).unwrap_err();
+        assert_eq!(
+            crate::error::Classify::kind(&e),
+            crate::error::ErrorKind::Usage
+        );
+        let e = e.to_string();
+        assert!(e.contains("OUTPUT") && e.contains("--shard-dir"), "{e}");
+    };
+    refused(&inside);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
     std::fs::remove_dir(&dir).unwrap();
-    let e = directory_refusal(prepare(&run.input(), &dir, &run.options, &sharded));
-    assert!(e.contains("the output is it"), "{e}");
+    refused(&dir);
     assert!(!dir.exists());
 }
 

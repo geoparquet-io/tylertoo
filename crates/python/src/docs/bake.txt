@@ -7,7 +7,8 @@ GeoParquet, while `stats()`, `decode()`, and `serve()` read the tiles.
 Strip an existing valid archive before baking another. A stale
 `geo:pmtiles` entry is replaced. The archive is checked before writing.
 An unreadable or truncated archive raises an error and nothing is written.
-The output is overwritten if it exists.
+The output is overwritten if it exists. It may be `geoparquet` itself, but
+not `archive`.
 
 Args:
     geoparquet: GeoParquet file to copy.
@@ -20,8 +21,8 @@ Returns:
     output's size.
 
 Raises:
-    ValueError: Not a GeoParquet file, or a file that already holds a
-        baked archive.
+    ValueError: Not a GeoParquet file, a file that already holds a
+        baked archive, or an output that is the archive.
     RuntimeError: Not a readable PMTiles archive, or reading or writing
         failed.
 

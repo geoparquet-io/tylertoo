@@ -30,6 +30,7 @@ tylertoo reads outside data and the target that covers it.
 | `shard_plan` | `fuzz::fuzz_shard_plan` → `ShardPlan::load` and every range query `tiles --shard` makes of a plan | a 4-shard plan from `tylertoo shard-plan` |
 | `world_geometry` | `world::fuzz_unpack` → `Grid::unpack` — a geometry packed on the world grid (#870), as an overview file stores one per level; the first byte picks the grid. Panics if what unpacks does not pack and unpack to itself | one of each geometry kind, a deep collection, and a false count |
 | `decompress` | `fuzz::fuzz_decompress` → `compression::decompress_capped` — every directory, metadata block and tile body of an input archive; the first byte picks the codec. Panics if the output passes the 1 MiB cap | a small JSON body under each codec |
+| `mask_geojson` | `overview::fuzz_mask_geojson` — the GeoJSON boundary file of `--mask`, and its projection to Web Mercator | a polygon, two collections and three hostile files |
 | `cli_args` | `fuzz::fuzz_cli_args` — the core parsers behind CLI and Python flags, and the public `covering::parse_bounds`: `parse_representation_spec`, `parse_entry_zoom`, `parse_class_rank`, `parse_accumulate` (the three moved into core by #439), `pyramid::Band::parse`, `TileRange::parse`, `ShardRole::parse`, `MaxZoom` and `FeatureOrder` `FromStr`, `input::url_scheme` | one valid value per parser, and #681's overflow input |
 
 † Held out of the nightly matrix until #779 F5 (#784): each found an
@@ -81,6 +82,7 @@ the command typed them) and are covered because it is cheap.
 | Archive metadata `vector_layers` (`pyramid`, `merge`) | `pyramid::parse_layers` / `layer_zoom_range` / `declared_zoom_range` / `vector_layers_json`, `merge::collect_layers` | `layer_zooms`. `merge`'s cross-archive agreement checks compare values already parsed by the readers above |
 | `merge`'s output check | `pmtiles_writer::verify_clustered` | None: it reads the archive tylertoo just wrote. Its directory walk is the one `band_archive` covers |
 | `--filter` | `overview::filter::parse_filter` | `filter_expr`; pushdown in `parquet_footer` |
+| `--mask` boundary files | `overview::mask`, the GeoJSON reader | `mask_geojson` |
 | Core string flags (`--representation`, `--entry-zoom`, `--class-rank`, `--accumulate-attribute`, `--band`, `--tile-range`, `--shard`, `--max-zoom`, `--feature-order`, input URL schemes), and the public `covering::parse_bounds` (no caller in the CLI today) | see `cli_args` above | `cli_args` |
 | The public `Compression::from_str` | `compression::Compression::from_str` | None: a fixed keyword match with no other logic. The `--accumulate` spec's own grammar (operator name included) goes through `parse_accumulate` in `cli_args` since #439 |
 | CLI-only flag parsers (`parse_size_bytes`, `parse_bbox`, `parse_read_workers`, ...) | private functions in `crates/cli/src/lib.rs` | None: they are private to the CLI crate, and the input is typed by the person running the command |
@@ -108,7 +110,7 @@ and from tylertoo's own output on them: `geo_metadata` is a file's `geo`
 key-value string; `parquet_footer` is the thrift footer (the `N` bytes before
 the trailing 4-byte length `N` and `PAR1`); `remote_footer` and
 `overview_file` are whole small files; `plan_file` is a
-v10 `tiles INPUT --save-plan FILE --plan-only` file without its first 16 bytes
+v11 `tiles INPUT --save-plan FILE --plan-only` file without its first 16 bytes
 (magic and checksum). Keep the length-prefixed JSON Lines loss partition and
 the following Arrow IPC bytes: the hook restores only the header through the
 production writer. Regenerate `seed-grid.arrow` from

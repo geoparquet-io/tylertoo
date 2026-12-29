@@ -357,21 +357,14 @@ fn snap_to_observed(pairs: &[(f64, u8)], values: &[Option<f64>], column: &str) -
 /// A zoom below every level clamps to the coarsest level, above every level to
 /// the finest.
 ///
-/// Returns all-`None` (the ladder is inert) when the plan carries no zooms —
-/// a GSD-only plan has nothing to anchor an entry zoom to, and silently
-/// guessing would move features for reasons the caller could not see.
+/// Returns all-`None` for a GSD-only plan, which the validation refuses beside
+/// a ladder.
 pub fn entry_levels(
     ladder: &EntryZoomLadder,
     values: &[Option<f64>],
     level_zooms: &[Option<u8>],
 ) -> Vec<Option<u8>> {
     if ladder.is_empty() || level_zooms.iter().all(|z| z.is_none()) {
-        if !ladder.is_empty() {
-            log::warn!(
-                "[assign] entry-zoom ladder ignored: the level plan has no zooms \
-                 (a --gsd plan cannot anchor an entry zoom); use --min-zoom/--max-zoom"
-            );
-        }
         return vec![None; values.len()];
     }
     let finest = (level_zooms.len().saturating_sub(1)) as u8;

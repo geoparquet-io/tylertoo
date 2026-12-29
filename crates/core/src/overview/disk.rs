@@ -378,7 +378,7 @@ impl DiskFootprint {
                     "{} {:.3} MiB in {}",
                     c.name,
                     c.bytes as f64 / (1u64 << 20) as f64,
-                    c.dir.display()
+                    crate::input::redact_path(&c.dir)
                 ))
                 .collect::<Vec<_>>()
                 .join(" + "),
@@ -465,9 +465,11 @@ impl DiskFootprint {
                 .or_insert_with(|| (Vec::new(), available, Vec::new()));
             entry.0.push(component);
             entry.1 = entry.1.min(available);
-            entry
-                .2
-                .push(format!("{} in {}", component.name, component.dir.display()));
+            entry.2.push(format!(
+                "{} in {}",
+                component.name,
+                crate::input::redact_path(&component.dir)
+            ));
         }
         let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let phase = if self.post_pass1 { " after pass 1" } else { "" };
@@ -510,7 +512,7 @@ fn volume_key(dir: &Path) -> Option<String> {
     #[cfg(not(unix))]
     {
         let absolute = dir.canonicalize().ok()?;
-        Some(absolute.ancestors().last()?.display().to_string())
+        Some(crate::input::redact_path(&absolute.ancestors().last()?))
     }
 }
 

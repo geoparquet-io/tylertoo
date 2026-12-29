@@ -200,7 +200,10 @@ pub enum InputError {
         url: String,
     },
     /// The `--files-from` manifest itself could not be read.
-    #[error("cannot read --files-from manifest {path:?}: {source}")]
+    #[error(
+        "cannot read --files-from manifest {:?}: {source}",
+        redact_path(Path::new(path))
+    )]
     #[non_exhaustive]
     ManifestRead {
         /// The manifest path as supplied.
@@ -376,7 +379,7 @@ impl InputSource {
     /// Human-readable name of the input (path or URL).
     pub fn display_name(&self) -> String {
         match self {
-            InputSource::Local(p) => p.display().to_string(),
+            InputSource::Local(p) => redact_path(p),
             #[cfg(feature = "remote")]
             InputSource::Remote(r) => r.url().to_string(),
         }
@@ -887,13 +890,15 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
     }
 }
 
-/// `input` with its URL query replaced by `?<redacted>` (#820).
+/// `input` with its URL query replaced by `?<redacted>` (#820), and its user
+/// name and password by `<redacted>@`.
 ///
 /// Every copy of an input that is displayed or persisted (logs, errors,
 /// reports, plans) goes through this. A presigned S3 or Azure SAS URL
 /// carries its signature in the query, and so can any other API, under any
-/// parameter name, so no value is ever shown. A local path (no `scheme://`)
-/// is returned as is: `?` is a glob character there.
+/// parameter name, so no value is ever shown. The URL may stand behind a
+/// prefix, as in a band's spec. A local path (no `://`) is returned as is:
+/// `?` is a glob character there.
 ///
 /// The result is also the input's identity in saved plans and shard plans.
 /// So that a re-signed URL still matches its plan while `?file=a` and
@@ -902,14 +907,71 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
 /// (`signing_params`) are left out. A signing parameter missing from that
 /// list only makes a re-signed URL fail its plan check, loudly.
 pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
-    let end = input.find('#').unwrap_or(input.len());
-    let Some(q) = input[..end]
-        .find('?')
-        .filter(|_| url_scheme(input).is_some())
-    else {
+    if !input.contains(['@', '?']) || !input.contains("://") {
         return input.into();
+    }
+    let mut shown = String::with_capacity(input.len());
+    let last_at = input.rfind('@');
+    let mut remaining = input;
+    while let Some((scheme, rest)) = remaining.split_once("://") {
+        let last_at = last_at.and_then(|at| at.checked_sub(input.len() - rest.len()));
+        let rest = append_redacted_authority(&mut shown, scheme, rest, last_at);
+        let end = rest.find('#').unwrap_or(rest.len());
+        let query = rest[..end].find('?').unwrap_or(end);
+        let mut path = &rest[..query];
+        let last_at = path.rfind('@');
+        while let Some((scheme, nested)) = path.split_once("://") {
+            let last_at = last_at.and_then(|at| at.checked_sub(query - nested.len()));
+            path = append_redacted_authority(&mut shown, scheme, nested, last_at);
+        }
+        shown.push_str(path);
+        shown.push_str(&redact_params(&rest[query..end]));
+        remaining = &rest[end..];
+    }
+    shown.push_str(remaining);
+    shown.into()
+}
+
+fn append_redacted_authority<'a>(
+    shown: &mut String,
+    scheme: &str,
+    rest: &'a str,
+    last_at: Option<usize>,
+) -> &'a str {
+    shown.push_str(scheme);
+    shown.push_str("://");
+    let len = userinfo_len(rest, last_at);
+    if len != 0 {
+        shown.push_str("<redacted>@");
+    }
+    &rest[len..]
+}
+
+/// `path` as a message shows it: a URL given for a local file is redacted
+/// ([`redact_query`]). `clippy.toml` refuses [`Path::display`] for this.
+pub fn redact_path(path: impl AsRef<Path>) -> String {
+    redact_query(&path.as_ref().to_string_lossy()).into_owned()
+}
+
+/// The length of the user name and password, `@` included, that `rest`, a URL
+/// past its `://`, starts with.
+fn userinfo_len(rest: &str, last_at: Option<usize>) -> usize {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    // With no `@` and no port in it, an unescaped `/`, `?` or `#` in the
+    // password cut the authority short.
+    let cut = !authority.contains('@')
+        && !authority.starts_with('[')
+        && (authority.split_once(':')).is_some_and(|(_, port)| port.parse::<u16>().is_err());
+    if cut { last_at } else { authority.rfind('@') }.map_or(0, |at| at + 1)
+}
+
+/// What stands for `query`, which starts with its `?` or is empty.
+fn redact_params(query: &str) -> String {
+    let Some(params) = query.strip_prefix('?') else {
+        return String::new();
     };
-    let params: Vec<&str> = input[q + 1..end].split('&').collect();
+    let params: Vec<&str> = params.split('&').collect();
     let signing = signing_params(&params);
     // In URL order: an endpoint can select by order (the last `file=` wins).
     let kept: Vec<&str> = params
@@ -923,7 +985,7 @@ pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
         let hash = xxhash_rust::xxh3::xxh3_64(kept.join("&").as_bytes());
         format!(":{:08x}", hash >> 32)
     };
-    format!("{}?<redacted{tag}>{}", &input[..q], &input[end..]).into()
+    format!("?<redacted{tag}>")
 }
 
 /// Which parameters of a query its signer set, so that re-signing changes
@@ -1078,7 +1140,7 @@ pub(crate) mod remote {
     use url::Url;
 
     use super::s3_credentials::{error_chain, not_configured, CachedCredentials};
-    use super::{param_name, redact_query, FetchStats, InputError, InputReader};
+    use super::{param_name, redact_path, redact_query, FetchStats, InputError, InputReader};
 
     /// Readahead for the *sequential* read path
     /// ([`tylertoo_io::ChunkReader::get_read`]). The page reader
@@ -1204,6 +1266,12 @@ pub(crate) mod remote {
         let shown = redact_query(url_str);
         let url = Url::parse(url_str)
             .map_err(|e| InputError::RemoteConfig(format!("invalid URL {shown:?}: {e}")))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(InputError::RemoteConfig(format!(
+                "{shown} holds a user name or password, which tylertoo does not send: \
+                 use a presigned URL, or remove them if the file is public"
+            )));
+        }
         let interpret_err = |e: &dyn std::fmt::Display| {
             InputError::RemoteConfig(format!("cannot interpret URL {shown:?}: {e}"))
         };
@@ -3306,7 +3374,7 @@ pub(crate) mod remote {
                  (tmpfs/ramfs); spilling there consumes memory instead of disk \
                  and can OOM on large inputs — point --spill-dir (or $TMPDIR) at \
                  a real-disk location",
-                dir.display()
+                redact_path(dir)
             )
         })
     }
@@ -3419,9 +3487,9 @@ pub(crate) mod remote {
                     true
                 }
                 Err(e) => {
-                    let dir = resolved.display().to_string();
+                    let e = crate::atomic_output::temp_error(&resolved, &e);
                     log::warn!(
-                        "could not create input spill file in {dir} ({e}); remote \
+                        "could not create an input spill file ({e}); remote \
                          re-reads will re-fetch over the network"
                     );
                     self.disabled = true;
@@ -5263,10 +5331,53 @@ mod tests {
             ("https://h/o.parquet#a?b", "https://h/o.parquet#a?b"),
             ("s3://b/k.parquet", "s3://b/k.parquet"),
             ("data/file?.parquet", "data/file?.parquet"),
+            (
+                "https://bob:pw@h/o.parquet",
+                "https://<redacted>@h/o.parquet",
+            ),
+            (
+                "s3://key:se@cr@b/k?a#f@x",
+                "s3://<redacted>@b/k?<redacted:TAG>#f@x",
+            ),
+            // Not a valid URL: the password's own `/`, `?` or `#` ends the host.
+            ("http://bob:p/w@h/o", "http://<redacted>@h/o"),
+            ("http://bob:p?w@h:80/o", "http://<redacted>@h:80/o"),
+            (
+                "http://bob:p#w@h/o?sig=1",
+                "http://<redacted>@h/o?<redacted:TAG>",
+            ),
+            // An `@` in a path, or a query, is no password.
+            ("http://h:80/a@b?", "http://h:80/a@b?<redacted>"),
+            ("http://[::1]:80/a@b", "http://[::1]:80/a@b"),
+            // Behind a prefix, and after another URL.
+            (
+                "0-3:h4:https://h/o?X-Amz-Signature=s",
+                "0-3:h4:https://h/o?<redacted>",
+            ),
+            ("zz=https://b:p@h/o", "zz=https://<redacted>@h/o"),
+            ("0-5://b:p@h/o", "0-5://<redacted>@h/o"),
+            (
+                "https://h/s3://b:p@h/o#gs://b:p@h/o?",
+                "https://h/s3://<redacted>@h/o#gs://<redacted>@h/o?<redacted>",
+            ),
         ];
         for (input, shown) in cases {
-            assert_eq!(redact_query(input), shown, "{input}");
+            let tag = shown.contains("TAG");
+            let found = redact_query(input);
+            let found = match found.split_once("<redacted:").filter(|_| tag) {
+                Some((start, end)) => format!("{start}<redacted:TAG{}", &end[8..]),
+                None => found.into_owned(),
+            };
+            assert_eq!(found, shown, "{input}");
         }
+    }
+
+    #[test]
+    fn redact_query_borrows_repeated_url_paths_without_secrets() {
+        let input = "https://host/path/".repeat(256);
+        assert!(
+            matches!(redact_query(&input), std::borrow::Cow::Borrowed(value) if value == input)
+        );
     }
 
     /// #820: the redacted form is also the input's identity in saved plans,
@@ -5714,25 +5825,19 @@ mod tests {
 
         /// Anonymous HTTPS against a public object (a GitHub release asset,
         /// which serves range requests): the footer must be readable with a
-        /// partial fetch and no credentials. Skips (passing trivially,
-        /// loudly) when the network is unavailable.
+        /// partial fetch and no credentials. Skipped only outside CI, where
+        /// the host cannot be reached at all.
         #[test]
         fn https_public_object_integration() {
             const URL: &str = "https://github.com/geoparquet-io/tylertoo/releases/download/fixtures-v1/fieldmaps-boundaries.parquet";
-            let source = match InputSource::from_str_input(URL) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("SKIP https_public_object_integration (no network?): {e}");
+            if std::env::var_os("CI").is_none() {
+                if let Err(e) = std::net::TcpStream::connect("github.com:443") {
+                    eprintln!("Skipping: github.com cannot be reached: {e}");
                     return;
                 }
-            };
-            let builder = match source.open() {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("SKIP https_public_object_integration (no network?): {e}");
-                    return;
-                }
-            };
+            }
+            let source = InputSource::from_str_input(URL).unwrap();
+            let builder = source.open().unwrap();
             assert!(
                 builder
                     .schema()

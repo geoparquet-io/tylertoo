@@ -1282,7 +1282,7 @@ pub fn reader_metadata(metadata: Arc<ParquetMetaData>) -> Result<ReaderMetadata,
     guard_parquet("Arrow schema", || {
         let read = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())?;
         let fields = read.schema().fields();
-        let plain: arrow_schema::Fields = fields.iter().map(undictionaried).collect();
+        let plain: arrow_schema::Fields = fields.iter().map(plain_field).collect();
         if plain == *fields {
             return Ok(ReaderMetadata(read));
         }
@@ -1296,24 +1296,63 @@ pub fn reader_metadata(metadata: Arc<ParquetMetaData>) -> Result<ReaderMetadata,
     })
 }
 
-/// `field` with dictionaries of fixed-size binary read as plain values:
-/// parquet 59.3 writes such a dictionary with a length before each value, in
-/// a column whose values have none, so what was copied from one input to an
-/// output read back as other bytes, or not at all.
-fn undictionaried(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
+/// `field` read as the plain type of its values:
+///
+/// - Views, which only the embedded Arrow schema asks for: the column is the
+///   same without them, and no consumer has to know them.
+/// - Dictionaries of anything but strings, which save little and which few
+///   consumers know. Parquet 59.3 also writes one of fixed-size binary with a
+///   length before each value, in a column whose values have none, so what was
+///   copied from one input to an output read back as other bytes, or not at
+///   all.
+fn plain_field(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
+    byte_field(field, ByteRepresentation::Plain)
+}
+
+#[derive(Clone, Copy)]
+enum ByteRepresentation {
+    Plain,
+    Wide,
+}
+
+fn byte_field(
+    field: &arrow_schema::FieldRef,
+    representation: ByteRepresentation,
+) -> arrow_schema::FieldRef {
+    let data_type = byte_type(field.data_type(), representation);
+    if data_type == *field.data_type() {
+        return field.clone();
+    }
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+fn byte_type(
+    data_type: &arrow_schema::DataType,
+    representation: ByteRepresentation,
+) -> arrow_schema::DataType {
     use arrow_schema::DataType;
-    let plain = match field.data_type() {
-        DataType::Dictionary(_, value) if matches!(**value, DataType::FixedSizeBinary(_)) => {
-            (**value).clone()
+    use ByteRepresentation::{Plain, Wide};
+    let child = |field| byte_field(field, representation);
+    match (data_type, representation) {
+        (DataType::Utf8View, Plain) => DataType::Utf8,
+        (DataType::BinaryView, Plain) => DataType::Binary,
+        (DataType::Utf8 | DataType::LargeUtf8, Wide) => DataType::Utf8View,
+        (DataType::Binary | DataType::LargeBinary, Wide) => DataType::BinaryView,
+        (DataType::Dictionary(key, value), _) => {
+            match (byte_type(value, representation), representation) {
+                (string @ (DataType::Utf8 | DataType::LargeUtf8), Plain) => {
+                    DataType::Dictionary(key.clone(), Box::new(string))
+                }
+                (value, _) => value,
+            }
         }
-        DataType::List(f) => DataType::List(undictionaried(f)),
-        DataType::LargeList(f) => DataType::LargeList(undictionaried(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(undictionaried(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(undictionaried(f), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(undictionaried).collect()),
-        _ => return field.clone(),
-    };
-    Arc::new(field.as_ref().clone().with_data_type(plain))
+        (DataType::List(f), _) => DataType::List(child(f)),
+        (DataType::LargeList(f), _) => DataType::LargeList(child(f)),
+        (DataType::FixedSizeList(f, n), _) => DataType::FixedSizeList(child(f), *n),
+        (DataType::Map(f, sorted), _) => DataType::Map(child(f), *sorted),
+        (DataType::Struct(fields), _) => DataType::Struct(fields.iter().map(child).collect()),
+        _ => data_type.clone(),
+    }
 }
 
 // ============================================================================
@@ -1539,10 +1578,16 @@ fn rows_bytes(array: &dyn arrow_array::Array, start: usize, end: usize) -> u64 {
     let n = (end - start) as u64;
     let each = |bytes: u64| n.saturating_mul(bytes);
     let payload = |from: i64, to: i64| each(17).saturating_add((to - from) as u64);
-    // A view's low 32 bits are its value's length.
+    // A view's low 32 bits are its value's length. The decoder can leave the
+    // view of a real value in a null slot, which casts to no payload.
     let views = |v: &[u128]| {
-        v.iter()
-            .fold(each(17), |b, v| b.saturating_add(u64::from(*v as u32)))
+        let len = |v: &u128| u64::from(*v as u32);
+        match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+            None => v.iter().fold(each(17), |b, v| b.saturating_add(len(v))),
+            Some(nulls) => (v.iter().enumerate())
+                .filter(|(i, _)| nulls.is_valid(start + i))
+                .fold(each(17), |b, (_, v)| b.saturating_add(len(v))),
+        }
     };
     let child = |own: u64, values: &dyn arrow_array::Array, from: usize, to: usize| {
         each(own).saturating_add(rows_bytes(values, from, to))
@@ -1687,12 +1732,7 @@ pub fn check_byte_array_ceiling(batch: &RecordBatch) -> Result<(), ArrowError> {
 /// Decode byte arrays as views, so repeated dictionary entries remain shared
 /// until a bounded prefix is converted back to the input schema.
 fn wide_field(field: &arrow_schema::FieldRef) -> arrow_schema::FieldRef {
-    Arc::new(
-        field
-            .as_ref()
-            .clone()
-            .with_data_type(wide_type(field.data_type())),
-    )
+    byte_field(field, ByteRepresentation::Wide)
 }
 
 fn projected_field(
@@ -1856,18 +1896,7 @@ fn add_listed_values(
 }
 
 fn wide_type(data_type: &arrow_schema::DataType) -> arrow_schema::DataType {
-    use arrow_schema::DataType;
-    match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-        DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
-        DataType::Dictionary(_, value) => wide_type(value),
-        DataType::List(f) => DataType::List(wide_field(f)),
-        DataType::LargeList(f) => DataType::LargeList(wide_field(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(wide_field(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(wide_field(f), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(wide_field).collect()),
-        _ => data_type.clone(),
-    }
+    byte_type(data_type, ByteRepresentation::Wide)
 }
 
 fn batch_overflow(batch: &RecordBatch, schema: &SchemaRef, limit: u64) -> Option<(String, u64)> {
@@ -2515,7 +2544,10 @@ impl<R: ChunkReader + 'static> ParquetSource<R> {
     ///
     /// Returns a [`ParquetError`] if planning or construction fails.
     pub fn build(self) -> Result<UntrustedBatchReader, ParquetError> {
-        let limit = byte_array_limit();
+        self.build_under(byte_array_limit())
+    }
+
+    fn build_under(self, limit: u64) -> Result<UntrustedBatchReader, ParquetError> {
         let (rows, join_rows) = batch_plan(
             &self.metadata,
             self.row_groups.as_deref(),
@@ -4556,6 +4588,113 @@ mod tests {
         }
     }
 
+    /// Every value a column holds, and its bytes, at each depth.
+    fn values_and_bytes(column: &dyn arrow_array::Array) -> (u64, u64) {
+        use arrow_array::cast::AsArray;
+        use arrow_schema::DataType;
+        let len = column.len() as u64;
+        let nested = |children: &[arrow_array::ArrayRef]| {
+            let sums = children.iter().map(|c| values_and_bytes(c));
+            sums.fold((len, 8 * len), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+        match column.data_type() {
+            DataType::List(_) => nested(&[Arc::clone(column.as_list::<i32>().values())]),
+            DataType::LargeList(_) => nested(&[Arc::clone(column.as_list::<i64>().values())]),
+            DataType::FixedSizeList(..) => {
+                nested(&[Arc::clone(column.as_fixed_size_list().values())])
+            }
+            DataType::Struct(_) => nested(column.as_struct().columns()),
+            // Text is 49 bytes at the most, a view's 16 included.
+            _ => (len, 65 * len),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(192))]
+
+        /// Any table of lists, structs, narrow dictionaries and nulls comes
+        /// back in order and whole, the same on one decode thread as on
+        /// three, however it is cut into row groups and whatever bounds a
+        /// batch; and the batches are no smaller than the bounds make them
+        /// (#848, #857, #858).
+        #[test]
+        fn any_table_reads_whole_in_batches_the_bounds_fill(
+            seed: u64,
+            groups in proptest::collection::vec(
+                proptest::collection::vec(1usize..90, 1..4), 1..6),
+            batch_rows in proptest::sample::select(vec![1usize, 7, 64, 1024]),
+            limit in proptest::sample::select(vec![8192u64, 1 << 15, BYTE_ARRAY_BATCH_LIMIT]),
+            dictionary: bool,
+        ) {
+            let table = crate::test_support::random_table(seed, &groups.concat());
+            let mut file = Vec::new();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut file, table[0].schema(), Some(props))
+                    .unwrap();
+            let mut rest = table.iter();
+            for group in &groups {
+                rest.by_ref().take(group.len()).for_each(|b| writer.write(b).unwrap());
+                writer.flush().unwrap();
+            }
+            writer.close().unwrap();
+            let file = Bytes::from(file);
+
+            let read = |threads: usize| {
+                let reader = open_parquet(file.clone())
+                    .unwrap()
+                    .with_batch_rows(batch_rows)
+                    .with_decode_threads(threads)
+                    .build_under(limit)
+                    .unwrap();
+                reader.collect::<Result<Vec<_>, _>>()
+            };
+            let batches = read(1).unwrap();
+            proptest::prop_assert_eq!(&read(3).unwrap(), &batches);
+
+            let mut wanted = table.iter().map(|b| b.slice(0, b.num_rows()));
+            let mut source = wanted.next();
+            for batch in &batches {
+                proptest::prop_assert!((1..=batch_rows).contains(&batch.num_rows()));
+                let mut at = 0;
+                while at < batch.num_rows() {
+                    let from = source.take().expect("no more rows than were written");
+                    let n = from.num_rows().min(batch.num_rows() - at);
+                    proptest::prop_assert_eq!(batch.slice(at, n), from.slice(0, n));
+                    at += n;
+                    source = match from.num_rows() - n {
+                        0 => wanted.next(),
+                        left => Some(from.slice(n, left)),
+                    };
+                }
+            }
+            proptest::prop_assert!(source.is_none(), "rows are missing");
+
+            // The bytes and values of a row of the heaviest group.
+            let mut rest = table.iter();
+            let heaviest = groups.iter().map(|group| {
+                let batches: Vec<_> = rest.by_ref().take(group.len()).collect();
+                let columns = batches.iter().flat_map(|b| b.columns());
+                let sums = columns.map(|c| values_and_bytes(c));
+                let (values, bytes) = sums.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                let rows = group.iter().sum::<usize>() as u64;
+                (values.div_ceil(rows), bytes.div_ceil(rows))
+            });
+            let (values, bytes) = heaviest.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            let rows = groups.iter().flatten().sum::<usize>() as u64;
+            let most = 2
+                + rows / batch_rows as u64
+                + 4 * rows * bytes / limit
+                + 2 * rows * values / 128;
+            proptest::prop_assert!(
+                batches.len() as u64 <= most,
+                "{} batches of {} rows, not {}", batches.len(), rows, most
+            );
+        }
+    }
+
     /// #857 / #858 review: two 1,024-row groups cycling through disjoint
     /// 128-value `Dictionary(Int8, Utf8)` sets, with rows heavy enough that
     /// the byte bound cuts near 200 rows. A cut's carried rows joined across
@@ -5102,6 +5241,63 @@ mod tests {
         assert!(err.contains("block"), "{err}");
     }
 
+    /// A file of `batch` whose writer named the types of `named`.
+    fn written_as(batch: &RecordBatch, named: &arrow_schema::Schema) -> Bytes {
+        let mut file = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new_with_options(
+            &mut file,
+            batch.schema(),
+            parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(true),
+        )
+        .unwrap();
+        writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+            "ARROW:schema".into(),
+            parquet::arrow::encode_arrow_schema(named),
+        ));
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(file)
+    }
+
+    /// Views and dictionaries are read as the plain columns they stand for, at
+    /// the top level and in a list. Dictionaries of strings stay.
+    #[test]
+    fn views_and_dictionaries_are_read_as_plain_values() {
+        use arrow_array::{ArrayRef, BinaryArray, Int64Array, ListArray, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        let dictionary = |of: DataType| DataType::Dictionary(DataType::Int32.into(), of.into());
+        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("a")]));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![Some(b"a".as_slice()), None, None]));
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), None, Some(-7)]));
+        let words = arrow_cast::cast(&text, &dictionary(DataType::Utf8)).unwrap();
+        for (named, plain, values) in [
+            (DataType::Utf8View, &text, &text),
+            (DataType::BinaryView, &bytes, &bytes),
+            (dictionary(DataType::BinaryView), &bytes, &bytes),
+            (dictionary(DataType::Binary), &bytes, &bytes),
+            (dictionary(DataType::Int64), &numbers, &numbers),
+            (dictionary(DataType::Utf8View), &text, &words),
+            (dictionary(DataType::Utf8), &text, &words),
+        ] {
+            let listed = |values: &ArrayRef| -> ArrayRef {
+                let item = Field::new_list_field(values.data_type().clone(), true);
+                let ends = arrow_buffer::OffsetBuffer::from_lengths([2, 0, 1]);
+                Arc::new(ListArray::new(Arc::new(item), ends, values.clone(), None))
+            };
+            let batch = RecordBatch::try_from_iter([("a", plain.clone()), ("l", listed(plain))]);
+            let item = Arc::new(Field::new_list_field(named.clone(), true));
+            let schema = Schema::new(vec![
+                Field::new("a", named.clone(), true),
+                Field::new("l", DataType::List(item), true),
+            ]);
+            let file = written_as(&batch.unwrap(), &schema);
+            let mut read = open_parquet(file).unwrap().build().unwrap();
+            let read = read.next().unwrap().unwrap();
+            assert_eq!(read.column(0), values, "{named}");
+            assert_eq!(read.column(1), &listed(values), "{named}");
+        }
+    }
+
     /// A file whose writer named a dictionary of fixed-size binary, as pyarrow
     /// does, is copied without changing a value, at the top level and nested.
     #[test]
@@ -5129,21 +5325,9 @@ mod tests {
         };
         let nested = arrow_array::StructArray::new(inner, vec![codes.clone()], None);
         let batch = RecordBatch::try_new(written.clone(), vec![codes, Arc::new(nested)]).unwrap();
-        let mut input = Vec::new();
-        let mut writer = parquet::arrow::ArrowWriter::try_new_with_options(
-            &mut input,
-            written,
-            parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(true),
-        )
-        .unwrap();
-        writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
-            "ARROW:schema".into(),
-            parquet::arrow::encode_arrow_schema(&schema(named)),
-        ));
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let input = written_as(&batch, &schema(named));
 
-        let source = open_parquet(Bytes::from(input)).unwrap();
+        let source = open_parquet(input).unwrap();
         let mut copy = Vec::new();
         let mut writer = crate::batch_writer(&mut copy, source.schema().clone(), false).unwrap();
         for batch in source.build().unwrap() {
