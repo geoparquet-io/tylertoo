@@ -109,6 +109,35 @@ fn the_jobs_build_the_unsharded_layered_archive() {
     run.assert_parity();
 }
 
+/// What the plan keeps of single rows, tiny polygons merged into one square and
+/// points merged into one, still names them in a shard that leaves rows out.
+#[test]
+fn merged_rows_stay_with_their_rows_in_a_shard() {
+    use crate::overview::simplify::CollapseMode;
+    for points in [false, true] {
+        let mut run = Run::new();
+        // Clumps of eight all over the world, a row group each.
+        let geoms: Vec<_> = (0..320_u32)
+            .map(|i| {
+                let clump = f64::from(i / 8);
+                let (x, y) = (clump * 8.0 - 156.0 + f64::from(i % 8) * 0.003, 41.0);
+                Some(if points {
+                    geo::Point::new(x, y).into()
+                } else {
+                    crate::overview::pass2_tests::square(x, y, 0.001).into()
+                })
+            })
+            .collect();
+        let crops = (0..320).map(|i| Some(format!("crop {i}")));
+        let crops = std::sync::Arc::new(crops.collect::<arrow_array::StringArray>());
+        let input = run.at("in.parquet");
+        crate::overview::testutil::write_input_with_column(&input, &geoms, "crop", crops, Some(8));
+        run.options.convert.simplify.collapse = CollapseMode::Square;
+        run.options.convert.cluster = points;
+        run.assert_parity();
+    }
+}
+
 /// The bounds hold a layer's rows in the shards that draw none of them.
 #[test]
 fn a_layer_undrawn_in_a_shard_leaves_the_bounds() {

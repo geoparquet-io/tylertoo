@@ -1080,6 +1080,11 @@ pub(crate) enum EncodedFeatureGeometry {
 }
 
 impl EncodedFeatureGeometry {
+    /// Whether the tile draws anything of the feature.
+    pub(crate) fn shows(&self) -> bool {
+        matches!(self, Self::Parts(_))
+    }
+
     /// Encode `geometry` for a tile. Pure: it reads only its arguments.
     ///
     /// A `GeometryCollection` is split with [`flatten_geometry_collection`]

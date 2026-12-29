@@ -7977,12 +7977,12 @@ fn an_over_cap_point_tile_beside_a_denser_one_thins_toward_it() {
     // `tile` sets no floors: the plain drop valve thins it by rank.
     let alone = encode(&on_pairs, &opts, None, b);
     assert!(alone.valve.dropped > 0, "{:?}", alone.valve);
+    let tb = tile_box(TileCoord::new(541, 483, 10));
     let plain = drop_members_to_fit(
         &test_gzip_cache(),
         &on_pairs,
-        &tile_box(TileCoord::new(541, 483, 10)),
         &TileEncoding::single(&opts),
-        &crate::diagnostics::Diagnostics::default(),
+        |m| m.encode(&tb, opts.extent, &Default::default()),
     );
     assert_eq!(alone.data, plain.data);
 }
@@ -8779,6 +8779,60 @@ fn packed_pieces_on_a_tile_border_encode_the_same() {
         )],
         400,
     );
+}
+
+/// The size valve leaves something to see of a tile that shows anything: not a
+/// large shape alone that the grid shows nothing of, nor small ones on a grid
+/// too coarse for them. A tile that shows nothing is not written.
+#[test]
+fn a_capped_tile_keeps_a_feature_that_shows() {
+    let member = |seq: u64, geom: Geometry<f64>| {
+        let geom = placed(&geom);
+        let name = PropertyValue::String(seq.to_string().repeat(200));
+        Member {
+            key: tile_key(512, 511, 10),
+            seq,
+            rank: point_rank(seq),
+            bbox: GapBox::of(&geom),
+            geom,
+            props: SharedProps::new(vec![(Arc::from("name"), name)]),
+            id: None,
+            layer: 0,
+        }
+    };
+    let ends = [(0.05, 0.1), (0.25, 0.1), (0.25, 0.100_001), (0.05, 0.1)];
+    let hidden = geo::Polygon::new(LineString::from(ends.to_vec()), vec![]);
+    // A unit of the grid is 0.000_086 degrees.
+    for side in [0.0, 0.000_2, 0.000_4, 0.01] {
+        let others = (1..4).map(|i| {
+            let x = i as f64 * 0.03 + 0.000_01;
+            let point = Geometry::Point(Point::new(x, 0.2));
+            let square = rect_polygon(x, 0.2, x + side, 0.2 + side);
+            member(i, if side > 0.0 { square } else { point })
+        });
+        let members: Vec<_> = [member(0, hidden.clone().into())]
+            .into_iter()
+            .chain(others)
+            .collect();
+        for (size_valve, cap) in [SizeValve::Drop, SizeValve::Merge]
+            .into_iter()
+            .flat_map(|valve| [10, 100, 200, 300, 500].map(|cap| (valve, cap)))
+        {
+            let opts = ExportOptions {
+                size_valve,
+                tile_size_limit: Some(cap),
+                ..Default::default()
+            };
+            let tb = tile_box(TileCoord::new(512, 511, 10));
+            let encode = |members: &[Member]| {
+                let diagnostics = crate::diagnostics::Diagnostics::default();
+                encode_tile(&test_gzip_cache(), members, &tb, &opts, &diagnostics).features
+            };
+            assert_eq!(encode(&members[..1]), 0);
+            let shown = encode(&members);
+            assert!(shown > 0, "{size_valve:?} at {cap}, sides of {side}");
+        }
+    }
 }
 
 /// The encoded tiles of `members` at z10, under a cap that merges.
