@@ -52,6 +52,15 @@ pub(crate) struct PendingOutput {
 /// `/dev/full`, a FIFO) is opened and written directly, since a rename could
 /// never replace it and there is no previous output to protect.
 pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
+    create_as(target, None)
+}
+
+/// [`create`], where a new file has exactly `permissions` (Unix only) from
+/// before it holds any data. `None` leaves them to the umask.
+pub(crate) fn create_as(
+    target: &Path,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<(File, PendingOutput)> {
     let resolved;
     let target = match std::fs::symlink_metadata(target) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -105,7 +114,8 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let open = || std::fs::Permissions::from_mode(0o666);
+        builder.permissions(permissions.clone().unwrap_or_else(open));
     }
     let temp = builder.tempfile_in(dir).map_err(|e| {
         let e = temp_error(dir, &e);
@@ -118,6 +128,13 @@ pub(crate) fn create(target: &Path) -> io::Result<(File, PendingOutput)> {
         )
     })?;
     let (file, temp) = temp.into_parts();
+    // The umask may have cleared some of the bits.
+    #[cfg(unix)]
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    #[cfg(not(unix))]
+    drop(permissions);
     Ok((
         file,
         PendingOutput {

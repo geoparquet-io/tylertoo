@@ -524,3 +524,43 @@ fn a_file_can_be_baked_and_stripped_in_place() {
         assert!(std::fs::read(dir.path().join("in.parquet")).unwrap() == source);
     }
 }
+
+/// The private input stays private, and no umask narrows a shared one.
+#[test]
+fn a_bake_in_place_keeps_the_mode_of_its_input() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = workspace();
+    let file = dir.path().join("in.parquet");
+    for mode in [0o600, 0o400, 0o666] {
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+        for args in [
+            "bake in.parquet a.pmtiles -o in.parquet --force",
+            "bake --strip in.parquet -o in.parquet --force",
+        ] {
+            let out = run(dir.path(), &words(args));
+            assert!(out.status.success(), "{args}\n{}", stderr(&out));
+            let now = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(now, mode, "{args}: {now:o} from {mode:o}");
+        }
+    }
+}
+
+/// The disk fills in the data, then in the archive.
+#[test]
+fn a_bake_that_cannot_write_names_its_output() {
+    let dir = workspace();
+    let data = std::fs::metadata(dir.path().join("in.parquet")).unwrap();
+    for blocks in [1, data.len() / 512 + 1] {
+        let bake = format!(
+            "trap '' XFSZ; ulimit -f {blocks}; exec '{}' bake in.parquet a.pmtiles -o out.parquet",
+            env!("CARGO_BIN_EXE_tylertoo")
+        );
+        let out = Command::new("sh")
+            .current_dir(dir.path())
+            .args(["-c", &bake])
+            .output()
+            .unwrap();
+        let text = stderr(&out);
+        assert!(text.starts_with("Error: out.parquet: "), "{blocks}: {text}");
+    }
+}
