@@ -25,15 +25,16 @@ use super::super::pipe::{run_on_pool, scoped_pipe_unbounded};
 use super::super::writer::recv_in_pool;
 use super::{
     account_sources, buffer_at_zoom, build_mvt_within, collect_wave, encoded_tile,
-    export_level_groups, file::OverviewFile, for_each_member_key, group_schedule, key_to_xy,
-    plan_level, plan_levels, size_bboxes, sort_tile_for_encode, tile_box, tile_fit, tile_key,
-    BandRead, CheckpointCtx, EncodedTile, ExportError, ExportLevelCtx, ExportOptions,
-    ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx, LevelMemory, LevelScan, Member,
-    PartitionBudget, PublishedNames, ResolvedFeatureId, RowBox, Run, StreamingPmtilesWriter,
-    TileMvt, TileRuns, ZoomReport, DEFAULT_EXTENT, DEFAULT_TILE_SIZE_LIMIT,
+    export_level_groups, feature_tile_pieces, file::OverviewFile, for_each_member_key,
+    group_schedule, key_to_xy, plan_level, plan_levels, size_bboxes, sort_tile_for_encode,
+    tile_box, tile_fit, tile_key, BandRead, CheckpointCtx, EncodedTile, ExportError,
+    ExportLevelCtx, ExportOptions, ExportProgress, ExportTimers, FilePlane, GroupGate, LevelCtx,
+    LevelMemory, LevelScan, Member, PartitionBudget, PublishedNames, ResolvedFeatureId, RowBox,
+    Run, StreamingPmtilesWriter, TileMvt, TilePiece, TileRuns, ZoomReport, DEFAULT_EXTENT,
+    DEFAULT_TILE_SIZE_LIMIT,
 };
 use crate::compression::TileGzipCache;
-use crate::tile::TileCoord;
+use crate::tile::{hilbert_zoom_base, TileCoord};
 
 /// The refusals that need no file: the export options alone.
 ///
@@ -811,6 +812,7 @@ impl VdPlan {
                 let mut state = ProbeLevel {
                     probe: p,
                     canonical: self.canonical,
+                    finest: self.zooms[self.canonical],
                     zoom,
                     opts,
                     candidates,
@@ -856,6 +858,7 @@ impl VdPlan {
 struct ProbeLevel<'a> {
     probe: Probe<'a>,
     canonical: usize,
+    finest: u8,
     zoom: u8,
     opts: ExportOptions,
     candidates: BTreeMap<u64, usize>,
@@ -898,7 +901,13 @@ impl ProbeLevel<'_> {
             .into_iter()
             .flatten()
             .collect();
-        probe_wave(runs, &ctx, &mut self.level, diagnostics)?;
+        probe_wave(
+            runs,
+            &ctx,
+            (self.finest, p.options),
+            &mut self.level,
+            diagnostics,
+        )?;
         Ok(self)
     }
 }
@@ -915,10 +924,11 @@ pub(super) struct Probed {
 }
 
 /// Probe one wave's tiles from their canonical `runs`, adding the ones
-/// that stop to `level`.
+/// that stop to `level`. `finest` is the canonical level's zoom and options.
 fn probe_wave(
     runs: Vec<Run>,
     ctx: &LevelCtx<'_>,
+    finest: (u8, &ExportOptions),
     level: &mut Probed,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(), ExportError> {
@@ -935,13 +945,11 @@ fn probe_wave(
             let _encode = ExportTimers::scope(&ctx.timers.encode);
             let mut tile = members.unpack(tile)?;
             sort_tile_for_encode(&mut tile, &opts.feature_order);
-            Ok(
-                probe_tile(ctx.gzip_cache, &tile, zoom, opts)?.map(|(mvt, events)| {
-                    // The accounting below needs no geometry: free it here.
-                    let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
-                    (i, tile, mvt, events)
-                }),
-            )
+            Ok(probe_tile(ctx, &tile, finest)?.map(|(mvt, events)| {
+                // The accounting below needs no geometry: free it here.
+                let tile = tile.into_iter().map(|m| m.with_geom(())).collect();
+                (i, tile, mvt, events)
+            }))
         })
         .filter_map(Result::transpose)
         .collect::<Result<_, ExportError>>()?;
@@ -990,15 +998,16 @@ fn within_clamp(key: u64, zoom: u8, opts: &ExportOptions) -> bool {
 }
 
 /// A stopped tile's encode: `None` unless every member of `tile` encodes,
-/// at `opts.extent`, into a tile within both caps. Never the valve: a tile
-/// that needs it is not a stop. Its encode events are returned for the
+/// at `opts.extent`, into a tile within both caps that draws each feature the
+/// `finest` tiles under it do. Never the valve: a tile that needs it is not a
+/// stop. Its encode events are returned for the
 /// caller to keep only if the tile is chosen.
 fn probe_tile(
-    gzip_cache: &Arc<TileGzipCache>,
+    ctx: &LevelCtx<'_>,
     tile: &[Member],
-    zoom: u8,
-    opts: &ExportOptions,
+    finest: (u8, &ExportOptions),
 ) -> Result<Option<(TileMvt, Vec<crate::diagnostics::Diagnostic>)>, ExportError> {
+    let (zoom, opts) = (ctx.zoom, ctx.opts);
     let (x, y) = key_to_xy(tile[0].key, zoom);
     let tb = tile_box(TileCoord::new(x, y, zoom));
     let staged = crate::diagnostics::Diagnostics::silent();
@@ -1006,7 +1015,7 @@ fn probe_tile(
     // costs only the members that fill the cap, and is never compressed.
     let raw_cap = probe_raw_cap(opts);
     let Some(mut mvt) = build_mvt_within(
-        gzip_cache,
+        ctx.gzip_cache,
         tile,
         opts,
         |m| crate::mvt::EncodedFeatureGeometry::encode(&m.geom, &tb, opts.extent, &staged),
@@ -1017,7 +1026,39 @@ fn probe_tile(
     if mvt.features == 0 || mvt.data.len() > raw_cap || tile_fit(&mut mvt, opts)? < 1.0 {
         return Ok(None);
     }
+    let lost = |m: &Member| {
+        let quiet = crate::diagnostics::Diagnostics::silent();
+        !crate::mvt::EncodedFeatureGeometry::encode(&m.geom, &tb, opts.extent, &quiet).shows()
+            && shows_cut(&m.geom, (tile[0].key, zoom), finest)
+    };
+    if mvt.quantized > 0 && tile.iter().any(lost) {
+        return Ok(None);
+    }
     Ok(Some((mvt, staged.snapshot())))
+}
+
+/// Whether a tile of the zoom and options `finest` under tile `key` draws
+/// `geom`, of which `key` draws nothing on the same grid: only where the finest
+/// tile's edge cuts it, as a cut gives it vertices that round elsewhere.
+fn shows_cut(
+    geom: &geo::Geometry<f64>,
+    (key, zoom): (u64, u8),
+    (finest, opts): (u8, &ExportOptions),
+) -> bool {
+    let quiet = crate::diagnostics::Diagnostics::silent();
+    let depth = 2 * u32::from(finest - zoom);
+    let first = hilbert_zoom_base(finest) + ((key - hilbert_zoom_base(zoom)) << depth);
+    let last = first + ((1 << depth) - 1);
+    feature_tile_pieces(geom, finest, opts, first, last, None, &quiet)
+        .iter()
+        .any(|(key, piece)| {
+            let TilePiece::Clipped(piece) = piece else {
+                return false;
+            };
+            let (x, y) = key_to_xy(*key, finest);
+            let tb = tile_box(TileCoord::new(x, y, finest));
+            crate::mvt::EncodedFeatureGeometry::encode(piece, &tb, opts.extent, &quiet).shows()
+        })
 }
 
 impl Frontier {
@@ -1983,6 +2024,37 @@ mod tests {
         convert.density.enabled = false;
         convert.assign.point_thinning = 0.0;
         overview_v(dir, &geoms, &v, max_zoom, convert)
+    }
+
+    /// A sliver that its tile rounds to nothing may show where a finest tile
+    /// cuts it: no tile stops above that one. One that shows nowhere stops none.
+    #[test]
+    fn a_tile_does_not_stop_above_a_feature_it_would_lose() {
+        let ring = |ends: [(f64, f64); 3]| {
+            Geometry::Polygon(geo::Polygon::new(ends.to_vec().into(), vec![]))
+        };
+        let cut = ring([(-1.0, -2.0), (1.0, -1.7), (1.0, -1.692_895_269_064_348_8)]);
+        let hidden = ring([(20.0, 20.0), (20.001, 20.0), (20.0, 20.001)]);
+        for (sliver, shows) in [(cut, true), (hidden, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let geoms = [sliver, pt(18.0, 8.0)];
+            let ov = overview_v(
+                dir.path(),
+                &geoms,
+                &[0.0, 1.0],
+                2,
+                ConvertOptions::default(),
+            );
+            let out = dir.path().join("all.pmtiles");
+            export_pmtiles(&ov, &out, &ExportOptions::default()).unwrap();
+            let all = read_tiles(&out).into_iter().filter(|((z, ..), _)| *z == 2);
+            let (_, tiles) = export_vd(&ov, ExportOptions::default());
+            assert_contract(&tiles, 2);
+            for (at, tile) in all.filter(|(_, tile)| shows && features(tile) > 0) {
+                assert_eq!(tiles.get(&at), Some(&tile), "{at:?}");
+            }
+            assert_eq!(stopped(&tiles, 2).is_empty(), shows);
+        }
     }
 
     fn raw_cap(bytes: usize) -> ExportOptions {
