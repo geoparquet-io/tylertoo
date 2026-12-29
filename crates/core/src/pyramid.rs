@@ -39,8 +39,8 @@ use crate::overview::convert::{
     convert_to_overviews_for_archive, ConvertError, ConvertOptions, LevelPlan,
 };
 use crate::overview::export::{
-    drop_order::DropOrder, point_rank, ExportError, ExportOptions, FeatureOrder, JoinedTile,
-    JoinedTileFitter, JointSource,
+    drop_order::DropOrder, layer_features, point_rank, ExportError, ExportOptions, FeatureOrder,
+    JoinedTile, JoinedTileFitter, JointSource, LayerFeatures,
 };
 use crate::overview::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
@@ -3165,24 +3165,61 @@ struct MergeAppend<'a> {
     shared_zooms: &'a [u8],
     retry: JoinedTileRetry<'a>,
     diagnostics: &'a crate::diagnostics::Diagnostics,
+    /// What the valves did to the tiles that are written, of all bands.
+    valves: crate::diagnostics::Diagnostics,
+    /// Features the joins gained or lost against the bands' own counts;
+    /// `None` once a tile could not be counted.
+    recounted: Option<LayerFeatures>,
     /// The joined tile; one buffer reused across a serial merge, so bounded
     /// runs do not re-fault a fresh allocation per tile.
     buf: Vec<u8>,
 }
 
 impl MergeAppend<'_> {
+    /// The features `tile`'s bands wrote to it, before a refit.
+    fn part_features(&self, tile: &MergeTileGroup) -> Option<LayerFeatures> {
+        let mut all = LayerFeatures::new();
+        for part in &tile.raw {
+            for (layer, n) in layer_features(part, self.tile_type)? {
+                *all.entry(layer).or_default() += n;
+            }
+        }
+        Some(all)
+    }
+
+    /// Count a tile that holds `after` in place of its bands' `before`.
+    fn recount(&mut self, before: Option<LayerFeatures>, after: Option<LayerFeatures>) {
+        self.recounted =
+            self.recounted
+                .take()
+                .zip(before)
+                .zip(after)
+                .map(|((mut sum, before), after)| {
+                    let before = before.into_iter().map(|(layer, n)| (layer, -n));
+                    for (layer, n) in before.chain(after) {
+                        *sum.entry(layer).or_default() += n;
+                    }
+                    sum
+                });
+    }
+
     /// Combine a run's joins on `pool`, in tile-id order so errors are
     /// returned by tile id, not worker completion order. A join the retry
-    /// will replace is skipped. Without a pool (bounded) nothing is combined
+    /// will replace is only counted. Without a pool (bounded) nothing is combined
     /// here: `append` combines each join into its reused buffer.
     fn combine_run(
         &self,
         pool: Option<&rayon::ThreadPool>,
         run: &[MergeTileGroup],
-    ) -> Vec<Option<Result<JoinedBytes, PyramidError>>> {
+    ) -> Vec<Option<Prepared>> {
         let combine = |tile: &MergeTileGroup| {
-            (tile.raw.len() > 1 && !self.retry.will_replace(tile.coord.z, tile.id))
-                .then(|| tile.combine(self.bands))
+            (tile.raw.len() > 1).then(|| {
+                if self.retry.will_replace(tile.coord.z, tile.id) {
+                    Prepared::Replaced(self.part_features(tile))
+                } else {
+                    Prepared::Joined(tile.combine(self.bands))
+                }
+            })
         };
         pool.map_or_else(Vec::new, |pool| {
             pool.install(|| run.par_iter().map(combine).collect())
@@ -3196,18 +3233,14 @@ impl MergeAppend<'_> {
         &mut self,
         writer: &mut StreamingPmtilesWriter,
         tile: MergeTileGroup,
-        combined: Option<Result<JoinedBytes, PyramidError>>,
+        prepared: Option<Prepared>,
     ) -> Result<bool, PyramidError> {
         let (coord, refs, joint) = (tile.coord, tile.refs.as_slice(), self.joint);
         if let Some((export, sources)) = joint {
             if !self.retry.will_replace(coord.z, tile.id) {
                 for source in refs.iter().flat_map(|(bi, _)| &sources[*bi]) {
-                    if let Some((merged, dropped)) = source.members.reduced.get(&tile.id) {
-                        self.diagnostics.record(Diagnostic::FeaturesReduced {
-                            count: merged + dropped,
-                            valve: export.size_valve,
-                            merged: *merged,
-                        });
+                    if let Some(valve) = source.members.reduced.get(&tile.id) {
+                        valve.record(export.size_valve, coord.z, &self.valves);
                     }
                 }
             }
@@ -3230,20 +3263,29 @@ impl MergeAppend<'_> {
         }
         // Over-cap source joins are refitted one wave at a time, in id order.
         self.retry.start_chunk(coord.z, tile.id, self.diagnostics)?;
-        if let Some(fitted) = self.retry.replacements.remove(&tile.id) {
+        if let Some(mut fitted) = self.retry.replacements.remove(&tile.id) {
+            let before = match prepared {
+                Some(Prepared::Replaced(features)) => features,
+                _ => self.part_features(&tile),
+            };
+            self.recount(before, fitted.features.take());
+            let export = joint.expect("a refitted join has caps").0;
+            fitted
+                .valve
+                .record(export.size_valve, coord.z, &self.valves);
             return append_fitted_tile(writer, coord, fitted, joint, self.diagnostics);
         }
         // A gzip trailer is only a hint: retry serially with the original cap
         // for trailing data, corrupt trailers and the original error messages.
-        let gz = match combined {
-            Some(Ok((buf, gz))) => {
+        let gz = match prepared {
+            Some(Prepared::Joined(Ok((buf, gz)))) => {
                 self.buf = buf;
                 gz
             }
-            Some(Err(_)) | None => {
-                combine_joined_tile(&tile.raw, refs, coord, self.bands, false, &mut self.buf)?
-            }
+            _ => combine_joined_tile(&tile.raw, refs, coord, self.bands, false, &mut self.buf)?,
         };
+        let over = joint.is_some_and(|(e, _)| joined_over_limit(self.buf.len(), gz.len(), e));
+        let before = over.then(|| gz.clone());
         let gz = cap_joined_tile(
             &mut self.buf,
             gz,
@@ -3253,9 +3295,20 @@ impl MergeAppend<'_> {
             joint,
             self.diagnostics,
         )?;
+        if let Some(before) = before.filter(|before| *before != gz) {
+            let features = |gz: &[u8]| layer_features(gz, self.tile_type);
+            self.recount(features(&before), features(&gz));
+        }
         append_compressed_tile(writer, coord, &gz, self.buf.len())?;
         Ok(true)
     }
+}
+
+/// What a parallel run made of a tile that several bands wrote.
+enum Prepared {
+    Joined(Result<JoinedBytes, PyramidError>),
+    /// The features its bands wrote, for a tile the retry replaces.
+    Replaced(Option<LayerFeatures>),
 }
 
 fn gather_merge_tile(
@@ -3509,7 +3562,7 @@ fn append_fitted_tile(
             tile.raw_len,
             tile.data.len(),
             coord,
-            tile.merged,
+            tile.valve.over_limit_merged,
             export,
             diagnostics,
         );
@@ -4150,6 +4203,8 @@ fn merge_prepared_bands(
             shared_zooms: &shared_zooms,
             retry: JoinedTileRetry::new(bands, &archives, joint, options.profile, diagnostics)?,
             diagnostics,
+            valves: crate::diagnostics::Diagnostics::silent(),
+            recounted: Some(LayerFeatures::new()),
             buf: Vec::new(),
         };
         // One cached (range, bytes) per band, for the same reason
@@ -4223,6 +4278,7 @@ fn merge_prepared_bands(
         // An earlier queued decode failure must precede a later directory/read failure.
         flush(&mut run)?;
         gathered?;
+        diagnostics.record_all(&append.valves);
         log::info!(
             "[pyramid] {} tile id(s) shared by several layers were merged; {} tile(s) copied as-is",
             combined,
@@ -4240,6 +4296,7 @@ fn merge_prepared_bands(
             per_band,
             MergeTally {
                 skipped_total,
+                recounted: append.recounted,
                 bands_without_bounds,
                 total_tiles: total,
                 publication,
@@ -4325,6 +4382,7 @@ fn merge_prepared_bands(
         per_band,
         MergeTally {
             skipped_total,
+            recounted: Some(LayerFeatures::new()),
             bands_without_bounds,
             total_tiles,
             publication,
@@ -4404,6 +4462,8 @@ fn field_type_str(v: &Value) -> String {
 /// count down.
 struct MergeTally {
     skipped_total: usize,
+    /// [`MergeAppend::recounted`].
+    recounted: Option<LayerFeatures>,
     bands_without_bounds: Vec<String>,
     total_tiles: usize,
     publication: Resolved,
@@ -4444,11 +4504,13 @@ pub(crate) fn tilestats_count(metadata: &Value, layer: &str) -> Option<u64> {
 }
 
 /// Write the merged `vector_layers` and `tilestats` of `layers`, for
-/// `pyramid` and `merge` alike.
+/// `pyramid` and `merge` alike. A layer holds what its inputs counted and
+/// what `recounted` adds; `None` writes no `tilestats`.
 pub(crate) fn set_merged_layers(
     writer: &mut StreamingPmtilesWriter,
     layers: Vec<LayerMeta>,
     skipped_total: usize,
+    recounted: Option<&LayerFeatures>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) {
     // Several bands may share a layer name (the aggregate bands do). Collapse
@@ -4459,6 +4521,12 @@ pub(crate) fn set_merged_layers(
         let sum = counts.entry(l.id.clone()).or_insert(Some(0));
         // Untrusted metadata: an overflowing sum writes no tilestats.
         *sum = sum.zip(l.feature_count).and_then(|(a, b)| a.checked_add(b));
+    }
+    for (layer, sum) in &mut counts {
+        let more = recounted.map(|r| r.get(layer).copied().unwrap_or(0));
+        *sum = sum
+            .zip(more)
+            .and_then(|(n, more)| n.checked_add_signed(more));
     }
     let vector_layers = vector_layers_json(layers, diagnostics);
     if let Some(stats) = layer_stats(&vector_layers, &counts, skipped_total) {
@@ -4487,7 +4555,13 @@ fn finish_merge(
         ),
     }
 
-    set_merged_layers(&mut writer, layers, tally.skipped_total, diagnostics);
+    set_merged_layers(
+        &mut writer,
+        layers,
+        tally.skipped_total,
+        tally.recounted.as_ref(),
+        diagnostics,
+    );
     writer.finalize(output).map_err(|e| Error::at(output, e))?;
 
     let sink = diagnostics;
@@ -6369,6 +6443,7 @@ mod tests {
                 })
                 .collect(),
             0,
+            None,
             &crate::diagnostics::Diagnostics::default(),
         );
         for (id, buf) in &expected {

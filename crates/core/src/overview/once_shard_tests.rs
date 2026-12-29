@@ -34,6 +34,70 @@ pub(super) fn tiles(path: &Path) -> BTreeMap<u64, Vec<u8>> {
         .collect()
 }
 
+/// Whether the archives at `a` and `b` say the same of themselves: metadata,
+/// and header but for where its sections start.
+pub(super) fn assert_same_declared(a: &Path, b: &Path) {
+    let read = |path: &Path| {
+        let index = ArchiveIndex::open(path).unwrap();
+        let mut header = index.header().clone();
+        // The jobs' bounds were rounded to 1e-7 degrees before their union.
+        let box_ = [
+            std::mem::take(&mut header.min_lon),
+            std::mem::take(&mut header.min_lat),
+            std::mem::take(&mut header.max_lon),
+            std::mem::take(&mut header.max_lat),
+            std::mem::take(&mut header.center_lon),
+            std::mem::take(&mut header.center_lat),
+        ];
+        for place in [
+            &mut header.root_dir_length,
+            &mut header.json_metadata_offset,
+            &mut header.json_metadata_length,
+            &mut header.leaf_dirs_offset,
+            &mut header.leaf_dirs_length,
+            &mut header.tile_data_offset,
+        ] {
+            *place = 0;
+        }
+        (index.metadata_json(), format!("{header:?}"), box_)
+    };
+    let (a, b) = (read(a), read(b));
+    assert_eq!((a.0, a.1), (b.0, b.1));
+    for (x, y) in a.2.iter().zip(b.2) {
+        assert!((x - y).abs() < 1.5e-7, "bounds: {:?} and {:?}", a.2, b.2);
+    }
+}
+
+/// Whether the `tilestats` of the archive at `path` are what its tiles hold.
+pub(crate) fn assert_tilestats(path: &Path) {
+    let index = ArchiveIndex::open(path).unwrap();
+    let metadata = index.metadata_json().unwrap();
+    let mut held: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    for layer in metadata["vector_layers"].as_array().unwrap() {
+        let fields = layer["fields"].as_object().unwrap().len();
+        held.insert(layer["id"].as_str().unwrap().into(), (0, fields));
+    }
+    for tile in index.tiles().map(|t| t.unwrap()) {
+        let bytes = index.read_range(tile.range).unwrap();
+        let plain = crate::compression::decompress(&bytes, crate::Compression::Gzip).unwrap();
+        let layers = crate::stats::plain_layers(&plain, index.header().tile_type).unwrap();
+        for (layer, _) in layers {
+            held.get_mut(&layer.name).expect("a declared layer").0 += layer.features.len() as u64;
+        }
+    }
+    let said: BTreeMap<String, (u64, usize)> = metadata["tilestats"]["layers"]
+        .as_array()
+        .expect("tilestats")
+        .iter()
+        .map(|l| {
+            let of = |key: &str| l[key].as_u64().unwrap();
+            let name = l["layer"].as_str().unwrap().into();
+            (name, (of("count"), of("attributeCount") as usize))
+        })
+        .collect();
+    assert_eq!(said, held, "{}", path.display());
+}
+
 /// What a kept overview says of each row: the level it is filed under, and
 /// what every level draws of it, the columns that level gives it included.
 #[derive(Default)]

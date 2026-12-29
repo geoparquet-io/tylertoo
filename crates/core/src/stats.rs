@@ -387,19 +387,22 @@ fn decode_body(archive: &ArchiveIndex, offset: u64, length: u32) -> Result<Vec<(
     let raw = archive.read_range(start..start + length as usize)?;
     let plain = decompress_capped(&raw, header.tile_compression, MAX_TILE_BYTES)
         .map_err(|e| fail(e.to_string()))?;
-    if header.tile_type != TileType::Mlt {
-        return Ok(mvt_layers(&plain).map_err(fail)?);
+    Ok(plain_layers(&plain, header.tile_type).map_err(fail)?)
+}
+
+/// The layers of an uncompressed MVT or MLT tile, each with its length there.
+pub(crate) fn plain_layers(
+    plain: &[u8],
+    tile_type: TileType,
+) -> std::result::Result<Vec<(Layer, u64)>, String> {
+    if tile_type != TileType::Mlt {
+        return mvt_layers(plain);
     }
     // An MLT layer's bytes are its MLT bytes; its features are read back
     // through the MVT it converts to.
     let mut layers = Vec::new();
-    for (mvt, mlt_len) in crate::tile_format::mlt_to_mvt_layers(&plain).map_err(fail)? {
-        layers.extend(
-            mvt_layers(&mvt)
-                .map_err(fail)?
-                .into_iter()
-                .map(|(l, _)| (l, mlt_len)),
-        );
+    for (mvt, mlt_len) in crate::tile_format::mlt_to_mvt_layers(plain)? {
+        layers.extend(mvt_layers(&mvt)?.into_iter().map(|(l, _)| (l, mlt_len)));
     }
     Ok(layers)
 }

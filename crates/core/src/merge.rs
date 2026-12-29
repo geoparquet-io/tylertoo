@@ -291,6 +291,7 @@ pub fn merge_shards(
             &mut writer,
             layers,
             uncounted,
+            Some(&Default::default()),
             &crate::diagnostics::Diagnostics::default(),
         );
     }

@@ -1240,6 +1240,7 @@ mod tests {
     use crate::archive_index::ArchiveIndex;
     use crate::compression::{self, Compression};
     use crate::overview::convert::LevelPlan;
+    use crate::overview::export::{SizeValve, TileFormat};
     use crate::overview::testutil::{write_multi_rg_attr_input, AttrRow};
     use crate::overview::tiles::convert_to_pmtiles;
 
@@ -2449,15 +2450,73 @@ mod tests {
                             None
                         })
                         .sum::<usize>(),
-                    // The joint valve reconstructs the original overview
-                    // members; its counts are additional to the source valves.
-                    source_dropped + 800 - remaining,
+                    // A joined tile starts over from its sources' features, so
+                    // what their own valves dropped of it does not add up.
+                    800 - remaining,
                     "pyramid={pyramid}, cap={cap}"
                 );
                 assert!(
                     remaining < 800 - source_dropped,
                     "the joint retry also drops features"
                 );
+            }
+        }
+    }
+
+    /// Points that two layers share out in every tile, past a cap that each
+    /// layer's own valve and the joint one must cut: `tilestats` counts what
+    /// is left, whoever joins the layers.
+    #[test]
+    fn tilestats_count_the_features_a_refit_leaves() {
+        use crate::overview::once_shard_tests::assert_tilestats;
+        use crate::pyramid::{build_pyramid, PyramidOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let geoms: Vec<_> = (0..400u32)
+            .map(|i| {
+                let (x, y) = (
+                    f64::from(i * 7 % 400) / 200.0,
+                    f64::from(i * 37 % 400) / 200.0,
+                );
+                Some(geo::Point::new(9.0 + x, 40.0 + y).into())
+            })
+            .collect();
+        let write = |name: &str, kinds: Vec<&str>| {
+            let kinds = Arc::new(StringArray::from(kinds));
+            let path = at(name);
+            crate::overview::testutil::write_input_with_column(&path, &geoms, "kind", kinds, None);
+            path
+        };
+        let both = write("both", (0..400).map(|i| ["a", "b"][i % 2]).collect());
+        let bands = ["a", "b"].map(|name| Band::new(write(name, vec!["x"; 400]), name, 0, 3));
+        for format in [TileFormat::Mvt, TileFormat::Mlt] {
+            for valve in [SizeValve::Drop, SizeValve::Merge] {
+                let mut opts = options("kind");
+                opts.export.tile_size_limit = Some(1000);
+                opts.export.size_valve = valve;
+                opts.export.tile_format = format;
+                let layered = at("layered.pmtiles");
+                convert_to_pmtiles(&TilesInput::Path(both.clone()), &layered, &opts).unwrap();
+                assert_tilestats(&layered);
+
+                let pyramid = PyramidOptions {
+                    export: opts.export.clone(),
+                    ..PyramidOptions::default()
+                };
+                let sources = at("sources.pmtiles");
+                build_pyramid(&bands, &sources, &pyramid).unwrap();
+                assert_tilestats(&sources);
+
+                // Archives have no overview to refit from.
+                let archives = bands.clone().map(|band| {
+                    let archive = at(&format!("{}.pmtiles", band.layer));
+                    let layer = band.layer.clone();
+                    build_pyramid(&[band], &archive, &pyramid).unwrap();
+                    Band::new(archive, layer, 0, 3)
+                });
+                let joined = at("joined.pmtiles");
+                build_pyramid(&archives, &joined, &pyramid).unwrap();
+                assert_tilestats(&joined);
             }
         }
     }
