@@ -38,7 +38,7 @@ use crate::{Error, Result};
 #[non_exhaustive]
 pub enum ArchiveError {
     /// The archive file could not be opened.
-    #[error("failed to open {}: {error}", path.display())]
+    #[error("failed to open {}: {error}", crate::input::redact_path(path))]
     #[non_exhaustive]
     Open {
         /// The archive.

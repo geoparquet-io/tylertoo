@@ -151,7 +151,7 @@ pub(crate) mod valve_predict;
 use tile_data::TileData;
 
 mod collect;
-mod columns;
+pub(super) mod columns;
 mod driver;
 pub(crate) mod drop_order;
 mod encode;
@@ -1003,14 +1003,15 @@ impl ExportOptions {
             && self.valve_max_step != Self::default().valve_max_step
         {
             return Err(ConfigError::OptionIgnored {
-                option: "valve_max_step",
+                option: "--valve-max-step / valve_max_step",
                 command: "a --valve-scope tile or zoom export",
-                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth",
+                reason: "it sets how far --valve-scope smooth fades; pass --valve-scope smooth \
+                         (--preset tippecanoe sets zoom)",
             });
         }
         if self.tile_format == TileFormat::Mvt && self.mlt_profile != MltProfile::default() {
             return Err(ConfigError::OptionIgnored {
-                option: "mlt_profile",
+                option: "--mlt-profile / mlt_profile",
                 command: "an MVT export",
                 reason: "it sets how MLT tiles are encoded; pass --tile-format mlt",
             });
@@ -1040,15 +1041,8 @@ impl ExportOptions {
                 max: MAX_TILE_BUFFER_PX,
             });
         }
-        if self.valve_scope == ValveScope::Zoom && self.tile_range.is_some() {
-            // A zoom's largest need comes from tiles a shard never reads.
-            return Err(ConfigError::InvalidSpec {
-                option: "--valve-scope / valve_scope",
-                message: "--valve-scope zoom takes each zoom's largest predicted need over the \
-                          whole input, which a shard (--tile-range) cannot see; use smooth or \
-                          tile (--preset tippecanoe sets zoom)"
-                    .into(),
-            });
+        if self.tile_range.is_some() {
+            check_shard_valve_scope(self.valve_scope, "--tile-range")?;
         }
         // #427: fail fast on a bad spill dir, the convert side's rule.
         super::config::check_spill_dir(self.spill_dir.as_deref())?;
@@ -1057,6 +1051,22 @@ impl ExportOptions {
         // otherwise fail only when the first checkpoint is assembled.
         check_metadata_size(&self.metadata)
     }
+}
+
+/// A zoom's largest need comes from tiles that a shard, which `option` makes
+/// of the run, never reads.
+pub(super) fn check_shard_valve_scope(scope: ValveScope, option: &str) -> Result<(), ConfigError> {
+    if scope != ValveScope::Zoom {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidSpec {
+        option: "--valve-scope / valve_scope",
+        message: format!(
+            "--valve-scope zoom takes each zoom's largest predicted need over the whole input, \
+             which a shard ({option}) cannot see; use smooth or tile (--preset tippecanoe sets \
+             zoom)"
+        ),
+    })
 }
 
 /// [`TilesetMetadata`] too large for any archive's metadata.
@@ -1094,7 +1104,7 @@ pub struct ZoomReport {
     pub encode_dropped_features: usize,
     /// Tile members at this zoom whose geometry had coordinates but collapsed
     /// at the tile extent and so produced no MVT feature (#431): polygon rings
-    /// of zero area, lines of fewer than two points — typically a clip sliver
+    /// of zero area, lines that round to one point — typically a clip sliver
     /// at a buffered tile edge. Expected on ordinary data; informational, and
     /// never a warning.
     pub encode_quantized_features: usize,
@@ -2126,6 +2136,10 @@ fn export_pmtiles_validated(
     preflight_profile_json_path(diagnostics);
     // #433: the knobs that need no file (`extent`, `tile_buffer`) are checked
     // before any I/O, so a bad value fails here rather than after the open.
+    crate::path_roles::PathRoles::default()
+        .reads("INPUT", [input_path.as_ref()])
+        .archive("OUTPUT", output_path.as_ref())
+        .check()?;
     // #452: and the output, before the input is opened.
     crate::atomic_output::check_writable(output_path.as_ref())?;
     let start = Instant::now();

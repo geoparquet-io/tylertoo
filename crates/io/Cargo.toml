@@ -15,12 +15,13 @@ default = []
 remote = ["dep:object_store"]
 testing = []
 # Raw fixture builders for downstream tests and benchmarks only.
-test-support = []
+test-support = ["dep:arrow-buffer"]
 
 [dependencies]
 parquet.workspace = true
 arrow-ipc = { workspace = true }
 arrow-array.workspace = true
+arrow-buffer = { workspace = true, optional = true }
 arrow-schema.workspace = true
 arrow-cast.workspace = true
 arrow-select.workspace = true

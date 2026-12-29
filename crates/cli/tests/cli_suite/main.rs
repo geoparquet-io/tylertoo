@@ -9,7 +9,9 @@ mod facade_commands;
 #[path = "../../../../tests/support/fixture.rs"]
 mod fixture;
 mod mlt_output;
+mod option_pairs;
 mod output_guards;
+mod path_roles;
 mod polygon_repair;
 mod presigned_http;
 mod profile_json_dump;

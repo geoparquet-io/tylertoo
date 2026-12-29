@@ -1782,6 +1782,21 @@ fn prev_partial_path_for(output_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn packed_partial_path_for(output_path: &Path) -> PathBuf {
+    let mut os = output_path.as_os_str().to_owned();
+    os.push(".partial-packed");
+    PathBuf::from(os)
+}
+
+/// The files a writer of `output_path` creates, replaces or removes beside it.
+pub(crate) fn working_paths(output_path: &Path) -> [PathBuf; 3] {
+    [
+        partial_path_for(output_path),
+        prev_partial_path_for(output_path),
+        packed_partial_path_for(output_path),
+    ]
+}
+
 impl StreamingPmtilesWriter {
     /// Create a new streaming writer with the specified compression.
     ///
@@ -2927,11 +2942,7 @@ impl StreamingPmtilesWriter {
             // The tail layout's spool IS `<output>.partial`; assembling into it
             // would mean writing over the file we are reading the tile data
             // from. Use a distinct sibling for the (never-in-practice) fallback.
-            SpoolLayout::Tail { .. } => {
-                let mut os = output_path.as_os_str().to_owned();
-                os.push(".partial-packed");
-                PathBuf::from(os)
-            }
+            SpoolLayout::Tail { .. } => packed_partial_path_for(output_path),
         };
 
         #[expect(

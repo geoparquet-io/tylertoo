@@ -44,6 +44,9 @@
 # merge) through the CLI, ~22s alone. The file's other tests stay in
 # `quick`.
 #
+# `option_pairs::all_option_pairs_work_or_are_refused` runs `tiles` for every
+# pair of its options, ~14 CPU-minutes. A sample of them stays in `quick`.
+#
 # `test(large_polygon_regression)` also lives in the exclusion: it's a
 # manual, `--release`-only regression test documented in
 # `tests/fixtures/realdata/README.md` against a 1.8GB fixture that isn't
@@ -90,6 +93,7 @@ not (
   | test(large_polygon_regression)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
+  | test(=option_pairs::all_option_pairs_work_or_are_refused)
 )
 """
 
@@ -121,6 +125,7 @@ filter = """
   | test(large_polygon_regression)
   | (binary(hostile_geometry_eval) & test(=full_scorecard))
   | test(=publication_metadata::a_sharded_fleet_carries_the_values_through_empty_shards)
+  | test(=option_pairs::all_option_pairs_work_or_are_refused)
 """
 slow-timeout = { period = "120s", terminate-after = 15 }
 

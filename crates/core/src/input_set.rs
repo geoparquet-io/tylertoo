@@ -176,8 +176,8 @@ impl PartMeta {
     fn new(resolved: crate::resolved_schema::ResolvedSchema, reader: ReaderMetadata) -> Self {
         let parquet = reader.metadata();
         PartMeta {
+            schema: resolved.schema_ref().clone(),
             resolved: Arc::new(resolved),
-            schema: reader.schema().clone(),
             num_rows: parquet.file_metadata().num_rows(),
             decoded_bytes: parquet.memory_size() as u64,
             row_group_rows: parquet
@@ -643,6 +643,25 @@ impl ConvertSource {
         Ok(ConvertSource::single(InputSource::Local(
             path.to_path_buf(),
         )))
+    }
+
+    /// The local path `input` spells, or `None` for a remote URL.
+    pub(crate) fn local_path(input: &Path) -> Option<PathBuf> {
+        let Some((scheme, spelled)) = input.to_str().and_then(|s| Some((url_scheme(s)?, s))) else {
+            return Some(input.to_path_buf());
+        };
+        (scheme.eq_ignore_ascii_case("file")).then(|| spelled[scheme.len() + 3..].into())
+    }
+
+    /// The local files that [`Self::resolve_path`] would find for a directory
+    /// or a glob. None if they cannot be listed, which the run itself reports.
+    pub(crate) fn local_files(input: &Path) -> Vec<PathBuf> {
+        match input.to_str() {
+            Some(s) if url_scheme(s).is_some() || input.is_file() => Vec::new(),
+            _ if input.is_dir() => list_parquet_files(input).unwrap_or_default(),
+            Some(s) if has_glob_meta(s) => expand_glob(s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// `Single` for one file, `Multi` for several, a clear error for none.
@@ -2097,7 +2116,7 @@ impl Iterator for SourceStream<'_> {
                         };
                         return Some(
                             self.resolved[self.part_idx]
-                                .in_working_crs(batch)
+                                .as_resolved(batch)
                                 .map_err(InputError::Arrow),
                         );
                     }

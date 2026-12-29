@@ -50,20 +50,24 @@ pub(crate) struct Sizing {
 }
 
 impl Sizing {
-    /// The rows that draw at `level`, as the cells they span and their input
-    /// rows, in input order. `None` if they reach too many tiles, or the tally
+    /// The rows that draw at `level`, packed, with the cells they span and
+    /// their input rows, in input order. `None` if they reach too many tiles, or the tally
     /// is over.
-    pub(crate) fn fan(
+    pub(crate) fn fan<'a>(
         &self,
         level: usize,
-        rows: impl Iterator<Item = ([i64; 4], u64)>,
+        rows: impl Iterator<Item = (&'a [u8], [i64; 4], u64)>,
     ) -> Option<FannedRows> {
         if self.over.load(Ordering::Relaxed) {
             return None;
         }
         let plane = FilePlane { grid: self.grid };
-        let rows = rows.map(|(cells, row)| (plane.cells_box(cells), row));
-        FannedRows::of(rows, self.zooms[level], &self.options)
+        let zoom = self.zooms[level];
+        let rows = rows.map(|(bytes, cells, row)| {
+            let bbox = RowBox::of_packed(bytes, plane.cells_box(cells), (plane, zoom));
+            (bbox.expect("pass 2 packed it"), row)
+        });
+        FannedRows::of(rows, zoom, &self.options)
     }
 }
 
@@ -326,7 +330,7 @@ mod tests {
         let points = (0..1_000).map(|i| {
             let (x, y) = (f64::from(i % 50) * 7.0, f64::from(i / 50) * 7.0);
             let at = plane::lonlat::boxed(x - 170.0, y - 70.0, x - 170.0, y - 70.0);
-            (at, i as u64)
+            (at.into(), i as u64)
         });
         let rows = FannedRows::of(points, 6, &by.options).unwrap();
         let mut state = Sized {

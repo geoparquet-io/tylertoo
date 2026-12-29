@@ -854,7 +854,10 @@ fn check_band_input_exists(spec: &str, band: &Band) -> Result<(), String> {
     if deferred || band.input.exists() {
         return Ok(());
     }
-    let mut msg = format!("band input not found: {}", band.input.display());
+    let mut msg = format!(
+        "band input not found: {}",
+        crate::input::redact_path(&band.input)
+    );
     // A bare Hive partition dir spec like `0-13=admin:country_code=BR` (no
     // trailing filename) silently parses as INPUT=admin:country_code,
     // LAYER=BR: the trailing `=BR` looked like an explicit layer, so it was
@@ -1646,12 +1649,17 @@ impl BandArchive {
             diagnostics,
         )?;
 
+        // An archive without tiles writes no count.
+        let empty = index
+            .tile_id_range()
+            .map_err(|e| PyramidError::from(Error::at(path, e)))?
+            .is_none();
         Ok(BandArchive {
             index,
             fields: parsed.fields,
             layer_ids: parsed.ids,
             layer_zooms: parsed.zooms,
-            feature_count: parsed.count,
+            feature_count: if empty { Some(0) } else { parsed.count },
         })
     }
 
@@ -2197,6 +2205,16 @@ impl PyramidOptions {
     }
 }
 
+/// What a pyramid of `bands` reads and writes.
+#[must_use]
+pub fn path_roles(bands: &[Band], output: &Path) -> crate::path_roles::PathRoles {
+    let roles = crate::path_roles::PathRoles::default().archive("OUTPUT", output);
+    bands.iter().fold(roles, |roles, band| {
+        let input = crate::TilesInput::Path(band.input.clone());
+        roles.input_of("--band", &input)
+    })
+}
+
 /// Build a pyramid in one shot: tile every GeoParquet band into its own zoom
 /// range, then merge the results with any already-tiled bands (#345).
 ///
@@ -2243,6 +2261,7 @@ fn build_pyramid_validated(
     // tiling below where a late band's bad input would only surface after
     // every earlier band had already converted.
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     // #452: the archive is created only after every band is tiled and
     // merged; an unwritable output must not cost all of that first.
     crate::atomic_output::check_writable(output)?;
@@ -3423,6 +3442,7 @@ pub fn merge_bands_with_options(
 ) -> Result<PyramidReport, PyramidError> {
     let diagnostics = &crate::diagnostics::Diagnostics::default();
     validate_bands_with_diagnostics(bands, diagnostics)?;
+    path_roles(bands, output).check()?;
     crate::atomic_output::check_writable(output)?;
     merge_prepared_bands(bands, output, options, diagnostics, None, &[], None)
 }
@@ -5959,6 +5979,33 @@ mod tests {
                 .any(|d| matches!(d, crate::diagnostics::Diagnostic::TilesOverLimit { .. }));
             assert_eq!(over, warned);
         }
+    }
+
+    /// A band whose features all round to nothing writes no count, and holds
+    /// no feature: the other bands' counts still say all there is.
+    #[test]
+    fn a_band_without_tiles_leaves_the_tilestats_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let drawn = dir.path().join("a.pmtiles");
+        let mut w = StreamingPmtilesWriter::new(Compression::Gzip).unwrap();
+        w.set_layer_name("a");
+        w.set_layer_stats(vec![("a".to_string(), 3, 0)]);
+        w.add_tile(2, 0, 0, &layer_tile("a")).unwrap();
+        w.finalize(&drawn).unwrap();
+        let empty = dir.path().join("b.pmtiles");
+        write_band_tiles(&empty, "b", &[]);
+        let output = dir.path().join("out.pmtiles");
+        let bands = [Band::new(drawn, "a", 2, 2), Band::new(empty, "b", 0, 0)];
+        let sparse = BandMergeOptions {
+            allow_missing_zooms: true,
+            ..Default::default()
+        };
+        merge_bands_with_options(&bands, &output, &sparse).unwrap();
+        let index = ArchiveIndex::open(&output).unwrap();
+        let json = compression::decompress(index.metadata_raw(), Compression::Gzip).unwrap();
+        let metadata: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(tilestats_count(&metadata, "a"), Some(3), "{metadata}");
+        assert_eq!(tilestats_count(&metadata, "b"), Some(0), "{metadata}");
     }
 
     #[test]

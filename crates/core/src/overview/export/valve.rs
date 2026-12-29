@@ -1057,8 +1057,8 @@ mod diagnostic_row_alignment {
         use crate::diagnostics::{Diagnostics, SourceLossCause};
 
         let members: Vec<_> = [
-            Geometry::LineString(geo::LineString::from(vec![(-10., 0.), (10., 0.)])),
-            Geometry::LineString(geo::LineString::from(vec![(-10., 0.), (10., 0.)])),
+            Geometry::LineString(geo::LineString::from(vec![(-1e8, 0.), (1e8, 0.)])),
+            Geometry::LineString(geo::LineString::from(vec![(-1e8, 0.), (1e8, 0.)])),
             Geometry::Point(geo::Point::new(0., 0.)),
             Geometry::Point(geo::Point::new(0., 0.)),
         ]
@@ -1136,7 +1136,7 @@ mod diagnostic_row_alignment {
     fn mutation_regression_source_loss_valve_causes() {
         use crate::diagnostics::{Diagnostics, SourceLossCause};
 
-        let line = || Geometry::LineString(geo::LineString::from(vec![(-10., 0.), (10., 0.)]));
+        let line = || Geometry::LineString(geo::LineString::from(vec![(-1e8, 0.), (1e8, 0.)]));
         let point = || Geometry::Point(geo::Point::new(0., 0.));
         let empty = || Geometry::GeometryCollection(geo::GeometryCollection::default());
         // With no valve loss, every lost row has an explicit encode cause.

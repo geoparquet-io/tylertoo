@@ -32,8 +32,8 @@
 
 use geo::algorithm::line_intersection::line_intersection;
 use geo::{
-    BoundingRect, Coord, Geometry, Line, LineString, MultiLineString, MultiPolygon, Point, Polygon,
-    Rect,
+    BoundingRect, Coord, Geometry, Intersects, Line, LineString, MultiLineString, MultiPolygon,
+    Point, Polygon, Rect,
 };
 
 use crate::ioverlay_clip;
@@ -101,7 +101,7 @@ fn has_structural_issues(poly: &Polygon<f64>, assume_simple: bool) -> bool {
     // Check for self-intersecting edges (the box-pair sweep). Skipped when
     // the feature was pre-validated as simple — see the `assume_simple`
     // note above.
-    !assume_simple && has_self_intersecting_edges(&ring.0)
+    !assume_simple && !polygon_is_simple(poly)
 }
 
 /// Check if a ring has self-intersecting edges (any two non-adjacent edges that
@@ -212,7 +212,7 @@ fn geometry_has_structural_issues(geom: &Geometry<f64>, assume_simple: bool) -> 
     }
 }
 
-/// Whether a geometry's polygon exterior rings are **simple** (free of
+/// Whether a geometry's polygon rings are **simple** (free of
 /// self-intersecting edges).
 ///
 /// This runs the same self-intersection sweep as `has_structural_issues` (the
@@ -222,18 +222,28 @@ fn geometry_has_structural_issues(geom: &Geometry<f64>, assume_simple: bool) -> 
 /// tile the feature touches (issue #237, RC3): a continental admin polygon
 /// covering thousands of tiles pays the cost once instead of thousands of times.
 ///
-/// Only exterior rings are inspected, matching what `has_structural_issues`
-/// (and hence the S-H validity gate) actually checks. Non-polygon geometries
-/// are trivially simple for the purposes of rectangle clipping.
+/// Holes count too: a clip can turn the net winding of any ring that crosses
+/// itself. Geometries without polygons are trivially simple for the purposes of
+/// rectangle clipping.
 pub fn geometry_is_simple(geom: &Geometry<f64>) -> bool {
     match geom {
-        Geometry::Polygon(p) => !has_self_intersecting_edges(&p.exterior().0),
-        Geometry::MultiPolygon(mp) => {
-            mp.0.iter()
-                .all(|p| !has_self_intersecting_edges(&p.exterior().0))
-        }
-        _ => true,
+        Geometry::Polygon(p) => polygon_is_simple(p),
+        Geometry::MultiPolygon(mp) => mp.0.iter().all(polygon_is_simple),
+        Geometry::GeometryCollection(gc) => gc.0.iter().all(geometry_is_simple),
+        Geometry::Point(_)
+        | Geometry::MultiPoint(_)
+        | Geometry::Line(_)
+        | Geometry::LineString(_)
+        | Geometry::MultiLineString(_)
+        | Geometry::Rect(_)
+        | Geometry::Triangle(_) => true,
     }
+}
+
+fn polygon_is_simple(poly: &Polygon<f64>) -> bool {
+    std::iter::once(poly.exterior())
+        .chain(poly.interiors())
+        .all(|ring| !has_self_intersecting_edges(&ring.0))
 }
 
 /// Check if a polygon has edges that run along the clip boundary.
@@ -334,16 +344,19 @@ pub fn clip_geometry_simple(
         bounds.lat_max + buffer,
     );
 
-    match geom {
-        Geometry::Point(p) => clip_point(p, &buffered).map(Geometry::Point),
-        Geometry::LineString(ls) => clip_linestring(ls, &buffered, diagnostics),
-        Geometry::Polygon(poly) => clip_polygon(
+    let polygon = |poly: &Polygon<f64>| {
+        clip_polygon(
             poly,
             &buffered,
             assume_simple,
             skip_boundary_fallback,
             diagnostics,
-        ),
+        )
+    };
+    match geom {
+        Geometry::Point(p) => clip_point(p, &buffered).map(Geometry::Point),
+        Geometry::LineString(ls) => clip_linestring(ls, &buffered, diagnostics),
+        Geometry::Polygon(poly) => polygon(poly),
         Geometry::MultiPolygon(mp) => clip_multipolygon(
             mp,
             &buffered,
@@ -353,14 +366,29 @@ pub fn clip_geometry_simple(
         )
         .map(Geometry::MultiPolygon),
         Geometry::MultiLineString(mls) => clip_multilinestring(mls, &buffered, diagnostics),
-        other => {
-            // For other geometry types, use bounding box check
-            if let Some(rect) = other.bounding_rect() {
-                if intersects_bounds(&rect, &buffered) {
-                    return Some(other.clone());
-                }
-            }
-            None
+        Geometry::MultiPoint(points) => {
+            let points = points.0.iter().filter_map(|p| clip_point(p, &buffered));
+            let points: Vec<_> = points.collect();
+            (!points.is_empty()).then(|| Geometry::MultiPoint(points.into()))
+        }
+        Geometry::Line(l) => clip_linestring(&LineString::from(*l), &buffered, diagnostics),
+        Geometry::Rect(r) => polygon(&r.to_polygon()),
+        Geometry::Triangle(t) => polygon(&t.to_polygon()),
+        // By kind, as it is encoded: what its polygons fill, they fill together.
+        Geometry::GeometryCollection(gc) => {
+            let kinds = crate::mvt::flatten_geometry_collection(gc);
+            let clipped = kinds.iter().filter_map(|g| {
+                clip_geometry_simple(
+                    g,
+                    bounds,
+                    buffer,
+                    assume_simple,
+                    skip_boundary_fallback,
+                    diagnostics,
+                )
+            });
+            let clipped: Vec<_> = clipped.collect();
+            (!clipped.is_empty()).then(|| Geometry::GeometryCollection(clipped.into()))
         }
     }
 }
@@ -646,6 +674,34 @@ fn clip_polygon(
     }
 }
 
+/// The parts near `bounds` that must be cut as one, ascending: a part that
+/// crosses itself also counts against the parts it lies on. Any other part is
+/// cut alone, since a cut of more parts at once rounds elsewhere.
+fn parts_cut_together(
+    mp: &MultiPolygon<f64>,
+    rects: &[Option<Rect<f64>>],
+    bounds: &TileBounds,
+) -> Vec<usize> {
+    let near = rects.iter().enumerate();
+    let near = near.filter_map(|(i, r)| Some((i, r.filter(|r| intersects_bounds(r, bounds))?)));
+    let near: Vec<(usize, Rect<f64>)> = near.collect();
+    let mut together = Vec::new();
+    for (i, rect) in &near {
+        if polygon_is_simple(&mp.0[*i]) {
+            continue;
+        }
+        let others = near.iter().filter(|(j, r)| j != i && r.intersects(rect));
+        let before = together.len();
+        together.extend(others.map(|(j, _)| *j));
+        if together.len() > before {
+            together.push(*i);
+        }
+    }
+    together.sort_unstable();
+    together.dedup();
+    together
+}
+
 fn clip_multipolygon(
     mp: &MultiPolygon<f64>,
     bounds: &TileBounds,
@@ -675,8 +731,25 @@ fn clip_multipolygon(
     // Each polygon is individually tested with its own bounding box before
     // any clipping is attempted. This avoids expensive operations for
     // sub-polygons that are far from the tile.
+    let together = if assume_simple {
+        Vec::new()
+    } else {
+        parts_cut_together(mp, &part_rects, bounds)
+    };
     let mut clipped_polys = Vec::new();
-    for (poly, poly_rect) in mp.0.iter().zip(part_rects) {
+    if !together.is_empty() {
+        let parts = together.iter().map(|&i| mp.0[i].clone()).collect();
+        match ioverlay_clip::clip_multipolygon_ioverlay(&parts, bounds, diagnostics) {
+            Some(Geometry::Polygon(clipped)) => clipped_polys.push(clipped),
+            Some(Geometry::MultiPolygon(pieces)) => clipped_polys.extend(pieces.0),
+            Some(other) => debug_assert!(false, "polygon clip returned {other:?}"),
+            None => {}
+        }
+    }
+    for (i, (poly, poly_rect)) in mp.0.iter().zip(part_rects).enumerate() {
+        if together.binary_search(&i).is_ok() {
+            continue;
+        }
         // Per-polygon bbox filter: each part's rect came from the pass above,
         // which also proved every part finite.
         let poly_rect = match poly_rect {
@@ -1144,6 +1217,37 @@ mod tests {
             vec![],
         );
         assert!(!geometry_is_simple(&Geometry::Polygon(bowtie)));
+    }
+
+    /// A part that crosses itself changes how the parts it lies on are cut, and
+    /// no other: a cut of more parts at once rounds elsewhere.
+    #[test]
+    fn a_tangled_part_leaves_parts_apart_as_they_are() {
+        let ring = vec![(1.0, 1.0), (5.0, 5.0), (5.0, 1.0), (1.0, 4.0), (1.0, 1.0)];
+        let tangled = Polygon::new(LineString::from(ring), vec![]);
+        let bounds = TileBounds::new(0.0, 0.0, 10.0, 3.0);
+        let clip = |parts: Vec<Polygon<f64>>| {
+            let parts = Geometry::MultiPolygon(MultiPolygon::new(parts));
+            let silent = crate::diagnostics::Diagnostics::silent();
+            match clip_geometry_simple(&parts, &bounds, 0.0, false, false, &silent) {
+                Some(Geometry::MultiPolygon(mp)) => mp,
+                other => panic!("{other:?}"),
+            }
+        };
+        let apart = square(7.123_456_789, 1.0, 9.0, 4.0);
+        let both = clip(vec![tangled.clone(), apart.clone()]);
+        let each = [clip(vec![tangled.clone()]), clip(vec![apart.clone()])];
+        assert_eq!(both.0, each.map(|mp| mp.0).concat());
+        // Under it, wound the other way, a square loses what the small lobe
+        // covers.
+        let below = square(0.5, 0.5, 6.0, 6.0);
+        let under = clip(vec![tangled.clone(), below.clone()]);
+        let all = clip(vec![tangled, apart.clone(), below]);
+        assert_eq!(all.0, [under.0.clone(), clip(vec![apart]).0].concat());
+        assert!(
+            geo::Area::unsigned_area(&under) < 5.5 * 2.5 - 0.5,
+            "{under:?}"
+        );
     }
 
     #[test]

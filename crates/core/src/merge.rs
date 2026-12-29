@@ -62,6 +62,7 @@ use serde_json::Value;
 use crate::archive_index::{ArchiveIndex, MergedTiles};
 use crate::compression::Compression;
 use crate::dedup::TileHasher;
+use crate::path_roles::PathRoles;
 use crate::pmtiles_metadata::{MetadataCollector, Resolved};
 use crate::pmtiles_writer::{tile_id_to_zxy, StreamingPmtilesWriter, TileType, WriteError};
 use crate::pyramid::{declared_zoom_range, layer_zoom_range, set_merged_layers, LayerMeta};
@@ -174,6 +175,10 @@ pub fn merge_shards(
     if inputs.is_empty() {
         return Err(InvalidConfigError::MergeNoInputs.into());
     }
+    PathRoles::default()
+        .reads("INPUT", inputs)
+        .archive("OUTPUT", output)
+        .check()?;
     // #452: the archive is created only at finalize, after every tile.
     crate::atomic_output::check_writable(output)?;
 

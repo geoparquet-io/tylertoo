@@ -200,7 +200,10 @@ pub enum InputError {
         url: String,
     },
     /// The `--files-from` manifest itself could not be read.
-    #[error("cannot read --files-from manifest {path:?}: {source}")]
+    #[error(
+        "cannot read --files-from manifest {:?}: {source}",
+        redact_path(Path::new(path))
+    )]
     #[non_exhaustive]
     ManifestRead {
         /// The manifest path as supplied.
@@ -887,7 +890,8 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
     }
 }
 
-/// `input` with its URL query replaced by `?<redacted>` (#820).
+/// `input` with its URL query replaced by `?<redacted>` (#820), and its user
+/// name and password by `<redacted>@`.
 ///
 /// Every copy of an input that is displayed or persisted (logs, errors,
 /// reports, plans) goes through this. A presigned S3 or Azure SAS URL
@@ -902,11 +906,42 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
 /// (`signing_params`) are left out. A signing parameter missing from that
 /// list only makes a re-signed URL fail its plan check, loudly.
 pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
+    let Some(scheme) = url_scheme(input) else {
+        return input.into();
+    };
+    let host = scheme.len() + "://".len();
+    match userinfo_len(&input[host..]) {
+        0 => redact_params(input),
+        n => {
+            let rest = redact_params(&input[host + n..]);
+            format!("{scheme}://<redacted>@{rest}").into()
+        }
+    }
+}
+
+/// [`redact_query`] of a path given for a local file.
+pub fn redact_path(path: &Path) -> String {
+    redact_query(&path.to_string_lossy()).into_owned()
+}
+
+/// The length of the user name and password, `@` included, that `rest`, a URL
+/// past its `://`, starts with.
+fn userinfo_len(rest: &str) -> usize {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    // With no `@` and no port in it, an unescaped `/`, `?` or `#` in the
+    // password cut the authority short.
+    let cut = !authority.contains('@')
+        && !authority.starts_with('[')
+        && (authority.split_once(':')).is_some_and(|(_, port)| port.parse::<u16>().is_err());
+    let within = if cut { rest } else { authority };
+    within.rfind('@').map_or(0, |at| at + 1)
+}
+
+/// `input`, a URL or its end, with the query replaced.
+fn redact_params(input: &str) -> std::borrow::Cow<'_, str> {
     let end = input.find('#').unwrap_or(input.len());
-    let Some(q) = input[..end]
-        .find('?')
-        .filter(|_| url_scheme(input).is_some())
-    else {
+    let Some(q) = input[..end].find('?') else {
         return input.into();
     };
     let params: Vec<&str> = input[q + 1..end].split('&').collect();
@@ -1204,6 +1239,12 @@ pub(crate) mod remote {
         let shown = redact_query(url_str);
         let url = Url::parse(url_str)
             .map_err(|e| InputError::RemoteConfig(format!("invalid URL {shown:?}: {e}")))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(InputError::RemoteConfig(format!(
+                "{shown} holds a user name or password, which tylertoo does not send: \
+                 use a presigned URL, or remove them if the file is public"
+            )));
+        }
         let interpret_err = |e: &dyn std::fmt::Display| {
             InputError::RemoteConfig(format!("cannot interpret URL {shown:?}: {e}"))
         };
@@ -5263,9 +5304,33 @@ mod tests {
             ("https://h/o.parquet#a?b", "https://h/o.parquet#a?b"),
             ("s3://b/k.parquet", "s3://b/k.parquet"),
             ("data/file?.parquet", "data/file?.parquet"),
+            (
+                "https://bob:pw@h/o.parquet",
+                "https://<redacted>@h/o.parquet",
+            ),
+            (
+                "s3://key:se@cr@b/k?a#f@x",
+                "s3://<redacted>@b/k?<redacted:TAG>#f@x",
+            ),
+            // Not a valid URL: the password's own `/`, `?` or `#` ends the host.
+            ("http://bob:p/w@h/o", "http://<redacted>@h/o"),
+            ("http://bob:p?w@h:80/o", "http://<redacted>@h:80/o"),
+            (
+                "http://bob:p#w@h/o?sig=1",
+                "http://<redacted>@h/o?<redacted:TAG>",
+            ),
+            // An `@` in a path, or a query, is no password.
+            ("http://h:80/a@b?", "http://h:80/a@b?<redacted>"),
+            ("http://[::1]:80/a@b", "http://[::1]:80/a@b"),
         ];
         for (input, shown) in cases {
-            assert_eq!(redact_query(input), shown, "{input}");
+            let tag = shown.contains("TAG");
+            let found = redact_query(input);
+            let found = match found.split_once("<redacted:").filter(|_| tag) {
+                Some((start, end)) => format!("{start}<redacted:TAG{}", &end[8..]),
+                None => found.into_owned(),
+            };
+            assert_eq!(found, shown, "{input}");
         }
     }
 

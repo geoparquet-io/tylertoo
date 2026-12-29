@@ -1,6 +1,7 @@
 //! Integration test for the `tiles` facade: one-shot GeoParquet → PMTiles
 //! via overview convert → export-pmtiles through a temporary file.
 
+use std::path::Path;
 use std::process::Command;
 
 use crate::fixture;
@@ -902,5 +903,34 @@ fn tiles_left_over_the_cap_are_listed_and_the_warning_explains_the_floor() {
             "; {merged} of them hold a single merged feature over the cap at the extent floor"
         );
         assert_eq!(text.contains(&hint), valve == "merge", "{valve}: {text}");
+    }
+}
+
+/// A pool's cost grows with the square of its width, so a count far past the
+/// cores, from the flag or the environment, used to run for minutes.
+#[test]
+fn an_absurd_worker_count_finishes_with_the_same_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/streaming/sharding-grid.parquet");
+    let build = |name: &str, workers: &str, env: &str| {
+        let out = dir.path().join(name);
+        let run = Command::new(env!("CARGO_BIN_EXE_tylertoo"))
+            .args(["tiles", input.to_str().unwrap(), out.to_str().unwrap()])
+            .args(["--max-zoom", "4"])
+            .args(workers.split_whitespace())
+            .env("RAYON_NUM_THREADS", env)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{log}");
+        (std::fs::read(out).unwrap(), log)
+    };
+    let (two, log) = build("two", "--workers 2", "");
+    assert!(!log.contains("workers is far more"), "{log}");
+    for (name, workers, env) in [("flag", "--workers 100000", ""), ("env", "", "100000")] {
+        let (many, log) = build(name, workers, env);
+        assert!(two == many, "{name}");
+        assert!(log.contains("100000 workers is far more"), "{name}: {log}");
     }
 }

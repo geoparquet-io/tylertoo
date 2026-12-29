@@ -224,7 +224,7 @@ pub(crate) fn reserve_path(prefix: &str, suffix: &str, dir: Option<&Path>) -> io
 
 /// An output path that [`check_writable`] found could not be written.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot write {}: {reason}", .path.display())]
+#[error("cannot write {}: {reason}", crate::input::redact_path(.path))]
 #[non_exhaustive]
 pub struct OutputNotWritable {
     /// The output path as given.
@@ -291,7 +291,10 @@ pub fn check_writable(target: &Path) -> Result<(), OutputNotWritable> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return not_writable(
                 target,
-                format!("directory {} does not exist", dir.display()),
+                format!(
+                    "directory {} does not exist",
+                    crate::input::redact_path(dir)
+                ),
             )
         }
         Err(e) => {
