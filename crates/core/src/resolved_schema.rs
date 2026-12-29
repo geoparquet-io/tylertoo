@@ -408,7 +408,7 @@ impl ResolvedSchema {
     ///   f32 covering simply keeps the exact geometry path;
     /// - all four paths select distinct leaves.
     ///
-    /// Name matching is case-insensitive, like
+    /// Names match exactly, as in
     /// [`crate::covering::find_bbox_column_indices`] on the pruning side.
     fn f64_covering_shape(&self) -> std::result::Result<(usize, [String; 4]), CoveringWarning> {
         if self.to_lonlat.is_some() {
@@ -426,14 +426,14 @@ impl ResolvedSchema {
             return Err(CoveringWarning::UnsupportedPath);
         }
         let root = &paths[0][0];
-        if paths.iter().any(|p| !p[0].eq_ignore_ascii_case(root)) {
+        if paths.iter().any(|p| p[0] != *root) {
             return Err(CoveringWarning::UnsupportedPath);
         }
         let (idx, field) = schema
             .fields()
             .iter()
             .enumerate()
-            .find(|(_, f)| f.name().eq_ignore_ascii_case(root))
+            .find(|(_, f)| f.name() == root)
             .ok_or(CoveringWarning::MissingColumn)?;
         let DataType::Struct(children) = field.data_type() else {
             return Err(CoveringWarning::UnsupportedPath);
@@ -442,20 +442,14 @@ impl ResolvedSchema {
         for (slot, p) in names.iter_mut().zip(paths) {
             let child = children
                 .iter()
-                .find(|c| c.name().eq_ignore_ascii_case(&p[1]))
+                .find(|c| *c.name() == p[1])
                 .ok_or(CoveringWarning::MissingColumn)?;
             if *child.data_type() != DataType::Float64 {
                 return Err(CoveringWarning::NotFloat64);
             }
             *slot = child.name().clone();
         }
-        if names
-            .iter()
-            .map(|n| n.to_ascii_lowercase())
-            .collect::<HashSet<_>>()
-            .len()
-            != 4
-        {
+        if names.iter().collect::<HashSet<_>>().len() != 4 {
             return Err(CoveringWarning::DuplicateColumns);
         }
         Ok((idx, names))

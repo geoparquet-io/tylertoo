@@ -854,7 +854,10 @@ fn check_band_input_exists(spec: &str, band: &Band) -> Result<(), String> {
     if deferred || band.input.exists() {
         return Ok(());
     }
-    let mut msg = format!("band input not found: {}", band.input.display());
+    let mut msg = format!(
+        "band input not found: {}",
+        crate::input::redact_path(&band.input)
+    );
     // A bare Hive partition dir spec like `0-13=admin:country_code=BR` (no
     // trailing filename) silently parses as INPUT=admin:country_code,
     // LAYER=BR: the trailing `=BR` looked like an explicit layer, so it was

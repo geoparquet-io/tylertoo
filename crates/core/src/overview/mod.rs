@@ -29,6 +29,8 @@ mod entry;
 pub mod export;
 pub mod filter;
 #[cfg(test)]
+mod filter_property_tests;
+#[cfg(test)]
 mod hostile;
 mod junction;
 pub mod ladder;
@@ -41,6 +43,7 @@ mod levels_support;
 pub mod mask;
 mod memory;
 mod memory_limit;
+pub mod number;
 pub use memory_limit::memory_limit_in_force;
 #[cfg(test)]
 mod min_zoom_tests;

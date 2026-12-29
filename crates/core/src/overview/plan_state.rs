@@ -84,12 +84,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    Float64Builder, Int32Builder, Int64Builder, LargeBinaryBuilder, LargeListBuilder,
-    UInt32Builder, UInt64Builder, UInt8Builder,
+    Int32Builder, Int64Builder, LargeBinaryBuilder, LargeListBuilder, UInt32Builder, UInt64Builder,
+    UInt8Builder,
 };
 use arrow_array::{
-    Array, Float64Array, Int32Array, Int64Array, LargeBinaryArray, LargeListArray, RecordBatch,
-    UInt32Array, UInt64Array, UInt8Array,
+    Array, Int32Array, Int64Array, LargeBinaryArray, LargeListArray, RecordBatch, UInt32Array,
+    UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,7 @@ use super::convert::{ConvertError, ConvertOptions};
 use super::junction::JunctionNodes;
 use super::ladder::EntryZoomSpec;
 use super::level::{EntryZoomProvenance, RankingProvenance};
+use super::number::Number;
 use super::stream::{CoalesceBuild, WinnerTables};
 
 /// Schema-metadata key under which the plan's JSON scalars travel.
@@ -111,7 +112,7 @@ pub(super) const PLAN_META_KEY: &str = "tylertoo:convert_plan";
 
 /// On-disk format version of the plan artifact. Bump on any incompatible
 /// change to the section layout or the JSON block.
-pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
+pub(super) const PLAN_FORMAT_VERSION: u32 = 11;
 
 /// The first bytes of every plan artifact, ahead of the Arrow IPC payload.
 ///
@@ -120,7 +121,7 @@ pub(super) const PLAN_FORMAT_VERSION: u32 = 10;
 /// not a plan" and "this plan is damaged" *before* handing a single byte to
 /// an Arrow decoder — a byte-flip sweep over a real 10.5 KB artifact panicked
 /// inside arrow's buffer/IPC decoders at 11 of 203 positions (#512).
-pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x0a";
+pub(super) const PLAN_MAGIC: &[u8; 8] = b"TTPLAN\x00\x0b";
 
 /// The format-independent part of [`PLAN_MAGIC`]: everything but the trailing
 /// version byte.
@@ -1334,9 +1335,8 @@ struct PlanMeta {
 
 /// The single-batch schema every section list hangs off.
 fn plan_schema(meta: String) -> Schema {
-    // Every inner field is nullable: that is what the Arrow list builders
-    // produce, and only `cluster_agg` actually carries nulls (a missing
-    // aggregate).
+    // Every inner field is nullable, as that is what the Arrow list builders
+    // produce, but none carries a null.
     let list = |name: &str, inner: DataType| {
         Field::new(
             name,
@@ -1352,7 +1352,8 @@ fn plan_schema(meta: String) -> Schema {
         list("cluster_level", DataType::UInt32),
         list("cluster_row", DataType::UInt64),
         list("cluster_point_count", DataType::Int64),
-        list("cluster_agg", DataType::Float64),
+        list("cluster_agg", DataType::UInt64),
+        list("cluster_agg_kind", DataType::UInt8),
         list("cluster_category_len", DataType::UInt32),
         list("cluster_category_slot", DataType::UInt32),
         list("cluster_category_count", DataType::Int64),
@@ -1379,6 +1380,32 @@ macro_rules! list_col {
         }
         Arc::new(b.finish()) as arrow_array::ArrayRef
     }};
+}
+
+/// An aggregate as its 64 bits and the code of its type.
+fn aggregate_bits(value: Option<Number>) -> (u64, u8) {
+    match value {
+        None => (0, 0),
+        Some(Number::Float(v)) => (v.to_bits(), 1),
+        Some(Number::Int(v)) => (v.cast_unsigned(), 2),
+        Some(Number::UInt(v)) => (v, 3),
+    }
+}
+
+/// The inverse of [`aggregate_bits`].
+fn aggregate_from_bits(bits: u64, kind: u8, path: &Path) -> Result<Option<Number>, ConvertError> {
+    Ok(match kind {
+        0 => None,
+        1 => Some(Number::Float(f64::from_bits(bits))),
+        2 => Some(Number::Int(bits.cast_signed())),
+        3 => Some(Number::UInt(bits)),
+        _ => {
+            return Err(plan_err(
+                path,
+                "holds a cluster aggregate of an unknown type",
+            ))
+        }
+    })
 }
 
 impl ConvertPlan {
@@ -1477,13 +1504,20 @@ impl ConvertPlan {
                 }
             ),
             list_col!(
-                Float64Builder::new(),
+                UInt64Builder::new(),
                 self.cluster_tables.is_some(),
-                |b: &mut LargeListBuilder<Float64Builder>| {
-                    for (_, _, e) in clusters() {
-                        for v in e.aggregates {
-                            b.values().append_option(*v);
-                        }
+                |b: &mut LargeListBuilder<UInt64Builder>| {
+                    for v in clusters().flat_map(|(_, _, e)| e.aggregates) {
+                        b.values().append_value(aggregate_bits(*v).0);
+                    }
+                }
+            ),
+            list_col!(
+                UInt8Builder::new(),
+                self.cluster_tables.is_some(),
+                |b: &mut LargeListBuilder<UInt8Builder>| {
+                    for v in clusters().flat_map(|(_, _, e)| e.aggregates) {
+                        b.values().append_value(aggregate_bits(*v).1);
                     }
                 }
             ),
@@ -1994,23 +2028,6 @@ typed_section!(u32_section, UInt32Array, u32);
 typed_section!(i64_section, Int64Array, i64);
 typed_section!(i32_section, Int32Array, i32);
 
-/// A nullable `Float64` section, preserving nulls (a missing aggregate / a
-/// missing sort key are both real values here).
-fn f64_opt_section(
-    batch: &RecordBatch,
-    name: &str,
-    path: &Path,
-) -> Result<Option<Vec<Option<f64>>>, ConvertError> {
-    let Some(values) = section(batch, name, path)? else {
-        return Ok(None);
-    };
-    let a = values
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .ok_or_else(|| plan_err(path, &format!("section {name:?} has the wrong value type")))?;
-    Ok(Some(a.iter().collect()))
-}
-
 fn rebuild_carriers(
     offsets: &[u64],
     rows: &[u64],
@@ -2050,7 +2067,15 @@ fn rebuild_cluster_tables(
     let levels = u32_section(batch, "cluster_level", path)?.unwrap_or_default();
     let rows = u64_section(batch, "cluster_row", path)?.unwrap_or_default();
     let counts = i64_section(batch, "cluster_point_count", path)?.unwrap_or_default();
-    let aggs = f64_opt_section(batch, "cluster_agg", path)?.unwrap_or_default();
+    let agg_bits = u64_section(batch, "cluster_agg", path)?.unwrap_or_default();
+    let agg_kinds = u8_section(batch, "cluster_agg_kind", path)?.unwrap_or_default();
+    if agg_bits.len() != agg_kinds.len() {
+        return Err(plan_err(path, "cluster sections have mismatched lengths"));
+    }
+    let aggs = agg_bits.iter().zip(&agg_kinds);
+    let aggs: Vec<Option<Number>> = aggs
+        .map(|(&bits, &kind)| aggregate_from_bits(bits, kind, path))
+        .collect::<Result<_, _>>()?;
     let stride = meta.cluster_agg_stride;
     if levels.len() != rows.len() || levels.len() != counts.len() {
         return Err(plan_err(path, "cluster sections have mismatched lengths"));
@@ -2461,7 +2486,7 @@ mod tests {
         .unwrap()
     }
 
-    type Cluster<'a> = (usize, i64, &'a [Option<f64>], &'a [(u32, i64)]);
+    type Cluster<'a> = (usize, i64, &'a [Option<Number>], &'a [(u32, i64)]);
 
     fn clusters(entries: &[Cluster<'_>]) -> ClusterTable {
         let mut table = ClusterTable::default();
@@ -2493,8 +2518,13 @@ mod tests {
             carriers: vec![vec![3, 7].into(), vec![].into(), vec![1].into()],
             cluster_tables: Some(vec![
                 clusters(&[
-                    (2, 7, &[None, Some(-2.25)], &[(1, 7)]),
-                    (5, 3, &[Some(1.5), None], &[(0, 1), (2, 2)]),
+                    (2, 7, &[None, Some(Number::Float(-2.25))], &[(1, 7)]),
+                    (
+                        5,
+                        3,
+                        &[Some(Number::Int(i64::MIN)), Some(Number::UInt(u64::MAX))],
+                        &[(0, 1), (2, 2)],
+                    ),
                 ]),
                 ClusterTable::default(),
                 ClusterTable::default(),
@@ -2583,6 +2613,14 @@ mod tests {
         assert_eq!(plan, back);
     }
 
+    fn number() -> impl Strategy<Value = Number> {
+        prop_oneof![
+            (-1e9..1e9f64).prop_map(Number::Float),
+            any::<i64>().prop_map(Number::Int),
+            any::<u64>().prop_map(Number::UInt),
+        ]
+    }
+
     proptest! {
         /// #980: any cluster tables come back from a plan as they went in, and
         /// a shard finds the clusters of its rows, and no others, at the rows'
@@ -2593,7 +2631,7 @@ mod tests {
                 prop::collection::btree_map(
                     0usize..9,
                     (
-                        prop::array::uniform2(prop::option::of(-1e9..1e9f64)),
+                        prop::array::uniform2(prop::option::of(number())),
                         prop::array::uniform3(1i64..5),
                     ),
                     0..9,

@@ -224,50 +224,19 @@ pub struct BboxColumnIndices {
     pub ymax: usize,
 }
 
-/// Find the column indices for bbox fields in the Parquet schema.
+/// Find the leaves at the exact paths `covering` names.
 pub fn find_bbox_column_indices(
     metadata: &ParquetMetaData,
     covering: &CoveringSpec,
 ) -> Option<BboxColumnIndices> {
-    let schema = metadata.file_metadata().schema_descr();
-    let num_columns = schema.num_columns();
-
-    let mut xmin_idx = None;
-    let mut ymin_idx = None;
-    let mut xmax_idx = None;
-    let mut ymax_idx = None;
-
-    let xmin_col = covering.xmin_column().to_lowercase();
-    let ymin_col = covering.ymin_column().to_lowercase();
-    let xmax_col = covering.xmax_column().to_lowercase();
-    let ymax_col = covering.ymax_column().to_lowercase();
-
-    for col_idx in 0..num_columns {
-        let col_path = schema.column(col_idx).path().string().to_lowercase();
-
-        if col_path == xmin_col || col_path.ends_with(&format!(".{}", xmin_col)) {
-            xmin_idx = Some(col_idx);
-        }
-        if col_path == ymin_col || col_path.ends_with(&format!(".{}", ymin_col)) {
-            ymin_idx = Some(col_idx);
-        }
-        if col_path == xmax_col || col_path.ends_with(&format!(".{}", xmax_col)) {
-            xmax_idx = Some(col_idx);
-        }
-        if col_path == ymax_col || col_path.ends_with(&format!(".{}", ymax_col)) {
-            ymax_idx = Some(col_idx);
-        }
-    }
-
-    match (xmin_idx, ymin_idx, xmax_idx, ymax_idx) {
-        (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) => Some(BboxColumnIndices {
-            xmin,
-            ymin,
-            xmax,
-            ymax,
-        }),
-        _ => None,
-    }
+    let columns = metadata.file_metadata().schema_descr().columns();
+    let leaf = |path: &[String]| columns.iter().position(|c| c.path().parts() == path);
+    Some(BboxColumnIndices {
+        xmin: leaf(&covering.xmin_path)?,
+        ymin: leaf(&covering.ymin_path)?,
+        xmax: leaf(&covering.xmax_path)?,
+        ymax: leaf(&covering.ymax_path)?,
+    })
 }
 
 /// Extract a statistic value from column metadata.
@@ -282,8 +251,7 @@ pub fn find_bbox_column_indices(
 /// statistics it computes, but a file written elsewhere can carry one, so the
 /// guard belongs on the read side.
 ///
-/// ±inf is kept, matching the `--filter` path's
-/// [`num_bounds`](crate::overview::filter): an infinity is an ordered value
+/// ±inf is kept, as `--filter` keeps it: an infinity is an ordered value
 /// and bounds perfectly well. In particular the conventional empty-envelope
 /// sentinel (`xmin = +inf`, `xmax = -inf`) stays a real, empty bbox and goes
 /// on being pruned.
@@ -368,6 +336,11 @@ pub(crate) fn bounds_from_resolved(
         return vec![None; num_row_groups];
     };
 
+    let geometry = descriptor.geometry_name().and_then(|name| {
+        let columns = metadata.file_metadata().schema_descr().columns();
+        columns.iter().position(|c| c.path().parts() == [name])
+    });
+
     // Extract bounds for each row group
     let mut bounds = Vec::with_capacity(num_row_groups);
 
@@ -381,32 +354,71 @@ pub(crate) fn bounds_from_resolved(
             continue;
         }
 
-        // For row group bounds:
-        // - xmin: MIN of xmin column (smallest x in this row group)
-        // - ymin: MIN of ymin column (smallest y in this row group)
-        // - xmax: MAX of xmax column (largest x in this row group)
-        // - ymax: MAX of ymax column (largest y in this row group)
-        let xmin = extract_stat_value(rg, indices.xmin, true);
-        let ymin = extract_stat_value(rg, indices.ymin, true);
-        let xmax = extract_stat_value(rg, indices.xmax, false);
-        let ymax = extract_stat_value(rg, indices.ymax, false);
-
-        match (xmin, ymin, xmax, ymax) {
-            (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) => {
-                bounds.push(Some(RowGroupBounds {
-                    row_group_idx: rg_idx,
-                    xmin,
-                    ymin,
-                    xmax,
-                    ymax,
-                    num_rows: rg.num_rows() as usize,
-                }));
-            }
-            _ => bounds.push(None),
-        }
+        bounds.push(covering_bounds(rg, rg_idx, indices, geometry, descriptor));
     }
 
     bounds
+}
+
+/// A box around every row of `rg`, from the statistics of its covering.
+///
+/// A row that crosses the antimeridian has `xmin > xmax`, so the least `xmin`
+/// and the greatest `xmax` bound a row group only if none of its rows crosses,
+/// or, as the two lobes of [`RowGroupBounds::intersects`], if all do. A box
+/// that may hold both spans the world in x.
+fn covering_bounds(
+    rg: &tylertoo_io::RowGroupMetaData,
+    rg_idx: usize,
+    indices: BboxColumnIndices,
+    geometry: Option<usize>,
+    descriptor: &crate::resolved_schema::ResolvedSchema,
+) -> Option<RowGroupBounds> {
+    let nulls = |col: usize| {
+        let stats = rg.columns().get(col)?.statistics()?;
+        stats.null_count_opt()
+    };
+    // A row with a geometry and no covering is in no statistic.
+    let missing = geometry.and_then(nulls).unwrap_or(0);
+    let leaves = [indices.xmin, indices.ymin, indices.xmax, indices.ymax];
+    if leaves
+        .iter()
+        .any(|&c| nulls(c).is_some_and(|n| n > missing))
+    {
+        return None;
+    }
+
+    // A FLOAT may be the double it stands for, rounded inward.
+    let stat = |col: usize, min: bool| {
+        let value = extract_stat_value(rg, col, min)?;
+        Some(match rg.column(col).column_type() {
+            tylertoo_io::PhysicalType::FLOAT if min => f64::from((value as f32).next_down()),
+            tylertoo_io::PhysicalType::FLOAT => f64::from((value as f32).next_up()),
+            _ => value,
+        })
+    };
+    let (west, west_max) = (stat(indices.xmin, true)?, stat(indices.xmin, false)?);
+    let (east_min, east) = (stat(indices.xmax, true)?, stat(indices.xmax, false)?);
+    let mut bounds = RowGroupBounds {
+        row_group_idx: rg_idx,
+        xmin: west,
+        ymin: stat(indices.ymin, true)?,
+        xmax: east,
+        ymax: stat(indices.ymax, false)?,
+        num_rows: rg.num_rows() as usize,
+    };
+    let world = crate::overview::convert::crs_coordinate_range(descriptor.crs()?).max_x;
+    let some_cross = west_max > east || west > east_min;
+    // shortcut: a crossing row that covers over three quarters of the world can
+    // hide from this, and any in a reprojected part; read the covering's rows
+    // if a file has one.
+    let may_cross = !descriptor.reprojects() && west_max - east_min > world / 2.0;
+    if west <= east && (some_cross || may_cross) {
+        if descriptor.reprojects() {
+            return None;
+        }
+        (bounds.xmin, bounds.xmax) = (west.min(-world), east.max(world));
+    }
+    Some(bounds)
 }
 
 /// Get the "geo" metadata JSON string from Parquet file metadata.

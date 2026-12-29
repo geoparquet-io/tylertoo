@@ -10,7 +10,7 @@ use indicatif::{HumanBytes, HumanCount};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, Ordering};
 use tylertoo_core::internal::error::{Classify, ErrorKind};
-use tylertoo_core::internal::input::redact_query;
+use tylertoo_core::internal::input::{redact_path, redact_query};
 use tylertoo_core::internal::overview::auto_zoom::MaxZoom;
 use tylertoo_core::internal::overview::config::cli::{
     export_options, overview_options, pyramid_options, tiles_export_defaults, tiles_options,
@@ -1921,7 +1921,7 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     // local archive read by offset, so `exists()` has a useful answer for all
     // of them — unlike `pyramid`'s bands, which may be globs or URLs.
     if let Some(input) = args.inputs.iter().find(|input| !input.exists()) {
-        anyhow::bail!("input archive not found: {}", input.display());
+        anyhow::bail!("input archive not found: {}", redact_path(input));
     }
 
     if args.inputs.len() < 2 {
@@ -2070,10 +2070,10 @@ fn run_stats(args: StatsArgs) -> Result<()> {
         if not_pmtiles {
             anyhow::anyhow!(
                 "{} is not a PMTiles v3 archive (missing the PMTiles magic): {e}",
-                args.archive.display()
+                redact_path(&args.archive)
             )
         } else {
-            anyhow::anyhow!("could not open {}: {e}", args.archive.display())
+            anyhow::anyhow!("could not open {}: {e}", redact_path(&args.archive))
         }
     })?;
     let report = compute_stats(&archive, args.largest, args.layers)
