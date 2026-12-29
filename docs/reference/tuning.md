@@ -277,7 +277,11 @@ checkpoint before retrying if you need it.
 Use [`--bbox`](cli.md#option-bbox) for a longitude/latitude region, [`--mask`](cli.md#option-mask) for an intersecting
 polygon region, and [`--filter`](cli.md#option-filter) for property predicates. They combine with
 AND. Bounding-box and property statistics can skip row groups before reading
-their data. Prepare spatially sorted input as in the
+their data. If a feature crosses the antimeridian and covers more than 270
+degrees of longitude, split it at the antimeridian into separate rows, one
+per side, before you build, because `--bbox` or `--mask` can otherwise skip
+its row group and leave it out without a warning. Prepare spatially sorted
+input as in the
 [Madagascar tutorial](../tutorials/madagascar.md#2-preview-one-region).
 
 When the box starts with a negative longitude, write `--bbox=` with an
