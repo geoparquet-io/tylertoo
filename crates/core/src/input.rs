@@ -896,8 +896,9 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
 /// Every copy of an input that is displayed or persisted (logs, errors,
 /// reports, plans) goes through this. A presigned S3 or Azure SAS URL
 /// carries its signature in the query, and so can any other API, under any
-/// parameter name, so no value is ever shown. A local path (no `scheme://`)
-/// is returned as is: `?` is a glob character there.
+/// parameter name, so no value is ever shown. The URL may stand behind a
+/// prefix, as in a band's spec. A local path (no `://`) is returned as is:
+/// `?` is a glob character there.
 ///
 /// The result is also the input's identity in saved plans and shard plans.
 /// So that a re-signed URL still matches its plan while `?file=a` and
@@ -906,17 +907,24 @@ pub(crate) fn url_scheme(input: &str) -> Option<&str> {
 /// (`signing_params`) are left out. A signing parameter missing from that
 /// list only makes a re-signed URL fail its plan check, loudly.
 pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
-    let Some(scheme) = url_scheme(input) else {
+    let Some(at) = input.find("://") else {
         return input.into();
     };
-    let host = scheme.len() + "://".len();
-    match userinfo_len(&input[host..]) {
-        0 => redact_params(input),
-        n => {
-            let rest = redact_params(&input[host + n..]);
-            format!("{scheme}://<redacted>@{rest}").into()
-        }
-    }
+    let (scheme, rest) = input.split_at(at + "://".len());
+    let (user, rest) = match userinfo_len(rest) {
+        0 => ("", rest),
+        n => ("<redacted>@", &rest[n..]),
+    };
+    // What the query does not hide can hold a second URL.
+    let end = rest.find('#').unwrap_or(rest.len());
+    let path = rest[..end].find('?').unwrap_or(end);
+    format!(
+        "{scheme}{user}{}{}{}",
+        redact_query(&rest[..path]),
+        redact_params(&rest[path..end]),
+        redact_query(&rest[end..]),
+    )
+    .into()
 }
 
 /// `path` as a message shows it: a URL given for a local file is redacted
@@ -939,13 +947,12 @@ fn userinfo_len(rest: &str) -> usize {
     within.rfind('@').map_or(0, |at| at + 1)
 }
 
-/// `input`, a URL or its end, with the query replaced.
-fn redact_params(input: &str) -> std::borrow::Cow<'_, str> {
-    let end = input.find('#').unwrap_or(input.len());
-    let Some(q) = input[..end].find('?') else {
-        return input.into();
+/// What stands for `query`, which starts with its `?` or is empty.
+fn redact_params(query: &str) -> String {
+    let Some(params) = query.strip_prefix('?') else {
+        return String::new();
     };
-    let params: Vec<&str> = input[q + 1..end].split('&').collect();
+    let params: Vec<&str> = params.split('&').collect();
     let signing = signing_params(&params);
     // In URL order: an endpoint can select by order (the last `file=` wins).
     let kept: Vec<&str> = params
@@ -959,7 +966,7 @@ fn redact_params(input: &str) -> std::borrow::Cow<'_, str> {
         let hash = xxhash_rust::xxh3::xxh3_64(kept.join("&").as_bytes());
         format!(":{:08x}", hash >> 32)
     };
-    format!("{}?<redacted{tag}>{}", &input[..q], &input[end..]).into()
+    format!("?<redacted{tag}>")
 }
 
 /// Which parameters of a query its signer set, so that re-signing changes
@@ -5323,6 +5330,17 @@ mod tests {
             // An `@` in a path, or a query, is no password.
             ("http://h:80/a@b?", "http://h:80/a@b?<redacted>"),
             ("http://[::1]:80/a@b", "http://[::1]:80/a@b"),
+            // Behind a prefix, and after another URL.
+            (
+                "0-3:h4:https://h/o?X-Amz-Signature=s",
+                "0-3:h4:https://h/o?<redacted>",
+            ),
+            ("zz=https://b:p@h/o", "zz=https://<redacted>@h/o"),
+            ("0-5://b:p@h/o", "0-5://<redacted>@h/o"),
+            (
+                "https://h/s3://b:p@h/o#gs://b:p@h/o?",
+                "https://h/s3://<redacted>@h/o#gs://<redacted>@h/o?<redacted>",
+            ),
         ];
         for (input, shown) in cases {
             let tag = shown.contains("TAG");

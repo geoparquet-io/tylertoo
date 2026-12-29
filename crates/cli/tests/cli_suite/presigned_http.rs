@@ -339,10 +339,10 @@ fn with_url(command: &str, at: &[&Result<usize, String>], url: &str) -> Vec<Stri
     args.into_iter().map(String::from).collect()
 }
 
-/// No command names a URL it is given for a path with its password or its
-/// query, alone or for two paths that collide.
+/// No command names a URL it is given with its password or its query: for a
+/// path, for two paths that collide, or behind a prefix for any argument.
 #[test]
-fn a_url_for_any_path_is_named_without_its_secrets() {
+fn a_url_for_any_argument_is_named_without_its_secrets() {
     let url = "http://bob:PASSSECRET@h/a.pmtiles?sig=QUERYSECRET";
     let dir = tempfile::tempdir().unwrap();
     let grid = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -374,10 +374,8 @@ fn a_url_for_any_path_is_named_without_its_secrets() {
     let mut checked = 0;
     let mut cli = tylertoo_cli::command();
     cli.build();
-    for command in cli
-        .get_subcommands()
-        .filter(|c| !["gen-reference-docs", "help"].contains(&c.get_name()))
-    {
+    let real = |c: &&clap::Command| !["gen-reference-docs", "help"].contains(&c.get_name());
+    for command in cli.get_subcommands().filter(real) {
         let paths = path_arguments(command);
         assert!(!paths.is_empty(), "{}", command.get_name());
         for (i, one) in paths.iter().enumerate() {
@@ -401,6 +399,43 @@ fn a_url_for_any_path_is_named_without_its_secrets() {
         }
     }
     assert!(checked > 100, "{checked}");
+    // `serve` stops at a port in use.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = listener.local_addr().unwrap().port().to_string();
+    // Behind a prefix no URL is one for its reader, so any option can meet it.
+    for command in cli.get_subcommands().filter(real) {
+        let name = command.get_name();
+        for before in ["", "zz=", "0-3:h4:"] {
+            let value = format!("{before}{url}");
+            let base = with_url(name, &[], url);
+            let mut runs = vec![[base.clone(), vec![value.clone()]].concat()];
+            for i in 0..positionals(name).len() {
+                let mut args = base.clone();
+                args[i + 1] = value.clone();
+                runs.push(args);
+            }
+            for a in command
+                .get_arguments()
+                .filter(|a| a.get_action().takes_values())
+            {
+                if let Some(long) = a.get_long() {
+                    let option = format!("--{long}={value}");
+                    runs.push([base.clone(), vec![option]].concat());
+                }
+            }
+            for mut args in runs {
+                if name == "serve" && !args.iter().any(|a| a.starts_with("--port")) {
+                    args.extend(["--port".into(), taken.clone()]);
+                }
+                let (_, out) = run(&args);
+                if out.contains("SECRET") {
+                    faults.push(format!("{args:?}:\n{out}"));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 600, "{checked}");
     assert!(
         faults.is_empty(),
         "{} of {checked}:\n{}",

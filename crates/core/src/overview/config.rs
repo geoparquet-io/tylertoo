@@ -30,6 +30,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::input::redact_query;
+
 use super::convert::{
     apply_run_resources, parse_class_rank, parse_entry_zoom, parse_representation_spec,
     ClassRanking, RepresentationBand,
@@ -832,9 +834,12 @@ pub(crate) fn apply_bands(
     };
     let (mut features, mut cells) = (Vec::new(), Vec::new());
     for spec in specs {
-        let (range, kind) = spec.split_once(':').ok_or_else(|| {
+        // A URL is no kind, and cut up below it could not be redacted.
+        let parts = spec.split_once(':').filter(|_| !spec.contains("://"));
+        let (range, kind) = parts.ok_or_else(|| {
             invalid(format!(
-                "{spec:?} must be LO-HI:KIND, such as 0-7:a5 or 8-14:geom"
+                "{:?} must be LO-HI:KIND, such as 0-7:a5 or 8-14:geom",
+                redact_query(spec)
             ))
         })?;
         let (lo, hi) = range.split_once('-').unwrap_or((range, range));
@@ -855,7 +860,8 @@ pub(crate) fn apply_bands(
                 Some(system) => cells.push(CellBand::new(lo, hi, system)),
                 None => {
                     return Err(invalid(format!(
-                        "unknown kind {other:?} in {spec:?} (expected geom, point, square,                          grid, h3, s2 or a5)"
+                        "unknown kind {other:?} in {spec:?} (expected geom, point, square, \
+                         grid, h3, s2 or a5)"
                     )))
                 }
             },

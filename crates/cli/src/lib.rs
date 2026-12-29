@@ -477,9 +477,10 @@ where
     // Backward-compatible bare invocation: `tylertoo input.parquet out.pmtiles`
     // is rewritten to `tylertoo tiles input.parquet out.pmtiles` when the first
     // positional token is not a known subcommand (and not --help/--version).
-    let cli = match Cli::try_parse_from(rewrite_bare_args(argv)) {
+    let argv = rewrite_bare_args(argv);
+    let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
-        Err(e) => return clap_exit(&e),
+        Err(e) => return clap_exit(&e, &argv),
     };
 
     // Set the allocator policy before starting workers or pipeline work. The
@@ -496,10 +497,11 @@ where
             let mut command = Cli::command();
             command.build();
             if let Some(tiles) = command.find_subcommand_mut("tiles") {
-                return clap_exit(&tiles.error(
+                let e = tiles.error(
                     clap::error::ErrorKind::ArgumentConflict,
                     "--quiet and --verbose cannot be used together",
-                ));
+                );
+                return clap_exit(&e, &argv);
             }
         }
     }
@@ -544,23 +546,51 @@ where
         // #779: an option core refused before any work is a usage error,
         // like clap's: exit 2, the message alone (it names no failed step).
         Err(e) if exit_status(error_kind(&e)) == 2 => {
-            eprintln!("Error: {e:#}");
+            eprintln!("Error: {}", hide_secrets(&format!("{e:#}"), &argv));
             2
         }
         // What a `main` returning this `Err` prints: the chain, `Caused by:`.
         Err(e) => {
             use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "Error: {e:?}");
+            let shown = hide_secrets(&format!("{e:?}"), &argv);
+            let _ = writeln!(std::io::stderr(), "Error: {shown}");
             1
         }
     }
 }
 
 /// Print a clap error (or `--help`/`--version`) as `Error::exit` does,
-/// returning its status instead of exiting.
-fn clap_exit(e: &clap::Error) -> u8 {
-    let _ = e.print();
+/// returning its status instead of exiting. A URL among `argv` that it repeats
+/// is redacted, which costs the colors.
+fn clap_exit(e: &clap::Error, argv: &[std::ffi::OsString]) -> u8 {
+    let plain = e.render().to_string();
+    let shown = hide_secrets(&plain, argv);
+    if shown == plain {
+        let _ = e.print();
+    } else {
+        eprint!("{shown}");
+    }
     u8::try_from(e.exit_code()).unwrap_or(2)
+}
+
+/// `text` with each URL in `argv` as [`redact_query`] shows it, and without
+/// what that hides where an option's parser cut the URL up.
+fn hide_secrets(text: &str, argv: &[std::ffi::OsString]) -> String {
+    let mut text = text.to_owned();
+    for arg in argv {
+        let arg = arg.to_string_lossy();
+        let Some(at) = arg.find("://") else { continue };
+        let shown = redact_query(&arg);
+        text = text.replace(&arg[at..], &shown[at..]);
+        for piece in arg[at..].split(|c| ":/?#&=@,".contains(c)) {
+            // shortcut: a piece of a cut-up URL under 4 bytes stays, as it
+            // would match other words; quote-aware if one ever matters.
+            if piece.len() >= 4 && !shown.contains(piece) {
+                text = text.replace(piece, "<redacted>");
+            }
+        }
+    }
+    text
 }
 
 /// The kind core gives the first of its errors in `e`'s chain (#438), or

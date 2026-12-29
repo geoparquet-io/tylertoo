@@ -296,15 +296,7 @@ impl Band {
     pub fn parse(spec: &str) -> Result<Self, BandSpecError> {
         use BandSpecError as E;
         // An error names the spec, minus a URL input's secrets (#820).
-        // Whatever stands before the `://`, what follows is hidden as after a
-        // scheme.
-        let owned = || match spec.find("://") {
-            None => spec.to_string(),
-            Some(at) => {
-                let (before, url) = spec.split_at(at);
-                format!("{before}{}", &redact_query(&format!("x{url}"))[1..])
-            }
-        };
+        let owned = || redact_query(spec).into_owned();
         let (sep, at) = band_separator(spec).ok_or_else(|| E::NoZoomRange { spec: owned() })?;
         let (range, rest) = spec.split_at(at);
         let rest = &rest[sep.len_utf8()..];
