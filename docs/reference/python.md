@@ -103,13 +103,13 @@ The file keeps the values of the source columns. A source column named `level`, 
 #### Feature priority
 
 * `sort_key`: Numeric column used to choose each cell's winner.
-* `magnitude_ladder`: Column whose values set each feature's first zoom, largest first.
-* `ladder_step`: Zooms between `magnitude_ladder` values.
-* `entry_zoom`: First zoom for listed values of a column, as `"COLUMN:VALUE=ZOOM,VALUE=ZOOM"`, such as `"density:5000=4,1000=6"`. Unlisted values use the normal visibility gate. Not with `magnitude_ladder`.
+* `magnitude_ladder`: Column whose values set each feature's first zoom, largest first. Not with `gsds`.
+* `ladder_step`: Zooms between `magnitude_ladder` values. Requires `magnitude_ladder`.
+* `entry_zoom`: First zoom for listed values of a column, as `"COLUMN:VALUE=ZOOM,VALUE=ZOOM"`, such as `"density:5000=4,1000=6"`. Unlisted values use the normal visibility gate. Not with `magnitude_ladder` or `gsds`.
 * `sort_direction`: Whether larger or smaller `sort_key` values win.
 * `class_rank_column`: String column ranked by `class_ranks`.
 * `class_ranks`: Finite priority per class; higher values win.
-* `class_rank_unknown`: Priority of unlisted classes, or `None` to rank them last.
+* `class_rank_unknown`: Priority of unlisted classes, or `None` to rank them last. Requires `class_rank_column` and `class_ranks`.
 * `no_auto_rank`: Skip automatic ranking of Overture roads and places.
 * `preset`: `"tippecanoe"` sets drop rate 2.5, gamma 1 (also the default), drop tile target 0, and tippecanoe's simplification; an option you pass still applies. Not with `verbatim`. See [the tippecanoe preset](https://geoparquet-io.github.io/tylertoo/guides/tippecanoe/#the-tippecanoe-preset).
 
@@ -164,7 +164,7 @@ The file keeps the values of the source columns. A source column named `level`, 
 * `mask`: Keep features whose geometry intersects polygons or multipolygons in a GeoJSON (`.geojson` or `.json`, lon/lat per RFC 7946) or GeoParquet file, or a shapely geometry (any object with `.wkb`). Touching counts. A feature also matches when its copy one world width away (±360°) intersects the mask, as with `bbox`. The mask's bbox skips row groups like `bbox`. Combines with `bbox` and `filter` by AND. A GeoParquet mask uses its declared CRS and the same reprojection rules as input. The mask's edges are straight in lon/lat, or in Web Mercator for an EPSG:3857 mask; one in another CRS is reprojected to lon/lat vertex by vertex. WKB/shapely masks have no CRS: use EPSG:3857 for EPSG:3857 input, otherwise lon/lat EPSG:4326, including for reprojected input.
 * `filter`: SQL-style predicate, such as `"confidence > 0.8"`.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc).
-* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
+* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it.
 * `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) in bytes, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
 * `in_flight_batches`: [Concurrent batches](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
 * `read_workers`: [Reader threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory), or `0` to size from the CPU count.
@@ -260,7 +260,7 @@ Export an overview file to a PMTiles archive, one zoom per level.
 * `property_min_zooms`: Properties to leave out of the tiles below a zoom, as `"NAME:ZOOM[:SIZEpx]"`. With a size, features at least that large keep the property: `["name:14:32px"]` names large buildings, and every building from zoom 14. The size is the bounding-box diagonal at each zoom, in pixels of a tile 256 wide; MapLibre draws a tile at twice that. The finest zoom always carries every property.
 * `spill_dir`: [Spill directory](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) used when memory runs short.
 * `profile`: [Memory profile](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory): `"speed"` holds everything in RAM, `"bounded"` uses disk and holds the least, and `"auto"` sizes to the machine's memory. Wheels use mimalloc. Under `"bounded"`, it purges freed pages immediately to reduce peak memory at a speed cost. The setting applies for the duration of each `"bounded"` call and is then restored; overlapping calls on other threads share it while any `"bounded"` call runs. A non-musl source build uses the system allocator with `maturin build --no-default-features` (musl always uses mimalloc). Output is identical across profiles.
-* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it.
+* `workers`: [Worker threads](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) for the whole run. `None` (default) uses `RAYON_NUM_THREADS` when set, else every core under `"auto"` and `"speed"` and at most 40 under `"bounded"`. `0` is an error. The pool is process-wide, so the first call in a process sets it and later calls keep it. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it.
 * `memory_limit`: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory) in bytes, used in place of the detected available memory (cgroup limit or `MemAvailable`). It overrides `TYLERTOO_AUTO_MEM_LIMIT_BYTES`. `0` is an error. The limit is process-wide: it stays in force for later calls in the process until another call sets one.
 * `name`: Human-readable tileset name, stored in the metadata.
 * `description`: Description of the tileset, stored in the metadata.
@@ -346,7 +346,7 @@ pyramid(
 
 Build one PMTiles archive from per-zoom-band inputs.
 
-Each band names a zoom range, an input, and an MVT layer. Bands of different layers may share zooms, giving several layers per tile; bands of one layer must not overlap. The output is overwritten if it exists.
+Each band names a zoom range, an input, and an MVT layer. Bands of different layers may share zooms, giving several layers per tile; bands of one layer must not overlap. The output is overwritten if it exists; the call fails if the output is also an input.
 
 ### Parameters
 
@@ -425,7 +425,7 @@ decode(
 
 Decode a PMTiles archive of vector tiles back to GeoParquet.
 
-Writes one row per feature per tile: the tiled representation, so features are simplified, clipped at tile edges, and repeated at every zoom and in every tile they cross. The columns are `zoom`, `layer`, `mvt_id`, the properties in name order, then `geometry` as lon/lat (`EPSG:4326`) WKB. The output is overwritten if it exists.
+Writes one row per feature per tile: the tiled representation, so features are simplified, clipped at tile edges, and repeated at every zoom and in every tile they cross. The columns are `zoom`, `layer`, `mvt_id`, the properties in name order, then `geometry` as lon/lat (`EPSG:4326`) WKB. The output is overwritten if it exists; the call fails if the output is also an input.
 
 ### Parameters
 

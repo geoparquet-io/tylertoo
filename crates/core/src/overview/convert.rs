@@ -684,6 +684,8 @@ pub struct ConvertOptions {
     /// keep it. A set count also caps the core count the read workers,
     /// in-flight batches and partition wave are sized from. Changes speed
     /// and peak memory only.
+    /// The run caps your count at four times the cores, or 256 if greater,
+    /// and warns when lowering it.
     ///
     /// [`WORKER_THREADS_MAX`]: WORKER_THREADS_MAX
     /// [`resolve_worker_threads`]: resolve_worker_threads
@@ -691,7 +693,7 @@ pub struct ConvertOptions {
         feature = "cli",
         arg(long, value_name = "N", help_heading = "Memory & performance")
     )]
-    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
+    #[cfg_attr(feature = "cli", arg(help = format!("Worker threads for the whole run. Default: every core under `auto` and `speed`, at most {WORKER_THREADS_MAX} under `bounded`; `RAYON_NUM_THREADS` is used when this is unset. The run caps your count at four times the cores, or 256 if greater, and warns when lowering it. The pool is process-wide, so in Python the first call sets it. See <https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory>"), long_help = None))]
     pub workers: Option<usize>,
     /// Bytes of memory the run may use (#876), in place of the detected
     /// figure (the smaller of the cgroup headroom and `MemAvailable`).

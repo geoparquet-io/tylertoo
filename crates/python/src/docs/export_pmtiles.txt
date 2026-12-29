@@ -63,6 +63,8 @@ Args:
         most {const:WORKER_THREADS_MAX} under `"bounded"`. `0` is an error. The pool is
         process-wide, so the first call in a process sets it and later
         calls keep it.
+        The run caps your count at four times the cores, or 256 if greater,
+        and warns when lowering it.
     memory_limit: [Memory limit](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory)
         in bytes, used in place of the detected
         available memory (cgroup limit or `MemAvailable`). It overrides

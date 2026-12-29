@@ -5,7 +5,7 @@ features are simplified, clipped at tile edges, and repeated at
 every zoom and in every tile they cross. The columns are `zoom`,
 `layer`, `mvt_id`, the properties in name order, then `geometry`
 as lon/lat (`EPSG:4326`) WKB. The output is overwritten if it
-exists.
+exists; the call fails if the output is also an input.
 
 Args:
     input: PMTiles archive of vector tiles.
