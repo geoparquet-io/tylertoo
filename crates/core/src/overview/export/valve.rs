@@ -1,4 +1,3 @@
-use super::valve_predict::OutlinesLeft;
 use super::*;
 
 use crate::tile_trace::{pass as trace_pass, Stage};
@@ -294,7 +293,7 @@ fn at_extent(opts: &ExportOptions, extent: u32) -> std::borrow::Cow<'_, ExportOp
 }
 
 /// Of its limit, the size a merge pass aims a tile at.
-pub(super) const AIM: f64 = 0.96;
+const AIM: f64 = 0.96;
 
 /// A tile that fits in less of its limit than this was joined too far, and is
 /// tried again. So is one with room for twice its features.
@@ -306,11 +305,6 @@ const REFILLED: f64 = 0.85;
 /// How much worse outlines compress than attributes: medians of 0.5 to 1.8 on
 /// the tiles of six datasets.
 const OUTLINE_GZIP: f64 = 1.36;
-
-/// The share of a gzipped tile that is outlines, by that of the raw one.
-pub(super) fn gzip_outline_share(raw: f64) -> f64 {
-    raw * OUTLINE_GZIP / (raw * OUTLINE_GZIP + 1.0 - raw)
-}
 
 /// How the size of a tile comes about: the share of its features it may keep,
 /// if outlines stay as they are and each feature has its share of the
@@ -326,7 +320,8 @@ pub(super) fn parts_fit(mvt: &mut TileMvt, opts: &ExportOptions) -> (f64, f64) {
     };
     let raw = share(opts.tile_size_limit, mvt.data.len(), mvt.outline_share);
     let gzip = mvt.data.gzipped(&mvt.gzip_cache).map_or(0, |gz| gz.len());
-    let outlines = gzip_outline_share(mvt.outline_share);
+    let outlines = mvt.outline_share * OUTLINE_GZIP;
+    let outlines = outlines / (outlines + 1.0 - mvt.outline_share);
     let gzip = share(opts.compressed_tile_size_limit, gzip, outlines);
     (raw.0.min(gzip.0), raw.1.max(gzip.1))
 }
@@ -365,12 +360,9 @@ fn few(limit: usize, members: usize) -> usize {
     (limit / 400).max(members / 256).max(1)
 }
 
-/// Outlines of more limits than this are dissolved at once.
-pub(super) const DISSOLVE_FROM: f64 = 0.9;
-
 /// Outlines of more limits than this do not fit on any grid. Halving one saves
 /// a sixth, or a third if they are fine.
-pub(super) const TOO_MUCH_OUTLINE: f64 = 1.4;
+const TOO_MUCH_OUTLINE: f64 = 1.4;
 
 /// So many times [`few`] unions fill a tile whose outlines are one limit, on
 /// a coarser grid: fewer where they are denser.
@@ -524,100 +516,6 @@ fn settled(fitted: Option<&ValvePass<'_>>, (left, size): (f64, f64), keep: usize
     }
 }
 
-/// #768: `ordered` in groups that the piece floor makes one, each of which
-/// stands for a member from here on; `units` then holds them drawn. `None` if
-/// it joins nothing.
-fn floor_pieces(
-    units: &mut Drawn,
-    ordered: &[&Member],
-    tb: &TileBounds,
-    opts: &TileEncoding<'_>,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Option<Vec<Vec<usize>>> {
-    // `Alike` weighs a finer grid on one of 2^16.
-    let grid = u64::from(opts.extent.min(1 << 16));
-    let level = coalesce_valve::Level {
-        keep: ordered.len(),
-        dissolve: true,
-        least: opts.floor.pieces.saturating_mul(grid * grid) >> 24,
-    };
-    let mut alike = coalesce_valve::Alike::of(ordered, &units.geometry, opts.extent);
-    let pieces = units.groups(&mut alike, level);
-    (pieces.len() < ordered.len()).then(|| {
-        let merged = coalesce_valve::Merged::all(ordered, pieces.clone());
-        *units = Drawn::draw(Some(units), &merged, (tb, opts.extent), diagnostics);
-        pieces
-    })
-}
-
-/// What a union of `sample`, a part of a tile, to an eighth of its polygons
-/// leaves of its outlines.
-pub(super) fn outlines_left(
-    sample: &[Member],
-    tb: &TileBounds,
-    extent: u32,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> OutlinesLeft {
-    let mut ordered: Vec<&Member> = sample.iter().collect();
-    ordered.sort_unstable_by_key(|m| m.seq);
-    let units = Drawn::draw(
-        None,
-        &coalesce_valve::Merged::none(&ordered),
-        (tb, extent),
-        diagnostics,
-    );
-    let level = coalesce_valve::Level {
-        keep: ordered.len() / 8,
-        dissolve: true,
-        least: 0,
-    };
-    let mut alike = coalesce_valve::Alike::of(&ordered, &units.geometry, extent);
-    let groups = units.groups(&mut alike, level);
-    let share = groups.len() as f64 / ordered.len() as f64;
-    let merged = coalesce_valve::Merged::all(&ordered, groups);
-    let bytes = |drawn: &Drawn| drawn.geometry.all().len().max(1) as f64;
-    let at = |extent| {
-        bytes(&Drawn::draw(
-            Some(&units),
-            &merged,
-            (tb, extent),
-            diagnostics,
-        ))
-    };
-    let left = at(extent);
-    let power = libm::log(left / bytes(&units)) / libm::log(share);
-    OutlinesLeft {
-        // Nothing joined: no floor would.
-        power: if share < 1.0 {
-            power.clamp(0.1, 1.0)
-        } else {
-            0.5
-        },
-        coarser: (at((extent / 4).max(MIN_VALVE_EXTENT).min(extent)) / left).min(1.0),
-    }
-}
-
-/// The place of each of `ordered` in the order the tile draws them.
-fn draw_ranks(ordered: &[&Member], order: &FeatureOrder) -> Vec<usize> {
-    let mut draw_indices: Vec<usize> = (0..ordered.len()).collect();
-    draw_indices.sort_by_key(|&i| ordered[i].seq);
-    if let FeatureOrder::Column { name, descending } = order {
-        draw_indices
-            .sort_by(|&a, &b| compare_by_feature_order(ordered[a], ordered[b], name, *descending));
-    }
-    let mut draw_rank = vec![0; ordered.len()];
-    for (rank, i) in draw_indices.into_iter().enumerate() {
-        draw_rank[i] = rank;
-    }
-    draw_rank
-}
-
-/// Groups of `pieces` as groups of the members in them.
-fn of_members(groups: Vec<Vec<usize>>, pieces: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let members = |group: Vec<usize>| group.iter().flat_map(|&i| pieces[i].clone()).collect();
-    groups.into_iter().map(members).collect()
-}
-
 /// The merge valve (#745, #939): join the like members of a tile over its
 /// limit, then union neighbours, on a coarser grid if need be, until it fits.
 /// Then join less, if that left much room. See [`coalesce_valve`].
@@ -650,7 +548,16 @@ pub(super) fn merge_to_fit(
     if sort {
         ordered.sort_unstable_by_key(|m| m.seq);
     }
-    let draw_rank = draw_ranks(&ordered, &opts.feature_order);
+    let mut draw_indices: Vec<usize> = (0..ordered.len()).collect();
+    draw_indices.sort_by_key(|&i| ordered[i].seq);
+    if let FeatureOrder::Column { name, descending } = &opts.feature_order {
+        draw_indices
+            .sort_by(|&a, &b| compare_by_feature_order(ordered[a], ordered[b], name, *descending));
+    }
+    let mut draw_rank = vec![0; ordered.len()];
+    for (rank, i) in draw_indices.into_iter().enumerate() {
+        draw_rank[i] = rank;
+    }
     let draw_order = |feats: &mut Vec<&coalesce_valve::Merged<'_>>| {
         feats.sort_unstable_by_key(|m| draw_rank[m.members[0]]);
     };
@@ -680,30 +587,9 @@ pub(super) fn merge_to_fit(
         coalesce_valve::Level {
             keep: keep.max(least).max(few.min(ordered.len() / 4)),
             dissolve: false,
-            least: 0,
         }
     });
     let coarsest = (opts.extent / 4).max(MIN_VALVE_EXTENT).min(opts.extent);
-    let draw_units = || {
-        let mut merged = coalesce_valve::Merged::none(&ordered);
-        merged.iter_mut().for_each(|m| m.source = source.as_ref());
-        let units = Drawn::draw(None, &merged, (tb, opts.extent), diagnostics);
-        source.iter().for_each(coalesce_valve::Source::release);
-        units
-    };
-    // Every member drawn on its own.
-    let dissolves = opts.floor.pieces > 0 && polygons;
-    let mut units = (floor.is_some() || dissolves).then(draw_units);
-    let blank = |units: &Option<Drawn>| units.as_ref().map(|u| u.geometry.blank());
-    let mut blanks = blank(&units);
-    let (outlines, fine) = (units.as_ref()).map_or((0.0, false), |u| u.outlines(gzip_cache, opts));
-    let pieces = (units.as_mut().filter(|_| dissolves))
-        .and_then(|units| floor_pieces(units, &ordered, tb, opts, diagnostics));
-    let first = |piece: &Vec<usize>| ordered[piece[0]];
-    let shown: Vec<&Member> = match &pieces {
-        Some(pieces) => pieces.iter().map(first).collect(),
-        None => ordered.clone(),
-    };
     // How to dissolve a tile first, by the size of its outlines.
     let dissolve = |outlines: f64, fine: bool| {
         let regions = (REGIONS * few as f64 / outlines) as usize;
@@ -712,13 +598,20 @@ pub(super) fn merge_to_fit(
             false if outlines <= TOO_MUCH_OUTLINE => (opts.extent, 3 * few),
             _ => (coarsest, regions),
         };
-        let level = coalesce_valve::Level {
-            keep: few.max(least).min(shown.len()),
-            dissolve: true,
-            least: 0,
-        };
-        (extent, Some(level))
+        let keep = few.max(least).min(ordered.len());
+        let dissolve = true;
+        (extent, Some(coalesce_valve::Level { keep, dissolve }))
     };
+    let draw_units = || {
+        let mut merged = coalesce_valve::Merged::none(&ordered);
+        merged.iter_mut().for_each(|m| m.source = source.as_ref());
+        let units = Drawn::draw(None, &merged, (tb, opts.extent), diagnostics);
+        source.iter().for_each(coalesce_valve::Source::release);
+        units
+    };
+    // Every member drawn on its own.
+    let mut units = floor.map(|_| draw_units());
+    let (outlines, fine) = (units.as_ref()).map_or((0.0, false), |u| u.outlines(gzip_cache, opts));
     let mut alike = None;
     let mut run = |extent, level: Option<coalesce_valve::Level>| {
         let fine = opts.extent;
@@ -731,28 +624,20 @@ pub(super) fn merge_to_fit(
             "merge"
         };
         let traced = trace_pass(kind, count.get(), level.map_or(0, |l| l.keep as u64));
-        let mut merged = match (level, &pieces) {
-            (None, None) => coalesce_valve::Merged::none(&ordered),
-            (None, Some(pieces)) => coalesce_valve::Merged::all(&ordered, pieces.clone()),
-            (Some(level), pieces) => {
+        let mut merged = match level {
+            None => coalesce_valve::Merged::none(&ordered),
+            Some(level) => {
                 let units = units.get_or_insert_with(draw_units);
-                blanks.get_or_insert_with(|| units.geometry.blank());
                 let alike = alike.get_or_insert_with(|| {
-                    coalesce_valve::Alike::of(&shown, &units.geometry, fine)
+                    coalesce_valve::Alike::of(&ordered, &units.geometry, fine)
                 });
                 crate::tile_trace::stage(Stage::Coalesce, || {
-                    let groups = units.groups(alike, level);
-                    let groups = match pieces {
-                        Some(pieces) => of_members(groups, pieces),
-                        None => groups,
-                    };
-                    coalesce_valve::Merged::all(&ordered, groups)
+                    coalesce_valve::Merged::all(&ordered, units.groups(alike, level))
                 })
             }
         };
         merged.iter_mut().for_each(|m| m.source = source.as_ref());
-        let redraw = extent < fine || level.is_some_and(|l| l.dissolve);
-        let dissolved = units.as_ref().filter(|_| redraw);
+        let dissolved = units.as_ref().filter(|_| level.is_some_and(|l| l.dissolve));
         let grid = (tb, extent);
         let drawn = dissolved.map(|u| Drawn::draw(Some(u), &merged, grid, diagnostics));
         let mut feats: Vec<&coalesce_valve::Merged<'_>> = merged.iter().collect();
@@ -772,16 +657,7 @@ pub(super) fn merge_to_fit(
             size: 1.0 / fit,
         }
     };
-    let over = outlines > DISSOLVE_FROM && polygons;
-    let mut pass = if over && (pieces.is_some() || opts.floor.own) {
-        // Its pieces are what is left to draw of its outlines.
-        let level = coalesce_valve::Level {
-            keep: shown.len(),
-            dissolve: true,
-            least: 0,
-        };
-        run(dissolve(outlines, fine).0, Some(level))
-    } else if over {
+    let mut pass = if outlines > 0.9 && polygons {
         let (extent, level) = dissolve(outlines, fine);
         run(extent, level)
     } else {
@@ -796,12 +672,12 @@ pub(super) fn merge_to_fit(
         let now = (left as f64, pass.size);
         let dissolved = pass.level.is_some_and(|l| l.dissolve);
         let beside = !opts.floor.own && !dissolved && count.get() == 1;
-        if pass.size <= 1.0 && (left == shown.len() || beside) {
+        if pass.size <= 1.0 && (left == ordered.len() || beside) {
             break;
         }
         let (share, outlines) = parts_fit(&mut pass.mvt, opts);
         let share = next_share(before, now, share, dissolved);
-        let keep = (now.0 * share).min(shown.len() as f64) as usize;
+        let keep = (now.0 * share).min(ordered.len() as f64) as usize;
         before = Some(now);
         // Where many touch, more are left than it asks for.
         let asked = pass.level.map_or(left, |l| l.keep.min(left));
@@ -814,7 +690,6 @@ pub(super) fn merge_to_fit(
         let mut level = coalesce_valve::Level {
             keep: keep * asked / left,
             dissolve: dissolved,
-            least: 0,
         };
         // It fits, or was filled too far: then between the two.
         if pass.size <= 1.0 || fitted.is_some() {
@@ -850,9 +725,9 @@ pub(super) fn merge_to_fit(
     if pass.size > 1.0 && ordered.iter().any(|m| coalesce_valve::can_join(m)) {
         units.get_or_insert_with(draw_units);
     }
-    let blanks = blanks.or_else(|| blank(&units));
+    let blank = units.as_ref().map(|units| units.geometry.blank());
     let undrawn = |mvt: &TileMvt| {
-        blanks.map_or(0, |blank| {
+        blank.map_or(0, |blank| {
             blank as isize - (mvt.quantized + mvt.unencodable) as isize
         })
     };
@@ -863,11 +738,7 @@ pub(super) fn merge_to_fit(
             return mvt;
         }
         let quiet = crate::diagnostics::Diagnostics::silent();
-        // As `units` holds them.
-        let mut alone = match &pieces {
-            Some(pieces) => coalesce_valve::Merged::all(&ordered, pieces.clone()),
-            None => coalesce_valve::Merged::none(&ordered),
-        };
+        let mut alone = coalesce_valve::Merged::none(&ordered);
         alone.iter_mut().for_each(|m| m.source = source.as_ref());
         let mut feats: Vec<_> = alone.iter().collect();
         draw_order(&mut feats);
@@ -876,17 +747,6 @@ pub(super) fn merge_to_fit(
             Some(units) => units.of(m, opts.extent),
         });
         out.valve.passes += mvt.valve.passes;
-        if pieces.is_some() {
-            out.oversized |= opts.floor.own;
-            out.valve.merged = ordered.len() - alone.len();
-            out.valve.undrawn = undrawn(&out);
-            if opts.feature_id.is_some() {
-                let losses = out.source_losses.iter().map(|&(seq, _)| seq);
-                let kept: HashSet<_> = out.source_ids.iter().copied().chain(losses).collect();
-                feats.retain(|m| kept.contains(&m.target.seq));
-                account_merged_sources(&alone, &feats, &ordered, &mut out);
-            }
-        }
         out
     };
     let over = match pass {
