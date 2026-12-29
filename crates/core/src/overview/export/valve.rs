@@ -135,11 +135,12 @@ pub(super) fn drop_to_fit(
     opts: &TileEncoding<'_>,
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> TileMvt {
+    let encode = |m: &Member| m.encode(tb, opts.extent, diagnostics);
     if opts.floor.drop == 0 || !is_point_like(members) {
-        return drop_members_to_fit(gzip_cache, members, tb, opts, diagnostics);
+        return drop_members_to_fit(gzip_cache, members, opts, encode);
     }
     let kept = kept_at_floor(members, opts.floor.drop);
-    let mut mvt = drop_members_to_fit(gzip_cache, &kept, tb, opts, diagnostics);
+    let mut mvt = drop_members_to_fit(gzip_cache, &kept, opts, |m| encode(m));
     let shed = members.len() - kept.len();
     mvt.valve.dropped += shed;
     mvt.oversized |= shed > 0 && opts.floor.own;
@@ -180,18 +181,18 @@ const FILL: f64 = 0.98;
 
 /// The drop valve: while the tile is over its limit, keep a proportional
 /// count of members and re-encode, and then as many more as there is room for.
-/// [`order_to_drop`] decides which survive.
+/// [`order_to_drop`] decides which survive. If none of those shows, one that
+/// does goes first: a tile that shows nothing is no tile.
 pub(super) fn drop_members_to_fit<M: TileFeature>(
     gzip_cache: &Arc<TileGzipCache>,
     members: &[M],
-    tb: &TileBounds,
     opts: &TileEncoding<'_>,
-    diagnostics: &crate::diagnostics::Diagnostics,
+    encode: impl Fn(&M) -> EncodedFeatureGeometry + Sync,
 ) -> TileMvt {
     let layers = opts.layers;
     let traced = trace_pass("drop", 1, members.len() as u64);
     let (full, fit) = fit_pass(traced, opts, (members.len(), 0), || {
-        build_tile_layers(gzip_cache, layers, members, tb, opts, diagnostics)
+        build_tile_layers_with(gzip_cache, layers, members, opts, &encode)
     });
     if fit >= 1.0 || members.len() <= 1 {
         // One encode, as the merge valve counts a tile that fits at once.
@@ -207,8 +208,9 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
     // Later passes need only the original size for the warning.
     let full_bytes = full.data.len();
     let blank = full.quantized + full.unencodable;
+    let shows = full.features > 0;
     drop(full);
-    let order = order_to_drop(members);
+    let mut order = order_to_drop(members);
     // Features and size in limits: of the smallest that did not fit, and of the
     // tile to write.
     let mut over = (members.len(), 1.0 / fit);
@@ -228,11 +230,19 @@ pub(super) fn drop_members_to_fit<M: TileFeature>(
         let keep = keep.clamp(1, over.0 - 1);
         passes += 1;
         let traced = trace_pass("drop", passes, keep as u64);
-        let kept = keep_first(members, &order, keep);
-        let (shed, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-            build_tile_layers(gzip_cache, layers, &kept, tb, opts, diagnostics)
-        });
-        let last = keep <= 1 || passes == MAX_DROP_PASSES;
+        let build = |order: &[usize]| {
+            let kept = keep_first(members, order, keep);
+            build_tile_layers_with(gzip_cache, layers, &kept, opts, |m| encode(m))
+        };
+        let (mut shed, mut fit) = fit_pass(traced, opts, (keep, 0), || build(&order));
+        if shed.features == 0 && shows {
+            let first = order.iter().position(|&i| encode(&members[i]).shows());
+            order[..=first.unwrap_or(0)].rotate_right(1);
+            passes += 1;
+            let traced = trace_pass("drop", passes, keep as u64);
+            (shed, fit) = fit_pass(traced, opts, (keep, 0), || build(&order));
+        }
+        let last = keep <= 1 || passes >= MAX_DROP_PASSES;
         if fit < 1.0 {
             over = (keep, 1.0 / fit);
         }
@@ -721,6 +731,24 @@ pub(super) fn merge_to_fit(
             blank as isize - (mvt.quantized + mvt.unencodable) as isize
         })
     };
+    // Joined on a coarser grid, or dropped beside a member that does not show,
+    // nothing may be left to see: then drop members of the tile as it was.
+    let shown = |mvt: TileMvt| {
+        if mvt.features > 0 || !mvt.valve.changed() {
+            return mvt;
+        }
+        let quiet = crate::diagnostics::Diagnostics::silent();
+        let mut alone = coalesce_valve::Merged::none(&ordered);
+        alone.iter_mut().for_each(|m| m.source = source.as_ref());
+        let mut feats: Vec<_> = alone.iter().collect();
+        draw_order(&mut feats);
+        let mut out = drop_members_to_fit(gzip_cache, &feats, opts, |m| match &units {
+            None => m.encode(tb, opts.extent, &quiet),
+            Some(units) => units.of(m, opts.extent),
+        });
+        out.valve.passes += mvt.valve.passes;
+        out
+    };
     let over = match pass {
         over if over.size > 1.0 => over,
         ValvePass {
@@ -750,7 +778,7 @@ pub(super) fn merge_to_fit(
                 draw_order(&mut feats);
                 account_merged_sources(&merged, &feats, &ordered, &mut fitted);
             }
-            return fitted;
+            return shown(fitted);
         }
     };
     // Joined as far as it goes and still over.
@@ -764,7 +792,7 @@ pub(super) fn merge_to_fit(
         size,
         ..
     } = over;
-    let mut drawn = drawn.or(units);
+    let drawn = drawn.as_ref().or(units.as_ref());
     let reduced = at_extent(opts, extent);
     let mut passes = count.get();
     let absorbed = ordered.len() - merged.len();
@@ -799,7 +827,7 @@ pub(super) fn merge_to_fit(
             // features. Release them before building their replacement.
             drop(out);
             (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-                build(&kept, &reduced, drawn.as_ref())
+                build(&kept, &reduced, drawn)
             });
             if fit >= 1.0 || keep == 0 {
                 break;
@@ -814,7 +842,7 @@ pub(super) fn merge_to_fit(
             let traced = trace_pass("drop", passes, kept.len() as u64);
             drop(out);
             (out, fit) = fit_pass(traced, opts, (kept.len(), 0), || {
-                build(&kept, &reduced, drawn.as_ref())
+                build(&kept, &reduced, drawn)
             });
         }
         dropped = single.len() - (kept.len() - whole.len());
@@ -831,7 +859,7 @@ pub(super) fn merge_to_fit(
         out = reduce_merged_to_fit(
             gzip_cache,
             &mut kept,
-            (tb, extent, &mut drawn),
+            (tb, extent, drawn),
             (opts, opts.layers),
             diagnostics,
             out,
@@ -860,7 +888,7 @@ pub(super) fn merge_to_fit(
     if opts.feature_id.is_some() {
         account_merged_sources(&merged, &kept, &ordered, &mut fitted);
     }
-    fitted
+    shown(fitted)
 }
 
 /// Re-encode the exhausted merge valve's survivors on coarser grids, then
@@ -868,7 +896,7 @@ pub(super) fn merge_to_fit(
 pub(super) fn reduce_merged_to_fit(
     gzip_cache: &Arc<TileGzipCache>,
     kept: &mut Vec<&coalesce_valve::Merged<'_>>,
-    (tb, extent, drawn): (&TileBounds, u32, &mut Option<Drawn>),
+    (tb, extent, last): (&TileBounds, u32, Option<&Drawn>),
     (opts, layers): (&ExportOptions, &[JoinedLayer]),
     diagnostics: &crate::diagnostics::Diagnostics,
     mut out: TileMvt,
@@ -889,6 +917,7 @@ pub(super) fn reduce_merged_to_fit(
             build_tile_layers_with(gzip_cache, layers, kept, opts, |m| drawn.of(m, opts.extent))
         }
     };
+    let mut drawn: Option<Drawn> = None;
     // The order they draw in.
     let order = kept.clone();
     let mut fit = tile_fit(&mut out, opts).unwrap_or(f64::INFINITY);
@@ -906,13 +935,13 @@ pub(super) fn reduce_merged_to_fit(
         let traced = trace_pass("halve", tally.passes, u64::from(reduced.extent));
         drop(out);
         (out, fit) = fit_pass(traced, &reduced, (kept.len(), 0), || {
-            if let Some(last) = drawn.take() {
+            if let Some(last) = drawn.as_ref().or(last) {
                 kept.sort_unstable_by_key(|m| m.members[0]);
                 let grid = (tb, reduced.extent);
-                *drawn = Some(Drawn::draw(Some(&last), kept, grid, diagnostics));
+                drawn = Some(Drawn::draw(Some(last), kept, grid, diagnostics));
                 kept.clone_from(&order);
             }
-            encode(kept, &reduced, drawn.as_ref())
+            encode(kept, &reduced, drawn.as_ref().or(last))
         });
     }
     while fit < 1.0 && kept.len() > 1 {
@@ -940,7 +969,7 @@ pub(super) fn reduce_merged_to_fit(
         let traced = trace_pass("drop_merged", tally.passes, kept.len() as u64);
         drop(out);
         (out, fit) = fit_pass(traced, &reduced, (kept.len(), 0), || {
-            encode(kept, &reduced, drawn.as_ref())
+            encode(kept, &reduced, drawn.as_ref().or(last))
         });
     }
     tally.over_limit = usize::from(fit < 1.0);

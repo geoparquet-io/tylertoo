@@ -7843,9 +7843,8 @@ mod tests {
     }
 
     /// Two bands whose z0 tiles each fit a 100-byte raw cap alone; the join
-    /// does not, and the joint valve's extent fallback quantizes every
-    /// feature away.
-    fn emptied_join(feature_id: Option<&str>) -> (tempfile::TempDir, PyramidReport) {
+    /// does not, and no feature shows on the joint valve's coarsest grid.
+    fn coarse_join(feature_id: Option<&str>) -> (tempfile::TempDir, PyramidReport) {
         let dir = tempfile::tempdir().unwrap();
         let bands = ["a", "b"].map(|name| {
             let input = dir.path().join(format!("{name}.parquet"));
@@ -7953,7 +7952,7 @@ mod tests {
 
     #[test]
     fn joined_retry_skips_combining_a_replaced_tile() {
-        let (dir, _) = emptied_join(None);
+        let (dir, _) = coarse_join(None);
         let combined = COMBINED_INPUTS.lock().unwrap().clone();
         // Two bands, joined once by the screen to measure it; the merge does
         // not combine it again only to throw it away.
@@ -8070,16 +8069,18 @@ mod tests {
     }
 
     #[test]
-    fn joined_valve_that_empties_a_tile_writes_no_tile() {
-        let (dir, report) = emptied_join(None);
-        // #814: an emptied tile is omitted, never written as a zero-byte body.
-        assert!(!decoded_tiles(&dir.path().join("out.pmtiles")).contains_key(&0));
-        assert_eq!(report.total_tiles, 0, "an omitted tile is not counted");
+    fn joined_valve_keeps_a_feature_that_shows() {
+        let (dir, report) = coarse_join(None);
+        let raw = &decoded_tiles(&dir.path().join("out.pmtiles"))[&0];
+        assert!(raw.len() <= 100, "{}", raw.len());
+        let tile = crate::vector_tile::Tile::decode(raw.as_slice()).unwrap();
+        assert!(tile.layers.iter().any(|l| !l.features.is_empty()));
+        assert_eq!(report.total_tiles, 1);
     }
 
     #[test]
     fn joined_valve_warns_that_source_losses_miss_its_drops() {
-        let (_, report) = emptied_join(Some("id"));
+        let (_, report) = coarse_join(Some("id"));
         assert!(report.diagnostics.iter().any(|d| matches!(
             d,
             crate::diagnostics::Diagnostic::Advisory { message, .. }
