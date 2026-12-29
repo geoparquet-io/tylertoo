@@ -320,8 +320,9 @@ impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::Compression
 #[non_exhaustive] pub enum tylertoo_core::ConfigError
 #[non_exhaustive] pub tylertoo_core::ConfigError::BakeNeedsLocalFile
 pub tylertoo_core::ConfigError::BakeNeedsLocalFile::input: std::path::PathBuf
-#[non_exhaustive] pub tylertoo_core::ConfigError::BakeOverwritesInput
-pub tylertoo_core::ConfigError::BakeOverwritesInput::path: std::path::PathBuf
+#[non_exhaustive] pub tylertoo_core::ConfigError::BakeOverwrites
+pub tylertoo_core::ConfigError::BakeOverwrites::other: std::path::PathBuf
+pub tylertoo_core::ConfigError::BakeOverwrites::path: std::path::PathBuf
 pub tylertoo_core::ConfigError::BakeSharded
 #[non_exhaustive] pub tylertoo_core::ConfigError::BandWithZoomOption
 pub tylertoo_core::ConfigError::BandWithZoomOption::option: &'static str
@@ -2370,7 +2371,7 @@ impl core::marker::Unpin for tylertoo_core::AssignConfig
 impl core::marker::UnsafeUnpin for tylertoo_core::AssignConfig
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::AssignConfig
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::AssignConfig
-pub struct tylertoo_core::BakeReport
+#[non_exhaustive] pub struct tylertoo_core::BakeReport
 pub tylertoo_core::BakeReport::archive: tylertoo_core::BakedArchive
 pub tylertoo_core::BakeReport::output_bytes: u64
 impl core::clone::Clone for tylertoo_core::BakeReport
@@ -2391,7 +2392,7 @@ impl core::marker::Unpin for tylertoo_core::BakeReport
 impl core::marker::UnsafeUnpin for tylertoo_core::BakeReport
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::BakeReport
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::BakeReport
-pub struct tylertoo_core::BakedArchive
+#[non_exhaustive] pub struct tylertoo_core::BakedArchive
 pub tylertoo_core::BakedArchive::length: u64
 pub tylertoo_core::BakedArchive::offset: u64
 impl core::clone::Clone for tylertoo_core::BakedArchive
@@ -3870,8 +3871,6 @@ impl core::marker::Unpin for tylertoo_core::ZoomReport
 impl core::marker::UnsafeUnpin for tylertoo_core::ZoomReport
 impl core::panic::unwind_safe::RefUnwindSafe for tylertoo_core::ZoomReport
 impl core::panic::unwind_safe::UnwindSafe for tylertoo_core::ZoomReport
-pub const tylertoo_core::BAKED_KEY: &str
-pub const tylertoo_core::BAKED_SPEC: &str
 pub const tylertoo_core::USER_WARNING_LOG_TARGET: &str
 pub trait tylertoo_core::Classify
 pub fn tylertoo_core::Classify::kind(&self) -> tylertoo_core::ErrorKind
@@ -3911,7 +3910,6 @@ pub fn tylertoo_core::convert_to_overviews(impl core::convert::AsRef<std::path::
 pub fn tylertoo_core::convert_to_pmtiles(&tylertoo_core::TilesInput, &std::path::Path, &tylertoo_core::TilesOptions) -> core::result::Result<tylertoo_core::TilesOutcome, tylertoo_core::TilesError>
 pub fn tylertoo_core::decode_pmtiles(impl core::convert::AsRef<std::path::Path>, impl core::convert::AsRef<std::path::Path>, &tylertoo_core::DecodeOptions) -> core::result::Result<tylertoo_core::DecodeReport, tylertoo_core::DecodeError>
 pub fn tylertoo_core::export_pmtiles(impl core::convert::AsRef<std::path::Path>, impl core::convert::AsRef<std::path::Path>, &tylertoo_core::ExportOptions) -> core::result::Result<tylertoo_core::ExportReport, tylertoo_core::ExportError>
-pub fn tylertoo_core::locate_baked(impl core::convert::AsRef<std::path::Path>) -> core::result::Result<core::option::Option<tylertoo_core::BakedArchive>, tylertoo_core::BakeError>
 pub fn tylertoo_core::merge_bands(&[tylertoo_core::Band], &std::path::Path) -> core::result::Result<tylertoo_core::PyramidReport, tylertoo_core::PyramidError>
 pub fn tylertoo_core::merge_bands_with_options(&[tylertoo_core::Band], &std::path::Path, &tylertoo_core::BandMergeOptions) -> core::result::Result<tylertoo_core::PyramidReport, tylertoo_core::PyramidError>
 pub fn tylertoo_core::strip(impl core::convert::AsRef<std::path::Path>, impl core::convert::AsRef<std::path::Path>) -> core::result::Result<tylertoo_core::BakeReport, tylertoo_core::BakeError>

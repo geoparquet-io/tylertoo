@@ -38,6 +38,7 @@ use super::convert::{
 use super::export::{write_empty_archive, ExportError, ExportOptions, ExportReport, FeatureOrder};
 use super::properties::{warn_rules_cut_short, PropertyMinZoom, RuledBand};
 use super::writer::{OverviewCodec, WriterError};
+use crate::atomic_output::canonical_key;
 use crate::error::Classify;
 use crate::input_set::ConvertSource;
 use crate::shard::{ShardRole, TileRange};
@@ -1106,7 +1107,7 @@ pub enum TilesError {
     #[error(transparent)]
     LayerColumn(#[from] super::layer_column::LayerColumnError),
     /// Baking the archive into the input ([`TilesOptions::bake`]) failed.
-    #[error("bake failed: {0}")]
+    #[error(transparent)]
     Bake(#[from] crate::baked::BakeError),
     /// One layer of a [`TilesOptions::layer_column`] run failed.
     #[error("layer {layer:?}: {source}")]
@@ -1461,7 +1462,7 @@ pub fn convert_to_pmtiles_observed(
     let bake = options
         .bake
         .as_deref()
-        .map(|target| Ok::<_, TilesError>((bake_source(input, output, target)?, target)))
+        .map(|target| bake_source(input, output, target, options).map(|source| (source, target)))
         .transpose()?;
     let outcome = convert_to_pmtiles_unsummed(input, output, options, observer)?;
     if let Some((source, target)) = bake {
@@ -1479,34 +1480,48 @@ pub fn convert_to_pmtiles_observed(
     Ok(outcome)
 }
 
-/// The GeoParquet file a [`TilesOptions::bake`] copy is made from, checked
-/// before any work: a single local file, distinct from both outputs, whose
-/// bake target can be written.
+/// The GeoParquet file a [`TilesOptions::bake`] copy is made from. Whatever
+/// would fail the bake is refused here, before the tiling.
 fn bake_source<'a>(
     input: &'a TilesInput,
     output: &Path,
     target: &Path,
+    options: &TilesOptions,
 ) -> Result<&'a Path, TilesError> {
     let refuse = |input: &Path| ConfigError::BakeNeedsLocalFile {
         input: input.to_path_buf(),
     };
     let path = match input {
-        TilesInput::Path(p) if p.is_file() && !p.to_string_lossy().contains("://") => p.as_path(),
+        TilesInput::Path(p)
+            if p.is_file() && crate::input::url_scheme(&p.to_string_lossy()).is_none() =>
+        {
+            p.as_path()
+        }
         TilesInput::Path(p)
         | TilesInput::Manifest(p)
         | TilesInput::ManifestIn { manifest: p, .. } => return Err(refuse(p).into()),
     };
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    let key = canonical_key(target);
+    let mask = match &options.convert.mask {
+        Some(super::mask::MaskSource::Path(mask)) => Some(mask.as_path()),
+        _ => None,
     };
-    if same(target, path) || same(target, output) {
-        return Err(ConfigError::BakeOverwritesInput {
+    let other = [path, output]
+        .into_iter()
+        .chain(options.keep_overview.as_deref())
+        .chain(options.convert.save_plan.as_deref())
+        .chain(options.convert.plan.as_deref())
+        .chain(mask)
+        .find(|other| canonical_key(other) == key);
+    if let Some(other) = other {
+        return Err(ConfigError::BakeOverwrites {
             path: target.to_path_buf(),
+            other: other.to_path_buf(),
         }
         .into());
     }
     crate::atomic_output::check_writable(target)?;
+    crate::baked::check_input(path)?;
     Ok(path)
 }
 

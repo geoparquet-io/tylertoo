@@ -228,6 +228,10 @@ impl FileBytes {
         })
     }
 
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     /// Where the archive sits in the file: `(offset, length)`.
     pub(crate) fn window(&self) -> (u64, u64) {
         (self.base, self.len)
@@ -459,6 +463,11 @@ impl ArchiveIndex {
     /// baked into GeoParquet.
     pub fn window(&self) -> (u64, u64) {
         self.src.window()
+    }
+
+    /// The open file the archive is read from.
+    pub(crate) fn file(&self) -> &File {
+        self.src.file()
     }
 
     /// The archive's path, for error messages.

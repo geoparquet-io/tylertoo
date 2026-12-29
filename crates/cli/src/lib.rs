@@ -9,6 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanCount};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, Ordering};
+use tylertoo_core::internal::atomic_output::canonical_key;
 use tylertoo_core::internal::error::{Classify, ErrorKind};
 use tylertoo_core::internal::input::redact_query;
 use tylertoo_core::internal::overview::auto_zoom::MaxZoom;
@@ -97,7 +98,7 @@ enum Command {
     /// The archive goes between the data and the footer, and the footer
     /// gains a `geo:pmtiles` entry that points at it. Parquet readers see
     /// the original GeoParquet; `serve`, `stats`, `decode` and `merge` read
-    /// the tiles. `--strip` gives back the original file, byte for byte.
+    /// the tiles. `--strip` gives back the original file.
     Bake(BakeArgs),
     /// Report per-zoom tile sizes and optional per-layer stats for a PMTiles archive.
     Stats(StatsArgs),
@@ -327,7 +328,7 @@ struct BakeArgs {
     #[arg(short, long, value_name = "OUTPUT")]
     output: PathBuf,
 
-    /// Remove the baked archive instead, giving back the original file.
+    /// Give back the original file by removing the baked archive.
     #[arg(long, conflicts_with = "archive")]
     strip: bool,
 
@@ -1219,6 +1220,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     let named: Vec<&Path> = [output.as_path(), spec.path()]
         .into_iter()
         .chain(args.keep_overview.as_deref())
+        .chain(args.bake.as_deref())
         .chain(args.shard_plan.as_deref())
         .chain(args.tuning.plan_paths())
         .collect();
@@ -1328,7 +1330,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
             TilesOutcome::Layered(report) => {
                 let name = output.file_name().unwrap_or_default().to_string_lossy();
                 print_layered(&report, &spec.label(), &name);
-                say_baked(tiles_options.bake.as_deref(), &output);
+                say_baked(tiles_options.bake.as_deref());
                 if let Some(report_path) = &args.report {
                     write_report(report_path, &*report)?;
                 }
@@ -1402,7 +1404,7 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
         }
     }
 
-    say_baked(tiles_options.bake.as_deref(), &output);
+    say_baked(tiles_options.bake.as_deref());
 
     // The combined report so the one-step run captures both halves the
     // two-step chain would write (`overview --report` + `export-pmtiles
@@ -1414,19 +1416,9 @@ fn run_tiles(args: TilesArgs) -> Result<()> {
     Ok(())
 }
 
-/// The `tiles --bake` line: where the baked copy went and where its
-/// archive sits in it.
-fn say_baked(bake: Option<&Path>, archive: &Path) {
-    let Some(bake) = bake else { return };
-    match tylertoo_core::locate_baked(bake) {
-        Ok(Some(at)) => say!(
-            "✓ Baked {} into {} ({} at byte {})",
-            archive.file_name().unwrap_or_default().to_string_lossy(),
-            bake.display(),
-            HumanBytes(at.length),
-            format_number(at.offset)
-        ),
-        _ => say!("✓ Baked {} into {}", archive.display(), bake.display()),
+fn say_baked(bake: Option<&Path>) {
+    if let Some(bake) = bake {
+        say!("✓ Baked the archive into {}", bake.display());
     }
 }
 
@@ -1865,34 +1857,6 @@ fn run_pyramid(args: PyramidArgs) -> Result<()> {
     Ok(())
 }
 
-/// A path's identity for "is this the same file?", resolved as far as the
-/// filesystem allows.
-///
-/// The file itself need not exist (the output usually does not), so the
-/// *parent* is canonicalized and the file name re-joined — that collapses
-/// `./out.pmtiles`, `dir/../out.pmtiles` and a symlinked directory to one
-/// key. When even the parent cannot be resolved the literal path is the key,
-/// which is what the comparison did before and is never worse.
-fn canonical_key(path: &Path) -> PathBuf {
-    if let Ok(real) = path.canonicalize() {
-        return real;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            match parent.canonicalize() {
-                Ok(real) => real.join(name),
-                Err(_) => path.to_path_buf(),
-            }
-        }
-        _ => path.to_path_buf(),
-    }
-}
-
 /// `--report` preflight (#452): the report is written when the run ends, so
 /// a bad path would otherwise throw the finished run away. It is rewritten
 /// in place, so an existing report must itself be writable. It must not be
@@ -2088,8 +2052,7 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Run `tylertoo decode`: PMTiles → GeoParquet (thin facade over
-/// `tylertoo_core::internal::decode::decode_pmtiles`).
+/// Run `tylertoo bake`, and `bake --strip`.
 fn run_bake(args: &BakeArgs) -> Result<()> {
     config::check_output(&args.output, OutputKind::GeoParquet, args.force)?;
     require_single_local_file(&args.input, "bake")?;
@@ -2112,6 +2075,8 @@ fn run_bake(args: &BakeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Run `tylertoo decode`: PMTiles → GeoParquet (thin facade over
+/// `tylertoo_core::internal::decode::decode_pmtiles`).
 fn run_decode(args: DecodeArgs) -> Result<()> {
     use tylertoo_core::internal::decode::{decode_pmtiles, DecodeOptions};
 
@@ -4348,30 +4313,6 @@ mod tests {
             "flags on overview/export-pmtiles not surfaced on `tiles` — add each \
              to TilesArgs, or to the allow-list with a documented reason: {missing:?}"
         );
-    }
-
-    /// #510 review, S3-7: `merge`'s "input is also the output" guard compared
-    /// raw `PathBuf`s, so `./out.pmtiles` walked straight past it and the run
-    /// overwrote the input it had just read. Spellings of one path must key
-    /// the same.
-    #[test]
-    fn canonical_key_collapses_spellings_of_one_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.pmtiles");
-        std::fs::write(&out, b"x").unwrap();
-
-        let dotted = dir.path().join(".").join("out.pmtiles");
-        let round_trip = dir.path().join("sub").join("..").join("out.pmtiles");
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        assert_eq!(canonical_key(&out), canonical_key(&dotted));
-        assert_eq!(canonical_key(&out), canonical_key(&round_trip));
-
-        // A path that does not exist yet still keys by its canonical parent —
-        // the output usually does not exist when the guard runs.
-        let missing = dir.path().join("new.pmtiles");
-        let missing_dotted = dir.path().join(".").join("new.pmtiles");
-        assert_eq!(canonical_key(&missing), canonical_key(&missing_dotted));
-        assert_ne!(canonical_key(&missing), canonical_key(&out));
     }
 
     /// #510 review, S3-6: an output path in a directory that does not exist is

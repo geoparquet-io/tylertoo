@@ -466,12 +466,12 @@ bake(
 
 Bake a PMTiles archive into a copy of a GeoParquet file.
 
-The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Nothing before the archive moves, so Parquet readers (DuckDB, GDAL, `pyarrow`) see the original GeoParquet, while `stats()`, `decode()`, and `serve()` read the tiles. `strip()` gives back the original file. The output is overwritten if it exists.
+The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Nothing before the archive moves, so Parquet readers (DuckDB, GDAL, `pyarrow`) see the original GeoParquet, while `stats()`, `decode()`, and `serve()` read the tiles. Strip an existing valid archive before baking another. A stale `geo:pmtiles` entry is replaced. The archive is checked before writing. An unreadable or truncated archive raises an error and nothing is written. The output is overwritten if it exists.
 
 ### Parameters
 
 * `geoparquet`: GeoParquet file to copy.
-* `archive`: PMTiles archive to bake in.
+* `archive`: PMTiles archive or baked GeoParquet file. If baked, only its embedded archive is copied.
 * `output`: GeoParquet file to write.
 
 ### Returns
@@ -481,7 +481,7 @@ The archive goes between the data and the footer, and the footer gains a `geo:pm
 ### Raises
 
 * `ValueError`: Not a GeoParquet file, or a file that already holds a baked archive.
-* `RuntimeError`: Not a PMTiles archive, or reading or writing failed.
+* `RuntimeError`: Not a readable PMTiles archive, or reading or writing failed.
 
 ### Example
 
@@ -502,7 +502,7 @@ strip(
 
 Remove the archive baked into a GeoParquet file.
 
-Writes the bytes before the archive, then the footer without its `geo:pmtiles` entry: for a file `bake()` wrote, the original file. The output is overwritten if it exists.
+Writes the bytes before the archive, then the footer without its `geo:pmtiles` entry. For a file `bake()` wrote, this restores the original file byte for byte when its key-value list header uses the shortest Thrift encoding, as Parquet writers do. The output is overwritten if it exists.
 
 ### Parameters
 

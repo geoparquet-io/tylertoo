@@ -268,12 +268,12 @@ fn pyramid_error_to_py(e: PyramidError) -> PyErr {
     to_py(e.kind(), with_sources(&e), Some("pyramid build"))
 }
 
-/// The cause chain is kept, since `DecodeError` leaves it out of its own
-/// `Display` (#396).
 fn bake_error_to_py(e: tylertoo_core::BakeError) -> PyErr {
     to_py(e.kind(), with_sources(&e), Some("bake"))
 }
 
+/// The cause chain is kept, since `DecodeError` leaves it out of its own
+/// `Display` (#396).
 fn decode_error_to_py(e: DecodeError) -> PyErr {
     to_py(e.kind(), with_sources(&e), Some("decode"))
 }

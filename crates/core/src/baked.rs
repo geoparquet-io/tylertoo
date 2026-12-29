@@ -13,20 +13,21 @@
 //! back the original file. PMTiles offsets are relative to the archive's
 //! start, so the archive is copied unchanged and read at `offset + n`.
 //!
-//! This module owns the convention: [`bake`], [`strip`], and [`locate_baked`],
+//! This module owns the convention: [`bake`], [`strip`], and `locate_with`,
 //! which every PMTiles reader in the crate goes through
 //! (`archive_index::FileBytes`).
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::pmtiles_writer::{Header, HEADER_BYTES};
 
 /// The footer key of a baked archive.
-pub const BAKED_KEY: &str = "geo:pmtiles";
+pub(crate) const BAKED_KEY: &str = "geo:pmtiles";
 /// The version of the `geo:pmtiles` convention this crate writes.
-pub const BAKED_SPEC: &str = "0.1.0";
+const BAKED_SPEC: &str = "0.1.0";
 
 const MAGIC: &[u8; 4] = b"PAR1";
 /// `PAR1` at the start, footer length and `PAR1` at the end.
@@ -34,6 +35,7 @@ const TRAILER: u64 = 8;
 
 /// Where a baked archive sits in its GeoParquet file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct BakedArchive {
     /// The archive's first byte, from the start of the file.
     pub offset: u64,
@@ -43,6 +45,7 @@ pub struct BakedArchive {
 
 /// What [`bake`] or [`strip`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct BakeReport {
     /// The archive baked in ([`bake`]) or removed ([`strip`]).
     pub archive: BakedArchive,
@@ -83,7 +86,10 @@ pub enum BakeError {
         reason: String,
     },
     /// The file is Parquet but not GeoParquet: its footer has no `geo` key.
-    #[error("{} is not GeoParquet: its footer has no \"geo\" metadata", path.display())]
+    #[error(
+        "{} has no \"geo\" footer metadata, which a baked file needs; rewrite it with gpio",
+        path.display()
+    )]
     #[non_exhaustive]
     NotGeoParquet {
         /// The file.
@@ -184,20 +190,19 @@ fn read_footer(
     Ok(Footer { thrift, start })
 }
 
-fn key_values(path: &Path, thrift: &[u8]) -> Result<tylertoo_io::FooterKeyValues, BakeError> {
-    tylertoo_io::footer_key_values(thrift)
-        .map_err(|e| BakeError::Footer {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?
-        .ok_or_else(|| BakeError::NotGeoParquet {
-            path: path.to_path_buf(),
-        })
+fn key_values(
+    path: &Path,
+    thrift: &[u8],
+) -> Result<Option<tylertoo_io::FooterKeyValues>, BakeError> {
+    tylertoo_io::footer_key_values(thrift).map_err(|e| BakeError::Footer {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })
 }
 
 /// The archive the `geo:pmtiles` entry `value` points at, checked against
-/// the file: inside `[4, footer start)`, starting with a PMTiles v3 header
-/// whose sections fit inside the declared length.
+/// the file: it ends at the footer and starts with a PMTiles v3 header whose
+/// sections fit inside the declared length.
 fn check_entry(
     path: &Path,
     value: &[u8],
@@ -210,19 +215,27 @@ fn check_entry(
     };
     let json: serde_json::Value =
         serde_json::from_slice(value).map_err(|e| stale(format!("not JSON: {e}")))?;
+    let spec = json
+        .get("spec")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| stale("no string \"spec\"".into()))?;
+    if spec.split('.').next() != Some("0") {
+        return Err(BakeError::Footer {
+            path: path.to_path_buf(),
+            reason: format!(
+                "\"{BAKED_KEY}\" version {spec:?} is not supported; this tylertoo reads 0.x"
+            ),
+        });
+    }
     let field = |name: &str| {
         json.get(name)
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| stale(format!("no integer \"{name}\"")))
     };
     let (offset, length) = (field("offset")?, field("length")?);
-    if offset < 4
-        || offset
-            .checked_add(length)
-            .is_none_or(|end| end > footer_start)
-    {
+    if offset < 4 || offset.checked_add(length) != Some(footer_start) {
         return Err(stale(format!(
-            "bytes {offset}+{length} are not between the data's start and the footer at {footer_start}"
+            "bytes {offset}+{length} do not end at the footer at {footer_start}"
         )));
     }
     if length < HEADER_BYTES as u64 {
@@ -236,6 +249,12 @@ fn check_entry(
         error,
     })?;
     let header = Header::from_bytes(&head).map_err(|e| stale(e.to_string()))?;
+    check_sections(&header, length).map_err(stale)?;
+    Ok(BakedArchive { offset, length })
+}
+
+/// Every section `header` declares ends within the archive's `length` bytes.
+fn check_sections(header: &Header, length: u64) -> Result<(), String> {
     let sections = [
         (
             "root directory",
@@ -248,7 +267,7 @@ fn check_entry(
             header.json_metadata_length,
         ),
         (
-            "leaf directories",
+            "leaf directories section",
             header.leaf_dirs_offset,
             header.leaf_dirs_length,
         ),
@@ -258,14 +277,13 @@ fn check_entry(
             header.tile_data_length,
         ),
     ];
-    for (what, at, len) in sections {
-        if at.checked_add(len).is_none_or(|e| e > length) {
-            return Err(stale(format!(
-                "the archive's {what} runs past its {length} bytes"
-            )));
-        }
+    match sections
+        .into_iter()
+        .find(|(_, at, len)| at.checked_add(*len).is_none_or(|end| end > length))
+    {
+        Some((what, ..)) => Err(format!("the archive's {what} runs past its {length} bytes")),
+        None => Ok(()),
     }
-    Ok(BakedArchive { offset, length })
 }
 
 /// Where the baked archive of the Parquet file of `len` bytes read through
@@ -276,12 +294,7 @@ pub(crate) fn locate_with(
     read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>,
 ) -> Result<Option<BakedArchive>, BakeError> {
     let footer = read_footer(path, len, read_at)?;
-    let Some(kv) =
-        tylertoo_io::footer_key_values(&footer.thrift).map_err(|e| BakeError::Footer {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?
-    else {
+    let Some(kv) = key_values(path, &footer.thrift)? else {
         return Ok(None);
     };
     kv.get(BAKED_KEY)
@@ -308,43 +321,31 @@ fn reader(file: &File) -> impl FnMut(u64, &mut [u8]) -> io::Result<()> + '_ {
     }
 }
 
-/// Where the archive baked into the GeoParquet file at `path` sits, or
-/// `None` when the file holds none.
-///
-/// # Errors
-///
-/// Returns [`BakeError::NotParquet`] for a file that is not Parquet,
-/// [`BakeError::Footer`] for a malformed footer, and
-/// [`BakeError::StaleEntry`] when the `geo:pmtiles` entry does not point at
-/// a PMTiles archive inside the file.
-pub fn locate_baked(path: impl AsRef<Path>) -> Result<Option<BakedArchive>, BakeError> {
-    let path = path.as_ref();
-    let (file, len) = open(path)?;
-    let mut read_at = reader(&file);
-    locate_with(path, len, &mut read_at)
-}
+/// A byte range of an open file, with its path for errors.
+type Part<'a> = (&'a File, &'a Path, Range<u64>);
 
-/// Copy `n` bytes of `src` from its current position into `dst`.
-fn copy_exact(src: &mut File, n: u64, dst: &mut impl Write, path: &Path) -> Result<(), BakeError> {
-    let copied = io::copy(&mut src.take(n), dst).map_err(|error| BakeError::Io {
+fn copy_part((mut src, path, range): Part<'_>, dst: &mut impl Write) -> Result<(), BakeError> {
+    let io = |error| BakeError::Io {
         path: path.to_path_buf(),
         error,
-    })?;
-    if copied != n {
-        return Err(BakeError::Io {
-            path: path.to_path_buf(),
-            error: io::Error::new(io::ErrorKind::UnexpectedEof, "the file shrank while read"),
-        });
+    };
+    let n = range.end - range.start;
+    src.seek(SeekFrom::Start(range.start)).map_err(io)?;
+    if io::copy(&mut src.take(n), dst).map_err(io)? != n {
+        return Err(io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the file shrank while read",
+        )));
     }
     Ok(())
 }
 
-/// Write `prefix` bytes of `src`, then `middle`, then `thrift` and the
-/// Parquet trailer, to `output`, atomically.
+/// Write `data`, then `archive`, then `thrift` and the Parquet trailer, to
+/// `output`, atomically.
 fn write_output(
     output: &Path,
-    src: (&mut File, &Path, u64),
-    middle: Option<(&mut File, &Path, u64)>,
+    data: Part<'_>,
+    archive: Option<Part<'_>>,
     thrift: &[u8],
 ) -> Result<u64, BakeError> {
     let out_io = |error| BakeError::Io {
@@ -357,31 +358,48 @@ fn write_output(
     })?;
     let (file, pending) = crate::atomic_output::create(output).map_err(out_io)?;
     let mut w = io::BufWriter::with_capacity(1 << 20, file);
-    let (src, src_path, prefix) = src;
-    src.seek(SeekFrom::Start(0))
-        .map_err(|error| BakeError::Io {
-            path: src_path.to_path_buf(),
-            error,
-        })?;
-    copy_exact(src, prefix, &mut w, src_path)?;
-    if let Some((archive, archive_path, len)) = middle {
-        archive
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| BakeError::Io {
-                path: archive_path.to_path_buf(),
-                error,
-            })?;
-        copy_exact(archive, len, &mut w, archive_path)?;
+    let mut written = data.2.end + thrift.len() as u64 + TRAILER;
+    copy_part(data, &mut w)?;
+    if let Some(archive) = archive {
+        written += archive.2.end - archive.2.start;
+        copy_part(archive, &mut w)?;
     }
     w.write_all(thrift).map_err(out_io)?;
     w.write_all(&footer_len.to_le_bytes()).map_err(out_io)?;
     w.write_all(MAGIC).map_err(out_io)?;
-    let file = w.into_inner().map_err(|e| out_io(e.into_error()))?;
-    file.sync_all().map_err(out_io)?;
-    let written = file.metadata().map_err(out_io)?.len();
-    drop(file);
+    drop(w.into_inner().map_err(|e| out_io(e.into_error()))?);
     pending.publish().map_err(out_io)?;
     Ok(written)
+}
+
+/// Open the GeoParquet file at `path` for [`bake`]: refused when it is not
+/// GeoParquet or already holds an archive.
+fn open_unbaked(path: &Path) -> Result<(File, Footer, tylertoo_io::FooterKeyValues), BakeError> {
+    let (src, len) = open(path)?;
+    let footer = read_footer(path, len, &mut reader(&src))?;
+    let kv = key_values(path, &footer.thrift)?
+        .filter(|kv| kv.get("geo").is_some())
+        .ok_or_else(|| BakeError::NotGeoParquet {
+            path: path.to_path_buf(),
+        })?;
+    if let Some(value) = kv.get(BAKED_KEY) {
+        match check_entry(path, value, footer.start, &mut reader(&src)) {
+            Ok(_) => {
+                return Err(BakeError::AlreadyBaked {
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(BakeError::StaleEntry { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((src, footer, kv))
+}
+
+/// Whether [`bake`] would take `path` as its GeoParquet input, for a caller
+/// that builds the archive first.
+pub(crate) fn check_input(path: &Path) -> Result<(), BakeError> {
+    open_unbaked(path).map(drop)
 }
 
 /// Bake the PMTiles archive at `archive` into a copy of `geoparquet`.
@@ -389,7 +407,7 @@ fn write_output(
 /// The copy, written to `output`, is the input's bytes up to its footer,
 /// then the archive, then the input's footer with a `geo:pmtiles` entry
 /// appended. A stale `geo:pmtiles` entry (one that points at no archive) is
-/// replaced.
+/// replaced. `archive` may be a baked file: only the archive in it is copied.
 ///
 /// # Errors
 ///
@@ -411,29 +429,27 @@ pub fn bake(
 ) -> Result<BakeReport, BakeError> {
     let (geoparquet, archive, output) = (geoparquet.as_ref(), archive.as_ref(), output.as_ref());
     crate::atomic_output::check_writable(output)?;
-    // The whole archive is validated (header, directories, metadata), not
-    // just its magic: a baked file is only as good as what it carries.
-    crate::archive_index::ArchiveIndex::open(archive)?;
-    let (mut src, len) = open(geoparquet)?;
-    let footer = read_footer(geoparquet, len, &mut reader(&src))?;
-    let kv = key_values(geoparquet, &footer.thrift)?;
-    if kv.get("geo").is_none() {
-        return Err(BakeError::NotGeoParquet {
-            path: geoparquet.to_path_buf(),
-        });
-    }
-    if let Some(value) = kv.get(BAKED_KEY) {
-        match check_entry(geoparquet, value, footer.start, &mut reader(&src)) {
-            Ok(_) => {
-                return Err(BakeError::AlreadyBaked {
-                    path: geoparquet.to_path_buf(),
-                })
-            }
-            Err(BakeError::StaleEntry { .. }) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let (mut tiles, archive_len) = open(archive)?;
+    let index = crate::archive_index::ArchiveIndex::open(archive)?;
+    bake_index(geoparquet, &index, output)
+}
+
+/// [`bake`] from the archive `index` holds open: its path may name a newer
+/// file by now, which the index's window does not fit.
+fn bake_index(
+    geoparquet: &Path,
+    index: &crate::archive_index::ArchiveIndex,
+    output: &Path,
+) -> Result<BakeReport, BakeError> {
+    let archive = index.path();
+    // `archive` may itself be a baked file: the window is the archive in it.
+    let (archive_start, archive_len) = index.window();
+    check_sections(index.header(), archive_len).map_err(|reason| {
+        crate::Error::from(crate::ArchiveError::Header(format!(
+            "{}: {reason}",
+            archive.display()
+        )))
+    })?;
+    let (src, footer, kv) = open_unbaked(geoparquet)?;
     let baked = BakedArchive {
         offset: footer.start,
         length: archive_len,
@@ -451,8 +467,12 @@ pub fn bake(
     );
     let output_bytes = write_output(
         output,
-        (&mut src, geoparquet, footer.start),
-        Some((&mut tiles, archive, archive_len)),
+        (&src, geoparquet, 0..footer.start),
+        Some((
+            index.file(),
+            archive,
+            archive_start..archive_start + archive_len,
+        )),
         &thrift,
     )?;
     Ok(BakeReport {
@@ -481,27 +501,17 @@ pub fn bake(
 pub fn strip(baked: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<BakeReport, BakeError> {
     let (baked, output) = (baked.as_ref(), output.as_ref());
     crate::atomic_output::check_writable(output)?;
-    let (mut src, len) = open(baked)?;
+    let (src, len) = open(baked)?;
     let footer = read_footer(baked, len, &mut reader(&src))?;
     let kv = key_values(baked, &footer.thrift)?;
-    let value = kv.get(BAKED_KEY).ok_or_else(|| BakeError::NotBaked {
+    let not_baked = || BakeError::NotBaked {
         path: baked.to_path_buf(),
-    })?;
+    };
+    let kv = kv.ok_or_else(not_baked)?;
+    let value = kv.get(BAKED_KEY).ok_or_else(not_baked)?;
     let archive = check_entry(baked, value, footer.start, &mut reader(&src))?;
-    // The data must end where the archive starts: anything else between
-    // the archive and the footer would be cut off with it.
-    if archive.offset + archive.length != footer.start {
-        return Err(BakeError::StaleEntry {
-            path: baked.to_path_buf(),
-            reason: format!(
-                "the archive ends at byte {}, not at the footer ({})",
-                archive.offset + archive.length,
-                footer.start
-            ),
-        });
-    }
     let thrift = kv.rewrite(&footer.thrift, |e| e.key != BAKED_KEY, &[]);
-    let output_bytes = write_output(output, (&mut src, baked, archive.offset), None, &thrift)?;
+    let output_bytes = write_output(output, (&src, baked, 0..archive.offset), None, &thrift)?;
     Ok(BakeReport {
         archive,
         output_bytes,
@@ -511,6 +521,12 @@ pub fn strip(baked: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<BakeRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locate_baked(path: &Path) -> Result<Option<BakedArchive>, BakeError> {
+        let (file, len) = open(path)?;
+        let mut read_at = reader(&file);
+        locate_with(path, len, &mut read_at)
+    }
 
     /// A GeoParquet file of `n` points.
     fn geoparquet(dir: &Path, n: usize) -> PathBuf {
@@ -704,7 +720,7 @@ mod tests {
         let a = report.archive;
         assert_eq!(
             check(&format!(
-                "{{\"offset\":{},\"length\":{}}}",
+                "{{\"spec\":\"0.1.0\",\"offset\":{},\"length\":{}}}",
                 a.offset, a.length
             ))
             .unwrap(),
@@ -712,21 +728,153 @@ mod tests {
         );
         for bad in [
             "not json".to_owned(),
-            "{\"offset\":4}".to_owned(),
-            format!("{{\"offset\":{},\"length\":{}}}", a.offset, a.length + 1),
-            format!("{{\"offset\":0,\"length\":{}}}", a.length),
+            format!("{{\"offset\":{},\"length\":{}}}", a.offset, a.length),
+            "{\"spec\":\"0.1.0\",\"offset\":4}".to_owned(),
             format!(
-                "{{\"offset\":{},\"length\":{}}}",
+                "{{\"spec\":\"0.1.0\",\"offset\":{},\"length\":{}}}",
+                a.offset,
+                a.length + 1
+            ),
+            format!(
+                "{{\"spec\":\"0.1.0\",\"offset\":0,\"length\":{}}}",
+                a.length
+            ),
+            format!(
+                "{{\"spec\":\"0.1.0\",\"offset\":{},\"length\":{}}}",
                 a.offset + 1,
                 a.length - 1
             ),
-            format!("{{\"offset\":{},\"length\":{}}}", u64::MAX, 2),
-            format!("{{\"offset\":{},\"length\":100}}", a.offset),
+            format!(
+                "{{\"spec\":\"0.1.0\",\"offset\":{},\"length\":{}}}",
+                u64::MAX,
+                2
+            ),
+            format!(
+                "{{\"spec\":\"0.1.0\",\"offset\":{},\"length\":100}}",
+                a.offset
+            ),
         ] {
             assert!(
                 matches!(check(&bad), Err(BakeError::StaleEntry { .. })),
                 "{bad}"
             );
+        }
+        // A later major version may give `offset` another meaning.
+        let next = format!(
+            "{{\"spec\":\"1.0.0\",\"offset\":{},\"length\":{}}}",
+            a.offset, a.length
+        );
+        assert!(matches!(check(&next), Err(BakeError::Footer { .. })));
+    }
+
+    /// A tool that appends rows writes them, and a new footer that keeps the
+    /// entry, after the archive, which no longer matches the data.
+    #[test]
+    fn an_archive_with_data_after_it_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gpq, tiles) = (geoparquet(dir.path(), 10), archive(dir.path()));
+        let baked = dir.path().join("baked.parquet");
+        let report = bake(&gpq, &tiles, &baked).unwrap();
+        let mut bytes = std::fs::read(&baked).unwrap();
+        let end = (report.archive.offset + report.archive.length) as usize;
+        bytes.splice(end..end, [7; 100]);
+        let appended = dir.path().join("appended.parquet");
+        std::fs::write(&appended, bytes).unwrap();
+        let out = dir.path().join("out.parquet");
+        for stale in [
+            locate_baked(&appended).map(drop),
+            strip(&appended, &out).map(drop),
+        ] {
+            assert!(matches!(stale, Err(BakeError::StaleEntry { .. })));
+        }
+        let report = bake(&appended, &tiles, &out).unwrap();
+        assert_eq!(locate_baked(&out).unwrap(), Some(report.archive));
+    }
+
+    /// A rebuild may rename a new archive into place while `bake` runs.
+    #[test]
+    fn an_archive_replaced_while_baking_is_copied_as_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gpq, tiles) = (geoparquet(dir.path(), 10), archive(dir.path()));
+        let old = std::fs::read(&tiles).unwrap();
+        let index = crate::archive_index::ArchiveIndex::open(&tiles).unwrap();
+        let newer = dir.path().join("newer.pmtiles");
+        std::fs::write(&newer, vec![7; old.len() * 2]).unwrap();
+        std::fs::rename(&newer, &tiles).unwrap();
+        let out = dir.path().join("baked.parquet");
+        let at = bake_index(&gpq, &index, &out).unwrap().archive.offset as usize;
+        assert_eq!(std::fs::read(&out).unwrap()[at..at + old.len()], old);
+    }
+
+    /// Native geometry columns tile without `geo` metadata, but §14.1 of the
+    /// spec needs it in a baked file.
+    #[test]
+    fn a_file_without_geo_metadata_is_refused_by_that_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/invariants/geoparquet2-native.parquet");
+        let err = bake(native, archive(dir.path()), dir.path().join("o")).unwrap_err();
+        assert!(matches!(err, BakeError::NotGeoParquet { .. }), "{err}");
+        assert!(err.to_string().contains("no \"geo\" footer metadata"));
+    }
+
+    /// `ArchiveIndex` opens a baked file as the archive it carries, so `bake`
+    /// takes one too, and must copy that archive, not the whole Parquet file.
+    #[test]
+    fn baking_from_a_baked_file_copies_only_its_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gpq, tiles) = (geoparquet(dir.path(), 200), archive(dir.path()));
+        let baked = dir.path().join("baked.parquet");
+        bake(&gpq, &tiles, &baked).unwrap();
+        let again = dir.path().join("again.parquet");
+        bake(&gpq, &baked, &again).unwrap();
+        assert_eq!(
+            std::fs::read(&again).unwrap(),
+            std::fs::read(&baked).unwrap()
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        /// Whatever `bake` accepts, readers find: a truncated archive or one
+        /// with a damaged header is refused, and leaves no output.
+        #[test]
+        fn a_baked_archive_is_always_readable(
+            section in 0usize..8,
+            value in proptest::prelude::prop_oneof![
+                0u64..4096,
+                proptest::prelude::any::<u64>(),
+            ],
+            damage in proptest::prelude::any::<bool>(),
+            keep in proptest::prelude::any::<proptest::sample::Index>(),
+            truncate in proptest::prelude::any::<bool>(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (gpq, tiles) = (geoparquet(dir.path(), 10), archive(dir.path()));
+            let mut bytes = std::fs::read(&tiles).unwrap();
+            if damage {
+                let at = 8 + 8 * section;
+                bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            if truncate {
+                bytes.truncate(keep.index(bytes.len()));
+            }
+            std::fs::write(&tiles, &bytes).unwrap();
+            let out = dir.path().join("baked.parquet");
+            match bake(&gpq, &tiles, &out) {
+                Ok(report) => {
+                    let found = locate_baked(&out);
+                    proptest::prop_assert_eq!(found.unwrap(), Some(report.archive));
+                    let whole = std::fs::read(&out).unwrap();
+                    let at = report.archive.offset as usize;
+                    proptest::prop_assert_eq!(&whole[at..at + bytes.len()], &bytes[..]);
+                }
+                Err(_) => {
+                    proptest::prop_assert!(!out.exists());
+                    proptest::prop_assert!(damage || truncate, "an intact archive was refused");
+                }
+            }
         }
     }
 }

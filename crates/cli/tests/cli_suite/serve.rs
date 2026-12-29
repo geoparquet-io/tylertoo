@@ -463,3 +463,35 @@ fn keep_alive_requests_are_not_held_for_the_poll() {
         start.elapsed()
     );
 }
+
+/// A baked GeoParquet file is served as the archive in it: ranges count from
+/// the archive's first byte, and neither the rows nor the footer are reachable.
+#[test]
+fn serves_the_archive_of_a_baked_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.pmtiles");
+    write_archive(&archive, 7);
+    let baked = dir.path().join("demo.parquet");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/streaming/multi-rowgroup-small.parquet");
+    tylertoo_core::bake(source, &archive, &baked).unwrap();
+    let addr = spawn(&baked, &[]);
+
+    let bytes = std::fs::read(&archive).unwrap();
+    let len = bytes.len();
+    assert_eq!(get(&addr, "/demo.pmtiles", "").2, bytes);
+    let (code, head, body) = get(&addr, "/demo.pmtiles", "Range: bytes=0-126\r\n");
+    assert_eq!((code, &body[..]), (206, &bytes[..127]));
+    assert!(head.contains(&format!("content-range: bytes 0-126/{len}")));
+    let (_, _, body) = get(&addr, "/demo.pmtiles", "Range: bytes=-10\r\n");
+    assert_eq!(body, bytes[len - 10..]);
+    let past = format!("Range: bytes={len}-\r\n");
+    assert_eq!(get(&addr, "/demo.pmtiles", &past).0, 416);
+
+    let index = ArchiveIndex::open(&archive).unwrap();
+    let tile = index.find(2, 3, 1).unwrap().unwrap();
+    assert_eq!(
+        get(&addr, "/demo/2/3/1.mvt", "").2,
+        index.read_range(tile).unwrap()
+    );
+}

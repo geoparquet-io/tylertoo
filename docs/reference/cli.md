@@ -280,7 +280,7 @@ A source property named `zoom`, `layer`, `mvt_id`, or `geometry` is an error.
 
 Bake a PMTiles archive into a GeoParquet file, or strip it back out.
 
-The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Parquet readers see the original GeoParquet; `serve`, `stats`, `decode` and `merge` read the tiles. `--strip` gives back the original file, byte for byte.
+The archive goes between the data and the footer, and the footer gains a `geo:pmtiles` entry that points at it. Parquet readers see the original GeoParquet; `serve`, `stats`, `decode` and `merge` read the tiles. `--strip` gives back the original file.
 
 ```text
 tylertoo bake [OPTIONS] --output <OUTPUT> <GEOPARQUET> [ARCHIVE]
@@ -298,7 +298,7 @@ tylertoo bake [OPTIONS] --output <OUTPUT> <GEOPARQUET> [ARCHIVE]
 | Option | Description |
 | --- | --- |
 | <a id="option-output"></a>`-o`, `--output <OUTPUT>` | Output GeoParquet file. |
-| <a id="option-strip"></a>`--strip` | Remove the baked archive instead, giving back the original file. |
+| <a id="option-strip"></a>`--strip` | Give back the original file by removing the baked archive. |
 | `-f`, `--force` | Overwrite the output if it exists. |
 
 ## `tylertoo stats`

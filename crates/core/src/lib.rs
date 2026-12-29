@@ -210,9 +210,7 @@ pub use decode::{decode_pmtiles, DecodeError, DecodeOptions, DecodeReport};
 // Shared: option validation, diagnostics, errors and their classifier.
 pub use archive_index::ArchiveError;
 pub use atomic_output::OutputNotWritable;
-pub use baked::{
-    bake, locate_baked, strip, BakeError, BakeReport, BakedArchive, BAKED_KEY, BAKED_SPEC,
-};
+pub use baked::{bake, strip, BakeError, BakeReport, BakedArchive};
 pub use compression::Compression;
 pub use diagnostics::{
     AccountingError, CoveringWarning, CrsWarning, Diagnostic, PolygonRepairKind, RangeContext,

@@ -1155,8 +1155,8 @@ of `geo:overviews` (§3.7). This section specifies version `0.1.0`.
 PAR1 | row groups, page indexes | PMTiles v3 archive | FileMetaData | footer length | PAR1
 ```
 
-- The archive MUST lie between the last byte any `FileMetaData` offset
-  addresses and the start of the footer. No offset of the original file
+- The archive MUST lie between the last data byte and the footer, ending
+  at the footer. No offset of the original file
   moves: a reader that follows the footer reads the GeoParquet file as
   if the archive were absent.
 - The archive MUST be a complete PMTiles v3 archive, copied byte for byte.
@@ -1191,16 +1191,28 @@ encoding, as Parquet writers do.
 
 ### 14.3 Reader validation (normative)
 
+`spec` is a string `MAJOR.MINOR.PATCH`: three numbers, with no pre-release
+or build suffix. An entry without `spec` is stale.
+
+- A reader of 0.1 MUST refuse an entry whose MAJOR is not 0, reporting an
+  error rather than treating it as stale. A writer MUST NOT replace such
+  an entry.
+- A reader of 0.1 reads later 0.x entries. A later 0.x MUST NOT change the
+  meaning of what 0.1 defines.
+- Readers MUST ignore members they do not recognize.
+
 A reader MUST use the archive only when all of these hold, and MUST
 otherwise treat the file as carrying no archive:
 
-1. `offset >= 4` and `offset + length` is at most the footer's first byte.
+1. `offset >= 4` and `offset + length` equals the footer's first byte.
 2. `length >= 127`, and the archive's first 127 bytes are a PMTiles v3 header.
 3. Every section the header declares (root directory, metadata, leaf
    directories, tile data) ends within `length`.
 
 A tool that rewrites a file's data while copying its footer metadata
 can leave a `geo:pmtiles` entry whose offset no longer addresses an archive.
+A tool that appends rows after the archive while keeping the entry also
+leaves a stale entry.
 These checks make such a stale entry harmless. A writer that bakes a new
 archive into a file with a stale entry MUST replace the entry.
 
@@ -1211,6 +1223,9 @@ archive. `tylertoo tiles --bake PATH` writes a baked copy of its input at
 `PATH`. `stats`, `decode`, `merge`, and `serve` read a baked file like the
 archive it carries; `serve` serves the embedded range as `/{name}.pmtiles`.
 `pyramid` treats a baked file as GeoParquet input.
+
+tylertoo's archive readers report an error for a file with a stale entry;
+its GeoParquet readers ignore the entry.
 
 ---
 

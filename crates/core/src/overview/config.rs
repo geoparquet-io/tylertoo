@@ -289,12 +289,18 @@ pub enum ConfigError {
         /// The input.
         input: PathBuf,
     },
-    /// `--bake` would overwrite the input or the archive.
-    #[error("--bake {} would overwrite the input or the archive; name another file", path.display())]
+    /// `--bake` names a file the run reads or writes.
+    #[error(
+        "--bake {} is the same file as {}; the baked copy would overwrite it",
+        path.display(),
+        other.display()
+    )]
     #[non_exhaustive]
-    BakeOverwritesInput {
+    BakeOverwrites {
         /// The bake target.
         path: PathBuf,
+        /// The input, or the run's other output.
+        other: PathBuf,
     },
     /// `--bake` on a shard job: a shard's archive holds part of the tiles.
     #[error(
