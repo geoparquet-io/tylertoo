@@ -76,31 +76,6 @@ impl CoveringSpec {
             ymax_path,
         }
     }
-
-    /// Convert a column path to a dotted string for matching against Parquet column paths.
-    fn path_to_string(path: &[String]) -> String {
-        path.join(".")
-    }
-
-    /// Get the dotted xmin column path.
-    pub fn xmin_column(&self) -> String {
-        Self::path_to_string(&self.xmin_path)
-    }
-
-    /// Get the dotted ymin column path.
-    pub fn ymin_column(&self) -> String {
-        Self::path_to_string(&self.ymin_path)
-    }
-
-    /// Get the dotted xmax column path.
-    pub fn xmax_column(&self) -> String {
-        Self::path_to_string(&self.xmax_path)
-    }
-
-    /// Get the dotted ymax column path.
-    pub fn ymax_column(&self) -> String {
-        Self::path_to_string(&self.ymax_path)
-    }
 }
 
 /// Bounding box for a single row group.
@@ -340,6 +315,10 @@ pub(crate) fn bounds_from_resolved(
         let columns = metadata.file_metadata().schema_descr().columns();
         columns.iter().position(|c| c.path().parts() == [name])
     });
+    // A point has no width to cross the antimeridian with.
+    let points = descriptor
+        .declared_geometry_types()
+        .is_some_and(|types| !types.is_empty() && types.iter().all(|t| t.starts_with("Point")));
 
     // Extract bounds for each row group
     let mut bounds = Vec::with_capacity(num_row_groups);
@@ -354,7 +333,13 @@ pub(crate) fn bounds_from_resolved(
             continue;
         }
 
-        bounds.push(covering_bounds(rg, rg_idx, indices, geometry, descriptor));
+        bounds.push(covering_bounds(
+            rg,
+            rg_idx,
+            indices,
+            (geometry, points),
+            descriptor,
+        ));
     }
 
     bounds
@@ -370,7 +355,7 @@ fn covering_bounds(
     rg: &tylertoo_io::RowGroupMetaData,
     rg_idx: usize,
     indices: BboxColumnIndices,
-    geometry: Option<usize>,
+    (geometry, points): (Option<usize>, bool),
     descriptor: &crate::resolved_schema::ResolvedSchema,
 ) -> Option<RowGroupBounds> {
     let nulls = |col: usize| {
@@ -409,9 +394,10 @@ fn covering_bounds(
     let world = crate::overview::convert::crs_coordinate_range(descriptor.crs()?).max_x;
     let some_cross = west_max > east || west > east_min;
     // shortcut: a crossing row that covers over three quarters of the world can
-    // hide from this, and any in a reprojected part; read the covering's rows
+    // hide from this, and any in a reprojected part. Statistics cannot tell it
+    // from ordinary neighbors: read the covering's rows, in nearly every group,
     // if a file has one.
-    let may_cross = !descriptor.reprojects() && west_max - east_min > world / 2.0;
+    let may_cross = !points && !descriptor.reprojects() && west_max - east_min > world / 2.0;
     if west <= east && (some_cross || may_cross) {
         if descriptor.reprojects() {
             return None;
@@ -806,21 +792,6 @@ mod tests {
                 .expect("geom_shape declares a covering");
             assert_eq!(spec.xmin_path, vec!["g", "xmin"]);
         }
-    }
-
-    #[test]
-    fn test_covering_spec_column_paths() {
-        let spec = CoveringSpec::new(
-            vec!["bbox".to_string(), "xmin".to_string()],
-            vec!["bbox".to_string(), "ymin".to_string()],
-            vec!["bbox".to_string(), "xmax".to_string()],
-            vec!["bbox".to_string(), "ymax".to_string()],
-        );
-
-        assert_eq!(spec.xmin_column(), "bbox.xmin");
-        assert_eq!(spec.ymin_column(), "bbox.ymin");
-        assert_eq!(spec.xmax_column(), "bbox.xmax");
-        assert_eq!(spec.ymax_column(), "bbox.ymax");
     }
 
     // -------------------------------------------------------------------------

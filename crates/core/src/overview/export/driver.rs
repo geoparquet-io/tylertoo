@@ -150,7 +150,7 @@ pub(super) fn checkpoint_if_due(
     log::info!(target: LOG_TARGET,
         "[export] checkpoint written: zooms {}..={zoom} salvageable at {} ({:.2}s)",
         ckpt.coarsest_zoom,
-        writer.salvage_path().unwrap_or(ckpt.output_path).display(),
+        crate::input::redact_path(writer.salvage_path().unwrap_or(ckpt.output_path)),
         dur.as_secs_f64(),
     );
     Ok(())

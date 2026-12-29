@@ -2665,7 +2665,7 @@ pub(crate) fn write_plan_streaming(
             if e.kind() != std::io::ErrorKind::NotFound {
                 diagnostics.warn(format!(
                     "could not remove the empty convert plan {}: {e}",
-                    path.display()
+                    crate::input::redact_path(&path)
                 ));
             }
         }
@@ -2898,7 +2898,7 @@ fn run_pass1_and_assign(
         log::info!(
             "[convert] saved the convert plan to {} ({bytes} bytes: {num_rows} row(s), \
              {} level(s)) — re-run with --plan to skip pass 1 and the assignment",
-            path.display(),
+            crate::input::redact_path(path),
             tables.level_specs.len(),
         );
     }
@@ -3004,7 +3004,7 @@ fn load_plan_state(
             "--plan: {} does not match this run's input: the plan holds {} winner-table \
              row(s) but the row group(s) this run will read hold {will_stream} row(s). \
              Re-run without --plan (add --save-plan to write a fresh one).",
-            path.display(),
+            crate::input::redact_path(path),
             plan.min_levels.len(),
         )));
     }
@@ -3025,7 +3025,7 @@ fn load_plan_state(
             return Err(super::convert::InvalidOption::plan(format!(
                 "--plan: {} has cluster entries carrying {got} aggregate(s) but this run \
                  declares {want} --accumulate spec(s)",
-                path.display(),
+                crate::input::redact_path(path),
             )));
         }
         super::convert::refuse_sum_overflow(tables, descriptor, options)?;
@@ -3033,7 +3033,7 @@ fn load_plan_state(
     if plan.counts.len() != plan.level_specs.len() || plan.finest >= plan.level_specs.len() {
         return Err(super::convert::InvalidOption::plan(format!(
             "--plan: {} has an inconsistent level plan ({} spec(s), {} count(s), finest {})",
-            path.display(),
+            crate::input::redact_path(path),
             plan.level_specs.len(),
             plan.counts.len(),
             plan.finest,
@@ -3042,7 +3042,7 @@ fn load_plan_state(
     log::info!(
         "[convert] loaded the convert plan from {} — pass 1 and the level assignment are \
          skipped ({} feature(s) from {} row(s), {} level(s), ranking {:?}, {:.0}% points)",
-        path.display(),
+        crate::input::redact_path(path),
         totals.n_features,
         totals.n_rows,
         plan.level_specs.len(),
@@ -3873,10 +3873,11 @@ pub(super) fn preflight_profile_json_path(diagnostics: &crate::diagnostics::Diag
         // gets a fresh sink and reports its own profile failure.
         diagnostics.warn(format!(
             "[profile] ################################################\n\
-             [profile] TYLERTOO_PROFILE_JSON={path:?} is NOT WRITABLE: {e}\n\
+             [profile] TYLERTOO_PROFILE_JSON={:?} is NOT WRITABLE: {e}\n\
              [profile] Profiling data for THIS RUN will be LOST — the \
              conversion will still proceed and complete normally.\n\
-             [profile] ################################################"
+             [profile] ################################################",
+            crate::input::redact_path(path)
         ));
     }
 }
@@ -4141,13 +4142,15 @@ fn append_profile_line(
         Ok(mut f) => {
             if let Err(e) = f.write_all(line.as_bytes()) {
                 diagnostics.warn(format!(
-                    "[profile] TYLERTOO_PROFILE_JSON write to {path:?} failed: {e}"
+                    "[profile] TYLERTOO_PROFILE_JSON write to {:?} failed: {e}",
+                    crate::input::redact_path(path)
                 ));
             }
         }
         Err(e) => {
             diagnostics.warn(format!(
-                "[profile] TYLERTOO_PROFILE_JSON open {path:?} failed: {e}"
+                "[profile] TYLERTOO_PROFILE_JSON open {:?} failed: {e}",
+                crate::input::redact_path(path)
             ));
         }
     }
@@ -4479,7 +4482,7 @@ pub(super) fn write_export_profile_json(
         "timestamp": timestamp,
         "run_id": profile_run_id(),
         "phase": "export",
-        "output": inputs.output.display().to_string(),
+        "output": crate::input::redact_path(inputs.output),
         "layer": inputs.layer_name,
         "export": {
             "phase_walls": {

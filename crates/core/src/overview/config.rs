@@ -83,7 +83,10 @@ impl std::fmt::Display for OutputKind {
 pub enum ConfigError {
     /// The output path is an existing directory (#427, #551). The final
     /// rename can never replace one, `--force` or not.
-    #[error("{} is a directory; the output must be a {kind} file path", path.display())]
+    #[error(
+        "{} is a directory; the output must be a {kind} file path",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     OutputIsDirectory {
         /// The output path.
@@ -92,7 +95,7 @@ pub enum ConfigError {
         kind: OutputKind,
     },
     /// The output exists and overwriting it was not asked for (#427, #551).
-    #[error("{} exists (use --force to overwrite){}", path.display(), if matches!(kind, OutputKind::ShardPlan) { ". Every job of a fleet must be given the SAME shard plan, so replacing one mid-build silently re-cuts the tile space." } else { "" })]
+    #[error("{} exists (use --force to overwrite){}", crate::input::redact_path(path), if matches!(kind, OutputKind::ShardPlan) { ". Every job of a fleet must be given the SAME shard plan, so replacing one mid-build silently re-cuts the tile space." } else { "" })]
     #[non_exhaustive]
     OutputExists {
         /// What the existing output represents.
@@ -104,8 +107,8 @@ pub enum ConfigError {
     /// twice. No option permits it.
     #[error(
         "{option} {} is the same file as {other} {}: {}. Give {option} another path",
-        path.display(),
-        other_path.display(),
+        crate::input::redact_path(path),
+        crate::input::redact_path(other_path),
         if *read { "the run reads it, and would overwrite it" } else { "one would overwrite the other" }
     )]
     #[non_exhaustive]
@@ -125,8 +128,8 @@ pub enum ConfigError {
     #[error(
         "{option} {} is among the files of {owner} {}, which the run replaces or removes. Give \
          {option} another path",
-        path.display(),
-        dir.display()
+        crate::input::redact_path(path),
+        crate::input::redact_path(dir)
     )]
     #[non_exhaustive]
     PathInDirectory {
@@ -149,7 +152,10 @@ pub enum ConfigError {
     SpillDirNotDirectory(PathBuf),
     /// `--spill-dir` exists but does not accept new files (a read-only
     /// directory): found by creating and removing a probe file.
-    #[error("spill-dir {} is not writable: {reason}", dir.display())]
+    #[error(
+        "spill-dir {} is not writable: {reason}",
+        crate::input::redact_path(dir)
+    )]
     #[non_exhaustive]
     SpillDirNotWritable {
         /// The spill directory.
@@ -671,7 +677,7 @@ pub fn check_work_dir(work_dir: Option<&Path>) -> Result<(), ConfigError> {
             option: "--work-dir / work_dir",
             message: format!(
                 "--work-dir / work_dir {} cannot be used: {error}",
-                dir.display()
+                crate::input::redact_path(dir)
             ),
         })?;
     }

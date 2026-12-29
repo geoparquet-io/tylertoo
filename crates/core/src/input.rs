@@ -379,7 +379,7 @@ impl InputSource {
     /// Human-readable name of the input (path or URL).
     pub fn display_name(&self) -> String {
         match self {
-            InputSource::Local(p) => p.display().to_string(),
+            InputSource::Local(p) => redact_path(p),
             #[cfg(feature = "remote")]
             InputSource::Remote(r) => r.url().to_string(),
         }
@@ -919,9 +919,10 @@ pub fn redact_query(input: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// [`redact_query`] of a path given for a local file.
-pub fn redact_path(path: &Path) -> String {
-    redact_query(&path.to_string_lossy()).into_owned()
+/// `path` as a message shows it: a URL given for a local file is redacted
+/// ([`redact_query`]). `clippy.toml` refuses [`Path::display`] for this.
+pub fn redact_path(path: impl AsRef<Path>) -> String {
+    redact_query(&path.as_ref().to_string_lossy()).into_owned()
 }
 
 /// The length of the user name and password, `@` included, that `rest`, a URL
@@ -1113,7 +1114,7 @@ pub(crate) mod remote {
     use url::Url;
 
     use super::s3_credentials::{error_chain, not_configured, CachedCredentials};
-    use super::{param_name, redact_query, FetchStats, InputError, InputReader};
+    use super::{param_name, redact_path, redact_query, FetchStats, InputError, InputReader};
 
     /// Readahead for the *sequential* read path
     /// ([`tylertoo_io::ChunkReader::get_read`]). The page reader
@@ -3347,7 +3348,7 @@ pub(crate) mod remote {
                  (tmpfs/ramfs); spilling there consumes memory instead of disk \
                  and can OOM on large inputs — point --spill-dir (or $TMPDIR) at \
                  a real-disk location",
-                dir.display()
+                redact_path(dir)
             )
         })
     }
@@ -3460,9 +3461,9 @@ pub(crate) mod remote {
                     true
                 }
                 Err(e) => {
-                    let dir = resolved.display().to_string();
+                    let e = crate::atomic_output::temp_error(&resolved, &e);
                     log::warn!(
-                        "could not create input spill file in {dir} ({e}); remote \
+                        "could not create an input spill file ({e}); remote \
                          re-reads will re-fetch over the network"
                     );
                     self.disabled = true;

@@ -48,7 +48,12 @@ fn covering(boxes: &[Option<Box4>], float: &DataType) -> ArrayRef {
 
 /// The row groups kept for `query`, of a file with one for each of `groups`.
 /// `bbox` is the covering; `BBOX` and `other.bbox` are other data.
-fn kept(groups: &[Vec<Row>], float: &DataType, decoys_first: bool, query: &Box4) -> Vec<usize> {
+fn kept(
+    groups: &[Vec<Row>],
+    (float, types): (&DataType, &[&str]),
+    decoys_first: bool,
+    query: &Box4,
+) -> Vec<usize> {
     let rows: Vec<Row> = groups.concat();
     let geometry = BinaryArray::from_iter(rows.iter().map(|r| match r {
         Row::Empty => None,
@@ -82,7 +87,7 @@ fn kept(groups: &[Vec<Row>], float: &DataType, decoys_first: bool, query: &Box4)
         "primary_column": "geometry",
         "columns": {"geometry": {
             "encoding": "WKB",
-            "geometry_types": [],
+            "geometry_types": types,
             "covering": {"bbox": {
                 "xmin": at("xmin"), "ymin": at("ymin"), "xmax": at("xmax"), "ymax": at("ymax"),
             }},
@@ -183,7 +188,7 @@ proptest! {
             }
         }
         let float = if f32 { DataType::Float32 } else { DataType::Float64 };
-        let kept = kept(&groups, &float, decoys_first, &query);
+        let kept = kept(&groups, (&float, &[]), decoys_first, &query);
         for (i, group) in groups.iter().enumerate() {
             let wanted = group.iter().any(|r| match r {
                 Row::Covered(b) | Row::Bare(b) => meet(b, &query),
@@ -215,6 +220,23 @@ proptest! {
 fn a_row_across_most_of_the_world_keeps_its_group() {
     let rows = [[30.0, 0.0, -30.0, 1.0], [0.0, 0.0, 5.0, 1.0]].map(Row::Covered);
     let query = [100.0, 0.0, 101.0, 1.0];
-    let kept = kept(&[rows.to_vec()], &DataType::Float64, false, &query);
+    let kept = kept(&[rows.to_vec()], (&DataType::Float64, &[]), false, &query);
     assert_eq!(kept, [0]);
+}
+
+/// Points cannot cross, so a wide group of them is still skipped; what may be
+/// lines or polygons is read.
+#[test]
+fn a_wide_group_of_points_is_skipped() {
+    let rows = [-100.0, 60.0].map(|x| Row::Covered([x, 0.0, x, 0.0]));
+    let kept = |types: &[&str]| {
+        let query = [70.0, -1.0, 80.0, 1.0];
+        kept(&[rows.to_vec()], (&DataType::Float64, types), false, &query)
+    };
+    for types in [&["Point"][..], &["Point", "Point Z"]] {
+        assert!(kept(types).is_empty(), "{types:?}");
+    }
+    for types in [&[][..], &["Point", "MultiPoint"], &["Polygon"]] {
+        assert_eq!(kept(types), [0], "{types:?}");
+    }
 }

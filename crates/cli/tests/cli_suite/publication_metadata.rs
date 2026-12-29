@@ -365,7 +365,7 @@ fn a_sharded_fleet_carries_the_values_through_empty_shards() {
     assert!(empties > 0, "the bbox must leave a shard empty");
     let want = [Some(json!("Grid")), None, Some(json!("Grid survey"))];
     for a in &archives {
-        assert_eq!(publication(a), want, "{}", a.display());
+        assert_eq!(publication(a), want, "{}", a.to_string_lossy());
     }
     let merged = dir.path().join("merged.pmtiles");
     let mut argv = vec!["merge", s(&merged)];

@@ -84,8 +84,8 @@ fn decode_archive_to_parquet() {
 fn pyramid_builds_two_bands() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("pyramid.pmtiles");
-    let b0 = format!("0-0:{}:grid", grid().display());
-    let b1 = format!("1-1:{}:grid", grid().display());
+    let b0 = format!("0-0:{}:grid", grid().to_string_lossy());
+    let b1 = format!("1-1:{}:grid", grid().to_string_lossy());
     let result = success(&["pyramid", s(&out), "--band", &b0, "--band", &b1]);
     assert!(String::from_utf8_lossy(&result.stdout).contains("Built 2 band(s)"));
     let index = tylertoo_core::internal::archive_index::ArchiveIndex::open(&out).unwrap();
@@ -100,8 +100,8 @@ fn pyramid_builds_two_bands() {
 #[test]
 fn pyramid_profiles_write_identical_archives() {
     let dir = tempfile::tempdir().unwrap();
-    let b0 = format!("0-0:{}:grid", grid().display());
-    let b1 = format!("1-3:{}:grid", grid().display());
+    let b0 = format!("0-0:{}:grid", grid().to_string_lossy());
+    let b1 = format!("1-3:{}:grid", grid().to_string_lossy());
     let archives: Vec<Vec<u8>> = ["auto", "speed", "bounded"]
         .into_iter()
         .map(|profile| {

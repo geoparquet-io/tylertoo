@@ -1041,15 +1041,15 @@ fn a_shard_that_owns_no_rows_writes_an_empty_archive_and_the_fleet_still_merges(
         assert!(
             head.len() > 127,
             "{}: too small to be an archive",
-            a.display()
+            a.to_string_lossy()
         );
         assert_eq!(
             &head[..7],
             b"PMTiles",
             "{}: not a PMTiles archive",
-            a.display()
+            a.to_string_lossy()
         );
-        assert_eq!(head[7], 3, "{}: not PMTiles v3", a.display());
+        assert_eq!(head[7], 3, "{}: not PMTiles v3", a.to_string_lossy());
     }
 }
 

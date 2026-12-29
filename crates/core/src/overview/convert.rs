@@ -3132,7 +3132,7 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
     if path.is_dir() {
         return Err(InvalidOption::plan(format!(
             "--plan {} is a directory, not a convert plan file",
-            path.display()
+            crate::input::redact_path(path)
         )));
     }
     let mut file = std::fs::File::open(path).map_err(|e| {
@@ -3152,7 +3152,7 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
         return Err(InvalidOption::plan(format!(
             "--plan {} is not a tylertoo convert plan (bad magic bytes). Plans written \
              by an older tylertoo must be re-created with --save-plan.",
-            path.display()
+            crate::input::redact_path(path)
         )));
     }
     // The last magic byte is the format version. Matching on the PREFIX and
@@ -3165,7 +3165,7 @@ fn preflight_plan_readable(path: &Path) -> Result<(), ConvertError> {
         return Err(InvalidOption::plan(format!(
             "--plan {} is a tylertoo convert plan in format v{version}, but this tylertoo \
              reads v{}. Re-create it with --save-plan.",
-            path.display(),
+            crate::input::redact_path(path),
             super::plan_state::PLAN_FORMAT_VERSION_BYTE,
         )));
     }
@@ -3186,7 +3186,7 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
     if path.is_dir() {
         return bad(format!(
             "--save-plan {} is a directory; give the plan a file path",
-            path.display()
+            crate::input::redact_path(path)
         ));
     }
     // `Path::parent` yields `Some("")` for a bare file name: that is `.`.
@@ -3221,7 +3221,7 @@ fn preflight_save_plan_writable(path: &Path) -> Result<(), ConvertError> {
         }
         log::info!(
             "[convert] --save-plan {} already exists and will be overwritten",
-            path.display()
+            crate::input::redact_path(path)
         );
     }
     Ok(())
@@ -4642,7 +4642,7 @@ pub(super) fn rolling_stage_window(
                 log::info!(
                     "[convert] staging remote input in rolling windows: the full staging \
                      ({staged} B) would not fit the {free} B free in {}",
-                    dir.display()
+                    crate::input::redact_path(dir)
                 );
                 rolling_window_bytes()
             })

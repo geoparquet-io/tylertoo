@@ -70,7 +70,7 @@ pub enum PyramidError {
     #[error(
         "{}: directory lists tile id {id} after {prev}; a PMTiles directory \
          must address tiles in ascending id order",
-        path.display()
+        crate::input::redact_path(path)
     )]
     #[non_exhaustive]
     OutOfOrder {
@@ -295,15 +295,14 @@ impl Band {
     /// none can be derived from the input.
     pub fn parse(spec: &str) -> Result<Self, BandSpecError> {
         use BandSpecError as E;
-        // An error names the spec, minus a URL input's query (#820).
-        // Everything from the first `?` after `://` goes, malformed spec or not.
-        let owned = || {
-            let query = spec
-                .find("://")
-                .and_then(|i| spec[i..].find('?').map(|q| i + q));
-            match query {
-                Some(q) => format!("{}?<redacted>", &spec[..q]),
-                None => spec.to_string(),
+        // An error names the spec, minus a URL input's secrets (#820).
+        // Whatever stands before the `://`, what follows is hidden as after a
+        // scheme.
+        let owned = || match spec.find("://") {
+            None => spec.to_string(),
+            Some(at) => {
+                let (before, url) = spec.split_at(at);
+                format!("{before}{}", &redact_query(&format!("x{url}"))[1..])
             }
         };
         let (sep, at) = band_separator(spec).ok_or_else(|| E::NoZoomRange { spec: owned() })?;
@@ -711,7 +710,7 @@ fn classify_band_input_with_diagnostics(
                 diagnostics.warn(format!(
                     "cannot read band input {}: {e}; treating it as a source to \
                      tile, which will fail if it is actually a PMTiles archive",
-                    path.display()
+                    crate::input::redact_path(path)
                 ));
             }
             BandSource::Source
@@ -864,7 +863,7 @@ fn check_band_input_exists(spec: &str, band: &Band) -> Result<(), String> {
     // stripped from the path. If that is what happened here, say so — a bare
     // "not found" gives no hint that a layer was ever peeled off.
     if let Some(suffix) = stripped_equals_layer_suffix(spec, &band.layer) {
-        let candidate = format!("{}{suffix}", band.input.display());
+        let candidate = format!("{}{suffix}", crate::input::redact_path(&band.input));
         if Path::new(&candidate).exists() {
             msg.push_str(&format!(
                 "\n  hint: {candidate:?} exists — the trailing {suffix:?} was \
@@ -1204,7 +1203,7 @@ fn check_band_zoom_range(
              vector_layers), entirely outside the band's range; there is no zoom this band \
              could write",
             band.layer,
-            band.input.display(),
+            crate::input::redact_path(&band.input),
             zoom_span(band.min_zoom, band.max_zoom),
             zoom_span(declared.0, declared.1),
         ))),
@@ -1215,7 +1214,7 @@ fn check_band_zoom_range(
                      contribute nothing (allowed by --allow-missing-zooms)",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                 ));
                 Ok(fit)
             } else {
@@ -1225,7 +1224,7 @@ fn check_band_zoom_range(
                      a deliberately sparse pyramid",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                 )))
             }
         }
@@ -1235,7 +1234,7 @@ fn check_band_zoom_range(
                  in its header/vector_layers); this band will contribute nothing",
                 band.layer,
                 zoom_span(band.min_zoom, band.max_zoom),
-                band.input.display(),
+                crate::input::redact_path(&band.input),
                 zoom_span(declared.0, declared.1),
             ));
             Ok(fit)
@@ -1251,7 +1250,7 @@ fn check_band_zoom_range(
                      silently dropped (allowed by --allow-missing-zooms)",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                     zoom_span(a_lo, a_hi),
                 ));
                 Ok(fit)
@@ -1262,7 +1261,7 @@ fn check_band_zoom_range(
                      PyramidOptions::allow_missing_zooms) for a deliberately sparse pyramid",
                     band.layer,
                     zoom_span(band.min_zoom, band.max_zoom),
-                    band.input.display(),
+                    crate::input::redact_path(&band.input),
                     zoom_span(a_lo, a_hi),
                 )))
             }
@@ -1334,7 +1333,7 @@ fn log_band_skip(band: &Band, skipped: usize, fit: RangeFit) {
         "band {:?} ({}): dropped {skipped} tile(s) outside its declared subrange \
          z{}-{}; the archive holds a wider range and this band uses only part of it",
         band.layer,
-        band.input.display(),
+        crate::input::redact_path(&band.input),
         band.min_zoom,
         band.max_zoom
     );
@@ -1357,7 +1356,7 @@ fn check_shared_zoom_layer_labels(
                  share zooms the archive's layer must match its label so tiles do not \
                  carry two layers of one name",
                 band.layer,
-                band.input.display(),
+                crate::input::redact_path(&band.input),
                 archive.layer_ids,
                 band.layer
             )));
@@ -1507,7 +1506,7 @@ pub(crate) fn layer_zoom_range(
                 diagnostics.warn(format!(
                     "{}: vector_layers[{id:?}].{key} = {v} is not a zoom; using the header's \
                      z{fallback}",
-                    path.display()
+                    crate::input::redact_path(path)
                 ));
                 fallback
             }
@@ -1519,7 +1518,7 @@ pub(crate) fn layer_zoom_range(
         diagnostics.warn(format!(
             "{}: vector_layers[{id:?}] declares minzoom {lo} > maxzoom {hi}; using the \
              header's {}",
-            path.display(),
+            crate::input::redact_path(path),
             zoom_span(fallback.0, fallback.1)
         ));
         return fallback;
@@ -1615,7 +1614,7 @@ impl BandArchive {
             return Err(PyramidError::BandMismatch(format!(
                 "{}: tile compression is {:?}, but a merged pyramid is written as gzip; \
                  re-tile this band with gzip tiles",
-                path.display(),
+                crate::input::redact_path(path),
                 header.tile_compression
             )));
         }
@@ -1625,7 +1624,7 @@ impl BandArchive {
         if !matches!(header.tile_type, TileType::Mvt | TileType::Mlt) {
             return Err(PyramidError::BandMismatch(format!(
                 "{}: tile type is {:?}, but a pyramid band must hold MVT or MLT tiles",
-                path.display(),
+                crate::input::redact_path(path),
                 header.tile_type
             )));
         }
@@ -1796,7 +1795,7 @@ fn parse_layers(
             diagnostics.warn(format!(
                 "{}: metadata is not valid JSON ({e}); merged layer will declare no fields, \
                  and no name, description or attribution is inherited from it",
-                path.display()
+                crate::input::redact_path(path)
             ));
             return Ok(ParsedLayers {
                 fields: json!({}),
@@ -1817,7 +1816,7 @@ fn parse_layers(
             diagnostics.warn(format!(
                 "{}: no vector_layers entry named {label:?}; using {:?} instead \
                  ({} field(s) may not match this band's actual layer)",
-                path.display(),
+                crate::input::redact_path(path),
                 first.get("id").and_then(Value::as_str).unwrap_or("?"),
                 first
                     .get("fields")
@@ -2353,7 +2352,7 @@ fn build_pyramid_validated(
                 band.min_zoom,
                 band.max_zoom,
                 band.layer,
-                band.input.display(),
+                crate::input::redact_path(&band.input),
             );
             tiled.push(band.clone());
             joint_sources.push(Vec::new());
@@ -3358,8 +3357,8 @@ fn gather_merge_tile(
                 return Err(PyramidError::BandMismatch(format!(
                     "tile {z}/{x}/{y} claimed twice for layer {:?} (bands {} and {})",
                     band.layer,
-                    bands[*prev].input.display(),
-                    band.input.display()
+                    crate::input::redact_path(&bands[*prev].input),
+                    crate::input::redact_path(&band.input)
                 )));
             }
             group.push((bi, range));
@@ -4831,6 +4830,8 @@ mod tests {
             format!("9-5: {url}:a"),
             format!("9-5:\u{2003}{url}:a"),
             format!("0-5{url}"),
+            "9-5:http://bob:SECRET@h/a".into(),
+            "0-5http://bob:SECRET@h/a".into(),
         ] {
             let err = parse_bands(&[spec]).unwrap_err();
             assert!(

@@ -421,6 +421,10 @@ fn a_damaged_build_is_refused() {
     };
     let version = of("\"format_version\": 1", "\"format_version\": 2");
     assert!(version.contains("another version"), "{version}");
+    let field = "\"plan_format_version\": ";
+    let older = of(field, &format!("{field}1"));
+    assert!(older.contains("another version"), "{older}");
+    assert!(directory_refusal(run.prepare()).contains("to start over"));
     assert!(of("\"output\"", "\"outputs\"").contains("damaged"));
     assert!(of("{", "[").contains("damaged"));
     let made = format!("\"tylertoo_version\": \"{}\"", env!("CARGO_PKG_VERSION"));

@@ -598,7 +598,7 @@ fn run_plan_only(
     assert!(
         output.status.success(),
         "[{}] --plan-only {extra:?} exited with {}: {}",
-        fixture.display(),
+        fixture.to_string_lossy(),
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -606,7 +606,7 @@ fn run_plan_only(
     assert!(
         !bytes.is_empty(),
         "[{}] --plan-only {extra:?} wrote an empty plan at RAYON_NUM_THREADS={threads}",
-        fixture.display()
+        fixture.to_string_lossy()
     );
     bytes
 }

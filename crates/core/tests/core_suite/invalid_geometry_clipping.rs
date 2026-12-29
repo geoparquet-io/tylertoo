@@ -27,7 +27,7 @@ fn load_geojson_polygon(fixture_path: &str) -> Polygon<f64> {
         .join(fixture_path);
 
     let content = fs::read_to_string(&full_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {}", full_path.display(), e));
+        .unwrap_or_else(|e| panic!("Failed to read {}: {}", full_path.to_string_lossy(), e));
 
     let json: serde_json::Value = serde_json::from_str(&content).expect("Invalid JSON");
 

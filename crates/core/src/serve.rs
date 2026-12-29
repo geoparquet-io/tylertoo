@@ -33,7 +33,10 @@ const VIEWER: &str = include_str!("viewer.html");
 #[non_exhaustive]
 pub enum ServeError {
     /// An archive path has no UTF-8 file stem to name it by.
-    #[error("{}: an archive needs a UTF-8 file name", path.display())]
+    #[error(
+        "{}: an archive needs a UTF-8 file name",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     BadName { path: PathBuf },
     /// No archive was given.
@@ -44,7 +47,10 @@ pub enum ServeError {
     #[non_exhaustive]
     DuplicateName { name: String },
     /// `index` would shadow `/index.json`, the archive list.
-    #[error("{}: the name \"index\" is reserved; rename it", path.display())]
+    #[error(
+        "{}: the name \"index\" is reserved; rename it",
+        crate::input::redact_path(path)
+    )]
     #[non_exhaustive]
     ReservedName { path: PathBuf },
     /// An archive did not open.
@@ -122,7 +128,7 @@ impl Served {
         }
         match ArchiveIndex::open(&self.path) {
             Ok(index) => {
-                log::info!("reloaded {}", self.path.display());
+                log::info!("reloaded {}", crate::input::redact_path(&self.path));
                 warn_variable_depth(&index);
                 self.index = index;
                 self.stamp = now;
@@ -131,7 +137,10 @@ impl Served {
                 true
             }
             Err(e) => {
-                log::warn!("{} changed and does not open: {e}", self.path.display());
+                log::warn!(
+                    "{} changed and does not open: {e}",
+                    crate::input::redact_path(&self.path)
+                );
                 self.broken = true;
                 false
             }
@@ -147,7 +156,7 @@ fn warn_variable_depth(index: &ArchiveIndex) {
         log::warn!(
             "{} is a variable-depth archive: serve does not overzoom stopped tiles, \
              so the map shows holes below them",
-            index.path().display()
+            crate::input::redact_path(index.path())
         );
     }
 }

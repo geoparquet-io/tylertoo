@@ -816,7 +816,7 @@ impl ShardPlan {
             return Err(ShardError::PivotNotCoarser {
                 pivot: self.pivot_zoom,
                 max_zoom,
-                path: path.display().to_string(),
+                path: crate::input::redact_path(path),
             });
         }
         Ok(())
@@ -857,7 +857,7 @@ impl ShardPlan {
                         index,
                         shards,
                         plan_shards: self.ranges.len(),
-                        path: path.display().to_string(),
+                        path: crate::input::redact_path(path),
                     });
                 }
                 self.range(index).map(Some)
@@ -939,11 +939,11 @@ impl ShardPlan {
     /// cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), ShardError> {
         let json = serde_json::to_string_pretty(self).map_err(|e| ShardError::Malformed {
-            path: path.display().to_string(),
+            path: crate::input::redact_path(path),
             what: format!("could not be serialized: {e}"),
         })?;
         std::fs::write(path, format!("{json}\n")).map_err(|source| ShardError::Io {
-            path: path.display().to_string(),
+            path: crate::input::redact_path(path),
             source,
         })
     }
@@ -955,7 +955,7 @@ impl ShardPlan {
     /// Returns [`ShardError::Io`] if the file cannot be read, or another
     /// [`ShardError`] if it is not a well-formed shard plan.
     pub fn load(path: &Path) -> Result<Self, ShardError> {
-        let named = || path.display().to_string();
+        let named = || crate::input::redact_path(path);
         let text = std::fs::read_to_string(path).map_err(|source| ShardError::Io {
             path: named(),
             source,
@@ -990,7 +990,7 @@ impl ShardPlan {
     /// Structural self-consistency, checked on load so a hand-edited plan is
     /// an error here rather than a silent hole in the tile space.
     fn check_structure(&self, path: &Path) -> Result<(), ShardError> {
-        let named = || path.display().to_string();
+        let named = || crate::input::redact_path(path);
         if self.pivot_zoom == 0 || self.pivot_zoom > MAX_SHARD_PIVOT_ZOOM {
             return Err(ShardError::PivotOutOfRange {
                 pivot: self.pivot_zoom,
@@ -1042,7 +1042,7 @@ impl ShardPlan {
     /// the ones the plan was cut for, or an error if reading the source's
     /// footers fails.
     pub fn verify_source(&self, source: &ConvertSource, path: &Path) -> Result<(), ShardError> {
-        let named = || path.display().to_string();
+        let named = || crate::input::redact_path(path);
         let now = shard_inputs(source)?;
         if now.len() != self.inputs.len() {
             return Err(ShardError::SourceMismatch {

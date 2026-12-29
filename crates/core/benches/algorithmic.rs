@@ -143,7 +143,7 @@ fn bench_identity(c: &mut Criterion) {
     };
     let path = Path::new(&path);
     if !path.exists() {
-        fixtures::missing("algorithmic/identity", &path.display().to_string());
+        fixtures::missing("algorithmic/identity", &path.to_string_lossy());
         return;
     }
     let geoms: Vec<_> = real_geometries(path)

@@ -332,7 +332,7 @@ pub fn decode_pmtiles(
     let src = FileBytes::open(input_path).map_err(|e| {
         std::io::Error::new(
             e.kind(),
-            format!("cannot read {}: {e}", input_path.display()),
+            format!("cannot read {}: {e}", crate::input::redact_path(input_path)),
         )
     })?;
     let head_len = usize::try_from(src.total_len()).map_or(HEADER_BYTES, |l| l.min(HEADER_BYTES));

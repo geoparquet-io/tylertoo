@@ -59,7 +59,7 @@ pub enum WriteError {
     #[error(
         "Failed to publish archive: {error}; the complete archive was written to {} \
          -- rename it manually",
-        kept.display()
+        crate::input::redact_path(kept)
     )]
     #[non_exhaustive]
     Publish {
@@ -73,8 +73,8 @@ pub enum WriteError {
     #[error(
         "tail-layout writer reserved its prefix in {} but was asked to write {}; \
          a tail-layout writer can only publish the output it was created for",
-        reserved.display(),
-        requested.display()
+        crate::input::redact_path(reserved),
+        crate::input::redact_path(requested)
     )]
     #[non_exhaustive]
     WrongOutput {
@@ -1827,13 +1827,8 @@ impl StreamingPmtilesWriter {
             .suffix(".tmp")
             .tempfile_in(&temp_dir)
             .map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "cannot create the tile spool in {}: {e}",
-                        temp_dir.display()
-                    ),
-                )
+                let e = crate::atomic_output::temp_error(&temp_dir, &e);
+                std::io::Error::new(e.kind(), format!("cannot create the tile spool: {e}"))
             })?
             .into_parts();
         // The writer's own `Drop`/`finalize` remove the spool; the guard
@@ -1912,12 +1907,12 @@ impl StreamingPmtilesWriter {
             match std::fs::rename(&partial_path, &prev) {
                 Ok(()) => log::info!(
                     "[pmtiles] an earlier run left {}; moved to {} before starting",
-                    partial_path.display(),
-                    prev.display()
+                    crate::input::redact_path(&partial_path),
+                    crate::input::redact_path(&prev)
                 ),
                 Err(e) => log::warn!(
                     "[pmtiles] could not move the earlier {} aside ({e}); it will be overwritten",
-                    partial_path.display()
+                    crate::input::redact_path(&partial_path)
                 ),
             }
         }
@@ -1929,7 +1924,10 @@ impl StreamingPmtilesWriter {
         let mut file = File::create(&partial_path).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
-                format!("cannot create {}: {e}", partial_path.display()),
+                format!(
+                    "cannot create {}: {e}",
+                    crate::input::redact_path(&partial_path)
+                ),
             )
         })?;
         // Reserve the prefix eagerly, as zeros. Writing it now (rather than
@@ -2762,7 +2760,7 @@ impl StreamingPmtilesWriter {
                  actually clustered -- an add arrived out of tile-id order \
                  and this build has debug assertions disabled, so the \
                  regression only surfaces here",
-                output_path.display()
+                crate::input::redact_path(output_path)
             );
         }
 
@@ -2950,7 +2948,13 @@ impl StreamingPmtilesWriter {
             reason = "#427: checkpoint writer owns the partial file, renamed only after finalization"
         )] // #779: .partial, renamed at finish
         let output_file = File::create(&partial_path).map_err(|e| {
-            WriteError::io(format!("create output file {}", partial_path.display()), e)
+            WriteError::io(
+                format!(
+                    "create output file {}",
+                    crate::input::redact_path(&partial_path)
+                ),
+                e,
+            )
         })?;
         let mut writer = BufWriter::new(output_file);
 
@@ -3013,8 +3017,8 @@ impl StreamingPmtilesWriter {
             WriteError::io(
                 format!(
                     "publish archive {} over {}",
-                    partial_path.display(),
-                    output_path.display()
+                    crate::input::redact_path(partial_path),
+                    crate::input::redact_path(output_path)
                 ),
                 e,
             )
@@ -3190,12 +3194,12 @@ impl Drop for StreamingPmtilesWriter {
                         "[pmtiles] run ended without finalize, mid-level; {} holds the tile \
                          data but its header was invalidated by the tiles added after the \
                          last checkpoint, so it is not a readable archive",
-                        self.temp_path.display()
+                        crate::input::redact_path(&self.temp_path)
                     );
                 } else {
                     log::info!(
                         "[pmtiles] run ended without finalize; salvageable archive left at {}",
-                        self.temp_path.display()
+                        crate::input::redact_path(&self.temp_path)
                     );
                 }
             }

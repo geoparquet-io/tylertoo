@@ -684,7 +684,10 @@ impl MemberSpill {
 
     fn write_error(&self, e: std::io::Error) -> std::io::Error {
         let dir = self.temp.path().parent().unwrap_or(Path::new("."));
-        let what = format!("cannot write a spill file in {}: {e}", dir.display());
+        let what = format!(
+            "cannot write a spill file in {}: {e}",
+            crate::input::redact_path(dir)
+        );
         std::io::Error::new(e.kind(), what)
     }
 }
@@ -1104,9 +1107,7 @@ pub(super) fn spill_temp_file(
         .suffix(".arrow")
         .tempfile_in(&dir)
         .map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("cannot create a spill file in {}: {e}", dir.display()),
-            )
+            let e = crate::atomic_output::temp_error(&dir, &e);
+            std::io::Error::new(e.kind(), format!("cannot create a spill file: {e}"))
         })
 }

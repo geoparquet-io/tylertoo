@@ -71,7 +71,7 @@ fn file(dir: &Path, i: usize, extension: &str) -> PathBuf {
 }
 
 fn refused(flag: &str, dir: &Path, what: impl std::fmt::Display) -> TilesError {
-    let message = format!("--{flag} {}: {what}", dir.display());
+    let message = format!("--{flag} {}: {what}", crate::input::redact_path(dir));
     TilesError::Convert(if flag == "plan" {
         InvalidOption::plan(message)
     } else {
@@ -145,7 +145,8 @@ pub(super) fn prepare(dir: &Path, source: &ConvertSource) -> Result<tempfile::Te
     }
     let mut work = tempfile::Builder::new();
     work.prefix(TEMP_PREFIX);
-    work.tempdir_in(dir).map_err(|e| bad(e.to_string()))
+    work.tempdir_in(dir)
+        .map_err(|e| bad(crate::atomic_output::temp_error(dir, &e).to_string()))
 }
 
 /// The entries of `dir`, the index first.
