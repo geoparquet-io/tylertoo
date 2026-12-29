@@ -675,7 +675,7 @@ impl ConvertSource {
     fn from_parts(input: &str, mut parts: Vec<InputSource>) -> Result<Self, InputError> {
         match parts.len() {
             0 => Err(InputError::NoParquetInputs {
-                input: input.to_string(),
+                input: crate::input::redact_query(input).into_owned(),
             }),
             1 => Ok(ConvertSource::single(parts.remove(0))),
             _ => Ok(ConvertSource::Multi(MultiSource::from_sources(

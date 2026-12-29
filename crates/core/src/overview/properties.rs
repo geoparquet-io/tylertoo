@@ -380,7 +380,8 @@ impl PropertySelection {
                 ));
             } else if !has(name) {
                 warn(format!(
-                    "excluded property {name:?} is not a column of the input; nothing to drop"
+                    "excluded property {:?} is not a column of the input; nothing to drop",
+                    crate::input::redact_query(name)
                 ));
             }
         }

@@ -533,7 +533,7 @@ fn check_pivot(options: &TilesOptions, pivot: u8) -> Result<(), ConfigError> {
 }
 
 fn absolute(path: &Path) -> PathBuf {
-    if crate::input::url_scheme(&path.to_string_lossy()).is_some() {
+    if path.to_string_lossy().contains("://") {
         return path.to_path_buf();
     }
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())

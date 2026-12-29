@@ -4712,6 +4712,14 @@ mod tests {
             let err = banded(specs).unwrap_err().to_string();
             assert!(err.contains(needle), "{specs:?}: {err}");
         }
+        for before in ["0-3:", "0-3:h4:", "zz-3:h4:", "9-3:", "zz"] {
+            let spec = format!("{before}https://bob:SECRET@h/x?sig=SECRET");
+            let err = banded(&[&spec]).unwrap_err().to_string();
+            assert!(
+                err.contains("<redacted") && !err.contains("SECRET"),
+                "{err}"
+            );
+        }
         let mut options = TilesOptions::default();
         let err = super::super::config::apply_bands(
             &mut options,
